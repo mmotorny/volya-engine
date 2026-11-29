@@ -1088,13 +1088,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "volya-engine-suites"
-version = "0.1.0"
-dependencies = [
- "volya-engine-common",
-]
-
-[[package]]
 name = "volya-engine-update"
 version = "0.1.0"
 dependencies = [

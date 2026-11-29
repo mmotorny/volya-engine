@@ -15,8 +15,8 @@ _RUST_KINDS = ["rust_binary", "rust_library", "rust_shared_library", "rust_test"
 PREMERGE = ["premerge", "manual"]
 
 def volya_package(wasm = True):
-    """`fmt`, `clippy`, `clippy_wasm`, `all_files` and the suites `lints`,
-    `default_tests` and `all_tests`.
+    """`fmt`, `clippy`, `clippy_wasm`, `all_files` and the suites `lints` and
+    `default_tests`.
 
     Args:
         wasm: whether the package's crates build for wasm32, for clippy there.
@@ -55,14 +55,6 @@ def volya_package(wasm = True):
         if (r["kind"].endswith("_test") or r["kind"] == "test_suite") and
            "manual" not in r.get("tags", [])
     ]
-    # Every test and test suite of the package but the static checks, for
-    # //:all_tests (which they check: //tools/suites:areas).
-    every = [
-        ":" + r["name"]
-        for r in native.existing_rules().values()
-        if (r["kind"].endswith("_test") or r["kind"] == "test_suite") and
-           "premerge" not in r.get("tags", [])
-    ]
     native.filegroup(
         name = "all_files",
         srcs = native.glob(["**"], allow_empty = True),
@@ -82,11 +74,5 @@ def volya_package(wasm = True):
         name = "default_tests",
         tags = ["manual"],
         tests = default,
-        visibility = ["//:__pkg__"],
-    )
-    native.test_suite(
-        name = "all_tests",
-        tags = ["manual"],
-        tests = every,
         visibility = ["//:__pkg__"],
     )

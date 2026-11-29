@@ -23,7 +23,6 @@ members = [
     "tools/site",
     "tools/spec-lint",
     "tools/suite",
-    "tools/suites",
     "tools/update",
     "tools/wait-memory",
     "tools/wincapture",

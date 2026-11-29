@@ -6,9 +6,6 @@ exports_files([
     "Cargo.toml",
     "LICENSE",
     "deny.toml",
-    # The trigger table and the areas (//tools/suites:areas).
-    "docs/architecture/build.md",
-    "tests/areas.txt",
 ])
 
 # Every package. A new package adds its `volya_package()` and a line here.
@@ -45,7 +42,6 @@ PACKAGES = [
     "//tools/site",
     "//tools/spec-lint",
     "//tools/suite",
-    "//tools/suites",
     "//tools/update",
     "//tools/wait-memory",
     "//tools/wincapture",
@@ -77,15 +73,6 @@ test_suite(
     tags = ["manual"],
     tests = [p + ":default_tests" for p in PACKAGES],
     visibility = ["//build:__pkg__"],
-)
-
-# Every test and test suite but the static checks (which check this list,
-# //tools/suites:areas): every package's and the root's.
-test_suite(
-    name = "all_tests",
-    tags = ["manual"],
-    tests = [":gamedata"] + [p + ":all_tests" for p in PACKAGES],
-    visibility = ["//tools/suites:__pkg__"],
 )
 
 # The tests that read the game data, but those that walk the whole game or
@@ -137,7 +124,6 @@ test_suite(
     tests = [
         "//build:licenses",
         "//build:spdx",
-        "//tools/suites:areas",
     ] + [p + ":lints" for p in PACKAGES],
     visibility = ["//build:__pkg__"],
 )

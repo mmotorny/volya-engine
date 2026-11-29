@@ -64,7 +64,6 @@ crate.from_cargo(
         "//tools/site:Cargo.toml",
         "//tools/spec-lint:Cargo.toml",
         "//tools/suite:Cargo.toml",
-        "//tools/suites:Cargo.toml",
         "//tools/update:Cargo.toml",
         "//tools/wait-memory:Cargo.toml",
         "//tools/wincapture:Cargo.toml",

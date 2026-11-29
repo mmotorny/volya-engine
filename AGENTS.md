@@ -21,7 +21,7 @@
 - Never wait on a process with `pgrep -f` of a pattern that also matches the waiting shell's own command line; wait on a PID or a file. Stop every background loop you start before finishing.
 - Live at head: run `bazel run //tools/update` when starting a chunk of work; fix what it breaks rather than pinning.
 - Performance and memory budgets are measured and reported, never release gates: ship working features, file an issue for any regression past a budget, and optimise separately.
-- Tests follow their triggers (docs/architecture/build.md, Test triggers): while working, run `bazel test //...` until green; before reporting done, rebase onto origin/main and run `bazel test` on the targets `bazel run //tools/suites` prints for the diff (`//:premerge` among them), which must pass. Nothing else: the nightly set (`bazel run //tools/nightly`) is the orchestrating session's.
+- Tests follow their tiers (docs/architecture/build.md, Test tiers): while working, run `bazel test //...` until green; before reporting done, rebase onto origin/main and run `bazel test //:premerge`, which must pass. Nothing else: the nightly set (`bazel run //tools/nightly`) is the orchestrating session's.
 - Land in small steps; measurement tooling is its own step.
 - The game data's extraction format is `EXTRACTION_FORMAT` in `tools/gog-extract/src/main.rs`: bump it only when the extracted layout or contents change (a bump extracts 6 GB again; nothing else does).
 - The game data's folder is `VOLYA_GOG_INSTALLER`, set in the main checkout's `user.bazelrc`, which every worktree reads. A test that skipped for missing data proved nothing: don't report it as passed.
