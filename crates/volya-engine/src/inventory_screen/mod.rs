@@ -576,7 +576,7 @@ impl InventoryScreen {
         }
         for &(b, pressed) in input.pad_changes() {
             out.extend(match b {
-                GamepadButton::East => pressed.then_some(In::PadQuit),
+                GamepadButton::East | GamepadButton::Menu => pressed.then_some(In::PadQuit),
                 GamepadButton::North => pressed.then_some(In::PadInventory),
                 _ => None,
             });

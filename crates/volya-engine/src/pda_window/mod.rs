@@ -17,11 +17,11 @@
 //! gamepad are our design, as for the inventory screen
 //! ([`crate::controls`]): touch reaches the open window through the
 //! standard touch controls' stick and Click (#856), and the PDA button acts as
-//! the key bound to `active_jobs`; a gamepad's d-pad left does too in the
-//! level, and in the window the gamepad is a mouse (#835,
+//! the key bound to `active_jobs`; a gamepad's View button does too (#1287),
+//! and in the window the gamepad is a mouse (#835,
 //! [`crate::core::input::Input::set_pad_cursor`]): its left stick moves
-//! the cursor, south (A / cross) is the left button; east (B / circle) is
-//! the key bound to `quit`.
+//! the cursor, south (A / cross) is the left button; east (B / circle) and
+//! Menu are the key bound to `quit`.
 //!
 //! The information portions are collected ([`PdaWindow::take_portions`])
 //! for the level to give the character (info-portions.md 7.3).
@@ -41,7 +41,7 @@ use std::io;
 
 use serde::Serialize;
 
-use crate::core::input::{Action, Control, Input, Key, TouchButton};
+use crate::core::input::{Action, Control, GamepadButton, Input, Key, TouchButton};
 use crate::core::vfs::Vfs;
 use crate::data::{GameData, encode};
 use crate::dialog::{self, Ev};
@@ -401,8 +401,8 @@ impl PdaWindow {
             .min(100) as f32
             / 1000.0;
         self.last_update = Some(f.now);
-        // The touch PDA button acts as the key bound to `active_jobs` (our
-        // design).
+        // The touch PDA button and the gamepad's View button act as the key
+        // bound to `active_jobs` (our design, #730, #1287).
         let touched = (f.input.actions().iter()).any(|a| {
             matches!(
                 a,
@@ -412,7 +412,8 @@ impl PdaWindow {
                 }
             )
         });
-        if touched && !f.paused {
+        let pad_view = f.input.pad_changes().contains(&(GamepadButton::View, true));
+        if (touched || pad_view) && !f.paused {
             self.act(ACTION_TABS[0], self.cursor);
             out.closed = true;
             return out;

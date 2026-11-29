@@ -30,17 +30,17 @@
 //!   sequence, skipped with the quit key) treat a tap as that key
 //!   ([`Input::touch_starts`]).
 //! - **Gamepad as a mouse** wherever the game shows its cursor (the user's
-//!   design, #835; [`Input::set_pad_cursor`]), as console ports of mouse
+//!   design, #835, #1287; [`Input::set_pad_cursor`]), as console ports of mouse
 //!   screens do: the left stick moves the cursor through an analog curve
 //!   ([`pad_cursor_speed`]) with friction over clickable elements, south
 //!   (A / cross) is the left button, held for drags, west (X / square)
-//!   the right one, east (B / circle) Escape, the d-pad nudges the cursor
-//!   and the right stick and the shoulders are the wheel
-//!   ([`Input::pad_cursor_frame`]).
+//!   the right one, east (B / circle) and Menu (Start / Options) Escape,
+//!   the d-pad nudges the cursor and the right stick and the shoulders are
+//!   the wheel ([`Input::pad_cursor_frame`]).
 //! - **Gamepad** elsewhere ([`GamepadButton`], [`GamepadAxis`]): south is
-//!   Enter, east is Escape, the d-pad is the arrow keys, and the left stick
-//!   acts as the arrow keys once pushed past [`STICK_PRESS`] (released
-//!   below [`STICK_RELEASE`]).
+//!   Enter, east and Menu are Escape, the d-pad is the arrow keys, and the
+//!   left stick acts as the arrow keys once pushed past [`STICK_PRESS`]
+//!   (released below [`STICK_RELEASE`]).
 //! - **Absolute pointers** (a mouse over the page without pointer lock, and
 //!   [`Event::Touch`]): the cursor is placed under the pointer, inverting the screen
 //!   mapping, so the drawn cursor and the system pointer agree. The
@@ -478,14 +478,16 @@ impl MouseButton {
 }
 
 /// Gamepad buttons by position, in the common layout (south = A on Xbox,
-/// cross on PlayStation). Only those with a mapping are listed.
+/// cross on PlayStation; aligned to the believed default layout of
+/// *S.T.A.L.K.E.R.: Legends of the Zone*, #1287). Only those with a mapping
+/// are listed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum GamepadButton {
     South,
     East,
     West,
     /// Y on Xbox, triangle on PlayStation: opens the inventory screen in a
-    /// level (our design, #110).
+    /// level (#110, #1287).
     North,
     DpadUp,
     DpadDown,
@@ -493,12 +495,20 @@ pub enum GamepadButton {
     DpadRight,
     LeftShoulder,
     RightShoulder,
-    /// The left stick pressed in.
+    /// View / Select / Share (standard button 8): opens the PDA in a level
+    /// (#1287).
+    View,
+    /// Menu / Start / Options (standard button 9): opens the menu in a
+    /// level and acts as Escape elsewhere (#1287).
+    Menu,
+    /// The left stick pressed in (L3, standard button 10).
     LeftStick,
+    /// The right stick pressed in (R3, standard button 11).
+    RightStick,
 }
 
 impl GamepadButton {
-    pub const ALL: [GamepadButton; 11] = [
+    pub const ALL: [GamepadButton; 14] = [
         GamepadButton::South,
         GamepadButton::East,
         GamepadButton::West,
@@ -509,7 +519,10 @@ impl GamepadButton {
         GamepadButton::DpadRight,
         GamepadButton::LeftShoulder,
         GamepadButton::RightShoulder,
+        GamepadButton::View,
+        GamepadButton::Menu,
         GamepadButton::LeftStick,
+        GamepadButton::RightStick,
     ];
 
     pub fn name(self) -> &'static str {
@@ -524,7 +537,10 @@ impl GamepadButton {
             GamepadButton::DpadRight => "dpad_right",
             GamepadButton::LeftShoulder => "left_shoulder",
             GamepadButton::RightShoulder => "right_shoulder",
+            GamepadButton::View => "view",
+            GamepadButton::Menu => "menu",
             GamepadButton::LeftStick => "left_stick",
+            GamepadButton::RightStick => "right_stick",
         }
     }
 
@@ -537,7 +553,7 @@ impl GamepadButton {
     pub fn key(self) -> Option<Key> {
         match self {
             GamepadButton::South => Some(Key::Enter),
-            GamepadButton::East => Some(Key::Escape),
+            GamepadButton::East | GamepadButton::Menu => Some(Key::Escape),
             GamepadButton::DpadUp => Some(Key::Up),
             GamepadButton::DpadDown => Some(Key::Down),
             GamepadButton::DpadLeft => Some(Key::Left),
@@ -552,14 +568,14 @@ impl GamepadButton {
     }
 
     /// The control holding this button while it drives the game's cursor
-    /// ([`Input::set_pad_cursor`]; our design, #835): south the left mouse
-    /// button, west the right one, east Escape as ever; the rest as
+    /// ([`Input::set_pad_cursor`]; our design, #835, #1287): south the left
+    /// mouse button, west the right one, east and Menu Escape; the rest as
     /// themselves (the d-pad nudges the cursor).
     pub fn cursor_control(self) -> Control {
         match self {
             GamepadButton::South => Control::Mouse(MouseButton::Left),
             GamepadButton::West => Control::Mouse(MouseButton::Right),
-            GamepadButton::East => Control::Key(Key::Escape),
+            GamepadButton::East | GamepadButton::Menu => Control::Key(Key::Escape),
             b => Control::Pad(b),
         }
     }
@@ -953,7 +969,7 @@ enum Source {
     Touch,
     /// The on-screen cursor buttons (#856).
     CursorPad,
-    Pad,
+    Pad(GamepadButton),
     Stick,
 }
 
@@ -1483,16 +1499,16 @@ impl Input {
                     match (self.pad_cursor, button.cursor_control()) {
                         (true, Control::Mouse(b)) => {
                             let time = self.pad_clock.unwrap_or(0.0);
-                            self.mouse_button(Source::Pad, b, true, time)
+                            self.mouse_button(Source::Pad(button), b, true, time)
                         }
-                        (true, c) => self.set(Source::Pad, c, true, false),
-                        (false, _) => self.set(Source::Pad, button.control(), true, false),
+                        (true, c) => self.set(Source::Pad(button), c, true, false),
+                        (false, _) => self.set(Source::Pad(button), button.control(), true, false),
                     }
                 } else {
                     // Whichever it was pressed as: the mode may have
                     // changed while it was held.
-                    self.set(Source::Pad, button.control(), false, false);
-                    self.set(Source::Pad, button.cursor_control(), false, false);
+                    self.set(Source::Pad(button), button.control(), false, false);
+                    self.set(Source::Pad(button), button.cursor_control(), false, false);
                 }
             }
             Event::TouchStick { value } => {
@@ -1962,15 +1978,19 @@ mod tests {
         input.end_frame();
         pad(&mut input, GamepadButton::West, true);
         pad(&mut input, GamepadButton::East, true);
+        pad(&mut input, GamepadButton::Menu, true);
         pad(&mut input, GamepadButton::DpadUp, true);
         assert!(input.is_held(Control::Mouse(MouseButton::Right)));
         assert!(input.is_held(Control::Key(Key::Escape)));
         assert!(!input.is_held(Control::Key(Key::Up)));
-        // Held across the change, released as pressed.
+        // Held across the change, released as pressed; Menu stays held
+        // after East is released.
         input.set_pad_cursor(false);
         pad(&mut input, GamepadButton::West, false);
         pad(&mut input, GamepadButton::East, false);
         assert!(!input.is_held(Control::Mouse(MouseButton::Right)));
+        assert!(input.is_held(Control::Key(Key::Escape)));
+        pad(&mut input, GamepadButton::Menu, false);
         assert!(!input.is_held(Control::Key(Key::Escape)));
         pad(&mut input, GamepadButton::South, true);
         assert!(input.is_held(Control::Key(Key::Enter)));
@@ -2310,6 +2330,7 @@ mod tests {
         let expected = [
             (GamepadButton::South, Key::Enter),
             (GamepadButton::East, Key::Escape),
+            (GamepadButton::Menu, Key::Escape),
             (GamepadButton::DpadUp, Key::Up),
             (GamepadButton::DpadDown, Key::Down),
             (GamepadButton::DpadLeft, Key::Left),

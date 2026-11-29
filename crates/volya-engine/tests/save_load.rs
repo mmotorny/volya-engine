@@ -309,7 +309,8 @@ fn in_game_menu_and_save_load_screens_from_game_data() {
         !save.focused && save.keyboard.is_none(),
         "the keyboard closes"
     );
-    let s = frame(&[Key::Escape], &mut menu, &mut screens, &mut input);
+    pad(&mut input, GamepadButton::Menu);
+    let s = frame(&[], &mut menu, &mut screens, &mut input);
     assert!(s.save_screen.is_none());
     let s = frame(&[Key::Up, Key::Enter], &mut menu, &mut screens, &mut input);
     let load = s.load_screen.expect("the load screen");

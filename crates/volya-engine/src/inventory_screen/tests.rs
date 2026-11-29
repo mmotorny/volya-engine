@@ -685,8 +685,11 @@ fn a_gamepad_is_a_mouse_that_selects_drags_and_opens_the_menu() {
     assert!(s.dragging.is_some());
     r.pad_hold(GamepadButton::South, false);
     assert_eq!(r.place(1), Place::Belt);
-    // East closes the screen.
+    // East and Menu close the screen.
     r.pad(GamepadButton::East);
+    assert!(r.closed);
+    let mut r = Run::open(&[]);
+    r.pad(GamepadButton::Menu);
     assert!(r.closed);
     // North, the inventory button, closes it too.
     let mut r = Run::open(&[]);

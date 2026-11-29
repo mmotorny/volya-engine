@@ -521,11 +521,11 @@ fn options_screen_from_game_data() {
     };
     assert_eq!(key(&s), None);
     assert_eq!(run.screen.take_closed(), None, "still open");
-    pad(&mut run, GamepadButton::East);
+    pad(&mut run, GamepadButton::Menu);
     assert_eq!(
         run.screen.take_closed(),
         Some(Default::default()),
-        "east is Escape"
+        "Menu is Escape"
     );
 
     // The renderer list's dynamic entries are disabled (#364, a deviation

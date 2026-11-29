@@ -1690,7 +1690,7 @@ export const tests = {
     return `moved ${moved.toFixed(2)} m, turned ${turned.toFixed(2)} rad, sprint-locked ${sprinted.toFixed(2)} m`;
   },
 
-  "touch and gamepad: Use shows while the trader or his door is under the crosshair; a tap and the d-pad right start a talk with him, Menu and east end it; on the door they play the servomotor and leave it locked": async () => {
+  "touch and gamepad: Use shows while the trader or his door is under the crosshair; a tap and west start a talk with him, Menu and east end it; on the door they play the servomotor and leave it locked": async () => {
     needsGame();
     if ((await state()).phase === "menu") await enterLevel();
     let s = await until((s) => s.phase === "level" && !s.menu && !s.intro, "the level's controls");
@@ -1783,7 +1783,7 @@ export const tests = {
     tap(controls.querySelector(".touch-button.menu"));
     s = await until((s) => !s.talk, "Menu to end the talk");
     assert(!s.menu, "Menu opened no menu");
-    // The gamepad: the d-pad right (button 15) starts it, east (1) ends it.
+    // The gamepad: west (button 2) starts it, east (1) and Menu (9) end it.
     {
       const pad = { index: 0, mapping: "standard", axes: [0, 0, 0, 0], buttons: Array.from({ length: 17 }, () => ({ pressed: false, value: 0 })) };
       const getGamepads = navigator.getGamepads;
@@ -1794,15 +1794,17 @@ export const tests = {
         pad.buttons[i] = { pressed: false, value: 0 };
       };
       try {
-        await until((s) => s.level.talk.talking.length === 0, "the trader's side to end");
-        await press(15);
-        await until((s) => s.talk, "the d-pad right to start a talk");
-        await press(1);
-        s = await until((s) => !s.talk, "east to end the talk");
+        for (const close of [1, 9]) {
+          await until((s) => s.level.talk.talking.length === 0, "the trader's side to end");
+          await press(2);
+          await until((s) => s.talk, "west to start a talk");
+          await press(close);
+          s = await until((s) => !s.talk, `button ${close} to end the talk`);
+          assert(!s.menu, `button ${close} opened no menu`);
+        }
       } finally {
         navigator.getGamepads = getGamepads;
       }
-      assert(!s.menu, "east opened no menu");
     }
     // The door is behind (a half turn with the right arrow).
     const down = (code) => document.body.dispatchEvent(new KeyboardEvent("keydown", { code, bubbles: true, cancelable: true }));
@@ -1836,20 +1838,20 @@ export const tests = {
     s = await state();
     assertEqual([s.level.doors.find((d) => d.name === "trader_door").tip, s.level.player.hint], ["tip_door_locked", "tip_door_locked"], "the door after the touch Use");
     await doorSound(false);
-    // The gamepad's d-pad right (button 15 of the standard mapping).
+    // The gamepad's west (button 2 of the standard mapping).
     const pad = { index: 0, mapping: "standard", axes: [0, 0, 0, 0], buttons: Array.from({ length: 17 }, () => ({ pressed: false, value: 0 })) };
     const getGamepads = navigator.getGamepads;
     navigator.getGamepads = () => [pad];
     try {
-      pad.buttons[15] = { pressed: true, value: 1 };
+      pad.buttons[2] = { pressed: true, value: 1 };
       await sleep(100);
-      pad.buttons[15] = { pressed: false, value: 0 };
+      pad.buttons[2] = { pressed: false, value: 0 };
       await doorSound();
       s = await state();
     } finally {
       navigator.getGamepads = getGamepads;
     }
-    assertEqual([s.level.doors.find((d) => d.name === "trader_door").tip, s.level.player.hint], ["tip_door_locked", "tip_door_locked"], "the door after the d-pad right");
+    assertEqual([s.level.doors.find((d) => d.name === "trader_door").tip, s.level.player.hint], ["tip_door_locked", "tip_door_locked"], "the door after west");
     // A quarter turn back, nothing has a hint and no character is under
     // the crosshair: Use hides.
     const back = s.level.yaw;
@@ -1873,7 +1875,7 @@ export const tests = {
     return "";
   },
 
-  "a gamepad: the left stick runs, the d-pad up switches the torch; where the game shows its cursor the gamepad is a mouse: the stick moves the cursor to a PDA caption and A presses it, the shoulders zoom the map as the wheel, A held drags an inventory item, A presses a menu item; B closes and opens the menu": async () => {
+  "a gamepad: the left stick runs, R3 switches the torch, B crouches; where the game shows its cursor the gamepad is a mouse: View opens and closes the PDA, the stick moves the cursor to a PDA caption and A presses it, the shoulders zoom the map as the wheel, A held drags an inventory item, Menu opens the menu and A presses a menu item; B and Menu close screens": async () => {
     needsGame();
     // A New Game's level after the touch test's quit to the title menu.
     if ((await state()).phase === "menu") await enterLevel();
@@ -1922,20 +1924,37 @@ export const tests = {
       const p = stopped.level.player;
       const moved = Math.hypot(p.position[0] - start.position[0], p.position[2] - start.position[2]);
       assert(moved > 0.1, `the gamepad moved ${moved.toFixed(2)} m`);
-      // The d-pad up switches the torch on and off (our design).
+      // B (east, 1) toggles crouch in the level without opening the menu (#1287).
+      await tap(1);
+      let s = await until((s) => s.level.player.crouch && s.level.player.crouch_toggled, "B to crouch in the level");
+      assert(!s.menu, "B did not open the menu");
+      await tap(1);
+      await until((s) => !s.level.player.crouch_toggled && !s.level.player.crouch, "B to stand up again");
+      // R3 (11) switches the torch on and off; LB + R3 (4 + 11) is night
+      // vision only and leaves the torch alone (#1287).
       for (const on of [true, false]) {
-        hold(12, true);
-        await until((s) => s.level.torch.on === on, `the d-pad up to switch the torch ${on ? "on" : "off"}`);
-        hold(12, false);
+        hold(11, true);
+        await until((s) => s.level.torch.on === on, `R3 to switch the torch ${on ? "on" : "off"}`);
+        hold(11, false);
         await sleep(100);
       }
-      // The PDA (our design): d-pad left opens it as P does; in it the left
-      // stick moves the cursor, south presses, east closes it as Escape
-      // does.
+      hold(4, true);
+      await sleep(80);
+      await tap(11);
+      hold(4, false);
+      await sleep(100);
+      assertEqual((await state()).level.torch.on, false, "LB + R3 left the torch off");
+      // The PDA (#1287): View (8) opens and closes it as P does; in it the
+      // left stick moves the cursor, south presses, east and Menu close it
+      // as Escape does.
       pointer("pointermove", client(512, 384));
-      await tap(14);
-      let s = await until((s) => s.pda, "the d-pad left to open the PDA");
+      await tap(8);
+      s = await until((s) => s.pda, "View to open the PDA");
       assertEqual(s.pda.tab, 0, "the tasks tab");
+      await tap(8);
+      s = await until((s) => s.phase === "level" && !s.pda, "View to close the PDA");
+      await tap(8);
+      s = await until((s) => s.pda, "View to open the PDA again");
       await stickTo((s) => s.pda.cursor, centreOf(s.pda.tabs[6]), "the last caption");
       await tap(0);
       s = await until((s) => s.pda?.tab === 6, "A to switch to the last tab");
@@ -1948,7 +1967,7 @@ export const tests = {
       s = await until((s) => s.phase === "level" && !s.pda, "B to close it");
       assert(!s.menu, "B opened the menu");
       // The map (our design, #743): over it the right shoulder zooms in at
-      // the cursor, the left out, as the wheel.
+      // the cursor, the left out, as the wheel; Menu (9) closes it.
       key("KeyM");
       s = await until((s) => s.pda?.map?.shown && !s.pda.map.moving, "M to open the map", 15000);
       const [mx, my, mw, mh] = s.pda.map.main;
@@ -1958,8 +1977,9 @@ export const tests = {
       s = await until((s) => s.pda.map.zoom < zoom - 1e-3, "the left shoulder to zoom out");
       await tap(5);
       s = await until((s) => Math.abs(s.pda.map.zoom - zoom) < 1e-3, "the right shoulder to zoom in");
-      await tap(1);
-      s = await until((s) => s.phase === "level" && !s.pda, "B to close the map");
+      await tap(9);
+      s = await until((s) => s.phase === "level" && !s.pda, "Menu to close the map");
+      assert(!s.menu, "Menu closed the map without opening the pause menu");
       // The inventory: north opens it; A held over the worn outfit drags it
       // to the backpack, and back.
       await tap(3);
@@ -1987,10 +2007,10 @@ export const tests = {
       await tap(1);
       s = await until((s) => s.phase === "level" && !s.inventory, "B to close the inventory");
       assert(!s.menu, "B opened the menu");
-      // B in the level opens the menu; the stick moves the cursor to the
-      // return item and A presses it.
-      await tap(1);
-      s = await until((s) => inGame(s) && !inGame(s).moving, "B to open the menu");
+      // Menu (9) in the level opens the menu; the stick moves the cursor to
+      // the return item and A presses it.
+      await tap(9);
+      s = await until((s) => inGame(s) && !inGame(s).moving, "Menu to open the menu");
       const back = inGame(s).items.findIndex((i) => i.name === "btn_ret");
       assert(back >= 0, `the return item: ${inGame(s).items.map((i) => i.name)}`);
       await stickTo((s) => inGame(s).cursor, centreOfRow(back), "the return item");

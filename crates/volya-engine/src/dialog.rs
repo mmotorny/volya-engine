@@ -9,7 +9,7 @@
 //! them through the standard touch controls' stick and cursor buttons
 //! (#856, [`crate::core::input`]) or directly (#807), a gamepad as a mouse (#835, [`Input::set_pad_cursor`]): its left stick
 //! moves the cursor, south (A / cross) is the left button; east (B /
-//! circle) is the key bound to `quit`.
+//! circle) and Menu are the key bound to `quit`.
 
 use std::io;
 
@@ -90,7 +90,7 @@ pub fn events_from(data: &GameData, input: &Input, pad: bool) -> Vec<Ev> {
     out.extend(input.text().iter().map(|&c| Ev::Text(c)));
     if pad {
         for &(b, pressed) in input.pad_changes() {
-            if b == GamepadButton::East {
+            if matches!(b, GamepadButton::East | GamepadButton::Menu) {
                 out.push(Ev::Quit { pressed });
             }
         }

@@ -222,7 +222,7 @@ impl OnScreenKeyboard {
             GamepadButton::DpadDown => self.row(1),
             GamepadButton::South => return self.activate(),
             GamepadButton::West => return Some(Press::Backspace),
-            GamepadButton::East => return Some(Press::Done),
+            GamepadButton::East | GamepadButton::Menu => return Some(Press::Done),
             _ => {}
         }
         None
@@ -462,9 +462,10 @@ mod tests {
         assert_eq!(k.press(GamepadButton::South), Some(Press::Backspace));
         k.press(GamepadButton::DpadRight);
         assert_eq!(k.press(GamepadButton::South), Some(Press::Done));
-        // West and east are Backspace and Done anywhere.
+        // West is Backspace, east and Menu are Done anywhere.
         assert_eq!(k.press(GamepadButton::West), Some(Press::Backspace));
         assert_eq!(k.press(GamepadButton::East), Some(Press::Done));
+        assert_eq!(k.press(GamepadButton::Menu), Some(Press::Done));
     }
 
     #[test]

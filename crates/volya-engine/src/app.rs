@@ -2356,12 +2356,9 @@ impl App {
                     // reaches the character's controls (1.2 item 4, 3.1
                     // item 5, 3.3, 3.5).
                     let keys = talk_keys(data, level.controls());
-                    let pad_use = (input.pad_changes())
-                        .contains(&(crate::core::input::GamepadButton::DpadRight, true));
-                    let use_pressed = pad_use
-                        || (input.device_changes().iter()).any(|&(c, pressed)| {
-                            pressed && matches!(c, Control::Key(k) if keys.use_keys.contains(&k))
-                        });
+                    let use_pressed = (input.device_changes().iter()).any(|&(c, pressed)| {
+                        pressed && matches!(c, Control::Key(k) if keys.use_keys.contains(&k))
+                    });
                     let paused = self.pause.is_on();
                     let asked = screen.input(data, input, &keys, use_pressed, paused, now);
                     let scripts = self.scripts.as_mut().map(GameScripts::scripts);
@@ -3739,14 +3736,19 @@ mod tests {
             }
         );
         assert_eq!(intro.state(&data, 16).unwrap().items, 1);
-        // Escape (a gamepad's east button too) or a touch: one press ends
-        // the only item, its sounds stop and game time runs again.
-        let mut input = Input::new();
-        input.handle(Event::GamepadButton {
-            button: crate::core::input::GamepadButton::East,
-            pressed: true,
-        });
-        assert_eq!(quit_presses(&data, &input), 1);
+        // Escape (a gamepad's east or Menu button too) or a touch: one press
+        // ends the only item, its sounds stop and game time runs again.
+        for button in [
+            crate::core::input::GamepadButton::East,
+            crate::core::input::GamepadButton::Menu,
+        ] {
+            let mut input = Input::new();
+            input.handle(Event::GamepadButton {
+                button,
+                pressed: true,
+            });
+            assert_eq!(quit_presses(&data, &input), 1, "{button:?}");
+        }
         assert!(!intro.frame(&data, 32, Some(1), 1, &mut audio).unwrap());
         assert!(intro.player.is_none());
         assert!(audio.playing.is_empty());
@@ -4301,8 +4303,12 @@ mod tests {
         frame(&mut app, &mut input);
         assert!(!app.pda_open(), "and closes it");
         for (button, open) in [
-            (crate::core::input::GamepadButton::DpadLeft, true),
+            (crate::core::input::GamepadButton::View, true),
+            (crate::core::input::GamepadButton::View, false),
+            (crate::core::input::GamepadButton::View, true),
             (crate::core::input::GamepadButton::East, false),
+            (crate::core::input::GamepadButton::View, true),
+            (crate::core::input::GamepadButton::Menu, false),
         ] {
             for pressed in [true, false] {
                 input.handle(Event::GamepadButton { button, pressed });
@@ -4312,7 +4318,7 @@ mod tests {
         }
         assert!(
             matches!(app.phase, Some(Phase::Level { menu: None, .. })),
-            "east closed the PDA only"
+            "east and Menu closed the PDA only"
         );
     }
 
@@ -4939,10 +4945,10 @@ mod tests {
                 t += 16.0;
             };
             if gamepad {
-                // A gamepad's east button.
+                // A gamepad's Menu button.
                 for pressed in [true, false] {
                     input.handle(Event::GamepadButton {
-                        button: crate::core::input::GamepadButton::East,
+                        button: crate::core::input::GamepadButton::Menu,
                         pressed,
                     });
                 }

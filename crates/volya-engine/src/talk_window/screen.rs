@@ -17,9 +17,8 @@
 //! and the gamepad are our design, as for the PDA ([`crate::pda_window`]):
 //! the standard touch controls' stick and Click, or the gamepad's left
 //! stick and south, move the cursor and click (#856, #835); the touch
-//! controls' Menu and the gamepad's east are the key bound to `quit`, and
-//! the gamepad's d-pad right, its `use` in the level, the key bound to
-//! `use`. So each choice of section 9 has both paths.
+//! controls' Menu and the gamepad's east and Menu are the key bound to
+//! `quit` (#1287). So each choice of section 9 has both paths.
 //!
 //! **What waits for other systems**: the trade window and what a switch to
 //! trade does (DG-10, #908): the trade button's message is reported and
@@ -231,9 +230,8 @@ impl TalkScreen {
     }
 
     /// One frame's input while the screen is open (3): `paused` the game's
-    /// pause, `use_pressed` a press of the key bound to `use` (or the
-    /// gamepad's d-pad right), `now` the engine clock for the arrows'
-    /// repeat.
+    /// pause, `use_pressed` a press of the key bound to `use`, `now` the
+    /// engine clock for the arrows' repeat.
     pub fn input(
         &mut self,
         data: &GameData,

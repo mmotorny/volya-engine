@@ -409,14 +409,14 @@ fn quit_closes_it_even_while_paused() {
     r.key(Key::Escape);
     assert!(r.frame(0).closed);
     assert_eq!(r.window.active_tab(), Some(0));
-    let mut r = Run::open();
-    for pressed in [true, false] {
-        r.input.handle(Event::GamepadButton {
-            button: GamepadButton::East,
-            pressed,
-        });
+    for button in [GamepadButton::East, GamepadButton::Menu] {
+        let mut r = Run::open();
+        r.paused = true;
+        for pressed in [true, false] {
+            r.input.handle(Event::GamepadButton { button, pressed });
+        }
+        assert!(r.frame(0).closed, "{button:?}");
     }
-    assert!(r.frame(0).closed);
 }
 
 /// 5 item 3: the character's death closes it.
@@ -428,15 +428,26 @@ fn death_closes_it() {
     assert_eq!(r.window.take_portions(), ["ui_pda_hide"]);
 }
 
-/// The touch PDA button acts as the key bound to `active_jobs` (our
-/// design): over the open window it switches to tab 0 and closes it.
+/// The touch PDA button and the gamepad's View button act as the key bound
+/// to `active_jobs` (our design): over the open window they switch to tab 0
+/// and close it.
 #[test]
-fn the_touch_button_acts_as_active_jobs() {
+fn the_touch_and_view_buttons_act_as_active_jobs() {
     let mut r = Run::open();
     r.window.switch_to(4);
     for pressed in [true, false] {
         r.input.handle(Event::TouchButton {
             button: TouchButton::Pda,
+            pressed,
+        });
+    }
+    assert!(r.frame(0).closed);
+    assert_eq!(r.window.active_tab(), Some(0));
+    let mut r = Run::open();
+    r.window.switch_to(4);
+    for pressed in [true, false] {
+        r.input.handle(Event::GamepadButton {
+            button: GamepadButton::View,
             pressed,
         });
     }

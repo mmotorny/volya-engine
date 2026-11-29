@@ -563,6 +563,30 @@ export const tests = {
     }
   },
 
+  "standard gamepad View, Menu, L3 and R3 buttons reach the engine": async () => {
+    const pad = { index: 0, mapping: "standard", axes: [0, 0, 0, 0], buttons: Array.from({ length: 17 }, () => ({ pressed: false, value: 0 })) };
+    const getGamepads = navigator.getGamepads;
+    navigator.getGamepads = () => [pad];
+    try {
+      for (const [index, expected] of [
+        [8, "view"],
+        [9, "escape"],
+        [10, "left_stick"],
+        [11, "right_stick"],
+      ]) {
+        const before = await state();
+        pad.buttons[index].pressed = true;
+        for (let i = 0; i < 50 && !(await state()).held.includes(expected); i++) await sleep(20);
+        assert((await state()).held.includes(expected), `button ${index} held as ${expected}`);
+        pad.buttons[index].pressed = false;
+        for (let i = 0; i < 50 && (await state()).held.includes(expected); i++) await sleep(20);
+        assertEqual(summary((await since(before)).actions), [`press ${expected}`, `release ${expected}`], `button ${index}`);
+      }
+    } finally {
+      navigator.getGamepads = getGamepads;
+    }
+  },
+
   "a gamepad button held through blur or pointer-lock loss is not pressed again": async () => {
     const pad = { index: 0, mapping: "standard", axes: [0, 0, 0, 0], buttons: Array.from({ length: 17 }, () => ({ pressed: false, value: 0 })) };
     const getGamepads = navigator.getGamepads;

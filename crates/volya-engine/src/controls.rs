@@ -1257,8 +1257,8 @@ impl Controls {
     /// The PDA tab asked for this frame, with no window open
     /// (pda-window.md 4.1): a press of a keyboard key bound to
     /// `active_jobs` (tab 0), `map` (1) or `contacts` (3), or, as
-    /// `active_jobs`, the touch PDA button or a gamepad's d-pad left (our
-    /// design). The first in that order when several are pressed.
+    /// `active_jobs`, the touch PDA button or a gamepad's View button
+    /// (#1287). The first in that order when several are pressed.
     pub fn pda_pressed(&self, input: &Input) -> Option<usize> {
         let actions = [
             MoveAction::ActiveJobs,
@@ -1288,52 +1288,50 @@ impl Controls {
                 }
             )
         });
-        let pad = input
-            .pad_changes()
-            .contains(&(GamepadButton::DpadLeft, true));
+        let pad = input.pad_changes().contains(&(GamepadButton::View, true));
         key.or((touch || pad).then_some(crate::pda_window::ACTION_TABS[0]))
     }
 
     /// Whether the player pressed `torch` this frame (torch.md 8): a key
-    /// bound to it, a gamepad's d-pad up or the touch Torch button (our
-    /// design); while a screen takes the mouse, only keys it does not use.
+    /// bound to it, a gamepad's right stick click without the left shoulder
+    /// held (#1287) or the touch Torch button; while a screen takes the
+    /// mouse, only keys it does not use.
     pub fn torch_pressed(&self, input: &Input) -> bool {
-        self.command_pressed(
-            input,
-            MoveAction::Torch,
-            GamepadButton::DpadUp,
-            TouchButton::Torch,
-        )
+        let pad = !input.pad_held(GamepadButton::LeftShoulder)
+            && input
+                .pad_changes()
+                .contains(&(GamepadButton::RightStick, true));
+        self.command_pressed(input, MoveAction::Torch, pad, TouchButton::Torch)
     }
 
     /// Whether the player pressed `night_vision` this frame (torch.md
-    /// 15.3): a key bound to it, a gamepad's d-pad down or the touch Night
-    /// vision button (our design).
+    /// 15.3): a key bound to it, a gamepad's left shoulder + right stick
+    /// click (#1287) or the touch Night vision button.
     pub fn night_vision_pressed(&self, input: &Input) -> bool {
+        let pad = input.pad_held(GamepadButton::LeftShoulder)
+            && input
+                .pad_changes()
+                .contains(&(GamepadButton::RightStick, true));
         self.command_pressed(
             input,
             MoveAction::NightVision,
-            GamepadButton::DpadDown,
+            pad,
             TouchButton::NightVision,
         )
     }
 
     /// Whether the player pressed `use` this frame: a key bound to it, a
-    /// gamepad's d-pad right or the touch Use button (our design, #874).
+    /// gamepad's west button (#1287) or the touch Use button (#874).
     pub fn use_pressed(&self, input: &Input) -> bool {
-        self.command_pressed(
-            input,
-            MoveAction::Use,
-            GamepadButton::DpadRight,
-            TouchButton::Use,
-        )
+        let pad = input.pad_changes().contains(&(GamepadButton::West, true));
+        self.command_pressed(input, MoveAction::Use, pad, TouchButton::Use)
     }
 
     fn command_pressed(
         &self,
         input: &Input,
         action: MoveAction,
-        pad: GamepadButton,
+        pad: bool,
         touch: TouchButton,
     ) -> bool {
         let only = self.keys_only.as_ref();
@@ -1345,13 +1343,13 @@ impl Controls {
         let touched = input.actions().iter().any(
             |a| matches!(a, Action::Press { control, .. } if *control == Control::Touch(touch)),
         );
-        key || (only.is_none() && (input.pad_changes().contains(&(pad, true)) || touched))
+        key || (only.is_none() && (pad || touched))
     }
 }
 
 impl Controls {
     /// This frame's request from `input`, and whether the player asked for
-    /// the menu with a gamepad's east button or the touch Menu button (the
+    /// the menu with a gamepad's Menu button or the touch Menu button (the
     /// keyboard's key bound to `quit` is the app's: it opens the menu
     /// whatever has the keyboard, save-load-screens.md section 2). `player`
     /// is the player after the previous frame (its sprint request for the
@@ -1404,7 +1402,7 @@ impl Controls {
             crouch: held(MoveAction::Crouch),
             crouch_released: changed(MoveAction::Crouch, false),
             crouch_toggle: changed(MoveAction::CrouchToggle, true)
-                || pad(GamepadButton::West, true)
+                || pad(GamepadButton::East, true)
                 || touch(TouchButton::Crouch, true),
             sprint_toggle: changed(MoveAction::SprintToggle, true)
                 || pad(GamepadButton::LeftStick, true),
@@ -1581,7 +1579,7 @@ impl Controls {
                 r.accel |= self.settings.always_run == walk;
             }
         }
-        let back = pad(GamepadButton::East, true) || touch(TouchButton::Menu, true);
+        let back = pad(GamepadButton::Menu, true) || touch(TouchButton::Menu, true);
         (r, back)
     }
 }
@@ -1677,7 +1675,14 @@ bind sprint_toggle kX\nbind wpn_fire mouse1\nbind quit kESCAPE\n";
             button: GamepadButton::East,
             pressed: true,
         });
-        assert!(req(&mut c, &i).1, "a gamepad's east button");
+        let (r, back) = req(&mut c, &i);
+        assert!(r.crouch_toggle && !back, "east crouches in a level");
+        i.end_frame();
+        i.handle(Event::GamepadButton {
+            button: GamepadButton::Menu,
+            pressed: true,
+        });
+        assert!(req(&mut c, &i).1, "a gamepad's Menu button");
         // A gamepad's d-pad acts as the arrow keys in the menu, not as the
         // look keys here.
         let mut i = Input::new();
@@ -1714,16 +1719,16 @@ bind sprint_toggle kX\nbind wpn_fire mouse1\nbind quit kESCAPE\n";
             value: 0.5,
         });
         i.handle(Event::GamepadButton {
-            button: GamepadButton::West,
+            button: GamepadButton::East,
             pressed: true,
         });
         i.handle(Event::GamepadButton {
             button: GamepadButton::South,
             pressed: true,
         });
-        let (r, _) = req(&mut c, &i);
+        let (r, back) = req(&mut c, &i);
         // Walking with g_always_run on is `accel` held.
-        assert!(r.forward && r.accel && r.crouch_toggle && r.jump_pressed);
+        assert!(r.forward && r.accel && r.crouch_toggle && r.jump_pressed && !back);
         assert_eq!(r.turn, [0.5, 0.0]);
         // Released, the stick keeps walking: crouching now is the low
         // crouch, held without the stick.
@@ -1742,10 +1747,10 @@ bind sprint_toggle kX\nbind wpn_fire mouse1\nbind quit kESCAPE\n";
             assert!(!req(&mut c, &i).0.accel, "running at {value}");
         }
         i.handle(Event::GamepadButton {
-            button: GamepadButton::East,
+            button: GamepadButton::Menu,
             pressed: true,
         });
-        assert!(req(&mut c, &i).1, "east goes back");
+        assert!(req(&mut c, &i).1, "Menu goes back");
     }
 
     #[test]
@@ -1802,7 +1807,7 @@ bind sprint_toggle kX\nbind wpn_fire mouse1\nbind quit kESCAPE\n";
             value: -1.0,
         });
         i.handle(Event::GamepadButton {
-            button: GamepadButton::West,
+            button: GamepadButton::East,
             pressed: true,
         });
         assert!(req(&mut c, &i).0.crouch_toggle);
@@ -1819,7 +1824,7 @@ bind sprint_toggle kX\nbind wpn_fire mouse1\nbind quit kESCAPE\n";
         });
         let (r, _) = req(&mut c, &i);
         assert!(r.forward && !r.accel, "the same push: still running");
-        assert!(!r.crouch_toggle && !i.pad_held(GamepadButton::West));
+        assert!(!r.crouch_toggle && !i.pad_held(GamepadButton::East));
         assert_eq!(c.walk[0], Some(false));
     }
 
@@ -3389,20 +3394,44 @@ bind sprint_toggle kX\nbind wpn_fire mouse1\nbind quit kESCAPE\n";
         key(&mut i, Key::N, true);
         assert!(c.night_vision_pressed(&i) && !c.torch_pressed(&i));
         i.end_frame();
-        for (button, torch) in [
-            (GamepadButton::DpadUp, true),
-            (GamepadButton::DpadDown, false),
-        ] {
+        // R3 alone switches the torch; LB + R3 switches night vision only;
+        // the d-pad does neither (#1287).
+        for button in [GamepadButton::DpadUp, GamepadButton::DpadDown] {
             i.handle(Event::GamepadButton {
                 button,
                 pressed: true,
             });
-            assert_eq!(
-                (c.torch_pressed(&i), c.night_vision_pressed(&i)),
-                (torch, !torch)
-            );
+            assert!(!c.torch_pressed(&i) && !c.night_vision_pressed(&i));
             i.end_frame();
         }
+        i.handle(Event::GamepadButton {
+            button: GamepadButton::RightStick,
+            pressed: true,
+        });
+        assert!(c.torch_pressed(&i) && !c.night_vision_pressed(&i));
+        i.handle(Event::GamepadButton {
+            button: GamepadButton::RightStick,
+            pressed: false,
+        });
+        i.end_frame();
+        i.handle(Event::GamepadButton {
+            button: GamepadButton::LeftShoulder,
+            pressed: true,
+        });
+        i.handle(Event::GamepadButton {
+            button: GamepadButton::RightStick,
+            pressed: true,
+        });
+        assert!(!c.torch_pressed(&i) && c.night_vision_pressed(&i));
+        i.handle(Event::GamepadButton {
+            button: GamepadButton::RightStick,
+            pressed: false,
+        });
+        i.handle(Event::GamepadButton {
+            button: GamepadButton::LeftShoulder,
+            pressed: false,
+        });
+        i.end_frame();
         // Under a screen that takes the mouse: its unused keys only.
         c.keys_only = Some(vec![Control::Key(Key::N)]);
         key(&mut i, Key::L, false);
@@ -3410,21 +3439,17 @@ bind sprint_toggle kX\nbind wpn_fire mouse1\nbind quit kESCAPE\n";
         key(&mut i, Key::N, false);
         key(&mut i, Key::N, true);
         i.handle(Event::GamepadButton {
-            button: GamepadButton::DpadUp,
-            pressed: false,
-        });
-        i.handle(Event::GamepadButton {
-            button: GamepadButton::DpadUp,
+            button: GamepadButton::RightStick,
             pressed: true,
         });
         assert!(c.torch_pressed(&i) && !c.night_vision_pressed(&i));
         i.end_frame();
         i.handle(Event::GamepadButton {
-            button: GamepadButton::DpadUp,
+            button: GamepadButton::RightStick,
             pressed: false,
         });
         i.handle(Event::GamepadButton {
-            button: GamepadButton::DpadUp,
+            button: GamepadButton::RightStick,
             pressed: true,
         });
         assert!(!c.torch_pressed(&i));
@@ -3453,7 +3478,7 @@ bind sprint_toggle kX\nbind wpn_fire mouse1\nbind quit kESCAPE\n";
         assert!(!c.torch_pressed(&i) && !c.night_vision_pressed(&i));
     }
 
-    /// `use` (#874): its key, the gamepad's d-pad right, the touch Use.
+    /// `use` (#874, #1287): its key, the gamepad's west, the touch Use.
     #[test]
     fn use_by_key_gamepad_and_touch() {
         let mut c = controls();
@@ -3465,6 +3490,12 @@ bind sprint_toggle kX\nbind wpn_fire mouse1\nbind quit kESCAPE\n";
         assert!(!c.use_pressed(&i), "held, not pressed");
         i.handle(Event::GamepadButton {
             button: GamepadButton::DpadRight,
+            pressed: true,
+        });
+        assert!(!c.use_pressed(&i));
+        i.end_frame();
+        i.handle(Event::GamepadButton {
+            button: GamepadButton::West,
             pressed: true,
         });
         assert!(c.use_pressed(&i));

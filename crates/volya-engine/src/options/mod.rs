@@ -949,7 +949,7 @@ impl OptionsScreen {
             }
         }
         for &(b, pressed) in input.pad_changes() {
-            if (b, pressed) == (GamepadButton::East, true) {
+            if pressed && matches!(b, GamepadButton::East | GamepadButton::Menu) {
                 events.push(Ev::PadEscape);
             }
         }
