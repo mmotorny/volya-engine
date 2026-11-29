@@ -128,6 +128,6 @@ test_suite(
         "//build:spdx",
         "//tools/xtask:areas",
         "//platforms/web:notices",
-    ] + [p + ":checks" for p in PACKAGES],
+    ] + [p + ":lints" for p in PACKAGES],
     visibility = ["//build:__pkg__"],
 )

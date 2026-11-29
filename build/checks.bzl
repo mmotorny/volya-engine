@@ -15,7 +15,7 @@ _RUST_KINDS = ["rust_binary", "rust_library", "rust_shared_library", "rust_test"
 CHECK = ["check", "manual"]
 
 def volya_checks(wasm = True):
-    """`fmt`, `clippy`, `clippy_wasm`, `all_files` and the suites `checks`,
+    """`fmt`, `clippy`, `clippy_wasm`, `all_files` and the suites `lints`,
     `default_tests` and `all_tests`.
 
     Args:
@@ -26,7 +26,7 @@ def volya_checks(wasm = True):
         for r in native.existing_rules().values()
         if r["kind"] in _RUST_KINDS
     ]
-    checks = []
+    lints = []
     if targets:
         rustfmt_test(
             name = "fmt",
@@ -38,7 +38,7 @@ def volya_checks(wasm = True):
             targets = targets,
             tags = CHECK,
         )
-        checks += [":fmt", ":clippy"]
+        lints += [":fmt", ":clippy"]
         if wasm:
             rust_clippy_test(
                 name = "clippy_wasm",
@@ -46,7 +46,7 @@ def volya_checks(wasm = True):
                 targets = targets,
                 tags = CHECK,
             )
-            checks.append(":clippy_wasm")
+            lints.append(":clippy_wasm")
     # What `bazel test //...` runs in the package, named explicitly: its tests
     # and test suites not tagged `manual` (genquery takes no wildcards).
     default = [
@@ -71,9 +71,9 @@ def volya_checks(wasm = True):
     # Tagged `check`: an empty `tests` would mean every non-manual test of
     # the package, the tag keeps it to static checks.
     native.test_suite(
-        name = "checks",
+        name = "lints",
         tags = CHECK,
-        tests = checks,
+        tests = lints,
         visibility = ["//:__pkg__"],
     )
     # Manual, as every suite here: `bazel test //...` would run every test a

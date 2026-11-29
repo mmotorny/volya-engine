@@ -92,7 +92,7 @@ Every manual test (`bazel query 'attr(tags, manual, tests(//...))'`) has exactly
 
 ## Static checks
 
-Tests in `//:premerge` (a `test_suite`), cached like any test. Every package's `BUILD.bazel` ends with `volya_checks()` (`build/checks.bzl`), which makes its `fmt`, `clippy`, `clippy_wasm` and `all_files` from the Rust targets it declares, and the root's `PACKAGES` lists every package: a new package adds both. Only static checks: nothing that builds the engine or runs a browser (those run in `//...` and by name). Each is tagged `check` and `manual` (`CHECK`, Test sets); a package's suite takes only tests so tagged (an empty `test_suite` would take every non-manual test of the package), and `//build:checks_static` fails on any test of `//:premerge` without the tag (a `genquery` of them).
+Tests in `//:premerge` (a `test_suite`), cached like any test. Every package's `BUILD.bazel` ends with `volya_checks()` (`build/checks.bzl`), which makes its `fmt`, `clippy`, `clippy_wasm` and `all_files` from the Rust targets it declares, and the root's `PACKAGES` lists every package: a new package adds both. Only static checks: nothing that builds the engine or runs a browser (those run in `//...` and by name). Each is tagged `check` and `manual` (`CHECK`, Test sets); a package's suite `:lints` (its `fmt`, `clippy` and `clippy_wasm`) takes only tests so tagged (an empty `test_suite` would take every non-manual test of the package), and `//build:checks_static` fails on any test of `//:premerge` without the tag (a `genquery` of them).
 
 | Check | Target |
 |---|---|
