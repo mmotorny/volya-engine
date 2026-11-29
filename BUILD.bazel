@@ -34,7 +34,6 @@ PACKAGES = [
     "//tools/gc",
     "//tools/gog-extract",
     "//tools/measure",
-    "//tools/nightly",
     "//tools/parity",
     "//tools/premerge",
     "//tools/sim",
@@ -47,6 +46,23 @@ PACKAGES = [
     "//tools/wait-memory",
     "//tools/wincapture",
 ]
+
+# The nightly tier (docs/architecture/build.md, Test tiers): `bazel test
+# //:nightly`. Manual, as every suite: one `//...` matches runs the manual
+# tests it names.
+test_suite(
+    name = "nightly",
+    tags = ["manual"],
+    tests = [
+        "//crates/volya-engine:gamedata",
+        "//crates/volya-engine-core:gamedata",
+        "//crates/volya-engine-formats:gamedata",
+        "//crates/volya-engine-installer:gamedata",
+        "//crates/volya-engine-script:gamedata",
+        "//tests/browser:chrome",
+        "//tests/browser:iphone",
+    ],
+)
 
 # The source tree, for the checks that read it (//build:spdx, :licenses).
 filegroup(

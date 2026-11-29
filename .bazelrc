@@ -21,15 +21,10 @@ build --local_resources=browser=1
 
 test --test_output=errors
 
-# Test tiers by tag (docs/architecture/build.md, Tier mechanism): `bazel test
-# //...` runs the fast tier, building only what its tests need; a config
-# replaces the filter with its tier's.
-test --test_tag_filters=-premerge,-nightly,-oneoff --build_tests_only
-test:premerge --test_tag_filters=premerge
-test:nightly --test_tag_filters=nightly,-measure
-# Measurements, as Cargo's --release (the release profile without LTO).
-test:measure --compilation_mode=opt --test_tag_filters=measure
-test:oneoff --test_tag_filters=oneoff
+# Test tiers (docs/architecture/build.md, Test tiers): `bazel test //...`
+# runs the fast tier, every test not `manual`, building only what its tests
+# need.
+test --build_tests_only
 
 # The premerge tier's checks (`bazel run //tools/premerge`): rules_rust's
 # rustfmt and clippy aspects over every Rust target built, building their

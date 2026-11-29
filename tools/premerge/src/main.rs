@@ -9,32 +9,33 @@ use std::time::Instant;
 
 use volya_engine_common::{Result, cmd, output, run, step};
 
-/// An invocation of the premerge tier: Bazel's command, the config and the
-/// target patterns.
+/// An invocation of the premerge tier: Bazel's command, the config (if any)
+/// and the target patterns.
 struct Run {
     command: &'static str,
-    config: &'static str,
+    config: Option<&'static str>,
     patterns: &'static [&'static str],
 }
 
 /// The premerge tier's invocations, in turn: rustfmt and clippy over every
-/// Rust target, the premerge tests (SPDX, licences), then clippy for wasm32
+/// Rust target, the premerge tests (SPDX, licences: `manual`, named here),
+/// then clippy for wasm32
 /// over the packages that build there (last: a platform change discards
 /// Bazel's analysis cache).
 const RUNS: &[Run] = &[
     Run {
         command: "build",
-        config: "--config=premerge",
+        config: Some("--config=premerge"),
         patterns: &["//..."],
     },
     Run {
         command: "test",
-        config: "--config=premerge",
-        patterns: &["//..."],
+        config: None,
+        patterns: &["//build:spdx", "//build:licenses"],
     },
     Run {
         command: "build",
-        config: "--config=premerge-wasm",
+        config: Some("--config=premerge-wasm"),
         patterns: &["//crates/...", "//platforms/web/..."],
     },
 ];
@@ -44,7 +45,7 @@ Usage: bazel run //tools/premerge -- [BAZEL_ARG...]
 
 Once memory pressure is normal, run the premerge tier, each with BAZEL_ARGs
 after: bazel build --config=premerge //... (rustfmt, clippy), bazel test
---config=premerge //... (SPDX headers, licences), then bazel build
+//build:spdx //build:licenses (SPDX headers, licences), then bazel build
 --config=premerge-wasm //crates/... //platforms/web/... (clippy for wasm32).
 The builds also name the Rust targets tagged manual under their patterns
 (the build scripts' binaries), which patterns skip.";
@@ -60,14 +61,20 @@ fn premerge(bazel_args: &[&str]) -> Result {
     let start = Instant::now();
     let mut failed = Vec::new();
     for r in RUNS {
-        let line = format!("bazel {} {} {}", r.command, r.config, r.patterns.join(" "));
+        let words: Vec<&str> = [r.command]
+            .into_iter()
+            .chain(r.config)
+            .chain(r.patterns.iter().copied())
+            .collect();
+        let line = format!("bazel {}", words.join(" "));
         step(&line);
         let manual = if r.command == "build" {
             manual_rust_targets(r.patterns)?
         } else {
             Vec::new()
         };
-        let mut args = vec![r.command, "--keep_going", r.config];
+        let mut args = vec![r.command, "--keep_going"];
+        args.extend(r.config);
         args.extend_from_slice(bazel_args);
         args.push("--");
         args.extend_from_slice(r.patterns);

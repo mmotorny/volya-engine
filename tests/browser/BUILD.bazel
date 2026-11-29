@@ -5,9 +5,9 @@ load("//build:browser.bzl", "browser_suite", "suite_group")
 
 # The browser suites (docs/architecture/build.md, Browser suites; the list
 # is tools/common/src/e2e.rs's SUITES): `bazel test
-# --config=nightly //tests/browser:<suite>_<target>`, or a group. Every
-# suite is in the nightly tier but the one-off d3d9probes (browser_suite):
-# none runs in `bazel test //...`.
+# //tests/browser:<suite>_<target>`, or a group. Every suite is `manual`,
+# out of `bazel test //...`; the groups `:chrome` and `:iphone` are the
+# nightly tier's (//:nightly), and d3d9probes, in no group, is one-off.
 
 # Measurements and the iOS Simulator: alone on the machine.
 ALONE = ["exclusive"]
@@ -72,7 +72,6 @@ browser_suite(
 # hardware (Chrome only, docs/testing.md): an investigation, one-off.
 browser_suite(
     gamedata = False,
-    oneoff = True,
     references = "//tests/d3d9probes:references",
     suite = "d3d9probes",
     target = "chrome",
@@ -105,14 +104,13 @@ browser_suite(
     ]
 ]
 
-# Groups: every suite on a target, the game suites on Chrome: `bazel test
-# --config=nightly //tests/browser:chrome`.
+# Groups (manual, suite_group): every suite on a target but the one-off
+# d3d9probes, the game suites on Chrome: `bazel test //tests/browser:chrome`.
 suite_group(
     name = "chrome",
     tests = [
         ":audio_chrome",
         ":audio_fidelity_chrome",
-        ":d3d9probes_chrome",
         ":draw_calls_chrome",
         ":fidelity_chrome",
         ":game_input_chrome",

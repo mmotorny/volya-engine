@@ -26,12 +26,15 @@ config_setting(
 
 exports_files(["wasm_llvm.BUILD.bazel"])
 
+# The premerge tier's tests, `manual` and named by //tools/premerge
+# (docs/architecture/build.md, Test tiers).
+
 # Every source file carries SPDX headers.
 rust_test(
     name = "spdx",
     srcs = ["spdx_test.rs"],
     data = ["//:all_files"],
-    tags = ["premerge"],
+    tags = ["manual"],
 )
 
 # Dependencies are permissively licensed (cargo-deny, installed on the
@@ -53,8 +56,8 @@ rust_test(
         "WORKSPACE_MANIFEST": "$(rootpath //:Cargo.toml)",
     },
     tags = [
+        "manual",
         "no-sandbox",
-        "premerge",
         "requires-network",
     ],
 )

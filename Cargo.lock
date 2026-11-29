@@ -1007,13 +1007,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "volya-engine-nightly"
-version = "0.1.0"
-dependencies = [
- "volya-engine-common",
-]
-
-[[package]]
 name = "volya-engine-parity"
 version = "0.1.0"
 dependencies = [

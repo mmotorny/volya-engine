@@ -42,7 +42,7 @@ volya_integration_tests(
     common_tags = ["gamedata"],
     crate = ":volya-engine",
     # Measurements and walks over the whole game (docs/testing.md), by name:
-    # `bazel test --config=measure //crates/volya-engine:transcode`.
+    # `bazel test -c opt //crates/volya-engine:transcode`.
     measure = [
         "level_memory",
         "loading_memory",

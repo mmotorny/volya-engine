@@ -59,7 +59,6 @@ crate.from_cargo(
         "//tools/gc:Cargo.toml",
         "//tools/gog-extract:Cargo.toml",
         "//tools/measure:Cargo.toml",
-        "//tools/nightly:Cargo.toml",
         "//tools/parity:Cargo.toml",
         "//tools/premerge:Cargo.toml",
         "//tools/sim:Cargo.toml",

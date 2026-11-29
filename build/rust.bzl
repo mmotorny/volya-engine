@@ -73,16 +73,20 @@ def volya_binary(name, srcs, crate_root = None, deps = [], rustc_flags = [], **k
 def volya_integration_tests(crate, deps = [], rustc_flags = [], compile_data = [], measure = [], common_tags = [], **kwargs):
     """A rust_test per file in tests/ (Cargo's integration tests).
 
+    Tests tagged `gamedata` are `manual`, out of `bazel test //...`, and
+    listed in the package's `:gamedata` suite, which `//:nightly` names
+    (docs/architecture/build.md, Test tiers).
+
     Args:
         crate: the library under test.
         deps: first-party dependencies besides `crate`.
         rustc_flags: extra rustc flags.
         compile_data: files the tests include (`#[path]`, `include!`).
         measure: the tests (the files' stems) that measure or walk the
-            whole game: tagged `measure`, run by `--config=measure`.
+            whole game: `manual` and tagged `measure`, in no suite, run by
+            name with `-c opt`.
         common_tags: tags of every test; `gamedata` gives them the game
-            data and the nightly tier (docs/architecture/build.md, Test
-            tiers).
+            data.
         **kwargs: passed to every rust_test.
     """
     gamedata = "gamedata" in common_tags
@@ -96,11 +100,15 @@ def volya_integration_tests(crate, deps = [], rustc_flags = [], compile_data = [
         env = {"VOLYA_GOG_GAME": "$(rootpath @gog_game//:manifest.tsv)"}
         if GOG_INSTALLER:
             env["VOLYA_GOG_INSTALLER"] = GOG_INSTALLER
+    nightly = []
     for src in native.glob(["tests/*.rs"], allow_empty = True):
         stem = src[len("tests/"):-len(".rs")]
-        tier = ["nightly"] if gamedata or stem in measure else []
+        tags = list(common_tags)
         if stem in measure:
-            tier.append("measure")
+            tags += ["manual", "measure"]
+        elif gamedata:
+            tags.append("manual")
+            nightly.append(":" + stem)
         rust_test(
             name = stem,
             crate_name = stem,
@@ -112,6 +120,17 @@ def volya_integration_tests(crate, deps = [], rustc_flags = [], compile_data = [
             compile_data = compile_data,
             data = data,
             env = env,
-            tags = common_tags + tier,
+            tags = tags,
             **kwargs
+        )
+
+    # An empty `tests` would mean every test of the package (documented:
+    # test_suite), so a package without game-data tests has no suite.
+    if nightly:
+        native.test_suite(
+            name = "gamedata",
+            tests = nightly,
+            # A suite `//...` matches runs the manual tests it names
+            # (docs/architecture/build.md, Tier mechanism).
+            tags = ["manual"],
         )

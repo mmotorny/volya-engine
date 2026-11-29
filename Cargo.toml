@@ -15,7 +15,6 @@ members = [
     "tools/gc",
     "tools/gog-extract",
     "tools/measure",
-    "tools/nightly",
     "tools/parity",
     "tools/premerge",
     "tools/sim",

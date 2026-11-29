@@ -36,7 +36,7 @@ Anything above a budget is filed as an issue and investigated. Budgets are still
 | `footprint` of the Simulator's processes | iOS Simulator | Per-process footprints; ETC2 textures there are held as RGBA8, so they don't show the device's (#443). |
 | The original's log of a New Game ended with `quit` (measured under Wine, #667; the original now runs on the Windows PC, docs/testing.md) | the original | Its `phase cmem` per caption and its end-of-load `stat_memory`: the budgets ([The original](#the-original)). |
 
-`bazel test --config=nightly //tests/browser:game_level_chrome //tests/browser:game_memory_chrome //tests/browser:render_level_chrome` reports the browser's numbers; the native tests with game data (`--config=measure` for meaningful counts). The budgets are judged on the browser's figures: wasm32's pointers and `usize` are 4 bytes, as in the original's 32-bit process; native's 8-byte ones make pointer-heavy data larger there, so native figures guide and the browser's are compared.
+`bazel test //tests/browser:game_level_chrome //tests/browser:game_memory_chrome //tests/browser:render_level_chrome` reports the browser's numbers; the native tests with game data (`-c opt` for meaningful counts). The budgets are judged on the browser's figures: wasm32's pointers and `usize` are 4 bytes, as in the original's 32-bit process; native's 8-byte ones make pointer-heavy data larger there, so native figures guide and the browser's are compared.
 
 ## Inventory
 
@@ -337,7 +337,7 @@ The open issues weighed before this design (#486 the objects' models as regions,
 
 ## Leaner structures
 
-The survey of every owner for rule 5's kind of change (#698), each candidate filed as a deviation proposal for the user's decision (label `deviation proposal`); those for the later pass of compression and packing (#753) are marked so. Measured: `loading_memory.rs` and `level_memory.rs` natively (`--config=measure`), `game-level` and `game-memory` in headless Chrome, one run each; the savings are believed (counts × sizes) unless marked measured, and each issue measures before and after.
+The survey of every owner for rule 5's kind of change (#698), each candidate filed as a deviation proposal for the user's decision (label `deviation proposal`); those for the later pass of compression and packing (#753) are marked so. Measured: `loading_memory.rs` and `level_memory.rs` natively (`-c opt`), `game-level` and `game-memory` in headless Chrome, one run each; the savings are believed (counts × sizes) unless marked measured, and each issue measures before and after.
 
 | Owner | Now (measured) | Candidate | Saving (believed) | CPU cost | Risk | Issue |
 |---|---|---|---|---|---|---|

@@ -60,7 +60,7 @@ volya_integration_tests(
     common_tags = ["gamedata"],
     crate = ":volya-engine-core",
     # Measurements (docs/testing.md: run with --release), by name:
-    # `bazel test --config=measure //crates/volya-engine-core:particles_cost`.
+    # `bazel test -c opt //crates/volya-engine-core:particles_cost`.
     measure = [
         "collision_rays",
         "particles_cost",

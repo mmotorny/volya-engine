@@ -8,12 +8,12 @@
       "Bash(shasum *)",
       "Bash(bazel test //...)",
       "Bash(bazel run //tools/premerge -- --test_output=errors)",
-      "Bash(bazel test --config=nightly //tests/browser:game_level_chrome)",
-      "Bash(bazel test --config=nightly //tests/browser:game_input_chrome)",
-      "Bash(bazel test --config=nightly //tests/browser:game_level_chrome //tests/browser:game_input_chrome)",
-      "Bash(bazel test --config=nightly //tests/browser:game_memory_chrome)",
-      "Bash(bazel test --config=nightly //tests/browser:render_level_chrome)",
-      "Bash(bazel test --config=nightly //tests/browser:platform_chrome)"
+      "Bash(bazel test //tests/browser:game_level_chrome)",
+      "Bash(bazel test //tests/browser:game_input_chrome)",
+      "Bash(bazel test //tests/browser:game_level_chrome //tests/browser:game_input_chrome)",
+      "Bash(bazel test //tests/browser:game_memory_chrome)",
+      "Bash(bazel test //tests/browser:render_level_chrome)",
+      "Bash(bazel test //tests/browser:platform_chrome)"
     ]
   }
 }
