@@ -80,7 +80,7 @@ The rules (decided by the user, 2026-11-28):
 
 The approved premerge members (approved by the user, 2026-11-28):
 
-- rustfmt and clippy over every Rust target, and clippy again for wasm32 over the packages that build there (`//crates/...`, `//platforms/web/...`), failing on warnings (`clippy_flags=-Dwarnings` in `.bazelrc`): rules_rust's `rustfmt_aspect` and `rust_clippy_aspect`, applied by the premerge configs (Tier mechanism);
+- rustfmt and clippy over every Rust target, and clippy again for wasm32 over the packages that build there (`//crates/...`, `//platforms/web/...`), failing on warnings (`clippy_flags=-Dwarnings`): rules_rust's `rustfmt_aspect` and `rust_clippy_aspect`, applied by the premerge tool's flags (Tier mechanism);
 - SPDX headers: `//build:spdx`, a Rust test over `//:all_files` (the root's files and every package's `all_files`, a plain `filegroup` each `BUILD.bazel` ends with; the root's `PACKAGES` lists every package, so a new package adds both) in its runfiles;
 - licences: `//build:licenses`, cargo-deny's licences, bans and sources over the workspace in its runfiles, with the toolchain's cargo; `no-sandbox` and `requires-network` (it reads the crates' metadata). cargo-deny is installed on the machine (`@local_tools`, its version an input). Advisories are left to `update`: they change with the day, not with an input.
 
@@ -96,14 +96,13 @@ The benchmarks over the game data assert their documented budgets and are nightl
 - **A suite expands to the `manual` tests it names**, even when matched by `//...` (measured, #1275), so every suite is `manual` itself: `browser_suite`'s groups (`suite_group`), `volya_integration_tests`' `:gamedata` and `//:nightly`. A suite with an empty `tests` means every non-`manual` test of its package (documented: `test_suite`), so `volya_integration_tests` makes `:gamedata` only when the package has game-data tests. `bazel query 'kind(test_suite, //...) except attr(tags, manual, kind(test_suite, //...))'` is empty.
 - **Only the selected tests build.** With `--build_tests_only`, `bazel test //...` builds only what the tests it selects need (documented: "build only what is necessary to run the `*_test` and `test_suite` rules that were not filtered"; measured before the tiers moved to `manual`: `bazel test //... --build_tests_only` after `bazel clean` wrote nothing under `platforms/web`). Every target under `//...` is still loaded and analysed (believed: the flag is documented as limiting what is built).
 - **The macros make `manual`.** `volya_integration_tests` makes every game-data test `manual` and lists it in its package's `:gamedata` (its `one_off` tests `manual` in no suite); `browser_suite` makes every suite `manual`, and `tests/browser`'s `:chrome` and `:iphone` list every suite but the one-off `d3d9probes_chrome`. A test outside the macros is `manual` in its `BUILD.bazel` and listed by its tier's suite or tool.
-- **The premerge tier is three invocations**, run in turn by `bazel run //tools/premerge` (each with its arguments after, `--keep_going`; it fails naming those that failed): `bazel build --config=premerge //...` (rustfmt and clippy), `bazel test //build:spdx //build:licenses` (both `manual`, named), `bazel build --config=premerge-wasm //crates/... //platforms/web/...` (clippy for wasm32; last, as a change of `--platforms` discards the analysis cache: measured, Bazel warns so). The configs:
+- **The premerge tier is three invocations**, run in turn by `bazel run //tools/premerge` (each with its arguments after, `--keep_going`; it fails naming those that failed): a `bazel build //...` with rustfmt and clippy, `bazel test //build:spdx //build:licenses` (both `manual`, named), a `bazel build //crates/... //platforms/web/...` with clippy for wasm32 (last, as a change of `--platforms` discards the analysis cache: measured, Bazel warns so). Their flags are the tool's (`tools/premerge/src/main.rs`), not `.bazelrc` configs, so no other command carries them:
 
   ```
-  build:premerge --aspects=@rules_rust//rust:defs.bzl%rustfmt_aspect,@rules_rust//rust:defs.bzl%rust_clippy_aspect
-  build:premerge --output_groups=rustfmt_checks,clippy_checks
-  build:premerge-wasm --platforms=//build/platforms:wasm32
-  build:premerge-wasm --aspects=@rules_rust//rust:defs.bzl%rust_clippy_aspect
-  build:premerge-wasm --output_groups=clippy_checks
+  bazel build --aspects=@rules_rust//rust:defs.bzl%rustfmt_aspect,@rules_rust//rust:defs.bzl%rust_clippy_aspect \
+    --output_groups=rustfmt_checks,clippy_checks --@rules_rust//rust/settings:clippy_flags=-Dwarnings
+  bazel build --platforms=//build/platforms:wasm32 --aspects=@rules_rust//rust:defs.bzl%rust_clippy_aspect \
+    --output_groups=clippy_checks --@rules_rust//rust/settings:clippy_flags=-Dwarnings
   ```
 
   Each build also names the Rust targets tagged `manual` under its patterns (`bazel query 'attr(tags, "\bmanual\b", kind("^rust_", …))'`: the build scripts' binaries, which `cargo_build_script` tags `manual`, and the game-data tests), as a target pattern skips those (measured: the Rust targets the two builds take as top-level were the same 159 and 121 with the game-data tests `manual` as with them not). Why not one `bazel test`:
