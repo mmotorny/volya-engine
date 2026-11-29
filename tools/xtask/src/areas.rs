@@ -288,7 +288,7 @@ mod tests {
     fn the_repositorys_file_parses() {
         let text = include_str!("../../../tests/areas.txt");
         let areas = Areas::parse(text).unwrap();
-        assert_eq!(areas.triggered(&["docs/roadmap.md"]), ["//:checks"]);
+        assert_eq!(areas.triggered(&["docs/roadmap.md"]), ["//:premerge"]);
         let render = areas.triggered(&["crates/volya-engine-render/src/gl.rs"]);
         assert!(
             render.contains(&"//tests/browser:render_chrome"),

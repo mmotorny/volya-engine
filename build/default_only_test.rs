@@ -16,7 +16,7 @@ fn the_default_run_is_hermetic() {
     assert!(
         unwanted.is_empty(),
         "`bazel test //...` runs static checks, game-data tests or browser \
-         suites; tag them `manual` (they run by name: //:checks, //:gamedata, \
+         suites; tag them `manual` (they run by name: //:premerge, //:gamedata, \
          //tests/browser:<suite>_<target>):\n{}",
         unwanted.join("\n")
     );

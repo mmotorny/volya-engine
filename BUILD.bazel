@@ -105,11 +105,11 @@ test_suite(
     ],
 )
 
-# The static checks: `bazel test //:checks`. Each is tagged `check` and
-# `manual` (//build:checks_static, :default_only): nothing that builds the
-# engine or runs a browser.
+# The static checks that gate a merge: `bazel test //:premerge`. Each is
+# tagged `check` and `manual` (//build:checks_static, :default_only): nothing
+# that builds the engine or runs a browser.
 test_suite(
-    name = "checks",
+    name = "premerge",
     tags = ["manual"],
     tests = [
         ":static_checks",

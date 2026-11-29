@@ -5,7 +5,7 @@
 //! Test triggers): every test the table runs by area has an entry, and
 //! every entry is a test. `:manual_tests` (a genquery over `//:all_tests`)
 //! lists the tests and suites, but the static checks, whose suite
-//! `//:checks` this test runs in.
+//! `//:premerge` this test runs in.
 
 #[allow(dead_code)] // `triggered` is xtask's.
 mod areas;
@@ -15,9 +15,9 @@ use std::fs;
 
 type Result<T = ()> = std::result::Result<T, String>;
 
-/// The static checks' suite: not in the query, which would depend on this
-/// test.
-const CHECKS: &str = "//:checks";
+/// The static checks' suite, the merge gate: not in the query, which would
+/// depend on this test.
+const PREMERGE: &str = "//:premerge";
 
 /// The browser targets the table's rows name, and their label suffixes.
 const BROWSER_TARGETS: [(&str, &str); 2] = [("Chrome:", "chrome"), ("iPhone:", "iphone")];
@@ -121,7 +121,7 @@ fn the_areas_are_the_tables() {
     );
     let unknown: Vec<&&str> = listed
         .iter()
-        .filter(|t| **t != CHECKS && !tests.contains(**t))
+        .filter(|t| **t != PREMERGE && !tests.contains(**t))
         .collect();
     assert!(
         unknown.is_empty(),
@@ -147,7 +147,7 @@ fn rows_name_tests_by_label_or_by_suite() {
 | Tests | Trigger |
 |---|---|
 | `//:gamedata` | Nightly |
-| `//:checks`: every test tagged `check` | By area: every change (`**`) |
+| `//:premerge`: every test tagged `check` | By area: every change (`**`) |
 | Chrome: `smoke`, `import` | By area |
 | iPhone: every suite | By area: some |
 | The measurements: `//a/b:c`, `:d`, `//e:f` | By area |
@@ -159,7 +159,7 @@ fn rows_name_tests_by_label_or_by_suite() {
     assert_eq!(
         found,
         [
-            "//:checks",
+            "//:premerge",
             "//a/b:c",
             "//a/b:d",
             "//e:f",

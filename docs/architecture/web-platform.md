@@ -44,7 +44,7 @@ None on touch screens anywhere in the app, shell included (decided by the user, 
 
 ## Hosting
 
-Served from `https://mmotorny.github.io/volya-engine/`, deployed with `bazel run //tools/xtask -- deploy` (a clean, pushed tree; `//:checks`; Bazel's release site, `//platforms/web:site`, stamped with the commit and force-pushed as one commit to the `gh-pages` branch, #12). Tests are never deployed. No custom domain: it emphasizes the project's free, non-commercial nature.
+Served from `https://mmotorny.github.io/volya-engine/`, deployed with `bazel run //tools/xtask -- deploy` (a clean, pushed tree; `//:premerge`; Bazel's release site, `//platforms/web:site`, stamped with the commit and force-pushed as one commit to the `gh-pages` branch, #12). Tests are never deployed. No custom domain: it emphasizes the project's free, non-commercial nature.
 
 - **Base path `/volya-engine/`.** All URLs are relative; the dev server serves under the same path.
 - **Shared origin.** Every `mmotorny.github.io` project site shares one origin, so storage quota, OPFS, IndexedDB, caches and service worker registrations are shared with unrelated sites. Keep everything under a `volya-engine` namespace (the OPFS directory, cache names, localStorage keys `volya-engine.*`), scope the service worker to `/volya-engine/`, and treat stored data as possibly modified by others: validate on load, never trust it blindly.

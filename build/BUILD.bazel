@@ -78,7 +78,7 @@ rust_test(
     ],
 )
 
-# The static checks are only static checks: every test of //:checks is
+# The static checks are only static checks: every test of //:premerge is
 # tagged `check` (the query lists those that aren't).
 genquery(
     name = "unchecked_tests",

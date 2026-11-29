@@ -28,7 +28,7 @@ const USAGE: &str = "\
 Usage: bazel run //tools/xtask -- <task>
 
 Builds and tests are Bazel's (docs/architecture/build.md): `bazel test //...`,
-the static checks `bazel test //:checks`, a browser suite `bazel test
+the static checks `bazel test //:premerge`, a browser suite `bazel test
 //tests/browser:<suite>_<target>`, the dev server `bazel run //tools/devserver`.
 
 Tasks:

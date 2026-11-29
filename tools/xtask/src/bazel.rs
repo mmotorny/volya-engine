@@ -95,7 +95,7 @@ pub fn update() -> Result {
     ))?;
 
     step("Checks");
-    run(&mut cmd("bazel", &["test", "//:checks"]))?;
+    run(&mut cmd("bazel", &["test", "//:premerge"]))?;
     step("Advisories");
     run(&mut cmd(
         "cargo-deny",

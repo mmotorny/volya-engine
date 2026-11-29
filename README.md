@@ -42,7 +42,7 @@ To run locally on macOS:
 ## Development
 
 - `bazel test //...`: the hermetic unit tests, cached.
-- `bazel test //:checks`: the static checks (formatting, lints, licences; needs [`cargo-deny`](https://github.com/EmbarkStudios/cargo-deny)).
+- `bazel test //:premerge`: the static checks (formatting, lints, licences; needs [`cargo-deny`](https://github.com/EmbarkStudios/cargo-deny)).
 - `bazel test //:gamedata`: the tests that read the game data.
 - `bazel test //tests/browser:chrome //tests/browser:iphone`: every browser suite in headless Chrome and Mobile Safari in the iOS Simulator (needs Xcode).
 - `bazel run //tools/xtask -- deploy`: publish to GitHub Pages.

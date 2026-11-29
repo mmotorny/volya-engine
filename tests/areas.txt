@@ -567,5 +567,5 @@
 
 # The static checks: every change.
 
-//:checks
+//:premerge
     **

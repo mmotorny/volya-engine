@@ -11,7 +11,7 @@ load("@rules_rust//rust:defs.bzl", "rust_clippy_test", "rustfmt_test")
 _RUST_KINDS = ["rust_binary", "rust_library", "rust_shared_library", "rust_test"]
 
 # A static check's tags: `check` for //build:checks_static, `manual` to keep
-# it out of `bazel test //...` (they gate merging, by name: `//:checks`).
+# it out of `bazel test //...` (they gate merging, by name: `//:premerge`).
 CHECK = ["check", "manual"]
 
 def volya_checks(wasm = True):

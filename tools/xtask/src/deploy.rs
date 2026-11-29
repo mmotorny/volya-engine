@@ -58,7 +58,7 @@ pub fn run_deploy() -> Result {
     let sha = sha.trim();
 
     step("Checks");
-    run(&mut cmd("bazel", &["test", "//:checks"]))?;
+    run(&mut cmd("bazel", &["test", "//:premerge"]))?;
     step("Release build");
     let built = crate::bazel::build_output(&root(), "//platforms/web:site")?;
 
