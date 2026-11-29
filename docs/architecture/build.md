@@ -5,8 +5,8 @@ Bazel builds and tests everything (decided by the user): agents work in many fre
 ## Layout
 
 - `MODULE.bazel` (Bzlmod; no `WORKSPACE`), `MODULE.bazel.lock` committed, `.bazelversion` (the Bazel release bazelisk runs; `update` moves it), `.bazelrc`.
-- A `BUILD.bazel` in every package (each crate, `platforms/web`, `tests/browser`, each tool). Our rules and macros live in `build/` (`build/*.bzl`, platforms in `build/platforms/`).
-- Bazel's own rule sets only, from the Bazel Central Registry: `rules_rust` (with `crate_universe`), `rules_cc` (native C tests), `apple_support`, `bazel_skylib`, `platforms`. All Apache-2.0.
+- A `BUILD.bazel` in every package (each crate, `platforms/web`, `tests/browser`, each tool). Our rules and macros live in `build/` (`build/*.bzl`, platforms in `build/platforms/`). Custom rules are hard to follow, so standard rules come first (native, `bazel_skylib`, aspect's `bazel_lib`, `rules_pkg`); a custom rule, aspect or macro is written only when none fits, its reason in its `.bzl` docstring, as for repository rules and module extensions that fetch outside data (decided with the user, 2026-11-28).
+- Rule sets from the Bazel Central Registry only: `rules_rust` (with `crate_universe`), `rules_cc` (native C tests), `apple_support`, `bazel_skylib`, `platforms`. All Apache-2.0.
 
 ## Sharing across worktrees
 
