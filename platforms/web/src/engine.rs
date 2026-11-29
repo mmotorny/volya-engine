@@ -277,15 +277,14 @@ pub fn stop(reason: &str, message: &str) {
 /// whether a write is under way.
 type Queue = RefCell<(Option<Vec<u8>>, bool)>;
 
+/// Writes a file's content.
+type WriteFile = fn(Vec<u8>) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()>>>;
+
 /// Stores `bytes` through `queue` with `write`. Writes go one at a time; a
 /// file asked for while one is written replaces any still waiting, so the
 /// latest content is written last and an older write never lands after a
 /// newer one.
-fn store_latest(
-    queue: &'static std::thread::LocalKey<Queue>,
-    bytes: Vec<u8>,
-    write: fn(Vec<u8>) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()>>>,
-) {
+fn store_latest(queue: &'static std::thread::LocalKey<Queue>, bytes: Vec<u8>, write: WriteFile) {
     let start = queue.with(|q| {
         let mut q = q.borrow_mut();
         q.0 = Some(bytes);

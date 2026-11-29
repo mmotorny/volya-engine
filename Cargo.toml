@@ -17,6 +17,7 @@ members = [
     "tools/measure",
     "tools/nightly",
     "tools/parity",
+    "tools/premerge",
     "tools/sim",
     "tools/simrec",
     "tools/simshot",

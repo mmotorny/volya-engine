@@ -317,7 +317,6 @@ async fn prepare(paths: Vec<String>, load: Option<u64>) -> Result<(), JsValue> {
             });
         }
         // Read: the file goes before the next is read.
-        drop(dds);
         drop(bytes);
         // Transcoding and uploading go band by band: a transcoded texture's
         // time is the transcoding's.

@@ -11,7 +11,7 @@ The game renders to an opaque WebGL 2 canvas, so DOM-level tools can't see it. T
 
 ## Tooling
 
-All testing is local, and every test is a Bazel target (docs/architecture/build.md), its result cached and shared by every worktree. Tests are in four tiers (docs/architecture/build.md, Test tiers): `bazel test //...` runs the fast tests (unit tests and spec self-tests) while iterating; `bazel test --config=premerge //...` the static checks (fmt, clippy, SPDX, licences) once before landing; the nightly tier the game-data tests, every browser suite and the measurements; one-off tests run only with a stated reason. A tiered test named on its own takes its tier's config. A browser suite is `//tests/browser:<suite>_<target>` (dashes as underscores, e.g. `bazel test --config=nightly //tests/browser:render_level_chrome`); `:chrome` and `:iphone` name every suite on a target, `:game_chrome` the game suites.
+All testing is local, and every test is a Bazel target (docs/architecture/build.md), its result cached and shared by every worktree. Tests are in four tiers (docs/architecture/build.md, Test tiers): `bazel test //...` runs the fast tests (unit tests and spec self-tests) while iterating; `bazel run //tools/premerge` the static checks (fmt, clippy, SPDX, licences) once before landing; the nightly tier the game-data tests, every browser suite and the measurements; one-off tests run only with a stated reason. A tiered test named on its own takes its tier's config. A browser suite is `//tests/browser:<suite>_<target>` (dashes as underscores, e.g. `bazel test --config=nightly //tests/browser:render_level_chrome`); `:chrome` and `:iphone` name every suite on a target, `:game_chrome` the game suites.
 
 | Layer | How | Where |
 |---|---|---|

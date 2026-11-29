@@ -2,7 +2,6 @@
 # SPDX-License-Identifier: BSD-3-Clause
 
 load("@gog_installer//:defs.bzl", "GOG_INSTALLER")
-load("//build:package.bzl", "volya_package")
 load("//build:rust.bzl", "volya_binary")
 
 package(default_visibility = ["//visibility:public"])
@@ -21,4 +20,9 @@ volya_binary(
     ],
 )
 
-volya_package(wasm = False)
+# This package's files, for the checks that read the tree (//:all_files).
+filegroup(
+    name = "all_files",
+    srcs = glob(["**"]),
+    visibility = ["//:__pkg__"],
+)

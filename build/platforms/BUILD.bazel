@@ -1,8 +1,6 @@
 # SPDX-FileCopyrightText: 2026 Maksym Motorny
 # SPDX-License-Identifier: BSD-3-Clause
 
-load("//build:package.bzl", "volya_package")
-
 # The web app's target (wasm32-unknown-unknown).
 platform(
     name = "wasm32",
@@ -49,4 +47,9 @@ platform(
     visibility = ["//visibility:public"],
 )
 
-volya_package(wasm = False)
+# This package's files, for the checks that read the tree (//:all_files).
+filegroup(
+    name = "all_files",
+    srcs = glob(["**"]),
+    visibility = ["//:__pkg__"],
+)

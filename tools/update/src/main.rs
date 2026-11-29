@@ -108,8 +108,8 @@ fn update() -> Result {
     // The fast and premerge tiers (docs/architecture/build.md, Test tiers).
     step("Fast tests");
     run(&mut cmd("bazel", &["test", "//..."]))?;
-    step("Premerge tests");
-    run(&mut cmd("bazel", &["test", "--config=premerge", "//..."]))?;
+    step("Premerge tier");
+    run(&mut cmd("bazel", &["run", "//tools/premerge"]))?;
     step("Advisories");
     run(&mut cmd(
         "cargo-deny",

@@ -8,7 +8,7 @@ exports_files([
     "deny.toml",
 ])
 
-# Every package. A new package adds its `volya_package()` and a line here.
+# Every package. A new package adds its `all_files` and a line here.
 PACKAGES = [
     "//build",
     "//build/platforms",
@@ -36,6 +36,7 @@ PACKAGES = [
     "//tools/measure",
     "//tools/nightly",
     "//tools/parity",
+    "//tools/premerge",
     "//tools/sim",
     "//tools/simrec",
     "//tools/simshot",

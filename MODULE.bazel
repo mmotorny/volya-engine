@@ -61,6 +61,7 @@ crate.from_cargo(
         "//tools/measure:Cargo.toml",
         "//tools/nightly:Cargo.toml",
         "//tools/parity:Cargo.toml",
+        "//tools/premerge:Cargo.toml",
         "//tools/sim:Cargo.toml",
         "//tools/simrec:Cargo.toml",
         "//tools/simshot:Cargo.toml",

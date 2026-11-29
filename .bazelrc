@@ -31,6 +31,15 @@ test:nightly --test_tag_filters=nightly,-measure
 test:measure --compilation_mode=opt --test_tag_filters=measure
 test:oneoff --test_tag_filters=oneoff
 
+# The premerge tier's checks (`bazel run //tools/premerge`): rules_rust's
+# rustfmt and clippy aspects over every Rust target built, building their
+# output groups alone; then clippy again with wasm32 as the target platform.
+build:premerge --aspects=@rules_rust//rust:defs.bzl%rustfmt_aspect,@rules_rust//rust:defs.bzl%rust_clippy_aspect
+build:premerge --output_groups=rustfmt_checks,clippy_checks
+build:premerge-wasm --platforms=//build/platforms:wasm32
+build:premerge-wasm --aspects=@rules_rust//rust:defs.bzl%rust_clippy_aspect
+build:premerge-wasm --output_groups=clippy_checks
+
 # The machine's own settings, never committed: the main checkout's
 # user.bazelrc, which its worktrees (.claude/worktrees/<name>) share, then
 # this checkout's. Set the game data there (docs/testing.md, Game data):

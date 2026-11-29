@@ -1,8 +1,6 @@
 # SPDX-FileCopyrightText: 2026 Maksym Motorny
 # SPDX-License-Identifier: BSD-3-Clause
 
-load("//build:package.bzl", "volya_package")
-
 # The fidelity suite's views and the audio-fidelity suite's walks, the
 # engine's self-test's and the Windows capture's plan's (`include!`).
 exports_files(
@@ -44,4 +42,9 @@ alias(
     visibility = ["//tests/browser:__pkg__"],
 )
 
-volya_package(wasm = False)
+# This package's files, for the checks that read the tree (//:all_files).
+filegroup(
+    name = "all_files",
+    srcs = glob(["**"]),
+    visibility = ["//:__pkg__"],
+)

@@ -1,7 +1,6 @@
 # SPDX-FileCopyrightText: 2026 Maksym Motorny
 # SPDX-License-Identifier: BSD-3-Clause
 
-load("//build:package.bzl", "volya_package")
 load("//build:notices.bzl", "third_party_notices")
 load("//build:rust.bzl", "LINTS")
 load("//build:web.bzl", "web_site")
@@ -92,4 +91,9 @@ run_binary(
     tool = "//tools/site",
 )
 
-volya_package()
+# This package's files, for the checks that read the tree (//:all_files).
+filegroup(
+    name = "all_files",
+    srcs = glob(["**"]),
+    visibility = ["//:__pkg__"],
+)

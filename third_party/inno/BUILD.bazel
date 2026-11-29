@@ -1,8 +1,6 @@
 # SPDX-FileCopyrightText: 2026 Maksym Motorny
 # SPDX-License-Identifier: BSD-3-Clause
 
-load("//build:package.bzl", "volya_package")
-
 # Our patch to inno's crates.io release (MODULE.bazel, build/gog_extractor.bzl),
 # and the licence text its release lacks, from its repository's tag v0.7.6
 # (the site's notices, build/notices.bzl).
@@ -14,4 +12,9 @@ exports_files(
     visibility = ["//visibility:public"],
 )
 
-volya_package(wasm = False)
+# This package's files, for the checks that read the tree (//:all_files).
+filegroup(
+    name = "all_files",
+    srcs = glob(["**"]),
+    visibility = ["//:__pkg__"],
+)

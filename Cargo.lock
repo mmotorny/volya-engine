@@ -1023,6 +1023,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "volya-engine-premerge"
+version = "0.1.0"
+dependencies = [
+ "volya-engine-common",
+]
+
+[[package]]
 name = "volya-engine-render"
 version = "0.1.0"
 dependencies = [
