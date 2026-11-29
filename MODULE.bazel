@@ -7,6 +7,8 @@ module(name = "volya_engine")
 
 # First, so its C toolchain (Xcode's clang) is the one registered.
 bazel_dep(name = "apple_support", version = "2.12.0")
+# run_binary with directory outputs (the Windows runners' actions).
+bazel_dep(name = "bazel_lib", version = "3.8.0")
 bazel_dep(name = "bazel_skylib", version = "1.9.2")
 bazel_dep(name = "platforms", version = "1.1.0")
 # Native C tests (tools/wincapture:detheap_test).
@@ -197,9 +199,9 @@ exports_files(
     url = "https://bitbucket.org/odedevs/ode/downloads/ode-0.14.tar.gz",
 )
 
-# The Windows cross LLVM that builds the Direct3D 9 probes' executable
-# (build/d3d9probes.bzl): llvm-mingw's macOS release, clang, lld and the
-# MinGW targets' headers and libraries.
+# The Windows cross LLVM that builds the Windows runners' executables
+# (tests/d3d9probes, tests/odeharness, tools/wincapture): llvm-mingw's macOS
+# release, clang, lld and the MinGW targets' headers and libraries.
 http_archive(
     name = "llvm_mingw",
     build_file_content = """filegroup(

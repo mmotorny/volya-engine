@@ -2,8 +2,8 @@
 // SPDX-License-Identifier: BSD-3-Clause
 
 //! The Direct3D 9 probes (`tests/d3d9probes/`, docs/testing.md): built with
-//! llvm-mingw and packed into the Windows runner zip (Bazel's actions,
-//! build/d3d9probes.bzl, through its `action` tool), and that zip
+//! llvm-mingw and packed into the Windows runner zip (Bazel's `run_binary`
+//! actions, through the `action` tool), and that zip
 //! published as a GitHub release (`bazel run //tools/d3d9probes:release`).
 
 use std::fs;
@@ -76,20 +76,26 @@ pub fn build_odeharness(clang: &Path, out: &Path, sources: &[&str]) -> Result {
     run(&mut command)
 }
 
-/// `references OUT NAMES DEST=SRC...`: the comparison suite's references
-/// (`//tests/d3d9probes:references`, served to `d3d9probes.js`): each SRC
-/// (a file, or a folder copied whole) at `OUT/d3d9probes/DEST`, and
-/// `OUT/d3d9probes/references.json` listing NAMES (comma-separated), the
-/// references in the order the suite compares with them.
-pub fn references(out: &Path, names: &str, pairs: &[&str]) -> Result {
+/// `references OUT FILE...`: the comparison suite's references
+/// (`//tests/d3d9probes:references`, served to `d3d9probes.js`): each
+/// `.../hardware/<gpu>/results/<path>` FILE at `OUT/d3d9probes/<gpu>/<path>`,
+/// and `OUT/d3d9probes/references.json` listing the GPUs in the order they
+/// first appear, the order the suite compares with them.
+pub fn references(out: &Path, files: &[&str]) -> Result {
     let root = out.join("d3d9probes");
-    for pair in pairs {
-        let (dest, src) = pair
-            .split_once('=')
-            .ok_or_else(|| format!("{pair}: not DEST=SRC"))?;
-        copy_all(Path::new(src), &root.join(dest))?;
+    let mut names: Vec<&str> = Vec::new();
+    for file in files {
+        let (gpu, path) = file
+            .split_once("/hardware/")
+            .and_then(|(_, rest)| rest.split_once("/results/"))
+            .ok_or_else(|| format!("{file}: not .../hardware/<gpu>/results/<path>"))?;
+        if !names.contains(&gpu) {
+            names.push(gpu);
+        }
+        copy_all(Path::new(file), &root.join(gpu).join(path))?;
     }
-    let list: Vec<String> = names.split(',').map(|n| format!("{n:?}")).collect();
+    fs::create_dir_all(&root).map_err(|e| format!("{}: {e}", root.display()))?;
+    let list: Vec<String> = names.iter().map(|n| format!("{n:?}")).collect();
     let index = root.join("references.json");
     fs::write(&index, format!("[{}]\n", list.join(", ")))
         .map_err(|e| format!("{}: {e}", index.display()))
@@ -110,20 +116,24 @@ fn copy_all(from: &Path, to: &Path) -> Result {
     Ok(())
 }
 
-/// `zip OUT FILE...`: the files, by their names, in a zip (stored, no
-/// timestamps), so the same files give the same zip; a folder's files go in
-/// under its name, in name order; `--as NAME FILE` puts a file in as NAME
-/// (a path in the zip, `/` between folders).
+/// `zip OUT FILE... [--under FOLDER FILE...]...`: the files, by their
+/// names, in a zip (stored, no timestamps), so the same files give the same
+/// zip; a folder's files go in under its name, in name order. After
+/// `--under FOLDER`, each file goes in at its path in its repository (its
+/// Bazel exec path less the output root and `external/<repository>/`),
+/// under FOLDER.
 pub fn zip(out: &Path, files: &[&str]) -> Result {
     let mut entries = Vec::new();
+    let mut under: Option<&str> = None;
     let mut files = files.iter();
     while let Some(file) = files.next() {
-        if *file == "--as" {
-            let (Some(name), Some(file)) = (files.next(), files.next()) else {
-                return Err("--as NAME FILE".into());
-            };
+        if *file == "--under" {
+            under = Some(files.next().ok_or("--under FOLDER")?);
+            continue;
+        }
+        if let Some(folder) = under {
             let bytes = fs::read(file).map_err(|e| format!("{file}: {e}"))?;
-            entries.push((name.to_string(), bytes));
+            entries.push((format!("{folder}/{}", repository_path(file)), bytes));
             continue;
         }
         let path = Path::new(file);
@@ -151,6 +161,19 @@ pub fn zip(out: &Path, files: &[&str]) -> Result {
         }
     }
     fs::write(out, zip_bytes(&entries)).map_err(|e| format!("{}: {e}", out.display()))
+}
+
+/// A file's path in its repository, from its Bazel exec path:
+/// `[bazel-out/<configuration>/bin/][external/<repository>/]<path>`.
+fn repository_path(exec_path: &str) -> &str {
+    let path = match exec_path.strip_prefix("bazel-out/") {
+        Some(rest) => rest.splitn(3, '/').nth(2).unwrap_or(rest),
+        None => exec_path,
+    };
+    match path.strip_prefix("external/") {
+        Some(rest) => rest.split_once('/').map_or(rest, |(_, path)| path),
+        None => path,
+    }
 }
 
 /// A zip of `entries` (name, contents), stored uncompressed, dated
@@ -309,6 +332,22 @@ mod tests {
     #[test]
     fn crc32_of_the_check_string() {
         assert_eq!(crc32(b"123456789"), 0xcbf4_3926);
+    }
+
+    #[test]
+    fn repository_paths() {
+        assert_eq!(
+            repository_path("external/+_repo_rules+dynamorio/bin32/drrun.exe"),
+            "bin32/drrun.exe"
+        );
+        assert_eq!(
+            repository_path("bazel-out/darwin_arm64-fastbuild/bin/external/r/a/b.txt"),
+            "a/b.txt"
+        );
+        assert_eq!(
+            repository_path("tools/wincapture/README.txt"),
+            "tools/wincapture/README.txt"
+        );
     }
 
     #[test]

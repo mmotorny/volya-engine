@@ -15,7 +15,8 @@ volya_library(
     deps = ["//tools/common:volya-engine-common"],
 )
 
-# The probes' actions' tool (build/d3d9probes.bzl).
+# The probes' actions' tool (the `run_binary` targets of tests/d3d9probes,
+# tests/odeharness and tools/wincapture's runner).
 volya_binary(
     name = "action",
     srcs = ["src/bin/action.rs"],

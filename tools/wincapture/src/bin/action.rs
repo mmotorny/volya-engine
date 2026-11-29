@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Maksym Motorny
 // SPDX-License-Identifier: BSD-3-Clause
 
-//! The Windows capture's actions (build/wincapture.bzl).
+//! The Windows capture's actions (`run_binary` actions in tools/wincapture).
 //!
 //! - `build CLANG OUT KIND SRC...`: the proxy `winmm.dll` (KIND `dll`),
 //!   `volyacapture.exe` (KIND `exe`) or the counter's DynamoRIO client

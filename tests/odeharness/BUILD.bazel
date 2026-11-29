@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: BSD-3-Clause
 
 load("//build:package.bzl", "volya_package")
-load("//build:d3d9probes.bzl", "d3d9probes_exe", "d3d9probes_zip", "odeharness_ours")
+load("@bazel_lib//lib:run_binary.bzl", "run_binary")
 
 package(default_visibility = ["//visibility:public"])
 
@@ -23,7 +23,7 @@ exports_files(["harness.h"])
 
 # odeharness.exe, built with llvm-mingw: the scenarios against the game's
 # bin\ode.dll.
-d3d9probes_exe(
+run_binary(
     name = "exe",
     srcs = [
         "compare.c",
@@ -31,38 +31,68 @@ d3d9probes_exe(
         "scenarios.c",
         "win32.c",
     ],
-    action = "build-odeharness",
-    out = "odeharness.exe",
+    outs = ["odeharness.exe"],
+    args = [
+        "build-odeharness",
+        "$(execpath @llvm_mingw//:bin/i686-w64-mingw32-clang)",
+        "$@",
+        "$(execpath compare.c)",
+        "$(execpath harness.h)",
+        "$(execpath scenarios.c)",
+        "$(execpath win32.c)",
+    ],
+    mnemonic = "D3d9ProbesBuild",
+    progress_message = "Building a Windows runner with llvm-mingw: %{label}",
+    tool = "//tools/d3d9probes:action",
+    tools = [
+        "@llvm_mingw//:bin/i686-w64-mingw32-clang",
+        "@llvm_mingw//:files",
+    ],
 )
 
 # Our build's outputs (the Mac's native arm64 build), which the PC compares
 # the shipped library's with.
-odeharness_ours(
+run_binary(
     name = "ours",
-    out = "ours",
+    out_dirs = ["ours"],
+    args = ["$@"],
+    mnemonic = "OdeHarnessOurs",
+    progress_message = "Running the physics comparison's scenarios against our build: %{label}",
     tool = "//crates/volya-engine-core:ode_harness_ours",
 )
 
 # The same, as the platform browser suite's references
 # (`platform/odeharness/<scenario>.bin`): the engine worker's wasm32 outputs
 # are held to them.
-odeharness_ours(
+run_binary(
     name = "platform_references",
-    out = "platform_references",
+    out_dirs = ["platform_references"],
+    args = ["$@/platform/odeharness"],
+    mnemonic = "OdeHarnessOurs",
+    progress_message = "Running the physics comparison's scenarios against our build: %{label}",
     tool = "//crates/volya-engine-core:ode_harness_ours",
-    within = "platform/odeharness",
 )
 
 # The Windows runner (`bazel run //tools/d3d9probes:odeharness-release`
 # publishes it): odeharness.exe, README.txt and ours\.
-d3d9probes_zip(
+run_binary(
     name = "runner",
     srcs = [
         "README.txt",
         ":exe",
         ":ours",
     ],
-    out = "odeharness.zip",
+    outs = ["odeharness.zip"],
+    args = [
+        "zip",
+        "$@",
+        "$(execpath README.txt)",
+        "$(execpath :exe)",
+        "$(execpath :ours)",
+    ],
+    mnemonic = "D3d9ProbesZip",
+    progress_message = "Packing the runner: %{label}",
+    tool = "//tools/d3d9probes:action",
 )
 
 volya_package(wasm = False)

@@ -1,14 +1,15 @@
 // SPDX-FileCopyrightText: 2026 Maksym Motorny
 // SPDX-License-Identifier: BSD-3-Clause
 
-//! The Direct3D 9 probes' actions (build/d3d9probes.bzl).
+//! The Direct3D 9 probes' actions (`run_binary` actions in tests/d3d9probes and tests/odeharness).
 //!
 //! - `build CLANG OUT SRC...`: `d3d9probes.exe` compiled with llvm-mingw's
 //!   `CLANG`, into `OUT`.
 //! - `build-odeharness CLANG OUT SRC...`: `odeharness.exe`, likewise.
-//! - `zip OUT FILE...`: the files in a zip, a Windows runner.
-//! - `references OUT NAMES DEST=SRC...`: the comparison suite's
-//!   references, real hardware's results.
+//! - `zip OUT FILE... [--under FOLDER FILE...]...`: the files in a zip, a
+//!   Windows runner.
+//! - `references OUT FILE...`: the comparison suite's references, real
+//!   hardware's results.
 
 use std::path::Path;
 use std::process::ExitCode;
@@ -27,12 +28,10 @@ fn main() -> ExitCode {
             d3d9probes::build_odeharness(Path::new(clang), Path::new(out), sources)
         }
         ["zip", out, files @ ..] if !files.is_empty() => d3d9probes::zip(Path::new(out), files),
-        ["references", out, names, pairs @ ..] => {
-            d3d9probes::references(Path::new(out), names, pairs)
-        }
+        ["references", out, files @ ..] => d3d9probes::references(Path::new(out), files),
         _ => Err("usage: d3d9probes-action build CLANG OUT SRC... \
-                  | build-odeharness CLANG OUT SRC... | zip OUT FILE... \
-                  | references OUT NAMES DEST=SRC..."
+                  | build-odeharness CLANG OUT SRC... | zip OUT FILE... [--under FOLDER FILE...]... \
+                  | references OUT FILE..."
             .into()),
     };
     match result {

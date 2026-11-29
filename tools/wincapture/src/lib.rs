@@ -4,8 +4,8 @@
 //! The original's capture on Windows (`tools/wincapture/`, docs/testing.md,
 //! The original on Windows): the frame clock's proxy `winmm.dll` and the
 //! driver `volyacapture.exe`, built with llvm-mingw, and the driver's plan
-//! from the fidelity suite's views (Bazel's actions, build/wincapture.bzl,
-//! through its `action` tool); the runner zip published as a GitHub
+//! from the fidelity suite's views (Bazel's `run_binary` actions, through
+//! the `action` tool); the runner zip published as a GitHub
 //! release (`bazel run //tools/wincapture:release`).
 
 use std::fmt::Write as _;

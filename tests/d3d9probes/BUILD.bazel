@@ -2,39 +2,73 @@
 # SPDX-License-Identifier: BSD-3-Clause
 
 load("//build:package.bzl", "volya_package")
-load("//build:d3d9probes.bzl", "d3d9probes_exe", "d3d9probes_references", "d3d9probes_zip")
+load("@bazel_lib//lib:run_binary.bzl", "run_binary")
 
 package(default_visibility = ["//visibility:public"])
 
-# d3d9probes.exe, built with llvm-mingw.
-d3d9probes_exe(
+_SOURCES = glob([
+    "*.c",
+    "*.h",
+])
+
+# d3d9probes.exe, built with llvm-mingw (tools/d3d9probes/src/lib.rs).
+run_binary(
     name = "exe",
-    srcs = glob([
-        "*.c",
-        "*.h",
-    ]),
-    out = "d3d9probes.exe",
+    srcs = _SOURCES,
+    outs = ["d3d9probes.exe"],
+    args = [
+        "build",
+        "$(execpath @llvm_mingw//:bin/i686-w64-mingw32-clang)",
+        "$@",
+    ] + ["$(execpath %s)" % f for f in _SOURCES],
+    mnemonic = "D3d9ProbesBuild",
+    progress_message = "Building a Windows runner with llvm-mingw: %{label}",
+    tool = "//tools/d3d9probes:action",
+    tools = [
+        "@llvm_mingw//:bin/i686-w64-mingw32-clang",
+        "@llvm_mingw//:files",
+    ],
+)
+
+_HARDWARE = glob(
+    ["hardware/*/results/**"],
+    allow_empty = True,
 )
 
 # What the `d3d9probes` browser suite compares our replay with: each GPU's
-# results committed under hardware/ (docs/testing.md).
-d3d9probes_references(
+# results committed under hardware/ (docs/testing.md), at
+# `references/d3d9probes/<gpu>/`, and `references.json` naming them.
+run_binary(
     name = "references",
-    hardware = glob(
-        ["hardware/*/results/**"],
-        allow_empty = True,
-    ),
+    srcs = _HARDWARE,
+    out_dirs = ["references"],
+    args = [
+        "references",
+        "$@",
+    ] + ["$(execpath %s)" % f for f in _HARDWARE],
+    mnemonic = "D3d9ProbesReferences",
+    progress_message = "Gathering the D3D9 probes' references: %{label}",
+    tool = "//tools/d3d9probes:action",
 )
 
 # The Windows runner, d3d9probes.exe and README.txt (docs/testing.md;
 # `bazel run //tools/d3d9probes:release` publishes it).
-d3d9probes_zip(
+run_binary(
     name = "runner",
     srcs = [
         "README.txt",
         ":exe",
     ],
-    out = "d3d9probes.zip",
+    outs = ["d3d9probes.zip"],
+    args = [
+        "zip",
+        "$@",
+        "$(execpath README.txt)",
+        "$(execpath :exe)",
+    ],
+    mnemonic = "D3d9ProbesZip",
+    progress_message = "Packing the runner: %{label}",
+    tool = "//tools/d3d9probes:action",
 )
 
 volya_package(wasm = False)
