@@ -5,7 +5,7 @@ load("//build:browser.bzl", "browser_suite", "suite_group")
 load("//build:package.bzl", "volya_package")
 
 # The browser suites (docs/architecture/build.md, Browser suites; the list
-# is tools/xtask/src/e2e.rs's SUITES): `bazel test
+# is tools/common/src/e2e.rs's SUITES): `bazel test
 # //tests/browser:<suite>_<target>`, or a group. Every suite is manual
 # (browser_suite): none runs in `bazel test //...`.
 

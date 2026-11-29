@@ -1,0 +1,21 @@
+# SPDX-FileCopyrightText: 2026 Maksym Motorny
+# SPDX-License-Identifier: BSD-3-Clause
+
+[package]
+name = "volya-engine-measure"
+description = "Volya Engine's measure tool: a measurement on demand, run as the browser suites are."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[lints]
+workspace = true
+
+[[bin]]
+name = "measure"
+path = "src/main.rs"
+
+[dependencies]
+volya-engine-common = { path = "../common" }

@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: BSD-3-Clause
 
 """Browser suites as tests (docs/architecture/build.md, Browser suites): one
-per suite and target, run by `xtask suite TARGET SUITE` on the test site."""
+per suite and target, run by `//tools/suite TARGET SUITE` on the test site."""
 
 load("@gog_installer//:defs.bzl", "GOG_INSTALLER")
 load("@local_tools//:defs.bzl", "CACHE_DIR", "HOME")
@@ -87,11 +87,11 @@ def browser_suite(suite, target, tags = [], timeout = "moderate", gamedata = Tru
     browser = "@local_tools//:chrome_version.txt" if target == "chrome" else "@local_tools//:simulator_runtime.txt"
     browser_suite_test(
         name = "{}_{}".format(suite.replace("-", "_"), target),
-        args = ["suite", target, suite],
+        args = [target, suite],
         data = [browser] + (["@gog_installer//:fingerprint.txt"] if gamedata else []),
         gamedata = gamedata,
         references = references,
-        runner = "//tools/xtask",
+        runner = "//tools/suite",
         site = "//platforms/web:site_test",
         site_next = "//platforms/web:site_next",
         suite = suite,

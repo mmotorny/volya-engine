@@ -5,8 +5,8 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <title>Volya Engine test: gestures</title>
-<!-- Real iOS gestures against the zoom guard (zoom.js), driven by `cargo
-     xtask sim` (docs/testing.md). Not a suite: the app's style sheet,
+<!-- Real iOS gestures against the zoom guard (zoom.js), driven by `bazel
+     run //tools/sim` (docs/testing.md). Not a suite: the app's style sheet,
      viewport and guard over shell-like text and a field; flags in the hash,
      joined by "+": `play` (the engine takes input), `controls` (the touch
      controls' fixed layer), `cursor` (touchend cancelled, as while the

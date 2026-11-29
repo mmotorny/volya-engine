@@ -1,0 +1,38 @@
+# SPDX-FileCopyrightText: 2026 Maksym Motorny
+# SPDX-License-Identifier: BSD-3-Clause
+
+load("@gog_installer//:defs.bzl", "GOG_INSTALLER")
+load("//build:package.bzl", "volya_package")
+load("//build:rust.bzl", "LINTS", "volya_binary")
+load("@rules_rust//rust:defs.bzl", "rust_test")
+
+package(default_visibility = ["//visibility:public"])
+
+exports_files(["Cargo.toml"])
+
+volya_binary(
+    name = "measure",
+    srcs = ["src/main.rs"],
+    # The test sites, built by `bazel run` before the tool starts.
+    data = [
+        "//platforms/web:site_next",
+        "//platforms/web:site_test",
+    ],
+    env = {
+        # Served to the page (tools/common/src/e2e.rs).
+        "VOLYA_GOG_INSTALLER": GOG_INSTALLER,
+        "VOLYA_SITE": "$(rootpath //platforms/web:site_test)",
+        "VOLYA_SITE_NEXT": "$(rootpath //platforms/web:site_next)",
+    },
+    deps = [
+        "//tools/common:volya-engine-common",
+    ],
+)
+
+rust_test(
+    name = "measure-unit",
+    crate = ":measure",
+    rustc_flags = LINTS,
+)
+
+volya_package(wasm = False)

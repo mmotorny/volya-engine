@@ -2,9 +2,9 @@
   "permissions": {
     "allow": [
       "Bash(set -o pipefail)",
-      "Bash(bazel run //tools/xtask -- wait-memory)",
+      "Bash(bazel run //tools/wait-memory)",
       "Bash(bazel test //:premerge)",
-      "Bash(bazel run //tools/xtask -- spec-lint *)",
+      "Bash(bazel run //tools/spec-lint -- *)",
       "Bash(shasum *)",
       "Bash(bazel test //:premerge //...)",
       "Bash(bazel test //...)",

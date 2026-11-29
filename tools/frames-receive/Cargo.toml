@@ -1,0 +1,22 @@
+# SPDX-FileCopyrightText: 2026 Maksym Motorny
+# SPDX-License-Identifier: BSD-3-Clause
+
+[package]
+name = "volya-engine-frames-receive"
+description = "Volya Engine's frames-receive tool: receives a Windows run's files from the PC."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[lints]
+workspace = true
+
+[[bin]]
+name = "frames-receive"
+path = "src/main.rs"
+
+[dependencies]
+sha2.workspace = true
+volya-engine-common = { path = "../common" }

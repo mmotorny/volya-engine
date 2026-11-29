@@ -1,0 +1,19 @@
+# SPDX-FileCopyrightText: 2026 Maksym Motorny
+# SPDX-License-Identifier: BSD-3-Clause
+
+load("//build:package.bzl", "volya_package")
+load("//build:rust.bzl", "volya_library")
+
+package(default_visibility = ["//visibility:public"])
+
+exports_files(["Cargo.toml"])
+
+# What the tools share (docs/architecture/build.md, Commands): commands, the
+# source tree and runfiles, the memory gate and the Simulator lock, and the
+# browser suites' runner.
+volya_library(
+    name = "volya-engine-common",
+    deps = ["//tools/devserver:volya-engine-devserver"],
+)
+
+volya_package(wasm = False)

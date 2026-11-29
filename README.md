@@ -45,8 +45,8 @@ To run locally on macOS:
 - `bazel test //:premerge`: the static checks (formatting, lints, licences; needs [`cargo-deny`](https://github.com/EmbarkStudios/cargo-deny)).
 - `bazel test //:gamedata`: the tests that read the game data.
 - `bazel test //tests/browser:chrome //tests/browser:iphone`: every browser suite in headless Chrome and Mobile Safari in the iOS Simulator (needs Xcode).
-- `bazel run //tools/xtask -- deploy`: publish to GitHub Pages.
-- `bazel run //tools/xtask -- update`: move to the latest Rust, crates, Bazel and its rules.
+- `bazel run //tools/deploy`: publish to GitHub Pages.
+- `bazel run //tools/update`: move to the latest Rust, crates, Bazel and its rules.
 
 See [docs/testing.md](docs/testing.md) and [docs/architecture/](docs/architecture/README.md).
 

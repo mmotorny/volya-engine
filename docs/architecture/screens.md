@@ -38,7 +38,7 @@ The game's own interface, drawn by the engine (`crates/volya-engine`). The app's
 - The key bound to `inventory` opens it over the running level (a gamepad's north button and the touch Inventory button too: our design); the game is not paused.
 - While it shows, only the keyboard's keys it doesn't use reach the character (`Controls::keys_only`); mouse, wheel, gamepad and touch are the screen's. The level's controls count as stopped, so the page shows the cursor's touch controls instead of the level's, releases pointer lock (the cursor follows the absolute pointer; an exit the page makes releases no held key and opens no menu, so a held W walks on).
 - The quit key closes it (the spec's Escape); the page being hidden opens the menu over it, as in a level (our choice).
-- The `debug_give_item` op puts an item into the inventory with an id from the simulation's pool (test builds only: the `test-ops` feature of `volya-engine-web`, which `cargo xtask e2e` and `web --dev` enable and the deployed build lacks).
+- The `debug_give_item` op puts an item into the inventory with an id from the simulation's pool (test builds only: the `test-ops` feature of `volya-engine-web`, which the browser suites' test site (`:site_test`) and the dev site enable and the deployed build lacks).
 
 ## The PDA window
 

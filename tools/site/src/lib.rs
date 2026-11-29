@@ -4,7 +4,7 @@
 //! The web app's site from its parts: the static files, the wasm-bindgen
 //! output, the engine's build stamp, and what the page and its service worker
 //! are told about the build (docs/architecture/build.md, The web app). Used by
-//! the Bazel rule (`build/web.bzl`, through `main.rs`) and by xtask.
+//! the Bazel rule (`build/web.bzl`, through `main.rs`) and by the deploy and parity tools.
 
 use std::fs;
 use std::io;

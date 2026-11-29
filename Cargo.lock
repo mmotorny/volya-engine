@@ -914,6 +914,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "volya-engine-common"
+version = "0.1.0"
+dependencies = [
+ "volya-engine-devserver",
+]
+
+[[package]]
 name = "volya-engine-core"
 version = "0.1.0"
 dependencies = [
@@ -926,6 +933,22 @@ dependencies = [
  "tracing-subscriber",
  "volya-engine-formats",
  "volya-engine-installer",
+]
+
+[[package]]
+name = "volya-engine-d3d9probes"
+version = "0.1.0"
+dependencies = [
+ "sha2",
+ "volya-engine-common",
+]
+
+[[package]]
+name = "volya-engine-deploy"
+version = "0.1.0"
+dependencies = [
+ "volya-engine-common",
+ "volya-engine-site",
 ]
 
 [[package]]
@@ -946,6 +969,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "volya-engine-frames-receive"
+version = "0.1.0"
+dependencies = [
+ "sha2",
+ "volya-engine-common",
+]
+
+[[package]]
+name = "volya-engine-gc"
+version = "0.1.0"
+dependencies = [
+ "volya-engine-common",
+]
+
+[[package]]
 name = "volya-engine-gog-extract"
 version = "0.1.0"
 dependencies = [
@@ -959,6 +997,29 @@ dependencies = [
  "inno",
  "md-5",
  "zlib-rs",
+]
+
+[[package]]
+name = "volya-engine-measure"
+version = "0.1.0"
+dependencies = [
+ "volya-engine-common",
+]
+
+[[package]]
+name = "volya-engine-nightly"
+version = "0.1.0"
+dependencies = [
+ "volya-engine-common",
+]
+
+[[package]]
+name = "volya-engine-parity"
+version = "0.1.0"
+dependencies = [
+ "volya-engine-common",
+ "volya-engine-devserver",
+ "volya-engine-site",
 ]
 
 [[package]]
@@ -985,10 +1046,67 @@ dependencies = [
 ]
 
 [[package]]
+name = "volya-engine-sim"
+version = "0.1.0"
+dependencies = [
+ "volya-engine-common",
+]
+
+[[package]]
+name = "volya-engine-simrec"
+version = "0.1.0"
+dependencies = [
+ "volya-engine-common",
+]
+
+[[package]]
+name = "volya-engine-simshot"
+version = "0.1.0"
+dependencies = [
+ "volya-engine-common",
+]
+
+[[package]]
 name = "volya-engine-site"
 version = "0.1.0"
 dependencies = [
  "sha2",
+]
+
+[[package]]
+name = "volya-engine-spec-lint"
+version = "0.1.0"
+dependencies = [
+ "volya-engine-common",
+]
+
+[[package]]
+name = "volya-engine-suite"
+version = "0.1.0"
+dependencies = [
+ "volya-engine-common",
+]
+
+[[package]]
+name = "volya-engine-suites"
+version = "0.1.0"
+dependencies = [
+ "volya-engine-common",
+]
+
+[[package]]
+name = "volya-engine-update"
+version = "0.1.0"
+dependencies = [
+ "sha2",
+ "volya-engine-common",
+]
+
+[[package]]
+name = "volya-engine-wait-memory"
+version = "0.1.0"
+dependencies = [
+ "volya-engine-common",
 ]
 
 [[package]]
@@ -1006,6 +1124,14 @@ dependencies = [
  "wasm-bindgen",
  "wasm-bindgen-futures",
  "web-sys",
+]
+
+[[package]]
+name = "volya-engine-wincapture"
+version = "0.1.0"
+dependencies = [
+ "volya-engine-common",
+ "volya-engine-d3d9probes",
 ]
 
 [[package]]
@@ -1071,15 +1197,6 @@ checksum = "d7d179596ff5ec0f6de4db64d54011bde6289cc49603d3a6e4ce3f329207ab88"
 dependencies = [
  "js-sys",
  "wasm-bindgen",
-]
-
-[[package]]
-name = "xtask"
-version = "0.1.0"
-dependencies = [
- "sha2",
- "volya-engine-devserver",
- "volya-engine-site",
 ]
 
 [[package]]

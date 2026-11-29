@@ -1,0 +1,26 @@
+# SPDX-FileCopyrightText: 2026 Maksym Motorny
+# SPDX-License-Identifier: BSD-3-Clause
+
+load("//build:package.bzl", "volya_package")
+load("//build:rust.bzl", "LINTS", "volya_binary")
+load("@rules_rust//rust:defs.bzl", "rust_test")
+
+package(default_visibility = ["//visibility:public"])
+
+exports_files(["Cargo.toml"])
+
+volya_binary(
+    name = "frames-receive",
+    srcs = ["src/main.rs"],
+    deps = [
+        "//tools/common:volya-engine-common",
+    ],
+)
+
+rust_test(
+    name = "frames-receive-unit",
+    crate = ":frames-receive",
+    rustc_flags = LINTS,
+)
+
+volya_package(wasm = False)

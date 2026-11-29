@@ -1,0 +1,23 @@
+# SPDX-FileCopyrightText: 2026 Maksym Motorny
+# SPDX-License-Identifier: BSD-3-Clause
+
+[package]
+name = "volya-engine-parity"
+description = "Volya Engine's parity tool: compares the test app's frames at two revisions."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[lints]
+workspace = true
+
+[[bin]]
+name = "parity"
+path = "src/main.rs"
+
+[dependencies]
+volya-engine-common = { path = "../common" }
+volya-engine-devserver = { path = "../devserver" }
+volya-engine-site = { path = "../site" }

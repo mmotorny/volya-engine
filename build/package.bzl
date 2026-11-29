@@ -56,7 +56,7 @@ def volya_package(wasm = True):
            "manual" not in r.get("tags", [])
     ]
     # Every test and test suite of the package but the static checks, for
-    # //:all_tests (which they check: //tools/xtask:areas).
+    # //:all_tests (which they check: //tools/suites:areas).
     every = [
         ":" + r["name"]
         for r in native.existing_rules().values()

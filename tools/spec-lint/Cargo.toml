@@ -1,0 +1,21 @@
+# SPDX-FileCopyrightText: 2026 Maksym Motorny
+# SPDX-License-Identifier: BSD-3-Clause
+
+[package]
+name = "volya-engine-spec-lint"
+description = "Volya Engine's spec-lint tool: flags what a clean-room spec draft may not contain."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[lints]
+workspace = true
+
+[[bin]]
+name = "spec-lint"
+path = "src/main.rs"
+
+[dependencies]
+volya-engine-common = { path = "../common" }

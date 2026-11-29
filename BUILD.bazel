@@ -6,7 +6,7 @@ exports_files([
     "Cargo.toml",
     "LICENSE",
     "deny.toml",
-    # The trigger table and the areas (//tools/xtask:areas).
+    # The trigger table and the areas (//tools/suites:areas).
     "docs/architecture/build.md",
     "tests/areas.txt",
 ])
@@ -29,11 +29,26 @@ PACKAGES = [
     "//third_party/inno",
     "//third_party/ode",
     "//third_party/rust",
+    "//tools/common",
+    "//tools/d3d9probes",
+    "//tools/deploy",
     "//tools/devserver",
+    "//tools/frames-receive",
+    "//tools/gc",
     "//tools/gog-extract",
+    "//tools/measure",
+    "//tools/nightly",
+    "//tools/parity",
+    "//tools/sim",
+    "//tools/simrec",
+    "//tools/simshot",
     "//tools/site",
+    "//tools/spec-lint",
+    "//tools/suite",
+    "//tools/suites",
+    "//tools/update",
+    "//tools/wait-memory",
     "//tools/wincapture",
-    "//tools/xtask",
 ]
 
 # The source tree, for the checks that read it (//build:spdx, :licenses).
@@ -65,12 +80,12 @@ test_suite(
 )
 
 # Every test and test suite but the static checks (which check this list,
-# //tools/xtask:areas): every package's and the root's.
+# //tools/suites:areas): every package's and the root's.
 test_suite(
     name = "all_tests",
     tags = ["manual"],
     tests = [":gamedata"] + [p + ":all_tests" for p in PACKAGES],
-    visibility = ["//tools/xtask:__pkg__"],
+    visibility = ["//tools/suites:__pkg__"],
 )
 
 # The tests that read the game data, but those that walk the whole game or
@@ -89,8 +104,8 @@ test_suite(
 )
 
 # The suites too slow for every change, run nightly on main
-# (docs/architecture/build.md, Nightly): `bazel run //tools/xtask --
-# nightly`, or `bazel test //:nightly`.
+# (docs/architecture/build.md, Nightly): `bazel run
+# //tools/nightly`, or `bazel test //:nightly`.
 test_suite(
     name = "nightly",
     tags = ["manual"],
@@ -122,7 +137,7 @@ test_suite(
     tests = [
         "//build:licenses",
         "//build:spdx",
-        "//tools/xtask:areas",
+        "//tools/suites:areas",
     ] + [p + ":lints" for p in PACKAGES],
     visibility = ["//build:__pkg__"],
 )

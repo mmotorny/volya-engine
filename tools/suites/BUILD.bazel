@@ -1,0 +1,63 @@
+# SPDX-FileCopyrightText: 2026 Maksym Motorny
+# SPDX-License-Identifier: BSD-3-Clause
+
+load("//build:package.bzl", "PREMERGE", "volya_package")
+load("//build:rust.bzl", "LINTS", "volya_binary")
+load("@rules_rust//rust:defs.bzl", "rust_test")
+
+package(default_visibility = ["//visibility:public"])
+
+exports_files(["Cargo.toml"])
+
+# `bazel run //tools/suites`: the tests a diff triggers (tests/areas.txt).
+volya_binary(
+    name = "suites",
+    srcs = [
+        "src/areas.rs",
+        "src/main.rs",
+    ],
+    # areas.rs's own tests read the file.
+    compile_data = ["//:tests/areas.txt"],
+    deps = ["//tools/common:volya-engine-common"],
+)
+
+rust_test(
+    name = "suites-unit",
+    crate = ":suites",
+    rustc_flags = LINTS,
+)
+
+# Every test and test suite but the static checks (//:all_tests): what
+# `:areas` holds tests/areas.txt's targets to.
+genquery(
+    name = "manual_tests",
+    expression = "tests(//:all_tests) + kind(test_suite, deps(//:all_tests, 2))",
+    scope = ["//:all_tests"],
+)
+
+# tests/areas.txt matches the trigger table (docs/architecture/build.md,
+# Test triggers): every test run by area has an entry, each a test.
+rust_test(
+    name = "areas",
+    srcs = [
+        "src/areas.rs",
+        "src/areas_check.rs",
+    ],
+    # areas.rs's own tests read the file too.
+    compile_data = ["//:tests/areas.txt"],
+    crate_root = "src/areas_check.rs",
+    data = [
+        ":manual_tests",
+        "//:docs/architecture/build.md",
+        "//:tests/areas.txt",
+    ],
+    env = {
+        "AREAS": "$(rootpath //:tests/areas.txt)",
+        "MANUAL_TESTS": "$(rootpath :manual_tests)",
+        "TRIGGERS_DOC": "$(rootpath //:docs/architecture/build.md)",
+    },
+    rustc_flags = LINTS,
+    tags = PREMERGE,
+)
+
+volya_package(wasm = False)

@@ -1,0 +1,18 @@
+# SPDX-FileCopyrightText: 2026 Maksym Motorny
+# SPDX-License-Identifier: BSD-3-Clause
+
+[package]
+name = "volya-engine-d3d9probes"
+description = "Volya Engine: the Direct3D 9 probes' and the physics library comparison's Windows runners."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[lints]
+workspace = true
+
+[dependencies]
+sha2.workspace = true
+volya-engine-common = { path = "../common" }

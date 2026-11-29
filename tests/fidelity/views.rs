@@ -205,7 +205,7 @@ impl Place {
 /// and the clouds' drift): ours runs from it at [`FRAME_MS`] a frame, as
 /// the original's does after frame 1 (nothing of the capture's play turns
 /// the pause on, sound-weather-ambient.md 3.1). Its parts on the capture's
-/// frame clock (`xtask wincapture`'s plan):
+/// frame clock (`//tools/wincapture:print-plan`):
 /// - 120,000: the clock is moved to 120 s once the first frame is
 ///   presented; believed to count, the logo sequence's first item turning
 ///   the pause on in a later frame (not established);

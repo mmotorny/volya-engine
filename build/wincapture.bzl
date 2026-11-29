@@ -6,7 +6,7 @@ actions: the frame clock's proxy winmm.dll, the counter's DynamoRIO client
 and volyacapture.exe built with llvm-mingw into 32-bit Windows files, and
 the driver's plan from the fidelity suite's views."""
 
-_TOOL = attr.label(default = "//tools/xtask:wincapture-action", executable = True, cfg = "exec")
+_TOOL = attr.label(default = "//tools/wincapture:action", executable = True, cfg = "exec")
 
 def _binary_impl(ctx):
     out = ctx.actions.declare_file(ctx.attr.out)

@@ -1,0 +1,52 @@
+# SPDX-FileCopyrightText: 2026 Maksym Motorny
+# SPDX-License-Identifier: BSD-3-Clause
+
+load("//build:package.bzl", "volya_package")
+load("//build:rust.bzl", "volya_binary", "volya_library")
+
+package(default_visibility = ["//visibility:public"])
+
+exports_files(["Cargo.toml"])
+
+# The Direct3D 9 probes' and the physics library comparison's Windows
+# runners (tests/d3d9probes, tests/odeharness): built, zipped, published.
+volya_library(
+    name = "volya-engine-d3d9probes",
+    deps = ["//tools/common:volya-engine-common"],
+)
+
+# The probes' actions' tool (build/d3d9probes.bzl).
+volya_binary(
+    name = "action",
+    srcs = ["src/bin/action.rs"],
+    deps = [
+        ":volya-engine-d3d9probes",
+        "//tools/common:volya-engine-common",
+    ],
+)
+
+# The runners' releases: their zips, built by `bazel run` before the tools
+# start.
+volya_binary(
+    name = "release",
+    srcs = ["src/bin/release.rs"],
+    data = ["//tests/d3d9probes:runner"],
+    env = {"VOLYA_RUNNER": "$(rootpath //tests/d3d9probes:runner)"},
+    deps = [
+        ":volya-engine-d3d9probes",
+        "//tools/common:volya-engine-common",
+    ],
+)
+
+volya_binary(
+    name = "odeharness-release",
+    srcs = ["src/bin/odeharness-release.rs"],
+    data = ["//tests/odeharness:runner"],
+    env = {"VOLYA_RUNNER": "$(rootpath //tests/odeharness:runner)"},
+    deps = [
+        ":volya-engine-d3d9probes",
+        "//tools/common:volya-engine-common",
+    ],
+)
+
+volya_package(wasm = False)

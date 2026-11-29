@@ -1,0 +1,21 @@
+# SPDX-FileCopyrightText: 2026 Maksym Motorny
+# SPDX-License-Identifier: BSD-3-Clause
+
+[package]
+name = "volya-engine-suite"
+description = "Volya Engine's suite tool: runs one browser suite on one target."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[lints]
+workspace = true
+
+[[bin]]
+name = "suite"
+path = "src/main.rs"
+
+[dependencies]
+volya-engine-common = { path = "../common" }

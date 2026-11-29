@@ -4,7 +4,7 @@
 # The areas of the tests that run by area before merging
 # (docs/architecture/build.md, Test triggers): each such target and the
 # source paths it covers. A diff that touches one of a target's paths
-# triggers it (`bazel run //tools/xtask -- suites`).
+# triggers it (`bazel run //tools/suites`).
 #
 # Format, one entry per line:
 # - `//package:target` at the start of a line begins a target's paths;
@@ -20,8 +20,8 @@
     build/browser.bzl
     tests/browser/harness.js
     tools/devserver/**
-    tools/xtask/src/e2e.rs
-    tools/xtask/src/machine.rs
+    tools/common/**
+    tools/suite/**
 
 # The iOS Simulator's driver, for the iphone suites.
 @simulator
@@ -311,8 +311,7 @@
     tests/browser/d3d9probes.*
     tests/d3d9probes/**
     build/d3d9probes.bzl
-    tools/xtask/src/d3d9probes.rs
-    tools/xtask/src/d3d9probes_action.rs
+    tools/d3d9probes/**
     crates/volya-engine-render/build.rs
     crates/volya-engine-render/src/d3d9probes.rs
     crates/volya-engine-render/src/gl.rs

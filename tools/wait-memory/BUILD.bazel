@@ -1,0 +1,19 @@
+# SPDX-FileCopyrightText: 2026 Maksym Motorny
+# SPDX-License-Identifier: BSD-3-Clause
+
+load("//build:package.bzl", "volya_package")
+load("//build:rust.bzl", "volya_binary")
+
+package(default_visibility = ["//visibility:public"])
+
+exports_files(["Cargo.toml"])
+
+volya_binary(
+    name = "wait-memory",
+    srcs = ["src/main.rs"],
+    deps = [
+        "//tools/common:volya-engine-common",
+    ],
+)
+
+volya_package(wasm = False)

@@ -3,8 +3,31 @@
 
 [workspace]
 resolver = "3"
-# Not tools/simdriver: an Xcode project (XCUITest), driven by `cargo xtask sim`.
-members = ["crates/*", "platforms/*", "tools/devserver", "tools/gog-extract", "tools/site", "tools/xtask"]
+# Not tools/simdriver: an Xcode project (XCUITest), driven by tools/sim.
+members = [
+    "crates/*",
+    "platforms/*",
+    "tools/common",
+    "tools/d3d9probes",
+    "tools/deploy",
+    "tools/devserver",
+    "tools/frames-receive",
+    "tools/gc",
+    "tools/gog-extract",
+    "tools/measure",
+    "tools/nightly",
+    "tools/parity",
+    "tools/sim",
+    "tools/simrec",
+    "tools/simshot",
+    "tools/site",
+    "tools/spec-lint",
+    "tools/suite",
+    "tools/suites",
+    "tools/update",
+    "tools/wait-memory",
+    "tools/wincapture",
+]
 
 [workspace.package]
 version = "0.1.0"
@@ -13,7 +36,7 @@ license = "BSD-3-Clause"
 repository = "https://github.com/mmotorny/volya-engine"
 
 [workspace.dependencies]
-# xtask installs the wasm-bindgen CLI matching Cargo.lock.
+# The update tool pins the wasm-bindgen CLI to Cargo.lock.
 wasm-bindgen = "0.2"
 web-sys = "0.3"
 js-sys = "0.3"

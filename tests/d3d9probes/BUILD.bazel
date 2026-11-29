@@ -27,7 +27,7 @@ d3d9probes_references(
 )
 
 # The Windows runner, d3d9probes.exe and README.txt (docs/testing.md;
-# `bazel run //tools/xtask -- d3d9probes release` publishes it).
+# `bazel run //tools/d3d9probes:release` publishes it).
 d3d9probes_zip(
     name = "runner",
     srcs = [

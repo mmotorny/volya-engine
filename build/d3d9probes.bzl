@@ -6,7 +6,7 @@ built with llvm-mingw into a 32-bit Windows executable, packed into the
 Windows runner zip, and real hardware's results gathered as the
 `d3d9probes` suite's references."""
 
-_TOOL = attr.label(default = "//tools/xtask:d3d9probes-action", executable = True, cfg = "exec")
+_TOOL = attr.label(default = "//tools/d3d9probes:action", executable = True, cfg = "exec")
 
 def _exe_impl(ctx):
     out = ctx.actions.declare_file(ctx.attr.out)

@@ -53,7 +53,7 @@ odeharness_ours(
     within = "platform/odeharness",
 )
 
-# The Windows runner (`bazel run //tools/xtask -- odeharness release`
+# The Windows runner (`bazel run //tools/d3d9probes:odeharness-release`
 # publishes it): odeharness.exe, README.txt and ours\.
 d3d9probes_zip(
     name = "runner",
