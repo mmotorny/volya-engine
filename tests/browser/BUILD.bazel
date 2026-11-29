@@ -52,6 +52,7 @@ REFERENCES = {"platform": "//tests/odeharness:platform_references"}
 # Against the original's frames (Chrome only, docs/testing.md).
 browser_suite(
     references = "//tests/fidelity:frames",
+    references_root = "//tests/fidelity:frames_root",
     suite = "fidelity",
     tags = ALONE,
     target = "chrome",
@@ -62,6 +63,7 @@ browser_suite(
 # only, docs/testing.md).
 browser_suite(
     references = "//tests/fidelity:audio",
+    references_root = "//tests/fidelity:audio_root",
     suite = "audio-fidelity",
     target = "chrome",
     timeout = WHOLE_GAME,

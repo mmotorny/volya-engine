@@ -41,7 +41,11 @@ const SUITES: &[&str] = &[
     "audio-fidelity",
     "d3d9probes",
 ];
-/// Suites served references Bazel made (`VOLYA_REFERENCES`) rather than
+/// Suites served references Bazel made (the runner's REFERENCES: the
+/// original's frames, `//tests/fidelity:frames`, or captured audio,
+/// `//tests/fidelity:audio`, the Direct3D 9 probes' results,
+/// `//tests/d3d9probes:references`, or the physics comparison's native
+/// outputs, `//tests/odeharness:platform_references`) rather than
 /// VOLYA_COMPARE_DIR's.
 const REFERENCE_SUITES: &[&str] = &["platform", "fidelity", "audio-fidelity", "d3d9probes"];
 const TARGETS: &[&str] = &["chrome", "iphone"];
@@ -97,33 +101,61 @@ const SIMULATOR_NAME: &str = "Volya Engine iPhone 17 Pro Max";
 const SIMULATOR_TYPE: &str = "com.apple.CoreSimulator.SimDeviceType.iPhone-17-Pro-Max";
 const IOS_RUNTIME_PREFIX: &str = "com.apple.CoreSimulator.SimRuntime.iOS-";
 
-/// Runs `suite` on `target` (the `suite` task): the site and the suites
-/// from VOLYA_SITE, VOLYA_SITE_NEXT and VOLYA_TESTS (Bazel's browser suite
-/// tests, docs/architecture/build.md, Browser suites).
-pub fn suite(target: &str, suite: &str) -> Result {
+/// Runs `suite` on `target` (the `suite` task, Bazel's browser suite tests,
+/// docs/architecture/build.md, Browser suites): the sites `site` and `next`
+/// and `references` as runfiles paths (`$(rootpath)`), the suites from
+/// VOLYA_TESTS.
+pub fn suite(
+    target: &str,
+    suite: &str,
+    site: &str,
+    next: &str,
+    references: Option<&str>,
+) -> Result {
     if !TARGETS.contains(&target) || !SUITES.contains(&suite) {
         return Err(format!(
             "expected a target of {TARGETS:?} and a suite of {SUITES:?}"
         ));
     }
-    let dir = |var: &str| {
-        env::var_os(var)
-            .map(PathBuf::from)
-            .ok_or_else(|| format!("{var} is unset"))
-    };
+    let tests = env::var_os("VOLYA_TESTS").ok_or("VOLYA_TESTS is unset")?;
+    let references =
+        references.and_then(|path| references_root(&crate::runfile(Path::new(path)), suite));
     run_on(
         target,
         suite,
-        &dir("VOLYA_SITE")?,
-        &dir("VOLYA_SITE_NEXT")?,
-        &dir("VOLYA_TESTS")?,
+        &crate::runfile(Path::new(site)),
+        &crate::runfile(Path::new(next)),
+        Path::new(&tests),
+        references.as_deref(),
     )
+}
+
+/// The folder holding `suite/` that a suite of [`REFERENCE_SUITES`]
+/// compares with, from `path`: the folder (a directory output, as
+/// `//tests/d3d9probes:references`) or a file in it (the original's
+/// outputs' `root.txt`, build/original_frames.bzl). None when it holds no
+/// `suite/`, as the original's outputs on a machine without them.
+fn references_root(path: &Path, suite: &str) -> Option<PathBuf> {
+    let root = if path.is_dir() {
+        path.to_path_buf()
+    } else {
+        path.parent()?.to_path_buf()
+    };
+    root.join(suite).is_dir().then_some(root)
 }
 
 /// Runs `suite` on `target` on the sites `site` and `next` with the
 /// suites in `tests` (a test's runfiles, or the workspace's for a
-/// measurement, `measure.rs`).
-pub fn run_on(target: &str, suite: &str, site: &Path, next: &Path, tests: &Path) -> Result {
+/// measurement, `measure.rs`), a suite of [`REFERENCE_SUITES`] with
+/// `references` (see [`references_root`]).
+pub fn run_on(
+    target: &str,
+    suite: &str,
+    site: &Path,
+    next: &Path,
+    tests: &Path,
+    references: Option<&Path>,
+) -> Result {
     // The suites' own directory, as the server serves nothing reached through
     // a link out of its mount and runfiles are links to the sources.
     let tests = fs::canonicalize(tests.join("harness.js"))
@@ -145,7 +177,15 @@ pub fn run_on(target: &str, suite: &str, site: &Path, next: &Path, tests: &Path)
     };
     let (server, port, reports) = serve(site, next, &tests, kept)?;
     step(&format!("Browser suite {suite} on {target}"));
-    let outcome = run_suite(&server, port, &reports, simulator.as_ref(), target, suite);
+    let outcome = run_suite(
+        &server,
+        port,
+        &reports,
+        simulator.as_ref(),
+        target,
+        suite,
+        references,
+    );
     let size = match (profile, &simulator) {
         (Some(profile), _) => Some(profile.check_size()),
         (None, Some(simulator)) => Some(simulator.check_size()),
@@ -211,13 +251,14 @@ fn run_suite(
     simulator: Option<&Simulator>,
     target: &str,
     suite: &str,
+    references: Option<&Path>,
 ) -> std::result::Result<(), String> {
     // The fidelity suite compares with the original's frames (the local
     // cache's), the d3d9probes suite with the probes' results, the
     // platform suite with the native physics outputs, the others with
     // VOLYA_COMPARE_DIR's.
     let references = if REFERENCE_SUITES.contains(&suite) {
-        bazel_references()
+        references.map(Path::to_path_buf)
     } else {
         std::env::var_os("VOLYA_COMPARE_DIR").map(PathBuf::from)
     };
@@ -257,16 +298,6 @@ fn run_suite(
             Err(format!("{suite} on {target}: {error}"))
         }
     }
-}
-
-/// What a suite of [`REFERENCE_SUITES`] compares with, Bazel's
-/// (`VOLYA_REFERENCES`): the original's frames (`//tests/fidelity:frames`)
-/// or captured audio (`//tests/fidelity:audio`),
-/// the Direct3D 9 probes' results (`//tests/d3d9probes:references`) or the
-/// physics comparison's native outputs
-/// (`//tests/odeharness:platform_references`).
-fn bazel_references() -> Option<PathBuf> {
-    env::var_os("VOLYA_REFERENCES").map(|dir| crate::runfile(Path::new(&dir)))
 }
 
 /// The kept Chrome profile's directory (see [`KEPT_PROFILE`]), one for the

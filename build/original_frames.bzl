@@ -9,7 +9,9 @@ is the fidelity suite's frames (`original-frames/fidelity/`: `<view>.png`,
 `<view>.user.ltx`, `<view>.saved.ltx`), `original_audio` the audio-fidelity
 suite's captures (`original-audio/audio-fidelity/`: `<walk>.wav`,
 `<walk>.frames.txt`, `<walk>-start.png`, `<walk>-segNN.png`, `<walk>-end.png`). Game assets: local only, never committed, published or
-deployed. No folder: no files."""
+deployed. No folder: no files. `@<name>//:root` is a file beside
+`<suite>/`, always there, naming the folder to the suite's runner
+(build/browser.bzl): `$(rootpath)` of no files fails analysis (measured)."""
 
 def _files(dir):
     """Every file below `dir`, with its path there (Starlark has no recursion)."""
@@ -36,7 +38,16 @@ def _impl(rctx):
         rctx.watch_tree(dir)
         for path, name in _files(dir):
             rctx.symlink(path, suite + "/" + name)
+    rctx.file("root.txt", "The folder holding {}/.\n".format(suite))
     rctx.file("BUILD.bazel", """\
+exports_files(["root.txt"], visibility = ["//visibility:public"])
+
+alias(
+    name = "root",
+    actual = "root.txt",
+    visibility = ["//visibility:public"],
+)
+
 filegroup(
     name = "files",
     srcs = glob(["{suite}/**"], allow_empty = True),

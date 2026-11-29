@@ -31,4 +31,17 @@ alias(
     visibility = ["//tests/browser:__pkg__"],
 )
 
+# The folders holding them, the runner's (build/browser.bzl).
+alias(
+    name = "frames_root",
+    actual = "@original_frames//:root",
+    visibility = ["//tests/browser:__pkg__"],
+)
+
+alias(
+    name = "audio_root",
+    actual = "@original_audio//:root",
+    visibility = ["//tests/browser:__pkg__"],
+)
+
 volya_package(wasm = False)

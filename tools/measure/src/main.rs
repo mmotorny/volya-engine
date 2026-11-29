@@ -59,6 +59,7 @@ fn run(args: &[&str]) -> Result {
         &site,
         &next,
         &root().join("tests/browser"),
+        None,
     )
 }
 
