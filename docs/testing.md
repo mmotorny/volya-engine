@@ -11,7 +11,7 @@ The game renders to an opaque WebGL 2 canvas, so DOM-level tools can't see it. T
 
 ## Tooling
 
-All testing is local, and every test is a Bazel target (docs/architecture/build.md), its result cached and shared by every worktree. `bazel test //:premerge` runs the static checks (SPDX, licences, fmt, clippy) that gate a merge. `bazel test //...` runs every test that isn't `manual`: the static checks, unit and game-data tests and the smoke, platform, render and import suites on Chrome. A browser suite is `//tests/browser:<suite>_<target>` (dashes as underscores, e.g. `bazel test //tests/browser:render_level_chrome`), the rest `manual`; `:chrome` and `:iphone` name every suite on a target, `:game_chrome` the game suites.
+All testing is local, and every test is a Bazel target (docs/architecture/build.md), its result cached and shared by every worktree. `bazel test //:premerge` runs the static checks (SPDX, licences, fmt, clippy) that gate a merge. `bazel test //...` runs the hermetic tests (unit tests and spec self-tests); the game-data tests (`//:gamedata`) and browser suites are `manual`, run by name when their trigger says (docs/architecture/build.md, Test sets and Test triggers). A browser suite is `//tests/browser:<suite>_<target>` (dashes as underscores, e.g. `bazel test //tests/browser:render_level_chrome`); `:chrome` and `:iphone` name every suite on a target, `:game_chrome` the game suites.
 
 | Layer | How | Where |
 |---|---|---|
