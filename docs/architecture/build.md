@@ -60,12 +60,12 @@ Both stay as they are, run by `cargo_build_script`:
 
 | Set | Target | Tag |
 |---|---|---|
-| Static checks (formatting, lints, licences), they gate merging | `//:premerge` | `check` |
+| Static checks (formatting, lints, licences), they gate merging | `//:premerge` | `premerge` |
 | Tests that read the game data | `//:gamedata`, or a package's `:gamedata` | `gamedata` |
 | Browser suites | `//tests/browser:<suite>_<target>`, or a group | `browser` |
 | The nightly set (below) | `//:nightly` | |
 
-`//build:default_only` (in `//:premerge`) fails when `bazel test //...` would run a test tagged `check`, `gamedata` or `browser`: a genquery over `//:default_tests`, which names every package's `default_tests` (made by `volya_checks()`: the package's tests and test suites not tagged `manual`, named explicitly, as genquery takes no wildcards). Every `test_suite` is `manual` too: one matched by `//...` runs every test it names, manual ones included (measured, Browser suites). `bazel test //...` still builds every non-manual target (the sites among them).
+`//build:default_only` (in `//:premerge`) fails when `bazel test //...` would run a test tagged `premerge`, `gamedata` or `browser`: a genquery over `//:default_tests`, which names every package's `default_tests` (made by `volya_package()`: the package's tests and test suites not tagged `manual`, named explicitly, as genquery takes no wildcards). Every `test_suite` is `manual` too: one matched by `//...` runs every test it names, manual ones included (measured, Browser suites). `bazel test //...` still builds every non-manual target (the sites among them).
 
 ## Test triggers
 
@@ -78,7 +78,7 @@ Every manual test (`bazel query 'attr(tags, manual, tests(//...))'`) has exactly
 |---|---|
 | `//:gamedata`: every test tagged `gamedata` but the measurements | Nightly |
 | `//tests/browser:game_startup_chrome` (where `smoke_chrome` was), `:game_level_chrome`, `:game_input_chrome`, `:game_memory_chrome` (a report) | Nightly |
-| `//:premerge`: every test tagged `check` | By area: every change (`**`) |
+| `//:premerge`: every test tagged `premerge` | By area: every change (`**`) |
 | Chrome: `smoke`, `platform`, `input`, `import`, `audio`, `render`, `render-screens`, `render-level`, `draw-calls`, `d3d9probes`, `fidelity`, `audio-fidelity`, `game-screens` | By area |
 | iPhone: every suite | By area: the page, input, audio, storage and WebGL 2 path its suite exercises |
 | The measurements and walks: `//crates/volya-engine-core:collision_rays`, `:particles_cost`, `:simulation_cost`, `//crates/volya-engine:level_memory`, `:loading_memory`, `:transcode`, `:visuals` | By area |
@@ -92,16 +92,16 @@ Every manual test (`bazel query 'attr(tags, manual, tests(//...))'`) has exactly
 
 ## Static checks
 
-Tests in `//:premerge` (a `test_suite`), cached like any test. Every package's `BUILD.bazel` ends with `volya_checks()` (`build/checks.bzl`), which makes its `fmt`, `clippy`, `clippy_wasm` and `all_files` from the Rust targets it declares, and the root's `PACKAGES` lists every package: a new package adds both. Only static checks: nothing that builds the engine or runs a browser (those run in `//...` and by name). Each is tagged `check` and `manual` (`CHECK`, Test sets); a package's suite `:lints` (its `fmt`, `clippy` and `clippy_wasm`) takes only tests so tagged (an empty `test_suite` would take every non-manual test of the package), and `//build:checks_static` fails on any test of `//:premerge` without the tag (a `genquery` of them).
+Tests in `//:premerge` (a `test_suite`), cached like any test. Every package's `BUILD.bazel` ends with `volya_package()` (`build/package.bzl`), which makes its `fmt`, `clippy`, `clippy_wasm` and `all_files` from the Rust targets it declares, and the root's `PACKAGES` lists every package: a new package adds both. Only static checks: nothing that builds the engine or runs a browser (those run in `//...` and by name). Each is tagged `premerge` and `manual` (`PREMERGE`, Test sets); a package's suite `:lints` (its `fmt`, `clippy` and `clippy_wasm`) takes only tests so tagged (an empty `test_suite` would take every non-manual test of the package), and `//build:premerge_only` fails on any test of `//:premerge_checks` (`//:premerge` but its guards) without the tag (a `genquery` of them).
 
 | Check | Target |
 |---|---|
 | Format | `<package>:fmt`, rules_rust's `rustfmt_test` over the package's Rust targets |
 | Clippy, native and wasm | `<package>:clippy` and `:clippy_wasm`, `rust_clippy_test` (the second on `//build/platforms:wasm32`), failing on warnings (`clippy_flags=-Dwarnings` in `.bazelrc`) |
 | SPDX headers | `//build:spdx`, a Rust test over `//:all_files` (the root's files and every package's) in its runfiles |
-| Static only | `//build:checks_static`: every test of `//:premerge` is tagged `check` |
+| Static only | `//build:premerge_only`: every test of `//:premerge_checks` is tagged `premerge` |
 | Hermetic default | `//build:default_only`: `bazel test //...` runs no check, game-data test or browser suite (Test sets) |
-| Areas | `//tools/xtask:areas`: every test the trigger table runs by area has an entry in `tests/areas.txt`, and every entry is a test or test suite (a genquery over `//:all_tests`, which names every package's `all_tests`, made by `volya_checks()`: its tests and suites but the static checks, which would make a cycle) |
+| Areas | `//tools/xtask:areas`: every test the trigger table runs by area has an entry in `tests/areas.txt`, and every entry is a test or test suite (a genquery over `//:all_tests`, which names every package's `all_tests`, made by `volya_package()`: its tests and suites but the static checks, which would make a cycle) |
 | Pins | `//build:pins`: MODULE.bazel's wasm-bindgen CLI equals Cargo.lock's crate |
 | Licences | `//build:licenses`: cargo-deny's licences, bans and sources over the workspace in its runfiles, with the toolchain's cargo; `no-sandbox` and `requires-network` (it reads the crates' metadata). cargo-deny is installed on the machine (`@local_tools`, its version an input). Advisories are left to `update`: they change with the day, not with an input. |
 | Third-party notices | `//platforms/web:notices`: the site's notices build (The web app): every crate and component the release wasm links declares its licence, on deny.toml's allow-list, with its text; every served file is ours |

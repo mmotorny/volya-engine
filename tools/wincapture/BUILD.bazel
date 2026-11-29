@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: 2026 Maksym Motorny
 # SPDX-License-Identifier: BSD-3-Clause
 
-load("//build:checks.bzl", "volya_checks")
+load("//build:package.bzl", "volya_package")
 load("//build:d3d9probes.bzl", "d3d9probes_zip")
 load("//build:wincapture.bzl", "wincapture_binary", "wincapture_plan")
 load("@rules_cc//cc:defs.bzl", "cc_test")
@@ -137,4 +137,4 @@ d3d9probes_zip(
     },
 )
 
-volya_checks(wasm = False)
+volya_package(wasm = False)

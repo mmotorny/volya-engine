@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: BSD-3-Clause
 
 //! `bazel test //...` holds only hermetic, deterministic tests
-//! (docs/architecture/build.md, Tests): no static check (`check`), game-data
+//! (docs/architecture/build.md, Tests): no static check (`premerge`), game-data
 //! test (`gamedata`) or browser suite (`browser`). `:default_unwanted` (a
 //! genquery over every package's `default_tests`) lists those it would run.
 

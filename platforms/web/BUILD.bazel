@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: 2026 Maksym Motorny
 # SPDX-License-Identifier: BSD-3-Clause
 
-load("//build:checks.bzl", "CHECK", "volya_checks")
+load("//build:package.bzl", "PREMERGE", "volya_package")
 load("//build:notices.bzl", "third_party_notices")
 load("//build:rust.bzl", "LINTS")
 load("//build:web.bzl", "next_site", "web_site")
@@ -50,7 +50,7 @@ third_party_notices(
 
 build_test(
     name = "notices",
-    tags = CHECK,
+    tags = PREMERGE,
     targets = [":third_party_notices"],
 )
 
@@ -90,4 +90,4 @@ next_site(
     static = STATIC,
 )
 
-volya_checks()
+volya_package()

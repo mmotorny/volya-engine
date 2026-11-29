@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: 2026 Maksym Motorny
 # SPDX-License-Identifier: BSD-3-Clause
 
-load("//build:checks.bzl", "CHECK", "volya_checks")
+load("//build:package.bzl", "PREMERGE", "volya_package")
 load("@bazel_skylib//rules:common_settings.bzl", "bool_flag")
 load("@rules_rust//rust:defs.bzl", "rust_test")
 
@@ -32,7 +32,7 @@ rust_test(
     name = "spdx",
     srcs = ["spdx_test.rs"],
     data = ["//:all_files"],
-    tags = CHECK,
+    tags = PREMERGE,
 )
 
 # Build output stays ignored.
@@ -40,7 +40,7 @@ rust_test(
     name = "gitignore",
     srcs = ["gitignore_test.rs"],
     data = ["//:.gitignore"],
-    tags = CHECK,
+    tags = PREMERGE,
 )
 
 # Versions pinned twice agree.
@@ -51,7 +51,7 @@ rust_test(
         "//:Cargo.lock",
         "//:MODULE.bazel",
     ],
-    tags = CHECK,
+    tags = PREMERGE,
 )
 
 # Dependencies are permissively licensed (cargo-deny, installed on the
@@ -72,26 +72,27 @@ rust_test(
         "CARGO_DENY": "$(rootpath @local_tools//:cargo-deny)",
         "WORKSPACE_MANIFEST": "$(rootpath //:Cargo.toml)",
     },
-    tags = CHECK + [
+    tags = PREMERGE + [
         "no-sandbox",
         "requires-network",
     ],
 )
 
-# The static checks are only static checks: every test of //:premerge is
-# tagged `check` (the query lists those that aren't).
+# The static checks are only static checks: every test of //:premerge_checks
+# (//:premerge but its guards) is tagged `premerge` (the query lists those
+# that aren't).
 genquery(
-    name = "unchecked_tests",
-    expression = "tests(//:static_checks) except attr(tags, '[^a-z_-]check[^a-z_-]', tests(//:static_checks))",
-    scope = ["//:static_checks"],
+    name = "premerge_unwanted",
+    expression = "tests(//:premerge_checks) except attr(tags, '[^a-z_-]premerge[^a-z_-]', tests(//:premerge_checks))",
+    scope = ["//:premerge_checks"],
 )
 
 rust_test(
-    name = "checks_static",
-    srcs = ["checks_static_test.rs"],
-    data = [":unchecked_tests"],
-    env = {"UNCHECKED_TESTS": "$(rootpath :unchecked_tests)"},
-    tags = CHECK,
+    name = "premerge_only",
+    srcs = ["premerge_only_test.rs"],
+    data = [":premerge_unwanted"],
+    env = {"PREMERGE_UNWANTED": "$(rootpath :premerge_unwanted)"},
+    tags = PREMERGE,
 )
 
 # `bazel test //...` runs only hermetic, deterministic tests: no static
@@ -99,7 +100,7 @@ rust_test(
 # run, from every package's `default_tests` (genquery takes no wildcards).
 genquery(
     name = "default_unwanted",
-    expression = "attr(tags, '[^a-z_-](check|gamedata|browser)[^a-z_-]', tests(//:default_tests))",
+    expression = "attr(tags, '[^a-z_-](premerge|gamedata|browser)[^a-z_-]', tests(//:default_tests))",
     scope = ["//:default_tests"],
 )
 
@@ -108,7 +109,7 @@ rust_test(
     srcs = ["default_only_test.rs"],
     data = [":default_unwanted"],
     env = {"DEFAULT_UNWANTED": "$(rootpath :default_unwanted)"},
-    tags = CHECK,
+    tags = PREMERGE,
 )
 
-volya_checks(wasm = False)
+volya_package(wasm = False)

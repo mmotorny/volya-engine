@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: 2026 Maksym Motorny
 # SPDX-License-Identifier: BSD-3-Clause
 
-"""A package's static checks (docs/architecture/build.md, Static checks):
+"""Every package's own targets (docs/architecture/build.md, Static checks):
 rustfmt and clippy over its Rust targets, natively and for wasm32, its
 files for the SPDX check, and the tests `bazel test //...` runs in it, for
 //build:default_only. Called last in every BUILD.bazel."""
@@ -10,11 +10,11 @@ load("@rules_rust//rust:defs.bzl", "rust_clippy_test", "rustfmt_test")
 
 _RUST_KINDS = ["rust_binary", "rust_library", "rust_shared_library", "rust_test"]
 
-# A static check's tags: `check` for //build:checks_static, `manual` to keep
+# A static check's tags: `premerge` for //build:premerge_only, `manual` to keep
 # it out of `bazel test //...` (they gate merging, by name: `//:premerge`).
-CHECK = ["check", "manual"]
+PREMERGE = ["premerge", "manual"]
 
-def volya_checks(wasm = True):
+def volya_package(wasm = True):
     """`fmt`, `clippy`, `clippy_wasm`, `all_files` and the suites `lints`,
     `default_tests` and `all_tests`.
 
@@ -31,12 +31,12 @@ def volya_checks(wasm = True):
         rustfmt_test(
             name = "fmt",
             targets = targets,
-            tags = CHECK,
+            tags = PREMERGE,
         )
         rust_clippy_test(
             name = "clippy",
             targets = targets,
-            tags = CHECK,
+            tags = PREMERGE,
         )
         lints += [":fmt", ":clippy"]
         if wasm:
@@ -44,7 +44,7 @@ def volya_checks(wasm = True):
                 name = "clippy_wasm",
                 platform = Label("//build/platforms:wasm32"),
                 targets = targets,
-                tags = CHECK,
+                tags = PREMERGE,
             )
             lints.append(":clippy_wasm")
     # What `bazel test //...` runs in the package, named explicitly: its tests
@@ -61,18 +61,18 @@ def volya_checks(wasm = True):
         ":" + r["name"]
         for r in native.existing_rules().values()
         if (r["kind"].endswith("_test") or r["kind"] == "test_suite") and
-           "check" not in r.get("tags", [])
+           "premerge" not in r.get("tags", [])
     ]
     native.filegroup(
         name = "all_files",
         srcs = native.glob(["**"], allow_empty = True),
         visibility = ["//:__pkg__"],
     )
-    # Tagged `check`: an empty `tests` would mean every non-manual test of
+    # Tagged `premerge`: an empty `tests` would mean every non-manual test of
     # the package, the tag keeps it to static checks.
     native.test_suite(
         name = "lints",
-        tags = CHECK,
+        tags = PREMERGE,
         tests = lints,
         visibility = ["//:__pkg__"],
     )

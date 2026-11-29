@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: BSD-3-Clause
 
 load("@gog_installer//:defs.bzl", "GOG_INSTALLER")
-load("//build:checks.bzl", "CHECK", "volya_checks")
+load("//build:package.bzl", "PREMERGE", "volya_package")
 load("//build:rust.bzl", "LINTS", "volya_binary")
 load("@rules_rust//rust:defs.bzl", "rust_test")
 
@@ -95,7 +95,7 @@ rust_test(
         "TRIGGERS_DOC": "$(rootpath //:docs/architecture/build.md)",
     },
     rustc_flags = LINTS,
-    tags = CHECK,
+    tags = PREMERGE,
 )
 
-volya_checks(wasm = False)
+volya_package(wasm = False)

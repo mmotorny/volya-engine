@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: BSD-3-Clause
 
 load("//build:browser.bzl", "browser_suite", "suite_group")
-load("//build:checks.bzl", "volya_checks")
+load("//build:package.bzl", "volya_package")
 
 # The browser suites (docs/architecture/build.md, Browser suites; the list
 # is tools/xtask/src/e2e.rs's SUITES): `bazel test
@@ -158,4 +158,4 @@ suite_group(
     ],
 )
 
-volya_checks(wasm = False)
+volya_package(wasm = False)

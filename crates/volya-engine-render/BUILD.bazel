@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: 2026 Maksym Motorny
 # SPDX-License-Identifier: BSD-3-Clause
 
-load("//build:checks.bzl", "volya_checks")
+load("//build:package.bzl", "volya_package")
 load("//build:rust.bzl", "volya_library")
 load("@crates//:defs.bzl", "all_crate_deps")
 load("@rules_rust//cargo:defs.bzl", "cargo_build_script")
@@ -32,4 +32,4 @@ volya_library(
     ],
 )
 
-volya_checks()
+volya_package()

@@ -13,7 +13,7 @@ exports_files([
     "tests/areas.txt",
 ])
 
-# Every package. A new package adds its `volya_checks()` and a line here.
+# Every package. A new package adds its `volya_package()` and a line here.
 PACKAGES = [
     "//build",
     "//build/platforms",
@@ -106,20 +106,20 @@ test_suite(
 )
 
 # The static checks that gate a merge: `bazel test //:premerge`. Each is
-# tagged `check` and `manual` (//build:checks_static, :default_only): nothing
+# tagged `premerge` and `manual` (//build:premerge_only, :default_only): nothing
 # that builds the engine or runs a browser.
 test_suite(
     name = "premerge",
     tags = ["manual"],
     tests = [
-        ":static_checks",
-        "//build:checks_static",
+        ":premerge_checks",
+        "//build:premerge_only",
         "//build:default_only",
     ],
 )
 
 test_suite(
-    name = "static_checks",
+    name = "premerge_checks",
     tags = ["manual"],
     tests = [
         "//build:gitignore",

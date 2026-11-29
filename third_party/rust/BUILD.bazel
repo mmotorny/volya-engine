@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: 2026 Maksym Motorny
 # SPDX-License-Identifier: BSD-3-Clause
 
-load("//build:checks.bzl", "volya_checks")
+load("//build:package.bzl", "volya_package")
 load("//build:notices.bzl", "third_party")
 
 # The Rust standard library the wasm links (build/notices.bzl): the Rust
@@ -22,4 +22,4 @@ third_party(
     visibility = ["//platforms/web:__pkg__"],
 )
 
-volya_checks(wasm = False)
+volya_package(wasm = False)

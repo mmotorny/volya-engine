@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: 2026 Maksym Motorny
 # SPDX-License-Identifier: BSD-3-Clause
 
-load("//build:checks.bzl", "volya_checks")
+load("//build:package.bzl", "volya_package")
 load("//build:rust.bzl", "volya_binary")
 
 package(default_visibility = ["//visibility:public"])
@@ -16,4 +16,4 @@ volya_binary(
     deps = ["//crates/volya-engine-installer"],
 )
 
-volya_checks(wasm = False)
+volya_package(wasm = False)

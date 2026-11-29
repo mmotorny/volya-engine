@@ -147,7 +147,7 @@ fn rows_name_tests_by_label_or_by_suite() {
 | Tests | Trigger |
 |---|---|
 | `//:gamedata` | Nightly |
-| `//:premerge`: every test tagged `check` | By area: every change (`**`) |
+| `//:premerge`: every test tagged `premerge` | By area: every change (`**`) |
 | Chrome: `smoke`, `import` | By area |
 | iPhone: every suite | By area: some |
 | The measurements: `//a/b:c`, `:d`, `//e:f` | By area |
