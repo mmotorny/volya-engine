@@ -6,8 +6,9 @@ load("//build:package.bzl", "volya_package")
 
 # The browser suites (docs/architecture/build.md, Browser suites; the list
 # is tools/common/src/e2e.rs's SUITES): `bazel test
-# //tests/browser:<suite>_<target>`, or a group. Every suite is manual
-# (browser_suite): none runs in `bazel test //...`.
+# --config=nightly //tests/browser:<suite>_<target>`, or a group. Every
+# suite is in the nightly tier but the one-off d3d9probes (browser_suite):
+# none runs in `bazel test //...`.
 
 # Measurements and the iOS Simulator: alone on the machine.
 ALONE = ["exclusive"]
@@ -67,9 +68,10 @@ browser_suite(
 )
 
 # Our replay of the Direct3D 9 probes' scenes against their results on real
-# hardware (Chrome only, docs/testing.md).
+# hardware (Chrome only, docs/testing.md): an investigation, one-off.
 browser_suite(
     gamedata = False,
+    oneoff = True,
     references = "//tests/d3d9probes:references",
     suite = "d3d9probes",
     target = "chrome",
@@ -102,8 +104,8 @@ browser_suite(
     ]
 ]
 
-# Groups (manual tests named explicitly): every suite on a target, the
-# game suites on Chrome: `bazel test //tests/browser:chrome`.
+# Groups: every suite on a target, the game suites on Chrome: `bazel test
+# --config=nightly //tests/browser:chrome`.
 suite_group(
     name = "chrome",
     tests = [

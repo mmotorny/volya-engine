@@ -61,25 +61,28 @@ browser_suite_test = rule(
 MEASURING = ["draw-calls", "fidelity", "game-level", "game-memory"]
 
 def suite_group(name, tests):
-    """A test_suite of browser suites, itself manual: `bazel test //...`
-    would otherwise run every test it names, manual ones included.
+    """A test_suite of browser suites. The tier filter applies to the tests
+    it expands to (docs/architecture/build.md, Tier mechanism), so it needs
+    no `manual`.
 
     Args:
         name: the group's name.
         tests: the suites.
     """
-    native.test_suite(name = name, tags = ["manual"], tests = tests)
+    native.test_suite(name = name, tests = tests)
 
-def browser_suite(suite, target, tags = [], timeout = "moderate", gamedata = True, references = None):
+def browser_suite(suite, target, tags = [], timeout = "moderate", gamedata = True, references = None, oneoff = False):
     """`<suite>_<target>`: the browser suite `suite` on `target`.
 
     Args:
         suite: the suite's name (tests/browser/<suite>.js).
         target: `chrome` or `iphone`.
-        tags: tags besides the ones every suite has (`browser`, `manual`).
+        tags: tags besides the ones every suite has (`browser`, its tier's).
         timeout: Bazel's timeout (the suite's report timeout is its own).
         gamedata: whether the suite reads the installer.
         references: what the page compares with (the fidelity, d3d9probes and platform suites').
+        oneoff: in the one-off tier instead of the nightly one
+            (docs/architecture/build.md, Test tiers).
     """
     # The iOS Simulator and the measurements run alone on the machine.
     if (target == "iphone" or suite in MEASURING) and "exclusive" not in tags:
@@ -96,9 +99,9 @@ def browser_suite(suite, target, tags = [], timeout = "moderate", gamedata = Tru
         site_next = "//platforms/web:site_next",
         suite = suite,
         suite_files = native.glob(["*.js", "*.html"]),
-        # Never in `bazel test //...`, only by name or group (manual); the
-        # real browser and Simulator, profiles outside the execroot; one
-        # browser suite at a time per invocation (--local_resources).
-        tags = ["browser", "manual", "no-sandbox", "resources:browser:1"] + tags,
+        # The nightly or one-off tier, never `bazel test //...`; the real
+        # browser and Simulator, profiles outside the execroot; one browser
+        # suite at a time per invocation (--local_resources).
+        tags = ["browser", "oneoff" if oneoff else "nightly", "no-sandbox", "resources:browser:1"] + tags,
         timeout = timeout,
     )

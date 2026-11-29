@@ -105,8 +105,11 @@ fn update() -> Result {
         &["run", "@rules_rust//tools/rust_analyzer:gen_rust_project"],
     ))?;
 
-    step("Checks");
-    run(&mut cmd("bazel", &["test", "//:premerge"]))?;
+    // The fast and premerge tiers (docs/architecture/build.md, Test tiers).
+    step("Fast tests");
+    run(&mut cmd("bazel", &["test", "//..."]))?;
+    step("Premerge tests");
+    run(&mut cmd("bazel", &["test", "--config=premerge", "//..."]))?;
     step("Advisories");
     run(&mut cmd(
         "cargo-deny",

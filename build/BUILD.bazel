@@ -59,38 +59,4 @@ rust_test(
     ],
 )
 
-# The static checks are only static checks: every test of //:premerge_checks
-# (//:premerge but its guards) is tagged `premerge` (the query lists those
-# that aren't).
-genquery(
-    name = "premerge_unwanted",
-    expression = "tests(//:premerge_checks) except attr(tags, '[^a-z_-]premerge[^a-z_-]', tests(//:premerge_checks))",
-    scope = ["//:premerge_checks"],
-)
-
-rust_test(
-    name = "premerge_only",
-    srcs = ["premerge_only_test.rs"],
-    data = [":premerge_unwanted"],
-    env = {"PREMERGE_UNWANTED": "$(rootpath :premerge_unwanted)"},
-    tags = PREMERGE,
-)
-
-# `bazel test //...` runs only hermetic, deterministic tests: no static
-# check, game-data test or browser suite. The query lists those it would
-# run, from every package's `default_tests` (genquery takes no wildcards).
-genquery(
-    name = "default_unwanted",
-    expression = "attr(tags, '[^a-z_-](premerge|gamedata|browser)[^a-z_-]', tests(//:default_tests))",
-    scope = ["//:default_tests"],
-)
-
-rust_test(
-    name = "default_only",
-    srcs = ["default_only_test.rs"],
-    data = [":default_unwanted"],
-    env = {"DEFAULT_UNWANTED": "$(rootpath :default_unwanted)"},
-    tags = PREMERGE,
-)
-
 volya_package(wasm = False)

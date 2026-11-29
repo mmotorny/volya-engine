@@ -1,10 +1,10 @@
 // SPDX-FileCopyrightText: 2026 Maksym Motorny
 // SPDX-License-Identifier: BSD-3-Clause
 
-//! `bazel run //tools/nightly -- [BAZEL_ARG...]`: the suites too slow
-//! for every change (`//:nightly`), with each failing test and its log
-//! listed at the end, to be filed as issues (docs/architecture/build.md,
-//! Nightly).
+//! `bazel run //tools/nightly -- [BAZEL_ARG...]`: the nightly tier
+//! (`--config=nightly`, then `--config=measure`), with each failing test and
+//! its log listed at the end, to be filed as issues
+//! (docs/architecture/build.md, Nightly).
 
 use std::io::{BufRead as _, BufReader, Write as _};
 use std::path::{Path, PathBuf};
@@ -13,14 +13,15 @@ use std::time::Instant;
 
 use volya_engine_common::{Result, cmd, output, step};
 
-const SUITE: &str = "//:nightly";
+/// The nightly tier's runs, in turn (docs/architecture/build.md, Test tiers).
+const CONFIGS: &[&str] = &["--config=nightly", "--config=measure"];
 
 const USAGE: &str = "\
 Usage: bazel run //tools/nightly -- [BAZEL_ARG...]
 
-Once memory pressure is normal, run //:nightly (bazel test --keep_going, then
-BAZEL_ARGs, e.g. --nocache_test_results) and list each failing test with its
-log.";
+Once memory pressure is normal, run the nightly tier (bazel test --keep_going
+--config=nightly //..., then --config=measure //..., each with BAZEL_ARGs
+after, e.g. --nocache_test_results) and list each failing test with its log.";
 
 fn main() -> ExitCode {
     volya_engine_common::main(USAGE, |bazel_args| Some(run(bazel_args)))
@@ -39,47 +40,34 @@ const FAILING: &[&str] = &[
 /// Bazel's summary statuses of a test that passed or wasn't meant to run.
 const PASSING: &[&str] = &["PASSED", "SKIPPED"];
 
-/// Runs `//:nightly` (`bazel test --keep_going`, with `bazel_args` after),
-/// once memory pressure is normal, and lists each failing test with its log.
+/// Runs the nightly tier (`bazel test --keep_going` with each of `CONFIGS`,
+/// `bazel_args` after), once memory pressure is normal, and lists each
+/// failing test with its log.
 fn run(bazel_args: &[&str]) -> Result {
     volya_engine_common::machine::wait_memory()?;
     let start = Instant::now();
     report_revision();
     let testlogs = PathBuf::from(output(&mut cmd("bazel", &["info", "bazel-testlogs"]))?.trim());
 
-    step(&format!("bazel test {SUITE}"));
-    let mut args = vec!["test", "--keep_going", SUITE];
-    args.extend_from_slice(bazel_args);
-    // Bazel writes its summary to stdout or stderr (measured: either, with
-    // the other redirected), so both go through one pipe: echoed, and kept
-    // for the summary's lines.
-    let (reader, writer) = std::io::pipe().map_err(|e| format!("pipe: {e}"))?;
-    let mut bazel = cmd("bazel", &args);
-    bazel
-        .stdout(writer.try_clone().map_err(|e| format!("pipe: {e}"))?)
-        .stderr(writer);
-    let mut child = bazel.spawn().map_err(|e| format!("bazel: {e}"))?;
-    // The pipe ends with Bazel only once this process holds no writer.
-    drop(bazel);
     let mut summary = String::new();
-    for line in BufReader::new(reader).lines() {
-        let line = line.map_err(|e| format!("bazel: {e}"))?;
-        eprintln!("{line}");
-        summary.push_str(&line);
-        summary.push('\n');
+    let mut failed_runs = Vec::new();
+    for config in CONFIGS {
+        if !bazel_test(config, bazel_args, &mut summary)? {
+            failed_runs.push(*config);
+        }
     }
-    let status = child.wait().map_err(|e| format!("bazel: {e}"))?;
     let failures = failures(&summary);
     let elapsed = start.elapsed().as_secs();
     let took = format!("{}m{:02}s", elapsed / 60, elapsed % 60);
 
     if failures.is_empty() {
-        if status.success() {
+        if failed_runs.is_empty() {
             step(&format!("Nightly passed in {took}"));
             return Ok(());
         }
         return Err(format!(
-            "bazel test {SUITE} failed with {status} in {took}, no test failing (see above)"
+            "bazel test {} failed in {took}, no test failing (see above)",
+            failed_runs.join(", ")
         ));
     }
     step(&format!("Nightly: {} failing, in {took}", failures.len()));
@@ -94,6 +82,33 @@ fn run(bazel_args: &[&str]) -> Result {
         }
     }
     Err(format!("{} nightly tests failing", failures.len()))
+}
+
+/// Runs `bazel test --keep_going <config> //... <bazel_args>`, echoing its
+/// output and appending it to `summary`; whether Bazel succeeded.
+fn bazel_test(config: &str, bazel_args: &[&str], summary: &mut String) -> Result<bool> {
+    step(&format!("bazel test {config} //..."));
+    let mut args = vec!["test", "--keep_going", config, "//..."];
+    args.extend_from_slice(bazel_args);
+    // Bazel writes its summary to stdout or stderr (measured: either, with
+    // the other redirected), so both go through one pipe: echoed, and kept
+    // for the summary's lines.
+    let (reader, writer) = std::io::pipe().map_err(|e| format!("pipe: {e}"))?;
+    let mut bazel = cmd("bazel", &args);
+    bazel
+        .stdout(writer.try_clone().map_err(|e| format!("pipe: {e}"))?)
+        .stderr(writer);
+    let mut child = bazel.spawn().map_err(|e| format!("bazel: {e}"))?;
+    // The pipe ends with Bazel only once this process holds no writer.
+    drop(bazel);
+    for line in BufReader::new(reader).lines() {
+        let line = line.map_err(|e| format!("bazel: {e}"))?;
+        eprintln!("{line}");
+        summary.push_str(&line);
+        summary.push('\n');
+    }
+    let status = child.wait().map_err(|e| format!("bazel: {e}"))?;
+    Ok(status.success())
 }
 
 /// Prints the commit tested, and whether it is origin/main's (as of the last

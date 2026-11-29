@@ -39,19 +39,17 @@ volya_library(
     deps = DEPS,
 )
 
-# Measurements and walks over the whole game (docs/testing.md), by name:
-# `bazel test --config=measure //crates/volya-engine:transcode`.
-MEASURE = ["manual"]
-
 volya_integration_tests(
     common_tags = ["gamedata"],
     crate = ":volya-engine",
-    tags = {
-        "level_memory": MEASURE,
-        "loading_memory": MEASURE,
-        "transcode": MEASURE,
-        "visuals": MEASURE,
-    },
+    # Measurements and walks over the whole game (docs/testing.md), by name:
+    # `bazel test --config=measure //crates/volya-engine:transcode`.
+    measure = [
+        "level_memory",
+        "loading_memory",
+        "transcode",
+        "visuals",
+    ],
     compile_data = ["//crates/volya-engine-formats:tests/support/gog_archives.rs"],
     rustc_flags = OPT,
     deps = DEPS + ["//crates/volya-engine-installer"],

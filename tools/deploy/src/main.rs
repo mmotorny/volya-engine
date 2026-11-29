@@ -19,7 +19,7 @@ const BRANCH: &str = "gh-pages";
 const USAGE: &str = "\
 Usage: bazel run //tools/deploy
 
-Check, build and publish to GitHub Pages (gh-pages branch).";
+Publish the release site to GitHub Pages (gh-pages branch).";
 
 fn main() -> ExitCode {
     volya_engine_common::main(USAGE, |args| args.is_empty().then(run_deploy))
@@ -66,8 +66,6 @@ fn run_deploy() -> Result {
     let sha = output(&mut cmd("git", &["rev-parse", "--short", "HEAD"]))?;
     let sha = sha.trim();
 
-    step("Checks");
-    run(&mut cmd("bazel", &["test", "//:premerge"]))?;
     // Built by `bazel run` before this task started.
     let built = volya_engine_common::data("VOLYA_SITE")?;
 

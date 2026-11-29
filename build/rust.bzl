@@ -70,7 +70,7 @@ def volya_binary(name, srcs, crate_root = None, deps = [], rustc_flags = [], **k
         **kwargs
     )
 
-def volya_integration_tests(crate, deps = [], rustc_flags = [], compile_data = [], tags = {}, common_tags = [], **kwargs):
+def volya_integration_tests(crate, deps = [], rustc_flags = [], compile_data = [], measure = [], common_tags = [], **kwargs):
     """A rust_test per file in tests/ (Cargo's integration tests).
 
     Args:
@@ -78,10 +78,11 @@ def volya_integration_tests(crate, deps = [], rustc_flags = [], compile_data = [
         deps: first-party dependencies besides `crate`.
         rustc_flags: extra rustc flags.
         compile_data: files the tests include (`#[path]`, `include!`).
-        tags: extra tags by test name (the file's stem); `manual` keeps a
-            game-data test out of the package's `:gamedata`.
-        common_tags: tags of every test; `gamedata` makes them manual and
-            gathers them in the package's `:gamedata`.
+        measure: the tests (the files' stems) that measure or walk the
+            whole game: tagged `measure`, run by `--config=measure`.
+        common_tags: tags of every test; `gamedata` gives them the game
+            data and the nightly tier (docs/architecture/build.md, Test
+            tiers).
         **kwargs: passed to every rust_test.
     """
     gamedata = "gamedata" in common_tags
@@ -95,13 +96,11 @@ def volya_integration_tests(crate, deps = [], rustc_flags = [], compile_data = [
         env = {"VOLYA_GOG_GAME": "$(rootpath @gog_game//:manifest.tsv)"}
         if GOG_INSTALLER:
             env["VOLYA_GOG_INSTALLER"] = GOG_INSTALLER
-    named = []
     for src in native.glob(["tests/*.rs"], allow_empty = True):
         stem = src[len("tests/"):-len(".rs")]
-        extra = tags.get(stem, [])
-        if gamedata and "manual" not in extra:
-            named.append(":" + stem)
-            extra = extra + ["manual"]
+        tier = ["nightly"] if gamedata or stem in measure else []
+        if stem in measure:
+            tier.append("measure")
         rust_test(
             name = stem,
             crate_name = stem,
@@ -113,16 +112,6 @@ def volya_integration_tests(crate, deps = [], rustc_flags = [], compile_data = [
             compile_data = compile_data,
             data = data,
             env = env,
-            # Game-data tests stay out of `bazel test //...`, run by name
-            # or as the package's `:gamedata` (//:gamedata).
-            tags = common_tags + extra,
+            tags = common_tags + tier,
             **kwargs
-        )
-    if gamedata:
-        # Manual, naming its tests: those that walk the whole game or
-        # measure (manual in `tags`) run alone, by name.
-        native.test_suite(
-            name = "gamedata",
-            tags = ["manual"],
-            tests = named,
         )

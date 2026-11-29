@@ -3,19 +3,17 @@
     "allow": [
       "Bash(set -o pipefail)",
       "Bash(bazel run //tools/wait-memory)",
-      "Bash(bazel test //:premerge)",
+      "Bash(bazel test --config=premerge //...)",
       "Bash(bazel run //tools/spec-lint -- *)",
       "Bash(shasum *)",
-      "Bash(bazel test //:premerge //...)",
       "Bash(bazel test //...)",
-      "Bash(bazel test //:premerge //... --test_output=errors)",
-      "Bash(bazel test //:premerge //... //tests/browser:game_level_chrome)",
-      "Bash(bazel test //tests/browser:game_level_chrome)",
-      "Bash(bazel test //tests/browser:game_input_chrome)",
-      "Bash(bazel test //tests/browser:game_level_chrome //tests/browser:game_input_chrome)",
-      "Bash(bazel test //tests/browser:game_memory_chrome)",
-      "Bash(bazel test //tests/browser:render_level_chrome)",
-      "Bash(bazel test //tests/browser:platform_chrome)"
+      "Bash(bazel test --config=premerge //... --test_output=errors)",
+      "Bash(bazel test --config=nightly //tests/browser:game_level_chrome)",
+      "Bash(bazel test --config=nightly //tests/browser:game_input_chrome)",
+      "Bash(bazel test --config=nightly //tests/browser:game_level_chrome //tests/browser:game_input_chrome)",
+      "Bash(bazel test --config=nightly //tests/browser:game_memory_chrome)",
+      "Bash(bazel test --config=nightly //tests/browser:render_level_chrome)",
+      "Bash(bazel test --config=nightly //tests/browser:platform_chrome)"
     ]
   }
 }
