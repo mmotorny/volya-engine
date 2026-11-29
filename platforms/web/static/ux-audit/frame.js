@@ -9,7 +9,6 @@ import { screens, start } from "../game-ui.js";
 import { createFullscreenOffer } from "../fullscreen.js";
 import { createTouchControls } from "../touch-controls.js";
 import { createConsoleTouch } from "../console-touch.js";
-import { zoomTransform } from "../direct-touch.js";
 import { versionText } from "../update.js";
 import { DEVICES, STATES } from "./states.js";
 
@@ -153,27 +152,14 @@ const updates = {
 };
 
 const status = document.getElementById("status");
-// The touch controls' setting (#802), on touch devices.
-let touchMode = state.touchMode ?? "standard";
-globalThis.volya = {
-  touchControls: {
-    get mode() {
-      return touchMode;
-    },
-    available: () => device.touch,
-    async set(mode) {
-      touchMode = mode;
-    },
-  },
-};
+globalThis.volya = {};
 if (state.level) {
   // In the level: the page's own interface hides; over a plain backdrop the
   // full screen offer shows (desktop) or the touch controls do.
   document.documentElement.dataset.uxLevel = "";
-  // Turned on an upright phone, unless in the ergonomic mode (#806).
-  if (device.height > device.width && state.level.mode !== "experimental") document.documentElement.dataset.uxTurned = "";
+  if (device.height > device.width) document.documentElement.dataset.uxTurned = "";
   document.querySelector("main").hidden = true;
-  const { mode, stick, lock, thumbY, trip, fade, down, offer, ...toggles } = state.level;
+  const { stick, lock, thumbY, fade, down, offer, ...toggles } = state.level;
   if (offer) {
     // As on desktop Chrome (fullscreen.js).
     const fullscreen = createFullscreenOffer(async () => [], { show: true });
@@ -182,8 +168,6 @@ if (state.level) {
   } else {
     const touch = createTouchControls(() => {}, { touch: true, fade: false });
     document.body.append(touch.element);
-    // Standard unless the state says experimental (#802).
-    touch.setMode(mode ?? "standard");
     // As at a New Game's start unless the state says otherwise: the torch
     // attached and off, no outfit with night vision.
     touch.update({ level: true, torch: false, nightVision: null, ...toggles });
@@ -194,18 +178,14 @@ if (state.level) {
     const thumb = [140, thumbY ?? landscape[1] - 150];
     if (stick) touch.showStick(thumb, stick);
     if (lock) touch.showLocked(thumb);
-    // A trip's destination where the state says, in the picture (from its
-    // centre, in half its height).
-    if (trip) touch.trip(trip);
     if (fade) touch.fadeNow();
     if (down) box.querySelector(`.touch-button.${down}`).classList.add("down");
   }
 } else if (state.cursorScreen) {
-  // A screen with the game's cursor in the standard mode (#856): a
-  // stand-in for the game's picture (turned as the canvas is on upright
-  // phones) under the cursor's controls, the stick held where the state
-  // says, a button held; over the main menu its Console button beside
-  // Menu.
+  // A screen with the game's cursor (#856): a stand-in for the game's
+  // picture (turned as the canvas is on upright phones) under the cursor's
+  // controls, the stick held where the state says, a button held; over the
+  // main menu its Console button beside Menu.
   document.documentElement.dataset.uxLevel = "";
   if (device.height > device.width) document.documentElement.dataset.uxTurned = "";
   document.querySelector("main").hidden = true;
@@ -227,30 +207,13 @@ if (state.level) {
   const landscape = [Math.max(box.clientWidth, box.clientHeight), Math.min(box.clientWidth, box.clientHeight)];
   if (stick) touch.showStick([140, landscape[1] - 150], stick);
   if (down) box.querySelector(`.touch-button.${down}`).classList.add("down");
-} else if (state.screenZoom) {
-  // A screen with the game's cursor in the ergonomic mode (#807): a
-  // stand-in for the game's picture, turned as the canvas is on upright
-  // phones, magnified in the screen's layer (direct-touch.js) by `scale`
-  // with the picture's point `at` (fractions of the screen) at the same
-  // place.
-  document.documentElement.dataset.uxLevel = "";
-  if (device.height > device.width) document.documentElement.dataset.uxTurned = "";
-  document.querySelector("main").hidden = true;
-  const screen = document.getElementById("screen");
-  screen.insertAdjacentHTML(
-    "beforeend",
-    `<div class="ux-game"><div class="ux-stand-in ux-menu">The game's screen (${state.screenZoom.cursor ? "its cursor drawn" : "no cursor drawn"})</div></div>`,
-  );
-  const { scale, at } = state.screenZoom;
-  const [w, h] = [screen.clientWidth, screen.clientHeight];
-  screen.style.transform = zoomTransform({ scale, x: (1 - scale) * w * at[0], y: (1 - scale) * h * at[1] });
 } else if (state.console) {
   // The console on touch screens (#642), over a plain backdrop: over the
   // main menu its Console button, or the console open (a stand-in for
   // what the game draws) with the device's keyboard (a stand-in) and the
   // key strip on it.
   document.documentElement.dataset.uxLevel = "";
-  if (device.height > device.width && state.console.mode !== "experimental") document.documentElement.dataset.uxTurned = "";
+  if (device.height > device.width) document.documentElement.dataset.uxTurned = "";
   document.querySelector("main").hidden = true;
   const { menu, keyboard, down, paste } = state.console;
   const consoleTouch = createConsoleTouch(() => {}, { press() {}, type() {}, paste() {} }, { touch: true });

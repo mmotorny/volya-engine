@@ -110,9 +110,6 @@ const FORWARD: Request = Request {
     fire: false,
     mouse: [0.0; 2],
     turn: [0.0; 2],
-    look: [0.0; 2],
-    toward: None,
-    fov: None,
 };
 
 #[test]
@@ -488,41 +485,6 @@ fn a_low_ceiling_keeps_the_crouch() {
     assert!(p.state().flags.crouch);
 }
 
-/// Tap-to-move's bearing (our design): forward runs along it, not along
-/// the view, from the first frame, and sprints as forward does; the view
-/// keeps its yaw, and the heading stays the bearing once it stops.
-#[test]
-fn forward_toward_a_bearing_runs_along_it_whatever_the_view() {
-    let world = floor();
-    let (mut p, now) = player(&world);
-    let bearing = std::f32::consts::FRAC_PI_2; // +x
-    let toward = Request {
-        toward: Some(bearing),
-        sprint_toggle: true,
-        ..FORWARD
-    };
-    p.frame(&world, now + 16, &toward);
-    let v = p.state().velocity;
-    assert!(
-        v[0] > 0.0 && v[2].abs() < 1e-4 * v[0],
-        "the first frame: {v:?}"
-    );
-    let held = Request {
-        sprint_toggle: false,
-        ..toward
-    };
-    run(&mut p, &world, now + 16, &held, 0.5);
-    let s = p.state();
-    assert!(s.flags.sprint && s.flags.forward, "{:?}", s.flags);
-    assert!(
-        s.position[0] > 1.0 && s.position[2].abs() < 1e-3,
-        "{:?}",
-        s.position
-    );
-    assert_eq!(p.angles().yaw, 0.0, "the view didn't turn");
-    assert_eq!(p.heading(), bearing);
-}
-
 #[test]
 fn sprint_needs_forward_running() {
     let world = floor();
@@ -578,46 +540,13 @@ fn sprint_needs_forward_running() {
     assert!(!p.state().flags.sprint && !p.state().sprint_requested);
 }
 
-/// The player's field of view (view-projection.md 3.1): 67.5 at first, a
-/// request's from its frame on, kept after; the view shows it and the
-/// mouse turns by F_view / 67.5 (8.1).
-#[test]
-fn the_field_of_view_follows_requests() {
-    let world = floor();
-    let (mut p, mut now) = player(&world);
-    assert_eq!(p.fov(), 67.5);
-    assert_eq!(p.view().fov_y_degrees, 67.5);
-    now += 16;
-    let v = p.frame(
-        &world,
-        now,
-        &Request {
-            fov: Some(33.75),
-            ..Request::default()
-        },
-    );
-    assert_eq!(v.fov_y_degrees, 33.75);
-    assert_eq!(p.state().fov, 33.75);
-    assert!((p.mouse_scale() - 0.0012).abs() < 1e-7);
-    now += 16;
-    let v = p.frame(&world, now, &Request::default());
-    assert_eq!(v.fov_y_degrees, 33.75, "kept");
-    now += 16;
-    let v = p.frame(
-        &world,
-        now,
-        &Request {
-            fov: Some(f32::NAN),
-            ..Request::default()
-        },
-    );
-    assert_eq!(v.fov_y_degrees, 33.75, "a nonsense value is ignored");
-}
-
 #[test]
 fn looking_follows_the_mouse_and_keys_within_limits() {
     let world = floor();
     let (mut p, mut now) = player(&world);
+    assert_eq!(p.fov(), 67.5);
+    assert_eq!(p.view().fov_y_degrees, 67.5);
+    assert_eq!(p.state().fov, 67.5);
     // Section 12: 0.0024 rad of yaw and 0.0018 of pitch per count.
     assert!((p.mouse_scale() - 0.0024).abs() < 1e-7);
     now += 16;

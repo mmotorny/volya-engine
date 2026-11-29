@@ -300,18 +300,6 @@ pub struct Request {
     /// Keyboard look, −1 … +1 of `rot_speed`: x turns right, y looks down
     /// (8.2). Analog sources may use the range between.
     pub turn: [f32; 2],
-    /// A turn in radians, x right and y down, taken as it is: touch look's
-    /// (our design, not the spec's: `mouse_sens` and `mouse_invert` don't
-    /// apply), within the same limits.
-    pub look: [f32; 2],
-    /// The yaw the direction keys are turned by in place of the camera's
-    /// (5.3): tap-to-move's bearing to its destination (our design, not the
-    /// spec's), so the body runs there whichever way the view turns.
-    pub toward: Option<f32>,
-    /// The camera's vertical field of view from this frame on, degrees
-    /// (view-projection.md 3.1's player's fov, which aiming sets): the
-    /// ergonomic mode's pinch (our design, #807). `None` keeps it.
-    pub fov: Option<f32>,
 }
 
 /// The movement state (section 3).
@@ -463,7 +451,7 @@ pub struct Player {
     inert: Option<(Vec3, Vec3)>,
     view: View,
     /// The player's vertical field of view, degrees (view-projection.md
-    /// 3.1): 67.5 on foot, a [`Request::fov`]'s once given.
+    /// 3.1): 67.5 on foot.
     fov: f32,
     /// The ladder and climbing state (climbing.md 2.2).
     climber: Climber,
@@ -749,12 +737,6 @@ impl Player {
         // (after the steps, on the speed they leave: our choice), the camera
         // (7, 9).
         self.clock = self.next_clock.take().unwrap_or(now as u32);
-        if let Some(fov) = request
-            .fov
-            .filter(|f| f.is_finite() && *f > 0.0 && *f < 180.0)
-        {
-            self.fov = fov;
-        }
         self.look(request, dt_f);
         let (a, take_off) = self.movement_update(world, now, request, dt_m);
         self.damage = self.damage_fraction(world, dt_f);
@@ -819,7 +801,7 @@ impl Player {
             1.0
         };
         let rot = self.config.rot_speed;
-        let turn = request.mouse[0] * s + request.turn[0] * rot[0] * dt_f + request.look[0];
+        let turn = request.mouse[0] * s + request.turn[0] * rot[0] * dt_f;
         self.angles.yaw += turn;
         // climbing.md 3.6: a change of yaw is then clamped into the limits.
         if let Some([lo, hi]) = self.yaw_limits
@@ -827,9 +809,8 @@ impl Player {
         {
             self.angles.yaw = self.angles.yaw.clamp(lo, hi);
         }
-        self.angles.pitch += request.mouse[1] * s * MOUSE_PITCH_FACTOR * invert
-            + request.turn[1] * rot[1] * dt_f
-            + request.look[1];
+        self.angles.pitch +=
+            request.mouse[1] * s * MOUSE_PITCH_FACTOR * invert + request.turn[1] * rot[1] * dt_f;
         let [lo, hi] = self.config.lim_pitch;
         self.angles.pitch = self.angles.pitch.clamp(lo, hi);
     }
@@ -914,13 +895,6 @@ impl Player {
         } else {
             *request
         };
-        // Tap-to-move (our design): moving, the heading is the trip's
-        // bearing.
-        if let Some(toward) = request.toward
-            && (request.forward || request.back || request.left || request.right)
-        {
-            self.heading = toward;
-        }
         // 5.1: the local direction.
         let flag = |b: bool| f32::from(u8::from(b));
         let z = flag(request.forward) - flag(request.back);
@@ -1015,7 +989,7 @@ impl Player {
         }
         // 5.3: the heading for the next frame.
         if self.state.any_direction() {
-            self.heading = request.toward.unwrap_or(self.angles.yaw);
+            self.heading = self.angles.yaw;
         } else {
             let off = self.angles.yaw - self.heading;
             if off.abs() > HEADING_SLACK {

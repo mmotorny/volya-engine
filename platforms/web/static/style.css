@@ -84,14 +84,11 @@ html[data-engine-input] {
   -webkit-touch-callout: none;
 }
 
-/* What holds the game's picture: magnified by a pinch on the screens
-   with the game's cursor in the ergonomic mode
-   (direct-touch.js, #807), from its top left. */
+/* What holds the game's picture. */
 #screen {
   position: fixed;
   inset: 0;
   pointer-events: none;
-  transform-origin: 0 0;
 }
 
 canvas#view {
@@ -114,10 +111,9 @@ html[data-engine-input] canvas#view {
 /* The game is drawn in landscape: on an upright phone (iOS lets web apps
    neither lock nor request an orientation) the canvas is laid out
    landscape and turned 90° clockwise, so the engine sees a landscape size.
-   input.js turns positions back. Not in the ergonomic mobile mode
-   (main.js, #806): upright, at the screen's own aspect. */
+   input.js turns positions back. */
 @media (orientation: portrait) and (pointer: coarse) {
-  html:not([data-touch-mode="experimental"]) canvas#view {
+  canvas#view {
     inset: auto;
     top: 50%;
     left: 50%;
@@ -147,10 +143,10 @@ html[data-engine-input] canvas#view {
   -webkit-touch-callout: none;
 }
 
-/* Turned with the canvas on upright phones (unless in the ergonomic mode): the
-   controls' top is the screen's right, their left the screen's top. */
+/* Turned with the canvas on upright phones: the controls' top is the
+   screen's right, their left the screen's top. */
 @media (orientation: portrait) and (pointer: coarse) {
-  html:not([data-touch-mode="experimental"]) :is(#touch-controls, #console-touch) {
+  :is(#touch-controls, #console-touch) {
     inset: auto;
     top: 50%;
     left: 50%;
@@ -193,48 +189,6 @@ html[data-engine-input] canvas#view {
 .touch-look {
   left: 50%;
   right: 0;
-}
-
-/* Experimental touch controls (#772, #802): the whole picture moves and
-   looks, a tap moving there, a drag looking; no stick. */
-.touch-controls[data-mode="experimental"] .touch-look {
-  left: 0;
-}
-
-.touch-controls[data-mode="experimental"] .touch-move {
-  display: none;
-}
-
-/* A trip's destination (#772): a plain ring with a dot, centred on the
-   place touch-controls.js moves it to. */
-.touch-destination {
-  position: absolute;
-  left: 0;
-  top: 0;
-  width: 26px;
-  height: 26px;
-  margin: -13px 0 0 -13px;
-  box-sizing: border-box;
-  border-radius: 50%;
-  border: 2px solid rgb(var(--hud-teal-hi));
-  box-shadow: 0 0 0 1px rgba(0, 0, 0, 0.45), inset 0 0 0 1px rgba(0, 0, 0, 0.45);
-  pointer-events: none;
-}
-
-.touch-destination::after {
-  content: "";
-  position: absolute;
-  left: 50%;
-  top: 50%;
-  width: 4px;
-  height: 4px;
-  margin: -2px 0 0 -2px;
-  border-radius: 50%;
-  background: rgb(var(--hud-teal-hi));
-}
-
-.touch-destination[hidden] {
-  display: none;
 }
 
 /* The art's canvases, centred in their element at their own CSS size
@@ -669,7 +623,7 @@ button.touch-button.down .touch-edges {
 }
 
 @media (orientation: portrait) and (pointer: coarse) {
-  html:not([data-touch-mode="experimental"]) #text-entry {
+  #text-entry {
     inset: auto;
     top: 50%;
     left: 50%;
@@ -697,7 +651,7 @@ button.touch-button.down .touch-edges {
 
 /* The game's picture lifted while the console's key strip would cover its
    prompt line (console-touch.js, #682); never where both are turned
-   instead (upright phones in the standard mode). */
+   instead (upright phones). */
 html[data-console-lift] :is(canvas#view, #console-touch) {
   transform: translateY(calc(-1 * var(--console-lift)));
 }

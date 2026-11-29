@@ -8,13 +8,13 @@
 import init, * as wasm from "./pkg/volya_engine_web.js";
 import { blockZoom } from "./zoom.js";
 import { startInput } from "./input.js";
-import { TOUCH_MODES, createTouchControls } from "./touch-controls.js";
+import { createTouchControls } from "./touch-controls.js";
 import { createFullscreenOffer, fullScreenSupported } from "./fullscreen.js";
 import { createTextEntry } from "./text-entry.js";
 import { createConsoleTouch } from "./console-touch.js";
 // Early: Chrome offers installing the app once, soon after load.
 import "./install.js";
-import { saveSettings, settingsStore, startUpdates, versionText } from "./update.js";
+import { startUpdates, versionText } from "./update.js";
 import * as diagnostics from "./diagnostics.js";
 import { ensureIsolated } from "./isolation.js";
 import { createRing, ringTarget } from "./audio-ring.js";
@@ -121,7 +121,6 @@ addEventListener("unhandledrejection", (event) =>
 // level's controls.
 let setCapture = () => {};
 let setLevel = () => {};
-let setTrip = () => {};
 let setTextField = () => {};
 let setCursor = () => {};
 let setConsole = () => {};
@@ -226,7 +225,6 @@ let field = "";
 let cursor = false;
 let consoleOpen = false;
 let consoleMenu = false;
-let trip = "";
 let entry = null;
 let consoleTouch = null;
 
@@ -253,12 +251,6 @@ function syncCapture(afterFrame = false) {
       pda: (bits & 1024) !== 0,
       usable: (bits & 2048) !== 0,
     });
-  }
-  const at = e().trip_marker();
-  const place = at ? Array.from(at, (v) => v.toFixed(4)).join() : "";
-  if (place !== trip) {
-    trip = place;
-    setTrip(at ? Array.from(at) : null);
   }
   const full = e().full_screen_request();
   if (full >= 0) setFullScreen(full === 1);
@@ -447,9 +439,9 @@ const send = (event) => {
 };
 // The device's keyboard for the save screen's name field on touch screens
 // (#94), raised in the lift of the touch controls' Click with the cursor on
-// it (#856) or a direct click's lift there (#807).
+// it (#856).
 entry = createTextEntry(send);
-const forward = startInput(() => view, send, { onClick: (at) => entry.click(at), screen: document.getElementById("screen"), pollExternally: true });
+const forward = startInput(() => view, send, { pollExternally: true });
 setCursor = (shown) => {
   forward.setCursor(shown);
   touch.setCursor({ shown });
@@ -463,50 +455,6 @@ setConsole = (state) => {
   touch.setCursor({ console: state.open });
 };
 const touch = createTouchControls(send, { call, onConsole: () => consoleTouch.raise(), onClick: () => entry.click() });
-// The touch controls' mode (#802): standard unless the app's settings
-// (update.js) say otherwise; Settings changes it (game-ui.js), and the
-// touch controls take it at once (in a level and on the screens with the
-// cursor, #856).
-const appSettings = globalThis.caches ? settingsStore(new URL("./", import.meta.url).href) : null;
-let touchMode = "standard";
-// The ergonomic mode on a touch device (#806): the game upright on upright
-// phones (style.css turns it otherwise), at the canvas's own size, which
-// the game's resolution follows.
-const applyTouchMode = () => {
-  const upright = touchMode === "experimental" && touchControls.available();
-  if (upright) document.documentElement.dataset.touchMode = "experimental";
-  else delete document.documentElement.dataset.touchMode;
-  if (!engine) return;
-  const { width, height, dpr } = size();
-  engine.resize(width, height, dpr);
-  engine.follow_screen(upright);
-};
-(async () => {
-  const stored = await appSettings?.read().catch(() => ({}));
-  if (TOUCH_MODES.includes(stored?.touch)) touchMode = stored.touch;
-  forward.setTouchMode(touchMode);
-  touch.setMode(touchMode);
-  applyTouchMode();
-})();
-const touchControls = {
-  get mode() {
-    return touchMode;
-  },
-  /** Whether this device has touch, where the setting applies. */
-  available: () => navigator.maxTouchPoints > 0 || matchMedia("(any-pointer: coarse)").matches,
-  async set(mode) {
-    if (!TOUCH_MODES.includes(mode)) throw new Error(`unknown touch controls: ${mode}`);
-    touchMode = mode;
-    forward.setTouchMode(mode);
-    applyTouchMode();
-    touch.setMode(mode);
-    if (appSettings) await saveSettings(appSettings, { touch: mode });
-  },
-  /** The mode the level's controls run now. */
-  get running() {
-    return touch.element.dataset.mode;
-  },
-};
 document.body.append(touch.element, ...consoleTouch.elements);
 // Full screen with Keyboard Lock, offered in the level (#85).
 const offer = createFullscreenOffer(() => call("bound_keys"));
@@ -523,7 +471,6 @@ setCapture = (on) => {
   document.querySelector("main").hidden = on;
   if (!on) offer.leave();
 };
-setTrip = (at) => touch.trip(at);
 setLevel = (c) => {
   forward.setLevel(c.level, c.keys);
   touch.update(c);
@@ -549,7 +496,6 @@ async function startEngine() {
   logging = Boolean(diagStatus?.on);
   diagnostics.setStatus(diagStatus);
   for (const item of earlyDiag.splice(0)) handleDiag(item);
-  applyTouchMode();
   reportFullScreen();
   if (document.visibilityState === "hidden") visibilityChanged();
   sizes.observe(view);

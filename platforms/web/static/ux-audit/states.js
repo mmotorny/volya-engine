@@ -77,10 +77,10 @@ export const SECTIONS = [
       { id: "home-finish", name: "Update downloaded", game: imported, updates: { status: "ready" } },
     ],
   },
-  // The standard mode on the screens with the game's cursor (menus, boxes,
-  // save and load, the inventory, the PDA; #856): the level's stick moves
-  // the cursor, Click and Right-click are its buttons, Menu goes back. The
-  // game draws the screen; the board shows a stand-in.
+  // Screens with the game's cursor (menus, boxes, save and load, the
+  // inventory, the PDA; #856): the level's stick moves the cursor, Click
+  // and Right-click are its buttons, Menu goes back. The game draws the
+  // screen; the board shows a stand-in.
   {
     title: "Screens with the game's cursor",
     note: "A stand-in for the screen and the cursor the game draws. Touch controls: approximations; the app draws them from the textures in the game files.",
@@ -164,76 +164,6 @@ export const SECTIONS = [
       },
     ],
   },
-  // The ergonomic mobile mode (#802, Settings): the whole picture moves
-  // (a tap) and looks (a drag), a pinch zooms the view (the game draws
-  // it); no stick; upright on an upright phone, the game at the screen's
-  // own size (#806).
-  {
-    title: "In the level: ergonomic mode",
-    note: "Chosen in Settings. On an upright phone the game is upright too, drawn at the screen's own size. Touch controls: approximations; the app draws them from the textures in the game files.",
-    states: [
-      { id: "level-experimental", name: "Idle: no stick", level: { mode: "experimental" }, devices: TOUCH },
-      {
-        id: "level-experimental-trip",
-        name: "Tapped the floor ahead: running there, its destination marked",
-        level: { mode: "experimental", trip: [0.35, 0.45] },
-        devices: TOUCH,
-      },
-      { id: "level-experimental-jump", name: "Jump held", level: { mode: "experimental", down: "jump" }, devices: TOUCH },
-      { id: "level-experimental-crouched", name: "Crouched", level: { mode: "experimental", crouch: true }, devices: TOUCH },
-      { id: "level-experimental-torch", name: "Torch on", level: { mode: "experimental", torch: true }, devices: TOUCH },
-      {
-        id: "level-experimental-night-vision",
-        name: "Wearing an outfit with night vision: Night vision shown",
-        level: { mode: "experimental", nightVision: false },
-        devices: TOUCH,
-      },
-      {
-        id: "level-experimental-use",
-        name: "Something with a hint or a character within reach (a door, the trader, a box, an item): Use shown",
-        level: { mode: "experimental", usable: true },
-        devices: TOUCH,
-      },
-      { id: "console-experimental-menu", name: "Main menu: Console at the top left", console: { mode: "experimental", menu: true }, devices: TOUCH },
-      {
-        id: "console-experimental-typing",
-        name: "Console open over the level, the keyboard up, a line typed",
-        console: { mode: "experimental", keyboard: true },
-        devices: TOUCH,
-      },
-      {
-        id: "level-touch-pda-open",
-        name: "PDA open (the game draws it): PDA alone, closing it; elsewhere direct clicks",
-        level: { mode: "experimental", level: false, pda: true },
-        devices: TOUCH,
-      },
-    ],
-  },
-  // The ergonomic mode on the screens with the game's cursor (menus, the
-  // inventory, the PDA, boxes; #807): a touch clicks where it lands, no
-  // cursor drawn until a mouse or a gamepad moves it (#835); a pinch
-  // magnifies the whole picture, two fingers drag it. The game draws the
-  // screen; the board shows a stand-in.
-  {
-    title: "Screens with the game's cursor: ergonomic mode",
-    note: "A stand-in for the screen the game draws. No cursor until a mouse or a gamepad moves it; a touch clicks where it lands.",
-    states: [
-      { id: "zoom-none", name: "As drawn: no cursor", screenZoom: { scale: 1, at: [0, 0] }, devices: TOUCH },
-      {
-        id: "zoom-gamepad",
-        name: "A gamepad's stick moved the cursor: drawn until the next touch",
-        screenZoom: { scale: 1, at: [0, 0], cursor: true },
-        devices: TOUCH,
-      },
-      { id: "zoom-pinched", name: "Pinched apart: the whole picture magnified twice, about the fingers", screenZoom: { scale: 2, at: [0.5, 0.5] }, devices: TOUCH },
-      {
-        id: "zoom-panned",
-        name: "Magnified 4 times (the most) and dragged to the bottom right corner",
-        screenZoom: { scale: 4, at: [1, 1] },
-        devices: TOUCH,
-      },
-    ],
-  },
   // The console on touch screens (#642): the game draws the console and
   // the main menu, the system the device's keyboard and its Paste bubble;
   // the board shows stand-ins for them.
@@ -258,14 +188,6 @@ export const SECTIONS = [
     title: "Settings",
     states: [
       { id: "settings", name: "Game files imported", game: imported, screen: "settings" },
-      {
-        id: "settings-touch-experimental",
-        name: "Ergonomic mobile mode chosen",
-        game: imported,
-        screen: "settings",
-        touchMode: "experimental",
-        devices: TOUCH,
-      },
       { id: "settings-checking", name: "Check for updates pressed: checking", game: imported, screen: "settings", check: "checking" },
       { id: "settings-up-to-date", name: "Checked: up to date (for a few seconds)", game: imported, screen: "settings", check: "none" },
       { id: "settings-check-offline", name: "Checked while offline (for a few seconds)", game: imported, screen: "settings", check: "offline" },

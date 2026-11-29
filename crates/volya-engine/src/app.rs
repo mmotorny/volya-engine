@@ -855,10 +855,6 @@ pub struct App {
     supersample: u32,
     /// The user configuration file to store, once something asked for it.
     save: Option<Vec<u8>>,
-    /// While the resolution follows the screen (the ergonomic mobile mode,
-    /// #806): the video mode the game had before, stored as `vid_mode` in
-    /// place of the one followed and given back when it stops (#819).
-    own_video: Option<Resolution>,
     /// The console's generation as last applied to the game data.
     applied: u64,
     /// The sound volumes as last set.
@@ -914,9 +910,6 @@ pub struct App {
     menu_font: Option<(Resolution, FieldFont)>,
     /// The display colour settings and their ramp as last computed.
     ramp: Option<(DisplayColour, Option<[u16; 256]>)>,
-    /// The game's cursor isn't drawn: touches click where they land
-    /// ([`Input::cursor_drawn`], #807), as of the latest update.
-    cursor_hidden: bool,
     /// `[reduce_lod_texture_list]` (texture-quality-filtering.md 1.4).
     texture_list: Arc<[String]>,
     /// The maximum anisotropy and mip bias in force (sections 5 – 7).
@@ -1047,15 +1040,6 @@ fn pps(console: &Console) -> [f32; 2] {
     ["r1_pps_u", "r1_pps_v"].map(|name| console.number(name))
 }
 
-/// The user configuration file as it is stored: `vid_mode` the game's own,
-/// `own`, while the resolution follows the screen ([`App::follow_screen`]).
-fn stored_config(console: &Console, own: Option<Resolution>) -> Vec<u8> {
-    match own {
-        Some(own) => console.save_with_video_mode((own.width, own.height)),
-        None => console.save(),
-    }
-}
-
 /// The resolution of `vid_mode`.
 fn video_mode(console: &Console) -> Resolution {
     let (w, h) = console.video_mode();
@@ -1159,7 +1143,6 @@ impl App {
             video,
             supersample,
             save: None,
-            own_video: None,
             volumes: None,
             sound_voices_set: false,
             sound_in_level: false,
@@ -1183,7 +1166,6 @@ impl App {
             shown: false,
             menu_font: None,
             ramp: None,
-            cursor_hidden: false,
             data,
             assets: Assets::default(),
             origin: None,
@@ -1403,7 +1385,6 @@ impl App {
         // the screens read the frame.
         let targets = self.cursor_targets();
         input.pad_cursor_frame(time_ms, &targets, !self.pda_map_shown());
-        self.cursor_hidden = !input.cursor_drawn();
         self.update_phase(tree, time_ms, input, audio);
         self.follow_menu();
         self.alt_f4(input);
@@ -1552,7 +1533,7 @@ impl App {
         self.alt_f4 = true;
         self.device_destroyed();
         self.console.log_mut().save();
-        self.save = Some(stored_config(&self.console, self.own_video));
+        self.save = Some(self.console.save());
     }
 
     /// A fatal error during play (as sound-ogg-params.md section 5 makes a
@@ -1974,7 +1955,7 @@ impl App {
                     // Stored when the options screen closes, not only at exit
                     // (our choice: a browser tab is usually closed without
                     // the game's shutdown).
-                    self.save = Some(stored_config(&self.console, self.own_video));
+                    self.save = Some(self.console.save());
                 }
                 if let Some(difficulty) = out.new_game {
                     // level-loading.md section 2.1.
@@ -2202,7 +2183,7 @@ impl App {
                     self.console.log_mut().save();
                 }
                 if out.store_config || menu.quit_requested() {
-                    self.save = Some(stored_config(&self.console, self.own_video));
+                    self.save = Some(self.console.save());
                 }
                 // An Escape that follows a lost pointer lock in the same
                 // frame or the next is the one the browser used to leave the
@@ -2640,8 +2621,7 @@ impl App {
 
     /// Sets `vid_mode` to `mode` and applies it as the options screen's
     /// `vid_restart` does (options-screens.md 5.4, display-mode.md A.9):
-    /// for the resolution that follows the screen (#806), and tests and
-    /// measurements (the frame's cost at a given size).
+    /// for tests and measurements (the frame's cost at a given size).
     pub fn set_video_mode(&mut self, mode: Resolution) {
         self.console
             .exec(&format!("vid_mode {}x{}", mode.width, mode.height));
@@ -2674,27 +2654,6 @@ impl App {
     /// resource manager's lines (console-diagnostics.md 2.5).
     pub(crate) fn device_destroyed(&mut self) {
         device_destroyed(&mut self.device_release, &mut self.console);
-    }
-
-    /// The resolution follows the screen's size `native` (the ergonomic
-    /// mobile mode, #806): applied as a change of `vid_mode` is, the mode
-    /// the game had before kept for [`App::stop_following_screen`] and
-    /// stored in its place (#819).
-    pub fn follow_screen(&mut self, native: Resolution) {
-        self.own_video.get_or_insert(self.video);
-        if self.video != native {
-            self.set_video_mode(native);
-        }
-    }
-
-    /// The resolution no longer follows the screen: the video mode the game
-    /// had before is applied again.
-    pub fn stop_following_screen(&mut self) {
-        if let Some(own) = self.own_video.take()
-            && own != self.video
-        {
-            self.set_video_mode(own);
-        }
     }
 
     /// The user configuration file to store (section 12.3), once asked for:
@@ -2769,12 +2728,6 @@ impl App {
     // not a missing file) is fatal too; no spec covers it.
     pub fn scene(&mut self, tree: &dyn Vfs, resolution: Resolution) -> io::Result<Scene> {
         let mut scene = self.compose_scene(tree, resolution);
-        // Touches clicking where they land: no cursor (#807).
-        if self.cursor_hidden
-            && let Ok(scene) = &mut scene
-        {
-            scene.sprites.retain(|s| s.layer != "cursor");
-        }
         // display-gamma.md: the ramp of the display colour settings acts
         // on everything presented.
         let colour = DisplayColour::of(&self.console);
@@ -2993,20 +2946,10 @@ impl App {
         }
     }
 
-    /// While the player's controls are live, where a tap-to-move trip's
-    /// destination shows in the picture ([`LevelScreen::trip_marker`]).
-    pub fn trip_marker(&self) -> Option<[f32; 2]> {
-        self.level_controls()?;
-        match &self.phase {
-            Some(Phase::Level { level, .. }) => level.trip_marker(),
-            _ => None,
-        }
-    }
-
     /// Whether the frame shows the game's mouse cursor: the title menu and
     /// its screens, before a game and during one, the inventory screen and
     /// the PDA window (their scenes draw it). Platforms' touch controls
-    /// drive the cursor then (the user's designs, #856, #807).
+    /// drive the cursor then (the user's design, #856).
     pub fn cursor_shown(&self) -> bool {
         matches!(
             &self.phase,
@@ -3415,19 +3358,6 @@ mod tests {
         assert!(scene.first("background").is_some());
         // The menu draws its cursor: touch's stick drives it (#856).
         assert!(app.cursor_shown() && scene.first("cursor").is_some());
-        // Touches clicking where they land (#807): the cursor isn't drawn;
-        // a mouse moving shows it again.
-        input.handle(Event::TouchDirect { on: true });
-        app.update(&tree, 5310.0, &mut input, &mut audio);
-        input.end_frame();
-        let scene = app.scene(&tree, Resolution::new(1024, 768)).unwrap();
-        assert!(app.cursor_shown() && scene.first("cursor").is_none());
-        assert!(scene.first("background").is_some());
-        input.handle(Event::PointerMoved { at: [5.0, 5.0] });
-        app.update(&tree, 5320.0, &mut input, &mut audio);
-        input.end_frame();
-        let scene = app.scene(&tree, Resolution::new(1024, 768)).unwrap();
-        assert!(scene.first("cursor").is_some());
         app.take_log_file();
         press(&mut input, Key::Q);
         app.update(&tree, 5400.0, &mut input, &mut audio);
@@ -3843,40 +3773,6 @@ mod tests {
         let fov = crate::core::camera::FOV_Y_DEGREES;
         let expected = volya_engine_formats::level::Thresholds::new(1920, 1080, fov, lod, a, b);
         assert_eq!(level.visibility().thresholds(), Some(&expected));
-    }
-
-    /// #819: while the resolution follows the screen, the mode followed is
-    /// drawn at but never stored: the configuration file keeps the game's
-    /// own, through rotations, and stopping gives it back.
-    #[test]
-    fn the_mode_followed_is_not_stored() {
-        let tree = fixture::tree();
-        let mut app = App::new(fixture::data(&tree)).unwrap();
-        let own = Resolution::new(1280, 720);
-        app.set_video_mode(own);
-        let stored = |app: &App| {
-            let text = String::from_utf8(stored_config(&app.console, app.own_video)).unwrap();
-            text.lines()
-                .find(|l| l.starts_with("vid_mode "))
-                .map(str::to_owned)
-        };
-        let kept = Some("vid_mode 1280x720".to_owned());
-        app.follow_screen(Resolution::new(1320, 2388));
-        assert_eq!(app.video_mode(), Resolution::new(1320, 2388));
-        assert_eq!(app.console.video_mode(), (1320, 2388));
-        assert_eq!(stored(&app), kept);
-        app.follow_screen(Resolution::new(2388, 1320));
-        assert_eq!(app.video_mode(), Resolution::new(2388, 1320));
-        assert_eq!(stored(&app), kept);
-        app.stop_following_screen();
-        assert_eq!(app.video_mode(), own);
-        assert_eq!(stored(&app), kept);
-        // Followed from a mode equal to the screen's, that one is kept.
-        app.follow_screen(own);
-        app.follow_screen(Resolution::new(720, 1280));
-        assert_eq!(stored(&app), kept);
-        app.stop_following_screen();
-        assert_eq!(app.video_mode(), own);
     }
 
     /// `r1_lmodel_lerp`: 0.1 built in, the stored value; one out of

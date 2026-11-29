@@ -12,28 +12,23 @@
 // it. The on-screen touch controls (touch-controls.js) send their own
 // messages; touches on them don't arrive here.
 //
-// Whenever the game shows its mouse cursor, the standard mode's on-screen
-// stick and cursor buttons drive it (touch-controls.js, #856), and two
-// fingers on the picture are the wheel (touch-wheel.js): a touch never
-// clicks where it lands. In the ergonomic mode (the app's setting, #802) a
-// touch there is a direct click where it lands instead, and a pinch
-// magnifies the screen's picture (direct-touch.js, #807). Elsewhere touches
-// go as contacts. Each wheel or direct-click touch stays one until lifted;
+// Whenever the game shows its mouse cursor, the on-screen stick and cursor
+// buttons drive it (touch-controls.js, #856), and two fingers on the picture
+// are the wheel (touch-wheel.js): a touch never clicks where it lands.
+// Elsewhere touches go as contacts. Each wheel touch stays one until lifted;
 // direct touches still down when the cursor appears are dropped (their
 // button released, the cursor left where it is).
 //
-// The page's text entry is focused in the handler of a direct click's
-// lift (`onClick`; the standard mode's Click calls it in its own lift):
-// that the device's keyboard rises for a focus in a pointerup handler is
-// believed, not measured (WebKit dispatches pointer events from its touch
-// events). While the cursor shows, touchend is cancelled too: the Touch
-// Events specification documents that this suppresses the compatibility
-// mouse events and the click, so no synthetic mousedown blurs the input
-// just focused.
+// The page's text entry is focused in the handler of Click's lift
+// (touch-controls.js): that the device's keyboard rises for a focus in a
+// pointerup handler is believed, not measured (WebKit dispatches pointer
+// events from its touch events). While the cursor shows, touchend is
+// cancelled too: the Touch Events specification documents that this
+// suppresses the compatibility mouse events and the click, so no synthetic
+// mousedown blurs the input just focused.
 
 import { timeInput } from "./diagnostics.js";
 import { createTouchWheel } from "./touch-wheel.js";
-import { createDirectTouch, zoomTransform } from "./direct-touch.js";
 
 // KeyboardEvent.code → engine key name (layout-independent positions): the
 // W3C UI Events code values (a public standard) paired with the game's key
@@ -199,21 +194,15 @@ const AXIS_EPSILON = 0.02;
  * When `pollExternally` is true (`main.js`), the caller drives `poll()` once
  * per animation frame right before `engine.frame(time)` instead of running a
  * second `requestAnimationFrame` loop.
- * `onClick(at)` runs in the event handler of a direct click's lift (at
- * `at`, canvas CSS pixels; the page may focus its text entry there: a
- * device's keyboard rises only in a user gesture). `screen` is the element holding the canvas, which a
- * pinch magnifies (direct-touch.js). Returns `setCapture(on)`, called when the
- * engine reports capture changes, `setLevel(on, keys)`, called when the
- * level's controls go live or stop and when the character takes the
- * keyboard's keys under a screen (the inventory screen, #110), and
- * `setCursor(shown)`, called when the game's cursor shows or hides,
- * `setConsole(open)`, called when the console opens or closes,
- * `setTouchMode(mode)`, the touch controls' mode ("standard" or
- * "experimental"), `poll()`, and `consoleKeys`, the keys of the console's text entry
- * for touch screens: `press(name, pressed)`, `type(text)` and
- * `paste(text)`.
+ * Returns `setCapture(on)`, called when the engine reports capture changes,
+ * `setLevel(on, keys)`, called when the level's controls go live or stop and
+ * when the character takes the keyboard's keys under a screen (the inventory
+ * screen, #110), `setCursor(shown)`, called when the game's cursor shows or
+ * hides, `setConsole(open)`, called when the console opens or closes,
+ * `poll()`, and `consoleKeys`, the keys of the console's text entry for touch
+ * screens: `press(name, pressed)`, `type(text)` and `paste(text)`.
  */
-export function startInput(view, send, { onClick = () => {}, screen = null, pollExternally = false } = {}) {
+export function startInput(view, send, { pollExternally = false } = {}) {
   let capture = false;
   // The page's text entries, for the save screen's name field
   // (text-entry.js) and the console (console-touch.js): characters typed
@@ -227,16 +216,9 @@ export function startInput(view, send, { onClick = () => {}, screen = null, poll
   // no release is swallowed then, so nothing is released and no unlock is
   // told (#110: held keys walk on under the inventory screen).
   let leaving = false;
-  // Two fingers as the wheel while the game shows its cursor, or direct
-  // clicks in the ergonomic mode; which way each touch down goes ("wheel",
-  // "click" or "direct").
+  // Two fingers as the wheel while the game shows its cursor; which way
+  // each touch down goes ("wheel" or "direct").
   let cursor = false;
-  let touchMode = "standard";
-  // A touch device: a touch screen, or once a touch is seen.
-  let touchSeen = false;
-  const touchDevice = () => touchSeen || navigator.maxTouchPoints > 0 || matchMedia("(any-pointer: coarse)").matches;
-  // The engine draws no cursor while touches click where they land.
-  const direct = () => touchMode === "experimental" && touchDevice();
   // The console is open: Insert reads the clipboard.
   let consoleOpen = false;
   const fingers = createTouchWheel();
@@ -244,41 +226,6 @@ export function startInput(view, send, { onClick = () => {}, screen = null, poll
   const wheelSend = (messages) => {
     for (const message of messages) send(message);
   };
-  // Direct clicks and the screen's zoom (direct-touch.js, #807), in page
-  // coordinates over the screen element.
-  const screenSize = () => (screen ? [screen.clientWidth, screen.clientHeight] : [innerWidth, innerHeight]);
-  const clicks = createDirectTouch(screenSize);
-  let pressTimer = null;
-  const clickSend = (messages, lifted = false) => {
-    for (const [type, ...rest] of messages) {
-      if (type === "zoom") {
-        if (screen) screen.style.transform = zoomTransform(rest[0]);
-        continue;
-      }
-      const [id, x, y, time] = rest;
-      const at = toCanvas(x, y);
-      const phase = { press: "start", drag: "move", release: "end" }[type];
-      send(["touch", ...at, phase, time, id, true]);
-      if (type === "release" && lifted) onClick(at);
-    }
-    clearTimeout(pressTimer);
-    const due = clicks.deadline();
-    if (due !== null) {
-      pressTimer = setTimeout(() => clickSend(clicks.tick(performance.now())), Math.max(0, due - performance.now()));
-    }
-  };
-  const click = (event) => {
-    const [x, y, time, id] = [event.clientX, event.clientY, event.timeStamp, event.pointerId];
-    const out = {
-      pointerdown: () => clicks.down(id, x, y, time),
-      pointermove: () => clicks.move(id, x, y, time),
-      pointerup: () => clicks.up(id, x, y, time),
-      pointercancel: () => clicks.cancel(id, time),
-    }[event.type]();
-    clickSend(out, event.type === "pointerup");
-  };
-  /** Forgets direct clicks (a press released) and the zoom. */
-  const resetClicks = () => clickSend([...clicks.reset(performance.now()), ...clicks.unzoom()]);
   const twoFingers = (event) => {
     const [x, y] = at(event);
     const id = event.pointerId;
@@ -327,10 +274,7 @@ export function startInput(view, send, { onClick = () => {}, screen = null, poll
     const down = turned ? rect.width : rect.height;
     const sx = across > 0 ? w / across : 1;
     const sy = down > 0 ? h / down : 1;
-    // The screen's zoom (direct-touch.js), a transform on `screen` that
-    // moves the canvas's box without resizing or relaying it out.
-    const zoom = screen?.style.transform ?? "";
-    box = { canvas, zoom, left: rect.left, right: rect.right, top: rect.top, width: w, height: h, turned, sx, sy };
+    box = { canvas, left: rect.left, right: rect.right, top: rect.top, width: w, height: h, turned, sx, sy };
     return box;
   }
   const initialCanvas = view();
@@ -347,14 +291,12 @@ export function startInput(view, send, { onClick = () => {}, screen = null, poll
   });
   const ensureBox = () => {
     const canvas = view();
-    const zoom = screen?.style.transform ?? "";
-    if (box && box.canvas === canvas && box.zoom === zoom && box.width > 0 && box.height > 0) return box;
+    if (box && box.canvas === canvas && box.width > 0 && box.height > 0) return box;
     return measureBox(canvas);
   };
 
   const at = (event) => toCanvas(event.clientX, event.clientY);
-  // Page position → the canvas's own CSS pixels, through whatever scales
-  // its box on the screen (the screen's zoom, direct-touch.js).
+  // Page position → the canvas's own CSS pixels.
   const toCanvas = (x, y) => {
     const b = ensureBox();
     if (!b) return [x, y];
@@ -366,19 +308,11 @@ export function startInput(view, send, { onClick = () => {}, screen = null, poll
     if (!capture) return;
     if (event.pointerType === "touch") {
       event.preventDefault();
-      if (event.type === "pointerdown" && !touchSeen) {
-        touchSeen = true;
-        send(["touch_direct", direct()]);
-      }
-      if (event.type === "pointerdown") routes.set(event.pointerId, cursor ? (touchMode === "experimental" ? "click" : "wheel") : "direct");
+      if (event.type === "pointerdown") routes.set(event.pointerId, cursor ? "wheel" : "direct");
       const route = routes.get(event.pointerId);
       if (event.type === "pointerup" || event.type === "pointercancel") routes.delete(event.pointerId);
       if (route === "wheel") {
         twoFingers(event);
-        return;
-      }
-      if (route === "click") {
-        click(event);
         return;
       }
       if (route !== "direct") return;
@@ -509,7 +443,6 @@ export function startInput(view, send, { onClick = () => {}, screen = null, poll
   // sent again by the next poll.
   const releaseAll = () => {
     wheelSend(fingers.reset());
-    clickSend(clicks.reset(performance.now()));
     send(["blur"]);
     for (const last of pads.values()) last.axes = {};
   };
@@ -582,15 +515,13 @@ export function startInput(view, send, { onClick = () => {}, screen = null, poll
     requestAnimationFrame(pollFrame);
   };
 
-  // Wheel and direct-click touches down when the cursor hides are
-  // forgotten (a press released), and the screen's zoom ends; direct
-  // touches down when it shows are dropped.
+  // Wheel touches down when the cursor hides are forgotten; direct touches
+  // down when it shows are dropped.
   const setCursor = (shown) => {
     if (shown === cursor) return;
     cursor = shown;
     if (!shown) {
       wheelSend(fingers.reset());
-      resetClicks();
     }
     const direct = [...routes].filter(([, route]) => route === "direct");
     if (shown && direct.length > 0) {
@@ -612,9 +543,7 @@ export function startInput(view, send, { onClick = () => {}, screen = null, poll
     if (on === capture) return;
     capture = on;
     wheelSend(fingers.reset());
-    resetClicks();
     routes.clear();
-    if (on) send(["touch_direct", direct()]);
     // The engine takes touch gestures (no scrolling or zooming).
     document.documentElement.toggleAttribute("data-engine-input", on);
     pads.clear();
@@ -626,16 +555,6 @@ export function startInput(view, send, { onClick = () => {}, screen = null, poll
   const setConsole = (open) => {
     consoleOpen = open;
   };
-  // The touch controls' mode: touches down keep their way until lifted;
-  // leaving the ergonomic mode ends the zoom.
-  const setTouchMode = (mode) => {
-    if (mode === touchMode) return;
-    touchMode = mode;
-    if (!direct()) clickSend(clicks.unzoom());
-    if (capture) send(["touch_direct", direct()]);
-  };
-  // A new screen size: the picture back to its own (our choice).
-  addEventListener("resize", () => clickSend(clicks.unzoom()));
   // The console's text entry and key strip for touch screens
   // (console-touch.js), in order with the keyboard's keys.
   const consoleKeys = {
@@ -643,5 +562,5 @@ export function startInput(view, send, { onClick = () => {}, screen = null, poll
     type: (text) => capture && keySend(["typed", text]),
     paste: (text) => capture && consoleOpen && pasted(text),
   };
-  return { setCapture, setLevel, setCursor, setConsole, setTouchMode, poll, consoleKeys };
+  return { setCapture, setLevel, setCursor, setConsole, poll, consoleKeys };
 }

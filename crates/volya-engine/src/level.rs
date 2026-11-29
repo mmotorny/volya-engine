@@ -930,11 +930,6 @@ pub struct PlayerReport {
     pub sprint_requested: bool,
     /// The touch stick's sprint lock holds it forward.
     pub sprint_locked: bool,
-    /// The destination of the tap-to-move trip under way.
-    pub trip: Option<Vec3>,
-    /// How the latest trip to end on its own ended (`arrived`, `stuck`)
-    /// and its distance from its destination then, metres.
-    pub trip_end: Option<(&'static str, f32)>,
     /// The player's hint (hud-pickup-hint.md 1.3) as the level holds it:
     /// rule 1's hint text before its lookup, else the built-in key.
     pub hint: Option<String>,
@@ -3153,20 +3148,7 @@ impl LevelScreen {
         self.clock.advance(elapsed);
         self.deliver_portions();
         let player = self.player.state();
-        // A tap's ray from the view the tap saw: the latest frame's.
-        let view = crate::controls::LevelView {
-            world: &self.collision,
-            view: self.player.view(),
-        };
-        let body = crate::core::navigation::Body::of(&self.player.config);
-        let walls = self.doors.boxes();
-        let (request, back) = self.controls.request(
-            input,
-            &player,
-            now,
-            &view,
-            Some((&self.collision, &body, &walls)),
-        );
+        let (request, back) = self.controls.request(input, &player);
         // player-state.md 4.3: the condition's limits for this frame's
         // movement; 4.4: a jump's cost; 4.1, 4.2: the conditions over the
         // game time this frame advanced, with the state the movement left.
@@ -3187,7 +3169,7 @@ impl LevelScreen {
         self.player
             .frame_with(&self.collision, now, &request, &mut physics.steps(now));
         physics.end_frame();
-        // The leaves where their shells hold them, for the route planner.
+        // The leaves where their shells hold them.
         self.doors.sync(&physics);
         drop(physics);
         // use-action.md 2.1, 2.2: the crosshair's pick and the player's
@@ -5538,15 +5520,6 @@ impl LevelScreen {
                 crouch_toggled: p.crouch_toggled,
                 sprint_requested: p.sprint_requested,
                 sprint_locked: self.controls.sprint_lock.locked(),
-                trip: self.controls.tap_move.trip().map(|t| t.destination),
-                trip_end: self.controls.tap_move.ended().map(|(how, d)| {
-                    let how = match how {
-                        crate::controls::TripEnd::Arrived => "arrived",
-                        crate::controls::TripEnd::Stuck => "stuck",
-                        crate::controls::TripEnd::Cancelled => "cancelled",
-                    };
-                    (how, d)
-                }),
                 hint: self.hint().map(|h| h.source().to_owned()),
             },
             character: (self.character.as_ref())
@@ -5608,14 +5581,6 @@ impl LevelScreen {
     /// The player's controls.
     pub fn controls(&self) -> &Controls {
         &self.controls
-    }
-
-    /// Where the tap-to-move trip's destination shows in the picture (as
-    /// [`crate::core::input::TouchLook::at`]) while one is under way and
-    /// in front of the eye: the touch controls' marker.
-    pub fn trip_marker(&self) -> Option<[f32; 2]> {
-        let trip = self.controls.tap_move.trip()?;
-        crate::controls::picture_point(&self.player.view(), trip.destination)
     }
 
     /// The player's controls, to change (a screen over the level keeping

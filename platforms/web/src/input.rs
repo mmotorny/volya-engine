@@ -14,20 +14,18 @@
 //! | `["move", x, y]` | mouse moved |
 //! | `["motion", dx, dy]` | relative mouse motion (pointer lock) |
 //! | `["button", x, y, name, pressed, time]` | mouse button ([`MouseButton::name`]) |
-//! | `["touch", x, y, "start"\|"move"\|"end", time, id, primary]` | a touch contact (`id`, `primary` optional: a primary contact without id), while the game shows no cursor or touches click where they land |
-//! | `["cursor_stick", x, y]` | the standard touch controls' stick while the game shows its cursor (#856): its reach in stick radii (+y down), at most 1 long; `0, 0` when let go |
+//! | `["touch", x, y, "start"\|"move"\|"end", time, id, primary]` | a touch contact (`id`, `primary` optional: a primary contact without id), while the game shows no cursor |
+//! | `["cursor_stick", x, y]` | the touch controls' stick while the game shows its cursor (#856): its reach in stick radii (+y down), at most 1 long; `0, 0` when let go |
 //! | `["cursor_button", name, pressed]` | an on-screen cursor button while the game shows its cursor (#856; [`CursorButton::name`]) |
 //! | `["touch_drop"]` | the touches down when the cursor appeared are dropped: their left button released where the cursor is (#108) |
-//! | `["touch_direct", on]` | touches click where they land while the game shows its cursor (`on`: the ergonomic mode, #807): the cursor isn't drawn until a mouse moves it |
 //! | `["key", name, pressed]` | key ([`Key::name`]), no auto-repeat |
 //! | `["key", "insert", true, read, text]` | an Insert press while the console is open, with the clipboard the page read for it (#639): `read` is `"text"` (and `text` its text), `"none"` (no text) or `"unavailable"` |
 //! | `["pad", name, pressed]` | gamepad button ([`GamepadButton::name`]) |
 //! | `["axis", name, value]` | gamepad axis ([`GamepadAxis::name`]) |
-//! | `["stick", x, y]` | the standard touch controls' move stick's reach in stick radii (+y down): at most 1 long within its rim, up to 3 per axis past it; `0, 0` when touched and when let go |
+//! | `["stick", x, y]` | the touch controls' move stick's reach in stick radii (+y down): at most 1 long within its rim, up to 3 per axis past it; `0, 0` when touched and when let go |
 //! | `["stick_cancel"]` | the stick's touch cancelled: released without acting where it was |
 //! | `["stick_lock", x, y]` | the centre of the stick's sprint lock target for this touch, relative to the stick's, in stick radii (sent before the touch's first `stick`) |
-//! | `["look_delta", dx, dy, speed]` | a look drag on the standard touch controls, and its smoothed speed in CSS pixels per second |
-//! | `["look", x, y, "down"\|"drag"\|"move"\|"up"\|"cancel", time, id, half]` | a finger on the experimental touch controls' look area (`down`: a tap or a drag, the engine tells them apart) or dragged from Jump or Crouch (`drag`), where it is in the picture (from its centre, in half its height, +y down), and half the picture's height in CSS pixels |
+//! | `["look_delta", dx, dy, speed]` | a look drag on the touch controls, and its smoothed speed in CSS pixels per second |
 //! | `["tbutton", name, pressed]` | an on-screen button ([`TouchButton::name`]) |
 //! | `["wheel", steps]` | mouse-wheel steps, negative up |
 //! | `["blur"]` | the page lost focus: release everything |
@@ -42,8 +40,8 @@ use js_sys::Array;
 use serde::Serialize;
 use volya_engine::core::console::{Clipboard, typing_key};
 use volya_engine::core::input::{
-    Action, CursorButton, Event, GamepadAxis, GamepadButton, Input, Key, LookPhase, MouseButton,
-    TouchButton, TouchLook, TouchPhase,
+    Action, CursorButton, Event, GamepadAxis, GamepadButton, Input, Key, MouseButton, TouchButton,
+    TouchPhase,
 };
 use volya_engine::formats::ui::Resolution;
 use wasm_bindgen::JsValue;
@@ -337,7 +335,6 @@ fn decode(message: &Array) -> Result<Option<Vec<Event>>, JsValue> {
             pressed: flag(2)?,
         },
         "touch_drop" => Event::TouchDropped,
-        "touch_direct" => Event::TouchDirect { on: flag(1)? },
         "key" => Event::Key {
             key: Key::from_name(&text(1)?).ok_or_else(bad)?,
             pressed: flag(2)?,
@@ -357,20 +354,6 @@ fn decode(message: &Array) -> Result<Option<Vec<Event>>, JsValue> {
             delta: at()?,
             speed: num(3).unwrap_or(0.0) as f32,
         },
-        "look" => Event::TouchLook(TouchLook {
-            finger: num(5)? as u32,
-            phase: match text(3)?.as_str() {
-                "down" => LookPhase::Down,
-                "drag" => LookPhase::Drag,
-                "move" => LookPhase::Move,
-                "up" => LookPhase::Up,
-                "cancel" => LookPhase::Cancel,
-                _ => return Err(bad()),
-            },
-            at: at()?,
-            time: num(4)?,
-            half_height: num(6)? as f32,
-        }),
         "tbutton" => Event::TouchButton {
             button: TouchButton::from_name(&text(1)?).ok_or_else(bad)?,
             pressed: flag(2)?,
@@ -399,8 +382,6 @@ pub struct Snapshot {
     cursor: [f32; 2],
     /// UI units (1024 × 768).
     ui: [f32; 2],
-    /// Whether the game's cursor is drawn ([`Input::cursor_drawn`]).
-    cursor_drawn: bool,
     held: Vec<&'static str>,
     /// Actions since start.
     count: u64,
@@ -431,7 +412,6 @@ pub fn state() -> Snapshot {
             sensitivity: input.sensitivity(),
             cursor: input.cursor(),
             ui: input.cursor_ui(),
-            cursor_drawn: input.cursor_drawn(),
             held: input.held().into_iter().map(|c| c.name()).collect(),
             count: input.action_count(),
             recent: s

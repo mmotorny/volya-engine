@@ -22,8 +22,7 @@
 // the new build: they reload themselves at once, whatever they show (the
 // user's decision; docs/architecture/web-platform.md).
 //
-// The setting lives in a cache, where sw.js reads it, with the app's other
-// settings (the touch controls', #802).
+// The setting lives in a cache, where sw.js reads it.
 
 /** This build's commit and its time (ISO 8601), set by the site's build (`tools/site`). */
 export const BUILD = "dev";

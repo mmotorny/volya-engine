@@ -12,18 +12,13 @@
 //! every input path the same reach:
 //!
 //! - **The on-screen stick and cursor buttons** wherever the game shows
-//!   its cursor in the standard mobile mode (the user's design, #856): the
-//!   page's stick ([`Event::CursorStick`]) moves the cursor as a gamepad's
-//!   left stick does, through [`Input::pad_cursor_frame`]; its Click and
-//!   Right-click buttons are the gamepad's south and west there, the mouse
-//!   buttons at the cursor, and Back is its east ([`Event::CursorButton`]).
-//!   Two fingers on the picture are wheel steps. A touch never clicks
-//!   where it lands there.
-//! - **Touch as direct clicks** there instead in the ergonomic mobile mode
-//!   (the user's design, #807): touches arrive as
-//!   [`Event::Touch`] (below), and while the platform says so
-//!   ([`Event::TouchDirect`]) the game's cursor isn't drawn
-//!   ([`Input::cursor_drawn`]) until a mouse moves it.
+//!   its cursor (the user's design, #856): the page's stick
+//!   ([`Event::CursorStick`]) moves the cursor as a gamepad's left stick
+//!   does, through [`Input::pad_cursor_frame`]; its Click and Right-click
+//!   buttons are the gamepad's south and west there, the mouse buttons at
+//!   the cursor, and Back is its east ([`Event::CursorButton`]). Two
+//!   fingers on the picture are wheel steps. A touch never clicks where it
+//!   lands there.
 //! - **Touch** elsewhere (a primary touch pointer, [`Event::Touch`]): the
 //!   contact point moves the cursor there, then presses the left mouse
 //!   button; lifting releases it. Screens that react to keys only (the logo
@@ -56,8 +51,8 @@
 //! as themselves ([`Input::pad_held`], [`Input::pad_changes`]) and analog
 //! axes ([`Input::axis`]: both sticks and the triggers), and the page's
 //! on-screen touch controls ([`Event::TouchStick`],
-//! [`Event::TouchLookDelta`], [`Event::TouchLook`],
-//! [`Event::TouchButton`]). Every touch contact is also kept
+//! [`Event::TouchLookDelta`], [`Event::TouchButton`]). Every touch contact
+//! is also kept
 //! ([`Input::contacts`], from [`Event::Contact`]; the primary one also
 //! drives the cursor as above). Gamepad buttons without a key (shoulders,
 //! stick click, west) are held as [`Control::Pad`].
@@ -628,39 +623,6 @@ impl GamepadAxis {
     }
 }
 
-/// A look finger's part of its touch ([`Event::TouchLook`]).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum LookPhase {
-    /// The finger was put down on the look area: a tap or a drag, which
-    /// the engine tells apart.
-    Down,
-    /// The finger began looking as a drag already: dragged from Jump or
-    /// Crouch past its threshold. Never a tap.
-    Drag,
-    Move,
-    /// Lifted where it is: it may fling.
-    Up,
-    /// Ended without acting (by the system or the controls hiding).
-    Cancel,
-}
-
-/// One look finger's event ([`Event::TouchLook`]).
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct TouchLook {
-    pub finger: u32,
-    pub phase: LookPhase,
-    /// Where the finger is, relative to the picture's centre in units of
-    /// half its height, +y down: the tangent of its direction's angle off
-    /// the view axis is this times the tangent of half the vertical field
-    /// of view.
-    pub at: [f32; 2],
-    /// The page's event time, milliseconds.
-    pub time: f64,
-    /// Half the picture's height in CSS pixels: what [`TouchLook::at`]
-    /// is measured in, for the tap's slop.
-    pub half_height: f32,
-}
-
 /// The buttons of the page's on-screen touch controls in a level (our
 /// design; the original has no touch support).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -721,9 +683,9 @@ impl TouchButton {
     }
 }
 
-/// The on-screen buttons wherever the game shows its cursor in the
-/// standard mobile mode (the user's design, #856): those of a gamepad
-/// driving the cursor ([`GamepadButton::cursor_control`]).
+/// The on-screen buttons wherever the game shows its cursor (the user's
+/// design, #856): those of a gamepad driving the cursor
+/// ([`GamepadButton::cursor_control`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum CursorButton {
     /// The left mouse button at the cursor, as a gamepad's south: held, it
@@ -800,12 +762,6 @@ pub enum Event {
     /// left button they hold is released where the cursor is, their
     /// contacts end.
     TouchDropped,
-    /// Touches click where they land while the game shows its cursor
-    /// (`on`; the ergonomic mode, #807): the cursor isn't
-    /// drawn until a mouse moves it.
-    TouchDirect {
-        on: bool,
-    },
     /// A primary touch contact began, moved or ended at `at`.
     Touch {
         at: [f32; 2],
@@ -834,8 +790,7 @@ pub enum Event {
     },
     /// The on-screen move stick's reach in stick radii (+x right, +y
     /// down): within its rim at most 1 long, past it up to
-    /// [`STICK_REACH`] per axis; zero when released (the standard touch
-    /// controls).
+    /// [`STICK_REACH`] per axis; zero when released.
     TouchStick {
         value: [f32; 2],
     },
@@ -848,15 +803,13 @@ pub enum Event {
     TouchLockTarget {
         centre: [f32; 2],
     },
-    /// A look drag on the standard touch controls, in screen units, at
+    /// A look drag on the on-screen touch controls, in screen units, at
     /// `speed` screen units per second (the page's smoothed speed of that
     /// drag).
     TouchLookDelta {
         delta: [f32; 2],
         speed: f32,
     },
-    /// A look finger on the experimental touch controls.
-    TouchLook(TouchLook),
     TouchButton {
         button: TouchButton,
         pressed: bool,
@@ -1008,14 +961,6 @@ pub struct Input {
     touch_lock_target: Option<[f32; 2]>,
     /// Look drags this frame with their speeds.
     touch_look_moves: Vec<([f32; 2], f32)>,
-    /// The look fingers' events this frame.
-    touch_looks: Vec<TouchLook>,
-    /// [`Input::release_all`] ran this frame.
-    looks_released: bool,
-    /// Touches click where they land ([`Event::TouchDirect`]), and whether
-    /// a mouse has moved the cursor since the latest touch.
-    touch_direct: bool,
-    mouse_since_touch: bool,
     /// Relative mouse motion this frame ([`Event::PointerMotion`]).
     motion: [f32; 2],
     /// Whether the gamepad's left stick and the touch stick read zero only
@@ -1070,10 +1015,6 @@ impl Default for Input {
             touch_stick_values: Vec::new(),
             touch_lock_target: None,
             touch_look_moves: Vec::new(),
-            touch_looks: Vec::new(),
-            looks_released: false,
-            touch_direct: false,
-            mouse_since_touch: false,
             motion: [0.0; 2],
             sticks_released: [false; 2],
             pointer_unlocked: false,
@@ -1106,13 +1047,6 @@ impl Input {
 
     pub fn screen(&self) -> [f32; 2] {
         self.screen
-    }
-
-    /// Whether the game's cursor is drawn: not while touches click where
-    /// they land ([`Event::TouchDirect`]), unless a mouse has moved it since
-    /// the latest touch.
-    pub fn cursor_drawn(&self) -> bool {
-        !self.touch_direct || self.mouse_since_touch
     }
 
     pub fn set_sensitivity(&mut self, s: f32) {
@@ -1249,18 +1183,6 @@ impl Input {
         &self.touch_stick_values
     }
 
-    /// This frame's look finger events, in order ([`Event::TouchLook`]).
-    pub fn touch_looks(&self) -> &[TouchLook] {
-        &self.touch_looks
-    }
-
-    /// Whether everything was released this frame
-    /// ([`Input::release_all`]): every look finger has ended, flinging
-    /// nothing.
-    pub fn looks_released(&self) -> bool {
-        self.looks_released
-    }
-
     /// Mouse motion this frame, in screen units (absolute moves and relative
     /// motion alike).
     pub fn pointer_delta(&self) -> [f32; 2] {
@@ -1330,8 +1252,6 @@ impl Input {
         self.pad_changes.clear();
         self.touch_stick_values.clear();
         self.touch_look_moves.clear();
-        self.touch_looks.clear();
-        self.looks_released = false;
         self.motion = [0.0; 2];
         self.contacts.retain(|c| !c.ended);
         for c in &mut self.contacts {
@@ -1357,7 +1277,6 @@ impl Input {
         self.cursor_stick = [0.0; 2];
         self.cursor_back = false;
         self.sticks_released = [true; 2];
-        self.looks_released = true;
     }
 
     /// Whether the gamepad's left stick and the touch stick read zero only
@@ -1397,12 +1316,10 @@ impl Input {
             Event::PointerUnlocked => self.pointer_unlocked = true,
             Event::Text { ch } => self.text.push(ch),
             Event::PointerMoved { at } => {
-                self.mouse_since_touch = true;
                 self.pointer_to(at);
                 self.move_to(at)
             }
             Event::PointerMotion { delta } => {
-                self.mouse_since_touch = true;
                 self.motion[0] += delta[0];
                 self.motion[1] += delta[1];
                 self.add_motion(delta);
@@ -1416,7 +1333,6 @@ impl Input {
                 time,
             } => {
                 if let Some(at) = at {
-                    self.mouse_since_touch = true;
                     self.pointer_to(at);
                     self.move_to(at);
                 }
@@ -1464,12 +1380,7 @@ impl Input {
                     c.ended = true;
                 }
             }
-            Event::TouchDirect { on } => {
-                self.touch_direct = on;
-                self.mouse_since_touch = false;
-            }
             Event::Touch { at, phase, time } => {
-                self.mouse_since_touch = false;
                 self.move_to(at);
                 match phase {
                     TouchPhase::Start => {
@@ -1529,7 +1440,6 @@ impl Input {
             }
             Event::TouchLockTarget { centre } => self.touch_lock_target = Some(centre),
             Event::TouchLookDelta { delta, speed } => self.touch_look_moves.push((delta, speed)),
-            Event::TouchLook(look) => self.touch_looks.push(look),
             Event::TouchButton { button, pressed } => {
                 self.set(Source::Touch, Control::Touch(button), pressed, false)
             }
@@ -1595,8 +1505,7 @@ impl Input {
     /// press nudges it [`PAD_NUDGE`] units, repeating while held; the
     /// shoulders are the wheel (left up, right down), repeating while
     /// held, and the right stick too (pushed up, wheel up) when
-    /// `right_stick_scrolls`. Its motion is the cursor's as a mouse's is,
-    /// and shows the cursor where touches hid it ([`Input::cursor_drawn`]).
+    /// `right_stick_scrolls`. Its motion is the cursor's as a mouse's is.
     /// Nothing while the gamepad doesn't drive the cursor.
     pub fn pad_cursor_frame(
         &mut self,
@@ -1647,7 +1556,6 @@ impl Input {
             clamp_unit(y * 2.0 / UI_HEIGHT - 1.0),
         ];
         if to != self.cursor {
-            self.mouse_since_touch = true;
             self.set_cursor(to);
         }
         let mut steps = 0i32;
@@ -1938,18 +1846,6 @@ mod tests {
     }
 
     #[test]
-    fn the_pad_cursor_shows_the_cursor_touches_hid() {
-        let mut input = Input::new();
-        input.handle(Event::TouchDirect { on: true });
-        assert!(!input.cursor_drawn());
-        input.set_pad_cursor(true);
-        input.pad_cursor_frame(0.0, &[], true);
-        axis(&mut input, GamepadAxis::LeftY, 1.0);
-        input.pad_cursor_frame(50.0, &[], true);
-        assert!(input.cursor_drawn());
-    }
-
-    #[test]
     fn pad_buttons_are_mouse_buttons_with_the_cursor_and_keys_without() {
         let mut input = Input::new();
         input.set_pad_cursor(true);
@@ -2222,32 +2118,6 @@ mod tests {
             input.end_frame();
         }
         assert_eq!(doubles, [false, true, false, false, true, false]);
-    }
-
-    #[test]
-    fn direct_touch_hides_the_cursor_until_a_mouse_moves_it() {
-        let mut input = Input::new();
-        assert!(input.cursor_drawn());
-        input.handle(Event::TouchDirect { on: true });
-        assert!(!input.cursor_drawn(), "before any touch too");
-        input.handle(Event::PointerMoved { at: [10.0, 10.0] });
-        assert!(input.cursor_drawn(), "a mouse shows it");
-        input.handle(Event::Touch {
-            at: [20.0, 20.0],
-            phase: TouchPhase::Start,
-            time: 0.0,
-        });
-        assert!(!input.cursor_drawn(), "a touch hides it again");
-        assert!(input.is_held(Control::Mouse(MouseButton::Left)));
-        input.handle(Event::PointerMotion { delta: [1.0, 0.0] });
-        assert!(input.cursor_drawn());
-        input.handle(Event::TouchDirect { on: false });
-        input.handle(Event::Touch {
-            at: [20.0, 20.0],
-            phase: TouchPhase::End,
-            time: 10.0,
-        });
-        assert!(input.cursor_drawn(), "drawn outside the direct mode");
     }
 
     #[test]
@@ -2612,19 +2482,6 @@ mod tests {
             input.touch_look_moves(),
             [([3.0, 1.0], 100.0), ([1.0, 1.0], 200.0)]
         );
-        let look = |phase, x: f32| TouchLook {
-            finger: 3,
-            phase,
-            at: [x, 0.5],
-            time: f64::from(x),
-            half_height: 220.0,
-        };
-        input.handle(Event::TouchLook(look(LookPhase::Down, 1.0)));
-        input.handle(Event::TouchLook(look(LookPhase::Move, 2.0)));
-        assert_eq!(
-            input.touch_looks(),
-            [look(LookPhase::Down, 1.0), look(LookPhase::Move, 2.0)]
-        );
         input.handle(Event::TouchStickCancel);
         assert_eq!(input.touch_stick(), [0.0, 0.0]);
         input.handle(Event::TouchStick { value: [0.5, -9.0] });
@@ -2641,14 +2498,10 @@ mod tests {
         input.end_frame();
         assert!(input.device_changes().is_empty() && input.pad_changes().is_empty());
         assert_eq!(input.touch_stick(), [0.5, -STICK_REACH]);
-        assert!(
-            input.touch_stick_values().is_empty()
-                && input.touch_look_moves().is_empty()
-                && input.touch_looks().is_empty()
-        );
+        assert!(input.touch_stick_values().is_empty() && input.touch_look_moves().is_empty());
 
         input.release_all();
-        assert!(input.looks_released() && input.sticks_released() == [true; 2]);
+        assert_eq!(input.sticks_released(), [true; 2]);
         assert_eq!(input.touch_stick(), [0.0, 0.0]);
         assert!(!input.pad_held(GamepadButton::South));
         assert_eq!(input.device_changes(), [(space, false)]);

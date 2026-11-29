@@ -778,14 +778,6 @@ mod runtime {
         })
     }
 
-    /// The game's resolution follows the canvas's size (`on`: the page's
-    /// ergonomic mobile mode, #806) or not; [`resize`] first gives the
-    /// size of now.
-    #[wasm_bindgen]
-    pub fn follow_screen(on: bool) {
-        engine::set_follow_screen(on);
-    }
-
     /// The page is in the browser's full screen (`on`) or not, or can't be
     /// (`supported` false): `rs_fullscreen` follows it, and the options
     /// screen's check box is disabled where it can't be.
@@ -816,18 +808,10 @@ mod runtime {
     }
 
     /// Whether the game shows its mouse cursor: the page's touch drives the
-    /// cursor then (the on-screen stick, #856, or direct clicks, #807).
+    /// cursor then (the on-screen stick, #856).
     #[wasm_bindgen]
     pub fn cursor_shown() -> bool {
         engine::cursor_shown()
-    }
-
-    /// Where the destination of a tap-to-move trip under way shows in the
-    /// picture, for the touch controls' marker: `[x, y]` from its centre in half
-    /// its height, +y down; none without a trip or with it behind the eye.
-    #[wasm_bindgen]
-    pub fn trip_marker() -> Option<Vec<f32>> {
-        engine::trip_marker().map(Vec::from)
     }
 
     /// The save screen's name field while it shows, for the page's text entry

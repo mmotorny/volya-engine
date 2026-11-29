@@ -753,42 +753,6 @@ export const tests = {
     await dir.removeEntry("logs", { recursive: true });
   },
 
-  "Settings: the touch controls are offered on touch devices, standard by default; the choice is stored with the app's settings (#802)": async () => {
-    const controls = volya.touchControls;
-    const available = controls.available;
-    const { settingsStore } = await import(`${base}update.js`);
-    const store = settingsStore(new URL(base, location.href).href);
-    const radio = (mode) => document.querySelector(`#game input[name="touch-controls"][value="${mode}"]`);
-    try {
-      controls.available = () => false;
-      await volya.showSettings();
-      assert(!radio("standard"), "offered without touch");
-      controls.available = () => true;
-      await controls.set("standard");
-      await volya.showSettings();
-      const group = radio("standard")?.closest('[role="radiogroup"]');
-      assertEqual(group?.getAttribute("aria-label"), "Mobile mode", "the group");
-      assertEqual(
-        [...group.querySelectorAll("label")].map((l) => l.textContent),
-        ["Standard", "Ergonomic (experimental)Hold the phone naturally and say what you want: tap where to go, drag anywhere to look, flick to keep turning, pinch to zoom. Held upright, the game is upright too."],
-        "the choices",
-      );
-      assert(radio("standard").checked && !radio("experimental").checked, "standard by default");
-      const auto = (await store.read()).auto;
-      radio("experimental").click();
-      await until(async () => (await store.read()).touch === "experimental", "the choice stored");
-      assertEqual(controls.mode, "experimental", "the mode");
-      assertEqual((await store.read()).auto, auto, "the update setting kept");
-      await volya.showSettings();
-      assert(radio("experimental").checked, "shown chosen");
-      radio("standard").click();
-      await until(async () => (await store.read()).touch === "standard", "standard stored again");
-    } finally {
-      controls.available = available;
-      await controls.set("standard");
-    }
-  },
-
   "Delete game files: asks in the page, Escape cancels, a failure is told": async () => {
     // The smoke page has no game imported: the UX audit frame's fake engine has one.
     const frame = Object.assign(document.createElement("iframe"), { width: 1280, height: 800 });
@@ -833,12 +797,10 @@ export const tests = {
           const doc = frame.contentDocument;
           // The level's states show the touch controls (or the full screen
           // offer) instead of a screen, as do the screens with the game's
-          // cursor, the console's its touch layer, the screen zoom's its
-          // stand-in for the game's picture.
+          // cursor, the console's its touch layer.
           const overlay = state.level?.offer ? "fullscreen-offer" : state.console ? "console-touch" : "touch-controls";
-          const shown = state.screenZoom
-            ? Boolean(doc?.querySelector("#screen .ux-game"))
-            : state.level || state.console || state.cursorScreen
+          const shown =
+            state.level || state.console || state.cursorScreen
               ? doc?.getElementById(overlay)?.hidden === false
               : doc?.getElementById("game")?.children.length > 0;
           ok = doc?.documentElement?.dataset.ready === "true" && (shown || state.startError);
@@ -853,14 +815,6 @@ export const tests = {
           const inside =
             r.left >= inset.left && r.top >= inset.top && r.right <= device.width - inset.right && r.bottom <= device.height - inset.bottom;
           if (!inside) failed.push(`${device.id}/${state.id}: lock target at ${JSON.stringify(r)}`);
-        }
-        // A trip's destination marker, where the state has one, shows on
-        // the screen.
-        const marker = state.level?.trip && frame.contentDocument?.querySelector(".touch-destination");
-        if (state.level?.trip) {
-          const r = marker?.getBoundingClientRect();
-          const inside = marker && !marker.hidden && r.left >= 0 && r.top >= 0 && r.right <= device.width && r.bottom <= device.height;
-          if (!inside) failed.push(`${device.id}/${state.id}: destination marker at ${JSON.stringify(r)}`);
         }
         frame.remove();
       }

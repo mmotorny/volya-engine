@@ -1020,17 +1020,6 @@ impl Console {
         self.save_values(&self.values)
     }
 
-    /// The file [`Console::save`] writes, with `vid_mode` stored as `mode`
-    /// in place of its value: the platform draws at a mode of its own for
-    /// the time being (the screen-following mode, #806, #819).
-    pub fn save_with_video_mode(&self, (width, height): (u32, u32)) -> Vec<u8> {
-        let mut values = self.values.clone();
-        if let Some(i) = registered("vid_mode") {
-            values[i] = Value::Mode(width as i32, height as i32);
-        }
-        self.save_values(&values)
-    }
-
     fn save_values(&self, values: &[Value]) -> Vec<u8> {
         let mut text = String::new();
         let slot = |text: &mut String, slot: usize, command: &str| {

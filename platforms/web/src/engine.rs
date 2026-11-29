@@ -93,37 +93,6 @@ thread_local! {
     static LOG_FILE_FAILED: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
     /// The output size in pixels, as the canvas was last sized.
     static RESOLUTION: RefCell<Resolution> = const { RefCell::new(Resolution::new(1024, 768)) };
-    /// Whether the game's resolution follows the canvas's size (the
-    /// ergonomic mobile mode, #806).
-    static FOLLOW_SCREEN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-}
-
-/// The game's resolution follows the canvas's own size, `on`, or not (the
-/// page's ergonomic mobile mode, #806): each change of size applied as a
-/// change of `vid_mode` is (display-mode.md A.9). Turned off, the video
-/// mode it had before is applied again; that mode is the one stored
-/// meanwhile (#819), so a game started later has it too.
-pub fn set_follow_screen(on: bool) {
-    if FOLLOW_SCREEN.replace(on) == on {
-        return;
-    }
-    let native = RESOLUTION.with(|r| *r.borrow());
-    RUNNING.with(|r| {
-        if let Some(running) = r.borrow_mut().as_mut() {
-            if on {
-                running.app.follow_screen(native);
-            } else {
-                running.app.stop_following_screen();
-            }
-        }
-    });
-}
-
-/// `app` at the screen's size `native` while the resolution follows it.
-fn follow(app: &mut App, native: Resolution) {
-    if FOLLOW_SCREEN.get() {
-        app.follow_screen(native);
-    }
 }
 
 fn error(e: impl std::fmt::Display) -> JsValue {
@@ -201,7 +170,6 @@ pub async fn launch() -> Result<serde_json::Value, JsValue> {
                 .then_some(c)
             })));
             app.resized(native);
-            follow(&mut app, native);
             app.set_saved_games(saves);
             // The page's full screen as it last said (`rs_fullscreen`).
             if let Some((on, supported)) = PAGE_FULL_SCREEN.get() {
@@ -437,7 +405,6 @@ pub fn resized(resolution: Resolution) {
     RUNNING.with(|r| {
         if let Some(running) = r.borrow_mut().as_mut() {
             running.app.resized(resolution);
-            follow(&mut running.app, resolution);
         }
     });
 }
@@ -606,12 +573,6 @@ pub fn level_controls() -> Option<app::LevelControls> {
     RUNNING.with(|r| r.borrow().as_ref()?.app.level_controls())
 }
 
-/// Where a tap-to-move trip's destination shows in the picture
-/// ([`App::trip_marker`]).
-pub fn trip_marker() -> Option<[f32; 2]> {
-    RUNNING.with(|r| r.borrow().as_ref()?.app.trip_marker())
-}
-
 /// Whether the character takes keyboard keys ([`App::character_takes_keys`]).
 pub fn character_takes_keys() -> bool {
     RUNNING.with(|r| {
@@ -670,7 +631,7 @@ pub fn console_opens_over_menu() -> bool {
 }
 
 /// Whether the game shows its mouse cursor ([`App::cursor_shown`]): the
-/// page's touch drives the cursor then (#856, #807).
+/// page's touch drives the cursor then (#856).
 pub fn cursor_shown() -> bool {
     RUNNING.with(|r| r.borrow().as_ref().is_some_and(|r| r.app.cursor_shown()))
 }

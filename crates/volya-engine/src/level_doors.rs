@@ -6,10 +6,10 @@
 //! (docs/behavior/script-api-configuration-and-files.md 9), whose scheme
 //! the shipped scripts run (`bind_physic_object.init`,
 //! docs/behavior/script-api-object-binders.md 8). Here: their leaves' boxes
-//! from their shells (docs/behavior/physics-shells.md 10) for the route
-//! planner (the player's body meets the shells in the physics world,
-//! physics-contacts.md 7). The crosshair picks a door by its shell's boxes
-//! like any object with a shell ([`crate::crosshair`], use-action.md 2.1).
+//! from their shells (docs/behavior/physics-shells.md 10; the player's body
+//! meets the shells in the physics world, physics-contacts.md 7). The
+//! crosshair picks a door by its shell's boxes like any object with a shell
+//! ([`crate::crosshair`], use-action.md 2.1).
 
 use std::collections::BTreeMap;
 use std::io;

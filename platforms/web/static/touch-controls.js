@@ -7,21 +7,14 @@
 // actions (crates/volya-engine/src/controls.rs). Page elements over the
 // canvas, shown on touch devices while the level's controls are live:
 //
-// - two ways to move and look, the app's setting (#802; setMode):
-//   - standard (the default): the left half is a move stick: it appears
-//     where a thumb lands (a faint hint rests at the bottom left) and sends
-//     its reach in stick radii, past the rim too. Pushed forward past the
-//     rim it sprints, and a lock target shows above it (closer, or turned
-//     aside, where a thumb lands too high for it): let go there, the sprint
-//     locks hands-free until the stick is touched again (the engine
-//     decides, SprintLock). The right half looks: drags send their motion,
-//     turned through the engine's look curve (look_gain);
-//   - experimental: the whole picture moves and looks (#772): a finger
-//     sends where it is, and the engine tells a tap from a drag. A tap is
-//     tap-to-move: the character runs to where it meets the level, a
-//     double tap sprinting, and a plain ring marks the destination while
-//     the trip is under way (TapMove); a drag keeps the scene under the
-//     finger and lets a flick coast on (TouchLookDrag);
+// - the left half is a move stick: it appears where a thumb lands (a faint
+//   hint rests at the bottom left) and sends its reach in stick radii, past
+//   the rim too. Pushed forward past the rim it sprints, and a lock target
+//   shows above it (closer, or turned aside, where a thumb lands too high
+//   for it): let go there, the sprint locks hands-free until the stick is
+//   touched again (the engine decides, SprintLock). The right half looks:
+//   drags send their motion, turned through the engine's look curve
+//   (look_gain);
 // - Jump and Crouch (a toggle, shown on, with its own icon in the low
 //   crouch) at the bottom right act on their press; a drag begun on either
 //   then looks too, and Crouch swiped down is the low crouch. Menu at the
@@ -41,16 +34,15 @@
 //   has it, so neither sits idle for most of the game.
 //
 // Wherever the game shows its cursor (menus, boxes, save and load, the
-// inventory, the PDA) the standard mode shows the cursor's controls
-// instead (the user's design, #856; setCursor): the same stick, bottom
-// left, moves the game's cursor as a gamepad's left stick does (the
-// engine's pad_cursor_frame: its dead zone, curve and friction), without
-// the sprint; Click at Jump's place is the left button (held, it drags; a
-// second tap within the double-click time double-clicks) and Right-click
-// at Crouch's place the right; Menu is the gamepad's east, each screen's
-// back; PDA stays over the open PDA. Touches elsewhere pass to input.js
-// (two fingers there are the wheel). The ergonomic mode shows none of
-// them there (direct-touch.js).
+// inventory, the PDA) the controls show the cursor's controls instead (the
+// user's design, #856; setCursor): the same stick, bottom left, moves the
+// game's cursor as a gamepad's left stick does (the engine's
+// pad_cursor_frame: its dead zone, curve and friction), without the sprint;
+// Click at Jump's place is the left button (held, it drags; a second tap
+// within the double-click time double-clicks) and Right-click at Crouch's
+// place the right; Menu is the gamepad's east, each screen's back; PDA
+// stays over the open PDA. Touches elsewhere pass to input.js (two fingers
+// there are the wheel).
 //
 // They look like instruments of the game's HUD, drawn from its own UI
 // textures (touch-art.js; design A of #105). No text on the controls: names
@@ -62,8 +54,6 @@ import { raiseOnTap } from "./console-touch.js";
 import { timeInput } from "./diagnostics.js";
 import { approximateArt, gameArt, paintDisc, paintGlyph, paintPicture, vectorGlyph } from "./touch-art.js";
 
-/** The touch controls' modes (the app's setting, #802). */
-export const TOUCH_MODES = ["standard", "experimental"];
 /** Stick radius, CSS pixels: a full deflection (matches style.css). */
 const RADIUS = 56;
 /** Sizes in CSS pixels (match style.css): the buttons, the knob, the lock
@@ -90,9 +80,9 @@ const DRAG = 12;
 const SWIPE_CONE = Math.cos((35 * Math.PI) / 180);
 /** The controls fade after this long untouched, milliseconds (our choice). */
 const IDLE_MS = 4000;
-/** A standard look drag's speed is smoothed over about this long,
- * milliseconds (our choice: steady under 120 Hz events and frame jitter,
- * quick to follow a flick). */
+/** A look drag's speed is smoothed over about this long, milliseconds (our
+ * choice: steady under 120 Hz events and frame jitter, quick to follow a
+ * flick). */
 const LOOK_SMOOTH_MS = 75;
 
 const SVG = "http://www.w3.org/2000/svg";
@@ -156,26 +146,21 @@ const onTarget = ([x, y], centre) => Math.hypot(x - centre[0], y - centre[1]) <=
  * the approximations stay). `update({ level, crouch, low, sprint, lock,
  * torch, nightVision, pda, usable })` follows the engine's state (`torch`
  * and `nightVision` on or off, or null to hide their buttons; Use shown
- * while `usable`: an object under the crosshair has a hint), and
- * `trip(at)` the destination's place in the picture (from its centre, in
- * half its height) or null. `setMode(mode)` picks standard or
- * experimental (TOUCH_MODES). `setCursor({ shown, capture, console })`
- * follows whether the game shows its cursor, the engine owns the screen
- * and the console is open: the cursor's controls show where all but the
- * last hold (standard mode). `touch` says the device has touch without
- * waiting for one, and `fade: false` keeps the controls from fading when
- * idle (UX audit page). `onConsole()` runs where a tap on Console may
- * raise the device's keyboard (raiseOnTap, console-touch.js), `onClick()`
- * in the handler of Click's lift, where the page may focus its text entry
- * for the save screen's name field (text-entry.js: a device's keyboard
- * rises only in a user gesture).
+ * while `usable`: an object under the crosshair has a hint).
+ * `setCursor({ shown, capture, console })` follows whether the game shows
+ * its cursor, the engine owns the screen and the console is open: the
+ * cursor's controls show where all but the last hold. `touch` says the
+ * device has touch without waiting for one, and `fade: false` keeps the
+ * controls from fading when idle (UX audit page). `onConsole()` runs where
+ * a tap on Console may raise the device's keyboard (raiseOnTap,
+ * console-touch.js), `onClick()` in the handler of Click's lift, where the
+ * page may focus its text entry for the save screen's name field
+ * (text-entry.js: a device's keyboard rises only in a user gesture).
  */
 export function createTouchControls(send, { call = null, touch = false, fade = true, onConsole = () => {}, onClick = () => {} } = {}) {
   const root = element("div", "touch-controls");
   root.id = "touch-controls";
   root.hidden = true;
-  let mode = "standard";
-  root.dataset.mode = mode;
   const move = element("div", "touch-move");
   move.setAttribute("role", "group");
   move.setAttribute("aria-label", "Move");
@@ -195,9 +180,6 @@ export function createTouchControls(send, { call = null, touch = false, fade = t
   ring.append(base, rim, segments, target, knob, hint);
   move.append(ring);
   const look = element("div", "touch-look");
-  // The trip's destination: a plain ring, placed by trip().
-  const destination = element("div", "touch-destination");
-  destination.hidden = true;
   const button = (name, label, sides, glyphs = [""]) => {
     const b = element("button", `touch-button ${name}`);
     b.type = "button";
@@ -238,7 +220,7 @@ export function createTouchControls(send, { call = null, touch = false, fade = t
   rightClick.dataset.button = "right_click";
   const cursorActions = element("div", "touch-cursor-actions");
   cursorActions.append(rightClick, click);
-  root.append(move, look, destination, menu, consoleButton, inventory, pda, torch, nightVision, use, actions, cursorActions);
+  root.append(move, look, menu, consoleButton, inventory, pda, torch, nightVision, use, actions, cursorActions);
   // What the controls show: "hidden", "level", "pda" (the PDA button over
   // the open PDA) or "cursor" (the cursor's controls); set by render.
   let view = "hidden";
@@ -532,34 +514,16 @@ export function createTouchControls(send, { call = null, touch = false, fade = t
   });
 
 
-  // Looking. Standard: each finger's motion, on the look area or dragged
-  // from a button, with its speed smoothed over its own event times (the
-  // engine's look curve; our choice: an exponential average over
-  // LOOK_SMOOTH_MS). Experimental: each finger on the look area (a tap or
-  // a drag, the engine tells them apart) or dragged from a button, where it
-  // is in the picture (from its centre, in half its height) at its event's
-  // time, with half the picture's height in CSS pixels.
-  const looking = new Map(); // pointerId → standard: { at, time, speed, pending }
-  const sendLook = (event, phase, at = local(event)) => {
-    const b = ensureLayout();
-    const half = b.height / 2;
-    const x = (at[0] - b.width / 2) / half;
-    const y = (at[1] - half) / half;
-    send(["look", x, y, phase, event.timeStamp, event.pointerId, half]);
-  };
-  /** A finger starts: put down on the look area, or (`phase` "drag")
-   * dragged from a button past DRAG. */
-  const startLook = (event, at, phase = "down") => {
-    if (mode === "standard") {
-      looking.set(event.pointerId, { at, time: event.timeStamp, speed: 0, pending: 0 });
-      return;
-    }
-    looking.set(event.pointerId, null);
-    sendLook(event, phase, at);
+  // Looking: each finger's motion, on the look area or dragged from a
+  // button, with its speed smoothed over its own event times (the engine's
+  // look curve; our choice: an exponential average over LOOK_SMOOTH_MS).
+  const looking = new Map(); // pointerId → { at, time, speed, pending }
+  /** A finger starts: put down on the look area, or dragged from a button
+   * past DRAG. */
+  const startLook = (event, at) => {
+    looking.set(event.pointerId, { at, time: event.timeStamp, speed: 0, pending: 0 });
   };
   const lookTo = (event) => {
-    if (!looking.has(event.pointerId)) return;
-    if (mode !== "standard") return sendLook(event, "move");
     const drag = looking.get(event.pointerId);
     if (!drag) return;
     const at = local(event);
@@ -575,18 +539,8 @@ export function createTouchControls(send, { call = null, touch = false, fade = t
     }
     send(["look_delta", dx, dy, drag.speed]);
   };
-  /** A finger stops looking: lifted (it may fling) or `cancelled`. */
-  const endLook = (event, cancelled) => {
-    if (!looking.delete(event.pointerId)) return;
-    if (mode !== "standard") sendLook(event, cancelled ? "cancel" : "up");
-  };
-  /** A finger stops looking without acting (the controls hiding). */
-  const cancel = (id) => {
-    if (mode !== "standard") send(["look", 0, 0, "cancel", performance.now(), id, root.clientHeight / 2]);
-  };
-  const cancelLooks = () => {
-    for (const id of looking.keys()) cancel(id);
-    looking.clear();
+  const endLook = (event) => {
+    looking.delete(event.pointerId);
   };
   own(look, {
     pointerdown: (event) => {
@@ -594,8 +548,8 @@ export function createTouchControls(send, { call = null, touch = false, fade = t
       startLook(event, local(event));
     },
     pointermove: lookTo,
-    pointerup: (event) => endLook(event, false),
-    pointercancel: (event) => endLook(event, true),
+    pointerup: endLook,
+    pointercancel: endLook,
   });
 
   // Buttons: held from down to up. A touch on Jump or Crouch that moves
@@ -632,9 +586,7 @@ export function createTouchControls(send, { call = null, touch = false, fade = t
       pressed = null;
     };
     releases.set(b, () => {
-      for (const id of held.keys()) {
-        if (looking.delete(id)) cancel(id);
-      }
+      for (const id of held.keys()) looking.delete(id);
       held.clear();
       lift();
     });
@@ -643,7 +595,7 @@ export function createTouchControls(send, { call = null, touch = false, fade = t
       if (!touch) return;
       if (touch.waiting && !cancelled) press();
       held.delete(event.pointerId);
-      endLook(event, cancelled);
+      endLook(event);
       if (held.size === 0) lift();
     };
     own(b, {
@@ -670,7 +622,7 @@ export function createTouchControls(send, { call = null, touch = false, fade = t
           press();
         }
         touch.waiting = false;
-        startLook(event, at, "drag");
+        startLook(event, at);
       },
       pointerup: (event) => {
         const clicked = b === click && pressed?.[0] === "cursor_button" && held.has(event.pointerId);
@@ -805,24 +757,23 @@ export function createTouchControls(send, { call = null, touch = false, fade = t
   let cursor = { shown: false, capture: false, console: false };
   /**
    * Nothing stays held when the controls go away (or change), and nothing
-   * acts: a held stick is cancelled, not let go, so it can't lock; a finger
-   * down is cancelled, not lifted, so it neither taps nor flings. The PDA
+   * acts: a held stick is cancelled, not let go, so it can't lock. The PDA
    * button stays held while `shown` (over the open PDA).
    */
   const letGoAll = (shown) => {
     if (stick) endStick(true);
     letGo = null;
     restStick();
-    cancelLooks();
+    looking.clear();
     for (const [b, release] of releases) if (b !== pda || !shown) release();
     consoleButton.classList.remove("down");
   };
   const render = () => {
-    // The cursor's controls (standard mode), or over the open PDA its
-    // button alone (style.css); the PDA button shows over the open PDA
+    // The cursor's controls, or over the open PDA (with the console open)
+    // its button alone (style.css); the PDA button shows over the open PDA
     // either way.
     const overPda = pdaOpen && !live;
-    const cursorControls = !live && mode === "standard" && cursor.shown && cursor.capture && !cursor.console;
+    const cursorControls = !live && cursor.shown && cursor.capture && !cursor.console;
     const next = !touched ? "hidden" : live ? "level" : cursorControls ? "cursor" : overPda ? "pda" : "hidden";
     const pdaShown = overPda && next !== "hidden";
     if (next === view && root.classList.contains("pda-open") === pdaShown) return;
@@ -894,16 +845,6 @@ export function createTouchControls(send, { call = null, touch = false, fade = t
       else if (!lock && ring.classList.contains("locked")) restStick();
       render();
     },
-    /** Standard or experimental (TOUCH_MODES): anything held on the
-     * controls is let go first, without acting. */
-    setMode(next) {
-      if (!TOUCH_MODES.includes(next) || next === mode) return;
-      letGoAll(false);
-      mode = next;
-      root.dataset.mode = mode;
-      if (mode === "standard") destination.hidden = true;
-      render();
-    },
     /** Whether the game shows its cursor (`shown`), the engine owns the
      * screen (`capture`) and the console is open (`console`): any left
      * out keeps its value. */
@@ -922,16 +863,6 @@ export function createTouchControls(send, { call = null, touch = false, fade = t
     showLocked(origin) {
       letGo = { origin, centre: aim(origin) };
       drawLocked(letGo);
-    },
-    /** The trip's destination at `at` in the picture (from its centre, in
-     * half its height, +y down), or none (null): the marker there, hidden
-     * off the picture. */
-    trip(at) {
-      if (mode === "standard") at = null;
-      const [width, height] = [root.clientWidth, root.clientHeight];
-      const [x, y] = at ? [width / 2 + (at[0] * height) / 2, height / 2 + (at[1] * height) / 2] : [-1, -1];
-      destination.hidden = !(x >= 0 && x <= width && y >= 0 && y <= height);
-      destination.style.transform = `translate(${x}px, ${y}px)`;
     },
     /** The controls faded as when idle (UX audit page). */
     fadeNow: () => root.classList.add("idle"),
