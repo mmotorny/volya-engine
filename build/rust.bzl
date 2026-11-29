@@ -4,6 +4,7 @@
 """Our crates' targets: a library or binary, its unit tests, and a test per
 integration test file (docs/architecture/build.md, Rust)."""
 
+load("@bazel_lib//lib:transitions.bzl", "platform_transition_test")
 load("@crates//:defs.bzl", "aliases", "all_crate_deps")
 load("@gog_installer//:defs.bzl", "GOG_INSTALLER")
 load("@rules_rust//rust:defs.bzl", "rust_binary", "rust_library", "rust_test")
@@ -70,7 +71,7 @@ def volya_binary(name, srcs, crate_root = None, deps = [], rustc_flags = [], **k
         **kwargs
     )
 
-def volya_integration_tests(crate, deps = [], rustc_flags = [], compile_data = [], measure = [], common_tags = [], **kwargs):
+def volya_integration_tests(crate, deps = [], rustc_flags = [], compile_data = [], opt = [], one_off = [], common_tags = [], **kwargs):
     """A rust_test per file in tests/ (Cargo's integration tests).
 
     Tests tagged `gamedata` are `manual`, out of `bazel test //...`, and
@@ -82,9 +83,12 @@ def volya_integration_tests(crate, deps = [], rustc_flags = [], compile_data = [
         deps: first-party dependencies besides `crate`.
         rustc_flags: extra rustc flags.
         compile_data: files the tests include (`#[path]`, `include!`).
-        measure: the tests (the files' stems) that measure or walk the
-            whole game: `manual` and tagged `measure`, in no suite, run by
-            name with `-c opt`.
+        opt: the tests (the files' stems) built with `-c opt` whatever the
+            command line's mode: each a `platform_transition_test` onto
+            `//build/platforms:host_opt` (the platform's flags set the mode)
+            of its `rust_test`, `<stem>_rust`, `manual` and in no suite.
+        one_off: the tests (the files' stems) that are `manual` and in no
+            suite, run by name (Test tiers, one-off).
         common_tags: tags of every test; `gamedata` gives them the game
             data.
         **kwargs: passed to every rust_test.
@@ -104,13 +108,13 @@ def volya_integration_tests(crate, deps = [], rustc_flags = [], compile_data = [
     for src in native.glob(["tests/*.rs"], allow_empty = True):
         stem = src[len("tests/"):-len(".rs")]
         tags = list(common_tags)
-        if stem in measure:
-            tags += ["manual", "measure"]
+        if stem in one_off:
+            tags.append("manual")
         elif gamedata:
             tags.append("manual")
             nightly.append(":" + stem)
         rust_test(
-            name = stem,
+            name = stem + "_rust" if stem in opt else stem,
             crate_name = stem,
             srcs = [src],
             aliases = aliases(normal_dev = True, proc_macro_dev = True),
@@ -120,9 +124,20 @@ def volya_integration_tests(crate, deps = [], rustc_flags = [], compile_data = [
             compile_data = compile_data,
             data = data,
             env = env,
-            tags = tags,
+            # The transitioned test runs it; on its own it would run in the
+            # command line's mode.
+            tags = tags + ["manual"] if stem in opt and "manual" not in tags else tags,
             **kwargs
         )
+        if stem in opt:
+            # Forwards the test's runfiles and its environment
+            # (RunEnvironmentInfo).
+            platform_transition_test(
+                name = stem,
+                binary = ":" + stem + "_rust",
+                target_platform = "//build/platforms:host_opt",
+                tags = tags,
+            )
 
     # An empty `tests` would mean every test of the package (documented:
     # test_suite), so a package without game-data tests has no suite.

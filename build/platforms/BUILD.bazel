@@ -47,6 +47,16 @@ platform(
     visibility = ["//visibility:public"],
 )
 
+# The host in the release profile: the game-data tests whose figures or run
+# time need it (build/rust.bzl's `opt`), through aspect's
+# `platform_transition_test`, which sets it as the test's target platform.
+platform(
+    name = "host_opt",
+    flags = ["--compilation_mode=opt"],
+    parents = ["@platforms//host"],
+    visibility = ["//visibility:public"],
+)
+
 # This package's files, for the checks that read the tree (//:all_files).
 filegroup(
     name = "all_files",

@@ -4,8 +4,9 @@
 //! Heap use of each New Game loading stage on the Russian edition (BYOA):
 //! what each caption keeps (its `* phase cmem` growth) against the
 //! original's and the end-of-load *h* against the original's, with no
-//! headroom: every figure above one is an "EXCESS" note to file as an issue,
-//! never a failure (docs/architecture/memory.md, Budgets). The figures are
+//! headroom: every figure above one is an "EXCESS" line, and any fails the
+//! test once the report is printed (docs/architecture/memory.md, Budgets;
+//! nightly, gating nothing: each excess is an issue). The figures are
 //! the memory manager's bytes in use, as the app's global allocator counts
 //! them (its chunks whole); the bytes asked for beside. Beside them, each
 //! stage's peak above its start, the allocations it makes and the blocks it
@@ -276,7 +277,7 @@ fn loading_stage_memory() {
         ));
     }
     for excess in &excesses {
-        eprintln!("EXCESS over the original's (to file): {excess}");
+        eprintln!("EXCESS over the original's: {excess}");
     }
     eprintln!(
         "blocks live: {} before the game's data, {} with it, {} at the load's end",
@@ -340,4 +341,9 @@ fn loading_stage_memory() {
     );
     freed("the string tables", &mut || drop(strings.take()));
     freed("the effect library", &mut || drop(effects.take()));
+    assert!(
+        excesses.is_empty(),
+        "over the original's figures (docs/architecture/memory.md, Budgets):\n{}",
+        excesses.join("\n")
+    );
 }

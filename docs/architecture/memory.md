@@ -23,9 +23,9 @@ Anything above a budget is filed as an issue and investigated. Budgets are still
 
 | Tool | Where | What |
 |---|---|---|
-| `crates/volya-engine/tests/loading_memory.rs` | native, counting allocator | What each caption keeps (its `phase cmem` growth) and the end-of-load *h* against the original's, and the file cache's most under each caption and at the load's end against its budget, every excess an `EXCESS` line; each stage's peak above its start, allocations made and blocks kept; the program's data; what outlives the level. |
+| `crates/volya-engine/tests/loading_memory.rs` | native, counting allocator | What each caption keeps (its `phase cmem` growth) and the end-of-load *h* against the original's, and the file cache's most under each caption and at the load's end against its budget, every excess an `EXCESS` line, any failing it once the report is printed (nightly, Budgets); each stage's peak above its start, allocations made and blocks kept; the program's data; what outlives the level. |
 | `load_memory` op | browser | The latest load's `phase cmem` as each caption began, by caption id, and its end's `phase cmem`, *h* and *t*; *h* and *t* now; the file cache's most under each caption and its budget then (`file_cache`), and at the end what it holds, its budget and its most since the load began. The game suites compare them with the original's and the cache with its budget (`againstOriginal`, tests/browser/game.js), every excess an `EXCESS` note. |
-| `crates/volya-engine/tests/level_memory.rs` | native, counting allocator | Every shipped level's own files: the collision world's and the detail objects' heap, the `level` file's parse peak (the file in the file cache), what the file cache holds for the detail slot grid and the navigation against the files they stand for, and as stored the geometry and the textures its surfaces name. |
+| `crates/volya-engine/tests/level_memory.rs` | native, counting allocator | Every shipped level's own files: the collision world's and the detail objects' heap, the `level` file's parse peak (the file in the file cache), what the file cache holds for the detail slot grid and the navigation against the files they stand for (failing where it holds more than the file), and as stored the geometry and the textures its surfaces name. |
 | `render-level` suite's "a level frame's heap traffic" (`volya_engine::selftest::frame_memory`) | browser, the test build's counting allocator | Allocations and bytes a frame of the running level makes on the wasm heap, by part. |
 | `heap_log` op (test builds) | browser | The wasm heap and the most live under each loading caption. |
 | `heap_map` op (test builds) | browser | Live KiB per MiB of the heap and every live block of 256 KiB or more, by address. |
@@ -36,7 +36,7 @@ Anything above a budget is filed as an issue and investigated. Budgets are still
 | `footprint` of the Simulator's processes | iOS Simulator | Per-process footprints; ETC2 textures there are held as RGBA8, so they don't show the device's (#443). |
 | The original's log of a New Game ended with `quit` (measured under Wine, #667; the original now runs on the Windows PC, docs/testing.md) | the original | Its `phase cmem` per caption and its end-of-load `stat_memory`: the budgets ([The original](#the-original)). |
 
-`bazel test //tests/browser:game_level_chrome //tests/browser:game_memory_chrome //tests/browser:render_level_chrome` reports the browser's numbers; the native tests with game data (`-c opt` for meaningful counts). The budgets are judged on the browser's figures: wasm32's pointers and `usize` are 4 bytes, as in the original's 32-bit process; native's 8-byte ones make pointer-heavy data larger there, so native figures guide and the browser's are compared.
+`bazel test //tests/browser:game_level_chrome //tests/browser:game_memory_chrome //tests/browser:render_level_chrome` reports the browser's numbers; the native tests with game data, built `-c opt` (docs/architecture/build.md, Tier mechanism). The budgets are judged on the browser's figures: wasm32's pointers and `usize` are 4 bytes, as in the original's 32-bit process; native's 8-byte ones make pointer-heavy data larger there, so native figures guide and the browser's are compared.
 
 ## Inventory
 
@@ -247,7 +247,7 @@ Reported, never gated; no headroom:
 | Each caption's growth of `phase cmem` | the original's, K ([The original](#the-original)) | the game suites (browser); `loading_memory.rs` (native) |
 | *h* at the load's end | 227,120 K, the original's without sound (console-diagnostics.md 2.4.1; ours keeps no sound cache, [Deviations](#deviations)) | the game suites, the sound memory reported beside |
 | *t* at the load's end | 260,798 K | the game suites |
-| The file cache, at each caption and the load's end | the bytes of the files the original has open then ([File-backed data](#file-backed-data)) | the game suites; `loading_memory.rs` |
+| The file cache, at each caption and the load's end | the bytes of the files the original has open then ([File-backed data](#file-backed-data)) | the game suites; `loading_memory.rs`; `level_memory.rs` (the slot grid's and the navigation's share, every level) |
 
 Reported beside them, not budgets: the sound memory (the audio worker's bytes in use); each stage's peak (the original's log gives none); the wasm memory; *g* and *r*; *h* at startup and in the title menu against the original's 6,009 and 26,449 K (console-diagnostics.md 2.1, measured examples of one run).
 

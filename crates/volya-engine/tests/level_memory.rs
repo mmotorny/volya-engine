@@ -7,7 +7,10 @@
 //! detail objects keep (counted as requested), the `level` file's parse
 //! peak, what the file cache holds for the detail objects and the
 //! navigation against the files they stand for, and as stored the geometry
-//! the GPU takes and the textures the level's own surfaces name. Reported, never judged. Its
+//! the GPU takes and the textures the level's own surfaces name. Reported;
+//! the file cache's share is judged: the slot grid and the navigation hold
+//! no more than the files they stand for (docs/architecture/memory.md,
+//! Rules 5 and File-backed data), checked once the report is printed. Its
 //! own test binary, so no other test allocates meanwhile. Skips when
 //! `VOLYA_GOG_INSTALLER` is unset.
 
@@ -118,6 +121,7 @@ fn level_files_memory() {
         "level: collision kept, details kept, `level` read peak (heap MB); the detail slot grid in the file cache of `level.details`, the navigation positions and `level.gct` of `level.ai` and `level.gct` (MB, the bytes beside on the heap); geometry, the surfaces' textures (as stored MB)"
     );
     let mut rows = Vec::new();
+    let mut excesses = Vec::new();
     for name in &levels {
         let dir = data.aliases.path("$game_levels$", name).unwrap();
         let file = |f: &str| format!("{dir}\\{f}");
@@ -200,6 +204,16 @@ fn level_files_memory() {
             mb(geometry),
             mb(textures)
         );
+        if grid > details_file {
+            excesses.push(format!(
+                "{name}: the slot grid holds {grid} bytes, `level.details` {details_file}"
+            ));
+        }
+        if navigation_held > navigation_files {
+            excesses.push(format!(
+                "{name}: the navigation holds {navigation_held} bytes, `level.ai` and `level.gct` {navigation_files}"
+            ));
+        }
         rows.push((
             name.clone(),
             collision_kept + details_kept,
@@ -214,5 +228,10 @@ fn level_files_memory() {
         mb(heap.1),
         gpu.0,
         mb(gpu.2)
+    );
+    assert!(
+        excesses.is_empty(),
+        "over the files' share (docs/architecture/memory.md, File-backed data):\n{}",
+        excesses.join("\n")
     );
 }

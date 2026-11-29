@@ -59,9 +59,14 @@ volya_library(
 volya_integration_tests(
     common_tags = ["gamedata"],
     crate = ":volya-engine-core",
-    # Measurements (docs/testing.md: run with --release), by name:
-    # `bazel test -c opt //crates/volya-engine-core:particles_cost`.
-    measure = [
+    # Benchmarks with no documented budget: one-offs, run by name
+    # (docs/architecture/build.md, Test tiers).
+    one_off = [
+        "particles_cost",
+        "simulation_cost",
+    ],
+    # Their times are the release profile's (docs/testing.md).
+    opt = [
         "collision_rays",
         "particles_cost",
         "simulation_cost",

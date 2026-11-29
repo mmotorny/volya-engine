@@ -3,9 +3,9 @@
 
 //! The ETC2 transcoding of a New Game level's textures (#113, #183): time
 //! and quality per kind of block, every face and mip level, against the BC
-//! texels (decoded by the decoder written apart from the encoder). Run it
-//! with `--release` for meaningful times. Skips when `VOLYA_GOG_INSTALLER`
-//! is unset.
+//! texels (decoded by the decoder written apart from the encoder). Built
+//! with `-c opt` (its BUILD.bazel), for meaningful times. Skips when
+//! `VOLYA_GOG_INSTALLER` is unset.
 
 #![cfg(not(target_arch = "wasm32"))]
 
