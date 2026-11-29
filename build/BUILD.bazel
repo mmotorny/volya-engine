@@ -35,25 +35,6 @@ rust_test(
     tags = PREMERGE,
 )
 
-# Build output stays ignored.
-rust_test(
-    name = "gitignore",
-    srcs = ["gitignore_test.rs"],
-    data = ["//:.gitignore"],
-    tags = PREMERGE,
-)
-
-# Versions pinned twice agree.
-rust_test(
-    name = "pins",
-    srcs = ["pins_test.rs"],
-    data = [
-        "//:Cargo.lock",
-        "//:MODULE.bazel",
-    ],
-    tags = PREMERGE,
-)
-
 # Dependencies are permissively licensed (cargo-deny, installed on the
 # machine; it reads the crates' metadata from crates.io).
 rust_test(

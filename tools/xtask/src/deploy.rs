@@ -23,8 +23,7 @@ pub fn run_deploy() -> Result {
     {
         return Err("working tree is dirty; commit first".into());
     }
-    // Never build output in the tree (#547; //build:gitignore keeps it
-    // ignored).
+    // Never build output in the tree (#547).
     let tracked = output(&mut cmd(
         "git",
         &[

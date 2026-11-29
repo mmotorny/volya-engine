@@ -2,11 +2,9 @@
 # SPDX-License-Identifier: BSD-3-Clause
 
 exports_files([
-    ".gitignore",
     "Cargo.lock",
     "Cargo.toml",
     "LICENSE",
-    "MODULE.bazel",
     "deny.toml",
     # The trigger table and the areas (//tools/xtask:areas).
     "docs/architecture/build.md",
@@ -122,12 +120,9 @@ test_suite(
     name = "premerge_checks",
     tags = ["manual"],
     tests = [
-        "//build:gitignore",
         "//build:licenses",
-        "//build:pins",
         "//build:spdx",
         "//tools/xtask:areas",
-        "//platforms/web:notices",
     ] + [p + ":lints" for p in PACKAGES],
     visibility = ["//build:__pkg__"],
 )

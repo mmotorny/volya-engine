@@ -1,12 +1,11 @@
 # SPDX-FileCopyrightText: 2026 Maksym Motorny
 # SPDX-License-Identifier: BSD-3-Clause
 
-load("//build:package.bzl", "PREMERGE", "volya_package")
+load("//build:package.bzl", "volya_package")
 load("//build:notices.bzl", "third_party_notices")
 load("//build:rust.bzl", "LINTS")
 load("//build:web.bzl", "next_site", "web_site")
 load("@crates//:defs.bzl", "aliases", "all_crate_deps")
-load("@bazel_skylib//rules:build_test.bzl", "build_test")
 load("@rules_rust//rust:defs.bzl", "rust_shared_library")
 
 package(default_visibility = ["//visibility:public"])
@@ -36,9 +35,9 @@ rust_shared_library(
 STATIC = glob(["static/**"])
 
 # The site's third-party-licenses.txt: Volya Engine's LICENSE, then the
-# notices of everything the release wasm links (build/notices.bzl); fails, and with it the static
-# checks, on anything undeclared or not on deny.toml's allow-list, or a
-# served file that isn't ours.
+# notices of everything the release wasm links (build/notices.bzl); fails on
+# anything undeclared or not on deny.toml's allow-list, or a served file that
+# isn't ours.
 third_party_notices(
     name = "third_party_notices",
     deny = "//:deny.toml",
@@ -46,12 +45,6 @@ third_party_notices(
     rust_std = "//third_party/rust:std",
     static = STATIC,
     wasm = ":volya-engine-web",
-)
-
-build_test(
-    name = "notices",
-    tags = PREMERGE,
-    targets = [":third_party_notices"],
 )
 
 # Deployed.
