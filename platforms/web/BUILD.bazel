@@ -4,7 +4,8 @@
 load("//build:package.bzl", "volya_package")
 load("//build:notices.bzl", "third_party_notices")
 load("//build:rust.bzl", "LINTS")
-load("//build:web.bzl", "next_site", "web_site")
+load("//build:web.bzl", "web_site")
+load("@bazel_lib//lib:run_binary.bzl", "run_binary")
 load("@crates//:defs.bzl", "aliases", "all_crate_deps")
 load("@rules_rust//rust:defs.bzl", "rust_shared_library")
 
@@ -50,8 +51,8 @@ third_party_notices(
 # Deployed.
 web_site(
     name = "site",
-    compilation_mode = "opt",
     notices = ":third_party_notices",
+    platform = "//build/platforms:wasm32_release",
     static = STATIC,
     wasm = ":volya-engine-web",
 )
@@ -59,28 +60,36 @@ web_site(
 # What browser suites run: optimised, with the test ops.
 web_site(
     name = "site_test",
-    compilation_mode = "opt",
     notices = ":third_party_notices",
+    platform = "//build/platforms:wasm32_release_test_ops",
     static = STATIC,
-    test_ops = True,
     wasm = ":volya-engine-web",
 )
 
 # Unoptimised, with the test ops (the dev server).
 web_site(
     name = "site_dev",
-    compilation_mode = "fastbuild",
     notices = ":third_party_notices",
+    platform = "//build/platforms:wasm32_dev_test_ops",
     static = STATIC,
-    test_ops = True,
     wasm = ":volya-engine-web",
 )
 
-# The update flow's next build (tests/browser/smoke.js).
-next_site(
+# The update flow's next build (tests/browser/smoke.js): `:site_test` as the
+# next deploy would be.
+run_binary(
     name = "site_next",
-    site = ":site_test",
-    static = STATIC,
+    srcs = [":site_test"] + STATIC,
+    args = [
+        "next",
+        "$(execpath :site_test)",
+        package_name() + "/static",
+        "$(RULEDIR)/site_next",
+    ],
+    mnemonic = "WebSiteNext",
+    out_dirs = ["site_next"],
+    progress_message = "Building the next site %{label}",
+    tool = "//tools/site",
 )
 
 volya_package()

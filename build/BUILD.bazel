@@ -14,7 +14,7 @@ config_setting(
 )
 
 # The test build's engine ops and render self-test (Cargo's `test-ops`
-# feature), set by the web app's transition (web.bzl).
+# feature), set by the web sites' wasm platforms (build/platforms).
 bool_flag(
     name = "test_ops",
     build_setting_default = False,

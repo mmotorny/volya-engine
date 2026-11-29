@@ -13,4 +13,40 @@ platform(
     visibility = ["//visibility:public"],
 )
 
+# The web sites' wasm (build/web.bzl): wasm32 in a site's profile and
+# features, as the platform's flags (applied wherever it is the target
+# platform, including through a transition).
+platform(
+    name = "wasm32_release",
+    flags = [
+        "--compilation_mode=opt",
+        "--@rules_rust//rust/settings:lto=fat",
+        "--//build:test_ops=false",
+    ],
+    parents = [":wasm32"],
+    visibility = ["//visibility:public"],
+)
+
+platform(
+    name = "wasm32_release_test_ops",
+    flags = [
+        "--compilation_mode=opt",
+        "--@rules_rust//rust/settings:lto=fat",
+        "--//build:test_ops=true",
+    ],
+    parents = [":wasm32"],
+    visibility = ["//visibility:public"],
+)
+
+platform(
+    name = "wasm32_dev_test_ops",
+    flags = [
+        "--compilation_mode=fastbuild",
+        "--@rules_rust//rust/settings:lto=unspecified",
+        "--//build:test_ops=true",
+    ],
+    parents = [":wasm32"],
+    visibility = ["//visibility:public"],
+)
+
 volya_package(wasm = False)

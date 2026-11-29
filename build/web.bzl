@@ -2,116 +2,76 @@
 # SPDX-License-Identifier: BSD-3-Clause
 
 """The web app's site (docs/architecture/build.md, The web app): the wasm
-built for wasm32 in the profile and features asked for, through wasm-bindgen,
-stamped, with the static files and the third-party notices
-(build/notices.bzl)."""
+built for wasm32 in a site's profile and features, through wasm-bindgen, with
+the static files and the third-party notices (build/notices.bzl), stamped.
 
-_TEST_OPS = str(Label("//build:test_ops"))
-_LTO = str(Label("@rules_rust//rust/settings:lto"))
+A macro, not a rule: every site is the same four bazel_lib steps (the wasm
+through `platform_transition_filegroup`, wasm-bindgen and the stamp as
+`run_binary`, the assembly as `copy_to_directory`); the macro names them once
+for the three sites. The stamp stays our tool (`tools/site stamp`): it hashes
+the assembled files into the engine and the service worker."""
 
-def _wasm_transition_impl(_settings, attr):
-    release = attr.compilation_mode == "opt"
-    return {
-        "//command_line_option:compilation_mode": attr.compilation_mode,
-        "//command_line_option:platforms": str(Label("//build/platforms:wasm32")),
-        _LTO: "fat" if release else "unspecified",
-        _TEST_OPS: attr.test_ops,
-    }
+load("@bazel_lib//lib:copy_to_directory.bzl", "copy_to_directory")
+load("@bazel_lib//lib:run_binary.bzl", "run_binary")
+load("@bazel_lib//lib:transitions.bzl", "platform_transition_filegroup")
 
-_wasm_transition = transition(
-    implementation = _wasm_transition_impl,
-    inputs = [],
-    outputs = [
-        "//command_line_option:compilation_mode",
-        "//command_line_option:platforms",
-        _LTO,
-        _TEST_OPS,
-    ],
-)
+def web_site(name, wasm, platform, notices, static, static_root = "static", **kwargs):
+    """A site directory, `name`: the static files, the wasm-bindgen output in
+    `pkg/` and the notices as `third-party-licenses.txt`, stamped for tests.
 
-def _web_site_impl(ctx):
-    wasm = [f for f in ctx.files.wasm if f.extension == "wasm"]
-    if len(wasm) != 1:
-        fail("expected one .wasm, got {}".format(ctx.files.wasm))
-    out = ctx.actions.declare_directory(ctx.label.name)
-    static_root = ctx.label.package + "/" + ctx.attr.static_root
-    ctx.actions.run(
-        executable = ctx.executable._site,
-        arguments = [
-            "build",
-            static_root,
-            ctx.file.notices.path,
-            wasm[0].path,
-            ctx.executable._wasm_bindgen.path,
-            out.path,
+    Args:
+      name: The site directory's name.
+      wasm: The engine's `rust_shared_library`.
+      platform: Its wasm32 platform, whose flags set the profile and the
+        features (build/platforms).
+      notices: The third-party notices (a third_party_notices target).
+      static: The static files.
+      static_root: Their directory, relative to the package.
+      **kwargs: Common attributes of the site's target.
+    """
+    package = native.package_name()
+    platform_transition_filegroup(
+        name = name + "_wasm",
+        srcs = [wasm],
+        target_platform = platform,
+        visibility = ["//visibility:private"],
+    )
+    run_binary(
+        name = name + "_bindgen",
+        srcs = [":" + name + "_wasm"],
+        args = [
+            "--target",
+            "web",
+            "--no-typescript",
+            "--out-name",
+            "volya_engine_web",
+            "--out-dir",
+            "$(RULEDIR)/{}_pkg".format(name),
+            "$(execpath :{}_wasm)".format(name),
         ],
-        inputs = ctx.files.static + wasm + [ctx.file.notices],
-        tools = [ctx.executable._wasm_bindgen],
-        outputs = [out],
+        out_dirs = [name + "_pkg"],
+        mnemonic = "WasmBindgen",
+        progress_message = "Running wasm-bindgen for %{label}",
+        tool = Label("@tools//:wasm-bindgen-cli__wasm-bindgen"),
+        visibility = ["//visibility:private"],
+    )
+    copy_to_directory(
+        name = name + "_files",
+        srcs = static + [notices, ":" + name + "_bindgen"],
+        root_paths = [package + "/" + static_root, package],
+        replace_prefixes = {
+            name + "_pkg": "pkg",
+            "third_party_notices.txt": "third-party-licenses.txt",
+        },
+        visibility = ["//visibility:private"],
+    )
+    run_binary(
+        name = name,
+        srcs = [":" + name + "_files"],
+        args = ["stamp", "$(execpath :{}_files)".format(name), "$(RULEDIR)/" + name],
+        out_dirs = [name],
         mnemonic = "WebSite",
         progress_message = "Building the site %{label}",
+        tool = Label("//tools/site"),
+        **kwargs
     )
-    return [DefaultInfo(files = depset([out]), runfiles = ctx.runfiles([out]))]
-
-web_site = rule(
-    implementation = _web_site_impl,
-    doc = "A site directory: the static files, the wasm-bindgen output, stamped for tests.",
-    attrs = {
-        "compilation_mode": attr.string(
-            doc = "`opt` (release) or `fastbuild` (dev).",
-            values = ["fastbuild", "opt"],
-            mandatory = True,
-        ),
-        "notices": attr.label(
-            doc = "The third-party notices (a third_party_notices target).",
-            allow_single_file = True,
-            mandatory = True,
-        ),
-        "static": attr.label_list(allow_files = True, mandatory = True),
-        "static_root": attr.string(
-            doc = "The static files' directory, relative to the package.",
-            default = "static",
-        ),
-        "test_ops": attr.bool(doc = "The test build's engine ops."),
-        "wasm": attr.label(cfg = _wasm_transition, mandatory = True),
-        "_site": attr.label(
-            default = "//tools/site",
-            executable = True,
-            cfg = "exec",
-        ),
-        "_wasm_bindgen": attr.label(
-            default = "@tools//:wasm-bindgen-cli__wasm-bindgen",
-            executable = True,
-            cfg = "exec",
-        ),
-    },
-)
-
-def _next_site_impl(ctx):
-    out = ctx.actions.declare_directory(ctx.label.name)
-    static_root = ctx.label.package + "/" + ctx.attr.static_root
-    site = ctx.file.site
-    ctx.actions.run(
-        executable = ctx.executable._site,
-        arguments = ["next", site.path, static_root, out.path],
-        inputs = ctx.files.static + [site],
-        outputs = [out],
-        mnemonic = "WebSiteNext",
-        progress_message = "Building the next site %{label}",
-    )
-    return [DefaultInfo(files = depset([out]), runfiles = ctx.runfiles([out]))]
-
-next_site = rule(
-    implementation = _next_site_impl,
-    doc = "A site as the next deploy would be, for the update flow's test.",
-    attrs = {
-        "site": attr.label(allow_single_file = True, mandatory = True),
-        "static": attr.label_list(allow_files = True, mandatory = True),
-        "static_root": attr.string(default = "static"),
-        "_site": attr.label(
-            default = "//tools/site",
-            executable = True,
-            cfg = "exec",
-        ),
-    },
-)

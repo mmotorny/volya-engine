@@ -4,12 +4,11 @@
 //! The web app's site from its parts: the static files, the wasm-bindgen
 //! output, the engine's build stamp, and what the page and its service worker
 //! are told about the build (docs/architecture/build.md, The web app). Used by
-//! the Bazel rule (`build/web.bzl`, through `main.rs`) and by the deploy and parity tools.
+//! the site's build (`build/web.bzl`, through `main.rs`) and by the deploy and parity tools.
 
 use std::fs;
 use std::io;
 use std::path::Path;
-use std::process::Command;
 
 use sha2::{Digest, Sha256};
 
@@ -34,45 +33,15 @@ pub const TEST_STAMP: Stamp<'static> = Stamp {
     date: "2026-01-01T00:00:00Z",
 };
 
-/// The third-party notices' name in a site ([`notices`]).
-pub const NOTICES: &str = "third-party-licenses.txt";
-
-/// Builds a site into `out` (created afresh): the static files of
-/// `static_dir`, the third-party notices `notices` as [`NOTICES`], `wasm`
-/// through the `wasm_bindgen` CLI into `pkg/`, the engine stamped, and
-/// `stamp` injected.
-pub fn build(
-    static_dir: &Path,
-    notices: &Path,
-    wasm: &Path,
-    wasm_bindgen: &Path,
-    out: &Path,
-    stamp: &Stamp,
-) -> Result {
+/// Stamps the assembled site `files` (build/web.bzl: the static files, the
+/// wasm-bindgen output in `pkg/`, the notices) into `out`, created afresh: a
+/// copy with the engine stamped ([`stamp_engine`]) and `stamp` injected
+/// ([`inject_build`]).
+pub fn stamp(files: &Path, out: &Path, stamp: &Stamp) -> Result {
     if out.exists() {
         fs::remove_dir_all(out).map_err(|e| format!("remove {}: {e}", out.display()))?;
     }
-    copy_dir(static_dir, out).map_err(|e| format!("copy {}: {e}", static_dir.display()))?;
-    if out.join(NOTICES).exists() {
-        return Err(format!("{}: {NOTICES} is generated", static_dir.display()));
-    }
-    fs::copy(notices, out.join(NOTICES)).map_err(|e| format!("{}: {e}", notices.display()))?;
-    let status = Command::new(wasm_bindgen)
-        .args([
-            "--target",
-            "web",
-            "--no-typescript",
-            "--out-name",
-            "volya_engine_web",
-            "--out-dir",
-        ])
-        .arg(out.join("pkg"))
-        .arg(wasm)
-        .status()
-        .map_err(|e| format!("{}: {e}", wasm_bindgen.display()))?;
-    if !status.success() {
-        return Err(format!("wasm-bindgen failed with {status}"));
-    }
+    copy_dir(files, out).map_err(|e| format!("copy {}: {e}", files.display()))?;
     stamp_engine(out)?;
     inject_build(out, stamp)
 }
