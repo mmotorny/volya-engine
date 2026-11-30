@@ -10,6 +10,7 @@
 
 pub mod billboards;
 pub mod details;
+pub mod overlay;
 pub mod particles;
 pub mod present;
 pub(crate) mod ramp;
@@ -33,6 +34,9 @@ use crate::gl::{
 use crate::glsl;
 use crate::stats;
 
+pub use overlay::{
+    CanvasOverlay, OverlayDisc, OverlayGlyph, OverlayPrimitive, OverlayRoundedBox, OverlaySprite,
+};
 pub use texture::{
     TextureError, TexturePath, TextureUpload, Transcoded, transcode, transcode_into, transcoded_len,
 };
@@ -199,6 +203,7 @@ pub(crate) mod points {
     pub const POST: u32 = 5;
     pub const RAMP: u32 = 6;
     pub const BILLBOARDS: u32 = 7;
+    pub const OVERLAY: u32 = 8;
 }
 
 /// Links `module`'s entry points `vs` and `fs`, its textures on units from
@@ -365,6 +370,8 @@ pub struct Renderer {
     billboards: billboards::BillboardPrograms,
     /// The display's gamma ramp (display-gamma.md).
     ramp: ramp::RampPass,
+    /// Full-canvas 2D overlay pass (`overlay.wgsl`, `#1327`).
+    overlay: overlay::OverlayPass,
     /// [`Renderer::set_unblended_trees`].
     unblended_trees: bool,
     /// [`Renderer::set_texture_path`].
@@ -438,6 +445,7 @@ impl Renderer {
             details: details::DetailPrograms::new(g),
             billboards: billboards::BillboardPrograms::new(g),
             ramp: ramp::RampPass::new(g),
+            overlay: overlay::OverlayPass::new(g),
             unblended_trees: false,
             texture_path,
             gl: gl.clone(),
@@ -822,8 +830,33 @@ impl Renderer {
         clear: Color,
         size: (u32, u32),
     ) {
+        self.render_scaled_with_overlay(destination, list, clear, size, None);
+    }
+
+    /// As [`Renderer::render_scaled`], additionally shifting the letterboxed
+    /// game frame upward by `overlay.console_lift_px` device pixels and
+    /// compositing `overlay` onto [`Destination::Canvas`] before presentation
+    /// (`#1327`; [`Destination::Framebuffer`] ignores `overlay`).
+    pub fn render_scaled_with_overlay(
+        &mut self,
+        destination: &Destination,
+        list: &DrawList,
+        clear: Color,
+        size: (u32, u32),
+        overlay: Option<&CanvasOverlay>,
+    ) {
         let frame = self.frame_target(destination.size());
-        self.draw_scaled(&frame, list, clear, size);
+        let lift = if matches!(destination, Destination::Canvas(_)) {
+            overlay.map_or(0.0, |o| o.console_lift_px)
+        } else {
+            0.0
+        };
+        self.draw_scaled(&frame, list, clear, size, lift);
+        if matches!(destination, Destination::Canvas(_))
+            && let Some(overlay) = overlay
+        {
+            self.overlay.draw(&self.gl, &frame, overlay);
+        }
         self.show(&frame, destination);
     }
 
@@ -859,16 +892,29 @@ impl Renderer {
     }
 
     /// [`Renderer::render_scaled`] into `target`.
-    fn draw_scaled(&mut self, target: &Target, list: &DrawList, clear: Color, size: (u32, u32)) {
+    fn draw_scaled(
+        &mut self,
+        target: &Target,
+        list: &DrawList,
+        clear: Color,
+        size: (u32, u32),
+        console_lift_px: f32,
+    ) {
         let target_size = target.size();
-        if size == target_size || size.0 == 0 || size.1 == 0 {
+        let lift = if console_lift_px.is_finite() {
+            console_lift_px.max(0.0)
+        } else {
+            0.0
+        };
+        if (size == target_size && lift == 0.0) || size.0 == 0 || size.1 == 0 {
             self.draw_ramped(target, list, clear);
             return;
         }
         let frame = self.offscreen_frame(size);
         self.draw(&frame, list, clear);
-        let [x, y, w, h] = volya_engine_formats::ui::Resolution::new(size.0, size.1)
+        let [x, mut y, w, h] = volya_engine_formats::ui::Resolution::new(size.0, size.1)
             .letterbox((target_size.0 as f32, target_size.1 as f32));
+        y -= lift;
         if let Some(table) = &list.ramp {
             self.ramp
                 .draw(&self.gl, &self.empty, &frame, target, [x, y, w, h], table);
@@ -1135,8 +1181,26 @@ impl Renderer {
         height: u32,
         clear: Color,
     ) -> impl Future<Output = Result<Vec<u8>, String>> + use<> {
+        self.capture_scaled_with_overlay(list, size, width, height, clear, None)
+    }
+
+    /// As [`Renderer::capture_scaled`], with `overlay` lifting the scaled
+    /// frame and composited on top ([`Renderer::render_scaled_with_overlay`]).
+    pub fn capture_scaled_with_overlay(
+        &mut self,
+        list: &DrawList,
+        size: (u32, u32),
+        width: u32,
+        height: u32,
+        clear: Color,
+        overlay: Option<&CanvasOverlay>,
+    ) -> impl Future<Output = Result<Vec<u8>, String>> + use<> {
         let target = self.make_target((width, height));
-        self.draw_scaled(&target, list, clear, size);
+        let lift = overlay.map_or(0.0, |o| o.console_lift_px);
+        self.draw_scaled(&target, list, clear, size, lift);
+        if let Some(overlay) = overlay {
+            self.overlay.draw(&self.gl, &target, overlay);
+        }
         std::future::ready(Ok(self.gl.read_pixels(&target.framebuffer, width, height)))
     }
 }

@@ -1843,6 +1843,12 @@ impl Blend {
         color: (C::SRC_ALPHA, C::ONE_MINUS_SRC_ALPHA, C::FUNC_ADD),
         alpha: (C::ONE, C::ONE_MINUS_SRC_ALPHA, C::FUNC_ADD),
     };
+
+    /// Premultiplied alpha (the canvas overlay's composited touch controls).
+    pub const PREMULTIPLIED_ALPHA: Self = Self {
+        color: (C::ONE, C::ONE_MINUS_SRC_ALPHA, C::FUNC_ADD),
+        alpha: (C::ONE, C::ONE_MINUS_SRC_ALPHA, C::FUNC_ADD),
+    };
 }
 
 /// The depth test and write.

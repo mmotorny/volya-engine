@@ -14,7 +14,7 @@ use naga::back::glsl;
 use naga::valid::{Capabilities, ValidationFlags, Validator};
 
 /// The programs, by module name.
-const MODULES: [&str; 10] = [
+const MODULES: [&str; 11] = [
     "ui",
     "yuv",
     "sky",
@@ -25,6 +25,7 @@ const MODULES: [&str; 10] = [
     "billboards",
     "world",
     "probe",
+    "overlay",
 ];
 
 fn binding(module: &naga::Module, var: naga::Handle<naga::GlobalVariable>) -> (u32, u32) {

@@ -9,9 +9,14 @@ use volya_engine_formats::dds::build::{PixelFormat, file};
 use volya_engine_formats::video::{Chroma, Frame, Plane};
 
 use super::{
-    Make, Outcome, Problem, capture, capture_scaled, ensure, ensure_eq, ensure_near, now_ms, pixel,
+    Make, Outcome, Problem, capture, capture_scaled, capture_scaled_with_overlay, ensure,
+    ensure_eq, ensure_near, now_ms, pixel,
 };
-use crate::{DrawList, Quad, Rect, Renderer, TexturePath};
+use crate::gl::Owner;
+use crate::{
+    CanvasOverlay, Color, Destination, DrawList, OverlayDisc, OverlayGlyph, OverlayPrimitive,
+    OverlayRoundedBox, OverlaySprite, Quad, Rect, Renderer, TexturePath,
+};
 
 const RED: [u8; 4] = [255, 0, 0, 255];
 const GREEN: [u8; 4] = [0, 255, 0, 255];
@@ -601,6 +606,280 @@ pub async fn video_conversion_cost(make: Make<'_>) -> Outcome {
     Ok(format!(
         "876×400 frame: GPU path {submit:.2} ms ({gpu:.2} ms with the GPU's wait), CPU conversion {cpu:.2} ms"
     ))
+}
+
+pub async fn canvas_overlay_draws_discs_scanlines_lift_and_key_strip(make: Make<'_>) -> Outcome {
+    let mut renderer = make();
+    // renderer-owned overlay pass adds 0 bytes to `Owner::Level`.
+    let level_live = renderer.gpu_live_of(Owner::Level);
+    ensure_eq!(level_live.buffers, 0, "overlay buffers on Owner::Level");
+    ensure_eq!(level_live.textures, 0, "overlay textures on Owner::Level");
+
+    let red = renderer.owning(Owner::Images, || renderer.create_rgba_texture(1, 1, &RED));
+    let mut list = DrawList::default();
+    list.quads.push(Quad::new(Rect::SCREEN, &red));
+
+    // Zero extra GL calls when `overlay` is empty and `console_lift_px == 0`.
+    let empty_overlay = CanvasOverlay::default();
+    renderer.render_scaled_with_overlay(
+        &Destination::Canvas((64, 24)),
+        &list,
+        Color::BLACK,
+        (32, 24),
+        None,
+    );
+    renderer.take_gl_counts();
+    renderer.render_scaled_with_overlay(
+        &Destination::Canvas((64, 24)),
+        &list,
+        Color::BLACK,
+        (32, 24),
+        None,
+    );
+    let none_calls = renderer.take_gl_counts();
+    renderer.render_scaled_with_overlay(
+        &Destination::Canvas((64, 24)),
+        &list,
+        Color::BLACK,
+        (32, 24),
+        Some(&empty_overlay),
+    );
+    let empty_calls = renderer.take_gl_counts();
+    ensure_eq!(
+        empty_calls,
+        none_calls,
+        "empty overlay emitted extra GL calls"
+    );
+
+    // 1. `console_lift_px` shifts a letterboxed 4:3 picture (`32 × 24` in `64 × 24`)
+    //    upward by 6 px, leaving black `[0, 0, 0, 255]` in rows `18..24`.
+    let lifted = CanvasOverlay {
+        console_lift_px: 6.0,
+        ..Default::default()
+    };
+    let img = capture_scaled_with_overlay(
+        &mut renderer,
+        &list,
+        Color::BLACK,
+        (32, 24),
+        (64, 24),
+        Some(&lifted),
+    )
+    .await?;
+    ensure_eq!(pixel(&img, 64, 32, 0), RED, "lifted top stays red");
+    ensure_eq!(pixel(&img, 64, 32, 17), RED, "last lifted row is red");
+    ensure_eq!(
+        pixel(&img, 64, 32, 18),
+        OPAQUE_BLACK,
+        "first row below lifted picture is black"
+    );
+    ensure_eq!(
+        pixel(&img, 64, 32, 23),
+        OPAQUE_BLACK,
+        "bottom row below lifted picture is black"
+    );
+    ensure_eq!(
+        pixel(&img, 64, 8, 10),
+        OPAQUE_BLACK,
+        "left letterbox bar stays black"
+    );
+
+    // Also works when `render_size == canvas_size` (`32 × 24` in `32 × 24`).
+    let img_same = capture_scaled_with_overlay(
+        &mut renderer,
+        &list,
+        Color::BLACK,
+        (32, 24),
+        (32, 24),
+        Some(&lifted),
+    )
+    .await?;
+    ensure_eq!(pixel(&img_same, 32, 16, 17), RED, "same-size lifted row 17");
+    ensure_eq!(
+        pixel(&img_same, 32, 16, 18),
+        OPAQUE_BLACK,
+        "same-size lifted row 18 black"
+    );
+
+    // 2. Analytical SDF `Disc`, `ScanlinedGlyph` (`PERIOD = 3`, `DIM = 0.2`),
+    //    `RoundedBox`, and rotated `-90°` CCW `Sprite`.
+    let frame_tex = renderer.owning(Owner::Images, || {
+        renderer.create_rgba_texture(
+            2,
+            2,
+            &[
+                120, 125, 130, 200, 140, 145, 150, 200, 140, 145, 150, 200, 120, 125, 130, 200,
+            ],
+        )
+    });
+    // 16 × 16 atlas:
+    // - `[2..6, 2..6]` solid white opaque (for `ScanlinedGlyph`)
+    // - `[10..14, 2..6]` 4 quadrants (RED, GREEN / BLUE, WHITE) for rotated `Sprite`
+    let mut atlas_px = vec![0u8; 16 * 16 * 4];
+    for y in 2..6usize {
+        for x in 2..6usize {
+            let i = (y * 16 + x) * 4;
+            atlas_px[i..i + 4].copy_from_slice(&[255, 255, 255, 255]);
+        }
+        for x in 10..14usize {
+            let c = match (x >= 12, y >= 4) {
+                (false, false) => RED,
+                (true, false) => GREEN,
+                (false, true) => BLUE,
+                (true, true) => WHITE,
+            };
+            let i = (y * 16 + x) * 4;
+            atlas_px[i..i + 4].copy_from_slice(&c);
+        }
+    }
+    let atlas_tex = renderer.owning(Owner::Images, || {
+        renderer.create_rgba_texture(16, 16, &atlas_px)
+    });
+
+    let overlay = CanvasOverlay {
+        console_lift_px: 0.0,
+        frame: Some(frame_tex),
+        atlas: Some(atlas_tex),
+        primitives: vec![
+            // Gunmetal disc at `(24, 24)`, radius `16`, 3 px white rim.
+            OverlayPrimitive::Disc(OverlayDisc {
+                centre: [24.0, 24.0],
+                radius: 16.0,
+                backing: [10.0 / 255.0, 12.0 / 255.0, 16.0 / 255.0, 0.4],
+                frame_texel_px: 1.5,
+                frame_opacity: 0.85,
+                disc_alpha: 1.0,
+                active_fill: [0.0; 4],
+                rim_width: 3.0,
+                rim_color: [1.0, 1.0, 1.0, 1.0],
+                opacity: 1.0,
+            }),
+            // Scanlined glyph at `[52, 6, 12, 12]` over black, pure teal `[36, 178, 162]`.
+            OverlayPrimitive::ScanlinedGlyph(OverlayGlyph {
+                rect: [52.0, 6.0, 12.0, 12.0],
+                source: [3.0, 3.0, 2.0, 2.0],
+                color: [36.0 / 255.0, 178.0 / 255.0, 162.0 / 255.0, 1.0],
+                opacity: 1.0,
+            }),
+            // Horizontal console keycap at `[8, 48, 36, 12]`.
+            OverlayPrimitive::RoundedBox(OverlayRoundedBox {
+                rect: [8.0, 48.0, 36.0, 12.0],
+                corner_radius: 4.0,
+                border_width: 2.0,
+                fill_color: [40.0 / 255.0, 44.0 / 255.0, 50.0 / 255.0, 0.95],
+                border_color: [1.0, 1.0, 1.0, 1.0],
+                opacity: 1.0,
+            }),
+            // Portrait `-90°` CCW keycap + rotated sprite at `[52, 26, 20, 34]`.
+            OverlayPrimitive::RoundedBox(OverlayRoundedBox {
+                rect: [52.0, 26.0, 20.0, 34.0],
+                corner_radius: 4.0,
+                border_width: 2.0,
+                fill_color: [36.0 / 255.0, 178.0 / 255.0, 162.0 / 255.0, 0.3],
+                border_color: [1.0, 1.0, 1.0, 1.0],
+                opacity: 1.0,
+            }),
+            // `-90°` CCW sprite inside `[54, 35, 16, 16]`: top-left of `[10..14, 2..6]` (RED)
+            // lands at bottom-left, top-right (GREEN) lands at top-left.
+            OverlayPrimitive::Sprite(OverlaySprite {
+                corners: [[54.0, 51.0], [54.0, 35.0], [70.0, 35.0], [70.0, 51.0]],
+                source: [10.0, 2.0, 4.0, 4.0],
+                color: [1.0, 1.0, 1.0, 1.0],
+                opacity: 1.0,
+            }),
+        ],
+    };
+
+    let empty_draw = DrawList::default();
+    let out = capture_scaled_with_overlay(
+        &mut renderer,
+        &empty_draw,
+        Color::BLACK,
+        (80, 64),
+        (80, 64),
+        Some(&overlay),
+    )
+    .await?;
+
+    // Disc: outside corner `(9, 9)` (dist = `hypot(14.5, 14.5) = 20.5 > 16`) is pure black;
+    // rim pixel `(24, 9)` (dist = `14.5`, within `13..16`) is bright white;
+    // centre `(24, 24)` is gunmetal grey (~105..125).
+    ensure_eq!(
+        pixel(&out, 80, 9, 9),
+        OPAQUE_BLACK,
+        "disc outside corner transparent"
+    );
+    ensure_near!(pixel(&out, 80, 24, 9), WHITE, 4, "disc circular white rim");
+    let center_px = pixel(&out, 80, 24, 24);
+    ensure!(
+        center_px[0] > 80 && center_px[0] < 150 && center_px[3] == 255,
+        "disc gunmetal interior: {center_px:?}"
+    );
+
+    // Scanlined glyph: rows `y = 6, 7` (`y % 3 != 2`) are full teal `[36, 178, 162]`,
+    // row `y = 8` (`8 % 3 == 2`) is dimmed to `0.2×` (`[7, 36, 32]`),
+    // rows `y = 9, 10` full again, row `y = 11` dimmed!
+    for y in 6..18u32 {
+        let p = pixel(&out, 80, 58, y);
+        if y % 3 == 2 {
+            ensure_near!(p, [7, 36, 32, 255], 2, "scanline dimmed row {y}");
+        } else {
+            ensure_near!(p, [36, 178, 162, 255], 2, "scanline full row {y}");
+        }
+    }
+
+    // Horizontal keycap: white border at `(26, 48)`, dark keycap fill at `(26, 54)`,
+    // outside rounded corner `(8, 48)` is not pure white.
+    ensure_near!(
+        pixel(&out, 80, 26, 48),
+        WHITE,
+        4,
+        "horizontal keycap top border"
+    );
+    ensure_near!(
+        pixel(&out, 80, 26, 54),
+        [38, 42, 48, 255],
+        4,
+        "horizontal keycap fill"
+    );
+    ensure!(
+        pixel(&out, 80, 8, 48)[0] < 128,
+        "rounded keycap corner anti-aliased"
+    );
+
+    // Portrait `-90°` CCW rotated sprite inside vertical keycap:
+    ensure_eq!(
+        pixel(&out, 80, 58, 47),
+        RED,
+        "CCW sprite bottom-left is RED"
+    );
+    ensure_eq!(
+        pixel(&out, 80, 58, 39),
+        GREEN,
+        "CCW sprite top-left is GREEN"
+    );
+    ensure_eq!(
+        pixel(&out, 80, 66, 47),
+        BLUE,
+        "CCW sprite bottom-right is BLUE"
+    );
+    ensure_eq!(
+        pixel(&out, 80, 66, 39),
+        WHITE,
+        "CCW sprite top-right is WHITE"
+    );
+
+    ensure_eq!(
+        renderer.gpu_live_of(Owner::Level).texture_bytes,
+        0,
+        "Owner::Level texture_bytes stayed 0"
+    );
+    ensure_eq!(
+        renderer.gpu_live_of(Owner::Level).buffer_bytes,
+        0,
+        "Owner::Level buffer_bytes stayed 0"
+    );
+    Ok(String::new())
 }
 
 #[cfg(test)]

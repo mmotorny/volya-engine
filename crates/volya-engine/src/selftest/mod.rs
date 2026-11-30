@@ -20,8 +20,8 @@ use std::pin::Pin;
 use crate::core::vfs::Vfs;
 use crate::render::Renderer;
 pub use crate::render::selftest::{
-    Outcome, Problem, capture, capture_scaled, ensure, ensure_eq, ensure_ne, ensure_near, near,
-    now_ms, pixel,
+    Outcome, Problem, capture, capture_scaled, capture_scaled_with_overlay, ensure, ensure_eq,
+    ensure_ne, ensure_near, near, now_ms, pixel,
 };
 
 mod artefacts;
@@ -46,6 +46,7 @@ mod texture_settings;
 mod textures;
 mod title_menu;
 mod torch;
+mod touch_controls;
 mod visibility;
 mod zones;
 
@@ -248,6 +249,7 @@ const SUITES: &[(&str, &[Checks])] = &[
             pda_window::CHECKS,
             talk_window::CHECKS,
             options::CHECKS,
+            touch_controls::CHECKS,
         ],
     ),
     (

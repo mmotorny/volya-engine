@@ -149,7 +149,8 @@ A pipeline becomes a `Program` with a `RasterState` (blend, depth test and write
 - **Lights**: the light passes' constants in one uniform buffer, each pass binding its range (`bindBufferRange`).
 - **Presentation and supersample**: the target's colour, distortion and depth textures in two framebuffers (the scene's, and the distortion's with the scene's depth attached), made by `prepare_presentation`; the presentation quad draws into the frame.
 - **Distortion**: the distortion framebuffer, depth-tested against the scene's depth, as now.
-- **Ramp and fit**: passes from the offscreen frame into the frame, as now.
+- **Ramp and fit**: passes from the offscreen frame into the frame, as now (`console_lift_px` shifts the letterboxed picture upward on the canvas when the landscape console key strip is shown).
+- **Canvas overlay** (`overlay.wgsl`, `webgl/overlay.rs`): one dynamic vertex buffer, uniform buffer and program owned by `Owner::Renderer`, compositing analytical SDF gunmetal discs, rounded console keycaps, rotated sprites and device-pixel scanlined HUD glyphs (`volya_engine::touch_art`, textures owned by `Owner::Images`) onto the canvas frame after scaling and before the final blit (`Destination::Canvas` only).
 - **The frame and its destination**: every pass draws into the renderer's own frame texture with positions' y flipped in the vertex programs (so a texture's first row is the picture's top), and the frame is blitted, flipped, into the `Destination` (`blitFramebuffer`). An XR destination would get the same blit per eye, or the last pass drawn into it directly.
 - **Readback for tests**: `readPixels` from the frame's framebuffer, synchronous (tests only).
 - **GPU timing**: `EXT_disjoint_timer_query_webgl2` where the browser has it; elsewhere none.

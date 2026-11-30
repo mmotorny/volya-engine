@@ -14,7 +14,7 @@
 use std::future::Future;
 use std::pin::Pin;
 
-use crate::{Color, DrawList, Renderer};
+use crate::{CanvasOverlay, Color, DrawList, Renderer};
 
 mod ui;
 mod world;
@@ -92,6 +92,14 @@ const CHECKS: &[(&str, Run)] = &[
     ("video conversion cost", |m| {
         Box::pin(ui::video_conversion_cost(m))
     }),
+    (
+        "canvas overlay draws crisp discs, scanlined glyphs, console lift and rotated key strip",
+        |m| {
+            Box::pin(ui::canvas_overlay_draws_discs_scanlines_lift_and_key_strip(
+                m,
+            ))
+        },
+    ),
     // The static world, sky, objects, details, particles, lights and
     // glows (world.rs).
     ("shared index ranges with different bases", |m| {
@@ -263,6 +271,29 @@ pub async fn capture_scaled(
 ) -> Result<Vec<u8>, Problem> {
     renderer
         .capture_scaled(list, size, width, height, BLACK)
+        .await
+        .map_err(|e| Problem::Fail(format!("capture: {e}")))
+}
+
+/// `list` drawn at `render_size`, scaled into `canvas_size` (cleared to
+/// `clear`), lifted by `overlay.console_lift_px`, and composited with `overlay`.
+pub async fn capture_scaled_with_overlay(
+    renderer: &mut Renderer,
+    list: &DrawList,
+    clear: Color,
+    render_size: (u32, u32),
+    canvas_size: (u32, u32),
+    overlay: Option<&CanvasOverlay>,
+) -> Result<Vec<u8>, Problem> {
+    renderer
+        .capture_scaled_with_overlay(
+            list,
+            render_size,
+            canvas_size.0,
+            canvas_size.1,
+            clear,
+            overlay,
+        )
         .await
         .map_err(|e| Problem::Fail(format!("capture: {e}")))
 }
