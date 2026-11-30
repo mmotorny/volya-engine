@@ -15,8 +15,7 @@
 //!
 //! **Touch and gamepad** are our design (proposed on #743): touch through
 //! the standard touch controls (#856: Click presses a tool, held it drags
-//! the map, two fingers zoom: pinched apart or swiped up zoom in, as the
-//! wheel); a gamepad is a mouse, as everywhere in the window (#835): its
+//! the map); a gamepad is a mouse, as everywhere in the window (#835): its
 //! left stick moves the cursor, south (A / cross) is the left button and
 //! the shoulders are the wheel (right in, left out); here the right stick
 //! moves the map ([`PAN_SPEED`]) instead of scrolling.
@@ -1390,6 +1389,12 @@ impl MapWindow {
             phase: self.request.and_then(|r| r.run.map(|r| r.phase)),
             moving: self.request.is_some() || self.first_pending,
             tool: self.tool,
+            tools: self
+                .layout
+                .tools
+                .iter()
+                .map(|t| [t.rect.x, t.rect.y, t.rect.width, t.rect.height])
+                .collect(),
             looks: (0..self.layout.tools.len())
                 .map(|i| self.tool_look(i))
                 .collect(),
@@ -1478,6 +1483,7 @@ pub struct MapState {
     /// A transition is under way or due (the first showing's).
     pub moving: bool,
     pub tool: Option<usize>,
+    pub tools: Vec<[f32; 4]>,
     pub looks: Vec<&'static str>,
     pub label: Option<String>,
     pub hint: Option<MapHintState>,

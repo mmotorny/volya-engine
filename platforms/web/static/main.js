@@ -8,10 +8,9 @@
 import init, * as wasm from "./pkg/volya_engine_web.js";
 import { blockZoom } from "./zoom.js";
 import { startInput } from "./input.js";
-import { createTouchControls } from "./touch-controls.js";
 import { createFullscreenOffer, fullScreenSupported } from "./fullscreen.js";
 import { createTextEntry } from "./text-entry.js";
-import { createConsoleTouch } from "./console-touch.js";
+import { createConsoleEntry } from "./console-entry.js";
 // Early: Chrome offers installing the app once, soon after load.
 import "./install.js";
 import { startUpdates, versionText } from "./update.js";
@@ -226,9 +225,9 @@ let cursor = false;
 let consoleOpen = false;
 let consoleMenu = false;
 let entry = null;
-let consoleTouch = null;
+let consoleEntry = null;
 
-/** Updates DOM controls when input capture, level controls, cursor, console, or text field changed. */
+/** Updates DOM shims when input capture, level controls, cursor, console, or text field changed. */
 function syncCapture(afterFrame = false) {
   const on = e().input_capture();
   if (on !== capture) {
@@ -241,15 +240,7 @@ function syncCapture(afterFrame = false) {
     controls = bits;
     setLevel({
       level: (bits & 1) !== 0,
-      crouch: (bits & 2) !== 0,
-      sprint: (bits & 4) !== 0,
-      low: (bits & 8) !== 0,
-      lock: (bits & 16) !== 0,
       keys: (bits & 32) !== 0,
-      torch: bits & 64 ? (bits & 128) !== 0 : null,
-      nightVision: bits & 256 ? (bits & 512) !== 0 : null,
-      pda: (bits & 1024) !== 0,
-      usable: (bits & 2048) !== 0,
     });
   }
   const full = e().full_screen_request();
@@ -278,7 +269,7 @@ function syncCapture(afterFrame = false) {
     });
   }
   if (afterFrame) {
-    consoleTouch?.afterFrame(open);
+    consoleEntry?.afterFrame(open);
     entry?.afterFrame(focused);
   }
 }
@@ -402,21 +393,29 @@ addEventListener("pageshow", (event) => {
   location.reload();
 });
 
-// The engine sizes the canvas in device pixels from these.
 const view = document.getElementById("view");
-const size = () => ({ width: view.clientWidth, height: view.clientHeight, dpr: devicePixelRatio });
-const resized = () => {
-  if (!engine) return;
-  const { width, height, dpr } = size();
-  engine.resize(width, height, dpr);
-};
-const sizes = new ResizeObserver(resized);
+function applyViewportToEngine(box) {
+  if (!engine || !box) return;
+  const { width, height, dpr, turned, insets, vv } = box;
+  engine.set_viewport(
+    width,
+    height,
+    dpr,
+    turned,
+    insets.top,
+    insets.right,
+    insets.bottom,
+    insets.left,
+    vv !== null,
+    vv ? vv.left : 0,
+    vv ? vv.top : 0,
+    vv ? vv.width : 0,
+    vv ? vv.height : 0,
+  );
+}
 
 globalThis.volya = {
   call,
-  get touchControls() {
-    return touchControls;
-  },
   status: () => call("status"),
   connectAudio,
   audioState: () => audio?.state,
@@ -437,43 +436,54 @@ const send = (event) => {
     console.warn(`input: ${message(error)}`);
   }
 };
-// The device's keyboard for the save screen's name field on touch screens
-// (#94), raised in the lift of the touch controls' Click with the cursor on
-// it (#856).
+// Unseen `<input>` shims for the save screen's name field (#94) and the
+// console (#642), focused inside the tap gesture that activates them.
 entry = createTextEntry(send);
-const forward = startInput(() => view, send, { pollExternally: true });
+const forward = startInput(() => view, send, {
+  pollExternally: true,
+  onTouchPointer: (id, kind, phase, x, y, time, isPrimary) =>
+    engine ? engine.touch_pointer(id, kind, phase, x, y, time, isPrimary) : 0,
+  onTouchEnd: () => (engine ? engine.touch_end() : false),
+  onFocusText: () => entry.click(),
+  onFocusConsole: () => consoleEntry?.raise(),
+  onViewportChange: applyViewportToEngine,
+});
+consoleEntry = createConsoleEntry(forward.consoleKeys, {
+  onFocusChange: (focused) => {
+    forward.setConsoleFocused(focused);
+    if (!engine) return;
+    try {
+      engine.set_console_focused(focused);
+    } catch (error) {
+      console.warn(`console focus: ${message(error)}`);
+    }
+  },
+});
+const resized = () => {
+  forward.syncViewport();
+};
 setCursor = (shown) => {
   forward.setCursor(shown);
-  touch.setCursor({ shown });
 };
-// The console on touch screens: its Console buttons, the device's keyboard
-// and a key strip (#642).
-consoleTouch = createConsoleTouch(send, forward.consoleKeys, { call });
 setConsole = (state) => {
   forward.setConsole(state.open);
-  consoleTouch.update(state);
-  touch.setCursor({ console: state.open });
+  consoleEntry.update(state);
 };
-const touch = createTouchControls(send, { call, onConsole: () => consoleTouch.raise(), onClick: () => entry.click() });
-document.body.append(touch.element, ...consoleTouch.elements);
 // Full screen with Keyboard Lock, offered in the level (#85).
 const offer = createFullscreenOffer(() => call("bound_keys"));
-document.body.append(offer.element);
-document.body.append(entry.element);
+document.body.append(consoleEntry.element, offer.element, entry.element);
 setTextField = (f) => entry.update(f);
 // The options screen's full screen (`rs_fullscreen`) is the page's.
 setFullScreen = (on) => offer.setFullScreen(on, reportFullScreen);
 document.addEventListener("fullscreenchange", reportFullScreen);
 setCapture = (on) => {
   forward.setCapture(on);
-  touch.setCursor({ capture: on });
-  consoleTouch.setCapture(on);
+  consoleEntry.setCapture(on);
   document.querySelector("main").hidden = on;
   if (!on) offer.leave();
 };
 setLevel = (c) => {
   forward.setLevel(c.level, c.keys);
-  touch.update(c);
   offer.update(c);
 };
 
@@ -493,12 +503,14 @@ async function startEngine() {
     ),
   );
   engine = wasm;
+  engine.set_coarse_pointer(matchMedia("(pointer: coarse)").matches);
+  engine.set_console_focused(consoleEntry.isFocused());
   logging = Boolean(diagStatus?.on);
   diagnostics.setStatus(diagStatus);
   for (const item of earlyDiag.splice(0)) handleDiag(item);
   reportFullScreen();
   if (document.visibilityState === "hidden") visibilityChanged();
-  sizes.observe(view);
+  resized();
   schedule();
 }
 

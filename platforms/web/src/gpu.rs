@@ -45,6 +45,12 @@ struct Gpu {
     video: Option<Playing>,
     /// The game's textures and videos.
     presenter: Presenter,
+    /// HUD touch-controls textures (`Owner::Images`), built lazily while a game
+    /// or synthetic touch overlay runs and dropped on [`release`] / [`clear_touch_art`].
+    touch_art: Option<volya_engine::touch_art::TouchArt>,
+    /// Previous overlay draw state when no game runs, so non-game canvas tests
+    /// redraw when touch controls change.
+    last_overlay_draw: Option<volya_engine::touch_controls::TouchOverlayDraw>,
     /// Whether the canvas shows something other than the current state.
     dirty: bool,
     /// WebGL 2's renderer: `UNMASKED_RENDERER_WEBGL` where the browser
@@ -210,6 +216,8 @@ async fn connect(canvas: HtmlCanvasElement) -> Result<Gpu, String> {
         list: DrawList::default(),
         video: None,
         presenter: Presenter::new(),
+        touch_art: None,
+        last_overlay_draw: None,
         dirty: true,
         renderer_name,
     })
@@ -312,6 +320,8 @@ pub fn release() {
             gpu.video = None;
             gpu.list = DrawList::default();
             gpu.presenter = Presenter::new();
+            gpu.touch_art = None;
+            gpu.last_overlay_draw = None;
             gpu.renderer = None;
             let gl = gpu.device.gl();
             gl.forget_samplers();
@@ -322,6 +332,52 @@ pub fn release() {
             gpu.dirty = false;
         }
     });
+}
+
+/// Drops cached [`volya_engine::touch_art::TouchArt`] textures when a game stops.
+pub fn clear_touch_art() {
+    GPU.with(|g| {
+        if let Ok(mut g) = g.try_borrow_mut()
+            && let Some(gpu) = g.as_mut()
+        {
+            gpu.touch_art = None;
+            gpu.last_overlay_draw = None;
+            gpu.dirty = true;
+        }
+    });
+}
+
+/// Reports the loaded [`volya_engine::touch_art::TouchArt`] state (`touch_controls_state` op).
+#[cfg(feature = "test-ops")]
+pub fn touch_art_info() -> serde_json::Value {
+    GPU.with(|g| {
+        let mut g = g.borrow_mut();
+        let Some(gpu) = g.as_mut() else {
+            return json!({ "art": "none", "art_missing": [] });
+        };
+        if crate::engine::is_running() && crate::engine::level_controls().is_some() {
+            gpu.ensure_touch_art(true, false);
+        }
+        let kind = match &gpu.touch_art {
+            Some(a) if a.is_game_art() => "game",
+            Some(_) => "approximate",
+            None => "none",
+        };
+        let missing = gpu
+            .touch_art
+            .as_ref()
+            .map(|a| a.missing().to_vec())
+            .unwrap_or_default();
+        let palette = gpu.touch_art.as_ref().map(|a| {
+            let p = a.palette();
+            json!({ "teal": p.teal, "grey": p.grey })
+        });
+        json!({
+            "art": kind,
+            "art_missing": missing,
+            "art_palette": palette,
+        })
+    })
 }
 
 /// Makes the renderer again after [`release`], for a game launched.
@@ -731,6 +787,21 @@ pub fn frame(time: f64) {
                 .in_scope(|| crate::engine::draw_list(renderer, presenter, resolution))
         });
         let list = list.flatten();
+        let overlay_draw = crate::input::touch_overlay_draw(time);
+        let has_prims = overlay_draw.stick.is_some()
+            || !overlay_draw.buttons.is_empty()
+            || overlay_draw.console_strip.is_some();
+        let has_overlay = has_prims || overlay_draw.console_lift > 0.0;
+        if gpu.renderer.is_some() || list.is_some() {
+            gpu.ensure_touch_art(crate::engine::level_controls().is_some(), has_prims);
+        }
+        let canvas_overlay = has_overlay
+            .then(|| {
+                gpu.touch_art
+                    .as_ref()
+                    .map(|art| art.build_overlay(&overlay_draw))
+            })
+            .flatten();
         match list {
             Some(mut list) => {
                 if !DETAILS_DRAWN.get()
@@ -756,7 +827,11 @@ pub fn frame(time: f64) {
                     LEVEL_FRAMES.set(LEVEL_FRAMES.get() + 1);
                     crate::diagnostics::gpu_step("gpu.level_frame", gpu.renderer.as_ref(), &frame);
                 }
-                gpu.present_at(&list, (resolution.width, resolution.height));
+                gpu.present_at(
+                    &list,
+                    (resolution.width, resolution.height),
+                    canvas_overlay.as_ref(),
+                );
                 // Its lists serve the next frame's.
                 gpu.presenter.recycle(list);
                 if logged {
@@ -770,14 +845,19 @@ pub fn frame(time: f64) {
                     });
                 }
                 // Once the game stops, the debug list is drawn over it.
+                gpu.last_overlay_draw = None;
                 gpu.dirty = true;
             }
             None => {
                 gpu.advance_video(time);
+                if gpu.last_overlay_draw.as_ref() != Some(&overlay_draw) {
+                    gpu.last_overlay_draw = Some(overlay_draw);
+                    gpu.dirty = true;
+                }
                 // Nothing once the renderer is released.
                 if gpu.dirty && gpu.renderer.is_some() {
                     let list = std::mem::take(&mut gpu.list);
-                    gpu.present(&list);
+                    gpu.present(&list, canvas_overlay.as_ref());
                     gpu.list = list;
                 }
             }
@@ -836,12 +916,37 @@ impl Gpu {
         });
     }
 
-    fn present(&mut self, list: &DrawList) {
-        self.present_at(list, self.device.size());
+    fn ensure_touch_art(&mut self, want_for_level: bool, has_overlay_primitives: bool) {
+        let game_running = crate::engine::is_running();
+        let needs_game_art = game_running
+            && (want_for_level || has_overlay_primitives)
+            && self.touch_art.as_ref().is_none_or(|a| !a.is_game_art());
+        if needs_game_art {
+            let renderer = self.renderer();
+            if let Some(art) = crate::engine::build_touch_art(renderer) {
+                self.touch_art = Some(art);
+                return;
+            }
+        }
+        if !game_running && has_overlay_primitives && self.touch_art.is_none() {
+            let renderer = self.renderer();
+            let art = volya_engine::touch_art::TouchArt::approximate(renderer);
+            self.touch_art = Some(art);
+        }
     }
 
-    /// Presents `list` drawn at `size`, scaled to fit the canvas.
-    fn present_at(&mut self, list: &DrawList, size: (u32, u32)) {
+    fn present(&mut self, list: &DrawList, overlay: Option<&volya_engine::render::CanvasOverlay>) {
+        self.present_at(list, self.device.size(), overlay);
+    }
+
+    /// Presents `list` drawn at `size`, scaled to fit the canvas, with optional
+    /// touch controls `overlay`.
+    fn present_at(
+        &mut self,
+        list: &DrawList,
+        size: (u32, u32),
+        overlay: Option<&volya_engine::render::CanvasOverlay>,
+    ) {
         let (device, renderer, _) = self.parts();
         let Some(frame) = tracing::info_span!("render.acquire").in_scope(|| device.acquire())
         else {
@@ -850,7 +955,7 @@ impl Gpu {
         };
         renderer.take_frame_stats();
         tracing::info_span!("render.encode").in_scope(|| {
-            device.render_scaled(renderer, &frame, list, CLEAR, size);
+            device.render_scaled(renderer, &frame, list, CLEAR, size, overlay);
         });
         let stats = renderer.take_frame_stats();
         LAST_STATS.set(stats);
@@ -1049,8 +1154,58 @@ fn base64<S: serde::Serializer>(bytes: &[u8], s: S) -> Result<S::Ok, S::Error> {
 
 /// Debugging and tests: renders the current frame offscreen at
 /// `width` × `height` and reads it back (docs/testing.md): the game's screen
-/// built for that size while the game runs, else the debug draw list.
-pub async fn debug_capture(width: u32, height: u32) -> Result<Capture, JsValue> {
+/// built for that size while the game runs, else the debug draw list. When
+/// `with_overlay` is `true`, scales the game frame to `(width, height)`
+/// (defaulting `0` to the canvas size) and composites the live [`TouchArt`]
+/// canvas overlay onto it.
+pub async fn debug_capture(
+    mut width: u32,
+    mut height: u32,
+    with_overlay: bool,
+) -> Result<Capture, JsValue> {
+    if with_overlay {
+        let rgba = with_gpu(|gpu| {
+            let (cw, ch) = gpu.device.size();
+            if width == 0 {
+                width = cw;
+            }
+            if height == 0 {
+                height = ch;
+            }
+            width = width.clamp(1, MAX_CAPTURE);
+            height = height.clamp(1, MAX_CAPTURE);
+            let overlay_draw = crate::input::touch_overlay_draw(crate::now());
+            gpu.ensure_touch_art(true, true);
+            let overlay = gpu
+                .touch_art
+                .as_ref()
+                .map(|art| art.build_overlay(&overlay_draw));
+            let max = gpu.device.max_texture_size();
+            let canvas = Resolution::new(width, height);
+            let render_res = crate::engine::render_size().map_or(canvas, |r| {
+                Resolution::new(r.width.clamp(1, max), r.height.clamp(1, max))
+            });
+            let fallback = gpu.list.clone();
+            let (_, renderer, presenter) = gpu.parts();
+            let list =
+                crate::engine::draw_list(renderer, presenter, render_res).unwrap_or(fallback);
+            Ok(renderer.capture_scaled_with_overlay(
+                &list,
+                (render_res.width, render_res.height),
+                width,
+                height,
+                CLEAR,
+                overlay.as_ref(),
+            ))
+        })?
+        .await
+        .map_err(error)?;
+        return Ok(Capture {
+            width,
+            height,
+            rgba,
+        });
+    }
     if !(1..=MAX_CAPTURE).contains(&width) || !(1..=MAX_CAPTURE).contains(&height) {
         return Err(error(format!("capture size {width}×{height}")));
     }

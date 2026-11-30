@@ -7,8 +7,6 @@
 
 import { screens, start } from "../game-ui.js";
 import { createFullscreenOffer } from "../fullscreen.js";
-import { createTouchControls } from "../touch-controls.js";
-import { createConsoleTouch } from "../console-touch.js";
 import { versionText } from "../update.js";
 import { DEVICES, STATES } from "./states.js";
 
@@ -155,99 +153,14 @@ const status = document.getElementById("status");
 globalThis.volya = {};
 if (state.level) {
   // In the level: the page's own interface hides; over a plain backdrop the
-  // full screen offer shows (desktop) or the touch controls do.
+  // desktop full screen offer shows.
   document.documentElement.dataset.uxLevel = "";
-  if (device.height > device.width) document.documentElement.dataset.uxTurned = "";
   document.querySelector("main").hidden = true;
-  const { stick, lock, thumbY, fade, down, offer, ...toggles } = state.level;
-  if (offer) {
+  if (state.level.offer) {
     // As on desktop Chrome (fullscreen.js).
     const fullscreen = createFullscreenOffer(async () => [], { show: true });
     document.body.append(fullscreen.element);
     fullscreen.update({ level: true });
-  } else {
-    const touch = createTouchControls(() => {}, { touch: true, fade: false });
-    document.body.append(touch.element);
-    // As at a New Game's start unless the state says otherwise: the torch
-    // attached and off, no outfit with night vision.
-    touch.update({ level: true, torch: false, nightVision: null, ...toggles });
-    const box = touch.element;
-    const landscape = [Math.max(box.clientWidth, box.clientHeight), Math.min(box.clientWidth, box.clientHeight)];
-    // A thumb a little above the stick's resting place, or where the state
-    // says (high on the screen).
-    const thumb = [140, thumbY ?? landscape[1] - 150];
-    if (stick) touch.showStick(thumb, stick);
-    if (lock) touch.showLocked(thumb);
-    if (fade) touch.fadeNow();
-    if (down) box.querySelector(`.touch-button.${down}`).classList.add("down");
-  }
-} else if (state.cursorScreen) {
-  // A screen with the game's cursor (#856): a stand-in for the game's
-  // picture (turned as the canvas is on upright phones) under the cursor's
-  // controls, the stick held where the state says, a button held; over the
-  // main menu its Console button beside Menu.
-  document.documentElement.dataset.uxLevel = "";
-  if (device.height > device.width) document.documentElement.dataset.uxTurned = "";
-  document.querySelector("main").hidden = true;
-  const { what, stick, down, pda, console: menu } = state.cursorScreen;
-  document
-    .getElementById("screen")
-    .insertAdjacentHTML("beforeend", `<div class="ux-game"><div class="ux-stand-in ux-menu">${what} (the game draws it and its cursor)</div></div>`);
-  const touch = createTouchControls(() => {}, { touch: true, fade: false });
-  document.body.append(touch.element);
-  touch.update({ level: false, pda: Boolean(pda) });
-  touch.setCursor({ shown: true, capture: true });
-  if (menu) {
-    const consoleTouch = createConsoleTouch(() => {}, { press() {}, type() {}, paste() {} }, { touch: true });
-    document.body.append(...consoleTouch.elements);
-    consoleTouch.setCapture(true);
-    consoleTouch.update({ open: false, menu: true });
-  }
-  const box = touch.element;
-  const landscape = [Math.max(box.clientWidth, box.clientHeight), Math.min(box.clientWidth, box.clientHeight)];
-  if (stick) touch.showStick([140, landscape[1] - 150], stick);
-  if (down) box.querySelector(`.touch-button.${down}`).classList.add("down");
-} else if (state.console) {
-  // The console on touch screens (#642), over a plain backdrop: over the
-  // main menu its Console button, or the console open (a stand-in for
-  // what the game draws) with the device's keyboard (a stand-in) and the
-  // key strip on it.
-  document.documentElement.dataset.uxLevel = "";
-  if (device.height > device.width) document.documentElement.dataset.uxTurned = "";
-  document.querySelector("main").hidden = true;
-  const { menu, keyboard, down, paste } = state.console;
-  const consoleTouch = createConsoleTouch(() => {}, { press() {}, type() {}, paste() {} }, { touch: true });
-  document.body.append(...consoleTouch.elements);
-  consoleTouch.setCapture(true);
-  consoleTouch.update({ open: !menu, menu: Boolean(menu) });
-  const [root, strip] = consoleTouch.elements;
-  if (menu) {
-    root.insertAdjacentHTML("afterbegin", `<div class="ux-stand-in ux-menu">The game's main menu</div>`);
-  } else {
-    // The console's look (console-window.md 4.1, 4.3): the top half, its
-    // log above the prompt line.
-    root.insertAdjacentHTML(
-      "afterbegin",
-      `<div class="ux-console"><p>~ cfg_load</p><p>! Unknown command:  zz</p><p class="prompt">&gt;&gt;&gt; hud_crosshair_</p></div>`,
-    );
-  }
-  if (keyboard) {
-    // The iPhone's keyboard: in landscape 244 px of Safari's page (measured,
-    // iOS 27.2 Simulator, iPhone 17 Pro Max; console-touch.js), upright
-    // about 300 (our estimate). In landscape the picture lifts (#682).
-    const height = device.height > device.width ? 300 : 244;
-    document.body.insertAdjacentHTML(
-      "beforeend",
-      `<div class="ux-stand-in ux-keyboard" style="height: ${height}px">Device keyboard (under its form bar)</div>`,
-    );
-    consoleTouch.showKeys({ height, down });
-    if (paste) {
-      const key = strip.querySelector('[data-key="insert"]').getBoundingClientRect();
-      document.body.insertAdjacentHTML(
-        "beforeend",
-        `<div class="ux-paste-bubble" style="left: ${key.left + key.width / 2}px; top: ${key.top - 8}px">Paste</div>`,
-      );
-    }
   }
 } else if (state.startError) {
   status.textContent = `Volya Engine · ${versionText()}`;

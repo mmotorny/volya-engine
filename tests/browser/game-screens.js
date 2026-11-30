@@ -16,7 +16,6 @@ import {
   clickAt,
   client,
   control,
-  cssPerUi,
   gpu,
   inGame,
   keptSetup,
@@ -36,7 +35,6 @@ import {
   sleep,
   state,
   storedEnds,
-  swipe,
   stickTo,
   tapClick,
   cursorButton,
@@ -242,7 +240,7 @@ export const tests = {
     return "a tap in the bar clicks nothing";
   },
 
-  "touch: Click held drags a slider with the stick; a two-finger swipe scrolls the key table": async () => {
+  "touch: Click held drags a slider and scrolls the key table's scroll bar with the stick": async () => {
     needsGame();
     await stickTo(centreOf(button(await options(), "tab 1")));
     await tapClick();
@@ -268,21 +266,23 @@ export const tests = {
     await sleep(100);
     const after = await volya.call("input_state");
     assertEqual([after.ui, after.count], [blurred.ui, blurred.count], "Click's lift after the blur");
-    // The controls tab; two fingers on the key table swiped up scroll it
-    // down, swiped down back.
+    // The controls tab; Click held on the key table's scroll bar thumb
+    // drags it down with the stick, then back to the top.
     await stickTo(centreOf(button(await options(), "tab 3")));
     await tapClick();
     o = await untilOptions((o) => o.page === "controls", "the controls tab");
-    const cell = o.cells.find((c) => c.action === "forward" && c.slot === 0);
-    await stickTo(centreOf(cell));
     const top = o.scroll[1];
+    const [bx, by, bw, bh] = o.scroll_bars[1];
+    const thumbTop = [bx + bw / 2, by + 22];
+    await stickTo(thumbTop);
     await sleep(300);
-    await swipe([[400, 500], [470, 500]], [0, -120 / cssPerUi()]);
+    await cursorButton("click", true);
+    await stickTo([bx + bw / 2, by + bh - 24]);
     o = await untilOptions((o) => o.scroll[1] > top, "the key table to scroll");
     const scrolled = o.scroll[1];
-    await sleep(300);
-    await swipe([[400, 300], [470, 300]], [0, 300 / cssPerUi()]);
+    await stickTo([bx + bw / 2, by + 18]);
     o = await untilOptions((o) => o.scroll[1] === top, "the key table to scroll back");
+    await cursorButton("click", false);
     assertEqual(o.page, "controls", "nothing clicked");
     return `scrolled ${scrolled - top} positions`;
   },

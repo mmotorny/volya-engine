@@ -1,40 +1,36 @@
 // SPDX-FileCopyrightText: 2026 Maksym Motorny
 // SPDX-License-Identifier: BSD-3-Clause
 
-//! Page input in the engine: decodes the page's input messages into
-//! [`volya_engine::core::input`] events and keeps the engine's input state.
+//! Page input on `Window`: decodes keyboard, mouse, gamepad, and text-entry
+//! messages into [`volya_engine::core::input`] events, owns the on-screen
+//! [`TouchControls`] state machine, and keeps the engine's input state.
 //!
 //! The page forwards input only while the engine owns the screen
-//! ([`capture`], off by default, so the DOM UI keeps its input). Messages
-//! are arrays, positions in CSS pixels relative to the canvas, times in
-//! page milliseconds (`Event.timeStamp`):
+//! ([`capture`], off by default, so the DOM UI keeps its input). Touch and pen
+//! pointer events pass synchronously through [`touch_pointer`] (and
+//! [`touch_end`]), which run [`TouchControls`] and return any immediate user-
+//! gesture activation hint (`FocusText`, `FocusConsole`, `PasteClipboard`) to
+//! the DOM event handler. Other messages arrive as compact arrays, positions in
+//! CSS pixels relative to `<canvas id="view">`, times in page milliseconds
+//! (`Event.timeStamp`):
 //!
 //! | Message | Meaning |
 //! |---|---|
-//! | `["move", x, y]` | mouse moved |
+//! | `["move", x, y]` | mouse/pen moved |
 //! | `["motion", dx, dy]` | relative mouse motion (pointer lock) |
-//! | `["button", x, y, name, pressed, time]` | mouse button ([`MouseButton::name`]) |
-//! | `["touch", x, y, "start"\|"move"\|"end", time, id, primary]` | a touch contact (`id`, `primary` optional: a primary contact without id), while the game shows no cursor |
-//! | `["cursor_stick", x, y]` | the touch controls' stick while the game shows its cursor (#856): its reach in stick radii (+y down), at most 1 long; `0, 0` when let go |
-//! | `["cursor_button", name, pressed]` | an on-screen cursor button while the game shows its cursor (#856; [`CursorButton::name`]) |
-//! | `["touch_drop"]` | the touches down when the cursor appeared are dropped: their left button released where the cursor is (#108) |
+//! | `["button", x, y, name, pressed, time]` | mouse/pen button ([`MouseButton::name`]) |
 //! | `["key", name, pressed]` | key ([`Key::name`]), no auto-repeat |
 //! | `["key", "insert", true, read, text]` | an Insert press while the console is open, with the clipboard the page read for it (#639): `read` is `"text"` (and `text` its text), `"none"` (no text) or `"unavailable"` |
 //! | `["pad", name, pressed]` | gamepad button ([`GamepadButton::name`]) |
 //! | `["axis", name, value]` | gamepad axis ([`GamepadAxis::name`]) |
-//! | `["stick", x, y]` | the touch controls' move stick's reach in stick radii (+y down): at most 1 long within its rim, up to 3 per axis past it; `0, 0` when touched and when let go |
-//! | `["stick_cancel"]` | the stick's touch cancelled: released without acting where it was |
-//! | `["stick_lock", x, y]` | the centre of the stick's sprint lock target for this touch, relative to the stick's, in stick radii (sent before the touch's first `stick`) |
-//! | `["look_delta", dx, dy, speed]` | a look drag on the touch controls, and its smoothed speed in CSS pixels per second |
-//! | `["tbutton", name, pressed]` | an on-screen button ([`TouchButton::name`]) |
 //! | `["wheel", steps]` | mouse-wheel steps, negative up |
 //! | `["blur"]` | the page lost focus: release everything |
 //! | `["unlock"]` | the page lost its pointer lock (sent after `["blur"]`) |
-//! | `["text", s]` | the characters of `s`, typed through the page's text entry (the device's keyboard, #94) |
-//! | `["typed", s]` | the characters of `s`, typed into the open console through the device's keyboard (#642): each as the presses of the keys that type it, Shift around those that need it (console-input.md section 2) |
+//! | `["text", s]` | the characters of `s`, typed through `#text-entry` (#94) |
+//! | `["typed", s]` | the characters of `s`, typed into the open console through `#console-entry` (#642): each as the presses of the keys that type it, Shift around those that need it (console-input.md section 2) |
 
 use std::cell::RefCell;
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
 
 use js_sys::Array;
 use serde::Serialize;
@@ -44,6 +40,9 @@ use volya_engine::core::input::{
     TouchPhase,
 };
 use volya_engine::formats::ui::Resolution;
+use volya_engine::touch_controls::{
+    ActivationHint, PointerKind, PointerPhase, TouchControls, TouchOverlayDraw, ViewportLayout,
+};
 use wasm_bindgen::JsValue;
 
 /// Actions kept for [`state`], across frames.
@@ -59,22 +58,34 @@ struct State {
     /// The size the engine draws at, shown scaled to fit the canvas with its
     /// aspect kept (#49); `None` when it fills the canvas.
     render: Option<Resolution>,
-    /// The top-left of the drawn area in the canvas, CSS pixels.
+    /// The top-left of the drawn area in the canvas, CSS pixels (including any
+    /// upward `console_lift` shift).
     offset: [f32; 2],
-    /// A primary touch began on the drawn area and has not ended.
+    /// A primary direct touch began on the drawn area and has not ended.
     touch_down: bool,
+    /// Active raw direct touch pointer IDs (while `!cursor_shown`).
+    direct_touches: HashSet<i32>,
+    /// Last synchronized `cursor_shown` flag, for dropping held direct touches
+    /// when the cursor appears (#108).
+    was_cursor_shown: bool,
+    /// Whether `#console-entry` currently has DOM focus.
+    console_focused: bool,
+    /// Platform-free HUD touch controls and console key strip state machine.
+    touch_controls: TouchControls,
 }
 
 impl State {
     /// Event positions are relative to the drawn area: the engine's screen
-    /// is the letterboxed picture, not the canvas.
+    /// is the letterboxed picture (shifted up by `console_lift` when active),
+    /// not the canvas.
     fn fit(&mut self) {
         let [w, h] = self.css;
         let [x, y, fw, fh] = match self.render {
             Some(r) => r.letterbox((w, h)),
             None => [0.0, 0.0, w, h],
         };
-        self.offset = [x, y];
+        let lift = self.touch_controls.console_lift();
+        self.offset = [x, y - lift];
         self.input.set_screen([fw, fh]);
     }
 
@@ -98,10 +109,31 @@ pub fn set_capture(on: bool) {
         if s.capture && !on {
             // No more releases will arrive.
             with_recent(&mut s, Input::release_all);
+            let _ = s.touch_controls.on_blur_or_unlock();
             s.touch_down = false;
+            s.direct_touches.clear();
         }
         s.capture = on;
     });
+    sync_touch_controls();
+}
+
+/// Initializes or updates whether the browser reports `(pointer: coarse)`.
+pub fn set_coarse_pointer(coarse: bool) {
+    let now = crate::now();
+    STATE.with(|s| {
+        let mut s = s.borrow_mut();
+        let events = s.touch_controls.set_touched(coarse, now);
+        if s.capture && !events.is_empty() {
+            with_recent(&mut s, |input| {
+                for event in events {
+                    input.handle(event);
+                }
+            });
+        }
+        s.fit();
+    });
+    sync_touch_controls();
 }
 
 /// Screen size in CSS pixels, the units of event positions.
@@ -109,8 +141,236 @@ pub fn resize(width: f64, height: f64) {
     STATE.with(|s| {
         let mut s = s.borrow_mut();
         s.css = [width as f32, height as f32];
+        let mut layout = *s.touch_controls.layout();
+        layout.width = width as f32;
+        layout.height = height as f32;
+        s.touch_controls.set_layout(layout);
         s.fit();
     });
+}
+
+/// Updates the full viewport, safe-area inset, rotation, and `visualViewport`
+/// geometry for [`TouchControls`] and input letterboxing.
+pub fn set_viewport(layout: ViewportLayout) {
+    STATE.with(|s| {
+        let mut s = s.borrow_mut();
+        s.css = [layout.width, layout.height];
+        s.touch_controls.set_layout(layout);
+        s.fit();
+    });
+}
+
+/// Updates whether `#console-entry` has DOM focus (`focus` / `blur`).
+pub fn set_console_focused(focused: bool) {
+    STATE.with(|s| {
+        s.borrow_mut().console_focused = focused;
+    });
+    sync_touch_controls();
+}
+
+/// Synchronizes [`EngineControlState`] from [`crate::engine`] into
+/// [`TouchControls`], feeding any transition events into [`Input`].
+pub fn sync_touch_controls() {
+    let (capture, console_focused) = STATE.with(|s| {
+        let s = s.borrow();
+        (s.capture, s.console_focused)
+    });
+    let ecs = crate::engine::control_state(capture, console_focused);
+    let now = crate::now();
+    STATE.with(|s| {
+        let mut s = s.borrow_mut();
+        if ecs.cursor_shown && !s.was_cursor_shown && !s.direct_touches.is_empty() {
+            s.direct_touches.clear();
+            s.touch_down = false;
+            if s.capture {
+                with_recent(&mut s, |input| input.handle(Event::TouchDropped));
+            }
+        }
+        s.was_cursor_shown = ecs.cursor_shown;
+        #[cfg(feature = "test-ops")]
+        if !crate::engine::active() {
+            let pad_cursor = ecs.cursor_shown && !ecs.console_open;
+            with_recent(&mut s, |input| input.set_pad_cursor(pad_cursor));
+        }
+        let events = s.touch_controls.sync_state(ecs, now);
+        if s.capture && !events.is_empty() {
+            with_recent(&mut s, |input| {
+                for event in events {
+                    input.handle(event);
+                }
+            });
+        }
+        s.fit();
+    });
+}
+
+/// Produces the renderer-ready [`TouchOverlayDraw`] at `now_ms`.
+pub fn touch_overlay_draw(now_ms: f64) -> TouchOverlayDraw {
+    STATE.with(|s| s.borrow().touch_controls.draw(now_ms))
+}
+
+/// Processes a synchronous `touch` (`kind = 0`) or `pen` (`kind = 1`) pointer
+/// event (`phase`: `0 = down`, `1 = move`, `2 = up`, `3 = cancel`) in canvas
+/// CSS pixels.
+///
+/// Returns an activation code for the DOM event handler:
+/// - `0`: not consumed (`pen` outside touch controls; caller runs mouse/pen fallback)
+/// - `1`: consumed, no user-activation side effect
+/// - `2`: consumed + `FocusText` (`#text-entry`)
+/// - `3`: consumed + `FocusConsole` (`#console-entry`)
+/// - `4`: consumed + `PasteClipboard` (`navigator.clipboard.readText()`)
+pub fn touch_pointer(
+    id: i32,
+    kind: u8,
+    phase: u8,
+    x: f32,
+    y: f32,
+    time_ms: f64,
+    is_primary: bool,
+) -> u8 {
+    let kind = match kind {
+        0 => PointerKind::Touch,
+        1 => PointerKind::Pen,
+        _ => PointerKind::Mouse,
+    };
+    let phase = match phase {
+        0 => PointerPhase::Down,
+        1 => PointerPhase::Move,
+        2 => PointerPhase::Up,
+        _ => PointerPhase::Cancel,
+    };
+
+    STATE.with(|s| {
+        let mut s = s.borrow_mut();
+        if !s.capture {
+            return 0;
+        }
+        let outcome = s
+            .touch_controls
+            .on_pointer(id, kind, phase, [x, y], time_ms);
+        if !outcome.events.is_empty() {
+            let events = outcome.events;
+            with_recent(&mut s, |input| {
+                for event in events {
+                    input.handle(event);
+                }
+            });
+        }
+        s.fit();
+        if outcome.consumed {
+            return match outcome.activation {
+                None => 1,
+                Some(ActivationHint::FocusText) => 2,
+                Some(ActivationHint::FocusConsole) => 3,
+                Some(ActivationHint::PasteClipboard) => 4,
+            };
+        }
+
+        if kind == PointerKind::Touch {
+            let touch_phase = match phase {
+                PointerPhase::Down => {
+                    if s.was_cursor_shown {
+                        return 1;
+                    }
+                    s.direct_touches.insert(id);
+                    TouchPhase::Start
+                }
+                PointerPhase::Move => {
+                    if !s.direct_touches.contains(&id) {
+                        return 1;
+                    }
+                    TouchPhase::Move
+                }
+                PointerPhase::Up | PointerPhase::Cancel => {
+                    if !s.direct_touches.remove(&id) {
+                        return 1;
+                    }
+                    TouchPhase::End
+                }
+            };
+            let mut raw = vec![Event::Contact {
+                id: id.max(0) as u32,
+                at: [x, y],
+                phase: touch_phase,
+            }];
+            if is_primary {
+                raw.push(Event::Touch {
+                    at: [x, y],
+                    phase: touch_phase,
+                    time: time_ms,
+                });
+            }
+            let placed: Vec<Event> = raw.into_iter().filter_map(|e| s.placed(e)).collect();
+            if !placed.is_empty() {
+                with_recent(&mut s, |input| {
+                    for event in placed {
+                        input.handle(event);
+                    }
+                });
+            }
+            return 1;
+        }
+
+        0
+    })
+}
+
+/// Consumes any pending `touchend` activation hint, returning `true` when the
+/// page should focus `#console-entry` inside the `touchend` handler.
+pub fn touch_end() -> bool {
+    STATE.with(|s| {
+        let mut s = s.borrow_mut();
+        if !s.capture {
+            s.touch_controls.on_touch_end();
+            return false;
+        }
+        s.touch_controls.on_touch_end() == Some(ActivationHint::FocusConsole)
+    })
+}
+
+/// Sets `touched` directly on [`TouchControls`] (tests).
+#[cfg(feature = "test-ops")]
+pub fn set_debug_touched(touched: bool) {
+    let now = crate::now();
+    STATE.with(|s| {
+        let mut s = s.borrow_mut();
+        let events = s.touch_controls.set_touched(touched, now);
+        if s.capture && !events.is_empty() {
+            with_recent(&mut s, |input| {
+                for event in events {
+                    input.handle(event);
+                }
+            });
+        }
+        s.fit();
+    });
+}
+
+/// Steps [`Input::pad_cursor_frame`] when no game runs (`debug_touch_state`,
+/// tests).
+#[cfg(feature = "test-ops")]
+pub fn pad_cursor_frame_recent(time: f64) {
+    STATE.with(|s| {
+        let mut s = s.borrow_mut();
+        with_recent(&mut s, |input| input.pad_cursor_frame(time, &[], true));
+    });
+}
+
+/// The `touch_controls_state` op (tests).
+#[cfg(feature = "test-ops")]
+pub fn touch_controls_state() -> serde_json::Value {
+    sync_touch_controls();
+    let now = crate::now();
+    let snap = STATE.with(|s| s.borrow().touch_controls.snapshot(now));
+    let mut val = serde_json::to_value(snap).unwrap_or_default();
+    if let serde_json::Value::Object(map) = crate::gpu::touch_art_info()
+        && let Some(dst) = val.as_object_mut()
+    {
+        for (k, v) in map {
+            dst.insert(k, v);
+        }
+    }
+    val
 }
 
 /// The size the engine draws at (`None`: the canvas's own).
@@ -179,6 +439,15 @@ pub fn handle(message: &Array) -> Result<(), JsValue> {
                 None => {
                     with_recent(&mut s, Input::release_all);
                     s.touch_down = false;
+                    s.direct_touches.clear();
+                    let resent = s.touch_controls.on_blur_or_unlock();
+                    if !resent.is_empty() {
+                        with_recent(&mut s, |input| {
+                            for event in resent {
+                                input.handle(event);
+                            }
+                        });
+                    }
                 }
             }
         }

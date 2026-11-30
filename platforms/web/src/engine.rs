@@ -93,6 +93,87 @@ thread_local! {
     static LOG_FILE_FAILED: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
     /// The output size in pixels, as the canvas was last sized.
     static RESOLUTION: RefCell<Resolution> = const { RefCell::new(Resolution::new(1024, 768)) };
+    /// Overrides [`cursor_shown`] when no game is running (`debug_cursor_shown`, tests).
+    #[cfg(feature = "test-ops")]
+    static DEBUG_CURSOR_SHOWN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Overrides touch-control engine flags when no game is running
+    /// (`debug_touch_state`, tests).
+    #[cfg(feature = "test-ops")]
+    static DEBUG_TOUCH_STATE: std::cell::Cell<DebugTouchState> =
+        const { std::cell::Cell::new(DebugTouchState::new()) };
+}
+
+#[cfg(feature = "test-ops")]
+#[derive(Clone, Copy, Default)]
+struct DebugTouchState {
+    level: bool,
+    pda: bool,
+    console_open: bool,
+    console_opens_over_menu: bool,
+}
+
+#[cfg(feature = "test-ops")]
+impl DebugTouchState {
+    const fn new() -> Self {
+        Self {
+            level: false,
+            pda: false,
+            console_open: false,
+            console_opens_over_menu: false,
+        }
+    }
+}
+
+pub fn is_running() -> bool {
+    RUNNING.with(|r| r.borrow().is_some())
+}
+
+pub fn build_touch_art(renderer: &Renderer) -> Option<volya_engine::touch_art::TouchArt> {
+    RUNNING.with(|r| {
+        let r = r.borrow();
+        let running = r.as_ref()?;
+        crate::game::with_trees(|tree, _| {
+            volya_engine::touch_art::TouchArt::from_game(renderer, tree, running.app.data())
+        })
+        .ok()
+    })
+}
+
+pub fn control_state(
+    capture: bool,
+    console_focused: bool,
+) -> volya_engine::touch_controls::EngineControlState {
+    let over_text = text_field().is_some_and(|(_, _, over)| over);
+    if let Some(state) = RUNNING.with(|r| {
+        r.borrow().as_ref().map(|running| {
+            volya_engine::touch_controls::EngineControlState::from_app(
+                &running.app,
+                capture,
+                console_focused,
+                over_text,
+            )
+        })
+    }) {
+        return state;
+    }
+    let lc = level_controls();
+    volya_engine::touch_controls::EngineControlState {
+        capture,
+        level: lc.is_some(),
+        crouch: lc.is_some_and(|c| c.crouch),
+        low: lc.is_some_and(|c| c.low_crouch),
+        sprint: lc.is_some_and(|c| c.sprint),
+        lock: lc.is_some_and(|c| c.sprint_lock),
+        torch: lc.and_then(|c| c.torch),
+        night_vision: lc.and_then(|c| c.night_vision),
+        pda: pda_over_level(),
+        usable: lc.is_some_and(|c| c.usable),
+        cursor_shown: cursor_shown(),
+        console_open: console_open(),
+        console_opens_over_menu: console_opens_over_menu(),
+        console_focused,
+        over_text_field: over_text,
+    }
 }
 
 fn error(e: impl std::fmt::Display) -> JsValue {
@@ -203,6 +284,7 @@ pub async fn launch() -> Result<serde_json::Value, JsValue> {
             voices: Vec::new(),
         })
     });
+    crate::input::sync_touch_controls();
     Ok(json!({ "loading_ms": js_sys::Date::now() - started, "splash": splash.is_some() }))
 }
 
@@ -222,6 +304,7 @@ pub fn stop(reason: &str, message: &str) {
             store_log_file(bytes);
         }
         drop(app);
+        crate::gpu::clear_touch_art();
         crate::audio::with_mixer_opt(|mixer| {
             if let Some(mixer) = mixer {
                 for voice in voices {
@@ -412,6 +495,10 @@ pub fn resized(resolution: Resolution) {
 /// One frame at page time `time` (ms): the app takes this frame's input and
 /// plays its sounds; quitting ends the game.
 pub fn frame(time: f64) {
+    #[cfg(feature = "test-ops")]
+    if !active() && cursor_shown() && !console_open() {
+        crate::input::pad_cursor_frame_recent(time);
+    }
     let quit = RUNNING.with(|r| {
         let mut r = r.borrow_mut();
         let running = r.as_mut()?;
@@ -481,6 +568,8 @@ pub fn frame(time: f64) {
     });
     if let Some((reason, message)) = quit {
         stop(reason, &message);
+    } else {
+        crate::input::sync_touch_controls();
     }
 }
 
@@ -526,6 +615,7 @@ pub fn set_hidden(hidden: bool) {
             })
         });
     });
+    crate::input::sync_touch_controls();
 }
 
 /// The draw list of the engine's screen at `resolution`, `None` when the
@@ -570,6 +660,18 @@ pub fn draw_list(
 /// ([`App::level_controls`]): the page shows its touch controls and takes
 /// pointer lock only then.
 pub fn level_controls() -> Option<app::LevelControls> {
+    #[cfg(feature = "test-ops")]
+    if !active() && DEBUG_TOUCH_STATE.get().level {
+        return Some(app::LevelControls {
+            crouch: false,
+            sprint: false,
+            low_crouch: false,
+            sprint_lock: false,
+            torch: None,
+            night_vision: None,
+            usable: false,
+        });
+    }
     RUNNING.with(|r| r.borrow().as_ref()?.app.level_controls())
 }
 
@@ -585,6 +687,10 @@ pub fn character_takes_keys() -> bool {
 /// Whether the PDA window is open over the running level with nothing over
 /// it ([`App::pda_over_level`]).
 pub fn pda_over_level() -> bool {
+    #[cfg(feature = "test-ops")]
+    if !active() && DEBUG_TOUCH_STATE.get().pda {
+        return true;
+    }
     RUNNING.with(|r| r.borrow().as_ref().is_some_and(|r| r.app.pda_over_level()))
 }
 
@@ -617,12 +723,20 @@ pub fn take_full_screen_request() -> Option<bool> {
 
 /// Whether the console is open ([`App::console_open`]).
 pub fn console_open() -> bool {
+    #[cfg(feature = "test-ops")]
+    if !active() && DEBUG_TOUCH_STATE.get().console_open {
+        return true;
+    }
     RUNNING.with(|r| r.borrow().as_ref().is_some_and(|r| r.app.console_open()))
 }
 
 /// Whether the console would open over the main menu now
 /// ([`App::console_opens_over_menu`]).
 pub fn console_opens_over_menu() -> bool {
+    #[cfg(feature = "test-ops")]
+    if !active() && DEBUG_TOUCH_STATE.get().console_opens_over_menu {
+        return true;
+    }
     RUNNING.with(|r| {
         r.borrow()
             .as_ref()
@@ -630,10 +744,53 @@ pub fn console_opens_over_menu() -> bool {
     })
 }
 
+/// Updates synthetic touch-control state flags when no game is running (tests).
+#[cfg(feature = "test-ops")]
+pub fn set_debug_touch_state(args: &serde_json::Value) {
+    if args.get("reset").and_then(|v| v.as_bool()) == Some(true) {
+        DEBUG_TOUCH_STATE.set(DebugTouchState::new());
+        DEBUG_CURSOR_SHOWN.set(false);
+        if let Some(touched) = args.get("touched").and_then(|v| v.as_bool()) {
+            crate::input::set_debug_touched(touched);
+        }
+        crate::input::sync_touch_controls();
+        return;
+    }
+    let mut cur = DEBUG_TOUCH_STATE.get();
+    if let Some(v) = args.get("level").and_then(|v| v.as_bool()) {
+        cur.level = v;
+    }
+    if let Some(v) = args.get("pda").and_then(|v| v.as_bool()) {
+        cur.pda = v;
+    }
+    if let Some(v) = args.get("console_open").and_then(|v| v.as_bool()) {
+        cur.console_open = v;
+    }
+    if let Some(v) = args
+        .get("console_opens_over_menu")
+        .and_then(|v| v.as_bool())
+    {
+        cur.console_opens_over_menu = v;
+    }
+    DEBUG_TOUCH_STATE.set(cur);
+    if let Some(v) = args.get("cursor_shown").and_then(|v| v.as_bool()) {
+        DEBUG_CURSOR_SHOWN.set(v);
+    }
+    if let Some(v) = args.get("touched").and_then(|v| v.as_bool()) {
+        crate::input::set_debug_touched(v);
+    }
+    crate::input::sync_touch_controls();
+}
+
 /// Whether the game shows its mouse cursor ([`App::cursor_shown`]): the
 /// page's touch drives the cursor then (#856).
 pub fn cursor_shown() -> bool {
-    RUNNING.with(|r| r.borrow().as_ref().is_some_and(|r| r.app.cursor_shown()))
+    let app_cursor = RUNNING.with(|r| r.borrow().as_ref().is_some_and(|r| r.app.cursor_shown()));
+    #[cfg(feature = "test-ops")]
+    if !active() {
+        return DEBUG_CURSOR_SHOWN.get();
+    }
+    app_cursor
 }
 
 /// The save screen's name field while it shows ([`App::text_field`]), in
@@ -890,87 +1047,5 @@ pub fn scene(resolution: Resolution) -> Result<serde_json::Value, JsValue> {
         let scene = crate::game::with_trees(|tree, _| running.app.scene(tree, resolution))?
             .map_err(error)?;
         serde_json::to_value(scene).map_err(error)
-    })
-}
-
-/// The `ui_images` op (#105): pictures of the game's UI textures for the
-/// page's own controls, each `{path}` (a texture path), `{id}` (a texture
-/// description id) or `{item}` (an item section's inventory icon), with an
-/// optional `region` `[x, y, width,
-/// height]` and `silhouette` (the HUD icon transform of
-/// [`volya_engine::ui_image::silhouette`]) or `engraving`
-/// ([`volya_engine::ui_image::engraving`]). Answers `{images, cross_color,
-/// ms}`: per request `{width, height, rgba, mean}` (RGBA as base64, `mean`
-/// the alpha-weighted mean colour) or `{error}`; the crosshair's colour
-/// (`[hud_cursor] cross_color`, 0 to 1, or null); the decoding time.
-pub fn ui_images(args: &serde_json::Value) -> Result<serde_json::Value, JsValue> {
-    use volya_engine::ui_image::{self, Source};
-    let started = crate::now();
-    let requests = args
-        .get("images")
-        .and_then(|v| v.as_array())
-        .cloned()
-        .unwrap_or_default();
-    RUNNING.with(|r| {
-        let r = r.borrow();
-        let running = r.as_ref().ok_or_else(|| error("the game is not running"))?;
-        let data = running.app.data();
-        let picture = |tree: &dyn volya_engine::core::vfs::Vfs, request: &serde_json::Value| {
-            let text = |key| request.get(key).and_then(|v| v.as_str());
-            let source = match (text("path"), text("id"), text("item")) {
-                (Some(path), _, _) => Source::Path(path.into()),
-                (None, Some(id), _) => Source::Id(id.into()),
-                (None, None, Some(item)) => Source::Item(item.into()),
-                _ => return json!({ "error": "none of `path`, `id` and `item`" }),
-            };
-            let region = match request.get("region") {
-                None | Some(serde_json::Value::Null) => None,
-                Some(v) => match serde_json::from_value::<[u32; 4]>(v.clone()) {
-                    Ok(region) => Some(region),
-                    Err(_) => {
-                        return json!({ "error": format!("`region` must be [x, y, width, height]: {v}") });
-                    }
-                },
-            };
-            let image =
-                match ui_image::load(
-                tree,
-                &data.aliases,
-                &data.descriptions,
-                &data.system,
-                &source,
-                region,
-            ) {
-                    Ok(image) => image,
-                    Err(e) => return json!({ "error": e.to_string() }),
-                };
-            let flag = |key| request.get(key).and_then(|v| v.as_bool()) == Some(true);
-            let (image, mean) = if flag("silhouette") {
-                ui_image::silhouette(&image)
-            } else if flag("engraving") {
-                let mean = ui_image::mean_color(&image);
-                (ui_image::engraving(&image), mean)
-            } else {
-                let mean = ui_image::mean_color(&image);
-                (image, mean)
-            };
-            json!({
-                "width": image.width,
-                "height": image.height,
-                "rgba": crate::game::base64(&image.pixels),
-                "mean": mean,
-            })
-        };
-        let images = crate::game::with_trees(|tree, _| {
-            requests
-                .iter()
-                .map(|request| picture(tree, request))
-                .collect::<Vec<_>>()
-        })?;
-        Ok(json!({
-            "images": images,
-            "cross_color": ui_image::cross_color(&data.system),
-            "ms": crate::now() - started,
-        }))
     })
 }

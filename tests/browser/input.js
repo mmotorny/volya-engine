@@ -58,18 +58,6 @@ function assertNear(actual, expected, message) {
   assert(close, `${message}: expected ${JSON.stringify(expected)}, got ${JSON.stringify(actual)}`);
 }
 
-/** The app's two-finger wheel recognizer (touch-wheel.js, #856), unit-tested here. */
-async function touchWheel() {
-  const path = location.pathname;
-  return import(`${path.slice(0, path.indexOf("/__test/") + 1)}touch-wheel.js`);
-}
-
-/** The app's touch controls (touch-controls.js), unit-tested here. */
-async function touchControls() {
-  const path = location.pathname;
-  return import(`${path.slice(0, path.indexOf("/__test/") + 1)}touch-controls.js`);
-}
-
 const summary = (actions) =>
   actions.map((a) => (a.action === "cursor" ? "cursor" : `${a.action} ${a.control}${a.double ? " double" : ""}`));
 
@@ -186,181 +174,136 @@ export const tests = {
     assertEqual(summary(actions), ["press mouse4", "press mouse5", "release mouse5", "release mouse4"]);
   },
 
-  "touch wheel: one finger does nothing; two fingers swiped up or down scroll; none after one lifts": async () => {
-    const { createTouchWheel, SCROLL_STEP, TAP_SLOP } = await touchWheel();
-    const pad = createTouchWheel();
-    assertEqual(pad.down(1, 100, 300), [], "one finger");
-    assertEqual(pad.move(1, 100, 100), [], "moved: nothing");
-    assertEqual(pad.up(1, 100, 100), [], "lifted: no click");
-    pad.down(1, 100, 300);
-    pad.down(2, 200, 300);
-    // Both up by a step: the content follows, wheel down.
-    assertEqual(pad.move(1, 100, 300 - SCROLL_STEP), [], "half a step");
-    assertEqual(pad.move(2, 200, 300 - SCROLL_STEP), [["wheel", 1]], "a step down");
-    assertEqual(pad.move(1, 100, 300 + SCROLL_STEP * 3), [["wheel", -2]], "back up");
-    assertEqual(pad.up(1, 100, 300 + SCROLL_STEP * 3), [], "lifted");
-    assertEqual(pad.move(2, 200, 0), [], "one finger left does nothing");
-    assertEqual(pad.up(2, 200, 0), [], "lifted");
-    // Within the slop, nothing; a third finger ends it until all lift.
-    pad.down(3, 0, 0);
-    pad.down(4, 0, 100);
-    assertEqual(pad.move(4, 0, 100 + TAP_SLOP), [], "within the slop");
-    pad.down(5, 50, 50);
-    assertEqual(pad.move(4, 0, 100 + SCROLL_STEP * 3), [], "three fingers: nothing");
-    for (const id of [3, 4, 5]) pad.up(id, 0, 0);
-    // A cancel, and a reset, forget the fingers.
-    pad.down(6, 0, 0);
-    pad.down(7, 0, 100);
-    assertEqual(pad.cancel(7), [], "cancelled");
-    assertEqual(pad.move(6, 0, SCROLL_STEP * 3), [], "nothing after");
-    pad.reset();
-    pad.down(8, 0, 0);
-    pad.down(9, 0, 100);
-    assertEqual(pad.move(9, 0, 100 + SCROLL_STEP * 2), [["wheel", -1]], "afresh after a reset");
-  },
-
-  "touch wheel: two fingers pinched apart are wheel down, together wheel up": async () => {
-    const { createTouchWheel, PINCH_STEP } = await touchWheel();
-    const pad = createTouchWheel();
-    pad.down(1, 100, 300);
-    pad.down(2, 200, 300);
-    // Apart by a step, half from each finger: wheel down.
-    assertEqual(pad.move(1, 100 - PINCH_STEP / 2, 300), [], "half a step");
-    assertEqual(pad.move(2, 200 + PINCH_STEP / 2, 300), [["wheel", 1]], "a step apart");
-    assertEqual(pad.move(1, 100 + PINCH_STEP, 300), [["wheel", -1]], "together");
-    // Still a pinch after a vertical move: no scroll.
-    assertEqual(pad.move(2, 200 + PINCH_STEP / 2, 270), [], "no scroll");
-    pad.up(1, 100 + PINCH_STEP, 300);
-    assertEqual(pad.up(2, 200, 300), [], "no click");
-  },
-
-  "touch controls (#856): with the game's cursor the stick and Click, Right-click and Menu are the cursor's; in the level they are not": async () => {
-    const { createTouchControls } = await touchControls();
-    // The app's style sheet: what shows is its doing.
-    const path = location.pathname;
-    const sheet = document.createElement("link");
-    sheet.rel = "stylesheet";
-    sheet.href = `${path.slice(0, path.indexOf("/__test/") + 1)}style.css`;
-    await new Promise((resolve, reject) => {
-      sheet.onload = resolve;
-      sheet.onerror = () => reject(new Error("style.css did not load"));
-      document.head.append(sheet);
-    });
-    const sent = [];
-    let clicked = 0;
-    const touch = createTouchControls((m) => sent.push(m), { touch: true, fade: false, onClick: () => clicked++ });
-    document.body.append(touch.element);
-    const root = touch.element;
+  "touch controls (#856, #1328): with the game's cursor the stick and Click, Right-click and Menu are the cursor's; in the level they are not": async () => {
+    const touchState = () => volya.call("touch_controls_state");
+    const debugTouch = (args) => volya.call("debug_touch_state", args);
+    const centre = ([x, y, w, h]) => [x + w / 2, y + h / 2];
+    const button = (tc, name) => tc.buttons.find((b) => b.name === name);
+    const touch = (type, [x, y], id = 7) =>
+      pointer(type, x, y, {
+        pointerId: id,
+        pointerType: "touch",
+        isPrimary: id === 7 || id === 11,
+        button: type === "pointermove" ? -1 : 0,
+        buttons: type === "pointerup" ? 0 : 1,
+      });
+    const canvas = view();
+    const { clientWidth: w, clientHeight: h } = canvas;
     try {
-      const shows = (selector) => root.querySelector(selector).getClientRects().length > 0;
-      const tap = (el, type, at, id = 7) => {
-        const r = el.getBoundingClientRect();
-        const [x, y] = at ?? [(r.left + r.right) / 2, (r.top + r.bottom) / 2];
-        el.dispatchEvent(new PointerEvent(type, { clientX: x, clientY: y, pointerId: id, pointerType: "touch", isPrimary: true, button: 0, buttons: type === "pointerup" ? 0 : 1, bubbles: true, cancelable: true }));
-      };
-      touch.update({ level: false });
-      assert(root.hidden, "hidden without the cursor");
-      touch.setCursor({ shown: true, capture: true });
-      assertEqual(root.dataset.view, "cursor", "the cursor's controls");
-      for (const s of [".touch-move", ".touch-button.menu", ".touch-button.click", ".touch-button.right-click"]) assert(shows(s), `${s} shown`);
-      for (const s of [".touch-button.jump", ".touch-button.crouch", ".touch-button.inventory", ".touch-button.pda", ".touch-button.console", ".touch-look"]) assert(!shows(s), `${s} hidden`);
+      await sleep(300);
+      let tc = await debugTouch({ reset: true });
+      assertEqual(tc.view, "hidden", "hidden without the cursor");
+      tc = await debugTouch({ cursor_shown: true, touched: true });
+      await new Promise((r) => requestAnimationFrame(r));
+      assertEqual(tc.view, "cursor", "the cursor's controls");
+      assert(tc.move_area !== null && tc.look_area === null, "move half active, no look half");
+      assertEqual(tc.buttons.map((b) => b.name).sort(), ["click", "menu", "right_click"], "cursor buttons");
       // The stick: its reach, to the rim at most, and zero when let go.
-      // In the controls' own frame, turned with the canvas on upright
-      // phones (style.css).
-      const page = ([x, y]) => {
-        const b = root.getBoundingClientRect();
-        const turned = b.width < b.height !== root.clientWidth < root.clientHeight;
-        return turned ? [b.right - y, b.top + x] : [b.left + x, b.top + y];
-      };
-      const move = root.querySelector(".touch-move");
-      const origin = [100, root.clientHeight - 100];
-      const at = page(origin);
-      tap(move, "pointerdown", at);
-      tap(move, "pointermove", page([origin[0] + 28, origin[1]]));
-      tap(move, "pointermove", page([origin[0] + 400, origin[1]]));
-      tap(move, "pointerup", page([origin[0] + 400, origin[1]]));
-      assertEqual(sent.splice(0), [["cursor_stick", 0, 0], ["cursor_stick", 0.5, 0], ["cursor_stick", 1, 0], ["cursor_stick", 0, 0]], "the stick");
-      // Click: pressed and released, the page's click in its lift; Right-click; Menu is back.
-      tap(root.querySelector(".touch-button.click"), "pointerdown");
-      assertEqual(clicked, 0, "no click at the press");
-      tap(root.querySelector(".touch-button.click"), "pointerup");
-      assertEqual(clicked, 1, "the click in the lift");
-      tap(root.querySelector(".touch-button.right-click"), "pointerdown");
-      tap(root.querySelector(".touch-button.right-click"), "pointerup");
-      tap(root.querySelector(".touch-button.menu"), "pointerdown");
-      tap(root.querySelector(".touch-button.menu"), "pointerup");
+      const origin = [100, h - 100];
+      touch("pointerdown", origin);
+      assertNear((await touchState()).stick.knob, [0, 0], "stick at origin");
+      touch("pointermove", [origin[0] + 28, origin[1]]);
+      assertNear((await touchState()).stick.knob, [28, 0], "half reach");
+      touch("pointermove", [origin[0] + 400, origin[1]]);
+      assertNear((await touchState()).stick.knob, [56, 0], "clamped to rim");
+      touch("pointerup", [origin[0] + 400, origin[1]]);
+      assertNear((await touchState()).stick.knob, [0, 0], "stick at rest");
+      // Click, Right-click; Menu is back (Click focusing the save field's
+      // text entry in its lift: game-screens).
+      tc = await touchState();
+      const before = await state();
+      touch("pointerdown", centre(button(tc, "click").rect));
+      touch("pointerup", centre(button(tc, "click").rect));
+      touch("pointerdown", centre(button(tc, "right_click").rect));
+      touch("pointerup", centre(button(tc, "right_click").rect));
+      touch("pointerdown", centre(button(tc, "menu").rect));
+      touch("pointerup", centre(button(tc, "menu").rect));
       assertEqual(
-        sent.splice(0),
+        summary((await since(before)).actions).filter((a) => a !== "cursor"),
         [
-          ["cursor_button", "click", true],
-          ["cursor_button", "click", false],
-          ["cursor_button", "right_click", true],
-          ["cursor_button", "right_click", false],
-          ["cursor_button", "back", true],
-          ["cursor_button", "back", false],
+          "press mouse_left",
+          "release mouse_left",
+          "press mouse_right",
+          "release mouse_right",
+          "press escape",
+          "release escape",
         ],
         "the buttons",
       );
       // Held as the screen goes: released as it was pressed.
-      tap(root.querySelector(".touch-button.click"), "pointerdown");
-      tap(move, "pointerdown", at, 8);
-      touch.update({ level: true });
-      assertEqual(root.dataset.view, "level", "the level's controls");
-      assertEqual(sent.splice(0), [["cursor_button", "click", true], ["cursor_stick", 0, 0], ["cursor_stick", 0, 0], ["cursor_button", "click", false]], "let go");
-      // Two-thumb `pointermove` (#1291): `pointerdown` positions ring/target
-      // synchronously, while `pointermove` uses cached geometry (zero
-      // `getBoundingClientRect`), coalesces `translate3d` knob updates to
-      // `requestAnimationFrame`, and cancels pending `rAF` on `pointerup`.
-      const look = root.querySelector(".touch-look");
-      const knob = root.querySelector(".touch-knob");
-      const lockTarget = root.querySelector(".touch-lock");
-      const movePts = [0, 14, 28, 56].map((dx) => page([origin[0] + dx, origin[1]]));
-      const lookPts = [0, 20, 40].map((dx) => page([root.clientWidth - 140 + dx, origin[1]]));
-      tap(move, "pointerdown", movePts[0], 11);
-      assert(lockTarget.style.left !== "", "target placed synchronously on pointerdown");
-      assertEqual(knob.style.transform, "translate3d(0px, 0px, 0px)", "knob starts at origin");
+      await sleep(300);
+      const beforeLevel = await state();
+      touch("pointerdown", centre(button(tc, "click").rect), 7);
+      touch("pointerdown", origin, 8);
+      assertEqual((await state()).held, ["mouse_left"], "Click held");
+      tc = await debugTouch({ cursor_shown: false, level: true });
+      assertEqual(tc.view, "level", "the level's controls");
+      assertEqual((await state()).held, [], "Click let go");
+      assertEqual(summary((await since(beforeLevel)).actions), ["press mouse_left", "release mouse_left"], "let go");
+      touch("pointerup", origin, 7);
+      touch("pointerup", origin, 8);
+      // Two-thumb `pointermove` (#1291): cached canvas geometry (zero `getBoundingClientRect`).
+      const movePts = [0, 14, 28, 56].map((dx) => [origin[0] + dx, origin[1]]);
+      const lookPts = [0, 20, 40].map((dx) => [w - 140 + dx, origin[1]]);
+      touch("pointerdown", movePts[0], 11);
+      assert((await touchState()).stick.held, "stick held synchronously on pointerdown");
       let rectReads = 0;
-      const origGetRect = root.getBoundingClientRect.bind(root);
-      root.getBoundingClientRect = () => {
+      const origGetRect = canvas.getBoundingClientRect.bind(canvas);
+      canvas.getBoundingClientRect = () => {
         rectReads++;
         return origGetRect();
       };
       try {
-        tap(look, "pointerdown", lookPts[0], 12);
-        tap(move, "pointermove", movePts[1], 11);
-        tap(look, "pointermove", lookPts[1], 12);
-        tap(move, "pointermove", movePts[2], 11);
-        tap(look, "pointermove", lookPts[2], 12);
+        const dispatchRaw = (type, [cx, cy], id) =>
+          document.body.dispatchEvent(
+            new PointerEvent(type, {
+              clientX: cx,
+              clientY: cy,
+              pointerId: id,
+              pointerType: "touch",
+              isPrimary: id === 11,
+              button: type === "pointermove" ? -1 : 0,
+              buttons: type === "pointerup" ? 0 : 1,
+              bubbles: true,
+              cancelable: true,
+            }),
+          );
+        const moveClient = movePts.map(([x, y]) => {
+          const r = origGetRect();
+          const rot = r.width < r.height !== w < h;
+          return rot ? [r.right - y, r.top + x] : [r.left + x, r.top + y];
+        });
+        const lookClient = lookPts.map(([x, y]) => {
+          const r = origGetRect();
+          const rot = r.width < r.height !== w < h;
+          return rot ? [r.right - y, r.top + x] : [r.left + x, r.top + y];
+        });
+        dispatchRaw("pointerdown", lookClient[0], 12);
+        dispatchRaw("pointermove", moveClient[1], 11);
+        dispatchRaw("pointermove", lookClient[1], 12);
+        dispatchRaw("pointermove", moveClient[2], 11);
+        dispatchRaw("pointermove", lookClient[2], 12);
         assertEqual(rectReads, 0, "cached geometry during two-thumb pointermove");
-        assertEqual(knob.style.transform, "translate3d(0px, 0px, 0px)", "knob transform coalesced until rAF");
-        root.getBoundingClientRect = origGetRect;
-        await new Promise((r) => requestAnimationFrame(r));
-        assertEqual(knob.style.transform, "translate3d(28px, 0px, 0px)", "knob updated on rAF");
-        tap(move, "pointermove", movePts[3], 11);
-        tap(move, "pointerup", movePts[3], 11);
-        tap(look, "pointerup", lookPts[2], 12);
-        assertEqual(knob.style.transform, "", "knob reset immediately on pointerup");
-        await new Promise((r) => requestAnimationFrame(r));
-        assertEqual(knob.style.transform, "", "cancelled rAF does not overwrite restStick");
+        canvas.getBoundingClientRect = origGetRect;
+        assertNear((await touchState()).stick.knob, [28, 0], "knob at 28 px");
+        dispatchRaw("pointermove", moveClient[3], 11);
+        dispatchRaw("pointerup", moveClient[3], 11);
+        dispatchRaw("pointerup", lookClient[2], 12);
+        assertNear((await touchState()).stick.knob, [0, 0], "knob reset immediately on pointerup");
       } finally {
-        root.getBoundingClientRect = origGetRect;
-        sent.splice(0);
+        canvas.getBoundingClientRect = origGetRect;
       }
       // The PDA open over the level: the cursor's controls and PDA.
-      touch.update({ level: false, pda: true });
-      assertEqual(root.dataset.view, "cursor", "over the PDA");
-      assert(shows(".touch-button.pda") && shows(".touch-button.click"), "PDA and Click");
+      tc = await debugTouch({ level: false, pda: true, cursor_shown: true });
+      assertEqual(tc.view, "cursor", "over the PDA");
+      assertEqual(tc.buttons.map((b) => b.name).sort(), ["click", "menu", "pda", "right_click"], "PDA and Click");
       // The console open: none of them.
-      touch.update({ level: false });
-      touch.setCursor({ console: true });
-      assert(root.hidden, "hidden under the console");
-      touch.setCursor({ console: false });
-      assertEqual(root.dataset.view, "cursor", "back");
-      touch.setCursor({ capture: false });
-      assert(root.hidden, "hidden while the page's interface shows");
+      tc = await debugTouch({ pda: false, console_open: true, cursor_shown: true });
+      assertEqual(tc.view, "hidden", "hidden under the console");
+      tc = await debugTouch({ console_open: false });
+      assertEqual(tc.view, "cursor", "back");
     } finally {
-      root.remove();
-      sheet.remove();
+      await debugTouch({ reset: true, touched: matchMedia("(pointer: coarse)").matches });
     }
   },
 

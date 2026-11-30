@@ -11,36 +11,49 @@
 
 import { assert, assertEqual, skip } from "./harness.js";
 import {
-  button,
   centreOf,
   centreOfRow,
   clickAt,
   client,
   coarse,
+  cursorButton,
+  cursorControls,
   doorSound,
   enterLevel,
+  gpu,
   inGame,
   keptSetup,
   keptTeardown,
   key,
-  localRect,
   needsGame,
-  newGame,
   nextTouch,
   pointer,
   quitToTitle,
+  rectCentre,
   render,
   sleep,
   state,
   stickTo,
   tapClick,
-  cursorButton,
-  cursorControls,
-  toClient,
+  touchCanvas,
+  touchControlsState,
   turned,
   until,
   view,
 } from "./game.js";
+
+const tcButton = (tc, name) => tc.buttons.find((b) => b.name === name);
+
+async function untilTouch(test, what, ms = 5000) {
+  const deadline = performance.now() + ms;
+  let tc;
+  while (performance.now() < deadline) {
+    tc = await touchControlsState();
+    if (test(tc)) return tc;
+    await sleep(20);
+  }
+  throw new Error(`timed out waiting for ${what}; touch_controls_state ${JSON.stringify(tc).slice(0, 400)}`);
+}
 
 export const tests = {
   ...keptSetup({ level: true }),
@@ -185,13 +198,11 @@ export const tests = {
     assert(moved > 0.5, `moved ${moved.toFixed(2)} m`);
     assert(Math.abs(p.position[1] - start.position[1]) < 0.05, `height ${p.position[1] - start.position[1]}`);
     assert(!p.airborne, "still on the ground");
-    // The level's controls are live (the engine's message arrived), and with
-    // no touch in the level yet desktop Chrome shows no touch controls.
-    const touchControls = document.getElementById("touch-controls");
-    for (let i = 0; i < 100 && touchControls.dataset.live !== "true"; i++) await sleep(20);
-    assertEqual(touchControls.dataset.live, "true", "the level's controls are live");
-    // A touch device shows them from the start.
-    assertEqual(touchControls.hidden, !coarse(), "touch controls hidden until a touch, on desktop");
+    // The level's controls are live, and with no touch in the level yet
+    // desktop Chrome shows no touch controls; a touch device shows them from
+    // the start.
+    const tc = await untilTouch((tc) => tc.live, "the level's controls are live");
+    assertEqual(tc.view, coarse() ? "level" : "hidden", "touch controls hidden until a touch, on desktop");
     // The torch (docs/behavior/torch.md 12): off at the start; L switches
     // it on, its main light and glow with it, and off again.
     assert(s.level.torch && !s.level.torch.on && s.level.torch.attached, "the torch attached and off");
@@ -209,11 +220,7 @@ export const tests = {
     needsGame();
     if (coarse()) skip("desktop keyboard only: the touch screen's way has its own test");
     await until((s) => s.phase === "level" && !s.menu && !s.intro, "the level's controls");
-    const touchControls = document.getElementById("touch-controls");
-    const live = async (want) => {
-      for (let i = 0; i < 100 && (touchControls.dataset.live === "true") !== want; i++) await sleep(20);
-      assertEqual(touchControls.dataset.live === "true", want, `the level's controls live: ${want}`);
-    };
+    const live = (want) => untilTouch((tc) => tc.live === want, `the level's controls live: ${want}`);
     key("Backquote");
     await until((s) => s.console.open, "the console key to open the console");
     await live(false);
@@ -248,43 +255,34 @@ export const tests = {
   "touch: Console opens the console and focuses the device keyboard's input; typed characters, Backspace, Return, the key strip (held Up, Paste) and the keyboard's paste type; hidden, a tap on the console raises it; Esc closes; over the menu too": async () => {
     needsGame();
     await until((s) => s.phase === "level" && !s.menu && !s.intro, "the level's controls");
-    const controls = document.getElementById("touch-controls");
     const entry = document.getElementById("console-entry");
-    const strip = document.getElementById("console-keys");
-    const layer = document.getElementById("console-touch");
     // A touch anywhere shows the controls (a touch device).
     const t = { pointerType: "touch", isPrimary: true, button: 0, bubbles: true, cancelable: true };
     pointer("pointerdown", client(512, 100), { ...t, pointerId: 70, buttons: 1 });
     pointer("pointerup", client(512, 100), { ...t, pointerId: 70, buttons: 0 });
-    for (let i = 0; i < 100 && (controls.hidden || controls.dataset.live !== "true"); i++) await sleep(20);
+    let tc = await untilTouch((tc) => tc.live && tc.view === "level", "the touch controls in the level");
     // A touch's tap: its pointer events, then its touchend (as WebKit
     // orders them, believed).
-    const release = (el) => el.dispatchEvent(new Event("touchend", { bubbles: true, cancelable: true }));
-    const tap = (el, id, { end = true } = {}) => {
-      const r = el.getBoundingClientRect();
-      const at = { clientX: r.left + r.width / 2, clientY: r.top + r.height / 2 };
-      el.dispatchEvent(new PointerEvent("pointerdown", { ...t, ...at, pointerId: id, buttons: 1 }));
-      el.dispatchEvent(new PointerEvent("pointerup", { ...t, ...at, pointerId: id, buttons: 0 }));
-      if (end) release(el);
-    };
-    const shown = async (el, want, what) => {
-      for (let i = 0; i < 100 && el.hidden === want; i++) await sleep(20);
-      assertEqual(!el.hidden, want, what);
+    const release = () => document.body.dispatchEvent(new Event("touchend", { bubbles: true, cancelable: true }));
+    const tapRect = (rect, id, { end = true } = {}) => {
+      const at = rectCentre(rect);
+      touchCanvas("pointerdown", id, at, { isPrimary: true });
+      touchCanvas("pointerup", id, at, { isPrimary: true });
+      if (end) release();
     };
     // Console, right of Menu in the top row.
-    const button = controls.querySelector(".touch-button.console");
-    const [menu, own] = [localRect(controls.querySelector(".touch-button.menu"), controls), localRect(button, controls)];
-    assert(own.left > menu.right && Math.abs(own.top - menu.top) < 1, `Console right of Menu: ${JSON.stringify([menu, own])}`);
-    assertEqual(button.getAttribute("aria-label"), "Console", "its name");
+    const menu = tcButton(tc, "menu").rect;
+    const own = tcButton(tc, "console").rect;
+    assert(own[0] > menu[0] + menu[2] && Math.abs(own[1] - menu[1]) < 1, `Console right of Menu: ${JSON.stringify([menu, own])}`);
     // The input is focused in the tap's touchend, where iOS raises the
     // keyboard for a focus.
-    tap(button, 71, { end: false });
+    tapRect(own, 71, { end: false });
     assert(document.activeElement !== entry, "no focus before the touchend");
-    release(button);
+    release();
     assertEqual(document.activeElement, entry, "the input focused in the tap's touchend");
     await until((s) => s.console.open, "Console to open the console");
-    await shown(strip, true, "the key strip");
-    assertEqual([...strip.children].map((k) => k.textContent), ["Esc", "Tab", "↑", "↓", "PgUp", "PgDn", "Paste"], "the strip's keys");
+    tc = await untilTouch((tc) => tc.console_strip.shown, "the key strip");
+    assertEqual(tc.console_strip.keys.map((k) => k.label), ["Esc", "Tab", "↑", "↓", "PgUp", "PgDn", "Paste"], "the strip's keys");
     // Typed characters as the keys that type them (Cyrillic types nothing).
     const input = (inputType, data) => {
       entry.value = data ?? "";
@@ -299,21 +297,30 @@ export const tests = {
     await until((s) => s.console.line === "zz_q ~", "Backspace twice");
     press("Enter");
     let s = await until((s) => s.console.line === "" && s.console.log?.includes("zz_q"), "Return to execute the line");
-    // Up held on the strip: the history's newest entry.
-    const up = strip.querySelector('[data-key="up"]');
-    const r = up.getBoundingClientRect();
-    const at = { clientX: r.left + 5, clientY: r.top + 5 };
-    up.dispatchEvent(new PointerEvent("pointerdown", { ...t, ...at, pointerId: 72, buttons: 1 }));
-    assert(up.classList.contains("down"), "Up shown held");
+    // Up held on the strip (once any iOS keyboard slide has settled): the history's newest entry.
+    const stripKeyRect = async (name) => {
+      let prev = null;
+      for (let i = 0; i < 30; i++) {
+        const cur = (await touchControlsState()).console_strip.keys.find((k) => k.key === name)?.rect;
+        if (cur && prev && Math.hypot(cur[0] - prev[0], cur[1] - prev[1]) < 0.5) return cur;
+        prev = cur;
+        await sleep(25);
+      }
+      return prev;
+    };
+    const upAt = rectCentre(await stripKeyRect("up"));
+    touchCanvas("pointerdown", 72, upAt, { isPrimary: true });
+    assert((await touchControlsState()).console_strip.keys.find((k) => k.key === "up").down, "Up shown held");
     await until((s) => s.console.line === "zz_q ~", "Up to recall the line");
-    up.dispatchEvent(new PointerEvent("pointerup", { ...t, ...at, pointerId: 72, buttons: 0 }));
+    touchCanvas("pointerup", 72, upAt, { isPrimary: true });
+    release();
     // Paste reads the clipboard in its tap (stubbed: headless Chrome asks
     // no one) and replaces the line, as Insert; so does the keyboard's own
     // paste.
     const clipboard = Object.getOwnPropertyDescriptor(Navigator.prototype, "clipboard");
     Object.defineProperty(navigator, "clipboard", { value: { readText: async () => "Hud_Weapon" }, configurable: true });
     try {
-      tap(strip.querySelector('[data-key="insert"]'), 73);
+      tapRect(await stripKeyRect("insert"), 73);
       await until((s) => s.console.line === "hud_weapon", "Paste");
     } finally {
       delete navigator.clipboard;
@@ -325,89 +332,74 @@ export const tests = {
     // The keyboard hidden: the console stays open, the strip goes, a tap
     // on the console's area raises the keyboard again.
     entry.blur();
-    await shown(strip, false, "the strip with the keyboard hidden");
-    const area = layer.querySelector(".console-area");
-    await shown(area, true, "the console's area");
+    tc = await untilTouch((tc) => !tc.console_strip.shown && tc.console_area !== null, "the strip with the keyboard hidden");
     assert((await state()).console.open, "the console open with the keyboard hidden");
-    tap(area, 74);
+    tapRect(tc.console_area, 74);
     assertEqual(document.activeElement, entry, "a tap on the console raises the keyboard");
-    await shown(strip, true, "the strip again");
+    tc = await untilTouch((tc) => tc.console_strip.shown, "the strip again");
     // Esc closes the console and the keyboard; the controls come back.
-    tap(strip.querySelector('[data-key="escape"]'), 75);
+    tapRect(await stripKeyRect("escape"), 75);
     s = await until((s) => !s.console.open, "Esc to close the console");
     assert(!s.menu, "Esc closed the console only");
     for (let i = 0; i < 50 && document.activeElement === entry; i++) await sleep(20);
     assert(document.activeElement !== entry, "the keyboard closed");
-    await shown(strip, false, "the strip closed");
-    for (let i = 0; i < 100 && controls.dataset.live !== "true"; i++) await sleep(20);
+    await untilTouch((tc) => !tc.console_strip.shown && tc.live, "the strip closed");
     // Over the main menu: Console at the top left, opening the console
     // there; Esc closes it, the menu stays.
     key("Escape");
     await until((s) => inGame(s), "the in-game menu");
-    const overMenu = layer.querySelector(".touch-button.console");
-    await shown(overMenu, true, "Console over the menu");
-    const place = localRect(overMenu, layer);
-    assert(place.left < 100 && place.top < 100, `at the top left: ${JSON.stringify(place)}`);
-    tap(overMenu, 76);
+    tc = await untilTouch((tc) => Boolean(tcButton(tc, "console")), "Console over the menu");
+    const overMenu = tcButton(tc, "console").rect;
+    assert(overMenu[0] < 100 && overMenu[1] < 100, `at the top left: ${JSON.stringify(overMenu)}`);
+    tapRect(overMenu, 76);
     await until((s) => s.console.open, "Console to open the console over the menu");
-    await shown(overMenu, false, "Console hidden while the console is open");
-    tap(strip.querySelector('[data-key="escape"]'), 77);
+    tc = await untilTouch((tc) => !tcButton(tc, "console") && tc.console_strip.shown, "Console hidden while the console is open");
+    tapRect(await stripKeyRect("escape"), 77);
     s = await until((s) => !s.console.open, "Esc to close the console over the menu");
     assert(inGame(s), "the menu stays");
     key("Escape");
     await until((s) => s.phase === "level" && !s.menu, "back in the level");
-    await shown(overMenu, false, "no Console over the level");
+    await untilTouch((tc) => tc.live && tc.view === "level", "back in the level's controls");
     return "opened, typed, recalled, pasted, closed, over the menu too";
   },
 
   "touch: the controls are drawn from the game's textures": async () => {
     needsGame();
-    // Asked for once the level's controls were live (the `ui_images` op),
-    // drawn even while hidden.
-    const controls = document.getElementById("touch-controls");
-    for (let i = 0; i < 250 && controls.dataset.art !== "game"; i++) await sleep(20);
-    assertEqual(controls.dataset.art, "game", "the controls' art");
-    // The page's own art, cached for the session (the same module as the
-    // app's: the harness imports the app from the same base).
-    const base = location.pathname.slice(0, location.pathname.indexOf("/__test/") + 1);
-    const { gameArt } = await import(`${base}touch-art.js`);
-    const art = await gameArt(() => Promise.reject(new Error("the textures asked for twice")));
-    assertEqual(art.missing, [], "pictures the engine couldn't give");
-    // Every canvas holds a picture, in device pixels.
-    let bytes = 0;
-    for (const canvas of controls.querySelectorAll("canvas")) {
-      const g = canvas.getContext("2d");
-      const pixels = g.getImageData(0, 0, canvas.width, canvas.height).data;
-      let alpha = 0;
-      for (let i = 3; i < pixels.length; i += 4) alpha += pixels[i];
-      assert(alpha > 0, `an empty canvas: ${canvas.className} in ${canvas.parentElement.className}`);
-      bytes += canvas.width * canvas.height * 4;
+    const tc = await untilTouch((tc) => tc.art === "game" && tc.view === "level", "the controls' game art");
+    assertEqual(tc.art_missing, [], "pictures the engine couldn't give");
+    const [r, g, b] = tc.art_palette.teal;
+    assert(g > r + 60 && b > r + 60, `the posture icon is teal: ${tc.art_palette.teal}`);
+    assertEqual(tc.art_palette.grey.length, 3, `the HUD grey: ${tc.art_palette.grey}`);
+    if (gpu.state !== "ready") return "art loaded (no GPU capture)";
+    const plain = await volya.call("debug_capture", { width: 640, height: 360, overlay: false });
+    const withOverlay = await volya.call("debug_capture", { width: 640, height: 360, overlay: true });
+    let diff = 0;
+    for (let i = 0; i < plain.rgba.length; i += 4) {
+      if (
+        Math.abs(plain.rgba[i] - withOverlay.rgba[i]) +
+          Math.abs(plain.rgba[i + 1] - withOverlay.rgba[i + 1]) +
+          Math.abs(plain.rgba[i + 2] - withOverlay.rgba[i + 2]) >
+        12
+      ) {
+        diff++;
+      }
     }
-    // The op itself: a posture icon's silhouette is teal and closed, the
-    // crosshair's colour is read.
-    const answer = await volya.call("ui_images", { images: [{ id: "ui_hud_soldier_crouch", silhouette: true }, { id: "no such id" }] });
-    const [icon, missing] = answer.images;
-    assertEqual([icon.width, icon.height], [65, 75], "the crouch icon's size");
-    const [r, g, b] = icon.mean;
-    assert(g > r + 60 && b > r + 60, `the crouch icon is teal: ${icon.mean}`);
-    assert(missing.error, "an unknown id answers an error");
-    assert(answer.cross_color?.length === 4, `the crosshair's colour: ${answer.cross_color}`);
-    const sources = ["frame", "crouch", "creep", "sprint", "segments", "spot", "torchIcon", "pda"].reduce((n, k) => n + art[k].width * art[k].height * 4, 0);
-    return `decoded in ${art.ms.toFixed(1)} ms (engine), ${art.totalMs.toFixed(1)} ms with the page's part; sources ${(sources / 1024).toFixed(0)} KiB, canvases ${(bytes / 1024).toFixed(0)} KiB at ${devicePixelRatio}x`;
+    assert(diff > 200, `canvas overlay pixels drawn (${diff})`);
+    return `${diff} overlay pixels drawn on 640×360 capture`;
   },
 
-  "zoom: in the level the engine's layers take every touch, pinches are cancelled on the controls, the page is at scale 1": async () => {
+  "zoom: in the level the engine's canvas takes every touch, pinches are cancelled, the page is at scale 1": async () => {
     needsGame();
     const root = document.documentElement;
-    const controls = document.getElementById("touch-controls");
+    const canvas = view();
     assert(root.hasAttribute("data-engine-input"), "the engine doesn't own the screen");
-    for (const el of [root, document.getElementById("view"), controls]) {
+    for (const el of [root, document.body, canvas]) {
       assertEqual(getComputedStyle(el).touchAction, "none", `touch-action of ${el.id || el.tagName.toLowerCase()}`);
     }
-    // The guard cancels pinches on the controls' layer too (zoom.js).
+    // The guard cancels pinches on the canvas too (zoom.js).
     for (const type of ["gesturestart", "gesturechange", "gestureend"]) {
       const event = new Event(type, { bubbles: true, cancelable: true });
-      controls.dispatchEvent(event);
+      canvas.dispatchEvent(event);
       assert(event.defaultPrevented, `${type} not cancelled`);
     }
     assertEqual(visualViewport.scale, 1, "visualViewport.scale");
@@ -415,7 +407,6 @@ export const tests = {
 
   "the inventory: I opens it over the running level (a held W walks on, Control crouches under it), the outfit dragged to the backpack, bread eaten, the touch button opens it, the touch controls' stick and Click select, Right-click opens the menu, Click held drags, Escape and the exit button close it": async () => {
     needsGame();
-    const controls = document.getElementById("touch-controls");
     const centreOf4 = ([x, y, w, h], within) => {
       // Within the list (the outfit's cell item is wider than it).
       const [lx, ly, lw, lh] = within ?? [x, y, w, h];
@@ -423,10 +414,7 @@ export const tests = {
     };
     const items = (s) => s.level.character.items;
     const item = (s, section) => items(s).find((i) => i.section === section);
-    const live = async (on) => {
-      for (let i = 0; i < 100 && controls.dataset.live !== String(on); i++) await sleep(20);
-      assertEqual(controls.dataset.live, String(on), "the level's controls live");
-    };
+    const live = (on) => untilTouch((tc) => tc.live === on, "the level's controls live");
     // The key bound to `inventory` (I, docs/behavior/inventory-screen.md
     // 1.1) opens it; the game runs on behind it.
     let s = await state();
@@ -552,30 +540,20 @@ export const tests = {
     assert(!s.menu, "Escape opened the menu");
     await live(true);
     // On a touch device, the HUD button at the top right opens it; the
-    // touch controls go away while it shows.
+    // level's touch controls switch to the cursor's while it shows.
     const tap = { pointerType: "touch", pointerId: 60, isPrimary: true, button: 0 };
     pointer("pointerdown", client(512, 100), { ...tap, buttons: 1 });
     pointer("pointerup", client(512, 100), { ...tap, buttons: 0 });
-    for (let i = 0; i < 50 && controls.hidden; i++) await sleep(20);
-    assert(!controls.hidden, "the touch controls show");
-    const button = controls.querySelector(".touch-button.inventory");
-    // In the game's picture, turned with it on upright phones.
-    const local = localRect(button, controls);
-    const look = localRect(controls.querySelector(".touch-look"), controls);
-    assert(local.left > look.left && local.top < 100, `at the top right: ${JSON.stringify(local)}`);
-    const r = button.getBoundingClientRect();
-    const centre = [(r.left + r.right) / 2, (r.top + r.bottom) / 2];
-    for (const type of ["pointerdown", "pointerup"]) {
-      button.dispatchEvent(
-        new PointerEvent(type, { clientX: centre[0], clientY: centre[1], pointerId: 61, pointerType: "touch", isPrimary: true, button: 0, buttons: type === "pointerdown" ? 1 : 0, bubbles: true, cancelable: true }),
-      );
-    }
+    const tc = await untilTouch((tc) => tc.view === "level", "the touch controls show");
+    const inv = tcButton(tc, "inventory").rect;
+    assert(inv[0] > tc.look_area[0] && inv[1] < 100, `at the top right: ${JSON.stringify(inv)}`);
+    touchCanvas("pointerdown", 61, rectCentre(inv), { isPrimary: true });
+    touchCanvas("pointerup", 61, rectCentre(inv), { isPrimary: true });
     s = await until((s) => s.inventory, "the touch button to open the screen");
     // The cursor's controls show over it (#856): the stick, Menu, Click
     // and Right-click.
-    await cursorControls();
-    const shown = (name) => controls.querySelector(`.touch-button.${name}`).getClientRects().length > 0;
-    assert(["menu", "click", "right-click"].every(shown) && !["jump", "crouch", "inventory"].some(shown), "the cursor's buttons");
+    const cur = await cursorControls();
+    assertEqual(cur.buttons.map((b) => b.name).sort(), ["click", "menu", "right_click"], "the cursor's buttons");
     // The stick moves the cursor onto the outfit in the backpack, Click
     // selects it, Right-click opens its menu, whose first row («одеть
     // костюм») Click chooses.
@@ -620,11 +598,7 @@ export const tests = {
 
   "the PDA: P opens it on the tasks tab, M switches to the map and closes it, a click on a caption switches tabs, Escape closes it without the menu; on touch the PDA button opens it, the stick and Click switch tabs, and the PDA button over it closes it": async () => {
     needsGame();
-    const controls = document.getElementById("touch-controls");
-    const live = async (on) => {
-      for (let i = 0; i < 100 && controls.dataset.live !== String(on); i++) await sleep(20);
-      assertEqual(controls.dataset.live, String(on), "the level's controls live");
-    };
+    const live = (on) => untilTouch((tc) => tc.live === on, "the level's controls live");
     // The keys bound to `active_jobs` (P) and `map` (M)
     // (docs/behavior/pda-window.md 4.1).
     key("KeyP");
@@ -654,42 +628,33 @@ export const tests = {
     const tap = { pointerType: "touch", pointerId: 65, isPrimary: true, button: 0 };
     pointer("pointerdown", client(512, 100), { ...tap, buttons: 1 });
     pointer("pointerup", client(512, 100), { ...tap, buttons: 0 });
-    for (let i = 0; i < 50 && controls.hidden; i++) await sleep(20);
-    assert(!controls.hidden, "the touch controls show");
-    const pda = controls.querySelector(".touch-button.pda");
-    const inventory = localRect(controls.querySelector(".touch-button.inventory"), controls);
-    const local = localRect(pda, controls);
-    assert(local.right < inventory.left && local.top < 100, `left of Inventory at the top: ${JSON.stringify(local)}`);
-    const press = () => {
-      const r = pda.getBoundingClientRect();
-      for (const type of ["pointerdown", "pointerup"]) {
-        pda.dispatchEvent(
-          new PointerEvent(type, { clientX: (r.left + r.right) / 2, clientY: (r.top + r.bottom) / 2, pointerId: 66, pointerType: "touch", isPrimary: true, button: 0, buttons: type === "pointerdown" ? 1 : 0, bubbles: true, cancelable: true }),
-        );
-      }
+    let tc = await untilTouch((tc) => tc.view === "level", "the touch controls show");
+    const inventory = tcButton(tc, "inventory").rect;
+    const pdaRect = tcButton(tc, "pda").rect;
+    assert(pdaRect[0] + pdaRect[2] < inventory[0] && pdaRect[1] < 100, `left of Inventory at the top: ${JSON.stringify(pdaRect)}`);
+    const pressPda = async () => {
+      const at = rectCentre(tcButton(await touchControlsState(), "pda").rect);
+      touchCanvas("pointerdown", 66, at, { isPrimary: true });
+      touchCanvas("pointerup", 66, at, { isPrimary: true });
     };
-    press();
+    await pressPda();
     s = await until((s) => s.pda, "the PDA button to open it");
     assertEqual(s.pda.tab, 0, "the tasks tab, as P");
-    for (let i = 0; i < 50 && !controls.classList.contains("pda-open"); i++) await sleep(20);
-    assert(!controls.hidden && controls.classList.contains("pda-open"), "the PDA button over the window");
+    tc = await untilTouch((tc) => tc.pda_open && tc.view === "cursor", "the PDA button over the window");
     // With the cursor's controls (#856).
-    const shown = [...controls.querySelectorAll(".touch-button")].filter((b) => b.getClientRects().length > 0).map((b) => b.dataset.button);
-    assertEqual(shown.sort(), ["click", "menu", "pda", "right_click"], "the PDA button and the cursor's");
+    assertEqual(tc.buttons.map((b) => b.name).sort(), ["click", "menu", "pda", "right_click"], "the PDA button and the cursor's");
     // The stick onto the contacts' caption, Click switches to it.
     await stickTo(centreOf({ rect: s.pda.tabs[3].rect }));
     await tapClick();
     s = await until((s) => s.pda?.tab === 3, "Click to switch to the contacts");
-    press();
+    await pressPda();
     s = await until((s) => s.phase === "level" && !s.pda, "the PDA button to close it");
-    await live(true);
-    assert(!controls.classList.contains("pda-open"), "the level's controls again");
+    tc = await untilTouch((tc) => tc.live && !tc.pda_open, "the level's controls again");
     return "";
   },
 
-  "the PDA map: M opens it, flying to the player's marks; the wheel forward zooms out; on touch two fingers pinched apart zoom in": async () => {
+  "the PDA map: M opens it, flying to the player's marks; the wheel forward zooms out; on touch the stick and Click on zoom in zoom back in": async () => {
     needsGame();
-    const controls = document.getElementById("touch-controls");
     key("KeyM");
     let s = await until((s) => s.pda?.tab === 1 && s.pda.map?.shown, "M to open the map");
     // docs/behavior/pda-map.md 3: the first showing flies to the player.
@@ -698,102 +663,80 @@ export const tests = {
     assert(Math.abs(map.scale - 6) < 1e-3, `at the largest zoom: ${map.scale}`);
     assertEqual(map.marks.length, 2, "the player's two marks");
     // The mouse: the wheel forward (up) zooms out by 2/3 (5.5).
-    for (let i = 0; i < 100 && controls.dataset.live !== "false"; i++) await sleep(20);
+    await untilTouch((tc) => !tc.live, "level controls off");
     await sleep(300);
     pointer("pointermove", client(480, 334));
     await sleep(100);
     view().dispatchEvent(new WheelEvent("wheel", { deltaY: -1, deltaMode: 1, bubbles: true, cancelable: true }));
     s = await until((s) => Math.abs(s.pda.map.zoom - 4) < 1e-3, "the wheel forward to zoom out");
-    // Touch (our design, #743): two fingers pinched apart are wheel down.
-    const ids = [nextTouch(), nextTouch()];
-    const t = (i) => ({ pointerType: "touch", pointerId: ids[i], isPrimary: i === 0 });
-    const at = (i, f) => client(480 + (i ? 1 : -1) * (40 + 80 * f), 334);
-    [0, 1].forEach((i) => pointer("pointerdown", at(i, 0), { ...t(i), button: 0, buttons: 1 }));
-    for (let n = 1; n <= 10; n++) {
-      await sleep(25);
-      [0, 1].forEach((i) => pointer("pointermove", at(i, n / 10), { ...t(i), buttons: 1 }));
-    }
-    [0, 1].forEach((i) => pointer("pointerup", at(i, 1), { ...t(i), button: 0, buttons: 0 }));
-    s = await until((s) => s.pda.map.zoom > 5.9, "two fingers pinched apart to zoom in");
+    // Touch: the stick and Click select the map toolbar's `zoom_in_btn` (`tools[2]`), then Click on the map zooms in (pda-map.md 5.4).
+    await stickTo(centreOf({ rect: s.pda.map.tools[2] }));
+    await tapClick();
+    s = await until((s) => s.pda.map.tool === 2, "zoom_in_btn to toggle on");
+    await stickTo(centreOf({ rect: s.pda.map.main }));
+    await tapClick();
+    s = await until((s) => s.pda.map.zoom > 5.9, "Click with zoom_in_btn to zoom in");
     key("Escape");
     s = await until((s) => s.phase === "level" && !s.pda, "Escape to close it");
-    for (let i = 0; i < 100 && controls.dataset.live !== "true"; i++) await sleep(20);
+    await untilTouch((tc) => tc.live, "level controls back");
     return "";
   },
 
   "touch: Torch and Night vision give the torch's commands as L and N do; Night vision shows only with an outfit that has it": async () => {
     needsGame();
-    const controls = document.getElementById("touch-controls");
     // A touch anywhere shows the controls (a touch device).
     const tap = { pointerType: "touch", pointerId: 70, isPrimary: true, button: 0 };
     pointer("pointerdown", client(512, 100), { ...tap, buttons: 1 });
     pointer("pointerup", client(512, 100), { ...tap, buttons: 0 });
-    for (let i = 0; i < 50 && controls.hidden; i++) await sleep(20);
-    assert(!controls.hidden, "the touch controls show");
-    const torch = controls.querySelector(".touch-button.torch");
-    const night = controls.querySelector(".touch-button.night-vision");
-    const press = (el) => {
-      const r = el.getBoundingClientRect();
-      for (const type of ["pointerdown", "pointerup"]) {
-        el.dispatchEvent(
-          new PointerEvent(type, {
-            clientX: (r.left + r.right) / 2,
-            clientY: (r.top + r.bottom) / 2,
-            pointerId: 71,
-            pointerType: "touch",
-            isPrimary: true,
-            button: 0,
-            buttons: type === "pointerdown" ? 1 : 0,
-            bubbles: true,
-            cancelable: true,
-          }),
-        );
-      }
+    await untilTouch((tc) => tc.view === "level", "the touch controls show");
+    const press = async (name) => {
+      const b = tcButton(await touchControlsState(), name);
+      assert(b, `no ${name} button`);
+      const at = rectCentre(b.rect);
+      touchCanvas("pointerdown", 71, at, { isPrimary: true });
+      touchCanvas("pointerup", 71, at, { isPrimary: true });
     };
-    const shown = async (el, pressed, what) => {
-      for (let i = 0; i < 50 && (el.hidden || el.getAttribute("aria-pressed") !== String(pressed)); i++) await sleep(20);
-      assert(!el.hidden, `${what} shown`);
-      assertEqual(el.getAttribute("aria-pressed"), String(pressed), `${what} shown ${pressed ? "on" : "off"}`);
-    };
+    const shown = (name, pressed, what) =>
+      untilTouch((tc) => {
+        const b = tcButton(tc, name);
+        return Boolean(b) && b.pressed === pressed;
+      }, `${what} shown ${pressed ? "on" : "off"}`);
     // The torch attached and off: Torch shows, off; no outfit with night
     // vision is worn, so Night vision is hidden.
     let s = await state();
     assert(s.level.torch.attached && !s.level.torch.on, "the torch attached and off");
-    await shown(torch, false, "Torch");
-    assert(night.hidden, "Night vision hidden without an outfit that has it");
+    const tc0 = await shown("torch", false, "Torch");
+    assert(!tcButton(tc0, "night_vision"), "Night vision hidden without an outfit that has it");
     const active = s.level.lights.active;
-    press(torch);
+    await press("torch");
     s = await until((s) => s.level.torch.on, "Torch to switch the torch on");
     assert(s.level.torch.main_active && s.level.torch.glow_on, "its main light and glow");
     assertEqual(s.level.lights.active, active + 1, "one more active light record");
-    await shown(torch, true, "Torch");
-    press(torch);
+    await shown("torch", true, "Torch");
+    await press("torch");
     await until((s) => !s.level.torch.on && s.level.lights.active === active, "Torch to switch it off");
-    await shown(torch, false, "Torch");
+    await shown("torch", false, "Torch");
     // An outfit with night vision worn: Night vision shows and switches its
     // effect on and off (torch.md 15.2).
     const outfit = await volya.call("debug_nightvision_outfit", { wear: true });
-    await shown(night, false, "Night vision");
-    press(night);
+    await shown("night_vision", false, "Night vision");
+    await press("night_vision");
     s = await until((s) => s.level.torch.night_vision_effect, "Night vision to start the effect");
     assert(s.level.torch.night_vision_requested, "requested");
-    await shown(night, true, "Night vision");
-    press(night);
+    await shown("night_vision", true, "Night vision");
+    await press("night_vision");
     s = await until((s) => !s.level.torch.night_vision_effect, "Night vision to stop it");
     assert(!s.level.torch.night_vision_requested && !s.level.torch.on, "not requested, the torch still off");
-    await shown(night, false, "Night vision");
+    await shown("night_vision", false, "Night vision");
     // The outfit gone: hidden again.
     await volya.call("debug_nightvision_outfit", { wear: false });
-    for (let i = 0; i < 50 && !night.hidden; i++) await sleep(20);
-    assert(night.hidden, "Night vision hidden once the outfit is gone");
+    await untilTouch((tc) => !tcButton(tc, "night_vision"), "Night vision hidden once the outfit is gone");
     return `outfit ${outfit}`;
   },
 
   "touch: a slow look drag across the look half turns about 180°, quicker drags up to twice as far (the look curve, #747)": async () => {
     needsGame();
     await until((s) => s.phase === "level" && !s.menu && !s.intro, "the level's controls");
-    const controls = document.getElementById("touch-controls");
-    assert(controls, "no touch controls");
     if (coarse() && innerHeight > innerWidth) {
       assert(turned(view()), "the game turned");
       assert(render[0] > render[1], `drawn landscape: ${render}`);
@@ -801,30 +744,12 @@ export const tests = {
     const tap = { pointerType: "touch", pointerId: 30, isPrimary: true, button: 0 };
     pointer("pointerdown", client(512, 100), { ...tap, buttons: 1 });
     pointer("pointerup", client(512, 100), { ...tap, buttons: 0 });
-    for (let i = 0; i < 50 && controls.hidden; i++) await sleep(20);
-    assert(!controls.hidden, "the touch controls show");
-    const look = controls.querySelector(".touch-look");
-    const r = localRect(look, controls);
-    const [lx, ly] = [(r.left + r.right) / 2, (r.top + r.bottom) / 2];
+    const tc = await untilTouch((tc) => tc.view === "level" && tc.look_area !== null, "the touch controls show");
+    const [lx, ly] = rectCentre(tc.look_area);
     // The screen's width in the game's own (landscape) layout: the phone's
     // long side, upright (turned) or not.
-    const width = controls.clientWidth;
-    const touchOn = (type, at) => {
-      const [x, y] = toClient(controls, at);
-      look.dispatchEvent(
-        new PointerEvent(type, {
-          clientX: x,
-          clientY: y,
-          pointerId: 81,
-          pointerType: "touch",
-          isPrimary: true,
-          button: type === "pointermove" ? -1 : 0,
-          buttons: type === "pointerup" ? 0 : 1,
-          bubbles: true,
-          cancelable: true,
-        }),
-      );
-    };
+    const width = view().clientWidth;
+    const touchOn = (type, at) => touchCanvas(type, 81, at, { isPrimary: true });
     const settled = async () => {
       let last = (await state()).level.yaw;
       for (let i = 0; i < 100; i++) {
@@ -854,7 +779,7 @@ export const tests = {
       return { turned, speed: length / took };
     };
     // The look area: the right half.
-    const half = r.right - r.left;
+    const half = tc.look_area[2];
     const runs = {};
     for (const [what, length, speed] of [
       ["slow", width, 250],
@@ -885,58 +810,32 @@ export const tests = {
 
   "touch: the stick walks and its sprint lock sprints, drags look (from Jump too), Crouch and its swipe down, Menu opens the menu, where the stick and Click return to the game, and Menu does": async () => {
     needsGame();
-    const controls = document.getElementById("touch-controls");
-    assert(controls, "no touch controls");
     // A touch anywhere shows them (a touch device).
     const tap = { pointerType: "touch", pointerId: 30, isPrimary: true, button: 0 };
     pointer("pointerdown", client(512, 100), { ...tap, buttons: 1 });
     pointer("pointerup", client(512, 100), { ...tap, buttons: 0 });
-    for (let i = 0; i < 50 && controls.hidden; i++) await sleep(20);
-    assert(!controls.hidden, "the touch controls show");
-    // Points in the controls' own layout (the game's picture, turned with
-    // it on upright phones), given to the page in its coordinates.
-    const centre = (el) => {
-      const r = localRect(el, controls);
-      return [(r.left + r.right) / 2, (r.top + r.bottom) / 2];
-    };
-    const touchOn = (el, type, id, at) => {
-      const [x, y] = toClient(controls, at);
-      return el.dispatchEvent(
-        new PointerEvent(type, {
-          clientX: x,
-          clientY: y,
-          pointerId: id,
-          pointerType: "touch",
-          isPrimary: id === 31,
-          button: type === "pointermove" ? -1 : 0,
-          buttons: type === "pointerup" ? 0 : 1,
-          bubbles: true,
-          cancelable: true,
-        }),
-      );
-    };
+    let tc = await untilTouch((tc) => tc.view === "level", "the touch controls show");
+    const touchOn = (type, id, at) => touchCanvas(type, id, at, { isPrimary: id === 31 });
     const start = (await state()).level;
     // The stick pulled fully down runs back the way the inventory test's
     // walk came (clear for its whole run), held until the player has gone
     // half a metre from where this test started, however long the frames
     // take; a second finger then drags right to look.
-    const move = controls.querySelector(".touch-move");
-    const look = controls.querySelector(".touch-look");
-    const [mx, my] = centre(move);
+    const [mx, my] = rectCentre(tc.move_area);
     const from = (s) => Math.hypot(s.level.player.position[0] - start.player.position[0], s.level.player.position[2] - start.player.position[2]);
-    touchOn(move, "pointerdown", 31, [mx, my]);
-    touchOn(move, "pointermove", 31, [mx, my + 80]);
+    touchOn("pointerdown", 31, [mx, my]);
+    touchOn("pointermove", 31, [mx, my + 80]);
     let s = await until((s) => s.level.player.moving && s.level.player.running, "the stick to run");
     s = await until((s) => from(s) > 0.5, "the stick to run half a metre", 4000);
-    touchOn(move, "pointerup", 31, [mx, my + 80]);
+    touchOn("pointerup", 31, [mx, my + 80]);
     s = await until((s) => !s.level.player.moving, "the player to stop");
     const p = s.level.player;
     const moved = from(s);
     assert(moved > 0.5, `moved ${moved.toFixed(2)} m: ${JSON.stringify(p)}`);
-    const [lx, ly] = centre(look);
-    touchOn(look, "pointerdown", 32, [lx, ly]);
-    touchOn(look, "pointermove", 32, [lx + 100, ly + 20]);
-    touchOn(look, "pointerup", 32, [lx + 100, ly + 20]);
+    const [lx, ly] = rectCentre(tc.look_area);
+    touchOn("pointerdown", 32, [lx, ly]);
+    touchOn("pointermove", 32, [lx + 100, ly + 20]);
+    touchOn("pointerup", 32, [lx + 100, ly + 20]);
     // 100 px at mouse_sens 0.12: 0.24 rad right or more (the look curve),
     // a little down.
     s = await until((s) => s.level.yaw > start.yaw + 0.2, "the drag to turn right");
@@ -945,64 +844,60 @@ export const tests = {
     // The sprint lock: the stick pushed forward past its rim (1.5 radii)
     // sprints; let go on the lock target (2.1 radii up) it keeps sprinting
     // with nobody on it; a touch on the stick ends it.
-    const ring = controls.querySelector(".touch-stick");
-    touchOn(move, "pointerdown", 36, [mx, my]);
-    touchOn(move, "pointermove", 36, [mx, my - 84]);
+    touchOn("pointerdown", 36, [mx, my]);
+    touchOn("pointermove", 36, [mx, my - 84]);
     await until((s) => s.level.player.sprint_requested, "past the rim to request the sprint");
-    assert(ring.classList.contains("past"), "the lock target shown past the rim");
-    touchOn(move, "pointermove", 36, [mx, my - 118]);
-    touchOn(move, "pointerup", 36, [mx, my - 118]);
+    assert((await touchControlsState()).stick?.past, "the lock target shown past the rim");
+    touchOn("pointermove", 36, [mx, my - 118]);
+    touchOn("pointerup", 36, [mx, my - 118]);
     s = await until((s) => s.level.player.sprint_locked && s.level.player.sprint, "the lock to sprint hands-free");
     const sprintAt = s.level.player.position;
     await sleep(150);
     s = await state();
     assert(s.level.player.sprint_locked, `the lock held: ${JSON.stringify(s.level.player)}`);
-    for (let i = 0; i < 50 && !ring.classList.contains("locked"); i++) await sleep(20);
-    assert(ring.classList.contains("locked"), "the stick shown locked");
-    touchOn(move, "pointerdown", 37, [mx, my]);
-    touchOn(move, "pointerup", 37, [mx, my]);
+    await untilTouch((tc) => Boolean(tc.stick?.locked), "the stick shown locked");
+    touchOn("pointerdown", 37, [mx, my]);
+    touchOn("pointerup", 37, [mx, my]);
     s = await until((s) => !s.level.player.sprint_locked && !s.level.player.sprint_requested, "a touch to end the lock");
     s = await until((s) => !s.level.player.moving, "the player to stop after the lock");
     const sprinted = Math.hypot(s.level.player.position[0] - sprintAt[0], s.level.player.position[2] - sprintAt[2]);
-    for (let i = 0; i < 50 && ring.classList.contains("locked"); i++) await sleep(20);
-    assert(!ring.classList.contains("locked"), "the stick shown unlocked");
+    await untilTouch((tc) => !tc.stick?.locked, "the stick shown unlocked");
     // Thumbs landing high: the target is drawn closer (1.95 radii, its
     // drop area just below the safe area's top edge), or at the very top
     // turned aside; either way on the screen, and the engine locks where
     // it is drawn.
-    const top = localRect(controls.querySelector(".touch-button.menu"), controls).top;
-    const lockTarget = controls.querySelector(".touch-lock");
+    const top = tcButton(tc, "menu").rect[1];
     let id = 50;
     for (const [y, what] of [
       [top + 142, "closer"],
       [top + 4, "aside"],
     ]) {
-      touchOn(move, "pointerdown", ++id, [mx, y]);
-      const r = localRect(lockTarget, controls);
-      assert(r.top >= top - 1 && r.left >= 0, `the ${what} lock target on the screen: ${JSON.stringify(r)}`);
-      const [tx, ty] = [(r.left + r.right) / 2, (r.top + r.bottom) / 2];
+      touchOn("pointerdown", ++id, [mx, y]);
+      const targetRect = (await touchControlsState()).stick.target_rect;
+      assert(targetRect[1] >= top - 1 && targetRect[0] >= 0, `the ${what} lock target on the screen: ${JSON.stringify(targetRect)}`);
+      const [tx, ty] = rectCentre(targetRect);
       const d = Math.hypot(tx - mx, ty - y);
-      touchOn(move, "pointermove", id, [mx + ((tx - mx) / d) * 84, y + ((ty - y) / d) * 84]);
+      touchOn("pointermove", id, [mx + ((tx - mx) / d) * 84, y + ((ty - y) / d) * 84]);
       await until((s) => s.level.player.sprint_requested, `past the rim toward the ${what} target`);
-      touchOn(move, "pointermove", id, [tx, ty]);
-      touchOn(move, "pointerup", id, [tx, ty]);
+      touchOn("pointermove", id, [tx, ty]);
+      touchOn("pointerup", id, [tx, ty]);
       await until((s) => s.level.player.sprint_locked && s.level.player.sprint, `the ${what} target to lock`);
-      touchOn(move, "pointerdown", ++id, [mx, my]);
-      touchOn(move, "pointerup", id, [mx, my]);
+      touchOn("pointerdown", ++id, [mx, my]);
+      touchOn("pointerup", id, [mx, my]);
       await until((s) => !s.level.player.sprint_locked && !s.level.player.moving, "a touch to end the lock and stop");
     }
     // A cancelled touch on the target neither locks nor keeps sprinting.
-    touchOn(move, "pointerdown", ++id, [mx, my]);
-    touchOn(move, "pointermove", id, [mx, my - 84]);
+    touchOn("pointerdown", ++id, [mx, my]);
+    touchOn("pointermove", id, [mx, my - 84]);
     await until((s) => s.level.player.sprint_requested, "past the rim to request the sprint again");
-    touchOn(move, "pointermove", id, [mx, my - 118]);
-    touchOn(move, "pointercancel", id, [mx, my - 118]);
+    touchOn("pointermove", id, [mx, my - 118]);
+    touchOn("pointercancel", id, [mx, my - 118]);
     s = await until((s) => !s.level.player.sprint_requested && !s.level.player.moving, "the cancel to end the sprint");
-    assert(!s.level.player.sprint_locked && !ring.classList.contains("locked"), "a cancelled touch locked");
+    assert(!s.level.player.sprint_locked && !(await touchControlsState()).stick?.locked, "a cancelled touch locked");
 
     // A drag begun on Jump jumps and turns too.
-    const jump = controls.querySelector(".touch-button.jump");
-    const [jx, jy] = centre(jump);
+    tc = await touchControlsState();
+    const [jx, jy] = rectCentre(tcButton(tc, "jump").rect);
     // A jump needs the player standing on the ground, not landing: wait for
     // that, then press; a press the movement layer didn't take (a frame
     // still landing, a take-off refused on a steep contact where the
@@ -1013,9 +908,9 @@ export const tests = {
     let jumped = false;
     const seen = [];
     for (let attempt = 0, id = 380; attempt < 3 && !jumped; attempt++, id++) {
-      touchOn(jump, "pointerdown", id, [jx, jy]);
-      touchOn(jump, "pointermove", id, [jx - 20, jy]);
-      touchOn(jump, "pointermove", id, [jx - 100, jy]);
+      touchOn("pointerdown", id, [jx, jy]);
+      touchOn("pointermove", id, [jx - 20, jy]);
+      touchOn("pointermove", id, [jx - 100, jy]);
       // What the attempt saw: the jump flag (a take-off refused still
       // sets it), the button held, the latest actions.
       const look = { jump: false };
@@ -1034,64 +929,62 @@ export const tests = {
       look.held = i.held.includes("touch_jump");
       look.recent = i.recent.slice(-4).map((a) => `${a.action} ${a.control ?? ""}`);
       seen.push(look);
-      touchOn(jump, "pointerup", id, [jx - 100, jy]);
+      touchOn("pointerup", id, [jx - 100, jy]);
     }
     if (!jumped) {
       const { held } = await volya.call("input_state");
       const s = await state();
       const p = s.level.player;
-      assert(false, `Jump to jump: held ${held}; ${JSON.stringify({ airborne: p.airborne, landing: p.landing, moving: p.moving, crouch: p.crouch, posture: p.posture, jump: p.jump, falling: p.falling, climbing: p.climbing, velocity: p.velocity, position: p.position, menu: Boolean(s.menu), seen })}; jump at ${[jx, jy]}, controls ${controls.clientWidth}×${controls.clientHeight}, ${JSON.stringify(controls.querySelector(".touch-button.jump").getBoundingClientRect())}`);
+      assert(false, `Jump to jump: held ${held}; ${JSON.stringify({ airborne: p.airborne, landing: p.landing, moving: p.moving, crouch: p.crouch, posture: p.posture, jump: p.jump, falling: p.falling, climbing: p.climbing, velocity: p.velocity, position: p.position, menu: Boolean(s.menu), seen })}; jump at ${[jx, jy]}`);
     }
     s = await until((s) => s.level.yaw < yaw - 0.15, "the drag from Jump to turn left");
     s = await until((s) => !s.level.player.airborne, "the jump to land", 3000);
     // Crouch toggles: the engine reports it back to the button.
-    const crouch = controls.querySelector(".touch-button.crouch");
-    touchOn(crouch, "pointerdown", 33, centre(crouch));
-    touchOn(crouch, "pointerup", 33, centre(crouch));
+    const [cx, cy] = rectCentre(tcButton(tc, "crouch").rect);
+    touchOn("pointerdown", 33, [cx, cy]);
+    touchOn("pointerup", 33, [cx, cy]);
     await until((s) => s.level.player.crouch, "Crouch to crouch");
-    for (let i = 0; i < 50 && crouch.getAttribute("aria-pressed") !== "true"; i++) await sleep(20);
-    assertEqual(crouch.getAttribute("aria-pressed"), "true", "Crouch shown on");
+    await untilTouch((tc) => tcButton(tc, "crouch")?.pressed === true, "Crouch shown on");
     // Crouch swiped down: the low crouch, shown on the button.
-    const [cx, cy] = centre(crouch);
-    touchOn(crouch, "pointerdown", 39, [cx, cy]);
-    touchOn(crouch, "pointermove", 39, [cx, cy + 30]);
-    touchOn(crouch, "pointerup", 39, [cx, cy + 30]);
+    touchOn("pointerdown", 39, [cx, cy]);
+    touchOn("pointermove", 39, [cx, cy + 30]);
+    touchOn("pointerup", 39, [cx, cy + 30]);
     await until((s) => s.level.player.posture === 2 && s.level.player.crouch_toggled, "the swipe to crouch low");
-    for (let i = 0; i < 50 && !crouch.classList.contains("low"); i++) await sleep(20);
-    assert(crouch.classList.contains("low") && crouch.getAttribute("aria-pressed") === "true", "low crouch shown");
+    await untilTouch((tc) => {
+      const c = tcButton(tc, "crouch");
+      return Boolean(c?.pressed && c.low);
+    }, "low crouch shown");
     // Crouch while crouched waits for its gesture: nothing on the press,
     // a swipe down stays crouched, a tap stands up on release.
-    touchOn(crouch, "pointerdown", 42, [cx, cy]);
+    touchOn("pointerdown", 42, [cx, cy]);
     await sleep(100);
     assert(!(await volya.call("input_state")).held.includes("touch_crouch"), "no press while crouched");
-    touchOn(crouch, "pointermove", 42, [cx, cy + 30]);
-    touchOn(crouch, "pointerup", 42, [cx, cy + 30]);
+    touchOn("pointermove", 42, [cx, cy + 30]);
+    touchOn("pointerup", 42, [cx, cy + 30]);
     await sleep(150);
     s = await state();
     assert(s.level.player.crouch_toggled && s.level.player.posture === 2, `still low: ${JSON.stringify(s.level.player)}`);
-    touchOn(crouch, "pointerdown", 44, [cx, cy]);
-    touchOn(crouch, "pointercancel", 44, [cx, cy]);
+    touchOn("pointerdown", 44, [cx, cy]);
+    touchOn("pointercancel", 44, [cx, cy]);
     await sleep(150);
     assert((await state()).level.player.crouch_toggled, "a cancelled touch on Crouch is no tap");
-    touchOn(crouch, "pointerdown", 43, [cx, cy]);
+    touchOn("pointerdown", 43, [cx, cy]);
     await sleep(100);
     assert((await state()).level.player.crouch_toggled, "a tap waits for its release");
-    touchOn(crouch, "pointerup", 43, [cx, cy]);
+    touchOn("pointerup", 43, [cx, cy]);
     await until((s) => !s.level.player.crouch_toggled, "a tap while crouched to stand up");
-    for (let i = 0; i < 50 && crouch.getAttribute("aria-pressed") !== "false"; i++) await sleep(20);
-    assertEqual(crouch.getAttribute("aria-pressed"), "false", "Crouch shown off");
+    await untilTouch((tc) => tcButton(tc, "crouch")?.pressed === false, "Crouch shown off");
     // Jump held down while Menu is pressed: when the controls hide in the
     // menu, nothing stays held.
-    touchOn(jump, "pointerdown", 35, centre(jump));
+    touchOn("pointerdown", 35, [jx, jy]);
     await sleep(100);
     assert((await volya.call("input_state")).held.includes("touch_jump"), "Jump held");
-    const menu = controls.querySelector(".touch-button.menu");
-    touchOn(menu, "pointerdown", 34, centre(menu));
-    touchOn(menu, "pointerup", 34, centre(menu));
+    const menuAt = rectCentre(tcButton(tc, "menu").rect);
+    touchOn("pointerdown", 34, menuAt);
+    touchOn("pointerup", 34, menuAt);
     const opened = await until((s) => inGame(s), "the in-game menu");
     assertEqual(inGame(opened).list, "menu_main_single", "list");
-    for (let i = 0; i < 50 && controls.dataset.view !== "cursor"; i++) await sleep(20);
-    assertEqual(controls.dataset.view, "cursor", "the cursor's controls in the menu");
+    await untilTouch((tc) => tc.view === "cursor", "the cursor's controls in the menu");
     await sleep(100);
     const held = (await volya.call("input_state")).held;
     assert(!held.some((h) => h.startsWith("touch_")), `held after the level's controls went: ${held}`);
@@ -1102,16 +995,15 @@ export const tests = {
     await until((s) => inGame(s)?.selected === 0 && !inGame(s).moving, "item 0 at rest", 3000);
     await tapClick();
     await until((s) => s.phase === "level" && !s.menu, "back in the game");
-    for (let i = 0; i < 50 && controls.dataset.view !== "level"; i++) await sleep(20);
-    assertEqual(controls.dataset.view, "level", "the level's controls again");
+    await untilTouch((tc) => tc.view === "level", "the level's controls again");
     // Menu again; on the menu Menu is back (the gamepad's east): the game
     // again.
-    touchOn(menu, "pointerdown", 36, centre(menu));
-    touchOn(menu, "pointerup", 36, centre(menu));
+    touchOn("pointerdown", 36, menuAt);
+    touchOn("pointerup", 36, menuAt);
     await until((s) => inGame(s), "the in-game menu again");
-    for (let i = 0; i < 50 && controls.dataset.view !== "cursor"; i++) await sleep(20);
-    touchOn(menu, "pointerdown", 37, centre(menu));
-    touchOn(menu, "pointerup", 37, centre(menu));
+    await untilTouch((tc) => tc.view === "cursor", "the cursor's controls again");
+    touchOn("pointerdown", 37, menuAt);
+    touchOn("pointerup", 37, menuAt);
     await until((s) => s.phase === "level" && !s.menu, "Menu on the menu to return to the game");
     await quitToTitle();
     return `moved ${moved.toFixed(2)} m, turned ${turned.toFixed(2)} rad, sprint-locked ${sprinted.toFixed(2)} m`;
@@ -1121,31 +1013,18 @@ export const tests = {
     needsGame();
     if ((await state()).phase === "menu") await enterLevel();
     let s = await until((s) => s.phase === "level" && !s.menu && !s.intro, "the level's controls");
-    const controls = document.getElementById("touch-controls");
-    const use = controls.querySelector(".touch-button.use");
     // A touch anywhere shows the controls (a touch device).
     const t = { pointerType: "touch", pointerId: nextTouch(), isPrimary: true, button: 0 };
     pointer("pointerdown", client(512, 100), { ...t, buttons: 1 });
     pointer("pointerup", client(512, 100), { ...t, buttons: 0 });
-    for (let i = 0; i < 50 && controls.hidden; i++) await sleep(20);
-    assert(!controls.hidden, "the touch controls show");
-    const tap = (el) => {
-      const r = el.getBoundingClientRect();
-      for (const type of ["pointerdown", "pointerup"]) {
-        el.dispatchEvent(
-          new PointerEvent(type, {
-            clientX: (r.left + r.right) / 2,
-            clientY: (r.top + r.bottom) / 2,
-            pointerId: nextTouch(),
-            pointerType: "touch",
-            isPrimary: true,
-            button: 0,
-            buttons: type === "pointerdown" ? 1 : 0,
-            bubbles: true,
-            cancelable: true,
-          }),
-        );
-      }
+    await untilTouch((tc) => tc.view === "level", "the touch controls show");
+    const tap = async (name) => {
+      const b = tcButton(await touchControlsState(), name);
+      assert(b, `no ${name} button`);
+      const at = rectCentre(b.rect);
+      const id = nextTouch();
+      touchCanvas("pointerdown", id, at, { isPrimary: true });
+      touchCanvas("pointerup", id, at, { isPrimary: true });
     };
     // The trader's body is a little over 2 m from the start (use-action.md
     // 2.1, 2.2: the crosshair meets his bones' shapes within take_dist):
@@ -1181,8 +1060,7 @@ export const tests = {
     // their Menu (the key bound to `quit`) ends it (talk-window-input.md
     // 3.2).
     assert(s.level.talk.picked !== null, `the trader picked: ${JSON.stringify(s.level.talk)} at ${JSON.stringify(traderView)} from ${JSON.stringify(startView)}, steps ${JSON.stringify(steps)}`);
-    for (let i = 0; i < 50 && use.hidden; i++) await sleep(20);
-    assert(!use.hidden, "Use shown for the trader");
+    await untilTouch((tc) => Boolean(tcButton(tc, "use")), "Use shown for the trader");
     // His talk is off until his scheme reaches mob_trader@new_start_intro3
     // (esc_trader.ltx, trader-and-crows-scope.md 1.1), about 30 s after his
     // logic starts (measured 35 s after this loop began, #1171). His
@@ -1197,7 +1075,8 @@ export const tests = {
     const deadline = performance.now() + 90000;
     for (;;) {
       await until((s) => s.level.talk.picked !== null, "the trader under the crosshair to use", 10000);
-      tap(use);
+      await untilTouch((tc) => Boolean(tcButton(tc, "use")), "Use button shown");
+      await tap("use");
       try {
         await until((s) => s.talk, "the touch Use to start a talk", 1500);
         break;
@@ -1205,9 +1084,8 @@ export const tests = {
         if (performance.now() > deadline) throw e;
       }
     }
-    for (let i = 0; i < 50 && controls.dataset.view !== "cursor"; i++) await sleep(20);
-    assertEqual(controls.dataset.view, "cursor", "the cursor's controls over the talk screen");
-    tap(controls.querySelector(".touch-button.menu"));
+    await untilTouch((tc) => tc.view === "cursor", "the cursor's controls over the talk screen");
+    await tap("menu");
     s = await until((s) => !s.talk, "Menu to end the talk");
     assert(!s.menu, "Menu opened no menu");
     // The gamepad: west (button 2) starts it, east (1) and Menu (9) end it.
@@ -1241,25 +1119,9 @@ export const tests = {
     await until((s) => s.level.yaw > yaw + Math.PI - 0.08, "the right arrow to turn round", 3000);
     up("ArrowRight");
     await until((s) => s.level.player.hint === "tip_door_locked", "the door-locked hint");
-    for (let i = 0; i < 50 && use.hidden; i++) await sleep(20);
-    assert(!use.hidden, "Use shown");
+    await untilTouch((tc) => Boolean(tcButton(tc, "use")), "Use shown");
     await doorSound(false);
-    const r = use.getBoundingClientRect();
-    for (const type of ["pointerdown", "pointerup"]) {
-      use.dispatchEvent(
-        new PointerEvent(type, {
-          clientX: (r.left + r.right) / 2,
-          clientY: (r.top + r.bottom) / 2,
-          pointerId: nextTouch(),
-          pointerType: "touch",
-          isPrimary: true,
-          button: 0,
-          buttons: type === "pointerdown" ? 1 : 0,
-          bubbles: true,
-          cancelable: true,
-        }),
-      );
-    }
+    await tap("use");
     // 2.5: the use plays the servomotor and leaves the door locked.
     await doorSound();
     s = await state();
@@ -1286,8 +1148,7 @@ export const tests = {
     await until((s) => s.level.yaw < back - Math.PI / 2 + 0.08, "the left arrow to turn a quarter back", 3000);
     up("ArrowLeft");
     await until((s) => !s.level.player.hint && s.level.talk.picked === null, "nothing to use turned away");
-    for (let i = 0; i < 50 && !use.hidden; i++) await sleep(20);
-    assert(use.hidden, "Use hidden once nothing is under the crosshair");
+    await untilTouch((tc) => !tcButton(tc, "use"), "Use hidden once nothing is under the crosshair");
     // Turned back to the trader, him again.
     const quarter = (await state()).level.yaw;
     down("ArrowLeft");

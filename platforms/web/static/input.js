@@ -1,34 +1,22 @@
 // SPDX-FileCopyrightText: 2026 Maksym Motorny
 // SPDX-License-Identifier: BSD-3-Clause
 
-// Page input for the engine: pointer events (mouse and touch), keyboard and
-// gamepads (polled), passed to the engine as compact messages
-// (format in src/input.rs) while the engine owns the screen. Otherwise the
-// page's DOM UI keeps all input. Positions are CSS pixels relative to the
-// canvas; the engine knows the canvas's CSS size from "resize".
+// Page input for the engine: pointer events (mouse, pen, and touch), keyboard
+// and gamepads (polled), forwarded to the engine while it owns the screen.
+// Otherwise the page's DOM UI keeps all input. Positions are CSS pixels
+// relative to `<canvas id="view">`.
 //
-// While the player's controls are live in a level, a click takes pointer
-// lock (mouse look needs relative motion), and leaving the level releases
-// it. The on-screen touch controls (touch-controls.js) send their own
-// messages; touches on them don't arrive here.
+// Touch and pen pointer events go synchronously to `onTouchPointer`
+// (`volya-engine::touch_controls` on `<canvas id="view">`), which owns the
+// HUD stick, buttons, and console key strip, falls back to direct touch
+// contacts where neither the level's nor the cursor's controls apply, and
+// returns immediate user-gesture activations (`FocusText`, `FocusConsole`,
+// `PasteClipboard`) inside the DOM handler (`touchend` for iOS console focus).
 //
-// Whenever the game shows its mouse cursor, the on-screen stick and cursor
-// buttons drive it (touch-controls.js, #856), and two fingers on the picture
-// are the wheel (touch-wheel.js): a touch never clicks where it lands.
-// Elsewhere touches go as contacts. Each wheel touch stays one until lifted;
-// direct touches still down when the cursor appears are dropped (their
-// button released, the cursor left where it is).
-//
-// The page's text entry is focused in the handler of Click's lift
-// (touch-controls.js): that the device's keyboard rises for a focus in a
-// pointerup handler is believed, not measured (WebKit dispatches pointer
-// events from its touch events). While the cursor shows, touchend is
-// cancelled too: the Touch Events specification documents that this
-// suppresses the compatibility mouse events and the click, so no synthetic
-// mousedown blurs the input just focused.
+// While the player's controls are live in a level, a mouse click takes pointer
+// lock (mouse look needs relative motion), and leaving the level releases it.
 
 import { timeInput } from "./diagnostics.js";
-import { createTouchWheel } from "./touch-wheel.js";
 
 // KeyboardEvent.code → engine key name (layout-independent positions): the
 // W3C UI Events code values (a public standard) paired with the game's key
@@ -189,25 +177,27 @@ const WHEEL_PIXELS = 50;
 const AXIS_EPSILON = 0.02;
 
 /**
- * Starts listening; `view()` is the canvas (replaced when the engine starts
- * anew, main.js), `send(event)` posts one message to the engine.
- * When `pollExternally` is true (`main.js`), the caller drives `poll()` once
- * per animation frame right before `engine.frame(time)` instead of running a
- * second `requestAnimationFrame` loop.
- * Returns `setCapture(on)`, called when the engine reports capture changes,
- * `setLevel(on, keys)`, called when the level's controls go live or stop and
- * when the character takes the keyboard's keys under a screen (the inventory
- * screen, #110), `setCursor(shown)`, called when the game's cursor shows or
- * hides, `setConsole(open)`, called when the console opens or closes,
- * `poll()`, and `consoleKeys`, the keys of the console's text entry for touch
- * screens: `press(name, pressed)`, `type(text)` and `paste(text)`.
+ * Starts listening; `view()` is `<canvas id="view">`, `send(event)` posts one
+ * message to the engine.
  */
-export function startInput(view, send, { pollExternally = false } = {}) {
+export function startInput(
+  view,
+  send,
+  {
+    pollExternally = false,
+    onTouchPointer = () => 0,
+    onTouchEnd = () => false,
+    onFocusText = () => {},
+    onFocusConsole = () => {},
+    onViewportChange = null,
+  } = {},
+) {
   let capture = false;
-  // The page's text entries, for the save screen's name field
-  // (text-entry.js) and the console (console-touch.js): characters typed
+  // The page's unseen text entries, for the save screen's name field
+  // (text-entry.js) and the console (console-entry.js): characters typed
   // into them arrive from them.
   const entry = (event) => event.target?.closest?.("#text-entry, #console-entry");
+  const inOffer = (event) => Boolean(event.target?.closest?.(".fullscreen-offer"));
   let level = false;
   // The character takes keys: the level's controls are live, or a screen
   // over the running level passes the keys it doesn't use on (#110).
@@ -216,47 +206,40 @@ export function startInput(view, send, { pollExternally = false } = {}) {
   // no release is swallowed then, so nothing is released and no unlock is
   // told (#110: held keys walk on under the inventory screen).
   let leaving = false;
-  // Two fingers as the wheel while the game shows its cursor; which way
-  // each touch down goes ("wheel" or "direct").
   let cursor = false;
-  // The console is open: Insert reads the clipboard.
   let consoleOpen = false;
-  const fingers = createTouchWheel();
-  const routes = new Map();
-  const wheelSend = (messages) => {
-    for (const message of messages) send(message);
-  };
-  const twoFingers = (event) => {
-    const [x, y] = at(event);
-    const id = event.pointerId;
-    wheelSend(
-      {
-        pointerdown: () => fingers.down(id, x, y),
-        pointermove: () => fingers.move(id, x, y),
-        pointerup: () => fingers.up(id, x, y),
-        pointercancel: () => fingers.cancel(id),
-      }[event.type](),
-    );
-  };
+  let consoleFocused = false;
   // The page's root takes the lock: the canvas lets pointer events through
   // (style.css), and locked events then target the root and reach `pointer`.
   const root = document.documentElement;
   const locked = () => document.pointerLockElement === root;
 
-  // Cached geometry of `view()`, so `pointermove` never forces style/layout
-  // recalculation by reading `getBoundingClientRect` or `clientWidth` (#1291).
+  // Cached geometry of `view()` and safe-area / visualViewport bounds, so
+  // `pointermove` never forces style/layout recalculation by reading
+  // `getBoundingClientRect` or `clientWidth` (#1291).
   let observedCanvas = null;
   let box = null;
-  const invalidateBox = () => {
-    box = null;
+  const readInsets = () => {
+    const screen = document.getElementById("screen");
+    if (!screen) return { top: 0, right: 0, bottom: 0, left: 0 };
+    const cs = getComputedStyle(screen);
+    return {
+      top: parseFloat(cs.paddingTop) || 0,
+      right: parseFloat(cs.paddingRight) || 0,
+      bottom: parseFloat(cs.paddingBottom) || 0,
+      left: parseFloat(cs.paddingLeft) || 0,
+    };
   };
-  const canvasSizes = new ResizeObserver(() => {
-    if (!observedCanvas?.isConnected) {
-      box = null;
-      return;
-    }
-    measureBox(observedCanvas);
-  });
+  const readVisualViewport = () => {
+    const vv = globalThis.visualViewport;
+    if (!vv) return null;
+    return {
+      left: vv.offsetLeft,
+      top: vv.offsetTop,
+      width: vv.width,
+      height: vv.height,
+    };
+  };
   function measureBox(canvas) {
     if (canvas !== observedCanvas) {
       if (observedCanvas) canvasSizes.unobserve(observedCanvas);
@@ -274,20 +257,52 @@ export function startInput(view, send, { pollExternally = false } = {}) {
     const down = turned ? rect.width : rect.height;
     const sx = across > 0 ? w / across : 1;
     const sy = down > 0 ? h / down : 1;
-    box = { canvas, left: rect.left, right: rect.right, top: rect.top, width: w, height: h, turned, sx, sy };
+    const insets = readInsets();
+    const vv = readVisualViewport();
+    box = {
+      canvas,
+      left: rect.left,
+      right: rect.right,
+      top: rect.top,
+      width: w,
+      height: h,
+      dpr: devicePixelRatio || 1,
+      turned,
+      sx,
+      sy,
+      insets,
+      vv,
+    };
+    onViewportChange?.(box);
     return box;
   }
+  const syncViewport = () => {
+    box = null;
+    const canvas = view();
+    if (canvas?.isConnected) return measureBox(canvas);
+    return null;
+  };
+  const canvasSizes = new ResizeObserver(() => {
+    if (!observedCanvas?.isConnected) {
+      box = null;
+      return;
+    }
+    measureBox(observedCanvas);
+  });
   const initialCanvas = view();
   if (initialCanvas) {
     observedCanvas = initialCanvas;
     canvasSizes.observe(initialCanvas);
   }
-  addEventListener("resize", invalidateBox);
-  globalThis.visualViewport?.addEventListener("resize", invalidateBox);
-  globalThis.visualViewport?.addEventListener("scroll", invalidateBox);
-  new MutationObserver(invalidateBox).observe(root, {
+  addEventListener("resize", syncViewport);
+  addEventListener("scroll", syncViewport, { passive: true });
+  globalThis.visualViewport?.addEventListener("resize", syncViewport);
+  globalThis.visualViewport?.addEventListener("scroll", syncViewport);
+  new MutationObserver(() => {
+    box = null;
+  }).observe(root, {
     attributes: true,
-    attributeFilter: ["style", "data-console-lift"],
+    attributeFilter: ["style"],
   });
   const ensureBox = () => {
     const canvas = view();
@@ -304,25 +319,30 @@ export function startInput(view, send, { pollExternally = false } = {}) {
     return [(x - b.left) * b.sx, (y - b.top) * b.sy];
   };
 
+  const activePointers = new Set();
   const pointer = (event) => {
     if (!capture) return;
-    if (event.pointerType === "touch") {
-      event.preventDefault();
-      if (event.type === "pointerdown") routes.set(event.pointerId, cursor ? "wheel" : "direct");
-      const route = routes.get(event.pointerId);
-      if (event.type === "pointerup" || event.type === "pointercancel") routes.delete(event.pointerId);
-      if (route === "wheel") {
-        twoFingers(event);
+    if (event.type === "pointerdown") {
+      if (activePointers.size === 0) box = null;
+      activePointers.add(event.pointerId);
+    } else if (event.type === "pointerup" || event.type === "pointercancel") {
+      activePointers.delete(event.pointerId);
+    }
+    if (event.pointerType === "touch" || event.pointerType === "pen") {
+      const [x, y] = at(event);
+      const kind = event.pointerType === "touch" ? 0 : 1;
+      const phase = { pointerdown: 0, pointermove: 1, pointerup: 2 }[event.type] ?? 3;
+      const outcome = onTouchPointer(event.pointerId, kind, phase, x, y, event.timeStamp, event.isPrimary);
+      if (outcome > 0) {
+        if (event.cancelable) event.preventDefault();
+        if (outcome === 2) onFocusText();
+        else if (outcome === 3) onFocusConsole();
+        else if (outcome === 4) paste(true);
         return;
       }
-      if (route !== "direct") return;
-      // Every contact, with its id; the primary one also drives the cursor.
-      const phase = { pointerdown: "start", pointermove: "move" }[event.type] ?? "end";
-      send(["touch", ...at(event), phase, event.timeStamp, event.pointerId, event.isPrimary]);
-      return;
     }
-    // Mouse and pen. A button pressed or released while another is held
-    // arrives as pointermove with `button` set.
+    // Mouse and unconsumed pen. A button pressed or released while another is
+    // held arrives as pointermove with `button` set.
     if (event.type === "pointercancel") return;
     // Mouse look needs pointer lock, which browsers grant on a click. It
     // asks for unaccelerated movement, as the original reads raw counts
@@ -335,7 +355,7 @@ export function startInput(view, send, { pollExternally = false } = {}) {
     if (event.button >= 0 && BUTTONS[event.button]) {
       const pressed = event.type === "pointermove" ? (event.buttons & BUTTON_BITS[event.button]) !== 0 : event.type === "pointerdown";
       send(["button", ...at(event), BUTTONS[event.button], pressed, event.timeStamp]);
-      if (event.type !== "pointermove") event.preventDefault();
+      if (event.type !== "pointermove" && event.cancelable) event.preventDefault();
     } else if (locked()) {
       send(["motion", event.movementX, event.movementY]);
     } else {
@@ -352,10 +372,36 @@ export function startInput(view, send, { pollExternally = false } = {}) {
   // The back and forward buttons navigate on their mouseup, which Chrome
   // lets the page cancel (believed, not measured).
   addEventListener("mouseup", (event) => capture && event.button >= 3 && event.preventDefault());
+  // Prevent touches and synthetic mouse events on the canvas from blurring a
+  // focused `#console-entry` or `#text-entry`, and raise `#console-entry` on
+  // `touchend` when `TouchControls` requests it (iOS raises the software
+  // keyboard on focus inside `touchend`).
+  addEventListener(
+    "touchstart",
+    (event) => {
+      if (capture && consoleFocused && !inOffer(event) && event.cancelable) event.preventDefault();
+    },
+    { passive: false },
+  );
+  addEventListener(
+    "mousedown",
+    (event) => {
+      if (capture && consoleFocused && !inOffer(event) && event.cancelable) event.preventDefault();
+    },
+    { passive: false },
+  );
   addEventListener(
     "touchend",
     (event) => {
-      if (capture && cursor) timeInput(() => event.cancelable && event.preventDefault());
+      if (!capture || inOffer(event)) return;
+      timeInput(() => {
+        if (onTouchEnd()) {
+          if (event.cancelable) event.preventDefault();
+          onFocusConsole();
+        } else if ((cursor || consoleFocused) && event.cancelable) {
+          event.preventDefault();
+        }
+      });
     },
     { passive: false },
   );
@@ -394,8 +440,6 @@ export function startInput(view, send, { pollExternally = false } = {}) {
     if (pressed && (event.repeat || event.metaKey || event.altKey || (event.ctrlKey && !keys))) return;
     press(name, pressed);
   };
-  // A key's press or release, from the keyboard or the console's key strip
-  // for touch screens (console-touch.js).
   const press = (name, pressed) => {
     if (pressed && name === "insert" && consoleOpen) {
       paste();
@@ -403,25 +447,24 @@ export function startInput(view, send, { pollExternally = false } = {}) {
     }
     keySend(["key", name, pressed]);
   };
-  // Insert in the open console reads the clipboard (#639): the async
-  // clipboard API is the window's, not the worker's (documented, MDN), and
-  // Chrome asks permission on its first use (documented). The press goes
-  // with what was read, and keys after it wait for it, keeping their order.
+  // Insert (and the canvas key strip's Paste) in the open console reads the
+  // clipboard (#639): the press goes with what was read, and keys after it
+  // wait for it, keeping their order.
   let reads = 0;
   let queue = Promise.resolve();
   const keySend = (message) => {
     if (reads === 0) send(message);
     else queue = queue.then(() => send(message));
   };
-  // Pasted into the console's text entry (the device keyboard's own
-  // paste): what Insert does with that text.
+  // Pasted into `#console-entry` (the device keyboard's own paste): what
+  // Insert does with that text.
   const pasted = (text) => {
     keySend(["key", "insert", true, ...(text === "" ? ["none"] : ["text", text])]);
     keySend(["key", "insert", false]);
   };
-  const paste = () => {
+  const paste = (release = false) => {
     reads += 1;
-    // Read within the key's handler; no clipboard API is a failed read.
+    // Read within the user gesture handler; no clipboard API is a failed read.
     const read = new Promise((resolve) => resolve(navigator.clipboard.readText())).then(
       (text) => (text === "" ? ["none"] : ["text", text]),
       () => ["unavailable"],
@@ -431,6 +474,7 @@ export function startInput(view, send, { pollExternally = false } = {}) {
       .then((clipboard) => {
         reads -= 1;
         send(["key", "insert", true, ...clipboard]);
+        if (release) send(["key", "insert", false]);
       });
   };
   addEventListener("keydown", onInput(key));
@@ -442,7 +486,7 @@ export function startInput(view, send, { pollExternally = false } = {}) {
   // a fresh press: a toggle, a jump, an Escape); stick and trigger values are
   // sent again by the next poll.
   const releaseAll = () => {
-    wheelSend(fingers.reset());
+    activePointers.clear();
     send(["blur"]);
     for (const last of pads.values()) last.axes = {};
   };
@@ -515,19 +559,8 @@ export function startInput(view, send, { pollExternally = false } = {}) {
     requestAnimationFrame(pollFrame);
   };
 
-  // Wheel touches down when the cursor hides are forgotten; direct touches
-  // down when it shows are dropped.
   const setCursor = (shown) => {
-    if (shown === cursor) return;
     cursor = shown;
-    if (!shown) {
-      wheelSend(fingers.reset());
-    }
-    const direct = [...routes].filter(([, route]) => route === "direct");
-    if (shown && direct.length > 0) {
-      for (const [id] of direct) routes.set(id, "dropped");
-      send(["touch_drop"]);
-    }
   };
 
   const setLevel = (on, takesKeys = on) => {
@@ -542,8 +575,8 @@ export function startInput(view, send, { pollExternally = false } = {}) {
   const setCapture = (on) => {
     if (on === capture) return;
     capture = on;
-    wheelSend(fingers.reset());
-    routes.clear();
+    activePointers.clear();
+    box = null;
     // The engine takes touch gestures (no scrolling or zooming).
     document.documentElement.toggleAttribute("data-engine-input", on);
     pads.clear();
@@ -555,12 +588,26 @@ export function startInput(view, send, { pollExternally = false } = {}) {
   const setConsole = (open) => {
     consoleOpen = open;
   };
-  // The console's text entry and key strip for touch screens
-  // (console-touch.js), in order with the keyboard's keys.
+  const setConsoleFocused = (focused) => {
+    consoleFocused = Boolean(focused);
+    requestAnimationFrame(syncViewport);
+    setTimeout(syncViewport, 350);
+  };
+  // `#console-entry` forwarding, in order with the keyboard's keys.
   const consoleKeys = {
     press: (name, pressed) => capture && press(name, pressed),
     type: (text) => capture && keySend(["typed", text]),
     paste: (text) => capture && consoleOpen && pasted(text),
+    pasteClipboard: () => capture && consoleOpen && paste(true),
   };
-  return { setCapture, setLevel, setCursor, setConsole, poll, consoleKeys };
+  return {
+    setCapture,
+    setLevel,
+    setCursor,
+    setConsole,
+    setConsoleFocused,
+    syncViewport,
+    poll,
+    consoleKeys,
+  };
 }

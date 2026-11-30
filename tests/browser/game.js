@@ -325,15 +325,6 @@ export function toClient(box, [x, y]) {
   return turned(box) ? [b.right - y, b.top + x] : [b.left + x, b.top + y];
 }
 
-/** `el`'s rectangle in `box`'s own layout (not turned). */
-export function localRect(el, box) {
-  const [b, r] = [box.getBoundingClientRect(), el.getBoundingClientRect()];
-  const [left, top, right, bottom] = turned(box)
-    ? [r.top - b.top, b.right - r.right, r.bottom - b.top, b.right - r.left]
-    : [r.left - b.left, r.top - b.top, r.right - b.left, r.bottom - b.top];
-  return { left, top, right, bottom };
-}
-
 export function pointer(type, [x, y], init = {}) {
   document.body.dispatchEvent(
     new PointerEvent(type, {
@@ -411,71 +402,57 @@ export function clickAt(at) {
 }
 
 // Touch where the game shows its cursor: the standard touch controls'
-// stick and cursor buttons (touch-controls.js, #856); two fingers on the
-// picture are the wheel (touch-wheel.js).
+// stick and cursor buttons on `<canvas id="view">` (`touch_controls_state`, #856, #1328).
 export let touchId = 100;
-/** CSS pixels per event 25 ms apart of a slow swipe. */
-export const SLOW_STEP = 3;
-/** CSS pixels per UI unit of the drawn picture. */
-export const cssPerUi = () => {
-  const [a, b] = [client(0, 0), client(100, 0)];
-  return Math.hypot(b[0] - a[0], b[1] - a[1]) / 100;
-};
+export const touchControlsState = () => volya.call("touch_controls_state");
+export const rectCentre = ([x, y, w, h]) => [x + w / 2, y + h / 2];
 
-/** Fingers at UI points `starts` moving slowly by `travel` (UI units), then lifted. */
-export async function swipe(starts, [tx, ty], { lift = true, ids } = {}) {
-  ids ??= starts.map(() => ++touchId);
-  const t = (id) => ({ pointerType: "touch", pointerId: id, isPrimary: id === ids[0], button: -1 });
-  const at = (i, f) => client(starts[i][0] + tx * f, starts[i][1] + ty * f);
-  starts.forEach((_, i) => pointer("pointerdown", at(i, 0), { ...t(ids[i]), button: 0, buttons: 1 }));
-  const [a, b, c] = [client(0, 0), client(100, 0), client(0, 100)];
-  const [perX, perY] = [Math.hypot(b[0] - a[0], b[1] - a[1]) / 100, Math.hypot(c[0] - a[0], c[1] - a[1]) / 100];
-  const steps = Math.max(1, Math.ceil(Math.hypot(tx * perX, ty * perY) / SLOW_STEP));
-  for (let n = 1; n <= steps; n++) {
-    await sleep(25);
-    starts.forEach((_, i) => pointer("pointermove", at(i, n / steps), { ...t(ids[i]), buttons: 1 }));
-  }
-  if (lift) starts.forEach((_, i) => pointer("pointerup", at(i, 1), { ...t(ids[i]), button: 0, buttons: 0 }));
-  return ids;
+/** Dispatches a touch PointerEvent at canvas CSS position `at` (`[x, y]`, unturned). */
+export function touchCanvas(type, id, at, { isPrimary = false } = {}) {
+  const [x, y] = toClient(view(), at);
+  return document.body.dispatchEvent(
+    new PointerEvent(type, {
+      clientX: x,
+      clientY: y,
+      pointerId: id,
+      pointerType: "touch",
+      isPrimary,
+      button: type === "pointermove" ? -1 : 0,
+      buttons: type === "pointerup" || type === "pointercancel" ? 0 : 1,
+      bubbles: true,
+      cancelable: true,
+    }),
+  );
 }
 
-/** The touch controls, once they show the cursor's controls: on a touch
+/** The touch controls snapshot once they show the cursor's controls: on a touch
  * device at once, elsewhere once a touch is seen (a tap on the picture,
  * which clicks nothing). */
 export async function cursorControls() {
-  const controls = document.getElementById("touch-controls");
-  if (controls.dataset.view !== "cursor") {
+  let tc = await touchControlsState();
+  if (tc.view !== "cursor") {
     const t = { pointerType: "touch", pointerId: nextTouch(), isPrimary: true, button: 0 };
     pointer("pointerdown", client(1000, 20), { ...t, buttons: 1 });
     pointer("pointerup", client(1000, 20), { ...t, buttons: 0 });
   }
-  for (let i = 0; i < 100 && controls.dataset.view !== "cursor"; i++) await sleep(20);
-  assertEqual(controls.dataset.view, "cursor", "the touch controls' view");
-  return controls;
+  for (let i = 0; i < 100 && tc.view !== "cursor"; i++) {
+    await sleep(20);
+    tc = await touchControlsState();
+  }
+  assertEqual(tc.view, "cursor", "the touch controls' view");
+  return tc;
 }
 
-/** A touch `type` on `el` at page point `at` (its centre by default). */
-function touchOn(el, type, id, at = null) {
-  const r = el.getBoundingClientRect();
-  const [x, y] = at ?? [(r.left + r.right) / 2, (r.top + r.bottom) / 2];
-  el.dispatchEvent(
-    new PointerEvent(type, { clientX: x, clientY: y, pointerId: id, pointerType: "touch", isPrimary: false, button: 0, buttons: type === "pointerup" ? 0 : 1, bubbles: true, cancelable: true }),
-  );
-}
-
-/** The stick's radius, CSS pixels (touch-controls.js). */
+/** The stick's radius, CSS pixels (`touch_controls.rs`). */
 const STICK_RADIUS = 56;
 
 /** Steers the game's cursor to UI point `target` with the touch controls'
  * stick (#856), pushed less as the cursor nears it, then lets it go. */
 export async function stickTo(target) {
-  const controls = await cursorControls();
-  const move = controls.querySelector(".touch-move");
-  // In the controls' own frame (turned on upright phones): a thumb near
-  // the bottom left.
-  const origin = [100, controls.clientHeight - 100];
+  await cursorControls();
+  const origin = [100, view().clientHeight - 100];
   const id = nextTouch();
-  touchOn(move, "pointerdown", id, toClient(controls, origin));
+  touchCanvas("pointerdown", id, origin);
   let sent = null;
   try {
     const started = performance.now();
@@ -490,23 +467,25 @@ export async function stickTo(target) {
       const value = [(dx / d) * push, (dy / d) * push];
       if (!sent || Math.hypot(value[0] - sent[0], value[1] - sent[1]) > 0.02) {
         sent = value;
-        touchOn(move, "pointermove", id, toClient(controls, [origin[0] + value[0] * STICK_RADIUS, origin[1] + value[1] * STICK_RADIUS]));
+        touchCanvas("pointermove", id, [origin[0] + value[0] * STICK_RADIUS, origin[1] + value[1] * STICK_RADIUS]);
       }
       await sleep(25);
     }
     const { ui } = await volya.call("input_state");
     throw new Error(`the stick took the cursor to ${ui}, not ${target}`);
   } finally {
-    touchOn(move, "pointerup", id, toClient(controls, origin));
+    touchCanvas("pointerup", id, origin);
   }
 }
 
 /** Presses (`pressed`) or releases a cursor button of the touch controls:
- * "click", "right-click" or "menu". */
+ * "click", "right_click" (or "right-click") or "menu". */
 export async function cursorButton(name, pressed) {
-  const controls = await cursorControls();
-  const b = controls.querySelector(`.touch-button.${name}`);
-  touchOn(b, pressed ? "pointerdown" : "pointerup", 90);
+  const tc = await cursorControls();
+  const key = name.replaceAll("-", "_");
+  const b = tc.buttons.find((btn) => btn.name === key);
+  assert(b, `no cursor button ${key}`);
+  touchCanvas(pressed ? "pointerdown" : "pointerup", 90, rectCentre(b.rect));
 }
 
 /** A tap on the touch controls' Click (or `name`), past the double-click

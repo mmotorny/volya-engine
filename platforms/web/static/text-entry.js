@@ -13,10 +13,9 @@
 // never takes taps itself. A device's keyboard rises only for an input
 // focused within a user gesture (iOS; that a pointerup handler counts is
 // believed, not measured): so the engine reports whether the cursor is over
-// the field, and when Click is lifted with the cursor over it,
-// touch-controls.js calls `click()` in that very event handler, which focuses
-// the input while the click awaits the next animation frame (`pendingFocus`);
-// right after that frame runs on `Window`, `afterFrame(focused)` blurs the
+// the field, and when Click is lifted with the cursor over it, input.js
+// calls `click()` in that very event handler, which focuses the input while
+// the click awaits the next animation frame (`pendingFocus`); right after that frame runs on `Window`, `afterFrame(focused)` blurs the
 // input at once if the engine did not focus its field. What is typed into the
 // input is sent as text (["text", s]) and the input emptied at once; the
 // engine keeps the field's own rules (the characters a key types, its width

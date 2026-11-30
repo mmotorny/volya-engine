@@ -101,7 +101,7 @@ GitHub Pages sets its own short cache lifetimes, so the service worker (`static/
 
 ## UX audit page
 
-`/volya-engine/ux-audit/` shows every state of the app's own interface on each device (`DEVICES` in `ux-audit/states.js`: desktop Chrome, iPhone 17 Pro Max portrait and landscape), like a design file (AGENTS.md: every UI change updates it).
+`/volya-engine/ux-audit/` shows every state of the app's HTML interface on each device (`DEVICES` in `ux-audit/states.js`: desktop Chrome, iPhone 17 Pro Max portrait and landscape), like a design file (AGENTS.md: every HTML UI change updates it; nothing drawn in WebGL is shown there).
 
 - Each frame is the live interface (`style.css`, `game-ui.js`) with a fake engine and fake updates (`ux-audit/frame.js`), so the page can't drift from the app; states live in `ux-audit/states.js`, and a state's `devices` limits it to some devices.
 - It is for the project, not players: not precached by the service worker, `noindex`. Its frames load the app's files through the service worker, so after a deploy a hard reload shows the new version.

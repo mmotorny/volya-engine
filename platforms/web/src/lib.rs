@@ -493,6 +493,84 @@ mod runtime {
         );
     }
 
+    /// Updates `<canvas id="view">` size, `devicePixelRatio`, portrait rotation,
+    /// physical safe-area insets, and `window.visualViewport` in one call.
+    #[allow(clippy::too_many_arguments)]
+    #[wasm_bindgen]
+    pub fn set_viewport(
+        width: f64,
+        height: f64,
+        dpr: f64,
+        turned: bool,
+        safe_top: f64,
+        safe_right: f64,
+        safe_bottom: f64,
+        safe_left: f64,
+        has_vv: bool,
+        vv_left: f64,
+        vv_top: f64,
+        vv_width: f64,
+        vv_height: f64,
+    ) {
+        use volya_engine::touch_controls::{SafeInsets, ViewportLayout, VisualViewport};
+        gpu::resize(width, height, dpr);
+        input::set_viewport(ViewportLayout {
+            width: width as f32,
+            height: height as f32,
+            dpr: dpr as f32,
+            turned,
+            physical_insets: SafeInsets {
+                top: safe_top as f32,
+                right: safe_right as f32,
+                bottom: safe_bottom as f32,
+                left: safe_left as f32,
+            },
+            visual_viewport: has_vv.then_some(VisualViewport {
+                offset_left: vv_left as f32,
+                offset_top: vv_top as f32,
+                width: vv_width as f32,
+                height: vv_height as f32,
+            }),
+        });
+        let pixels = |css: f64| ((css * dpr).round() as u32).max(1);
+        engine::resized(
+            gpu::resolution().unwrap_or(Resolution::new(pixels(width), pixels(height))),
+        );
+    }
+
+    /// Sets whether the device reports a coarse pointer (`matchMedia("(pointer: coarse)")`).
+    #[wasm_bindgen]
+    pub fn set_coarse_pointer(coarse: bool) {
+        input::set_coarse_pointer(coarse);
+    }
+
+    /// Updates whether `#console-entry` holds DOM focus.
+    #[wasm_bindgen]
+    pub fn set_console_focused(focused: bool) {
+        input::set_console_focused(focused);
+    }
+
+    /// Synchronous touch/pen pointer entry point (`kind`: `0 = touch`, `1 = pen`;
+    /// `phase`: `0 = down`, `1 = move`, `2 = up`, `3 = cancel`).
+    #[wasm_bindgen]
+    pub fn touch_pointer(
+        id: i32,
+        kind: u8,
+        phase: u8,
+        x: f32,
+        y: f32,
+        time_ms: f64,
+        is_primary: bool,
+    ) -> u8 {
+        input::touch_pointer(id, kind, phase, x, y, time_ms, is_primary)
+    }
+
+    /// Consumes any pending `touchend` activation (`true` -> focus `#console-entry`).
+    #[wasm_bindgen]
+    pub fn touch_end() -> bool {
+        input::touch_end()
+    }
+
     /// An interval between frames the diagnostic log records as an event,
     /// milliseconds.
     const GAP_MS: f64 = 250.0;
@@ -939,7 +1017,11 @@ mod runtime {
             "debug_draw" => to_json(&gpu::debug_draw(args.get("path").and_then(|v| v.as_str()))?),
             "debug_capture" => {
                 let size = |key| args.get(key).and_then(|v| v.as_u64()).unwrap_or(0) as u32;
-                Ok(gpu::debug_capture(size("width"), size("height"))
+                let overlay = args
+                    .get("overlay")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+                Ok(gpu::debug_capture(size("width"), size("height"), overlay)
                     .await?
                     .to_json())
             }
@@ -1036,7 +1118,13 @@ mod runtime {
                 to_json(&diagnostics::fill(events as u32)?)
             }
             "debug_transcode" => to_json(&textures::bench(&args)?),
-            "ui_images" => to_json(&engine::ui_images(&args)?),
+            #[cfg(feature = "test-ops")]
+            "touch_controls_state" => to_json(&input::touch_controls_state()),
+            #[cfg(feature = "test-ops")]
+            "debug_touch_state" => {
+                engine::set_debug_touch_state(&args);
+                to_json(&input::touch_controls_state())
+            }
             // `{"on": true}` starts logging each frame's loading caption and
             // wasm heap; `{"on": false}` stops and returns the log.
             "heap_log" => {

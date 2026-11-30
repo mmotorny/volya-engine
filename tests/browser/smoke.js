@@ -795,27 +795,13 @@ export const tests = {
           // root element (HTML, creating a document; #597): no root yet is
           // not ready yet.
           const doc = frame.contentDocument;
-          // The level's states show the touch controls (or the full screen
-          // offer) instead of a screen, as do the screens with the game's
-          // cursor, the console's its touch layer.
-          const overlay = state.level?.offer ? "fullscreen-offer" : state.console ? "console-touch" : "touch-controls";
-          const shown =
-            state.level || state.console || state.cursorScreen
-              ? doc?.getElementById(overlay)?.hidden === false
-              : doc?.getElementById("game")?.children.length > 0;
+          // The level's state shows the desktop full screen offer instead of a screen.
+          const shown = state.level
+            ? doc?.getElementById("fullscreen-offer")?.hidden === false
+            : doc?.getElementById("game")?.children.length > 0;
           ok = doc?.documentElement?.dataset.ready === "true" && (shown || state.startError);
         }
         if (!ok) failed.push(`${device.id}/${state.id}`);
-        // The sprint lock target, where shown, is on the screen and clear
-        // of its safe area's top edge (a thumb landing high lowers it).
-        const target = state.level && frame.contentDocument?.querySelector(".touch-lock");
-        if (target && frame.contentWindow.getComputedStyle(target).visibility === "visible") {
-          const r = target.getBoundingClientRect();
-          const inset = device.insets;
-          const inside =
-            r.left >= inset.left && r.top >= inset.top && r.right <= device.width - inset.right && r.bottom <= device.height - inset.bottom;
-          if (!inside) failed.push(`${device.id}/${state.id}: lock target at ${JSON.stringify(r)}`);
-        }
         frame.remove();
       }
     }
@@ -903,21 +889,22 @@ export const tests = {
     for (const el of [root, document.body, document.querySelector("main"), document.getElementById("status")]) {
       assertEqual(touchAction(el), "pan-x pan-y", `touch-action of ${el.tagName.toLowerCase()}`);
     }
-    // The engine's layers take every touch, lock out document scrolling and
-    // overscroll, and cancel single-finger touchmove too while the engine owns
-    // input; outside the game, one-finger shell scrolling stays untouched.
-    const controls = document.getElementById("touch-controls");
-    assert(controls, "the touch controls' layer");
+    // The engine's canvas and document take every touch, lock out document
+    // scrolling and overscroll, and cancel single-finger touchmove too while
+    // the engine owns input; outside the game, one-finger shell scrolling stays
+    // untouched.
+    const view = document.getElementById("view");
+    assert(view, "the canvas");
     assert(!root.hasAttribute("data-engine-input"), "the engine owns the screen");
     const cancelled = (type, touches) => {
       const event = new Event(type, { bubbles: true, cancelable: true });
       if (touches !== undefined) Object.defineProperty(event, "touches", { value: { length: touches } });
-      controls.dispatchEvent(event);
+      view.dispatchEvent(event);
       return event.defaultPrevented;
     };
     root.toggleAttribute("data-engine-input", true);
     try {
-      for (const el of [root, document.body, document.getElementById("view"), controls]) {
+      for (const el of [root, document.body, view]) {
         assertEqual(touchAction(el), "none", `touch-action of ${el.id || el.tagName.toLowerCase()} while the engine takes input`);
       }
       for (const el of [root, document.body]) {

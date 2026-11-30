@@ -138,7 +138,8 @@ mod gl_device {
             Some(Frame(self.size()))
         }
 
-        /// Draws `list` at `size` into `frame`, scaled to fit.
+        /// Draws `list` at `size` into `frame`, scaled to fit, with optional
+        /// touch controls [`volya_engine::render::CanvasOverlay`].
         pub(in crate::gpu) fn render_scaled(
             &self,
             renderer: &mut Renderer,
@@ -146,8 +147,15 @@ mod gl_device {
             list: &DrawList,
             clear: Color,
             size: (u32, u32),
+            overlay: Option<&volya_engine::render::CanvasOverlay>,
         ) {
-            renderer.render_scaled(&Destination::Canvas(frame.0), list, clear, size);
+            renderer.render_scaled_with_overlay(
+                &Destination::Canvas(frame.0),
+                list,
+                clear,
+                size,
+                overlay,
+            );
         }
 
         /// Shows `frame`: the browser shows the canvas once the task ends.

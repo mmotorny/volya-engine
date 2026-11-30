@@ -8,7 +8,6 @@
 const GAME = 5.56 * 2 ** 30;
 const imported = { imported: true, written: 3020, total: 3020, bytes: GAME };
 const fresh = { imported: false, written: 0, total: 0, bytes: 0 };
-const TOUCH = ["iphone", "iphone-landscape"];
 
 export const SECTIONS = [
   {
@@ -77,111 +76,12 @@ export const SECTIONS = [
       { id: "home-finish", name: "Update downloaded", game: imported, updates: { status: "ready" } },
     ],
   },
-  // Screens with the game's cursor (menus, boxes, save and load, the
-  // inventory, the PDA; #856): the level's stick moves the cursor, Click
-  // and Right-click are its buttons, Menu goes back. The game draws the
-  // screen; the board shows a stand-in.
-  {
-    title: "Screens with the game's cursor",
-    note: "A stand-in for the screen and the cursor the game draws. Touch controls: approximations; the app draws them from the textures in the game files.",
-    states: [
-      { id: "cursor-menu", name: "Main menu: the stick, Click, Right-click, Menu; Console beside Menu", cursorScreen: { what: "The game's main menu", console: true }, devices: TOUCH },
-      { id: "cursor-idle", name: "Idle", cursorScreen: { what: "The game's screen" }, devices: TOUCH },
-      { id: "cursor-moving", name: "Moving the cursor with the stick", cursorScreen: { what: "The game's screen", stick: [0.6, -0.5] }, devices: TOUCH },
-      { id: "cursor-click", name: "Click held (a drag)", cursorScreen: { what: "The game's inventory", stick: [0.7, 0.2], down: "click" }, devices: TOUCH },
-      { id: "cursor-right-click", name: "Right-click held", cursorScreen: { what: "The game's inventory", down: "right-click" }, devices: TOUCH },
-      { id: "cursor-pda", name: "PDA open: PDA too, closing it", cursorScreen: { what: "The game's PDA", pda: true }, devices: TOUCH },
-    ],
-  },
-  // In the level, over a plain backdrop (the board can't show the game's
-  // own frames): on desktop the full screen offer, on touch devices the
-  // touch controls (approximations of the game's textures: the board has no
-  // game data).
+  // In the level, over a plain backdrop: on desktop Chrome, the full screen
+  // offer (#85).
   {
     title: "In the level",
-    note: "Touch controls: approximations; the app draws them from the textures in the game files.",
     states: [
       { id: "level-fullscreen-offer", name: "Full screen offered (desktop Chrome)", level: { offer: true }, devices: ["desktop"] },
-      { id: "level-touch", name: "Idle", level: {}, devices: TOUCH },
-      { id: "level-touch-faded", name: "Idle a while: faded", level: { fade: true }, devices: TOUCH },
-      { id: "level-touch-moving", name: "Moving with the stick", level: { stick: [0.45, -0.85] }, devices: TOUCH },
-      { id: "level-touch-jump", name: "Jump held", level: { down: "jump" }, devices: TOUCH },
-      { id: "level-touch-inventory", name: "Inventory held", level: { down: "inventory" }, devices: TOUCH },
-      { id: "level-touch-pda", name: "PDA held", level: { down: "pda" }, devices: TOUCH },
-
-      {
-        id: "level-touch-past-rim",
-        name: "Past the rim: sprinting, the lock target shown",
-        level: { stick: [0.1, -1.5], sprint: true },
-        devices: TOUCH,
-      },
-      {
-        id: "level-touch-on-target",
-        name: "On the lock target",
-        level: { stick: "target", sprint: true },
-        devices: TOUCH,
-      },
-      {
-        id: "level-touch-past-rim-high",
-        name: "Past the rim with the thumb high: the lock target closer",
-        level: { stick: "target", sprint: true, thumbY: 150 },
-        devices: TOUCH,
-      },
-      {
-        id: "level-touch-past-rim-top",
-        name: "Past the rim with the thumb at the very top: the lock target beside it",
-        level: { stick: "target", sprint: true, thumbY: 20 },
-        devices: TOUCH,
-      },
-      { id: "level-touch-locked", name: "Sprint locked", level: { lock: true, sprint: true }, devices: TOUCH },
-      { id: "level-touch-crouched", name: "Crouched", level: { crouch: true }, devices: TOUCH },
-      { id: "level-touch-crouch-held", name: "Crouched, Crouch held", level: { down: "crouch", crouch: true }, devices: TOUCH },
-      {
-        id: "level-touch-low",
-        name: "Crouch swiped down: low crouch",
-        level: { crouch: true, low: true },
-        devices: TOUCH,
-      },
-      { id: "level-touch-torch", name: "Torch on", level: { torch: true }, devices: TOUCH },
-      {
-        id: "level-touch-night-vision",
-        name: "Wearing an outfit with night vision: Night vision shown",
-        level: { nightVision: false },
-        devices: TOUCH,
-      },
-      { id: "level-touch-night-vision-on", name: "Night vision on", level: { nightVision: true }, devices: TOUCH },
-      {
-        id: "level-touch-no-torch",
-        name: "Torch moved to the backpack: Torch hidden",
-        level: { torch: null },
-        devices: TOUCH,
-      },
-      {
-        id: "level-touch-use",
-        name: "Something with a hint or a character within reach (a door, the trader, a box, an item): Use shown",
-        level: { usable: true },
-        devices: TOUCH,
-      },
-    ],
-  },
-  // The console on touch screens (#642): the game draws the console and
-  // the main menu, the system the device's keyboard and its Paste bubble;
-  // the board shows stand-ins for them.
-  {
-    title: "Console (touch)",
-    note: "Stand-ins for what the game draws (the console, the main menu) and for the system's keyboard (with its form bar, which a page can't hide) and Paste bubble.",
-    states: [
-      { id: "console-level", name: "Level: Console beside Menu", level: {}, devices: TOUCH },
-      { id: "console-menu", name: "Main menu: Console at the top left", console: { menu: true }, devices: TOUCH },
-      { id: "console-typing", name: "Open over the level, the keyboard up, a line typed: one compact row of keys on it (landscape: the picture lifted, the prompt just above the keys)", console: { keyboard: true }, devices: TOUCH },
-      { id: "console-key-held", name: "A strip key held", console: { keyboard: true, down: "up" }, devices: TOUCH },
-      {
-        id: "console-paste",
-        name: "Paste pressed: the system's Paste bubble",
-        console: { keyboard: true, paste: true },
-        devices: TOUCH,
-      },
-      { id: "console-keyboard-hidden", name: "Keyboard hidden: the console only", console: {}, devices: TOUCH },
     ],
   },
   {

@@ -2160,6 +2160,12 @@ impl OptionsScreen {
             video_restart: self.video_restart,
             sound_restart: self.sound_restart,
             scroll: self.views.iter().map(|v| v.bar.pos).collect(),
+            scroll_bars: (0..self.views.len())
+                .map(|v| {
+                    self.bar_rect(Bar::View(v))
+                        .map(|r| [r.x, r.y, r.width, r.height])
+                })
+                .collect(),
             cursor: self.cursor,
             clicks: self.clicks.clone(),
         }
@@ -2445,6 +2451,8 @@ pub struct OptionsState {
     pub sound_restart: bool,
     /// Scroll positions of the advanced page and the key table.
     pub scroll: Vec<i32>,
+    /// Scroll-bar rectangles (`[x, y, width, height]`) of the advanced page and the key table.
+    pub scroll_bars: Vec<Option<[f32; 4]>>,
     pub cursor: [f32; 2],
     pub clicks: Vec<String>,
 }
