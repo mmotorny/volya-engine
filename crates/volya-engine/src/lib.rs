@@ -67,6 +67,7 @@ pub mod statistics_overlay;
 pub mod talk_window;
 pub mod title_menu;
 pub mod torch;
+pub mod touch_controls;
 pub mod ui_image;
 
 /// Engine version, taken from the crate manifest.
