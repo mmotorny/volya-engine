@@ -58,6 +58,9 @@ impl Walk<'_> {
             }
         }
         self.now += 16;
+        // The gamepad drives the cursor, as the app has it (#835).
+        let targets = self.screens.cursor_targets(&self.menu, self.data);
+        self.input.pad_cursor_frame(self.now as f64, &targets, true);
         self.screens.update(
             &mut self.menu,
             Frame {
@@ -73,6 +76,7 @@ impl Walk<'_> {
             },
         );
         self.input.end_frame();
+        self.input.set_pad_cursor(!self.screens.typing());
         self.screens.state(&self.menu, self.data, self.now)
     }
 
