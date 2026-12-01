@@ -1,8 +1,9 @@
 // SPDX-FileCopyrightText: 2026 Maksym Motorny
 // SPDX-License-Identifier: BSD-3-Clause
 
-//! `VLOG\x01` sealed-envelope cryptography (ECDH P-256 + HKDF-SHA256 + AES-256-GCM),
-//! byte-for-byte compatible with browser Web Crypto `crypto.subtle`.
+//! [`EncryptedLogEnvelope`] cryptography (ephemeral ECDH P-256 + HKDF-SHA256 +
+//! AES-256-GCM over Protobuf, #1317), byte-for-byte compatible with browser Web
+//! Crypto `crypto.subtle`.
 
 use aes_gcm::Aes256Gcm;
 use aes_gcm::aead::{Aead, KeyInit, Payload};
@@ -12,14 +13,12 @@ use p256::{PublicKey, SecretKey};
 use sha2::Sha256;
 
 use volya_engine_common::Result;
+use volya_engine_formats::log_bundle::{EncryptedLogEnvelope, decode_envelope, encode_envelope};
 
-pub const MAGIC: &[u8; 5] = b"VLOG\x01";
 pub const PRIVKEY_LEN: usize = 32;
 pub const PUBKEY_LEN: usize = 65;
-pub const AAD_LEN: usize = 5 + PUBKEY_LEN;
 pub const IV_LEN: usize = 12;
 pub const TAG_LEN: usize = 16;
-pub const MIN_ENVELOPE_LEN: usize = AAD_LEN + IV_LEN + TAG_LEN;
 
 const HKDF_INFO: &[u8] = b"volya-engine-log-v1";
 
@@ -140,41 +139,42 @@ pub fn seal(recipient_pub_bytes: &[u8; PUBKEY_LEN], plaintext: &[u8]) -> Result<
     let mut iv = [0u8; IV_LEN];
     fill_random(&mut iv)?;
 
-    let mut aad = [0u8; AAD_LEN];
-    aad[..5].copy_from_slice(MAGIC);
-    aad[5..].copy_from_slice(&ephemeral_pub_bytes);
-
     let cipher = Aes256Gcm::new_from_slice(&okm).map_err(|_| "invalid AES-256 key".to_owned())?;
     let ciphertext_and_tag = cipher
         .encrypt(
             (&iv).into(),
             Payload {
                 msg: plaintext,
-                aad: &aad,
+                aad: &ephemeral_pub_bytes,
             },
         )
         .map_err(|_| "AES-256-GCM encryption failed".to_owned())?;
 
-    let mut out = Vec::with_capacity(AAD_LEN + IV_LEN + ciphertext_and_tag.len());
-    out.extend_from_slice(&aad);
-    out.extend_from_slice(&iv);
-    out.extend_from_slice(&ciphertext_and_tag);
-    Ok(out)
+    Ok(encode_envelope(&EncryptedLogEnvelope {
+        p256_ephemeral_public_key: ephemeral_pub_bytes.to_vec(),
+        aes256_gcm_iv: iv.to_vec(),
+        ciphertext_and_tag,
+    }))
 }
 
-pub fn open(recipient_secret: &SecretKey, envelope: &[u8]) -> Result<Vec<u8>> {
-    if envelope.len() < MIN_ENVELOPE_LEN {
+pub fn open(recipient_secret: &SecretKey, envelope_bytes: &[u8]) -> Result<Vec<u8>> {
+    let envelope = decode_envelope(envelope_bytes)?;
+    let (ephemeral_pub, ephemeral_pub_bytes) =
+        parse_public_key_sec1(&envelope.p256_ephemeral_public_key)?;
+    let iv: &[u8; IV_LEN] = envelope.aes256_gcm_iv.as_slice().try_into().map_err(|_| {
+        format!(
+            "expected {IV_LEN}-byte AES-256-GCM IV, got {} bytes",
+            envelope.aes256_gcm_iv.len()
+        )
+    })?;
+    if envelope.ciphertext_and_tag.len() < TAG_LEN {
         return Err(format!(
-            "envelope too short: {} bytes (minimum {MIN_ENVELOPE_LEN})",
-            envelope.len()
+            "ciphertext too short: {} bytes (minimum {TAG_LEN})",
+            envelope.ciphertext_and_tag.len()
         ));
     }
-    if &envelope[..5] != MAGIC {
-        return Err("invalid envelope magic (expected VLOG\\x01)".into());
-    }
-    let (ephemeral_pub, ephemeral_pub_bytes) = parse_public_key_sec1(&envelope[5..AAD_LEN])?;
-    let recipient_pub_bytes = public_key_bytes(recipient_secret);
 
+    let recipient_pub_bytes = public_key_bytes(recipient_secret);
     let shared = p256::ecdh::diffie_hellman(
         recipient_secret.to_nonzero_scalar(),
         ephemeral_pub.as_affine(),
@@ -185,22 +185,16 @@ pub fn open(recipient_secret: &SecretKey, envelope: &[u8]) -> Result<Vec<u8>> {
         &recipient_pub_bytes,
     )?;
 
-    let aad = &envelope[..AAD_LEN];
-    let iv: &[u8; IV_LEN] = envelope[AAD_LEN..AAD_LEN + IV_LEN]
-        .try_into()
-        .expect("IV slice length checked");
-    let ciphertext_and_tag = &envelope[AAD_LEN + IV_LEN..];
-
     let cipher = Aes256Gcm::new_from_slice(&okm).map_err(|_| "invalid AES-256 key".to_owned())?;
     cipher
         .decrypt(
             iv.into(),
             Payload {
-                msg: ciphertext_and_tag,
-                aad,
+                msg: &envelope.ciphertext_and_tag,
+                aad: &ephemeral_pub_bytes,
             },
         )
-        .map_err(|_| "envelope authentication failed".into())
+        .map_err(|_| "envelope authentication failed".to_owned())
 }
 
 pub fn is_zip_archive(bytes: &[u8]) -> bool {

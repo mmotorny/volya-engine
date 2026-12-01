@@ -13,6 +13,22 @@ use volya_engine_formats::cp1251;
 /// A formatted message keeps at most this many characters (1.3).
 const MESSAGE_LENGTH: usize = 1023;
 
+/// Incremental changes to the log since the last [`Log::take_session_delta`],
+/// so the platform's chunked session bundle records `xray_player.log` lines in
+/// lockstep with the diagnostic trace's chunks without changing [`Log::take_file`]'s
+/// `console-log.md` §3.3 schedule (`#1311`).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SessionLogDelta {
+    /// Whether the log file has been set up (`set_up_file` ran).
+    pub file_set_up: bool,
+    /// Whether `clear_log` (`Log::clear`) ran since the last call, discarding
+    /// all lines recorded before `appended`.
+    pub cleared: bool,
+    /// CP1251 `line + "\r\n"` bytes appended since the last call (or since the
+    /// latest `clear` within that window), once `file_set_up` is true.
+    pub appended: Vec<u8>,
+}
+
 /// The log's lines, and the log file's contents to store.
 #[derive(Clone, Debug, Default)]
 pub struct Log {
@@ -24,6 +40,12 @@ pub struct Log {
     /// The file's contents written since the last [`Log::take_file`]: each
     /// write replaces the whole file, so only the last one matters.
     file: Option<Vec<u8>>,
+    /// Index into `lines` already handed out by [`Log::take_session_delta`].
+    delta_cursor: usize,
+    /// Whether [`Log::clear`] ran since the last [`Log::take_session_delta`].
+    delta_cleared: bool,
+    /// Whether `file_set_up` has been reported once by [`Log::take_session_delta`].
+    delta_reported_setup: bool,
 }
 
 impl Log {
@@ -98,6 +120,8 @@ impl Log {
     /// Empties the log (`clear_log`, 3.6).
     pub fn clear(&mut self) {
         self.lines.clear();
+        self.delta_cursor = 0;
+        self.delta_cleared = true;
     }
 
     /// Sets the log file up, at the end of the file system's setup (3.3):
@@ -115,11 +139,7 @@ impl Log {
         }
         let mut file = Vec::new();
         for line in &self.lines {
-            match cp1251::encode(line) {
-                Some(bytes) => file.extend(bytes),
-                None => file.extend(line.as_bytes()),
-            }
-            file.extend(b"\r\n");
+            encode_line_crlf(&mut file, line);
         }
         self.file = Some(file);
     }
@@ -128,6 +148,33 @@ impl Log {
     /// platform to store.
     pub fn take_file(&mut self) -> Option<Vec<u8>> {
         self.file.take()
+    }
+
+    /// Incremental CP1251 `line + "\r\n"` changes (and any `clear_log`) since
+    /// the last call once [`Self::set_up_file`] has run, for the platform's
+    /// chunked session log bundle (`#1311`).
+    pub fn take_session_delta(&mut self) -> Option<SessionLogDelta> {
+        if !self.file_set_up {
+            return None;
+        }
+        let new_setup = !self.delta_reported_setup;
+        let cleared = self.delta_cleared;
+        let has_new_lines = self.delta_cursor < self.lines.len();
+        if !new_setup && !cleared && !has_new_lines {
+            return None;
+        }
+        self.delta_reported_setup = true;
+        self.delta_cleared = false;
+        let mut appended = Vec::new();
+        for line in &self.lines[self.delta_cursor..] {
+            encode_line_crlf(&mut appended, line);
+        }
+        self.delta_cursor = self.lines.len();
+        Some(SessionLogDelta {
+            file_set_up: true,
+            cleared,
+            appended,
+        })
     }
 
     /// A fatal error (3.3): its report is written to the log, then the
@@ -197,6 +244,16 @@ impl<'a> FatalReport<'a> {
         text.push('\n');
         text
     }
+}
+
+/// Encodes one line in Windows-1251 (falling back to UTF-8 when unrepresentable)
+/// followed by CR LF (`console-log.md` §3.2).
+fn encode_line_crlf(out: &mut Vec<u8>, line: &str) {
+    match cp1251::encode(line) {
+        Some(bytes) => out.extend(bytes),
+        None => out.extend(line.as_bytes()),
+    }
+    out.extend(b"\r\n");
 }
 
 /// C's `%f`.
@@ -345,5 +402,46 @@ mod tests {
             written(|l| l.cannot_write("z:\\logs\\xray_root.log", "Permission denied")),
             ["!Can't write file: 'z:\\logs\\xray_root.log'. Error: 'Permission denied'."]
         );
+    }
+
+    #[test]
+    fn session_deltas_track_setup_incremental_lines_and_clear_log() {
+        let mut log = Log::default();
+        log.write("before setup");
+        assert_eq!(log.take_session_delta(), None, "silent before set_up_file");
+
+        log.set_up_file();
+        assert_eq!(
+            log.take_session_delta(),
+            Some(SessionLogDelta {
+                file_set_up: true,
+                cleared: false,
+                appended: b"before setup\r\n".to_vec(),
+            })
+        );
+        assert_eq!(log.take_session_delta(), None);
+
+        log.write("я\nnext");
+        assert_eq!(
+            log.take_session_delta(),
+            Some(SessionLogDelta {
+                file_set_up: true,
+                cleared: false,
+                appended: b"\xff\r\nnext\r\n".to_vec(),
+            })
+        );
+        assert_eq!(log.take_session_delta(), None);
+
+        log.clear();
+        log.write("* Log file has been cleaned successfully!");
+        assert_eq!(
+            log.take_session_delta(),
+            Some(SessionLogDelta {
+                file_set_up: true,
+                cleared: true,
+                appended: b"* Log file has been cleaned successfully!\r\n".to_vec(),
+            })
+        );
+        assert_eq!(log.take_session_delta(), None);
     }
 }

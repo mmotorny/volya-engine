@@ -19,8 +19,13 @@ async function until(ok, what, ms = 5000) {
   }
 }
 
-/** The logs' Download button in Settings. */
-const logDownload = () => [...document.querySelectorAll("#game .panel-action")].find((b) => /^Download logs$|Preparing|logs$/.test(b.textContent));
+/** The "Send logs automatically" checkbox in Settings' Logs panel. */
+const sendLogsToggle = (panel) => {
+  const row = [...panel.querySelectorAll(".switch")].find(
+    (s) => s.querySelector("strong")?.textContent === "Send logs automatically",
+  );
+  return row?.querySelector('input[type="checkbox"]') ?? null;
+};
 
 /** Opens Settings; its Logs panel. */
 async function openSettingsLogs() {
@@ -43,26 +48,43 @@ async function resumeLog() {
 }
 
 /**
- * The files of a ZIP archive whose files are stored (APPNOTE.TXT): name to
- * bytes, read through its central directory, each checked against its
- * local header.
+ * Reads a ZIP archive (APPNOTE.TXT, stored method 0 or raw DEFLATE method 8):
+ * name to `{ bytes, method, compressedSize }`, read through its central
+ * directory, each entry checked against its local header and inflated when
+ * compressed.
  */
-function unzip(bytes) {
+async function unzipEntries(bytes) {
   const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
   const end = bytes.length - 22;
   assertEqual(view.getUint32(end, true), 0x06054b50, "the archive's end record");
   const files = new Map();
   let at = view.getUint32(end + 16, true);
+  assertEqual(at + view.getUint32(end + 12, true), end, "central directory end");
   for (let i = 0; i < view.getUint16(end + 10, true); i++) {
     assertEqual(view.getUint32(at, true), 0x02014b50, "a central directory entry");
-    assertEqual(view.getUint16(at + 10, true), 0, "stored");
-    const size = view.getUint32(at + 20, true);
+    const method = view.getUint16(at + 10, true);
+    assert(method === 0 || method === 8, `unexpected ZIP method ${method}`);
+    const compressedSize = view.getUint32(at + 20, true);
+    const uncompressedSize = view.getUint32(at + 24, true);
     const nameLength = view.getUint16(at + 28, true);
     const name = new TextDecoder().decode(bytes.subarray(at + 46, at + 46 + nameLength));
     const local = view.getUint32(at + 42, true);
     assertEqual(view.getUint32(local, true), 0x04034b50, "a local header");
+    assertEqual(view.getUint16(local + 8, true), method, "local method");
+    assertEqual(view.getUint32(local + 18, true), compressedSize, "local compressed size");
+    assertEqual(view.getUint32(local + 22, true), uncompressedSize, "local uncompressed size");
     const data = local + 30 + view.getUint16(local + 26, true) + view.getUint16(local + 28, true);
-    files.set(name, bytes.subarray(data, data + size));
+    const raw = bytes.subarray(data, data + compressedSize);
+    let content;
+    if (method === 0) {
+      assertEqual(compressedSize, uncompressedSize, "stored size");
+      content = raw.slice();
+    } else {
+      const stream = new Blob([raw]).stream().pipeThrough(new DecompressionStream("deflate-raw"));
+      content = new Uint8Array(await new Response(stream).arrayBuffer());
+      assertEqual(content.byteLength, uncompressedSize, "inflated size");
+    }
+    files.set(name, { bytes: content, method, compressedSize });
     at += 46 + nameLength + view.getUint16(at + 30, true) + view.getUint16(at + 32, true);
   }
   return files;
@@ -88,27 +110,18 @@ async function putGameLog(text) {
 }
 
 /**
- * Presses Download logs; the saved file's name, the files in it, and the
+ * Calls the `logs` op and unpacks its DEFLATE `.zip`: the files in it and the
  * performance log's trace (if it holds one).
  */
-async function downloadLog() {
-  const click = HTMLAnchorElement.prototype.click;
-  let link = null;
-  HTMLAnchorElement.prototype.click = function () {
-    link = this;
-  };
-  try {
-    logDownload().click();
-    await until(() => link, "nothing was saved", 15000);
-  } finally {
-    HTMLAnchorElement.prototype.click = click;
-  }
-  const files = unzip(new Uint8Array(await (await fetch(link.href)).arrayBuffer()));
+async function readLogArchive(args = {}) {
+  const { zip } = await volya.call("logs", args);
+  const entries = await unzipEntries(zip);
+  const files = new Map([...entries].map(([k, v]) => [k, v.bytes]));
   assert([...files.keys()].every((n) => n === "xray_player.log" || n === "performance-log.json"), `files ${[...files.keys()]}`);
   const json = files.get("performance-log.json");
   const trace = json ? JSON.parse(new TextDecoder().decode(json)) : null;
   if (trace) checkTraceFormat(trace);
-  return { name: link.download, files, trace };
+  return { zip, entries, files, trace };
 }
 
 /**
@@ -693,7 +706,7 @@ export const tests = {
     return `update() unreachable: ${rejection}; navigator.onLine ${navigator.onLine}`;
   },
 
-  "Delete saves, settings, and logs: asks first, deletes only those, and the game then starts from the defaults": async () => {
+  "Delete saves and settings: asks first, deletes saves, settings, and any stored logs, and the game then starts from the defaults": async () => {
     const dir = await (await navigator.storage.getDirectory()).getDirectoryHandle("volya-engine", { create: true });
     const put = async (at, name, text) => {
       const writable = await (await at.getFileHandle(name, { create: true })).createWritable();
@@ -709,31 +722,33 @@ export const tests = {
     await put(dir, "user.ltx", "bind forward kT\r\n");
     await put(await dir.getDirectoryHandle("savedgames", { create: true }), "test.sav", "test");
     await put(await dir.getDirectoryHandle("logs", { create: true }), "xray_player.log", "line\r\n");
+    await put(await dir.getDirectoryHandle("pending-logs", { create: true }), "0001.vlog", "\x0a\x02\x04\x00");
     const storage = JSON.stringify(Object.entries(localStorage).sort());
+    localStorage.setItem("volya-engine.last-log-sent-at", "1795982640000");
     const cached = (await caches.keys()).sort().join();
     volya.diagnostics.event("test before deleting", { run: "smoke" });
     await volya.call("diagnostic_log");
-    const others = (await names()).filter((n) => !["user.ltx", "savedgames", "logs", "diagnostic-log"].includes(n));
+    const others = (await names()).filter((n) => !["user.ltx", "savedgames", "logs", "pending-logs", "diagnostic-log"].includes(n));
     await volya.showSettings();
-    const remove = button("Delete saves, settings, and logs");
-    assert(remove?.closest(".danger-zone"), "no Delete saves, settings, and logs in the danger zone");
+    const remove = button("Delete saves and settings");
+    assert(remove?.closest(".danger-zone"), "no Delete saves and settings in the danger zone");
     assertEqual(
       remove.closest(".danger-item").querySelector(".note").textContent,
-      "Deletes the game's saves, settings, and logs from this app's storage. The game then starts with its default settings.",
+      "Deletes the game's saves and settings from this app's storage. The game then starts with its default settings.",
       "the note",
     );
     // Asked first; Escape (the keyboard) cancels.
     remove.click();
     const ask = document.querySelector("#game .confirm");
-    assertEqual(ask?.querySelector("strong").textContent, "Delete the game's saves, settings, and logs?", "the question");
+    assertEqual(ask?.querySelector("strong").textContent, "Delete the game's saves and settings?", "the question");
     assertEqual(document.activeElement?.textContent, "Cancel", "focus on Cancel");
     document.activeElement.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
-    await until(() => !document.querySelector("#game .confirm") && button("Delete saves, settings, and logs"), "Escape didn't cancel");
-    assertEqual(document.activeElement?.textContent, "Delete saves, settings, and logs", "focus back on the button");
+    await until(() => !document.querySelector("#game .confirm") && button("Delete saves and settings"), "Escape didn't cancel");
+    assertEqual(document.activeElement?.textContent, "Delete saves and settings", "focus back on the button");
     assert((await names()).includes("user.ltx"), "deleted though cancelled");
-    button("Delete saves, settings, and logs").click();
+    button("Delete saves and settings").click();
     button("Delete").click();
-    await until(() => document.querySelector('#game [role="status"]')?.textContent === "Saves, settings, and logs deleted", "not deleted");
+    await until(() => document.querySelector('#game [role="status"]')?.textContent === "Saves and settings deleted", "not deleted");
     // The performance log starts anew.
     const status = await volya.call("diagnostic_log_status");
     assert(status.on, "the performance log is off");
@@ -746,10 +761,10 @@ export const tests = {
     assertEqual((await caches.keys()).sort().join(), cached, "the offline copy changed");
     // Nothing left to delete: not offered, nor for the game's log alone.
     await volya.showSettings();
-    assert(!button("Delete saves, settings, and logs"), "offered with nothing stored");
+    assert(!button("Delete saves and settings"), "offered with nothing stored");
     await put(await dir.getDirectoryHandle("logs", { create: true }), "xray_player.log", "line\r\n");
     await volya.showSettings();
-    assert(!button("Delete saves, settings, and logs"), "offered for the game's log alone");
+    assert(!button("Delete saves and settings"), "offered for the game's log alone");
     await dir.removeEntry("logs", { recursive: true });
   },
 
@@ -768,7 +783,7 @@ export const tests = {
       button("Delete game files").click();
       const ask = doc().querySelector("#game .confirm");
       assertEqual(ask?.querySelector("strong").textContent, "Delete the game files?", "the question");
-      assertEqual(ask.querySelector("span")?.textContent, "The game's saves, settings, and logs stay.", "the detail");
+      assertEqual(ask.querySelector("span")?.textContent, "The game's saves and settings stay.", "the detail");
       assert(ask.closest(".danger-zone"), "not in the danger zone");
       assertEqual(doc().activeElement?.textContent, "Cancel", "focus on Cancel");
       doc().activeElement.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
@@ -782,6 +797,7 @@ export const tests = {
   "the UX audit page renders every state on every device": async () => {
     const { DEVICES, STATES } = await import(`${base}ux-audit/states.js`);
     const failed = [];
+    const logTexts = new Map();
     for (const device of DEVICES) {
       for (const state of STATES) {
         const frame = Object.assign(document.createElement("iframe"), { width: device.width, height: device.height });
@@ -802,6 +818,28 @@ export const tests = {
           ok = doc?.documentElement?.dataset.ready === "true" && (shown || state.startError);
         }
         if (!ok) failed.push(`${device.id}/${state.id}`);
+        const doc = frame.contentDocument;
+        if (doc && ok) {
+          if (doc.querySelector(".log-status-pill, .shell-top")) {
+            failed.push(`${device.id}/${state.id}: unexpected header log-status-pill`);
+          }
+          if (state.screen === "settings") {
+            const statusLine = doc.querySelector("#game .log-status-line");
+            if (state.sendLogs || state.logUpload || state.lastLogSentAt) {
+              if (!statusLine || statusLine.hidden || !statusLine.textContent.trim()) {
+                failed.push(`${device.id}/${state.id}: log-status-line hidden`);
+              } else {
+                const overflow = doc.documentElement.scrollWidth - device.width;
+                if (overflow > 0) failed.push(`${device.id}/${state.id}: horizontal overflow ${overflow}px`);
+                const snapshot = statusLine.closest(".panel")?.innerText.trim() ?? "";
+                if (!logTexts.has(state.id)) logTexts.set(state.id, snapshot);
+                else if (logTexts.get(state.id) !== snapshot) failed.push(`${device.id}/${state.id}: text differs by device`);
+              }
+            } else if (!statusLine || !statusLine.hidden) {
+              failed.push(`${device.id}/${state.id}: unexpected visible log-status-line`);
+            }
+          }
+        }
         frame.remove();
       }
     }
@@ -929,21 +967,27 @@ export const tests = {
     assert(!root.hasAttribute("data-zoomed"), "marked zoomed at scale 1");
   },
 
-  "diagnostic log: on from the start, Settings offers only Download logs; off (tests), nothing runs for it per frame": async () => {
+  "diagnostic log: on from the start, Settings offers Send logs automatically (off by default); off (tests), nothing runs for it per frame": async () => {
     assert(volya.diagnostics.enabled() && (await volya.call("diagnostic_log_status")).on, "off at the start");
     assertEqual(localStorage.getItem("volya-engine.diagnostic-log"), null, "the old setting is kept");
+    localStorage.removeItem("volya-engine.send-logs");
+    assertEqual(volya.logUpload.sendLogsEnabled(), false, "Send logs automatically should default to off");
     const panel = await openSettingsLogs();
-    const controls = [...panel.querySelectorAll("button, input")].filter((c) => !c.hidden).map((c) => c.textContent);
-    assertEqual(controls, ["Download logs"], "the Logs panel's controls");
     assert(!panel.hidden, "the Logs panel is hidden");
-    const gameLog = (await volya.call("game_log_status")).present;
+    const controls = [...panel.querySelectorAll("button, input")].filter((c) => !c.hidden);
+    const toggle = sendLogsToggle(panel);
+    assert(toggle && controls.length === 1 && controls[0] === toggle, "the Logs panel's controls");
+    assertEqual(toggle.checked, false, "unchecked by default");
     assertEqual(
       panel.querySelector(".note")?.textContent,
-      gameLog
-        ? "The game's log and Volya Engine's performance log, kept on this device. Download them to report a problem."
-        : "Volya Engine's performance log, kept on this device. Download it to report a problem.",
+      "Sends each session's game and performance logs when a game ends.",
       "the description",
     );
+    toggle.click();
+    assertEqual([toggle.checked, localStorage.getItem("volya-engine.send-logs"), volya.logUpload.sendLogsEnabled()], [true, "1", true], "toggled on");
+    toggle.click();
+    assertEqual([toggle.checked, localStorage.getItem("volya-engine.send-logs"), volya.logUpload.sendLogsEnabled()], [false, "0", false], "toggled off");
+    localStorage.removeItem("volya-engine.send-logs");
     await volya.diagnostics.setEnabled(false, volya.call);
     try {
       const off = await volya.call("debug_diagnostics_bench", { frames: 20000 });
@@ -958,9 +1002,9 @@ export const tests = {
     }
   },
 
-  "diagnostic log: it records; Download logs saves a .zip with its trace and the game's log": async () => {
-    await openSettingsLogs();
-    assert(!logDownload()?.hidden, "no Download logs");
+  "diagnostic log: it records; logs builds a DEFLATE .zip with its trace and the game's log": async () => {
+    const panel = await openSettingsLogs();
+    assert(sendLogsToggle(panel) && !panel.hidden, "no Logs panel");
     const on = await volya.call("debug_diagnostics_bench", { frames: 20000 });
     // A few long frames, and a page event.
     await volya.call("debug_frame_cost", { ms: 70 });
@@ -980,8 +1024,10 @@ export const tests = {
       await volya.call("input_capture", { on: false });
     }
     await sleep(1300);
-    const { name, files, trace } = await downloadLog();
-    assert(/^volya-engine-logs-\d{4}-\d\d-\d\d-version-[0-9A-Za-z+-]+\.zip$/.test(name), `file name ${name}`);
+    const { entries, files, trace } = await readLogArchive();
+    const perfEntry = entries.get("performance-log.json");
+    assertEqual(perfEntry?.method, 8, "performance-log.json should be DEFLATE-compressed");
+    assert(perfEntry.compressedSize < perfEntry.bytes.byteLength, "DEFLATE did not shrink performance-log.json");
     assertEqual(files.has("xray_player.log"), (await volya.call("game_log_status")).present, "the game's log in the archive");
     const events = trace.traceEvents;
     const pid = events.findLast((e) => e.name === "session").pid;
@@ -1039,7 +1085,7 @@ export const tests = {
         assert(series(key) > 0, `no ${key} series`);
       }
     }
-    assertEqual(trace.otherData.cap_bytes, 2 * 2 ** 20, "cap");
+    assertEqual(trace.otherData.cap_bytes, 1 * 2 ** 20, "cap");
     return `recording a frame's spans while on: ${on.us_per_frame.toFixed(2)} µs; ${events.length} events; audio ${volya.audioState()}`;
   },
 
@@ -1143,15 +1189,21 @@ export const tests = {
     }
   },
 
-  "diagnostic log: the 2 MiB cap holds, the oldest go first": async () => {
-    const { bytes } = await volya.call("debug_diagnostics_fill", { events: 25000 });
-    assert(bytes <= 2 * 2 ** 20 && bytes > 1.5 * 2 ** 20, `log of ${bytes} bytes`);
-    const { trace } = await downloadLog();
+  "diagnostic log: the 1 MiB cap holds, the oldest go first, and session headers survive wrapping": async () => {
+    volya.diagnostics.event("settings", { vid_mode: "1280x720" });
+    volya.diagnostics.event("video mode", { width: 1280, height: 720, canvas_width: 1280, canvas_height: 720 });
+    const { bytes } = await volya.call("debug_diagnostics_fill", { events: 15000 });
+    assert(bytes <= 1 * 2 ** 20 && bytes > 0.75 * 2 ** 20, `log of ${bytes} bytes`);
+    const { trace } = await readLogArchive();
     const fill = trace.traceEvents.filter((e) => e.name?.startsWith("fill "));
     const first = Number(fill[0].name.slice(5));
     assert(first > 0, "the oldest weren't dropped");
-    assertEqual(fill.at(-1).name, "fill 0024999", "the newest");
-    assertEqual(fill.length, 25000 - first, "a gap");
+    assertEqual(fill.at(-1).name, "fill 0014999", "the newest");
+    assertEqual(fill.length, 15000 - first, "a gap");
+    assertEqual(trace.traceEvents.filter((e) => e.ph === "M" && e.name === "process_name").length, 1, "process_name preserved once");
+    assertEqual(trace.traceEvents.filter((e) => e.name === "session").length, 1, "session preserved once");
+    assertEqual(trace.traceEvents.find((e) => e.name === "settings")?.args.vid_mode, "1280x720", "settings preserved across wrap");
+    assertEqual(trace.traceEvents.find((e) => e.name === "video mode")?.args.width, 1280, "video mode preserved across wrap");
     return `kept ${bytes} bytes: fill ${first} on`;
   },
 
@@ -1205,23 +1257,611 @@ export const tests = {
     }
   },
 
-  "the game's log: in the .zip byte for byte; with no logs, no Logs panel": async () => {
+  "the game's log: in the .zip byte for byte, tail-capped past 256 KiB; Logs panel stays visible without logs": async () => {
     const root = await (await navigator.storage.getDirectory()).getDirectoryHandle("volya-engine", { create: true });
     await root.removeEntry("logs", { recursive: true }).catch(() => {});
     await pauseLog();
     try {
-      assert((await openSettingsLogs()).hidden, "a Logs panel with no logs");
+      const emptyPanel = await openSettingsLogs();
+      assert(!emptyPanel.hidden && sendLogsToggle(emptyPanel), "Logs panel must stay visible before any logs exist");
+      const emptyLogs = await volya.call("logs").then(() => "ok", (e) => e.message);
+      assertEqual(emptyLogs, "no logs here", "logs op with no logs");
       const text = "line\r\n \r\nя?\r\n";
       await putGameLog(text);
-      const panel = await openSettingsLogs();
-      assert(!panel.hidden && !logDownload().hidden, "the game's log isn't offered");
-      assertEqual(panel.querySelector(".note")?.textContent, "The game's log, kept on this device. Download it to report a problem.", "the description");
-      const { files, trace } = await downloadLog();
+      const { files, trace } = await readLogArchive();
       assertEqual([[...files.keys()].join(), trace], ["xray_player.log", null], "the archive's files");
       assertEqual(new TextDecoder().decode(files.get("xray_player.log")), text, "the game's log, byte for byte");
+
+      // A game log exceeding 256 KiB is tail-capped cleanly at a line boundary.
+      const lines = Array.from({ length: 12000 }, (_, i) => `* line ${String(i).padStart(6, "0")} padding-bytes\r\n`).join("");
+      assert(lines.length > 300 * 1024, "oversized fixture");
+      await putGameLog(lines);
+      const { files: cappedFiles } = await readLogArchive();
+      const cappedBytes = cappedFiles.get("xray_player.log");
+      assert(cappedBytes.byteLength <= 256 * 1024 && cappedBytes.byteLength > 240 * 1024, `capped size ${cappedBytes.byteLength}`);
+      const cappedText = new TextDecoder().decode(cappedBytes);
+      assert(cappedText.startsWith("* line ") && cappedText.endsWith("* line 011999 padding-bytes\r\n"), "line-aligned tail");
     } finally {
       await root.removeEntry("logs", { recursive: true }).catch(() => {});
       await volya.diagnostics.setEnabled(true, volya.call);
+    }
+  },
+
+  "automatic E2EE log upload: sends < 63 KiB EncryptedLogEnvelope keepalive POST unconditionally, keeps chunk 0 + aligned tail chunks across multi-MiB wrap, queues offline (capped to 3), and recovers crashes": async () => {
+    const recipient = await crypto.subtle.generateKey({ name: "ECDH", namedCurve: "P-256" }, true, ["deriveBits"]);
+    const recipientPubRaw = new Uint8Array(await crypto.subtle.exportKey("raw", recipient.publicKey));
+    const recipientPubHex = Array.from(recipientPubRaw, (b) => b.toString(16).padStart(2, "0")).join("");
+
+    const toBase64 = (bytes) => {
+      let binary = "";
+      for (let i = 0; i < bytes.length; i++) binary += String.fromCharCode(bytes[i]);
+      return btoa(binary);
+    };
+    const fromBase64 = (b64) => {
+      const text = atob(b64);
+      const out = new Uint8Array(text.length);
+      for (let i = 0; i < text.length; i++) out[i] = text.charCodeAt(i);
+      return out;
+    };
+
+    async function openEnvelope(envelope) {
+      assert(
+        !(envelope[0] === 0x56 && envelope[1] === 0x4c && envelope[2] === 0x4f && envelope[3] === 0x47),
+        "EncryptedLogEnvelope carries zero VLOG magic bytes",
+      );
+      const decoded = await volya.call("debug_decode_log_envelope", { envelope_base64: toBase64(envelope) });
+      const ephemeralPubRaw = fromBase64(decoded.ephemeral_pub_base64);
+      const iv = fromBase64(decoded.iv_base64);
+      const ciphertextAndTag = fromBase64(decoded.ciphertext_base64);
+      assertEqual(ephemeralPubRaw.byteLength, 65, "65-byte SEC1 ephemeral key");
+      assertEqual(ephemeralPubRaw[0], 0x04, "uncompressed SEC1 point");
+      assertEqual(iv.byteLength, 12, "12-byte AES-GCM IV");
+      assert(ciphertextAndTag.byteLength >= 16, "ciphertext carries 16-byte GCM tag");
+      const ephemeralPub = await crypto.subtle.importKey("raw", ephemeralPubRaw, { name: "ECDH", namedCurve: "P-256" }, false, []);
+      const sharedBits = await crypto.subtle.deriveBits({ name: "ECDH", public: ephemeralPub }, recipient.privateKey, 256);
+      const salt = new Uint8Array(130);
+      salt.set(ephemeralPubRaw, 0);
+      salt.set(recipientPubRaw, 65);
+      const hkdfKey = await crypto.subtle.importKey("raw", sharedBits, "HKDF", false, ["deriveKey"]);
+      const aesKey = await crypto.subtle.deriveKey(
+        { name: "HKDF", hash: "SHA-256", salt, info: new TextEncoder().encode("volya-engine-log-v1") },
+        hkdfKey,
+        { name: "AES-GCM", length: 256 },
+        false,
+        ["decrypt"],
+      );
+      const plain = await crypto.subtle.decrypt(
+        { name: "AES-GCM", iv, additionalData: ephemeralPubRaw },
+        aesKey,
+        ciphertextAndTag,
+      );
+      return new Uint8Array(plain);
+    }
+
+    async function openEnvelopeEntries(envelope) {
+      const bundleBytes = await openEnvelope(envelope);
+      const inflated = new Uint8Array(
+        await new Response(new Blob([bundleBytes]).stream().pipeThrough(new DecompressionStream("deflate-raw"))).arrayBuffer(),
+      );
+      assert(inflated.byteLength > 0, "deflate-raw stream non-empty");
+      const { zip } = await volya.call("debug_decode_log_bundle", { bundle_base64: toBase64(bundleBytes) });
+      return unzipEntries(zip);
+    }
+
+    const root = await (await navigator.storage.getDirectory()).getDirectoryHandle("volya-engine", { create: true });
+    const hasPendingDir = async () => {
+      try {
+        await root.getDirectoryHandle("pending-logs", { create: false });
+        return true;
+      } catch {
+        return false;
+      }
+    };
+    const pendingCount = async () => {
+      try {
+        const dir = await root.getDirectoryHandle("pending-logs", { create: false });
+        let n = 0;
+        for await (const [name, h] of dir.entries()) if (h.kind === "file" && name.endsWith(".vlog")) n++;
+        return n;
+      } catch {
+        return 0;
+      }
+    };
+
+    const originalFetch = globalThis.fetch;
+    const uploadEndpoint = "https://volya-engine.test/v1/logs";
+    let failNetwork = false;
+    const uploaded = [];
+    const seenKeepalive = [];
+    globalThis.volyaLogUploadUrl = uploadEndpoint;
+    globalThis.volyaLogPublicKey = recipientPubHex;
+    globalThis.fetch = async (input, init) => {
+      const url = typeof input === "string" ? input : input.url;
+      if (url === uploadEndpoint) {
+        if (failNetwork) throw new TypeError("Failed to fetch");
+        assertEqual(init?.method, "POST", "upload method");
+        assertEqual(init?.mode, "cors", "upload mode");
+        assertEqual(init?.credentials, "omit", "upload credentials");
+        assertEqual(init?.headers, undefined, "CORS-simple upload omits custom headers");
+        const body = init.body instanceof Uint8Array ? init.body.slice() : new Uint8Array(init.body);
+        assert(body.byteLength < 63 * 1024, `sealed EncryptedLogEnvelope ${body.byteLength} B >= 63 KiB`);
+        assertEqual(init?.keepalive, true, "every upload uses keepalive: true unconditionally");
+        uploaded.push(body);
+        seenKeepalive.push(init?.keepalive);
+        return new Response(JSON.stringify({ ok: true, key: `logs:${Date.now()}:deadbeef` }), { status: 201 });
+      }
+      return originalFetch(input, init);
+    };
+
+    try {
+      await volya.logUpload.clearPendingLogs();
+      const panel = await openSettingsLogs();
+      const toggle = sendLogsToggle(panel);
+      if (!toggle.checked) toggle.click();
+      assert(volya.logUpload.sendLogsEnabled(), "Send logs automatically enabled");
+
+      // 1. Online <= 63 KiB upload: posts immediately with keepalive: true without creating OPFS pending-logs/.
+      const directStatus = await volya.call("debug_begin_game_session");
+      const directPid = directStatus.session.pid;
+      assertEqual(JSON.parse(localStorage.getItem("volya-engine.active-game-session") ?? "null")?.pid, directPid, "active session marker recorded");
+      volya.diagnostics.event("direct keepalive", { seq: 0, mixed: 12.5 });
+      await putGameLog("* direct keepalive\r\n");
+      volya.diagnostics.end("quit", "left the game");
+      await until(
+        async () =>
+          uploaded.length === 1 &&
+          localStorage.getItem("volya-engine.active-game-session") === null &&
+          !(await volya.call("game_log_status")).present &&
+          (await volya.call("diagnostic_log_status")).bytes === 0 &&
+          volya.logUpload.uploadStatus().state === "sent",
+        "direct keepalive upload did not complete",
+      );
+      assertEqual(seenKeepalive[0], true, "direct <= 63 KiB upload uses keepalive: true");
+      assertEqual(await hasPendingDir(), false, "happy-path keepalive upload never touches OPFS pending-logs/");
+      const directEntries = await openEnvelopeEntries(uploaded[0]);
+      assertEqual(new TextDecoder().decode(directEntries.get("xray_player.log").bytes), "* direct keepalive\r\n", "direct game log");
+      const directTrace = JSON.parse(new TextDecoder().decode(directEntries.get("performance-log.json").bytes));
+      checkTraceFormat(directTrace);
+      assert(directTrace.traceEvents.every((e) => e.pid === directPid) && directTrace.traceEvents.some((e) => e.name === "direct keepalive"), "direct trace");
+
+      // 2. Offline <= 63 KiB sessions: fall back to OPFS pending-logs/, clear raw logs once persisted, cap to latest 3.
+      failNetwork = true;
+      const sessionPids = [];
+      for (let i = 0; i < 4; i++) {
+        const status = await volya.call("debug_begin_game_session");
+        const pid = status.session.pid;
+        assert(sessionPids.length === 0 || pid > sessionPids.at(-1), `strictly increasing gameplay pid (${pid})`);
+        sessionPids.push(pid);
+        assertEqual(JSON.parse(localStorage.getItem("volya-engine.active-game-session") ?? "null")?.pid, pid, "active gameplay session recorded");
+        volya.diagnostics.event(`offline session ${i}`, { seq: i });
+        await putGameLog(`* session ${i}\r\n`);
+        volya.diagnostics.end("quit", "left the game");
+        const expectedQueued = Math.min(i + 1, 3);
+        await until(
+          async () =>
+            localStorage.getItem("volya-engine.active-game-session") === null &&
+            (await pendingCount()) === expectedQueued &&
+            volya.logUpload.uploadStatus().state === "waiting" &&
+            !(await volya.call("game_log_status")).present &&
+            (await volya.call("diagnostic_log_status")).bytes === 0,
+          `session ${i} not queued in OPFS after failed fetch`,
+        );
+        assertEqual(await storedGameLog(), null, `session ${i} raw xray_player.log cleared`);
+        assertEqual(
+          JSON.parse((await volya.call("diagnostic_log", { stored_only: true })).text).traceEvents.length,
+          0,
+          `session ${i} raw diagnostic-log segments cleared`,
+        );
+        // A second end or duplicate queue attempt for the same gameplay session pid is ignored.
+        assertEqual(await volya.logUpload.queueSessionLog(pid, { call: volya.call }), false, "duplicate session pid skipped");
+      }
+      assertEqual(await pendingCount(), 3, "pending-logs capped to latest 3 envelopes");
+      assertEqual(uploaded.length, 1, "nothing uploaded while offline");
+
+      // visibilitychange no longer triggers upload retries (keepalive handles normal exit; online + startup handle offline queue).
+      failNetwork = false;
+      document.dispatchEvent(new Event("visibilitychange"));
+      await sleep(50);
+      assertEqual([uploaded.length, await pendingCount()], [1, 3], "visibilitychange does not retry pending-logs");
+
+      // Reconnect: online event flushes the 3 retained envelopes and deletes them from OPFS.
+      dispatchEvent(new Event("online"));
+      await until(async () => uploaded.length === 4 && (await pendingCount()) === 0, "pending-logs did not flush on reconnect", 10000);
+      assertEqual((await volya.call("game_log_status")).present, false, "game_log_status empty after upload");
+      assertEqual((await volya.call("diagnostic_log_status")).bytes, 0, "diagnostic_log_status empty after upload");
+
+      for (let idx = 0; idx < 3; idx++) {
+        assertEqual(seenKeepalive[idx + 1], true, `session ${idx + 1} sent with keepalive`);
+        const entries = await openEnvelopeEntries(uploaded[idx + 1]);
+        const logText = new TextDecoder().decode(entries.get("xray_player.log").bytes);
+        assertEqual(logText, `* session ${idx + 1}\r\n`, `session ${idx + 1} game log`);
+        const trace = JSON.parse(new TextDecoder().decode(entries.get("performance-log.json").bytes));
+        checkTraceFormat(trace);
+        assert(trace.traceEvents.every((e) => e.pid === sessionPids[idx + 1]), `session ${idx + 1} isolated pid`);
+        assert(!trace.traceEvents.some((e) => e.name === `offline session ${idx}`), `session ${idx + 1} did not merge prior session`);
+        assert(trace.traceEvents.some((e) => e.name === `offline session ${idx + 1}`), `session ${idx + 1} marker`);
+        assertEqual(trace.traceEvents.at(-1)?.name, "engine.end", `session ${idx + 1} ends with engine.end`);
+      }
+
+      // 3. Mid-gameplay crash recovery: ACTIVE_SESSION_KEY stays set until upload or writePendingEnvelope succeeds.
+      const crashedStatus = await volya.call("debug_begin_game_session");
+      const crashedPid = crashedStatus.session.pid;
+      assertEqual(JSON.parse(localStorage.getItem("volya-engine.active-game-session") ?? "null")?.pid, crashedPid, "active session marker written");
+      volya.diagnostics.event("crashed level", { level: "l01_escape" });
+      await putGameLog("* crashed game log\r\n");
+
+      // A stale clear_session_logs for an older pid never wipes a newer game session's raw logs.
+      assertEqual((await volya.call("clear_session_logs", { pid: sessionPids[0] })).cleared, false, "stale clear_session_logs skipped");
+      assert((await volya.call("game_log_status")).present && (await volya.call("diagnostic_log_status")).bytes > 0, "newer game logs preserved");
+
+      // Interrupted during call("log_bundle"): ACTIVE_SESSION_KEY stays intact.
+      let sawMarkerDuringRead = false;
+      const interruptedRead = await volya.logUpload.recoverAndFlush({
+        call: async (op) => {
+          assertEqual(op, "log_bundle", "recovery calls log_bundle first");
+          sawMarkerDuringRead = JSON.parse(localStorage.getItem("volya-engine.active-game-session") ?? "null")?.pid === crashedPid;
+          throw new Error("interrupted before upload");
+        },
+      });
+      assert(!interruptedRead && sawMarkerDuringRead, "marker kept while log_bundle op is in flight");
+      assertEqual(JSON.parse(localStorage.getItem("volya-engine.active-game-session") ?? "null")?.pid, crashedPid, "marker survives interrupted log_bundle op");
+      assertEqual(await pendingCount(), 0, "nothing written to pending-logs on interrupted log_bundle op");
+
+      // Interrupted during sealLogEnvelope: ACTIVE_SESSION_KEY and raw logs stay intact.
+      globalThis.volyaLogPublicKey = "00";
+      assertEqual(await volya.logUpload.recoverAndFlush({ call: volya.call }), false, "interrupted sealLogEnvelope returns false");
+      assertEqual(JSON.parse(localStorage.getItem("volya-engine.active-game-session") ?? "null")?.pid, crashedPid, "marker survives interrupted seal");
+      assert((await volya.call("game_log_status")).present && (await volya.call("diagnostic_log_status")).bytes > 0, "raw logs survive interrupted seal");
+
+      // Recovery succeeds once upload completes, clearing the marker and raw logs without leaving OPFS files.
+      globalThis.volyaLogPublicKey = recipientPubHex;
+      assertEqual(await volya.logUpload.recoverAndFlush({ call: volya.call }), true, "recovered session sealed and uploaded");
+      assertEqual(localStorage.getItem("volya-engine.active-game-session"), null, "active session marker cleared after upload");
+      assertEqual((await volya.call("game_log_status")).present, false, "recovered raw game log cleared");
+      assertEqual((await volya.call("diagnostic_log_status")).bytes, 0, "recovered raw diagnostic log cleared");
+      assertEqual(await pendingCount(), 0, "no pending-logs left after recovered upload");
+      assertEqual(uploaded.length, 5, "recovered session uploaded");
+      const recoveredEntries = await openEnvelopeEntries(uploaded[4]);
+      assertEqual(new TextDecoder().decode(recoveredEntries.get("xray_player.log").bytes), "* crashed game log\r\n", "recovered game log");
+      const recoveredTrace = JSON.parse(new TextDecoder().decode(recoveredEntries.get("performance-log.json").bytes));
+      assert(recoveredTrace.traceEvents.every((e) => e.pid === crashedPid), "recovered trace isolated to crashed pid");
+      assert(recoveredTrace.traceEvents.some((e) => e.name === "crashed level"), "recovered diagnostic event");
+
+      // 4. Multi-MiB gameplay session wrap (> 3 MiB raw trace + game log): stays < 63 KiB keepalive,
+      // never evicts chunk[0] (session metadata + initial settings/video mode + startup log), and
+      // evicts middle chunks atomically so both logs cover the exact same [t_0, t_1] U [t_k, t_end] periods.
+      const wrappedStatus = await volya.call("debug_begin_game_session");
+      const wrappedPid = wrappedStatus.session.pid;
+      volya.diagnostics.event("settings", { vid_mode: "2560x1440", _preset: "High" });
+      volya.diagnostics.event("video mode", { width: 2560, height: 1440, canvas_width: 2560, canvas_height: 1440 });
+      const fillStats = await volya.call("debug_session_fill", { periods: 320, events_per_period: 45 });
+      assert(fillStats.raw_trace_approx + fillStats.raw_log_bytes > 2.5 * 1024 * 1024, "multi-MiB session fixture");
+      volya.diagnostics.end("quit", "left the game");
+      await until(
+        async () => uploaded.length === 6 && localStorage.getItem("volya-engine.active-game-session") === null,
+        "multi-MiB session did not upload directly via keepalive",
+        10000,
+      );
+      assertEqual(seenKeepalive[5], true, "multi-MiB session uploaded with keepalive: true");
+      assertEqual(await pendingCount(), 0, "multi-MiB session did not fall back to pending-logs");
+      const wrappedBundle = await openEnvelope(uploaded[5]);
+      assert(wrappedBundle.byteLength <= 62 * 1024, `bundle ${wrappedBundle.byteLength} B > 62 KiB`);
+      const wrappedEntries = await openEnvelopeEntries(uploaded[5]);
+      const wrappedLog = new TextDecoder().decode(wrappedEntries.get("xray_player.log").bytes);
+      const wrappedTrace = JSON.parse(new TextDecoder().decode(wrappedEntries.get("performance-log.json").bytes));
+      checkTraceFormat(wrappedTrace);
+      const wrappedEvs = wrappedTrace.traceEvents;
+      assert(wrappedEvs.every((e) => e.pid === wrappedPid), "wrapped trace isolated to pid");
+      assertEqual(wrappedEvs[0]?.name, "process_name", "chunk[0] process_name preserved");
+      assert(wrappedEvs.some((e) => e.name === "session" && e.args.version), "chunk[0] session device/version preserved");
+      assertEqual(wrappedEvs.find((e) => e.name === "settings")?.args.vid_mode, "2560x1440", "chunk[0] settings preserved");
+      assertEqual(wrappedEvs.find((e) => e.name === "video mode")?.args.width, 2560, "chunk[0] video mode preserved");
+      assertEqual(wrappedEvs.at(-1)?.name, "engine.end", "wrapped trace ends with engine.end");
+      assert(wrappedLog.startsWith("* Detected CPU: WebAssembly\r\nInitializing File System...\r\n* period=0000 step=00 "), "chunk[0] game log preserved");
+
+      const dedupNums = (arr) => arr.filter((v, idx) => idx === 0 || v !== arr[idx - 1]);
+      const tracePeriods = dedupNums(
+        wrappedEvs.filter((e) => e.name?.startsWith("sfill_")).map((e) => e.args.period),
+      );
+      const logPeriods = dedupNums(
+        wrappedLog
+          .split("\r\n")
+          .filter((l) => l.startsWith("* period="))
+          .map((l) => Number(l.slice(9, 13))),
+      );
+      assertEqual(tracePeriods[0], 0, "chunk[0] starts at period 0");
+      assertEqual(tracePeriods.at(-1), 319, "tail ends at period 319");
+      assert(tracePeriods.length < 260, `expected middle chunks evicted, kept ${tracePeriods.length} of 320 periods`);
+      assertEqual(logPeriods.join(","), tracePeriods.join(","), "both logs cover identical surviving chunks");
+
+      // 5. `clear_log` mid-session clears earlier chunks' xray_player.log while keeping chunk[0] + tail traceEvents.
+      await volya.call("debug_begin_game_session");
+      await volya.call("debug_session_fill", { periods: 220, events_per_period: 45, clear_at_period: 215 });
+      volya.diagnostics.end("quit", "left the game");
+      await until(() => uploaded.length === 7, "cleared-log session did not upload", 10000);
+      const clearedEntries = await openEnvelopeEntries(uploaded[6]);
+      const clearedLog = new TextDecoder().decode(clearedEntries.get("xray_player.log").bytes);
+      const clearedTrace = JSON.parse(new TextDecoder().decode(clearedEntries.get("performance-log.json").bytes));
+      assert(clearedLog.startsWith("* Log file has been cleaned successfully!\r\n* period=0215 step=00 "), "clear_log discards earlier game log lines");
+      assert(!clearedLog.includes("* period=0000 ") && clearedLog.includes("* period=0219 "), "only post-clear game log lines kept");
+      assert(clearedTrace.traceEvents.some((e) => e.name === "session") && clearedTrace.traceEvents.some((e) => e.args?.period === 0), "chunk[0] trace survives clear_log");
+
+      // An empty marker with no matching logs clears cleanly instead of looping.
+      localStorage.setItem("volya-engine.active-game-session", JSON.stringify({ pid: wrappedPid + 99999 }));
+      assertEqual(await volya.logUpload.recoverAndFlush({ call: volya.call }), false, "empty marker returns false");
+      assertEqual(localStorage.getItem("volya-engine.active-game-session"), null, "empty marker cleared");
+
+      return `7 session bundles decrypted (${uploaded.map((b) => `${b.byteLength} B`).join(", ")}; wrapped kept ${tracePeriods.length}/320 periods)`;
+    } finally {
+      globalThis.fetch = originalFetch;
+      delete globalThis.volyaLogUploadUrl;
+      delete globalThis.volyaLogPublicKey;
+      localStorage.removeItem("volya-engine.send-logs");
+      localStorage.removeItem("volya-engine.active-game-session");
+      await volya.logUpload.clearPendingLogs();
+      await root.removeEntry("logs", { recursive: true }).catch(() => {});
+    }
+  },
+
+  "log upload keepalive quota: multiple ~50 KiB sessions upload back-to-back over real fetch and flush in one pass (#1315)": async () => {
+    const root = await (await navigator.storage.getDirectory()).getDirectoryHandle("volya-engine", { create: true });
+    const pendingCount = async () => {
+      try {
+        const dir = await root.getDirectoryHandle("pending-logs", { create: false });
+        let n = 0;
+        for await (const [name, h] of dir.entries()) if (h.kind === "file" && name.endsWith(".vlog")) n++;
+        return n;
+      } catch {
+        return 0;
+      }
+    };
+    const uploadEndpoint = `${location.origin}${base}__test/logs`;
+    const offline = async (on) => {
+      const r = await fetch(`${base}__test/offline/${on ? "on" : "off"}`, { method: "POST" });
+      await r.arrayBuffer();
+    };
+    const receivedSizes = async () => (await fetch(uploadEndpoint)).json();
+
+    globalThis.volyaLogUploadUrl = uploadEndpoint;
+    try {
+      await (await fetch(uploadEndpoint, { method: "DELETE" })).arrayBuffer();
+      await offline(false);
+      await volya.logUpload.clearPendingLogs();
+      volya.logUpload.setSendLogsEnabled(true);
+
+      // 1. Three sequential ~50 KiB keepalive: true uploads over real network fetch (> 140 KiB > 64 KiB cap).
+      for (let i = 0; i < 3; i++) {
+        await volya.call("debug_begin_game_session");
+        await volya.call("debug_session_fill", { periods: 115, events_per_period: 45 });
+        volya.diagnostics.end("quit", "left the game");
+        await until(
+          async () =>
+            localStorage.getItem("volya-engine.active-game-session") === null &&
+            (volya.logUpload.uploadStatus().state === "sent" || volya.logUpload.uploadStatus().state === "waiting"),
+          `session ${i} did not settle`,
+          10000,
+        );
+        assertEqual(
+          [volya.logUpload.uploadStatus().state, await pendingCount()],
+          ["sent", 0],
+          `session ${i} exceeded keepalive quota and fell back to pending-logs`,
+        );
+      }
+      const directSizes = await receivedSizes();
+      assertEqual(directSizes.length, 3, `expected 3 direct uploads, got ${directSizes.join(", ")}`);
+      for (const size of directSizes) {
+        assert(size >= 45 * 1024 && size < 63 * 1024, `expected ~50 KiB envelope, got ${size} B`);
+      }
+      assert(directSizes[0] + directSizes[1] > 65536, `two envelopes (${directSizes[0] + directSizes[1]} B) must exceed 64 KiB`);
+
+      // 2. Two offline ~50 KiB pending envelopes (> 90 KiB > 64 KiB cap) flush in a single flushPendingLogs() pass.
+      await offline(true);
+      for (let i = 0; i < 2; i++) {
+        await volya.call("debug_begin_game_session");
+        await volya.call("debug_session_fill", { periods: 115, events_per_period: 45 });
+        volya.diagnostics.end("quit", "left the game");
+        await until(
+          async () => localStorage.getItem("volya-engine.active-game-session") === null && (await pendingCount()) === i + 1,
+          `offline session ${i} not staged in pending-logs`,
+          10000,
+        );
+      }
+      assertEqual(volya.logUpload.uploadStatus().state, "waiting", "waiting while 2 ~50 KiB logs are queued");
+      await offline(false);
+
+      const flushed = await volya.logUpload.flushPendingLogs();
+      assertEqual(flushed, { sent: 2, remaining: 0 }, "flushPendingLogs must upload both ~50 KiB envelopes in one pass");
+      assertEqual(await pendingCount(), 0, "no pending-logs left after single flush pass");
+      const allSizes = await receivedSizes();
+      assertEqual(allSizes.length, 5, `expected 5 total uploads, got ${allSizes.join(", ")}`);
+      for (const size of allSizes.slice(3)) {
+        assert(size >= 45 * 1024 && size < 63 * 1024, `expected ~50 KiB flushed envelope, got ${size} B`);
+      }
+      assert(allSizes[3] + allSizes[4] > 65536, `flushed pair (${allSizes[3] + allSizes[4]} B) must exceed 64 KiB`);
+      return `5 keepalive POSTs (${allSizes.map((n) => `${n} B`).join(", ")})`;
+    } finally {
+      await offline(false).catch(() => {});
+      await (await fetch(uploadEndpoint, { method: "DELETE" })).arrayBuffer().catch(() => {});
+      delete globalThis.volyaLogUploadUrl;
+      localStorage.removeItem("volya-engine.send-logs");
+      localStorage.removeItem("volya-engine.active-game-session");
+      await volya.logUpload.clearPendingLogs();
+      await root.removeEntry("logs", { recursive: true }).catch(() => {});
+    }
+  },
+
+  "log upload status: shown only in Settings, tracks last-sent timestamp, and resets on Delete saves and settings": async () => {
+    const recipient = await crypto.subtle.generateKey({ name: "ECDH", namedCurve: "P-256" }, true, ["deriveBits"]);
+    const recipientPubRaw = new Uint8Array(await crypto.subtle.exportKey("raw", recipient.publicKey));
+    const recipientPubHex = Array.from(recipientPubRaw, (b) => b.toString(16).padStart(2, "0")).join("");
+    const root = await (await navigator.storage.getDirectory()).getDirectoryHandle("volya-engine", { create: true });
+
+    const pill = () => document.querySelector(".log-status-pill, .shell-top");
+    const statusLine = () => document.querySelector("#game .log-status-line");
+
+    const originalFetch = globalThis.fetch;
+    const uploadEndpoint = "https://volya-engine.test/v1/logs-indicator";
+    let mode = "hold";
+    let heldSettle = null;
+    globalThis.volyaLogUploadUrl = uploadEndpoint;
+    globalThis.volyaLogPublicKey = recipientPubHex;
+    globalThis.fetch = async (input, init) => {
+      const url = typeof input === "string" ? input : input.url;
+      if (url === uploadEndpoint) {
+        if (mode === "hold") {
+          return await new Promise((resolve, reject) => {
+            heldSettle = { resolve, reject };
+          });
+        }
+        if (mode === "fail") throw new TypeError("Failed to fetch");
+        return new Response(JSON.stringify({ ok: true }), { status: 201 });
+      }
+      return originalFetch(input, init);
+    };
+
+    try {
+      await volya.logUpload.clearPendingLogs();
+      localStorage.removeItem("volya-engine.send-logs");
+      assertEqual(volya.logUpload.uploadStatus(), { state: "idle", count: 0, lastSentAt: null }, "idle at start");
+      await volya.refresh();
+      assertEqual(pill(), null, "no header log-status-pill on Home");
+
+      const panel = await openSettingsLogs();
+      assertEqual(pill(), null, "no header log-status-pill in Settings");
+      assert(statusLine() && statusLine().hidden, "Settings status line hidden when Send logs automatically is off");
+      const toggle = sendLogsToggle(panel);
+      if (!toggle.checked) toggle.click();
+      assert(!statusLine().hidden && statusLine().dataset.state === "idle", "Settings status line visible immediately when turned on");
+      assertEqual(statusLine().textContent, "No logs sent yet", "Settings status line before any upload");
+      assertEqual(volya.logUpload.uploadStatus(), { state: "idle", count: 0, lastSentAt: null }, "idle status before any upload");
+
+      await volya.refresh();
+      assertEqual(pill(), null, "no header log-status-pill on Home when enabled");
+
+      const transitions = [];
+      const unsubscribe = volya.logUpload.onUploadStatus((s) => transitions.push(`${s.state}:${s.count}`));
+
+      // Start and finish session 1 while upload fetch is held in flight -> Home stays clean; Settings shows "Sending log…".
+      await volya.call("debug_begin_game_session");
+      volya.diagnostics.event("indicator session 1", { seq: 1 });
+      await putGameLog("* indicator 1\r\n");
+      volya.diagnostics.end("quit", "left the game");
+
+      await until(() => heldSettle !== null, "first upload fetch did not start");
+      assertEqual(volya.logUpload.uploadStatus(), { state: "sending", count: 1, lastSentAt: null }, "status while sending 1 log");
+      assertEqual(pill(), null, "no header log-status-pill on Home while sending");
+
+      await openSettingsLogs();
+      assertEqual(pill(), null, "no header log-status-pill in Settings while sending");
+      assert(!statusLine().hidden && statusLine().dataset.state === "sending", "Settings status line visible while sending");
+      assertEqual(statusLine().textContent, "Sending log…", "Settings status line text while sending 1 log");
+
+      // Fail the in-flight upload -> Home stays clean; Settings shows "Waiting for connection · 1 log queued".
+      mode = "fail";
+      const firstHold = heldSettle;
+      heldSettle = null;
+      firstHold.reject(new TypeError("Failed to fetch"));
+
+      await until(() => volya.logUpload.uploadStatus().state === "waiting", "did not transition to waiting after failed fetch");
+      assertEqual(volya.logUpload.uploadStatus(), { state: "waiting", count: 1, lastSentAt: null }, "waiting status for 1 log");
+      assert(!statusLine().hidden && statusLine().dataset.state === "waiting", "Settings status line visible in waiting state");
+      assertEqual(statusLine().textContent, "Waiting for connection · 1 log queued", "Settings status line text when 1 log is waiting");
+
+      await volya.refresh();
+      assertEqual(pill(), null, "no header log-status-pill on Home while waiting");
+      await openSettingsLogs();
+
+      // Queue a second session offline -> plural copy in Settings.
+      await volya.call("debug_begin_game_session");
+      volya.diagnostics.event("indicator session 2", { seq: 2 });
+      await putGameLog("* indicator 2\r\n");
+      volya.diagnostics.end("quit", "left the game");
+
+      await until(
+        () => volya.logUpload.uploadStatus().state === "waiting" && volya.logUpload.uploadStatus().count === 2,
+        "did not transition to 2 logs waiting",
+      );
+      assertEqual(statusLine().textContent, "Waiting for connection · 2 logs queued", "Settings plural waiting text");
+
+      // Reconnect while holding the first retry fetch -> "Sending 2 logs…", then resolve 201 -> "Log sent" -> "Last log sent ...".
+      mode = "hold";
+      dispatchEvent(new Event("online"));
+      await until(() => heldSettle !== null, "retry upload fetch did not start");
+      assertEqual(volya.logUpload.uploadStatus(), { state: "sending", count: 2, lastSentAt: null }, "status while sending 2 logs");
+      assertEqual(statusLine().textContent, "Sending 2 logs…", "Settings plural sending text");
+
+      const beforeSend = Date.now();
+      mode = "ok";
+      const retryHold = heldSettle;
+      heldSettle = null;
+      retryHold.resolve(new Response(JSON.stringify({ ok: true }), { status: 201 }));
+
+      await until(() => volya.logUpload.uploadStatus().state === "sent", "did not transition to sent after 201");
+      const sentSnapshot = volya.logUpload.uploadStatus();
+      assertEqual([sentSnapshot.state, sentSnapshot.count], ["sent", 0], "sent status");
+      assert(
+        Number.isInteger(sentSnapshot.lastSentAt) && sentSnapshot.lastSentAt >= beforeSend && sentSnapshot.lastSentAt <= Date.now(),
+        `lastSentAt ${sentSnapshot.lastSentAt}`,
+      );
+      assertEqual(
+        localStorage.getItem(volya.logUpload.LAST_LOG_SENT_KEY),
+        String(sentSnapshot.lastSentAt),
+        "lastSentAt persisted in localStorage",
+      );
+      assert(!statusLine().hidden && statusLine().dataset.state === "sent", "Settings status line visible in sent state");
+      assertEqual(statusLine().textContent, "Log sent", "Settings status line sent text");
+
+      // Home never shows a log-status-pill even during the sent confirmation window.
+      await volya.refresh();
+      assertEqual(pill(), null, "no header log-status-pill on Home while sent");
+      await openSettingsLogs();
+
+      // After SENT_HOLD_MS, status settles to idle and Settings shows the formatted last-sent timestamp.
+      await until(
+        () => volya.logUpload.uploadStatus().state === "idle",
+        "did not transition to idle after SENT_HOLD_MS",
+        volya.logUpload.SENT_HOLD_MS + 2000,
+      );
+      assertEqual(volya.logUpload.uploadStatus(), { state: "idle", count: 0, lastSentAt: sentSnapshot.lastSentAt }, "idle status with lastSentAt");
+      const expectedFormatted = new Intl.DateTimeFormat(undefined, { dateStyle: "medium", timeStyle: "short" }).format(
+        new Date(sentSnapshot.lastSentAt),
+      );
+      assertEqual(statusLine().dataset.state, "idle", "Settings status line idle state");
+      assertEqual(statusLine().textContent, `Last log sent ${expectedFormatted}`, "Settings status line last-sent timestamp");
+
+      // Clearing pending logs (Delete saves and settings) resets LAST_LOG_SENT_KEY and returns to "No logs sent yet".
+      await volya.logUpload.clearPendingLogs();
+      assertEqual(localStorage.getItem(volya.logUpload.LAST_LOG_SENT_KEY), null, "LAST_LOG_SENT_KEY cleared");
+      assertEqual(volya.logUpload.uploadStatus(), { state: "idle", count: 0, lastSentAt: null }, "status reset after clearPendingLogs");
+      assertEqual(statusLine().dataset.state, "idle", "Settings status line stays idle after clearPendingLogs");
+      assertEqual(statusLine().textContent, "No logs sent yet", "Settings status line reset to No logs sent yet");
+
+      unsubscribe();
+      const seenCount = transitions.length;
+      assert(
+        transitions.includes("sending:1") &&
+          transitions.includes("waiting:1") &&
+          transitions.includes("sending:2") &&
+          transitions.includes("sent:0") &&
+          transitions.includes("idle:0"),
+        `transitions ${transitions.join(",")}`,
+      );
+
+      // Turning automatic uploads off hides the status line immediately without notifying unsubscribed listeners.
+      volya.logUpload.setSendLogsEnabled(false);
+      assertEqual(volya.logUpload.uploadStatus(), { state: "idle", count: 0, lastSentAt: null }, "idle when turned off");
+      assert(statusLine().hidden, "Settings status line hidden after turning off");
+      assertEqual(transitions.length, seenCount, "unsubscribed listener not called");
+    } finally {
+      heldSettle?.reject(new TypeError("cleanup"));
+      globalThis.fetch = originalFetch;
+      delete globalThis.volyaLogUploadUrl;
+      delete globalThis.volyaLogPublicKey;
+      localStorage.removeItem("volya-engine.send-logs");
+      localStorage.removeItem("volya-engine.active-game-session");
+      await volya.logUpload.clearPendingLogs();
+      await root.removeEntry("logs", { recursive: true }).catch(() => {});
+      await volya.refresh();
     }
   },
 

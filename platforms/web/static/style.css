@@ -625,8 +625,70 @@ button.danger.filled:hover:not(:disabled) {
   color: var(--ink-2);
 }
 
-.panel p:last-child {
+.panel p:last-child,
+.panel p:has(+ .log-status-line) {
   margin-bottom: 0;
+}
+
+.panel .log-status-line {
+  margin: 0.65rem 0 0;
+  font-size: 0.875rem;
+  line-height: 1.4;
+  color: var(--ink);
+}
+
+.panel .log-status-line[data-state="idle"] {
+  color: var(--ink-3);
+}
+
+.panel .log-status-line:is([data-state="sending"], [data-state="sent"], [data-state="waiting"]) {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+  font-weight: 500;
+}
+
+.panel .log-status-line:is([data-state="sending"], [data-state="sent"], [data-state="waiting"])::before {
+  content: "";
+  flex: none;
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+}
+
+.panel .log-status-line[data-state="sending"]::before {
+  background: #f5c26b;
+  box-shadow: 0 0 0 3px rgba(245, 194, 107, 0.2);
+  animation: log-status-pulse 1.2s ease-in-out infinite;
+}
+
+.panel .log-status-line[data-state="sent"]::before {
+  background: #5bd694;
+  box-shadow: 0 0 0 3px rgba(91, 214, 148, 0.18);
+}
+
+.panel .log-status-line[data-state="waiting"] {
+  color: #f5c26b;
+}
+
+.panel .log-status-line[data-state="waiting"]::before {
+  background: #f5c26b;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .panel .log-status-line[data-state="sending"]::before {
+    animation: none;
+  }
+}
+
+@keyframes log-status-pulse {
+  0%,
+  100% {
+    opacity: 1;
+  }
+  50% {
+    opacity: 0.38;
+  }
 }
 
 /* The player's own game's splash picture across the top of the Ready panel,

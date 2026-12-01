@@ -199,6 +199,9 @@ pub async fn launch() -> Result<serde_json::Value, JsValue> {
     }
     // The browser's own error if the files can't be opened here.
     crate::game::ensure_mounted().await?;
+    // Each launched game starts a fresh diagnostic session and log file (#1298).
+    let _ = crate::game::clear_log_file().await;
+    crate::diagnostics::begin_game_session().await;
     // The user configuration file stored before; without one the
     // installer's copy in the game root applies (startup.md section 4).
     let user = crate::game::read_user_config().await?;
@@ -259,7 +262,7 @@ pub async fn launch() -> Result<serde_json::Value, JsValue> {
             Ok(app)
         });
     SPLASH.with(|s| *s.borrow_mut() = None);
-    let app = match loaded {
+    let mut app = match loaded {
         Ok(app) => app,
         Err(e) => {
             crate::input::set_capture(false);
@@ -269,6 +272,12 @@ pub async fn launch() -> Result<serde_json::Value, JsValue> {
             return Err(e);
         }
     };
+    if let Some(bytes) = app.take_log_file() {
+        store_log_file(bytes);
+    }
+    if let Some(delta) = app.take_session_log_delta() {
+        crate::diagnostics::record_game_log_delta(delta);
+    }
     tracing::info!(loading_ms = js_sys::Date::now() - started, "game started");
     let values = settings(&app);
     log_settings(&values);
@@ -303,6 +312,9 @@ pub fn stop(reason: &str, message: &str) {
         if let Some(bytes) = app.take_log_file() {
             store_log_file(bytes);
         }
+        if let Some(delta) = app.take_session_log_delta() {
+            crate::diagnostics::record_game_log_delta(delta);
+        }
         drop(app);
         crate::gpu::clear_touch_art();
         crate::audio::with_mixer_opt(|mixer| {
@@ -325,6 +337,22 @@ pub fn stop(reason: &str, message: &str) {
 /// schedules an async OPFS flush.
 fn store_user_config(bytes: Vec<u8>) {
     crate::game::write_user_config_sync(&bytes);
+}
+
+/// Drains any incremental `xray_player.log` lines written on the running
+/// [`App`] since the last poll (`None` when no game runs or while `RUNNING` is
+/// already borrowed).
+pub fn drain_log_delta() -> Option<volya_engine::core::console::SessionLogDelta> {
+    RUNNING
+        .try_with(|r| {
+            r.try_borrow_mut()
+                .ok()?
+                .as_mut()?
+                .app
+                .take_session_log_delta()
+        })
+        .ok()
+        .flatten()
 }
 
 /// Stores the game's log file (console-log.md 3.3). A write that fails
@@ -535,6 +563,9 @@ pub fn frame(time: f64) {
         }
         if let Some(bytes) = app.take_log_file() {
             store_log_file(bytes);
+        }
+        if let Some(delta) = app.take_session_log_delta() {
+            crate::diagnostics::record_game_log_delta(delta);
         }
         for path in app.take_deleted_saves() {
             if let Some(ring) = crate::io_ring() {

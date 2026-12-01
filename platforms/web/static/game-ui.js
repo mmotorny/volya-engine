@@ -13,21 +13,36 @@
 //
 // Home holds Play only; secondary actions (an update offer, Settings) sit at
 // the bottom, away from it. Settings holds updates, the logs and,
-// in a danger zone, deleting the game's saves, settings, and logs
+// in a danger zone, deleting the game's saves and settings
 // and deleting the import.
 
 import { SHARE_ICON, canOffer, chromium, install, installed, platform } from "./install.js";
 import * as diagnostics from "./diagnostics.js";
-import { BUILD, versionText } from "./update.js";
+import { clearPendingLogs, onUploadStatus, sendLogsEnabled, setSendLogsEnabled, uploadStatus } from "./log-upload.js";
 
 
 let call;
 let updates = null;
 /** The problem shown, if any: Licences' Back shows it again. */
 let shownProblem = null;
+/** Tears down any document listeners held by the current screen. */
+let cleanupScreen = null;
+let brandWired = false;
+
+const lastSentFormatter = new Intl.DateTimeFormat(undefined, { dateStyle: "medium", timeStyle: "short" });
+
+function settingsStatusText({ state, count, lastSentAt }) {
+  if (state === "sending") return count > 1 ? `Sending ${count} logs…` : "Sending log…";
+  if (state === "sent") return "Log sent";
+  if (state === "waiting") return `Waiting for connection · ${count > 1 ? `${count} logs queued` : "1 log queued"}`;
+  if (lastSentAt !== null) return `Last log sent ${lastSentFormatter.format(new Date(lastSentAt))}`;
+  return "No logs sent yet";
+}
 const root = () => document.getElementById("game");
 /** Replaces the game section's content, skipping absent (null) parts. */
 const show = (...children) => {
+  cleanupScreen?.();
+  cleanupScreen = null;
   shownProblem = null;
   delete document.documentElement.dataset.screen;
   const brand = document.querySelector(".brand");
@@ -74,10 +89,13 @@ export async function start(engineCall, updateState = null, { isolated = true } 
   globalThis.volya.showSettings = showSettings;
   globalThis.volya.refresh = refresh;
   // On deeper screens the compact lockup on top is the way Home, like Back.
-  const brand = document.querySelector(".brand");
-  const home = () => document.documentElement.dataset.screen && navigate("back", refresh);
-  brand?.addEventListener("click", home);
-  brand?.addEventListener("keydown", (event) => (event.key === "Enter" || event.key === " ") && (event.preventDefault(), home()));
+  if (!brandWired) {
+    brandWired = true;
+    const brand = document.querySelector(".brand");
+    const home = () => document.documentElement.dataset.screen && navigate("back", refresh);
+    brand?.addEventListener("click", home);
+    brand?.addEventListener("keydown", (event) => (event.key === "Enter" || event.key === " ") && (event.preventDefault(), home()));
+  }
   await refresh();
 }
 
@@ -564,71 +582,39 @@ function checkButton() {
   return button;
 }
 
-/** The downloaded logs' file name: the app's version and today's date. */
-export function logFileName(now = new Date()) {
-  const two = (n) => String(n).padStart(2, "0");
-  const date = `${now.getFullYear()}-${two(now.getMonth() + 1)}-${two(now.getDate())}`;
-  const version = versionText().replace(" · ", "-").replace(/[^0-9A-Za-z+-]+/g, "-");
-  return `volya-engine-logs-${date}-version-${version || BUILD}.zip`;
-}
-
 /**
- * Download logs (#646): the engine puts the game's log and the performance
- * log, each when there is one, in one .zip, which the page saves. A
- * failure shows in the button's place for a moment.
+ * Logs (#1298, #1307): opt-in automatic upload of each gameplay session's game
+ * and performance logs when a game ends (always shown in Settings so the player
+ * can opt in before launching), with live upload status and last-sent timestamp
+ * shown below when enabled.
  */
-function downloadButton() {
-  const label = "Download logs";
-  const button = element("button", { className: "panel-action", textContent: label });
-  button.setAttribute("aria-live", "polite");
-  button.addEventListener("click", async () => {
-    button.disabled = true;
-    button.textContent = "Preparing…";
-    try {
-      const { zip } = await call("logs");
-      const url = URL.createObjectURL(new Blob([zip], { type: "application/zip" }));
-      const link = element("a", { href: url, download: logFileName() });
-      link.click();
-      setTimeout(() => URL.revokeObjectURL(url), 60_000);
-      button.disabled = false;
-      button.textContent = label;
-    } catch (error) {
-      console.warn(`logs: ${error.message}`);
-      button.textContent = "Couldn't read the logs";
-      if (globalThis.volyaHoldCheckResult) return;
-      await new Promise((resolve) => setTimeout(resolve, CHECK_RESULT_MS));
-      button.disabled = false;
-      button.textContent = label;
+function logsPanel() {
+  const toggleInput = element("input", { type: "checkbox", checked: sendLogsEnabled() });
+  toggleInput.addEventListener("change", () => setSendLogsEnabled(toggleInput.checked));
+  const statusLine = element("p", { className: "log-status-line", hidden: true });
+  statusLine.setAttribute("aria-live", "polite");
+  const panel = element(
+    "div",
+    { className: "panel" },
+    element("p", { className: "label", textContent: "Logs" }),
+    element("label", { className: "switch" }, toggleInput, element("span", {}, element("strong", { textContent: "Send logs automatically" }))),
+    element("p", { className: "note", textContent: "Sends each session's game and performance logs when a game ends." }),
+    statusLine,
+  );
+  const render = (status = uploadStatus()) => {
+    if (!sendLogsEnabled()) {
+      statusLine.hidden = true;
+      delete statusLine.dataset.state;
+      statusLine.textContent = "";
+      return;
     }
-  });
-  return button;
-}
-
-/**
- * Logs (#646, #669): the game's log and the performance log (#346), both
- * always kept; a line naming those there are (#681) and Download logs
- * while either exists. `refresh()` reads their state again (after Delete
- * saves, settings, and logs); `present()`, whether there are any.
- */
-async function logsPanel() {
-  const download = downloadButton();
-  const description = element("p", { className: "note" });
-  let present = false;
-  const read = async () => {
-    const trace = Boolean((await call("diagnostic_log_status").catch(() => null))?.entries);
-    const gameLog = (await call("game_log_status").catch(() => null))?.present ?? false;
-    present = gameLog || trace;
-    panel.hidden = !present;
-    description.textContent =
-      gameLog && trace
-        ? "The game's log and Volya Engine's performance log, kept on this device. Download them to report a problem."
-        : `${gameLog ? "The game's log" : "Volya Engine's performance log"}, kept on this device. Download it to report a problem.`;
+    statusLine.dataset.state = status.state;
+    statusLine.textContent = settingsStatusText(status);
+    statusLine.hidden = false;
   };
-  const panel = element("div", { className: "panel" }, element("p", { className: "label", textContent: "Logs" }), description, download);
-  await read();
-  panel.refresh = read;
-  panel.present = () => present;
-  return panel;
+  const stop = onUploadStatus((status) => (panel.isConnected ? render(status) : stop()));
+  render();
+  return { panel, stop };
 }
 
 /**
@@ -667,23 +653,22 @@ function confirmation(question, detail, actionLabel) {
 }
 
 /**
- * Danger zone: Delete saves, settings, and logs (#535, #681): the engine's
- * `savedgames/` and `user.ltx`, and both logs (#646, #669; the performance log
- * starts anew), after a confirmation; the game then starts from the
- * installer's defaults. Settings shows only while no game runs. `logs`
- * says whether there are any; `deleted` runs after.
+ * Danger zone: Delete saves and settings (#535, #1300): the engine's
+ * `savedgames/` and `user.ltx` (plus any leftover raw or queued logs, #646,
+ * #669, #1298; the performance log starts anew), after a confirmation; the game
+ * then starts from the installer's defaults. Settings shows only while no game
+ * runs. `deleted` runs after.
  */
-function userDataSection(logs, deleted) {
-  const title = "Delete saves, settings, and logs";
+function userDataSection(deleted) {
+  const title = "Delete saves and settings";
   const button = element("button", { className: "danger filled", textContent: title });
-  const what = logs ? "saves, settings, and logs" : "saves and settings";
   const note = element("p", {
     className: "note",
-    textContent: `Deletes the game's ${what} from this app's storage. The game then starts with its default settings.`,
+    textContent: "Deletes the game's saves and settings from this app's storage. The game then starts with its default settings.",
   });
   const section = element("div", { className: "danger-item" }, element("p", { className: "value", textContent: title }), note, button);
   button.addEventListener("click", async () => {
-    const ask = confirmation(`Delete the game's ${what}?`, "This can't be undone.", "Delete");
+    const ask = confirmation("Delete the game's saves and settings?", "This can't be undone.", "Delete");
     button.replaceWith(ask.element);
     ask.focus();
     if (!(await ask.result)) {
@@ -694,17 +679,18 @@ function userDataSection(logs, deleted) {
     ask.busy();
     try {
       await call("forget_user_data");
+      await clearPendingLogs();
       const trace = await diagnostics.restart(call);
       if (trace.deleted === false) throw new Error("the performance log's files stayed");
       await deleted();
-      const done = element("p", { className: "value", textContent: `${what[0].toUpperCase()}${what.slice(1)} deleted`, tabIndex: -1 });
+      const done = element("p", { className: "value", textContent: "Saves and settings deleted", tabIndex: -1 });
       done.setAttribute("role", "status");
       section.replaceChildren(done);
       done.focus();
     } catch (error) {
-      console.warn(`deleting the ${what}: ${error.message}`);
+      console.warn(`deleting the saves and settings: ${error.message}`);
       await deleted();
-      note.textContent = `Couldn't delete the ${what}.`;
+      note.textContent = "Couldn't delete the saves and settings.";
       note.classList.add("error");
       ask.element.replaceWith(button);
       button.focus();
@@ -715,11 +701,10 @@ function userDataSection(logs, deleted) {
 
 /**
  * Danger zone: Delete game files, after a confirmation (#538) that says
- * the game's saves, settings, and logs stay, those there are when it's
- * asked (`kept()`: `{ userData, logs }`; nothing said without saves or
- * settings, #681); then the import screen.
+ * the game's saves and settings stay when stored (`hasUserData()`; nothing
+ * said without saves or settings, #681); then the import screen.
  */
-function importSection(status, kept) {
+function importSection(status, hasUserData) {
   const title = "Delete game files";
   const button = element("button", { className: "danger filled", textContent: title });
   const note = element("p", {
@@ -727,8 +712,7 @@ function importSection(status, kept) {
     textContent: `Deletes ${formatBytes(status.bytes)} of game files from this app's storage. You can import them again from the installer.`,
   });
   button.addEventListener("click", async () => {
-    const { userData, logs } = kept();
-    const detail = userData ? `The game's ${logs ? "saves, settings, and logs" : "saves and settings"} stay.` : null;
+    const detail = hasUserData() ? "The game's saves and settings stay." : null;
     const ask = confirmation("Delete the game files?", detail, "Delete");
     button.replaceWith(ask.element);
     ask.focus();
@@ -756,17 +740,15 @@ function importSection(status, kept) {
 }
 
 /**
- * Settings: updates, the logs and, in a danger zone, the player's saves,
- * settings, and logs and the game files.
+ * Settings: updates, the logs and, in a danger zone, the player's saves and
+ * settings and the game files.
  */
 async function showSettings() {
   const status = await call("game_status");
   const userDataStored = async () => (await call("user_data_status").catch(() => null))?.present;
   let userData = await userDataStored();
-  const logs = await logsPanel();
-  // What Delete saves, settings, and logs leaves, for Delete game files' confirmation.
+  // What Delete saves and settings leaves, for Delete game files' confirmation.
   const deleted = async () => {
-    await logs.refresh();
     userData = await userDataStored();
   };
   const back = element("button", { className: "back", textContent: "‹ Back" });
@@ -778,6 +760,7 @@ async function showSettings() {
   const auto = element("input", { type: "checkbox", checked: updates?.auto ?? true });
   auto.addEventListener("change", () => updates?.setAuto(auto.checked));
   const check = checkButton();
+  const logs = logsPanel();
 
   show(
     element("div", { className: "screen-head" }, back, element("h2", { textContent: "Settings" })),
@@ -790,17 +773,18 @@ async function showSettings() {
         : null,
       check,
     ),
-    logs,
+    logs.panel,
     status.imported || userData
       ? element(
           "div",
           { className: "panel danger-zone" },
           element("p", { className: "label", textContent: "Danger zone" }),
-          userData ? userDataSection(logs.present(), deleted) : null,
-          status.imported ? importSection(status, () => ({ userData, logs: logs.present() })) : null,
+          userData ? userDataSection(deleted) : null,
+          status.imported ? importSection(status, () => Boolean(userData)) : null,
         )
       : null,
   );
+  cleanupScreen = logs.stop;
   deeper("settings", back);
 }
 

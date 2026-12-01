@@ -382,6 +382,7 @@ pub fn touch_art_info() -> serde_json::Value {
 
 /// Makes the renderer again after [`release`], for a game launched.
 pub fn restore() {
+    DRAWN.set(None);
     let _ = with_gpu(|gpu| {
         gpu.renderer();
         Ok(())

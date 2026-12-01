@@ -26,6 +26,7 @@ pub mod level_cform;
 pub mod level_details;
 pub mod level_geom;
 pub mod level_hom;
+pub mod log_bundle;
 pub mod ltx;
 pub mod lzo1x;
 pub mod model;

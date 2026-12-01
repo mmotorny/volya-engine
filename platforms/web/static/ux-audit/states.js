@@ -98,45 +98,57 @@ export const SECTIONS = [
         screen: "settings",
         check: "failed",
       },
-      // The logs (#646, #669): the game's log and the performance log,
-      // always kept (the default states have both; before the game has
-      // run, only the performance log, as with no game files below).
+      // Automatic log uploads (#1298, #1307): off by default in the states above.
       {
-        id: "settings-log-game-only",
-        name: "Only the game's log kept (the performance log empty, just started anew)",
+        id: "settings-logs-empty",
+        name: "Send logs automatically on: before first upload",
         game: imported,
         screen: "settings",
-        log: { entries: false },
+        sendLogs: true,
       },
       {
-        id: "settings-log-preparing",
-        name: "Download logs pressed: preparing the file",
+        id: "settings-logs-idle-sent",
+        name: "Send logs automatically on: idle after upload",
         game: imported,
         screen: "settings",
-        log: { download: "preparing" },
+        sendLogs: true,
+        lastLogSentAt: Date.UTC(2026, 10, 29, 20, 4, 0),
       },
       {
-        id: "settings-log-failed",
-        name: "Download failed: the logs couldn't be read (for a few seconds)",
+        id: "settings-log-sending",
+        name: "Sending the session's log",
         game: imported,
         screen: "settings",
-        log: { download: "failed" },
+        logUpload: "sending",
       },
-      // Danger zone: the game's saves and settings (#535), and the logs
-      // (#669, #681).
+      {
+        id: "settings-log-sent",
+        name: "Log sent (for a few seconds)",
+        game: imported,
+        screen: "settings",
+        logUpload: "sent",
+      },
+      {
+        id: "settings-log-waiting",
+        name: "Offline: logs waiting for connection",
+        game: imported,
+        screen: "settings",
+        logUpload: { state: "waiting", count: 2 },
+      },
+      // Danger zone: the game's saves and settings (#535, #1300).
       {
         id: "settings-delete-user-data",
-        name: "Delete saves, settings, and logs pressed: confirming",
+        name: "Delete saves and settings pressed: confirming",
         game: imported,
         screen: "settings",
-        press: ["Delete saves, settings, and logs"],
+        press: ["Delete saves and settings"],
       },
       {
         id: "settings-user-data-deleted",
-        name: "Saves, settings, and logs deleted",
+        name: "Saves and settings deleted",
         game: imported,
         screen: "settings",
-        press: ["Delete saves, settings, and logs", "Delete"],
+        press: ["Delete saves and settings", "Delete"],
       },
       {
         id: "settings-user-data-not-deleted",
@@ -144,7 +156,7 @@ export const SECTIONS = [
         game: imported,
         screen: "settings",
         log: { deleteFails: true },
-        press: ["Delete saves, settings, and logs", "Delete"],
+        press: ["Delete saves and settings", "Delete"],
       },
       // Danger zone: the game files (#538).
       {
@@ -162,15 +174,6 @@ export const SECTIONS = [
         deleteGameFails: true,
         press: ["Delete game files", "Delete"],
       },
-      {
-        id: "settings-delete-game-no-logs",
-        name: "No logs kept: Delete game files pressed, confirming",
-        game: imported,
-        screen: "settings",
-        gameLog: false,
-        log: { entries: false },
-        press: ["Delete game files"],
-      },
       { id: "settings-no-user-data", name: "No settings or saves stored", game: imported, screen: "settings", userData: false },
       {
         id: "settings-delete-game-no-user-data",
@@ -180,8 +183,8 @@ export const SECTIONS = [
         userData: false,
         press: ["Delete game files"],
       },
-      { id: "settings-no-game", name: "No game files, settings or saves stored", game: fresh, screen: "settings", gameLog: false },
-      { id: "settings-nothing-stored", name: "No game files, nothing stored", game: fresh, screen: "settings", userData: false, gameLog: false },
+      { id: "settings-no-game", name: "No game files, settings or saves stored", game: fresh, screen: "settings" },
+      { id: "settings-nothing-stored", name: "No game files, nothing stored", game: fresh, screen: "settings", userData: false },
     ],
   },
   {

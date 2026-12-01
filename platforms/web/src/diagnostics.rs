@@ -1,18 +1,18 @@
 // SPDX-FileCopyrightText: 2026 Maksym Motorny
 // SPDX-License-Identifier: BSD-3-Clause
 
-//! The diagnostic log on the web (#346, #1289; `volya_engine::core::diagnostics`,
-//! docs/architecture/diagnostics.md). The page turns it on as the engine
-//! starts (always, #669). While on, the session's recorder is the global
-//! `tracing` subscriber and its events are appended once per period to the
-//! log kept in wasm memory and mirrored write-behind to OPFS
-//! (`volya-engine/diagnostic-log/0` … `7`, held by `static/io-worker.js`
-//! behind [`crate::io_ring::WebDiagStore`]). Where those files can't be opened
-//! (another copy of the app holds them, or shared memory is unavailable), the
-//! log is kept in memory alone for the session. While off (a moment, as Delete
-//! saves, settings, and logs deletes it, and in tests), recording's callsites
-//! are disabled and nothing runs per frame beyond `tracing`'s check of them.
-//! Turning it off deletes the log (#536).
+//! The diagnostic log on the web (#346, #1289, #1298, #1300, #1311;
+//! `volya_engine::core::diagnostics`, docs/architecture/diagnostics.md). The
+//! page turns it on as the engine starts (always, #669). While on, the
+//! session's recorder is the global `tracing` subscriber and its events are
+//! appended once per period to the log kept in wasm memory and mirrored
+//! write-behind to OPFS (`volya-engine/diagnostic-log/0` … `5`, held by
+//! `static/io-worker.js` behind [`crate::io_ring::WebDiagStore`]). Where those
+//! files can't be opened (another copy of the app holds them, or shared memory
+//! is unavailable), the log is kept in memory alone for the session. While off
+//! (a moment, as Delete saves and settings deletes it, and in tests),
+//! recording's callsites are disabled and nothing runs per frame beyond
+//! `tracing`'s check of them. Turning it off deletes the log (#536).
 //!
 //! Every way the engine or a game ends records an `engine.end` event and
 //! stores the period at once ([`end`], and after a frame whose engine
@@ -20,8 +20,9 @@
 
 use std::cell::{Cell, RefCell};
 
+use volya_engine::core::console::SessionLogDelta;
 use volya_engine::core::diagnostics::{
-    self, Diagnostics, Log, MemoryStore, RecordedEnd, SegmentStore, Value,
+    self, Diagnostics, Log, MemoryStore, RecordedEnd, SegmentStore, SessionRing, Value,
 };
 use wasm_bindgen::prelude::*;
 
@@ -79,12 +80,49 @@ struct Session {
     /// Set once the store is open while logging is on; events wait in the
     /// recorder until then.
     log: Option<Log<Store>>,
+    /// Compressed `<= 62 KiB` gameplay session ring (`chunks[0]` + rolling tail,
+    /// backed by segments `4..6` of `log`'s [`Store`]).
+    session_ring: SessionRing,
+    /// Incremental `xray_player.log` deltas waiting to be flushed with the
+    /// period's trace events.
+    pending_log_deltas: Vec<SessionLogDelta>,
     /// Whether the log is kept in OPFS (else in memory).
     stored: bool,
     /// What the page told of the session (a JSON object).
     page: serde_json::Value,
     /// When the period began (`performance.now()`, ms).
     period_start: f64,
+}
+
+fn merge_log_deltas(deltas: &mut Vec<SessionLogDelta>) -> Option<SessionLogDelta> {
+    if deltas.is_empty() {
+        return None;
+    }
+    let mut out = SessionLogDelta::default();
+    for d in deltas.drain(..) {
+        out.file_set_up |= d.file_set_up;
+        if d.cleared {
+            out.cleared = true;
+            out.appended.clear();
+        }
+        out.appended.extend_from_slice(&d.appended);
+    }
+    Some(out)
+}
+
+/// Queues an incremental `xray_player.log` delta from `App` to be persisted in
+/// the active gameplay session's current chunk alongside its trace events.
+pub fn record_game_log_delta(delta: SessionLogDelta) {
+    if !on() {
+        return;
+    }
+    let _ = SESSION.try_with(|s| {
+        if let Ok(mut s) = s.try_borrow_mut()
+            && let Some(s) = s.as_mut()
+        {
+            s.pending_log_deltas.push(delta);
+        }
+    });
 }
 
 thread_local! {
@@ -94,8 +132,24 @@ thread_local! {
     static ON: Cell<bool> = const { Cell::new(false) };
     /// Whether graphics are set up (the session event can be made).
     static STARTED: Cell<bool> = const { Cell::new(false) };
+    /// Active gameplay session `pid` (from [`begin_game_session`] until its
+    /// terminal end).
+    static GAME_SESSION_PID: Cell<Option<u32>> = const { Cell::new(None) };
+    /// Latest gameplay session `pid` started in this wasm instance, so
+    /// [`clear_session`] skips wiping raw logs if a newer game has already
+    /// launched.
+    static LAST_GAME_SESSION_PID: Cell<Option<u32>> = const { Cell::new(None) };
+    /// Gameplay session `pid` that just ended with a terminal reason, taken once
+    /// by `main.js` to seal and queue the session's log archive.
+    static ENDED_GAME_SESSION: Cell<Option<u32>> = const { Cell::new(None) };
     /// Settles once the last op on the log's store is done ([`exclusive`]).
     static STORE_OPS: RefCell<Option<js_sys::Promise>> = const { RefCell::new(None) };
+}
+
+fn note_game_session_ended() {
+    if let Some(pid) = GAME_SESSION_PID.take() {
+        ENDED_GAME_SESSION.set(Some(pid));
+    }
 }
 
 /// Runs `f` once the ops on the log's store before it are done, so one
@@ -159,6 +213,9 @@ pub async fn set(
 }
 
 async fn switch_off_and_delete() -> bool {
+    GAME_SESSION_PID.set(None);
+    LAST_GAME_SESSION_PID.set(None);
+    ENDED_GAME_SESSION.set(None);
     let mut old_log = None;
     if self::on() {
         ON.with(|o| o.set(false));
@@ -168,6 +225,8 @@ async fn switch_off_and_delete() -> bool {
                 s.diagnostics.take_ended();
                 s.diagnostics.summarize();
                 s.diagnostics.take_pending();
+                s.pending_log_deltas.clear();
+                s.session_ring = SessionRing::default();
                 old_log = s.log.take();
                 s.stored = false;
             }
@@ -198,6 +257,11 @@ async fn switch_on(page: &serde_json::Value, previous_end: &serde_json::Value) {
     if first {
         begin(page);
     } else {
+        SESSION.with(|s| {
+            if let Some(s) = s.borrow_mut().as_mut() {
+                reset_session_state(s);
+            }
+        });
         tracing::info!("diagnostic log on");
     }
     if STARTED.with(Cell::get) {
@@ -207,7 +271,7 @@ async fn switch_on(page: &serde_json::Value, previous_end: &serde_json::Value) {
     // A page closed before this one (a reload) ends its worker as it goes,
     // but the browser lets go of the worker's files a little later (#633).
     let closed = end.as_ref().is_some_and(|e| e.reason == "page_closed");
-    let (mut log, stored) = open_log(closed).await;
+    let (mut log, mut session_ring, stored) = open_log(closed).await;
     let prefix = SESSION
         .with(|s| {
             s.borrow()
@@ -215,30 +279,29 @@ async fn switch_on(page: &serde_json::Value, previous_end: &serde_json::Value) {
                 .map(|s| s.diagnostics.session_metadata())
         })
         .unwrap_or_default();
-    // On again after it was deleted: the new log starts with the session's
-    // metadata, which its first events carried only into the old one.
-    if !first
-        && log.bytes() == 0
-        && let Err(e) = log.append(&prefix, "")
-    {
-        tracing::error!(error = %e, "diagnostic log write failed");
-    }
-    if let Some(end) = end
-        && let Err(e) = log.add_recorded_end(&end, &prefix)
-    {
-        tracing::error!(error = %e, "diagnostic log write failed");
-    }
-    if stored && let Some(ring) = crate::io_ring() {
-        let _ = ring.sync_diagnostics().await;
+    if let Some(end) = &end {
+        if let Err(e) = log.add_recorded_end(end, &prefix) {
+            tracing::error!(error = %e, "diagnostic log write failed");
+        }
+        if let Err(e) = session_ring.add_recorded_end(log.store_mut(), end) {
+            tracing::error!(error = %e, "session ring recorded end failed");
+        }
     }
     SESSION.with(|s| {
         if let Some(s) = s.borrow_mut().as_mut()
             && self::on()
         {
             s.log = Some(log);
+            s.session_ring = session_ring;
             s.stored = stored;
+            if !first {
+                append_pending(s);
+            }
         }
     });
+    if stored && let Some(ring) = crate::io_ring() {
+        let _ = ring.sync_diagnostics().await;
+    }
 }
 
 /// The `engine.end` a page kept as it closed (main.js), if `value` is one.
@@ -288,6 +351,8 @@ fn begin(page: &serde_json::Value) {
         *s.borrow_mut() = Some(Session {
             diagnostics: d,
             log: None,
+            session_ring: SessionRing::default(),
+            pending_log_deltas: Vec::new(),
             stored: false,
             page: page.clone(),
             period_start: crate::now(),
@@ -298,7 +363,7 @@ fn begin(page: &serde_json::Value) {
 /// The log, from OPFS where its files can be opened, else in memory; and
 /// whether it is in OPFS. `closed`: the copy of the app before this one
 /// was closed, so the files it held are waited for.
-async fn open_log(closed: bool) -> (Log<Store>, bool) {
+async fn open_log(closed: bool) -> (Log<Store>, SessionRing, bool) {
     let problem = match crate::io_ring() {
         Some(ring) => {
             let opened = match ring.take_initial_diagnostics() {
@@ -310,8 +375,11 @@ async fn open_log(closed: bool) -> (Log<Store>, bool) {
                     if waited_ms > 0 {
                         tracing::info!(waited_ms, "diagnostic log's files waited for");
                     }
-                    match Log::open(Store::WriteBehind(store)) {
-                        Ok(log) => return (log, true),
+                    match Log::open(Store::WriteBehind(store)).and_then(|mut log| {
+                        let ring = SessionRing::open(log.store_mut())?;
+                        Ok((log, ring))
+                    }) {
+                        Ok((log, sring)) => return (log, sring, true),
                         Err(e) => e.to_string(),
                     }
                 }
@@ -323,7 +391,7 @@ async fn open_log(closed: bool) -> (Log<Store>, bool) {
     };
     tracing::warn!(error = %problem, "diagnostic log kept in memory");
     match Log::open(Store::Memory(MemoryStore::default())) {
-        Ok(log) => (log, false),
+        Ok(log) => (log, SessionRing::default(), false),
         // A memory store never fails.
         Err(_) => unreachable!(),
     }
@@ -335,6 +403,166 @@ pub async fn started() {
     if on() {
         session_event().await;
     }
+}
+
+fn reset_session_state(s: &mut Session) -> u32 {
+    let version = s
+        .page
+        .get("version")
+        .and_then(|v| v.as_str())
+        .unwrap_or("unknown");
+    let old_pid = s.diagnostics.pid();
+    let pid = ((js_sys::Date::now() / 1000.0) as u32).max(old_pid.saturating_add(1));
+    s.diagnostics
+        .reset_session(pid, &format!("Volya Engine {version}"));
+    for (tid, name) in [(1, "page"), (2, "audio worklet")] {
+        s.diagnostics
+            .metadata("thread_name", tid, &[("name", Value::Text(name.into()))]);
+    }
+    s.period_start = crate::now();
+    pid
+}
+
+/// Resets the diagnostic log to a fresh gameplay session (new `pid`, cleared
+/// segments, fresh `session` instant) when a game launches, so the archive at
+/// the end of that gameplay session contains only that game.
+pub async fn begin_game_session() {
+    if !on() {
+        GAME_SESSION_PID.set(None);
+        LAST_GAME_SESSION_PID.set(Some(0));
+        ENDED_GAME_SESSION.set(None);
+        return;
+    }
+    exclusive(async {
+        if !on() {
+            LAST_GAME_SESSION_PID.set(Some(0));
+            return;
+        }
+        SESSION.with(|s| {
+            let mut guard = s.borrow_mut();
+            let Some(s) = guard.as_mut() else {
+                return;
+            };
+            let pid = reset_session_state(s);
+            let cat = s.diagnostics.cat();
+            s.pending_log_deltas.clear();
+            if let Some(log) = s.log.as_mut() {
+                let res = log
+                    .clear()
+                    .and_then(|()| s.session_ring.begin_session(log.store_mut(), pid, &cat));
+                if let Err(e) = res {
+                    let mut mem = Log::open(Store::Memory(MemoryStore::default())).unwrap();
+                    let _ = s.session_ring.begin_session(mem.store_mut(), pid, &cat);
+                    s.log = Some(mem);
+                    s.stored = false;
+                    tracing::error!(error = %e, "diagnostic log reset failed");
+                }
+            }
+            GAME_SESSION_PID.set(Some(pid));
+            LAST_GAME_SESSION_PID.set(Some(pid));
+            ENDED_GAME_SESSION.set(None);
+        });
+        if STARTED.with(Cell::get) {
+            session_event().await;
+            SESSION.with(|s| {
+                if let Some(s) = s.borrow_mut().as_mut() {
+                    append_pending(s);
+                }
+            });
+        }
+    })
+    .await;
+}
+
+/// Clears the raw game and performance logs on disk once gameplay session `pid`
+/// has been sealed into `pending-logs/` (#1300), skipping cleanup (`Ok(false)`)
+/// if a newer gameplay session has already started in the meantime.
+pub async fn clear_session(pid: u32) -> Result<bool, JsValue> {
+    exclusive(async move {
+        if LAST_GAME_SESSION_PID
+            .get()
+            .is_some_and(|latest| latest != pid)
+        {
+            return Ok(false);
+        }
+        LAST_GAME_SESSION_PID.set(None);
+        if GAME_SESSION_PID.get() == Some(pid) {
+            GAME_SESSION_PID.set(None);
+        }
+        if ENDED_GAME_SESSION.get() == Some(pid) {
+            ENDED_GAME_SESSION.set(None);
+        }
+        let mut reset_idle = false;
+        let mut had_open_log = false;
+        let mut should_sync = false;
+        SESSION.with(|s| {
+            let mut guard = s.borrow_mut();
+            let Some(s) = guard.as_mut() else {
+                return;
+            };
+            if s.diagnostics.pid() == pid {
+                reset_session_state(s);
+                reset_idle = true;
+            } else {
+                s.period_start = crate::now();
+            }
+            s.pending_log_deltas.clear();
+            if let Some(log) = s.log.as_mut() {
+                had_open_log = true;
+                let res = log.clear().and_then(|()| {
+                    if s.session_ring.pid() == Some(pid) {
+                        s.session_ring.clear(log.store_mut())
+                    } else {
+                        Ok(())
+                    }
+                });
+                if let Err(e) = res {
+                    s.log = Log::open(Store::Memory(MemoryStore::default())).ok();
+                    s.session_ring = SessionRing::default();
+                    s.stored = false;
+                    tracing::error!(error = %e, "diagnostic log clear failed");
+                } else {
+                    should_sync = s.stored;
+                }
+            }
+        });
+        if reset_idle && self::on() && STARTED.with(Cell::get) {
+            session_event().await;
+        }
+        if should_sync && let Some(ring) = crate::io_ring() {
+            let _ = ring.sync_diagnostics().await;
+        } else if !had_open_log && let Some(ring) = crate::io_ring() {
+            let _ = ring.close_diagnostics(true).await;
+        }
+        crate::game::clear_log_file().await?;
+        Ok(true)
+    })
+    .await
+}
+
+/// Current `{pid, cat}` JSON string while logging is on (`main.js`).
+#[wasm_bindgen]
+pub fn diagnostics_current_session() -> Option<String> {
+    if !on() {
+        return None;
+    }
+    SESSION.with(|s| {
+        let s = s.borrow();
+        let d = &s.as_ref()?.diagnostics;
+        Some(serde_json::json!({ "pid": d.pid(), "cat": d.cat() }).to_string())
+    })
+}
+
+/// Active gameplay session `pid` (`Some` from `launch` until its terminal end).
+#[wasm_bindgen]
+pub fn diagnostics_active_game_session() -> Option<u32> {
+    GAME_SESSION_PID.get()
+}
+
+/// Takes the `pid` of a gameplay session that just ended, once (`main.js`).
+#[wasm_bindgen]
+pub fn diagnostics_take_ended_game_session() -> Option<u32> {
+    ENDED_GAME_SESSION.take()
 }
 
 /// The `debug_session_event` op (tests): the session's event again, as a
@@ -385,7 +613,11 @@ fn args_of(value: &serde_json::Value) -> Vec<(String, Value)> {
 /// stores the period at once, while logging is on. Safe in a panic hook
 /// (skipped where the session is in use: the panic came from inside it).
 pub fn end(tid: u32, reason: &str, message: &str, more: &[(&str, Value)]) {
+    let terminal = !matches!(reason, "page_hidden" | "page_closed");
     if !on() {
+        if terminal {
+            GAME_SESSION_PID.set(None);
+        }
         return;
     }
     let _ = SESSION.try_with(|s| {
@@ -396,19 +628,31 @@ pub fn end(tid: u32, reason: &str, message: &str, more: &[(&str, Value)]) {
             store(s);
         }
     });
+    if terminal {
+        note_game_session_ended();
+    }
 }
 
 /// Stores the period at once if an `engine.end` was recorded since the
 /// last store (by the engine, through `tracing`).
 pub fn store_if_ended() {
+    if !on() {
+        GAME_SESSION_PID.set(None);
+        return;
+    }
+    let mut ended = false;
     let _ = SESSION.try_with(|s| {
         if let Ok(mut s) = s.try_borrow_mut()
             && let Some(s) = s.as_mut()
             && s.diagnostics.take_ended()
         {
             store(s);
+            ended = true;
         }
     });
+    if ended {
+        note_game_session_ended();
+    }
 }
 
 /// The JS bridge: how the engine or a game ended (`engine.end`, on thread
@@ -467,19 +711,49 @@ pub fn gpu_step(
     });
 }
 
+/// Appends `pending` trace events and any queued `xray_player.log` deltas to
+/// both the 1 MiB raw [`Log`] and (when a gameplay session is active) the
+/// compressed [`SessionRing`], falling back to memory if OPFS fails.
+fn flush_into_stores(s: &mut Session, pending: &str) {
+    if let Some(d) = crate::engine::drain_log_delta() {
+        s.pending_log_deltas.push(d);
+    }
+    let Some(log) = s.log.as_mut() else {
+        return;
+    };
+    let merged_delta = merge_log_deltas(&mut s.pending_log_deltas);
+    let prefix = s.diagnostics.session_metadata();
+    let res = log.append(pending, &prefix).and_then(|()| {
+        s.session_ring
+            .append(log.store_mut(), pending, merged_delta.as_ref())
+    });
+    if let Err(e) = res {
+        let mut mem = Log::open(Store::Memory(MemoryStore::default())).unwrap();
+        if let Some(pid) = s.session_ring.pid() {
+            let cat = s.diagnostics.cat();
+            let _ = s.session_ring.begin_session(mem.store_mut(), pid, &cat);
+            let _ = s
+                .session_ring
+                .append(mem.store_mut(), pending, merged_delta.as_ref());
+        } else {
+            s.session_ring = SessionRing::default();
+        }
+        let _ = mem.append(pending, &prefix);
+        s.log = Some(mem);
+        s.stored = false;
+        tracing::error!(error = %e, "diagnostic log write failed");
+    }
+}
+
 /// Appends the events recorded so far to the log (one write), leaving the
 /// period running: unlike [`store`], no summary, so a step's record costs
 /// only its own event.
 fn append_pending(s: &mut Session) {
-    let Some(log) = s.log.as_mut() else {
+    if s.log.is_none() {
         return;
-    };
-    let pending = s.diagnostics.take_pending();
-    if let Err(e) = log.append(&pending, &s.diagnostics.session_metadata()) {
-        s.log = Log::open(Store::Memory(MemoryStore::default())).ok();
-        s.stored = false;
-        tracing::error!(error = %e, "diagnostic log write failed");
     }
+    let pending = s.diagnostics.take_pending();
+    flush_into_stores(s, &pending);
 }
 
 /// The JS bridge: an instant event `name` on thread `tid` (1: the page, 2:
@@ -555,18 +829,13 @@ fn store(s: &mut Session) {
     s.diagnostics.counter("wasm heap", 1, &[("MiB", heap)]);
     s.diagnostics.summarize();
     s.period_start = crate::now();
-    let Some(log) = s.log.as_mut() else {
+    if s.log.is_none() {
         // The store isn't open yet: the events wait.
         return;
-    };
+    }
     let start = crate::now();
     let pending = s.diagnostics.take_pending();
-    if let Err(e) = log.append(&pending, &s.diagnostics.session_metadata()) {
-        // Kept in memory from here.
-        s.log = Log::open(Store::Memory(MemoryStore::default())).ok();
-        s.stored = false;
-        tracing::error!(error = %e, "diagnostic log write failed");
-    }
+    flush_into_stores(s, &pending);
     diagnostics::metric("diagnostics.write_ms", crate::now() - start);
 }
 
@@ -613,16 +882,33 @@ fn io_error(e: std::io::Error) -> JsValue {
 /// (unless `stored_only`, for tests: what is in storage now); while logging
 /// is off, a log left from before (not deleted, or kept by earlier versions).
 pub async fn trace(stored_only: bool) -> Result<serde_json::Value, JsValue> {
-    exclusive(trace_now(stored_only)).await
+    exclusive(async move {
+        trace_now(None, stored_only)
+            .await?
+            .ok_or_else(|| JsValue::from_str("no diagnostic log here"))
+    })
+    .await
 }
 
-async fn trace_now(stored_only: bool) -> Result<serde_json::Value, JsValue> {
+/// As [`trace`], optionally restricted to session `pid` (returning `Ok(None)`
+/// when `pid` is `Some` and no events match it).
+pub async fn trace_for_pid(
+    pid: Option<u32>,
+    stored_only: bool,
+) -> Result<Option<serde_json::Value>, JsValue> {
+    exclusive(trace_now(pid, stored_only)).await
+}
+
+async fn trace_now(
+    pid: Option<u32>,
+    stored_only: bool,
+) -> Result<Option<serde_json::Value>, JsValue> {
     let mut should_sync = false;
     let open = SESSION.with(|s| {
         let mut s = s.borrow_mut();
         let s = s.as_mut()?;
         s.log.as_ref()?;
-        let pending = if stored_only {
+        let pending = if stored_only || pid.is_some_and(|p| p != s.diagnostics.pid()) {
             should_sync = s.stored;
             String::new()
         } else {
@@ -633,14 +919,14 @@ async fn trace_now(stored_only: bool) -> Result<serde_json::Value, JsValue> {
         let stored = s.stored;
         let log = s.log.as_mut()?;
         Some(
-            log.trace(&pending, &other_data(stored))
-                .map(|t| (t, log.bytes())),
+            log.trace_filtered(pid, &pending, &other_data(stored))
+                .map(|opt| opt.map(|t| (t, log.bytes()))),
         )
     });
     if should_sync && let Some(ring) = crate::io_ring() {
         let _ = ring.sync_diagnostics().await;
     }
-    let (text, bytes) = match open {
+    let pair = match open {
         Some(result) => result.map_err(io_error)?,
         None => {
             let ring =
@@ -651,13 +937,82 @@ async fn trace_now(stored_only: bool) -> Result<serde_json::Value, JsValue> {
                 .ok()
                 .flatten()
                 .ok_or_else(|| JsValue::from_str("no diagnostic log here"))?;
-            let read = Log::open(Store::WriteBehind(store))
-                .and_then(|mut log| log.trace("", &other_data(true)).map(|t| (t, log.bytes())));
+            let read = Log::open(Store::WriteBehind(store)).and_then(|mut log| {
+                log.trace_filtered(pid, "", &other_data(true))
+                    .map(|opt| opt.map(|t| (t, log.bytes())))
+            });
             let _ = ring.close_diagnostics(false).await;
             read.map_err(io_error)?
         }
     };
-    Ok(serde_json::json!({ "text": text, "bytes": bytes }))
+    Ok(pair.map(|(text, bytes)| serde_json::json!({ "text": text, "bytes": bytes })))
+}
+
+/// Builds the compressed `<= 62 KiB` gameplay session bundle from
+/// [`SessionRing`] when `pid` (or the latest gameplay session when `pid` is
+/// `None`) is held there, returning `Ok(None)` otherwise so callers can fall
+/// back to `encode_capped_bundle`.
+pub async fn bundle_for_session(
+    pid: Option<u32>,
+    stored_only: bool,
+    fallback_game_log: Option<&[u8]>,
+) -> Result<Option<Vec<u8>>, JsValue> {
+    exclusive(async move {
+        let mut should_sync = false;
+        let open = SESSION.with(|s| {
+            let mut s = s.borrow_mut();
+            let s = s.as_mut()?;
+            s.log.as_ref()?;
+            let ring_pid = s.session_ring.pid()?;
+            if pid.is_some_and(|p| p != ring_pid) {
+                return Some(Ok(None));
+            }
+            let (extra_trace, extra_delta) = if stored_only || ring_pid != s.diagnostics.pid() {
+                should_sync = s.stored;
+                (String::new(), None)
+            } else {
+                store(s);
+                should_sync = s.stored;
+                let extra_t = s.diagnostics.take_pending();
+                if let Some(d) = crate::engine::drain_log_delta() {
+                    s.pending_log_deltas.push(d);
+                }
+                let extra_d = merge_log_deltas(&mut s.pending_log_deltas);
+                (extra_t, extra_d)
+            };
+            let other = other_data(s.stored);
+            Some(s.session_ring.build_bundle(
+                Some(ring_pid),
+                &extra_trace,
+                extra_delta.as_ref(),
+                fallback_game_log,
+                &other,
+            ))
+        });
+        if should_sync && let Some(ring) = crate::io_ring() {
+            let _ = ring.sync_diagnostics().await;
+        }
+        match open {
+            Some(res) => res.map_err(|e| JsValue::from_str(&e)),
+            None => {
+                let Some(ring) = crate::io_ring() else {
+                    return Ok(None);
+                };
+                let Ok(Some((store, _))) = ring.open_diagnostics(false, false).await else {
+                    return Ok(None);
+                };
+                let mut wrapped = Store::WriteBehind(store);
+                let built = SessionRing::open(&mut wrapped)
+                    .map_err(|e| e.to_string())
+                    .and_then(|sring| {
+                        sring.build_bundle(pid, "", None, fallback_game_log, &other_data(true))
+                    });
+                let _ = ring.close_diagnostics(false).await;
+                built.map_err(|e| JsValue::from_str(&e))
+            }
+        }
+    })
+    .await
 }
 
 /// The `diagnostic_log_status` op: `{on, entries, bytes, session}`:
@@ -743,5 +1098,78 @@ pub fn fill(events: u32) -> Result<serde_json::Value, JsValue> {
         }
         store(s);
         Ok(serde_json::json!({ "bytes": s.log.as_ref().map(|l| l.bytes()) }))
+    })
+}
+
+/// The `debug_session_fill` op (tests): drives `periods` gameplay periods
+/// (`events_per_period` high-entropy trace instants + matching `console::Log`
+/// lines per period, with an optional `clear_log` before `clear_at_period`)
+/// through [`SessionRing`] so browser tests can verify multi-MiB chunk sealing,
+/// immutable `chunks[0]`, atomic middle-chunk eviction, and `<= 62 KiB`
+/// keepalive bounds without game data.
+#[cfg(feature = "test-ops")]
+pub fn session_fill(
+    periods: u32,
+    events_per_period: u32,
+    clear_at_period: Option<u32>,
+) -> Result<serde_json::Value, JsValue> {
+    use volya_engine::core::console::Log as ConsoleLog;
+
+    SESSION.with(|s| {
+        let mut s = s.borrow_mut();
+        let s = s
+            .as_mut()
+            .filter(|_| on())
+            .ok_or_else(|| JsValue::from_str("the diagnostic log is off"))?;
+
+        let mut clog = ConsoleLog::default();
+        clog.set_up_file();
+        clog.write("* Detected CPU: WebAssembly\nInitializing File System...");
+        let mut raw_trace_approx = 0usize;
+        let mut raw_log_bytes = 0usize;
+
+        let mut rng = 0x9e37_79b9_7f4a_7c15_u64;
+        let mut next_tok = || {
+            rng = rng
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            let a = rng;
+            rng = rng
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            format!("{a:016x}{rng:016x}")
+        };
+
+        for p in 0..periods {
+            if clear_at_period == Some(p) {
+                clog.clear();
+                clog.write("* Log file has been cleaned successfully!");
+            }
+            for step in 0..events_per_period {
+                let tok = next_tok();
+                s.diagnostics.instant(
+                    &format!("sfill_{step:02}"),
+                    1,
+                    &[
+                        ("period", Value::Number(f64::from(p))),
+                        ("tok", Value::Text(tok.clone())),
+                    ],
+                );
+                raw_trace_approx += 130;
+                clog.write(&format!("* period={p:04} step={step:02} tok={tok}"));
+            }
+            if let Some(delta) = clog.take_session_delta() {
+                raw_log_bytes += delta.appended.len();
+                s.pending_log_deltas.push(delta);
+            }
+            store(s);
+        }
+
+        Ok(serde_json::json!({
+            "periods": periods,
+            "raw_trace_approx": raw_trace_approx,
+            "raw_log_bytes": raw_log_bytes,
+            "pid": s.session_ring.pid(),
+        }))
     })
 }

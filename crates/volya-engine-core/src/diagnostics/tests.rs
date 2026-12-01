@@ -39,12 +39,13 @@ fn drops_the_oldest_and_holds_the_cap() {
     for (k, line) in events.iter().enumerate() {
         assert_eq!(number(line), first + k);
     }
-    // More than all but one segment is kept; every segment names the session.
+    // More than all but one segment is kept; the oldest surviving segment
+    // carries the session's metadata once.
     let kept: usize = lines.iter().map(|l| l.len() + 1).sum();
     assert!(kept as u64 > CAP_BYTES - SEGMENT_BYTES);
     assert_eq!(
         lines.iter().filter(|l| l.contains("process_name")).count(),
-        SEGMENTS
+        1
     );
 }
 
@@ -318,4 +319,290 @@ fn a_recorded_end_is_added_only_when_its_session_ended_without_one() {
     // A session nothing of which was stored gets it.
     let other = RecordedEnd { pid: 6, ..end };
     assert!(log.add_recorded_end(&other, "").unwrap());
+}
+
+#[test]
+fn preserves_session_settings_and_video_mode_across_ring_wraps_and_isolates_reset() {
+    let d = Diagnostics::new(clock, "2026-11-30 00:00 · deadbeef", 10, "Volya Engine 10");
+    d.metadata("thread_name", 1, &[("name", Value::Text("page".into()))]);
+    d.instant(
+        "session",
+        1,
+        &[
+            ("gpu_renderer", Value::Text("ANGLE Metal".into())),
+            ("user_agent", Value::Text("TestBrowser".into())),
+        ],
+    );
+    advance(1000.0);
+    d.instant(
+        "settings",
+        1,
+        &[("vid_mode", Value::Text("1024x768".into()))],
+    );
+    advance(1000.0);
+    d.instant("video mode", 1, &[("width", Value::Number(1024.0))]);
+
+    let mut log = Log::open(MemoryStore::default()).unwrap();
+    log.append(&d.take_pending(), &d.session_metadata())
+        .unwrap();
+
+    // Update settings mid-session, then append > 2.5 MiB (more than twice CAP_BYTES)
+    // so all 4 segments wrap multiple times.
+    advance(5000.0);
+    d.instant(
+        "settings",
+        1,
+        &[("vid_mode", Value::Text("1920x1080".into()))],
+    );
+    log.append(&d.take_pending(), &d.session_metadata())
+        .unwrap();
+
+    let pad = Value::Text("z".repeat(80));
+    for batch in 0..12 {
+        for j in 0..1000 {
+            advance(100.0);
+            d.instant(
+                &format!("wrap {:06}", batch * 1000 + j),
+                1,
+                &[("pad", pad.clone())],
+            );
+        }
+        log.append(&d.take_pending(), &d.session_metadata())
+            .unwrap();
+        assert!(log.bytes() <= CAP_BYTES);
+    }
+
+    // Reopen from store (as after a crash) and verify pinned headers survived once.
+    let mut reopened = Log::open(log.into_store()).unwrap();
+    let parsed: Json = serde_json::from_str(&reopened.trace("", "{}").unwrap()).unwrap();
+    let evs = parsed["traceEvents"].as_array().unwrap();
+    let count_name = |n: &str| evs.iter().filter(|e| e["name"] == n).count();
+    assert_eq!(count_name("process_name"), 1);
+    assert_eq!(count_name("thread_name"), 1);
+    assert_eq!(count_name("session"), 1);
+    assert_eq!(count_name("settings"), 1);
+    assert_eq!(count_name("video mode"), 1);
+    let kept_settings = evs.iter().find(|e| e["name"] == "settings").unwrap();
+    assert_eq!(kept_settings["args"]["vid_mode"], "1920x1080");
+    assert_eq!(evs.last().unwrap()["name"], "wrap 011999");
+
+    // Resetting to a new gameplay session clears prior events and starts fresh.
+    d.reset_session(20, "Volya Engine 20");
+    reopened.clear().unwrap();
+    assert_eq!(reopened.bytes(), 0);
+    advance(1000.0);
+    d.instant(
+        "session",
+        1,
+        &[("gpu_renderer", Value::Text("ANGLE Metal".into()))],
+    );
+    d.instant("game started", 1, &[("loading_ms", Value::Number(42.0))]);
+    reopened
+        .append(&d.take_pending(), &d.session_metadata())
+        .unwrap();
+    assert!(
+        reopened
+            .trace_filtered(Some(10), "", "{}")
+            .unwrap()
+            .is_none()
+    );
+    let fresh_text = reopened
+        .trace_filtered(Some(20), "", "{}")
+        .unwrap()
+        .unwrap();
+    let fresh: Json = serde_json::from_str(&fresh_text).unwrap();
+    let fresh_evs = fresh["traceEvents"].as_array().unwrap();
+    assert!(fresh_evs.iter().all(|e| e["pid"] == 20));
+    assert!(
+        !fresh_evs
+            .iter()
+            .any(|e| e["name"].as_str().unwrap_or("").starts_with("wrap "))
+    );
+}
+
+#[test]
+fn tail_cap_cuts_at_newline_or_utf8_boundary() {
+    assert_eq!(tail_cap_bytes(b"short\r\n", 16), b"short\r\n");
+    let lines = b"first line\r\nsecond line\r\nthird line\r\n";
+    assert_eq!(tail_cap_bytes(lines, 26), b"second line\r\nthird line\r\n");
+    // Multi-byte UTF-8 without newlines: never slices inside a codepoint.
+    let utf8 = "яблоко".as_bytes(); // 12 bytes, 2 bytes per Cyrillic letter
+    let capped = tail_cap_bytes(utf8, 5);
+    assert!(capped.len() <= 5);
+    assert_eq!(std::str::from_utf8(capped).unwrap(), "ко");
+}
+
+#[test]
+fn session_ring_keeps_chunk_zero_evicts_middle_chunks_persists_crash_recovery_and_honors_clear_log()
+{
+    use crate::console::Log as ConsoleLog;
+    use volya_engine_formats::log_bundle::{MAX_KEEPALIVE_BUNDLE_BYTES, decode_bundle};
+
+    let d = Diagnostics::new(clock, "2026-11-30 06:00 · 1a91ef46", 42, "Volya Engine 42");
+    d.metadata("thread_name", 1, &[("name", Value::Text("page".into()))]);
+    d.instant(
+        "session",
+        1,
+        &[
+            ("version", Value::Text("2026-11-30 · 1a91ef46".into())),
+            ("gpu_renderer", Value::Text("Apple M3 Max".into())),
+            ("game", Value::Text("imported".into())),
+            ("game_version", Value::Text("ver. 1.0006".into())),
+        ],
+    );
+    d.instant(
+        "settings",
+        1,
+        &[("vid_mode", Value::Text("2560x1440".into()))],
+    );
+    d.instant("video mode", 1, &[("width", Value::Number(2560.0))]);
+
+    let mut store = MemoryStore::default();
+    let mut ring = SessionRing::open(&mut store).unwrap();
+    assert_eq!(ring.pid(), None);
+    ring.begin_session(&mut store, d.pid(), &d.cat()).unwrap();
+
+    let mut clog = ConsoleLog::default();
+    clog.set_up_file();
+    clog.write("* Detected CPU: Apple Silicon\nInitializing File System...");
+
+    // Feed > 3 MiB of raw trace + game log with pseudo-random payloads so ~18 chunks
+    // seal and middle chunks (index 1..) get evicted while chunk 0 stays immutable.
+    let mut rng = 0x9e37_79b9_7f4a_7c15_u64;
+    let mut next_tok = || {
+        rng = rng
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1_442_695_040_888_963_407);
+        let a = rng;
+        rng = rng
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1_442_695_040_888_963_407);
+        format!("{a:016x}{rng:016x}")
+    };
+
+    for period in 0..320usize {
+        for step in 0..45usize {
+            advance(20_000.0);
+            let tok = next_tok();
+            d.instant(
+                &format!("step_{step}"),
+                1,
+                &[
+                    ("period", Value::Number(period as f64)),
+                    ("tok", Value::Text(tok.clone())),
+                ],
+            );
+            clog.write(&format!("* period={period:04} step={step:02} tok={tok}"));
+        }
+        d.summarize();
+        let delta = clog.take_session_delta();
+        ring.append(&mut store, &d.take_pending(), delta.as_ref())
+            .unwrap();
+        // Both OPFS-mirrored segments stay strictly <= 256 KiB and free of NUL bytes.
+        for seg in [SESSION_SEALED_SEGMENT, SESSION_OPEN_SEGMENT] {
+            let len = store.len(seg).unwrap();
+            assert!(len <= SEGMENT_BYTES);
+            let mut raw = vec![0u8; len as usize];
+            store.read_at(seg, 0, &mut raw).unwrap();
+            assert!(!raw.contains(&0u8), "segment {seg} must not contain 0x00");
+        }
+    }
+
+    // Simulate an interrupted write in the open segment followed by crash recovery + `RecordedEnd`.
+    let valid_open_len = store.len(SESSION_OPEN_SEGMENT).unwrap();
+    store
+        .write_at(SESSION_OPEN_SEGMENT, valid_open_len, b"T\t{\"truncated")
+        .unwrap();
+
+    let mut recovered = SessionRing::open(&mut store).unwrap();
+    assert_eq!(recovered.pid(), Some(42));
+    assert!(recovered.has_app_log());
+    let rec_end = RecordedEnd {
+        pid: 42,
+        cat: d.cat(),
+        ts: d.now_us() + 50_000.0,
+        tid: 1,
+        reason: "page_closed".into(),
+        message: "the page was closed".into(),
+    };
+    assert!(recovered.add_recorded_end(&mut store, &rec_end).unwrap());
+    assert!(!recovered.add_recorded_end(&mut store, &rec_end).unwrap());
+
+    let bundle = recovered
+        .build_bundle(Some(42), "", None, None, r#"{"stored":true}"#)
+        .unwrap()
+        .unwrap();
+    assert!(
+        bundle.len() <= MAX_KEEPALIVE_BUNDLE_BYTES,
+        "recovered bundle {} B > {} B",
+        bundle.len(),
+        MAX_KEEPALIVE_BUNDLE_BYTES
+    );
+
+    let unpacked = decode_bundle(&bundle).unwrap();
+    let log_text = String::from_utf8(unpacked.xray_player_log.unwrap()).unwrap();
+    let trace_doc: Json = serde_json::from_str(&unpacked.performance_log_json.unwrap()).unwrap();
+    let evs = trace_doc["traceEvents"].as_array().unwrap();
+
+    // 1. Device, version, settings and video mode in chunk 0 survived intact!
+    assert_eq!(evs[0]["name"], "process_name");
+    assert_eq!(evs[1]["name"], "thread_name");
+    assert_eq!(evs[2]["name"], "session");
+    assert_eq!(evs[2]["args"]["gpu_renderer"], "Apple M3 Max");
+    assert_eq!(evs[2]["args"]["version"], "2026-11-30 · 1a91ef46");
+    assert_eq!(evs[3]["name"], "settings");
+    assert_eq!(evs[4]["name"], "video mode");
+    assert!(log_text.starts_with(
+        "* Detected CPU: Apple Silicon\r\nInitializing File System...\r\n* period=0000 step=00 "
+    ));
+    assert_eq!(evs.last().unwrap()["name"], END);
+    assert_eq!(evs.last().unwrap()["args"]["recorded_by"], "page");
+
+    // 2. Both logs cover the EXACT same surviving period numbers `[0..=c0_end] U [tail_start..=319]`!
+    let mut trace_periods: Vec<usize> = evs
+        .iter()
+        .filter_map(|e| e.get("args")?.get("period")?.as_f64().map(|p| p as usize))
+        .collect();
+    trace_periods.dedup();
+    let mut log_periods: Vec<usize> = log_text
+        .lines()
+        .filter_map(|l| l.strip_prefix("* period=")?.get(..4)?.parse::<usize>().ok())
+        .collect();
+    log_periods.dedup();
+    assert_eq!(trace_periods[0], 0);
+    assert_eq!(*trace_periods.last().unwrap(), 319);
+    // Confirm middle chunks were evicted (`trace_periods.len() < 320`) and both logs match identically!
+    assert!(
+        trace_periods.len() < 260,
+        "expected middle chunks to be evicted, kept {} of 320 periods",
+        trace_periods.len()
+    );
+    assert_eq!(trace_periods, log_periods);
+
+    // 3. Now run `clear_log` on the live session, write one post-clear period, and check!
+    clog.clear();
+    clog.write("* Log file has been cleaned successfully!");
+    advance(20_000.0);
+    d.instant("after_clear", 1, &[]);
+    let clear_delta = clog.take_session_delta();
+    recovered
+        .append(&mut store, &d.take_pending(), clear_delta.as_ref())
+        .unwrap();
+    let post_clear_bundle = recovered
+        .build_bundle(Some(42), "", None, None, "{}")
+        .unwrap()
+        .unwrap();
+    assert!(post_clear_bundle.len() <= MAX_KEEPALIVE_BUNDLE_BYTES);
+    let post_clear = decode_bundle(&post_clear_bundle).unwrap();
+    assert_eq!(
+        String::from_utf8(post_clear.xray_player_log.unwrap()).unwrap(),
+        "* Log file has been cleaned successfully!\r\n"
+    );
+    let post_clear_evs = serde_json::from_str::<Json>(&post_clear.performance_log_json.unwrap())
+        .unwrap()["traceEvents"]
+        .as_array()
+        .unwrap()
+        .clone();
+    assert_eq!(post_clear_evs[2]["name"], "session");
+    assert_eq!(post_clear_evs.last().unwrap()["name"], "after_clear");
 }

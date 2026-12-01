@@ -18,11 +18,13 @@
 //    `Atomics.load`; `handle.read` and `handle.write` within pre-allocated
 //    capacity operate directly on the worker's fd.
 // 2. Fire-and-forget diagnostic write-behind (`diag_batch` on `onmessage`,
-//    woken via `DIAG_PENDING` + `WAKE_SEQ` without `ASYNC_PENDING`): the 8
-//    `diagnostic-log/0` … `7` handles are pre-sized once to 256 KiB at open
-//    with a `0x00` sentinel byte after the logical end, so steady-state appends
-//    and segment wraps write within capacity and flush synchronously on the
-//    worker fd with zero `truncate()` calls and zero RunLoop IPC.
+//    woken via `DIAG_PENDING` + `WAKE_SEQ` without `ASYNC_PENDING`): the 6
+//    `diagnostic-log/0` … `5` handles (`0..3` for the 1 MiB raw diagnostic
+//    trace, `4..5` for the compressed `<= 62 KiB` gameplay session ring) are
+//    pre-sized once to 256 KiB at open with a `0x00` sentinel byte after the
+//    logical end, so steady-state appends and segment wraps write within
+//    capacity and flush synchronously on the worker fd with zero `truncate()`
+//    calls and zero RunLoop IPC.
 // 3. Asynchronous OPFS setup, flush and directory requests (`postMessage` +
 //    `ASYNC_PENDING` + `WAKE_SEQ`, serialized on `msgQueue`): `Window` posts a
 //    request and `await`s the reply Promise while keeping `Window`'s RunLoop
@@ -84,8 +86,9 @@ const SAVED_GAMES = "savedgames";
 const SAVE_HEAD_BYTES = 8;
 const USER_CONFIG = "user.ltx";
 const LOGS = "logs";
+const PENDING_LOGS = "pending-logs";
 const DIAG_DIR = "diagnostic-log";
-const DIAG_SEGMENTS = 8;
+const DIAG_SEGMENTS = 6;
 const DIAG_SEGMENT_BYTES = 256 * 1024;
 const ZERO_BYTE = new Uint8Array([0]);
 /** The game's log (game.rs `LOG_REL_PATH`): written through a kept handle. */
@@ -123,7 +126,7 @@ const snapshots = new Map();
 /** Map from saved-game path (`foo.sav`) to `snapshotId`, for deletion cleanup. */
 const snapshotIdsByPath = new Map();
 let nextSnapshotId = 1;
-/** Pre-sized 256 KiB `FileSystemSyncAccessHandle`s for `diagnostic-log/0` … `7`. */
+/** Pre-sized 256 KiB `FileSystemSyncAccessHandle`s for `diagnostic-log/0` … `5`. */
 let diagSegments = null;
 
 let sharedReadWorks = true;
@@ -657,6 +660,12 @@ async function openDiagnosticsStore(create, waitClosed) {
     const opened = [];
     try {
       const dir = await namespaceDir.getDirectoryHandle(DIAG_DIR, { create: true });
+      for (const entry of await dirEntries(dir)) {
+        const idx = Number(entry.name);
+        if (!Number.isInteger(idx) || idx < 0 || idx >= DIAG_SEGMENTS || String(idx) !== entry.name) {
+          await dir.removeEntry(entry.name, { recursive: true }).catch(() => {});
+        }
+      }
       for (let i = 0; i < DIAG_SEGMENTS; i++) {
         const file = await dir.getFileHandle(String(i), { create: true });
         opened.push(await file.createSyncAccessHandle());
@@ -1007,7 +1016,7 @@ async function handleAsyncRequest(req) {
     case "clear_user_data": {
       clearSnapshots();
       await closeAndCleanWritableHandles(false);
-      for (const name of [USER_CONFIG, SAVED_GAMES, LOGS]) {
+      for (const name of [USER_CONFIG, SAVED_GAMES, LOGS, PENDING_LOGS]) {
         await removePath(namespaceDir, name, true, false, true);
       }
       const reopened = configuredWritables.length > 0

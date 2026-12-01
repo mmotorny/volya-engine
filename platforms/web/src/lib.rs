@@ -902,19 +902,39 @@ mod runtime {
             .map(|([x, y, w, h], focused, over)| vec![x, y, w, h, flag(focused), flag(over)])
     }
 
-    /// The `logs` op: one ZIP archive (stored, not compressed) of the game's
-    /// log file (`xray_player.log`) and the diagnostic log's trace
-    /// (`performance-log.json`), each when there is one, as `{zip_base64}`
-    /// (the worker hands the page bytes, `zip`). Fails when there is neither.
-    async fn logs() -> Result<serde_json::Value, JsValue> {
-        use volya_engine::formats::zip;
-        let game_log = game::read_log_file().await?;
-        let trace = match diagnostics::status().await["entries"].as_bool() {
-            Some(true) => diagnostics::trace(false).await?["text"]
-                .as_str()
-                .map(str::to_owned),
-            _ => None,
+    async fn collect_session_logs(
+        pid: Option<u32>,
+        stored_only: bool,
+    ) -> Result<(Option<Vec<u8>>, Option<String>), JsValue> {
+        use volya_engine::core::diagnostics::{GAME_LOG_CAP_BYTES, tail_cap_bytes};
+        let game_log = game::read_log_file()
+            .await?
+            .map(|bytes| tail_cap_bytes(&bytes, GAME_LOG_CAP_BYTES).to_vec());
+        let trace = match pid {
+            Some(target_pid) => diagnostics::trace_for_pid(Some(target_pid), stored_only)
+                .await?
+                .and_then(|v| v["text"].as_str().map(str::to_owned)),
+            None => match diagnostics::status().await["entries"].as_bool() {
+                Some(true) => diagnostics::trace(stored_only).await?["text"]
+                    .as_str()
+                    .map(str::to_owned),
+                _ => None,
+            },
         };
+        if game_log.is_none() && trace.is_none() {
+            return Err(JsValue::from_str("no logs here"));
+        }
+        Ok((game_log, trace))
+    }
+
+    /// The `logs` op: one DEFLATE-compressed ZIP archive of the game's log
+    /// file (`xray_player.log`, tail-capped to 256 KiB) and the diagnostic
+    /// log's trace (`performance-log.json`, optionally filtered to `pid` for
+    /// crash recovery), each when there is one, as `{zip_base64}` (handed over
+    /// to the page as `zip`). Fails when there is neither.
+    async fn logs(pid: Option<u32>, stored_only: bool) -> Result<serde_json::Value, JsValue> {
+        use volya_engine::formats::zip;
+        let (game_log, trace) = collect_session_logs(pid, stored_only).await?;
         let mut entries = Vec::new();
         if let Some(bytes) = &game_log {
             entries.push(zip::Entry {
@@ -928,9 +948,6 @@ mod runtime {
                 bytes: text.as_bytes(),
             });
         }
-        if entries.is_empty() {
-            return Err(JsValue::from_str("no logs here"));
-        }
         // The browser's local time.
         let now = js_sys::Date::new_0();
         let modified = zip::Modified {
@@ -941,8 +958,48 @@ mod runtime {
             minute: now.get_minutes() as u8,
             second: now.get_seconds() as u8,
         };
-        let bytes = zip::store(&entries, modified);
+        let bytes = zip::deflate(&entries, modified);
         Ok(serde_json::json!({ "zip_base64": gpu::Base64Value(&bytes) }))
+    }
+
+    /// Encodes a sealed [`volya_engine::formats::log_bundle::EncryptedLogEnvelope`]
+    /// Protobuf message via `prost` for `static/log-upload.js`.
+    #[wasm_bindgen]
+    pub fn encode_log_envelope(
+        ephemeral_pub: &[u8],
+        iv: &[u8],
+        ciphertext_and_tag: Vec<u8>,
+    ) -> Vec<u8> {
+        volya_engine::formats::log_bundle::encode_envelope(
+            &volya_engine::formats::log_bundle::EncryptedLogEnvelope {
+                p256_ephemeral_public_key: ephemeral_pub.to_vec(),
+                aes256_gcm_iv: iv.to_vec(),
+                ciphertext_and_tag,
+            },
+        )
+    }
+
+    /// The `log_bundle` op: `<= 62 KiB` (`MAX_KEEPALIVE_BUNDLE_BYTES`) columnar
+    /// Protobuf + DEFLATE-9 bundle (`chunks[0]` + rolling tail chunks) of
+    /// `xray_player.log` and `performance-log.json` for `EncryptedLogEnvelope`
+    /// E2EE keepalive session uploads (`{bundle_base64}`, handed over as `bundle`).
+    async fn log_bundle(pid: Option<u32>, stored_only: bool) -> Result<serde_json::Value, JsValue> {
+        use volya_engine::core::diagnostics::{GAME_LOG_CAP_BYTES, tail_cap_bytes};
+        let fallback_game_log = game::read_log_file()
+            .await?
+            .map(|bytes| tail_cap_bytes(&bytes, GAME_LOG_CAP_BYTES).to_vec());
+        if let Some(bytes) =
+            diagnostics::bundle_for_session(pid, stored_only, fallback_game_log.as_deref()).await?
+        {
+            return Ok(serde_json::json!({ "bundle_base64": gpu::Base64Value(&bytes) }));
+        }
+        let (game_log, trace) = collect_session_logs(pid, stored_only).await?;
+        let bytes = volya_engine::formats::log_bundle::encode_capped_bundle(
+            game_log.as_deref(),
+            trace.as_deref(),
+        )
+        .map_err(|e| JsValue::from_str(&e))?;
+        Ok(serde_json::json!({ "bundle_base64": gpu::Base64Value(&bytes) }))
     }
 
     /// Engine interface for the page, tests and debugging: runs `op` with JSON
@@ -1040,7 +1097,76 @@ mod runtime {
             "game_log_status" => {
                 to_json(&serde_json::json!({ "present": game::has_log_file().await? }))
             }
-            "logs" => to_json(&logs().await?),
+            "logs" => {
+                let pid = args
+                    .get("pid")
+                    .and_then(|v| v.as_u64())
+                    .and_then(|n| u32::try_from(n).ok());
+                let stored_only = args
+                    .get("stored_only")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+                to_json(&logs(pid, stored_only).await?)
+            }
+            "log_bundle" => {
+                let pid = args
+                    .get("pid")
+                    .and_then(|v| v.as_u64())
+                    .and_then(|n| u32::try_from(n).ok());
+                let stored_only = args
+                    .get("stored_only")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+                to_json(&log_bundle(pid, stored_only).await?)
+            }
+            #[cfg(feature = "test-ops")]
+            "debug_decode_log_envelope" => {
+                let raw = from_base64(text("envelope_base64"))
+                    .ok_or_else(|| JsValue::from_str("invalid envelope_base64"))?;
+                let env = volya_engine::formats::log_bundle::decode_envelope(&raw)
+                    .map_err(|e| JsValue::from_str(&e))?;
+                to_json(&serde_json::json!({
+                    "ephemeral_pub_base64": gpu::Base64Value(&env.p256_ephemeral_public_key),
+                    "iv_base64": gpu::Base64Value(&env.aes256_gcm_iv),
+                    "ciphertext_base64": gpu::Base64Value(&env.ciphertext_and_tag),
+                }))
+            }
+            #[cfg(feature = "test-ops")]
+            "debug_decode_log_bundle" => {
+                let raw = from_base64(text("bundle_base64"))
+                    .ok_or_else(|| JsValue::from_str("invalid bundle_base64"))?;
+                let unpacked = volya_engine::formats::log_bundle::decode_bundle(&raw)
+                    .map_err(|e| JsValue::from_str(&e))?;
+                let mut entries = Vec::new();
+                if let Some(bytes) = &unpacked.xray_player_log {
+                    entries.push(volya_engine::formats::zip::Entry {
+                        name: game::LOG_FILE,
+                        bytes,
+                    });
+                }
+                if let Some(json_text) = &unpacked.performance_log_json {
+                    entries.push(volya_engine::formats::zip::Entry {
+                        name: "performance-log.json",
+                        bytes: json_text.as_bytes(),
+                    });
+                }
+                let zip = volya_engine::formats::zip::deflate(
+                    &entries,
+                    volya_engine::formats::zip::Modified::default(),
+                );
+                to_json(&serde_json::json!({ "zip_base64": gpu::Base64Value(&zip) }))
+            }
+            "clear_session_logs" => {
+                let cleared = match args
+                    .get("pid")
+                    .and_then(|v| v.as_u64())
+                    .and_then(|n| u32::try_from(n).ok())
+                {
+                    Some(pid) => diagnostics::clear_session(pid).await?,
+                    None => false,
+                };
+                to_json(&serde_json::json!({ "cleared": cleared }))
+            }
             // `{on, session, previous_end}`: the player's setting, what the
             // page tells of the session and how an earlier session's page
             // ended (diagnostics.js).
@@ -1113,9 +1239,32 @@ mod runtime {
                 to_json(&serde_json::Value::Null)
             }
             #[cfg(feature = "test-ops")]
+            "debug_begin_game_session" => {
+                let _ = game::clear_log_file().await;
+                diagnostics::begin_game_session().await;
+                to_json(&diagnostics::status().await)
+            }
+            #[cfg(feature = "test-ops")]
             "debug_diagnostics_fill" => {
                 let events = args.get("events").and_then(|v| v.as_u64()).unwrap_or(0);
                 to_json(&diagnostics::fill(events as u32)?)
+            }
+            #[cfg(feature = "test-ops")]
+            "debug_session_fill" => {
+                let periods = args.get("periods").and_then(|v| v.as_u64()).unwrap_or(1) as u32;
+                let events_per_period = args
+                    .get("events_per_period")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(40) as u32;
+                let clear_at_period = args
+                    .get("clear_at_period")
+                    .and_then(|v| v.as_u64())
+                    .and_then(|n| u32::try_from(n).ok());
+                to_json(&diagnostics::session_fill(
+                    periods,
+                    events_per_period,
+                    clear_at_period,
+                )?)
             }
             "debug_transcode" => to_json(&textures::bench(&args)?),
             #[cfg(feature = "test-ops")]

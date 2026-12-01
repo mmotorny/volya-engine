@@ -41,12 +41,28 @@ globalThis.volyaChromium = !device.touch;
 globalThis.volyaInstalled = state.tab ? false : true;
 if (state.tab && !device.touch) globalThis.volyaInstallOffer = { prompt: async () => {}, userChoice: Promise.resolve({ outcome: "dismissed" }) };
 
-// The performance log, always on (#669), and whether the game's log is
-// kept (#646: once the game has run).
+// The performance log, always on (#669).
 const log = { on: true, entries: true, ...state.log };
-let gameLog = state.gameLog ?? true;
-// Whether saves or settings are stored, until Delete saves, settings, and logs.
+// Whether saves or settings are stored, until Delete saves and settings.
 let userData = state.userData ?? true;
+globalThis.volyaSendLogs = Boolean(state.sendLogs || state.logUpload || state.lastLogSentAt);
+globalThis.volyaLastLogSentAt = state.lastLogSentAt ?? null;
+if (state.logUpload) {
+  globalThis.volyaUploadStatus =
+    typeof state.logUpload === "string"
+      ? {
+          state: state.logUpload,
+          count: state.logUpload === "sending" || state.logUpload === "waiting" ? 1 : 0,
+          lastSentAt: state.lastLogSentAt ?? null,
+        }
+      : {
+          state: state.logUpload.state,
+          count: state.logUpload.count ?? 0,
+          lastSentAt: state.logUpload.lastSentAt ?? state.lastLogSentAt ?? null,
+        };
+} else {
+  delete globalThis.volyaUploadStatus;
+}
 
 // Whether an import finished here before (the localStorage mark in game-ui.js).
 globalThis.volyaImportedBefore = Boolean(state.deleted);
@@ -75,16 +91,9 @@ const call = async (op, args) => {
       // starts.
       if (args?.on) return log;
       return { on: false, entries: Boolean(log.deleteFails), deleted: !log.deleteFails };
-    case "game_log_status":
-      return { present: gameLog };
     case "forget_user_data":
-      gameLog = false;
       userData = false;
       return null;
-    case "logs":
-      // Preparing never settles.
-      if (log.download === "preparing") return new Promise(() => {});
-      throw new Error("the logs are held by another copy of the app");
     case "game_status":
       if (state.game instanceof Error) throw state.game;
       return state.game;
@@ -191,12 +200,6 @@ if (state.level) {
   if (state.check) {
     globalThis.volyaHoldCheckResult = true;
     [...document.querySelectorAll("#game button")].find((b) => b.textContent === "Check for updates").click();
-    await new Promise((resolve) => setTimeout(resolve));
-  }
-  // Download logs pressed, its outcome held on screen.
-  if (state.log?.download) {
-    globalThis.volyaHoldCheckResult = true;
-    [...document.querySelectorAll("#game button")].find((b) => b.textContent === "Download logs").click();
     await new Promise((resolve) => setTimeout(resolve));
   }
   // Buttons pressed in turn, by their text (a confirmation's, say), or a

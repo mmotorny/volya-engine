@@ -2,7 +2,8 @@
 // SPDX-License-Identifier: BSD-3-Clause
 
 //! `bazel run //tools/logs -- <subcommand>`: manages local E2EE keys and pulls
-//! sealed `VLOG\x01` session log archives from the Cloudflare Worker relay.
+//! sealed [`EncryptedLogEnvelope`] session log bundles from the Cloudflare
+//! Worker relay into standard `.zip` archives.
 
 mod config;
 mod crypto;
@@ -17,6 +18,8 @@ use serde::Deserialize;
 use config::{Config, DEFAULT_ENDPOINT, default_config_path, default_out_dir};
 use crypto::{encode_hex, fill_random, is_zip_archive, open, parse_public_key_hex, seal};
 use volya_engine_common::Result;
+use volya_engine_formats::log_bundle::{decode_bundle, encode_capped_bundle};
+use volya_engine_formats::zip::{self, Entry, Modified};
 
 const USAGE: &str = "\
 Usage:
@@ -27,7 +30,7 @@ Usage:
   bazel run //tools/logs -- open [--config <path>] --in <file> --out <file>
 
 Manage local E2EE keys (~/.config/volya-engine/logs.toml, mode 0600) and pull,
-decrypt, verify, and save VLOG\\x01 session log ZIP archives.";
+decrypt, verify, and unpack EncryptedLogEnvelope session log bundles into ZIP archives.";
 
 fn main() -> ExitCode {
     volya_engine_common::main(USAGE, run_cli)
@@ -181,15 +184,10 @@ fn pull_logs(
 
         let item_url = format!("{}/v1/logs/{}", cfg.endpoint, percent_encode(&entry.name));
         let envelope = curl_authed("GET", &item_url, &cfg.admin_token)?;
-        let plaintext = open(secret, &envelope).map_err(|e| format!("{}: {e}", entry.name))?;
-        if !is_zip_archive(&plaintext) {
-            return Err(format!(
-                "{}: decrypted payload does not start with ZIP magic",
-                entry.name
-            ));
-        }
+        let zip_bytes =
+            open_to_zip(secret, &envelope).map_err(|e| format!("{}: {e}", entry.name))?;
 
-        write_atomic(&dest, &plaintext)?;
+        write_atomic(&dest, &zip_bytes)?;
         if delete {
             curl_authed("DELETE", &item_url, &cfg.admin_token)?;
         }
@@ -308,6 +306,41 @@ fn write_atomic(dest: &Path, bytes: &[u8]) -> Result {
     result
 }
 
+/// Normalizes `--in` (`LogBundle` bytes or a `.zip` archive holding
+/// `xray_player.log` and/or `performance-log.json`) into a verified `LogBundle`.
+fn bundle_from_input(input: &[u8]) -> Result<Vec<u8>> {
+    if is_zip_archive(input) {
+        let entries = zip::read_entries(input)?;
+        let mut xray_log: Option<Vec<u8>> = None;
+        let mut perf_json: Option<String> = None;
+        for (name, data) in entries {
+            match name.as_str() {
+                "xray_player.log" => xray_log = Some(data),
+                "performance-log.json" => {
+                    let s = String::from_utf8(data)
+                        .map_err(|e| format!("performance-log.json is not valid UTF-8: {e}"))?;
+                    perf_json = Some(s);
+                }
+                other => {
+                    return Err(format!(
+                        "unexpected ZIP entry {other:?} (expected xray_player.log and/or performance-log.json)"
+                    ));
+                }
+            }
+        }
+        if xray_log.is_none() && perf_json.is_none() {
+            return Err("ZIP archive contains no session logs".into());
+        }
+        return encode_capped_bundle(xray_log.as_deref(), perf_json.as_deref());
+    }
+
+    let unpacked = decode_bundle(input)?;
+    if unpacked.xray_player_log.is_none() && unpacked.performance_log_json.is_none() {
+        return Err("log bundle contains no session logs".into());
+    }
+    Ok(input.to_vec())
+}
+
 fn cmd_seal(mut args: &[&str]) -> Result {
     let mut pub_hex: Option<&str> = None;
     let mut in_path: Option<PathBuf> = None;
@@ -336,8 +369,9 @@ fn cmd_seal(mut args: &[&str]) -> Result {
     let out_path = out_path.ok_or("seal: missing --out <file>")?;
 
     let (_, recipient_pub) = parse_public_key_hex(pub_hex)?;
-    let plaintext = fs::read(&in_path).map_err(|e| format!("{}: {e}", in_path.display()))?;
-    let envelope = seal(&recipient_pub, &plaintext)?;
+    let raw_in = fs::read(&in_path).map_err(|e| format!("{}: {e}", in_path.display()))?;
+    let bundle_bytes = bundle_from_input(&raw_in)?;
+    let envelope = seal(&recipient_pub, &bundle_bytes)?;
     write_atomic(&out_path, &envelope)
 }
 
@@ -373,8 +407,32 @@ fn cmd_open(mut args: &[&str]) -> Result {
 
     let (_, secret) = Config::load(&cfg_path)?;
     let envelope = fs::read(&in_path).map_err(|e| format!("{}: {e}", in_path.display()))?;
-    let plaintext = open(&secret, &envelope)?;
-    write_atomic(&out_path, &plaintext)
+    let zip_bytes = open_to_zip(&secret, &envelope)?;
+    write_atomic(&out_path, &zip_bytes)
+}
+
+/// Decrypts an [`EncryptedLogEnvelope`], decodes its `LogBundle` payload, and
+/// returns standard `.zip` archive bytes.
+fn open_to_zip(secret: &p256::SecretKey, envelope: &[u8]) -> Result<Vec<u8>> {
+    let plaintext = open(secret, envelope)?;
+    let unpacked = decode_bundle(&plaintext)?;
+    let mut entries = Vec::new();
+    if let Some(bytes) = &unpacked.xray_player_log {
+        entries.push(Entry {
+            name: "xray_player.log",
+            bytes,
+        });
+    }
+    if let Some(json_text) = &unpacked.performance_log_json {
+        entries.push(Entry {
+            name: "performance-log.json",
+            bytes: json_text.as_bytes(),
+        });
+    }
+    if entries.is_empty() {
+        return Err("decrypted log bundle contains no logs".into());
+    }
+    Ok(zip::deflate(&entries, Modified::default()))
 }
 
 #[cfg(test)]
@@ -388,10 +446,13 @@ mod tests {
     use std::thread;
 
     use crate::crypto::{
-        AAD_LEN, IV_LEN, MIN_ENVELOPE_LEN, decode_hex, generate_keypair, parse_secret_key_hex,
+        IV_LEN, PUBKEY_LEN, TAG_LEN, decode_hex, generate_keypair, parse_secret_key_hex,
         public_key_bytes,
     };
     use p256::SecretKey;
+    use volya_engine_formats::log_bundle::{
+        EncryptedLogEnvelope, decode_envelope, encode_bundle, encode_envelope,
+    };
 
     fn temp_test_dir(label: &str) -> PathBuf {
         let mut suffix = [0u8; 8];
@@ -402,107 +463,37 @@ mod tests {
         dir
     }
 
-    /// Builds a valid multi-entry stored (method 0) ZIP archive in memory.
-    fn sample_multi_entry_zip() -> Vec<u8> {
-        let entries: &[(&[u8], &[u8])] = &[
-            (b"session.json", br#"{"version":1,"frames":120}"#),
-            (
-                b"diagnostics.log",
-                b"INFO engine started\nINFO level loaded\n",
-            ),
-        ];
-        let mut out = Vec::new();
-        let mut central = Vec::new();
-
-        for &(name, data) in entries {
-            let local_offset = out.len() as u32;
-            let crc = crc32_ieee(data);
-            let size = data.len() as u32;
-            let name_len = name.len() as u16;
-
-            // Local file header (PK\x03\x04)
-            out.extend_from_slice(b"PK\x03\x04");
-            out.extend_from_slice(&20u16.to_le_bytes());
-            out.extend_from_slice(&0u16.to_le_bytes());
-            out.extend_from_slice(&0u16.to_le_bytes());
-            out.extend_from_slice(&0u16.to_le_bytes());
-            out.extend_from_slice(&0u16.to_le_bytes());
-            out.extend_from_slice(&crc.to_le_bytes());
-            out.extend_from_slice(&size.to_le_bytes());
-            out.extend_from_slice(&size.to_le_bytes());
-            out.extend_from_slice(&name_len.to_le_bytes());
-            out.extend_from_slice(&0u16.to_le_bytes());
-            out.extend_from_slice(name);
-            out.extend_from_slice(data);
-
-            // Central directory header (PK\x01\x02)
-            central.extend_from_slice(b"PK\x01\x02");
-            central.extend_from_slice(&20u16.to_le_bytes());
-            central.extend_from_slice(&20u16.to_le_bytes());
-            central.extend_from_slice(&0u16.to_le_bytes());
-            central.extend_from_slice(&0u16.to_le_bytes());
-            central.extend_from_slice(&0u16.to_le_bytes());
-            central.extend_from_slice(&0u16.to_le_bytes());
-            central.extend_from_slice(&crc.to_le_bytes());
-            central.extend_from_slice(&size.to_le_bytes());
-            central.extend_from_slice(&size.to_le_bytes());
-            central.extend_from_slice(&name_len.to_le_bytes());
-            central.extend_from_slice(&0u16.to_le_bytes());
-            central.extend_from_slice(&0u16.to_le_bytes());
-            central.extend_from_slice(&0u16.to_le_bytes());
-            central.extend_from_slice(&0u16.to_le_bytes());
-            central.extend_from_slice(&0u32.to_le_bytes());
-            central.extend_from_slice(&local_offset.to_le_bytes());
-            central.extend_from_slice(name);
-        }
-
-        let cd_offset = out.len() as u32;
-        let cd_size = central.len() as u32;
-        let count = entries.len() as u16;
-        out.extend_from_slice(&central);
-
-        // End of central directory (PK\x05\x06)
-        out.extend_from_slice(b"PK\x05\x06");
-        out.extend_from_slice(&0u16.to_le_bytes());
-        out.extend_from_slice(&0u16.to_le_bytes());
-        out.extend_from_slice(&count.to_le_bytes());
-        out.extend_from_slice(&count.to_le_bytes());
-        out.extend_from_slice(&cd_size.to_le_bytes());
-        out.extend_from_slice(&cd_offset.to_le_bytes());
-        out.extend_from_slice(&0u16.to_le_bytes());
-        out
-    }
-
-    fn crc32_ieee(bytes: &[u8]) -> u32 {
-        let mut crc = 0xffff_ffffu32;
-        for &b in bytes {
-            crc ^= u32::from(b);
-            for _ in 0..8 {
-                let mask = (crc & 1).wrapping_neg();
-                crc = (crc >> 1) ^ (0xedb8_8320 & mask);
-            }
-        }
-        !crc
+    fn sample_log_bundle(tag: &str) -> (Vec<u8>, Vec<u8>, String) {
+        let game = format!("* phase time: 42 ms ({tag})\r\n").into_bytes();
+        let trace = format!(
+            r#"{{"traceEvents":[{{"ph":"i","name":"session","cat":"volya,v:1","ts":1000,"pid":7,"tid":1,"s":"t","args":{{"version":"{tag}"}}}}],"displayTimeUnit":"ms","otherData":{{"stored":true}}}}"#
+        );
+        let bundle = encode_bundle(Some(&game), Some(&trace)).unwrap();
+        (bundle, game, trace)
     }
 
     #[test]
-    fn seal_and_open_round_trip_multi_entry_zip() {
+    fn seal_and_open_round_trip_protobuf_envelope_without_magic_bytes() {
         let (priv_bytes, pub_bytes) = generate_keypair().unwrap();
         let secret = SecretKey::from_slice(&priv_bytes).unwrap();
-        let zip = sample_multi_entry_zip();
-        assert!(is_zip_archive(&zip));
+        let (bundle, _, _) = sample_log_bundle("roundtrip");
 
-        let envelope = seal(&pub_bytes, &zip).unwrap();
-        assert_eq!(envelope.len(), MIN_ENVELOPE_LEN + zip.len());
-        assert_eq!(&envelope[..5], b"VLOG\x01");
-        assert_eq!(envelope[5], 0x04);
+        let wire = seal(&pub_bytes, &bundle).unwrap();
+        assert!(
+            !wire.starts_with(&[0x56, 0x4c, 0x4f, 0x47]),
+            "envelope must not carry VLOG magic bytes"
+        );
+        let decoded = decode_envelope(&wire).unwrap();
+        assert_eq!(decoded.p256_ephemeral_public_key.len(), PUBKEY_LEN);
+        assert_eq!(decoded.p256_ephemeral_public_key[0], 0x04);
+        assert_eq!(decoded.aes256_gcm_iv.len(), IV_LEN);
+        assert_eq!(decoded.ciphertext_and_tag.len(), bundle.len() + TAG_LEN);
 
-        let opened = open(&secret, &envelope).unwrap();
-        assert_eq!(opened, zip);
+        let opened = open(&secret, &wire).unwrap();
+        assert_eq!(opened, bundle);
 
-        // Empty payload also seals to exactly 94 bytes and opens cleanly.
+        // Empty cryptographic payload also seals and opens cleanly.
         let empty_env = seal(&pub_bytes, b"").unwrap();
-        assert_eq!(empty_env.len(), MIN_ENVELOPE_LEN);
         assert!(open(&secret, &empty_env).unwrap().is_empty());
     }
 
@@ -518,14 +509,23 @@ mod tests {
              4eb7562b54bd6d788e59180c9c16b25467cfee439ed25b4f0df0973ea0aa28beff"
         );
         let envelope = decode_hex(
-            "564c4f470104d114a9d9f4aaaf771e607bb2e4d47a2034a773042bb644247abd\
-             8815a1935a079f7d95c4b89b5da484fa69e19f03721718f23aa06d74efec8b8f\
-             bf591ee59b830a7f7552954a25b5a7403377ce12ff886138628ef9fe6c4995bc\
-             6b7563728155424f76aa612b633712d1d3c004b759",
+            "0a4104e4d19aa4db9045d81e1aac30af283e605cb07f512412d27697a4a835e9c93b\
+             4b02b61150443c7c32777ba24b817b7464e759df1c9fad9a2c3b87f206b4ca712512\
+             0c887ed130902831e6dfdd48891a2bb0a3d42c5e3019c6554e8e075e6e315e187cfd\
+             2b206c5119e2dced9c15902fb13c17fe70bfc70ce4288131",
         )
         .unwrap();
-        let expected_plain = decode_hex("504b0304766f6c79612d77656263727970746f").unwrap();
-        assert_eq!(open(&secret, &envelope).unwrap(), expected_plain);
+        let expected_bundle =
+            decode_hex("011600e9ff0a142a2077656263727970746f20766563746f720d0a").unwrap();
+        assert_eq!(open(&secret, &envelope).unwrap(), expected_bundle);
+
+        let zip_bytes = open_to_zip(&secret, &envelope).unwrap();
+        let entries: BTreeMap<String, Vec<u8>> =
+            zip::read_entries(&zip_bytes).unwrap().into_iter().collect();
+        assert_eq!(
+            entries.get("xray_player.log").map(Vec::as_slice),
+            Some(b"* webcrypto vector\r\n".as_slice())
+        );
     }
 
     #[test]
@@ -535,48 +535,59 @@ mod tests {
         let (other_priv_bytes, other_pub_bytes) = generate_keypair().unwrap();
         let other_secret = SecretKey::from_slice(&other_priv_bytes).unwrap();
 
-        let zip = sample_multi_entry_zip();
-        let envelope = seal(&pub_bytes, &zip).unwrap();
+        let (bundle, _, _) = sample_log_bundle("tamper");
+        let wire = seal(&pub_bytes, &bundle).unwrap();
+        let decoded = decode_envelope(&wire).unwrap();
 
         // Wrong recipient key
-        assert!(open(&other_secret, &envelope).is_err());
-
-        // Tampered header magic (part of AAD)
-        let mut bad_magic = envelope.clone();
-        bad_magic[4] ^= 0x01;
-        assert!(open(&secret, &bad_magic).is_err());
+        assert!(open(&other_secret, &wire).is_err());
 
         // Tampered ephemeral_pub to off-curve bytes
-        let mut off_curve = envelope.clone();
-        off_curve[6..38].fill(0x11);
-        assert!(open(&secret, &off_curve).is_err());
+        let mut off_curve = decoded.clone();
+        off_curve.p256_ephemeral_public_key[1..33].fill(0x11);
+        assert!(open(&secret, &encode_envelope(&off_curve)).is_err());
 
-        // Tampered ephemeral_pub replaced with another valid P-256 curve point
-        let mut swapped_ephemeral = envelope.clone();
-        swapped_ephemeral[5..AAD_LEN].copy_from_slice(&other_pub_bytes);
-        assert!(open(&secret, &swapped_ephemeral).is_err());
+        // Tampered ephemeral_pub replaced with another valid P-256 curve point (authenticated via AAD + HKDF salt)
+        let mut swapped_ephemeral = decoded.clone();
+        swapped_ephemeral.p256_ephemeral_public_key = other_pub_bytes.to_vec();
+        assert!(open(&secret, &encode_envelope(&swapped_ephemeral)).is_err());
 
-        // Tampered IV
-        let mut bad_iv = envelope.clone();
-        bad_iv[AAD_LEN + IV_LEN - 1] ^= 0x80;
-        assert!(open(&secret, &bad_iv).is_err());
+        // Wrong IV length
+        let mut short_iv = decoded.clone();
+        short_iv.aes256_gcm_iv.pop();
+        assert!(open(&secret, &encode_envelope(&short_iv)).is_err());
+
+        // Tampered IV byte
+        let mut bad_iv = decoded.clone();
+        bad_iv.aes256_gcm_iv[IV_LEN - 1] ^= 0x80;
+        assert!(open(&secret, &encode_envelope(&bad_iv)).is_err());
 
         // Tampered ciphertext byte
-        let mut bad_ct = envelope.clone();
-        bad_ct[AAD_LEN + IV_LEN] ^= 0x01;
-        assert!(open(&secret, &bad_ct).is_err());
+        let mut bad_ct = decoded.clone();
+        bad_ct.ciphertext_and_tag[0] ^= 0x01;
+        assert!(open(&secret, &encode_envelope(&bad_ct)).is_err());
 
         // Tampered GCM authentication tag byte
-        let mut bad_tag = envelope.clone();
-        let last = bad_tag.len() - 1;
-        bad_tag[last] ^= 0x01;
-        assert!(open(&secret, &bad_tag).is_err());
+        let mut bad_tag = decoded.clone();
+        let last = bad_tag.ciphertext_and_tag.len() - 1;
+        bad_tag.ciphertext_and_tag[last] ^= 0x01;
+        assert!(open(&secret, &encode_envelope(&bad_tag)).is_err());
 
-        // Truncated envelopes
-        for len in [0, 5, AAD_LEN, AAD_LEN + IV_LEN, MIN_ENVELOPE_LEN - 1] {
-            assert!(open(&secret, &envelope[..len]).is_err());
-        }
-        assert!(open(&secret, &envelope[..envelope.len() - 1]).is_err());
+        // Empty / truncated / malformed wire bytes
+        assert!(open(&secret, &[]).is_err());
+        assert!(open(&secret, &[0x00]).is_err());
+        assert!(open(&secret, &wire[..wire.len() - 1]).is_err());
+        assert!(
+            open(
+                &secret,
+                &encode_envelope(&EncryptedLogEnvelope {
+                    p256_ephemeral_public_key: decoded.p256_ephemeral_public_key,
+                    aes256_gcm_iv: decoded.aes256_gcm_iv,
+                    ciphertext_and_tag: vec![0u8; TAG_LEN - 1],
+                })
+            )
+            .is_err()
+        );
     }
 
     #[test]
@@ -614,18 +625,18 @@ mod tests {
         assert_eq!(cfg.private_key.len(), 64);
         assert_eq!(cfg.public_key.len(), 130);
 
-        // CLI seal -> open round-trip on files
-        let plain_path = dir.join("input.zip");
+        // 1. CLI `seal` (from LogBundle) -> `open` (to .zip) round-trip
+        let (bundle, expected_game, expected_trace) = sample_log_bundle("cli");
+        let bundle_path = dir.join("input.bundle");
         let sealed_path = dir.join("sealed.vlog");
         let opened_path = dir.join("opened.zip");
-        let zip = sample_multi_entry_zip();
-        fs::write(&plain_path, &zip).unwrap();
+        fs::write(&bundle_path, &bundle).unwrap();
 
         cmd_seal(&[
             "--pub",
             &cfg.public_key,
             "--in",
-            plain_path.to_str().unwrap(),
+            bundle_path.to_str().unwrap(),
             "--out",
             sealed_path.to_str().unwrap(),
         ])
@@ -639,13 +650,59 @@ mod tests {
             opened_path.to_str().unwrap(),
         ])
         .unwrap();
-        assert_eq!(fs::read(&opened_path).unwrap(), zip);
+
+        let zip_bytes = fs::read(&opened_path).unwrap();
+        assert!(is_zip_archive(&zip_bytes));
+        let unzipped: BTreeMap<String, Vec<u8>> =
+            zip::read_entries(&zip_bytes).unwrap().into_iter().collect();
+        assert_eq!(
+            unzipped.get("xray_player.log").map(Vec::as_slice),
+            Some(expected_game.as_slice())
+        );
+        let orig_trace_val: serde_json::Value = serde_json::from_str(&expected_trace).unwrap();
+        let got_trace_val: serde_json::Value =
+            serde_json::from_slice(unzipped.get("performance-log.json").unwrap()).unwrap();
+        assert_eq!(got_trace_val, orig_trace_val);
+
+        // 2. CLI `seal` (from .zip) -> `open` (to .zip) round-trip
+        let resealed_path = dir.join("resealed.vlog");
+        let reopened_path = dir.join("reopened.zip");
+        cmd_seal(&[
+            "--pub",
+            &cfg.public_key,
+            "--in",
+            opened_path.to_str().unwrap(),
+            "--out",
+            resealed_path.to_str().unwrap(),
+        ])
+        .unwrap();
+        cmd_open(&[
+            "--config",
+            cfg_str,
+            "--in",
+            resealed_path.to_str().unwrap(),
+            "--out",
+            reopened_path.to_str().unwrap(),
+        ])
+        .unwrap();
+        let reopened_entries: BTreeMap<String, Vec<u8>> =
+            zip::read_entries(&fs::read(&reopened_path).unwrap())
+                .unwrap()
+                .into_iter()
+                .collect();
+        assert_eq!(
+            reopened_entries.get("xray_player.log").map(Vec::as_slice),
+            Some(expected_game.as_slice())
+        );
+        let reopened_trace_val: serde_json::Value =
+            serde_json::from_slice(reopened_entries.get("performance-log.json").unwrap()).unwrap();
+        assert_eq!(reopened_trace_val, orig_trace_val);
 
         let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
-    fn pull_downloads_decrypts_verifies_zip_and_deletes_when_requested() {
+    fn pull_downloads_decrypts_unpacks_bundles_to_zip_and_deletes_when_requested() {
         let dir = temp_test_dir("pull");
         let cfg_path = dir.join("logs.toml");
         let out_dir = dir.join("pulled");
@@ -660,18 +717,16 @@ mod tests {
         let (_, secret) = Config::load(&cfg_path).unwrap();
         let (_, recipient_pub) = parse_public_key_hex(&cfg.public_key).unwrap();
 
-        let zip_one = sample_multi_entry_zip();
-        let zip_two =
-            b"PK\x05\x06\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00"
-                .to_vec();
+        let (bundle_one, game_one, trace_one) = sample_log_bundle("one");
+        let (bundle_two, game_two, trace_two) = sample_log_bundle("two");
         let store: Arc<Mutex<BTreeMap<String, Vec<u8>>>> = Arc::new(Mutex::new(BTreeMap::from([
             (
                 "logs:1764460000001:a1b2c3d4".to_owned(),
-                seal(&recipient_pub, &zip_one).unwrap(),
+                seal(&recipient_pub, &bundle_one).unwrap(),
             ),
             (
                 "logs:1764460000002:e5f60718".to_owned(),
-                seal(&recipient_pub, &zip_two).unwrap(),
+                seal(&recipient_pub, &bundle_two).unwrap(),
             ),
         ])));
 
@@ -767,16 +822,33 @@ mod tests {
             }
         });
 
+        let check_saved_zip = |zip_path: PathBuf, expected_game: &[u8], expected_trace: &str| {
+            let zip_bytes = fs::read(zip_path).unwrap();
+            assert!(is_zip_archive(&zip_bytes));
+            let unzipped: BTreeMap<String, Vec<u8>> =
+                zip::read_entries(&zip_bytes).unwrap().into_iter().collect();
+            assert_eq!(
+                unzipped.get("xray_player.log").map(Vec::as_slice),
+                Some(expected_game)
+            );
+            let orig_val: serde_json::Value = serde_json::from_str(expected_trace).unwrap();
+            let got_val: serde_json::Value =
+                serde_json::from_slice(unzipped.get("performance-log.json").unwrap()).unwrap();
+            assert_eq!(got_val, orig_val);
+        };
+
         // First pull without --delete pulls both and leaves remote keys intact.
         let pulled = pull_logs(&cfg, &secret, &out_dir, false).unwrap();
         assert_eq!(pulled.len(), 2);
-        assert_eq!(
-            fs::read(out_dir.join("volya-log-1764460000001-a1b2c3d4.zip")).unwrap(),
-            zip_one
+        check_saved_zip(
+            out_dir.join("volya-log-1764460000001-a1b2c3d4.zip"),
+            &game_one,
+            &trace_one,
         );
-        assert_eq!(
-            fs::read(out_dir.join("volya-log-1764460000002-e5f60718.zip")).unwrap(),
-            zip_two
+        check_saved_zip(
+            out_dir.join("volya-log-1764460000002-e5f60718.zip"),
+            &game_two,
+            &trace_two,
         );
         assert_eq!(store.lock().unwrap().len(), 2);
 
@@ -787,7 +859,7 @@ mod tests {
         // Add a third key and pull with --delete: pulls only the third and deletes it remotely.
         store.lock().unwrap().insert(
             "logs:1764460000003:99887766".to_owned(),
-            seal(&recipient_pub, &zip_one).unwrap(),
+            seal(&recipient_pub, &bundle_one).unwrap(),
         );
         let pulled_third = pull_logs(&cfg, &secret, &out_dir, true).unwrap();
         assert_eq!(pulled_third.len(), 1);
@@ -798,10 +870,10 @@ mod tests {
                 .contains_key("logs:1764460000003:99887766")
         );
 
-        // Add a fourth key with non-ZIP plaintext: pull fails and does not save or delete it.
+        // Add a fourth key with invalid LogBundle plaintext: pull fails and does not save or delete it.
         store.lock().unwrap().insert(
             "logs:1764460000004:bad00001".to_owned(),
-            seal(&recipient_pub, b"not a zip archive").unwrap(),
+            seal(&recipient_pub, b"not a valid log bundle").unwrap(),
         );
         assert!(pull_logs(&cfg, &secret, &out_dir, true).is_err());
         assert!(

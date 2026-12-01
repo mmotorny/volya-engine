@@ -39,7 +39,7 @@ pub use diagnostics::{
     MemoryStatistics, Meters, RESOURCE_LABELS, RemainingResources, ResourceCounts, set_meters,
 };
 pub use input::{Clipboard, LINE_LENGTH, Typed, typing_key};
-pub use log::{FatalReport, Log};
+pub use log::{FatalReport, Log, SessionLogDelta};
 pub use value::{Value, help_text, parse_mode, real_status};
 
 use volya_engine_formats::cp1251;

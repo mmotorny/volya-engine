@@ -2669,6 +2669,14 @@ impl App {
         self.console.log_mut().take_file()
     }
 
+    /// Incremental `xray_player.log` bytes (and any `clear_log` reset) appended
+    /// since the last call, for the platform's chunked session bundle (`#1311`).
+    pub fn take_session_log_delta(
+        &mut self,
+    ) -> Option<volya_engine_core::console::SessionLogDelta> {
+        self.console.log_mut().take_session_delta()
+    }
+
     /// A write of the log file at `path` (its full path in lower case)
     /// could not open it, for `error` (console-log.md 3.9): the log says
     /// so, and the game goes on.

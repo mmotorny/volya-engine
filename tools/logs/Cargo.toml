@@ -22,6 +22,7 @@ serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
 volya-engine-common = { path = "../common" }
+volya-engine-formats = { path = "../../crates/volya-engine-formats" }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 aes-gcm.workspace = true

@@ -49,6 +49,7 @@ import {
 // and what it keeps then, once its intro is skipped.
 let firstLive;
 let firstKept;
+let secondSessionTrace;
 
 // What the GPU holds by owner (`gpu_owners`), those holding anything.
 const owners = (st) =>
@@ -298,6 +299,7 @@ export const tests = {
     assert(preparing(during), `nothing seen being prepared: ${JSON.stringify(during.textures)}`);
     await volya.call("quit_game");
     await until((s) => s.phase === "none", "the game to end");
+    secondSessionTrace = JSON.parse((await volya.call("diagnostic_log")).text);
     await sleep(300);
     const after = await volya.call("level_stats");
     const live = (st) => st.gpu_live?.texture_bytes ?? 0;
@@ -399,19 +401,33 @@ export const tests = {
     return `phase cmem (K) ${cmem.join(", ")}; ${win32}; ${d3d}; ${xray}; at the quit ${dump.map((l) => l.slice(11).replace(/ +:/, ":")).join(", ")}`;
   },
 
-  "the diagnostic log holds the games, their levels and their frames, after the game ended": async () => {
+  "the diagnostic log isolates each launched game's session and records its levels, settings and frames": async () => {
     needsGame();
-    const { text } = await volya.call("diagnostic_log");
-    const events = JSON.parse(text).traceEvents;
+    // Each launched game starts a fresh diagnostic session (#1298): the trace
+    // after the fourth game holds only that game, while `secondSessionTrace`
+    // holds the multi-level second game's session alone.
+    const latestEvents = JSON.parse((await volya.call("diagnostic_log")).text).traceEvents;
+    const latestPid = latestEvents.findLast((e) => e.name === "session").pid;
+    assert(latestEvents.every((e) => e.pid === latestPid), "the latest game's trace merged an earlier session");
+    assertEqual(latestEvents.filter((e) => e.ph === "i" && e.name === "game started").length, 1, "one game started in the latest session");
+    assertEqual(latestEvents.filter((e) => e.name === "level made" && e.args?.level === "l01_escape").length, 1, "latest session level");
+    assertEqual(latestEvents.findLast((e) => e.name === "engine.end")?.args.reason, "quit", "latest session end");
+    if (latestEvents.find((e) => e.name === "session").args.gpu_state === "ready") {
+      const latestMode = latestEvents.find((e) => e.name === "video mode")?.args;
+      assert(latestMode?.width > 0 && latestMode?.canvas_width > 0, `latest video mode ${JSON.stringify(latestMode)}`);
+    }
+
+    const events = secondSessionTrace.traceEvents;
     const pid = events.findLast((e) => e.name === "session").pid;
-    const mine = events.filter((e) => e.pid === pid);
+    assert(latestPid > pid, `expected strictly newer pid (${pid} -> ${latestPid})`);
+    assert(events.every((e) => e.pid === pid), "the second game's trace merged the first session");
+    const mine = events;
     const count = (ph, name) => mine.filter((e) => e.ph === ph && e.name === name).length;
-    // Two New Games and the options' game, each left; each level named.
-    assert(count("i", "game started") >= 2, `games started ${count("i", "game started")}`);
+    assertEqual(count("i", "game started"), 1, "one game started per gameplay session");
     const ends = mine.filter((e) => e.name === "engine.end");
     const left = ends.filter((e) => e.args.message === "left the game").length;
-    assertEqual(left, count("i", "game started"), "games left");
-    // Each game starts with its settings; a change writes them again.
+    assertEqual(left, 1, "game left");
+    // The game starts with its settings; changing video mode writes them again.
     const settings = mine.filter((e) => e.name === "settings");
     for (const start of mine.filter((e) => e.name === "game started")) {
       const next = mine.find((e) => e.ts >= start.ts && (e.name === "settings" || e.name === "engine.end"));
@@ -422,7 +438,7 @@ export const tests = {
     }
     assert(settings.some((e) => e.args.vid_mode === "2868x1320"), "no settings at a changed video mode");
     const reasons = new Set(ends.map((e) => e.args.reason));
-    for (const reason of ["quit", "page_hidden", "load_failed"]) assert(reasons.has(reason), `no ${reason} end`);
+    for (const reason of ["quit", "page_hidden"]) assert(reasons.has(reason), `no ${reason} end`);
     const levels = (name) => mine.filter((e) => e.name === name && e.args?.level === "l01_escape").length;
     assert(levels("level loading") >= 2 && levels("level made") >= 2, "levels");
     const series = (key) => mine.filter((e) => e.ph === "C" && key in e.args).length;

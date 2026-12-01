@@ -223,41 +223,52 @@ async fn run_selftest(ring: &IoRing) -> Result<serde_json::Value, String> {
     }
     ring.close_saved_games().map_err(|e| e.to_string())?;
 
-    // Write-behind 8-segment diagnostic log (#1289):
-    // 1) Legacy un-padded segment upgrades cleanly to 256 KiB on open, and
-    //    valid segment 7 is preserved.
+    // Write-behind 6-segment diagnostic log (#1289, #1298, #1311):
+    // 1) Legacy un-padded segment upgrades cleanly to 256 KiB on open, valid
+    //    session-ring segment 5 is preserved, and leftover segments >= 6 are
+    //    removed.
     let meta = "{\"ph\":\"M\",\"name\":\"process_name\",\"pid\":1,\"tid\":0,\"args\":{\"name\":\"selftest\"}}\n";
     let legacy_ev = "{\"ph\":\"i\",\"name\":\"legacy\",\"cat\":\"volya\",\"ts\":1,\"pid\":1,\"tid\":1,\"s\":\"t\"}\n";
     let legacy_seg = format!("volya-engine diagnostic log segment 1\n{meta}{legacy_ev}");
-    let seg7 = b"session-open\n";
+    let seg5 = b"session-open\n";
     ring.write_namespace_file("diagnostic-log/0", legacy_seg.as_bytes())
         .await
         .map_err(|e| js_err("write legacy diag segment", e))?;
-    ring.write_namespace_file("diagnostic-log/7", seg7)
+    ring.write_namespace_file("diagnostic-log/5", seg5)
         .await
-        .map_err(|e| js_err("write diag segment 7", e))?;
+        .map_err(|e| js_err("write diag segment 5", e))?;
+    ring.write_namespace_file("diagnostic-log/6", b"stale")
+        .await
+        .map_err(|e| js_err("write stale diag segment 6", e))?;
 
     let (mut store, _) = ring
         .open_diagnostics(false, false)
         .await
         .map_err(|e| js_err("open_diagnostics legacy", e))?
         .ok_or("legacy diagnostics store not opened")?;
-    if !ring
-        .exists_in_namespace("diagnostic-log/7")
+    if ring
+        .exists_in_namespace("diagnostic-log/6")
         .await
-        .map_err(|e| js_err("exists diag segment 7", e))?
+        .map_err(|e| js_err("exists stale diag segment 6", e))?
     {
-        return Err("valid diagnostic-log/7 was removed on open".into());
+        return Err("stale diagnostic-log/6 was not cleaned up on open".into());
     }
-    let mut seg7_read = vec![0u8; seg7.len()];
-    if store.len(7).map_err(|e| e.to_string())? != seg7.len() as u64
-        || store
-            .read_at(7, 0, &mut seg7_read)
-            .map_err(|e| e.to_string())?
-            != seg7.len()
-        || seg7_read != seg7
+    if !ring
+        .exists_in_namespace("diagnostic-log/5")
+        .await
+        .map_err(|e| js_err("exists diag segment 5", e))?
     {
-        return Err("diagnostic-log/7 contents not preserved on open".into());
+        return Err("valid diagnostic-log/5 was removed on open".into());
+    }
+    let mut seg5_read = vec![0u8; seg5.len()];
+    if store.len(5).map_err(|e| e.to_string())? != seg5.len() as u64
+        || store
+            .read_at(5, 0, &mut seg5_read)
+            .map_err(|e| e.to_string())?
+            != seg5.len()
+        || seg5_read != seg5
+    {
+        return Err("diagnostic-log/5 contents not preserved on open".into());
     }
     let mut log = Log::open(store).map_err(|e| e.to_string())?;
     let initial_trace = log.trace("", "{}").map_err(|e| e.to_string())?;
@@ -265,7 +276,7 @@ async fn run_selftest(ring: &IoRing) -> Result<serde_json::Value, String> {
         return Err(format!("legacy diagnostic segment lost: {initial_trace}"));
     }
 
-    // 2) Appending past 2 MiB wraps segments with zero synchronous ring wakes
+    // 2) Appending past 1 MiB wraps segments with zero synchronous ring wakes
     //    and without marking writable `DIRTY`.
     let wakes_before = ring.stats().wakes;
     let pad = "x".repeat(80);
@@ -333,9 +344,19 @@ async fn run_selftest(ring: &IoRing) -> Result<serde_json::Value, String> {
         return Err("diagnostic log directory not deleted".into());
     }
 
+    ring.write_namespace_file("pending-logs/001.vlog", b"\x0a\x02\x04\x00")
+        .await
+        .map_err(|e| js_err("write pending log", e))?;
     ring.clear_user_data()
         .await
         .map_err(|e| js_err("clear_user_data", e))?;
+    if ring
+        .exists_in_namespace("pending-logs")
+        .await
+        .map_err(|e| js_err("exists pending-logs", e))?
+    {
+        return Err("clear_user_data left pending-logs".into());
+    }
     if ring
         .read_writable("user.ltx")
         .map_err(|e| e.to_string())?
@@ -478,7 +499,7 @@ async fn kept_log_checks(ring: &IoRing) -> Result<Vec<u8>, String> {
 /// Runs on `Window` against `static/io-worker.js`: checks pure in-memory
 /// metadata/seek (zero wakes), `vfs::conformance::check`, read-ahead hits,
 /// multi-window (> 256 KiB) writes and reads, `user.ltx` overwrite/truncate,
-/// `logs/xray_player.log` append, `.sav` byte snapshots, the 8-segment OPFS
+/// `logs/xray_player.log` append, `.sav` byte snapshots, the 4-segment OPFS
 /// diagnostic log (including disk persistence across re-open), and
 /// `clear_user_data`, then cleans up its isolated scratch namespace.
 pub async fn selftest() -> Result<serde_json::Value, JsValue> {

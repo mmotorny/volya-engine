@@ -15,6 +15,7 @@ import { createConsoleEntry } from "./console-entry.js";
 import "./install.js";
 import { startUpdates, versionText } from "./update.js";
 import * as diagnostics from "./diagnostics.js";
+import * as logUpload from "./log-upload.js";
 import { ensureIsolated } from "./isolation.js";
 import { createRing, ringTarget } from "./audio-ring.js";
 
@@ -75,6 +76,32 @@ function flushDirty() {
   return flushing;
 }
 
+/** Syncs `diagnostics.js` and crash-recovery tracking with the live wasm session. */
+function syncDiagnosticsSession() {
+  if (!engine) return;
+  try {
+    const raw = engine.diagnostics_current_session();
+    diagnostics.setStatus(raw ? { on: true, session: JSON.parse(raw) } : { on: false, session: null });
+    const activePid = engine.diagnostics_active_game_session();
+    if (Number.isInteger(activePid)) logUpload.noteActiveGameSession(activePid);
+  } catch {
+    // Session unavailable.
+  }
+}
+
+/** Queues an automatic E2EE log upload if a gameplay session just ended. */
+function checkEndedGameSession() {
+  if (!engine) return;
+  try {
+    const endedPid = engine.diagnostics_take_ended_game_session();
+    if (Number.isInteger(endedPid)) {
+      void logUpload.queueSessionLog(endedPid, { flushBeforeRead: flushDirty, storedOnly: true, call });
+    }
+  } catch {
+    // Engine unavailable.
+  }
+}
+
 /**
  * Records how the engine ended in the diagnostic log (`engine.end`, on thread
  * `tid`: 1 for the page/engine thread, 2 for the audio worklet).
@@ -82,7 +109,10 @@ function flushDirty() {
 function ended(reason, text, tid = 1, { flush = true } = {}) {
   try {
     engine?.diagnostics_end(reason, String(text), tid);
-    if (flush) void flushDirty();
+    if (flush) {
+      void flushDirty();
+      checkEndedGameSession();
+    }
   } catch {
     // The engine can't record any more.
   }
@@ -296,6 +326,7 @@ function loop(time) {
     flushAudio();
     syncCapture(true);
     void flushDirty();
+    checkEndedGameSession();
   } catch (error) {
     // A broken engine stops drawing; calls report their own errors.
     console.error(`frame: ${message(error)}`);
@@ -315,7 +346,7 @@ async function call(op, args = {}) {
     result = JSON.parse(await e().call(op, JSON.stringify(args ?? {})));
     // Captures carry their pixels as base64 (gpu.rs, Capture), the logs their
     // archive (lib.rs, logs): handed over as bytes.
-    for (const key of ["rgba", "zip"]) {
+    for (const key of ["rgba", "zip", "bundle"]) {
       if (typeof result?.[`${key}_base64`] !== "string") continue;
       const text = atob(result[`${key}_base64`]);
       const bytes = new Uint8Array(text.length);
@@ -335,7 +366,9 @@ async function call(op, args = {}) {
   } catch {
     // Capture stays as it was.
   }
+  syncDiagnosticsSession();
   if (engine?.io_has_dirty()) await flushDirty();
+  checkEndedGameSession();
   if (failed) throw failed;
   return result;
 }
@@ -352,8 +385,10 @@ function visibilityChanged() {
   // The engine records the end and flushes it (a hidden page may be ended
   // without notice); kept in localStorage too should the page close before
   // `io-worker.js` finishes flushing.
-  if (hidden) diagnostics.keepEnd("page_hidden", "the page was hidden");
-  else diagnostics.forgetEnd();
+  if (hidden) {
+    syncDiagnosticsSession();
+    diagnostics.keepEnd("page_hidden", "the page was hidden");
+  } else diagnostics.forgetEnd();
   if (engine) {
     try {
       engine.visibility(hidden);
@@ -379,6 +414,7 @@ document.addEventListener("visibilitychange", visibilityChanged);
 // is restored (#356).
 addEventListener("pagehide", (event) => {
   const text = "the page was closed";
+  syncDiagnosticsSession();
   // `persisted`: the page may be kept in the back-forward cache.
   diagnostics.event("pagehide", { persisted: event.persisted });
   diagnostics.keepEnd("page_closed", text);
@@ -394,6 +430,7 @@ addEventListener("pageshow", (event) => {
 });
 
 const view = document.getElementById("view");
+view.addEventListener("webglcontextlost", () => queueMicrotask(checkEndedGameSession));
 function applyViewportToEngine(box) {
   if (!engine || !box) return;
   const { width, height, dpr, turned, insets, vv } = box;
@@ -420,6 +457,7 @@ globalThis.volya = {
   connectAudio,
   audioState: () => audio?.state,
   diagnostics,
+  logUpload,
   updates,
   get engineBuild() {
     return engineBuild;
@@ -490,6 +528,7 @@ setLevel = (c) => {
 /** Loads `volya-engine-web` on `Window`, mounts `IoRing` and WebGL 2 on `<canvas id="view">`. */
 async function startEngine() {
   await init({ module_or_path: await engineModule() });
+  logUpload.connect(wasm.encode_log_envelope);
   engineBuild = wasm.BUILD_ID;
   const diagEnabled = diagnostics.enabled();
   const diagStatus = JSON.parse(
@@ -530,6 +569,7 @@ const started = startEngine();
 const status = document.getElementById("status");
 try {
   await started;
+  void logUpload.recoverAndFlush({ call, flushBeforeRead: flushDirty });
   // One version: the build's time and commit (docs/architecture/web-platform.md).
   const name = `Volya Engine · ${versionText()}`;
   // Missing graphics is explained in the page itself (game-ui.js).

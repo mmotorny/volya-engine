@@ -46,11 +46,13 @@ use tracing_subscriber::layer::{Context, Layer};
 use tracing_subscriber::registry::LookupSpan;
 
 /// Segments of the log.
-pub const SEGMENTS: usize = 8;
+pub const SEGMENTS: usize = 4;
 /// A segment's size limit, header included.
 pub const SEGMENT_BYTES: u64 = 256 * 1024;
-/// The log's size limit: 2 MiB.
+/// The log's size limit: 1 MiB.
 pub const CAP_BYTES: u64 = SEGMENTS as u64 * SEGMENT_BYTES;
+/// Byte limit for the game's `xray_player.log` inside a session archive.
+pub const GAME_LOG_CAP_BYTES: usize = 256 * 1024;
 /// A string argument's length limit (characters); longer ones are cut.
 /// Error messages are kept whole (the engine's are far shorter): this only
 /// keeps a line well inside a segment.
@@ -173,8 +175,14 @@ struct State {
     cat: String,
     pid: u32,
     /// This session's metadata events, written at the start of every
-    /// segment so a trimmed log still names its processes and threads.
+    /// rotated segment so a trimmed log still names its processes and threads.
     metadata: String,
+    /// Latest `session`, `settings` and `video mode` instant lines of this
+    /// session, written with [`Self::metadata`] at segment rotations so a
+    /// tail-wrapped log still identifies the device, GPU and graphics settings.
+    pinned_session: Option<String>,
+    pinned_settings: Option<String>,
+    pinned_video_mode: Option<String>,
     pending: String,
     spans: Vec<Stat>,
     metrics: Vec<Stat>,
@@ -321,10 +329,17 @@ impl State {
             self.ends.push('\n');
             return;
         }
-        let s = stat(&mut self.instants, name);
-        s.count += 1;
-        if s.count > limit(name) {
-            return;
+        match name {
+            "session" => self.pinned_session = Some(line.clone()),
+            "settings" => self.pinned_settings = Some(line.clone()),
+            "video mode" => self.pinned_video_mode = Some(line.clone()),
+            _ => {
+                let s = stat(&mut self.instants, name);
+                s.count += 1;
+                if s.count > limit(name) {
+                    return;
+                }
+            }
         }
         self.push(&line);
     }
@@ -366,6 +381,9 @@ impl Diagnostics {
             cat: String::new(),
             pid,
             metadata: String::new(),
+            pinned_session: None,
+            pinned_settings: None,
+            pinned_video_mode: None,
             pending: String::new(),
             spans: Vec::new(),
             metrics: Vec::new(),
@@ -552,10 +570,71 @@ impl Diagnostics {
         pending
     }
 
-    /// This session's metadata events, one per line.
-    pub fn session_metadata(&self) -> String {
-        self.state().metadata.clone()
+    /// Resets this recorder in place to a fresh session numbered `pid` and
+    /// named `process`, clearing pending events, counters and pinned header
+    /// instants while keeping any installed [`TraceLayer`] attached.
+    pub fn reset_session(&self, pid: u32, process: &str) {
+        {
+            let mut s = self.state();
+            s.pid = pid;
+            s.metadata.clear();
+            s.pinned_session = None;
+            s.pinned_settings = None;
+            s.pinned_video_mode = None;
+            s.pending.clear();
+            s.spans.clear();
+            s.metrics.clear();
+            s.counts.clear();
+            s.instants.clear();
+            s.children.clear();
+            s.ended = false;
+            s.ends.clear();
+        }
+        self.metadata(
+            "process_name",
+            0,
+            &[("name", Value::Text(process.to_owned()))],
+        );
     }
+
+    /// This session's metadata and pinned header events (`session`, latest
+    /// `settings`, latest `video mode`), one per line.
+    pub fn session_metadata(&self) -> String {
+        let s = self.state();
+        let mut out = s.metadata.clone();
+        for line in [
+            s.pinned_session.as_deref(),
+            s.pinned_settings.as_deref(),
+            s.pinned_video_mode.as_deref(),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            out.push_str(line);
+            out.push('\n');
+        }
+        out
+    }
+}
+
+/// Keeps at most the last `max_bytes` of a log file, cutting cleanly after a
+/// newline (`\n`) when one exists before the end, or else at a UTF-8
+/// codepoint boundary.
+pub fn tail_cap_bytes(bytes: &[u8], max_bytes: usize) -> &[u8] {
+    if bytes.len() <= max_bytes {
+        return bytes;
+    }
+    let from = bytes.len() - max_bytes;
+    if let Some(nl) = bytes[from..].iter().position(|&b| b == b'\n')
+        && from + nl + 1 < bytes.len()
+    {
+        return &bytes[from + nl + 1..];
+    }
+    let mut cut = from;
+    while cut < bytes.len() && cut - from < 3 && (bytes[cut] & 0b1100_0000) == 0b1000_0000 {
+        cut += 1;
+    }
+    &bytes[cut..]
 }
 
 /// When a span was last entered (µs).
@@ -754,11 +833,38 @@ pub struct RecordedEnd {
     pub message: String,
 }
 
-/// A segment's first line, followed by its sequence number.
+/// A segment's first line, followed by its sequence number (and optional
+/// carried-over prefix line count).
 const HEADER: &str = "volya-engine diagnostic log segment ";
 
-fn header(sequence: u64) -> String {
-    format!("{HEADER}{sequence}\n")
+fn header(sequence: u64, prefix_lines: usize) -> String {
+    if prefix_lines == 0 {
+        format!("{HEADER}{sequence}\n")
+    } else {
+        format!("{HEADER}{sequence} {prefix_lines}\n")
+    }
+}
+
+fn parse_header(bytes: &[u8]) -> Option<(u64, usize)> {
+    let text = std::str::from_utf8(bytes).ok()?.strip_prefix(HEADER)?;
+    let (first_line, _) = text.split_once('\n')?;
+    let mut parts = first_line.split_whitespace();
+    let seq = parts.next()?.parse::<u64>().ok().filter(|&s| s > 0)?;
+    let prefix_lines = match parts.next() {
+        Some(n) => n.parse::<usize>().ok()?,
+        None => 0,
+    };
+    if parts.next().is_some() {
+        return None;
+    }
+    Some((seq, prefix_lines))
+}
+
+fn line_matches_pid(line: &str, pid: u32) -> bool {
+    let head = line.split(",\"args\":").next().unwrap_or(line);
+    let needle = format!("\"pid\":{pid}");
+    head.split(',')
+        .any(|part| part.trim_start_matches('{').trim_end_matches('}') == needle)
 }
 
 /// The log kept by size over a [`SegmentStore`]: event lines are appended
@@ -773,6 +879,9 @@ pub struct Log<S> {
     store: S,
     /// Each segment's sequence number, 0 for an empty one.
     sequence: [u64; SEGMENTS],
+    /// Carried-over header lines written at the start of each rotated segment,
+    /// included only from the oldest surviving segment when reading [`Self::lines`].
+    prefix_lines: [usize; SEGMENTS],
     /// Each segment's length.
     len: [u64; SEGMENTS],
     newest: usize,
@@ -782,21 +891,18 @@ impl<S: SegmentStore> Log<S> {
     /// Opens the log kept in `store`.
     pub fn open(mut store: S) -> io::Result<Self> {
         let mut sequence = [0; SEGMENTS];
+        let mut prefix_lines = [0; SEGMENTS];
         let mut len = [0; SEGMENTS];
         let mut repaired = false;
         for s in 0..SEGMENTS {
             let mut head = [0u8; 64];
             let n = store.read_at(s, 0, &mut head)?;
-            let parsed = std::str::from_utf8(&head[..n])
-                .ok()
-                .and_then(|t| t.strip_prefix(HEADER))
-                .and_then(|t| t.split_once('\n'))
-                .and_then(|(seq, _)| seq.parse::<u64>().ok())
-                .filter(|&seq| seq > 0);
+            let parsed = parse_header(&head[..n]);
             let size = store.len(s)?;
             match parsed {
-                Some(seq) if size <= SEGMENT_BYTES => {
+                Some((seq, p_lines)) if size <= SEGMENT_BYTES => {
                     sequence[s] = seq;
+                    prefix_lines[s] = p_lines;
                     len[s] = size;
                 }
                 _ if size > 0 => {
@@ -810,6 +916,7 @@ impl<S: SegmentStore> Log<S> {
         let mut log = Self {
             store,
             sequence,
+            prefix_lines,
             len,
             newest,
         };
@@ -838,6 +945,26 @@ impl<S: SegmentStore> Log<S> {
         self.store
     }
 
+    /// Mutable access to the underlying [`SegmentStore`] (for [`SessionRing`],
+    /// which persists in segments `4..6`).
+    pub fn store_mut(&mut self) -> &mut S {
+        &mut self.store
+    }
+
+    /// Empties every segment so a new gameplay session starts from sequence 1.
+    pub fn clear(&mut self) -> io::Result<()> {
+        for s in 0..SEGMENTS {
+            if self.len[s] > 0 || self.sequence[s] > 0 {
+                self.store.truncate(s, 0)?;
+            }
+        }
+        self.sequence = [0; SEGMENTS];
+        self.prefix_lines = [0; SEGMENTS];
+        self.len = [0; SEGMENTS];
+        self.newest = 0;
+        self.store.flush()
+    }
+
     /// The log's size in bytes, headers included.
     pub fn bytes(&self) -> u64 {
         self.len.iter().sum()
@@ -847,13 +974,18 @@ impl<S: SegmentStore> Log<S> {
     fn rotate(&mut self, prefix: &str) -> io::Result<()> {
         let next = self.sequence[self.newest] + 1;
         let oldest = (0..SEGMENTS).min_by_key(|&s| self.sequence[s]).unwrap_or(0);
-        let mut head = header(next);
+        let mut p_lines = prefix.lines().count();
+        let mut head = header(next, p_lines);
         if (head.len() + prefix.len()) as u64 <= SEGMENT_BYTES / 2 {
             head.push_str(prefix);
+        } else {
+            p_lines = 0;
+            head = header(next, 0);
         }
         self.store.truncate(oldest, 0)?;
         self.store.write_at(oldest, 0, head.as_bytes())?;
         self.sequence[oldest] = next;
+        self.prefix_lines[oldest] = p_lines;
         self.len[oldest] = head.len() as u64;
         self.newest = oldest;
         Ok(())
@@ -934,19 +1066,21 @@ impl<S: SegmentStore> Log<S> {
         Ok(true)
     }
 
-    /// The log's event lines, oldest first.
+    /// The log's event lines, oldest first. Carried-over header lines written
+    /// at segment rotations are emitted only from the oldest surviving segment.
     pub fn lines(&mut self) -> io::Result<Vec<String>> {
         let mut order: Vec<usize> = (0..SEGMENTS).filter(|&s| self.sequence[s] > 0).collect();
         order.sort_by_key(|&s| self.sequence[s]);
         let mut out = Vec::new();
-        for s in order {
+        for (idx, s) in order.into_iter().enumerate() {
             let mut data = vec![0; self.len[s] as usize];
             let n = self.store.read_at(s, 0, &mut data)?;
             data.truncate(n);
             let text = String::from_utf8_lossy(&data);
+            let skip_prefix = if idx == 0 { 0 } else { self.prefix_lines[s] };
             out.extend(
                 text.lines()
-                    .skip(1)
+                    .skip(1 + skip_prefix)
                     .filter(|l| l.starts_with('{') && l.ends_with('}'))
                     .map(str::to_owned),
             );
@@ -958,14 +1092,35 @@ impl<S: SegmentStore> Log<S> {
     /// (lines, e.g. not yet stored) after it and `other_data` (a JSON
     /// object) as its `otherData`.
     pub fn trace(&mut self, extra: &str, other_data: &str) -> io::Result<String> {
+        self.trace_filtered(None, extra, other_data)
+            .map(|opt| opt.unwrap_or_default())
+    }
+
+    /// As [`Self::trace`], restricted to events of session `pid` when `Some`,
+    /// returning `Ok(None)` when `pid` is `Some` and no event lines match it.
+    pub fn trace_filtered(
+        &mut self,
+        pid: Option<u32>,
+        extra: &str,
+        other_data: &str,
+    ) -> io::Result<Option<String>> {
         let lines = self.lines()?;
-        let extra = extra
+        let extra_iter = extra
             .lines()
             .filter(|l| l.starts_with('{') && l.ends_with('}'));
-        let mut out =
-            String::with_capacity(self.bytes() as usize + extra.clone().count() * 128 + 256);
+        let matched: Vec<&str> = lines
+            .iter()
+            .map(String::as_str)
+            .chain(extra_iter)
+            .filter(|l| pid.is_none_or(|p| line_matches_pid(l, p)))
+            .collect();
+        if pid.is_some() && matched.is_empty() {
+            return Ok(None);
+        }
+        let approx_bytes: usize = matched.iter().map(|l| l.len() + 2).sum();
+        let mut out = String::with_capacity(approx_bytes + other_data.len() + 128);
         out.push_str("{\"traceEvents\":[\n");
-        for (i, line) in lines.iter().map(String::as_str).chain(extra).enumerate() {
+        for (i, line) in matched.into_iter().enumerate() {
             if i > 0 {
                 out.push_str(",\n");
             }
@@ -974,9 +1129,15 @@ impl<S: SegmentStore> Log<S> {
         out.push_str("\n],\"displayTimeUnit\":\"ms\",\"otherData\":");
         out.push_str(other_data);
         out.push_str("}\n");
-        Ok(out)
+        Ok(Some(out))
     }
 }
+
+mod session_ring;
+pub use session_ring::{
+    CHUNK_SEAL_RAW_BYTES, SESSION_OPEN_SEGMENT, SESSION_SEALED_SEGMENT, SessionRing,
+    TOTAL_DIAG_SEGMENTS,
+};
 
 #[cfg(test)]
 mod tests;

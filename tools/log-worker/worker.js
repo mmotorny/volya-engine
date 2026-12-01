@@ -1,8 +1,6 @@
 // SPDX-FileCopyrightText: 2026 Maksym Motorny
 // SPDX-License-Identifier: BSD-3-Clause
 
-const MAGIC = new Uint8Array([0x56, 0x4c, 0x4f, 0x47, 0x01]); // "VLOG\x01"
-const MIN_ENVELOPE_BYTES = 94; // 5 (magic) + 65 (P-256 pub) + 12 (IV) + 16 (GCM tag)
 const MAX_ENVELOPE_BYTES = 2 * 1024 * 1024; // 2 MiB
 const LOG_TTL_SECONDS = 7 * 24 * 60 * 60; // 7 days
 const MAX_LIST_KEYS = 1000;
@@ -142,39 +140,15 @@ async function handlePostLogs(request, env) {
         if (declaredLength > MAX_ENVELOPE_BYTES) {
             return jsonResponse({ error: "payload too large" }, 413, cors);
         }
-        if (declaredLength < MIN_ENVELOPE_BYTES) {
-            return jsonResponse({ error: "payload too short" }, 400, cors);
-        }
     }
 
     const buffer = await request.arrayBuffer();
     const bytes = new Uint8Array(buffer);
-    if (bytes.byteLength > MAX_ENVELOPE_BYTES) {
+    if (bytes.length === 0) {
+        return jsonResponse({ error: "empty payload" }, 400, cors);
+    }
+    if (bytes.length > MAX_ENVELOPE_BYTES) {
         return jsonResponse({ error: "payload too large" }, 413, cors);
-    }
-    if (bytes.byteLength < MIN_ENVELOPE_BYTES) {
-        return jsonResponse({ error: "payload too short" }, 400, cors);
-    }
-
-    for (let i = 0; i < MAGIC.length; i += 1) {
-        if (bytes[i] !== MAGIC[i]) {
-            return jsonResponse({ error: "invalid envelope magic" }, 400, cors);
-        }
-    }
-    if (bytes[5] !== 0x04) {
-        return jsonResponse({ error: "invalid ephemeral public key" }, 400, cors);
-    }
-
-    try {
-        await crypto.subtle.importKey(
-            "raw",
-            bytes.subarray(5, 70),
-            { name: "ECDH", namedCurve: "P-256" },
-            false,
-            [],
-        );
-    } catch {
-        return jsonResponse({ error: "invalid ephemeral public key" }, 400, cors);
     }
 
     const key = `logs:${Date.now()}:${crypto.randomUUID().slice(0, 8)}`;

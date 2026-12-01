@@ -30,6 +30,11 @@ pub const BASE: &str = "/volya-engine/";
 pub const TEST_BASE: &str = "/volya-engine/__test/";
 /// Endpoint receiving test reports.
 pub const RESULTS_PATH: &str = "/volya-engine/__test/results";
+/// With [`Server::with_tests`], accepts `.vlog` envelopes POSTed by browser
+/// log-upload tests (`201 Created` with a JSON body as the log worker returns,
+/// or closing without a response while [`OFFLINE_BASE`] is `on`), reports the
+/// received byte lengths as JSON on `GET`, and clears them on `DELETE`.
+pub const LOGS_PATH: &str = "/volya-engine/__test/logs";
 /// Tests POST `on` or `off` under this prefix to make the app's own files
 /// unreachable (connections close without a response, like a lost network),
 /// to check the service worker's offline copies. Test files stay reachable.
@@ -85,6 +90,8 @@ pub struct Server {
     dumps: Mutex<Option<PathBuf>>,
     /// Frames served under [`REFERENCE_BASE`].
     references: Mutex<Option<PathBuf>>,
+    /// Byte lengths of envelopes POSTed to [`LOGS_PATH`].
+    logs: Mutex<Vec<usize>>,
 }
 
 impl Server {
@@ -99,6 +106,7 @@ impl Server {
             pages_caching: false,
             dumps: Mutex::new(None),
             references: Mutex::new(None),
+            logs: Mutex::new(Vec::new()),
         })
     }
 
@@ -239,6 +247,35 @@ impl Server {
             }
             ("POST", Some(sink)) if request.path == RESULTS_PATH => {
                 sink(String::from_utf8_lossy(&request.body).into_owned());
+                return write_status(&mut stream, 204, "No Content");
+            }
+            ("POST", Some(_)) if request.path == LOGS_PATH => {
+                if self.offline.load(Ordering::SeqCst) {
+                    return Ok(());
+                }
+                let mut logs = self.logs.lock().unwrap_or_else(|e| e.into_inner());
+                logs.push(request.body.len());
+                let body = format!(r#"{{"ok":true,"key":"logs:test:{}"}}"#, logs.len());
+                write!(
+                    stream,
+                    "HTTP/1.1 201 Created\r\nContent-Type: application/json; charset=utf-8\r\nContent-Length: {}\r\nCache-Control: no-store\r\n{ISOLATION_HEADERS}Connection: close\r\n\r\n{body}",
+                    body.len()
+                )?;
+                return stream.flush();
+            }
+            ("GET", Some(_)) if request.path == LOGS_PATH => {
+                let logs = self.logs.lock().unwrap_or_else(|e| e.into_inner());
+                let items: Vec<String> = logs.iter().map(usize::to_string).collect();
+                let body = format!("[{}]", items.join(","));
+                write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json; charset=utf-8\r\nContent-Length: {}\r\nCache-Control: no-store\r\n{ISOLATION_HEADERS}Connection: close\r\n\r\n{body}",
+                    body.len()
+                )?;
+                return stream.flush();
+            }
+            ("DELETE", Some(_)) if request.path == LOGS_PATH => {
+                self.logs.lock().unwrap_or_else(|e| e.into_inner()).clear();
                 return write_status(&mut stream, 204, "No Content");
             }
             ("POST", Some(_)) if request.path.starts_with(OFFLINE_BASE) => {
@@ -866,6 +903,54 @@ mod tests {
         assert!(post("off").starts_with("HTTP/1.1 204 "));
         assert!(request(app).starts_with("HTTP/1.1 200 "));
         assert!(post("sideways").starts_with("HTTP/1.1 404 "));
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn accepts_and_resets_test_log_envelopes() {
+        let (dir, server) = fixture("logs");
+        let server = server
+            .with_tests(&dir.join("tests"), Arc::new(|_| {}))
+            .unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        thread::spawn(move || server.run(listener));
+        let request = |head: &str| {
+            let mut stream = TcpStream::connect(addr).unwrap();
+            stream.write_all(head.as_bytes()).unwrap();
+            let mut response = String::new();
+            stream.read_to_string(&mut response).unwrap();
+            response
+        };
+        let post_log = |body: &str| {
+            request(&format!(
+                "POST {LOGS_PATH} HTTP/1.1\r\nContent-Length: {}\r\n\r\n{body}",
+                body.len()
+            ))
+        };
+        let r1 = post_log("hello");
+        assert!(r1.starts_with("HTTP/1.1 201 Created\r\n"), "{r1}");
+        assert!(r1.ends_with(r#"{"ok":true,"key":"logs:test:1"}"#), "{r1}");
+        assert!(
+            request(&format!(
+                "POST {OFFLINE_BASE}on HTTP/1.1\r\nContent-Length: 0\r\n\r\n"
+            ))
+            .starts_with("HTTP/1.1 204 ")
+        );
+        assert_eq!(post_log("dropped"), "");
+        assert!(
+            request(&format!(
+                "POST {OFFLINE_BASE}off HTTP/1.1\r\nContent-Length: 0\r\n\r\n"
+            ))
+            .starts_with("HTTP/1.1 204 ")
+        );
+        assert!(post_log("world!").starts_with("HTTP/1.1 201 Created\r\n"));
+        let list = request(&format!("GET {LOGS_PATH} HTTP/1.1\r\n\r\n"));
+        assert!(list.ends_with("[5,6]"), "{list}");
+        assert!(
+            request(&format!("DELETE {LOGS_PATH} HTTP/1.1\r\n\r\n")).starts_with("HTTP/1.1 204 ")
+        );
+        assert!(request(&format!("GET {LOGS_PATH} HTTP/1.1\r\n\r\n")).ends_with("[]"));
         fs::remove_dir_all(dir).unwrap();
     }
 

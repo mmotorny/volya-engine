@@ -6,7 +6,6 @@ import test from "node:test";
 
 import worker, { resetRateLimitsForTest } from "./worker.js";
 
-const MAGIC = new Uint8Array([0x56, 0x4c, 0x4f, 0x47, 0x01]);
 const HKDF_INFO = new TextEncoder().encode("volya-engine-log-v1");
 
 function createMockEnv(adminToken = "a".repeat(64)) {
@@ -65,6 +64,31 @@ function createMockEnv(adminToken = "a".repeat(64)) {
     };
 }
 
+function pushVarint(out, n) {
+    let v = n;
+    while (v >= 0x80) {
+        out.push((v & 0x7f) | 0x80);
+        v >>>= 7;
+    }
+    out.push(v);
+}
+
+function encodeEnvelopeProto(ephemeralPubRaw, iv, ciphertextAndTag) {
+    const out = [];
+    for (const [tag, field] of [
+        [1, ephemeralPubRaw],
+        [2, iv],
+        [3, ciphertextAndTag],
+    ]) {
+        out.push((tag << 3) | 2);
+        pushVarint(out, field.byteLength);
+        for (let i = 0; i < field.byteLength; i += 1) {
+            out.push(field[i]);
+        }
+    }
+    return new Uint8Array(out);
+}
+
 export async function sealWebCrypto(recipientPubRaw, plaintext) {
     const recipientKey = await crypto.subtle.importKey(
         "raw",
@@ -109,21 +133,14 @@ export async function sealWebCrypto(recipientPubRaw, plaintext) {
         ["encrypt"],
     );
     const iv = crypto.getRandomValues(new Uint8Array(12));
-    const aad = new Uint8Array(70);
-    aad.set(MAGIC, 0);
-    aad.set(ephemeralPubRaw, 5);
     const ciphertextAndTag = new Uint8Array(
         await crypto.subtle.encrypt(
-            { name: "AES-GCM", iv, additionalData: aad, tagLength: 128 },
+            { name: "AES-GCM", iv, additionalData: ephemeralPubRaw, tagLength: 128 },
             aesKey,
             plaintext,
         ),
     );
-    const envelope = new Uint8Array(70 + 12 + ciphertextAndTag.byteLength);
-    envelope.set(aad, 0);
-    envelope.set(iv, 70);
-    envelope.set(ciphertextAndTag, 82);
-    return envelope;
+    return encodeEnvelopeProto(ephemeralPubRaw, iv, ciphertextAndTag);
 }
 
 async function generateRecipientPubRaw() {
@@ -176,7 +193,7 @@ test("CORS preflight echoes allowed origins and rejects lookalikes", async () =>
             new Request("https://volya-engine.example/v1/logs", {
                 method: "POST",
                 headers: { Origin: disallowed },
-                body: new Uint8Array(94),
+                body: new Uint8Array([0x0a, 0x01, 0x00]),
             }),
             env,
         );
@@ -184,28 +201,31 @@ test("CORS preflight echoes allowed origins and rejects lookalikes", async () =>
     }
 });
 
-test("POST /v1/logs validates envelope and curve point, stores with 7-day TTL and zero IP metadata", async () => {
+test("POST /v1/logs acts as a format-agnostic opaque relay enforcing only non-empty and <= 2 MiB limits", async () => {
     resetRateLimitsForTest();
     const env = createMockEnv();
     const recipientPub = await generateRecipientPubRaw();
-    const zipSample = new Uint8Array([0x50, 0x4b, 0x03, 0x04, 1, 2, 3, 4]);
-    const validEnvelope = await sealWebCrypto(recipientPub, zipSample);
+    const validEnvelope = await sealWebCrypto(
+        recipientPub,
+        new Uint8Array([0x01, 0x00, 0x00, 0xff, 0xff]),
+    );
 
-    // Too short
-    const shortRes = await worker.fetch(
+    // Empty body rejected with 400
+    const emptyRes = await worker.fetch(
         new Request("https://volya-engine.example/v1/logs", {
             method: "POST",
             headers: {
                 Origin: "https://mmotorny.github.io",
                 "CF-Connecting-IP": "198.51.100.1",
             },
-            body: validEnvelope.subarray(0, 93),
+            body: new Uint8Array(0),
         }),
         env,
     );
-    assert.equal(shortRes.status, 400);
+    assert.equal(emptyRes.status, 400);
+    assert.equal(emptyRes.headers.get("Access-Control-Allow-Origin"), "https://mmotorny.github.io");
 
-    // Content-Length > 2 MiB rejected immediately
+    // Content-Length > 2 MiB rejected immediately with 413
     const declaredHuge = await worker.fetch(
         new Request("https://volya-engine.example/v1/logs", {
             method: "POST",
@@ -220,7 +240,7 @@ test("POST /v1/logs validates envelope and curve point, stores with 7-day TTL an
     );
     assert.equal(declaredHuge.status, 413);
 
-    // Actual body > 2 MiB rejected
+    // Actual body > 2 MiB rejected with 413
     const hugeBody = new Uint8Array(2 * 1024 * 1024 + 1);
     hugeBody.set(validEnvelope, 0);
     const actualHuge = await worker.fetch(
@@ -235,53 +255,36 @@ test("POST /v1/logs validates envelope and curve point, stores with 7-day TTL an
         env,
     );
     assert.equal(actualHuge.status, 413);
-
-    // Bad magic
-    const badMagic = validEnvelope.slice();
-    badMagic[4] = 0x02;
-    const badMagicRes = await worker.fetch(
-        new Request("https://volya-engine.example/v1/logs", {
-            method: "POST",
-            headers: {
-                Origin: "https://mmotorny.github.io",
-                "CF-Connecting-IP": "198.51.100.1",
-            },
-            body: badMagic,
-        }),
-        env,
-    );
-    assert.equal(badMagicRes.status, 400);
-
-    // Invalid P-256 curve point (off-curve coordinates)
-    const offCurve = validEnvelope.slice();
-    offCurve[5] = 0x04;
-    offCurve.fill(0x11, 6, 70);
-    const offCurveRes = await worker.fetch(
-        new Request("https://volya-engine.example/v1/logs", {
-            method: "POST",
-            headers: {
-                Origin: "https://mmotorny.github.io",
-                "CF-Connecting-IP": "198.51.100.1",
-            },
-            body: offCurve,
-        }),
-        env,
-    );
-    assert.equal(offCurveRes.status, 400);
     assert.equal(env.store.size, 0);
 
-    // Valid envelope succeeds
-    const okRes = await worker.fetch(
+    // Arbitrary small opaque binary payload (without any magic header or fixed curve-point offset) succeeds!
+    const opaqueBlob = new Uint8Array([0xff]);
+    const opaqueRes = await worker.fetch(
         new Request("https://volya-engine.example/v1/logs", {
             method: "POST",
             headers: {
                 Origin: "https://mmotorny.github.io",
                 "CF-Connecting-IP": "198.51.100.1",
             },
-            body: validEnvelope,
+            body: opaqueBlob,
         }),
         env,
     );
+    assert.equal(opaqueRes.status, 201);
+    const opaqueBody = await opaqueRes.json();
+    assert.deepEqual(env.store.get(opaqueBody.key)?.bytes, opaqueBlob);
+
+    // EncryptedLogEnvelope Protobuf CORS-simple request (raw Uint8Array body, no Content-Type header) -> 201 Created
+    const protoRequest = new Request("https://volya-engine.example/v1/logs", {
+        method: "POST",
+        headers: {
+            Origin: "https://mmotorny.github.io",
+            "CF-Connecting-IP": "198.51.100.1",
+        },
+        body: validEnvelope,
+    });
+    assert.equal(protoRequest.headers.get("Content-Type"), null);
+    const okRes = await worker.fetch(protoRequest, env);
     assert.equal(okRes.status, 201);
     assert.equal(okRes.headers.get("Access-Control-Allow-Origin"), "https://mmotorny.github.io");
     const body = await okRes.json();
@@ -298,7 +301,7 @@ test("POST /v1/logs enforces per-IP sliding-window rate limit", async () => {
     resetRateLimitsForTest();
     const env = createMockEnv();
     const recipientPub = await generateRecipientPubRaw();
-    const validEnvelope = await sealWebCrypto(recipientPub, new Uint8Array([0x50, 0x4b, 0x05, 0x06]));
+    const validEnvelope = await sealWebCrypto(recipientPub, new Uint8Array([1, 2, 3, 4]));
 
     for (let i = 0; i < 10; i += 1) {
         const res = await worker.fetch(
@@ -350,7 +353,7 @@ test("Admin list, get, delete, auth, and 404 routes", async () => {
     const payloads = [];
 
     for (let i = 0; i < 3; i += 1) {
-        const envBytes = await sealWebCrypto(recipientPub, new Uint8Array([0x50, 0x4b, 0x03, 0x04, i]));
+        const envBytes = await sealWebCrypto(recipientPub, new Uint8Array([0x01, i]));
         const res = await worker.fetch(
             new Request("https://volya-engine.example/v1/logs", {
                 method: "POST",

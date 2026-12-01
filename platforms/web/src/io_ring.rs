@@ -30,7 +30,7 @@
 //!   `OP_APPEND`, `OP_READ_WRITABLE`, `OP_CLOSE_SAVES`) execute on
 //!   already-open file descriptors or JS memory in `io-worker.js` with zero
 //!   RunLoop IPC.
-//! - Diagnostic-log [`IoDiagStore`] keeps its 8 segments in wasm memory
+//! - Diagnostic-log [`IoDiagStore`] keeps its 4 segments in wasm memory
 //!   ([`MemoryStore`]) and streams append/wrap deltas via fire-and-forget
 //!   `postMessage` (`diag_batch`) to the pre-sized 256 KiB handles in
 //!   `io-worker.js`, using a trailing `0x00` sentinel byte so steady-state
@@ -49,7 +49,9 @@ use std::io::{self, Read, Seek, SeekFrom};
 use std::rc::Rc;
 
 use serde::{Deserialize, Serialize};
-use volya_engine::core::diagnostics::{MemoryStore, SEGMENT_BYTES, SEGMENTS, SegmentStore};
+use volya_engine::core::diagnostics::{
+    MemoryStore, SEGMENT_BYTES, SegmentStore, TOTAL_DIAG_SEGMENTS,
+};
 use volya_engine::core::vfs::{DirEntry, EntryKind, Vfs, VfsFile, normalize};
 use volya_engine::saved_games::{LocalTime, SaveFiles, SavedFile, SavedGames};
 
@@ -271,7 +273,7 @@ struct Inner<T: Transport> {
     writable_slots: RefCell<HashMap<String, u32>>,
     snapshots: RefCell<HashMap<String, SnapshotMeta>>,
     initial_saves: RefCell<Option<Vec<SavedFile>>>,
-    initial_diag: RefCell<Option<([Vec<u8>; SEGMENTS], u32)>>,
+    initial_diag: RefCell<Option<([Vec<u8>; TOTAL_DIAG_SEGMENTS], u32)>>,
     diag_open: Cell<bool>,
     namespace_entries: RefCell<Vec<String>>,
 }
@@ -965,7 +967,7 @@ impl<T: Transport> SaveFiles for SaveReader<T> {
     }
 }
 
-/// Write-behind [`SegmentStore`] keeping the 8 diagnostic segments in wasm
+/// Write-behind [`SegmentStore`] keeping the 4 diagnostic segments in wasm
 /// memory ([`MemoryStore`]) and streaming append/wrap deltas asynchronously via
 /// `postMessage` to pre-sized 256 KiB handles in `io-worker.js`.
 ///
@@ -976,17 +978,17 @@ impl<T: Transport> SaveFiles for SaveReader<T> {
 pub struct IoDiagStore<T: Transport> {
     inner: Rc<Inner<T>>,
     memory: MemoryStore,
-    dirty: [bool; SEGMENTS],
-    dirty_start: [usize; SEGMENTS],
+    dirty: [bool; TOTAL_DIAG_SEGMENTS],
+    dirty_start: [usize; TOTAL_DIAG_SEGMENTS],
 }
 
 impl<T: Transport> IoDiagStore<T> {
-    fn new(inner: Rc<Inner<T>>, segments: [Vec<u8>; SEGMENTS]) -> Self {
+    fn new(inner: Rc<Inner<T>>, segments: [Vec<u8>; TOTAL_DIAG_SEGMENTS]) -> Self {
         Self {
             inner,
             memory: MemoryStore(Vec::from(segments)),
-            dirty: [false; SEGMENTS],
-            dirty_start: [usize::MAX; SEGMENTS],
+            dirty: [false; TOTAL_DIAG_SEGMENTS],
+            dirty_start: [usize::MAX; TOTAL_DIAG_SEGMENTS],
         }
     }
 }
@@ -1005,7 +1007,7 @@ impl<T: Transport> Drop for IoDiagStore<T> {
 
 impl<T: Transport> SegmentStore for IoDiagStore<T> {
     fn len(&mut self, segment: usize) -> io::Result<u64> {
-        if segment >= SEGMENTS {
+        if segment >= TOTAL_DIAG_SEGMENTS {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "segment out of range",
@@ -1015,7 +1017,7 @@ impl<T: Transport> SegmentStore for IoDiagStore<T> {
     }
 
     fn read_at(&mut self, segment: usize, offset: u64, buf: &mut [u8]) -> io::Result<usize> {
-        if segment >= SEGMENTS {
+        if segment >= TOTAL_DIAG_SEGMENTS {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "segment out of range",
@@ -1025,7 +1027,7 @@ impl<T: Transport> SegmentStore for IoDiagStore<T> {
     }
 
     fn write_at(&mut self, segment: usize, offset: u64, bytes: &[u8]) -> io::Result<()> {
-        if segment >= SEGMENTS {
+        if segment >= TOTAL_DIAG_SEGMENTS {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "segment out of range",
@@ -1050,7 +1052,7 @@ impl<T: Transport> SegmentStore for IoDiagStore<T> {
     }
 
     fn truncate(&mut self, segment: usize, len: u64) -> io::Result<()> {
-        if segment >= SEGMENTS || len > SEGMENT_BYTES {
+        if segment >= TOTAL_DIAG_SEGMENTS || len > SEGMENT_BYTES {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "segment out of range",
@@ -1074,7 +1076,7 @@ impl<T: Transport> SegmentStore for IoDiagStore<T> {
             return Err(io::Error::other("I/O ring is closed"));
         };
         let mut writes = Vec::new();
-        for s in 0..SEGMENTS {
+        for s in 0..TOTAL_DIAG_SEGMENTS {
             if !self.dirty[s] {
                 continue;
             }
@@ -1089,8 +1091,8 @@ impl<T: Transport> SegmentStore for IoDiagStore<T> {
             });
         }
         t.send_diag_batch(&writes)?;
-        self.dirty = [false; SEGMENTS];
-        self.dirty_start = [usize::MAX; SEGMENTS];
+        self.dirty = [false; TOTAL_DIAG_SEGMENTS];
+        self.dirty_start = [usize::MAX; TOTAL_DIAG_SEGMENTS];
         Ok(())
     }
 }
@@ -1313,7 +1315,7 @@ mod wasm {
         pub writable_files: Vec<String>,
         /// Whether to list `savedgames/` and capture `.sav` snapshots during mount.
         pub list_saves: bool,
-        /// When `Some(wait_closed)`, opens `diagnostic-log/0` … `7` during mount.
+        /// When `Some(wait_closed)`, opens `diagnostic-log/0` … `5` during mount.
         pub open_diagnostics: Option<bool>,
         /// Override URL for `io-worker.js` (`None` resolves relative to the site root).
         pub worker_url: Option<String>,
@@ -1380,15 +1382,15 @@ mod wasm {
         }
     }
 
-    fn extract_diag_segments(val: &JsValue) -> Result<[Vec<u8>; SEGMENTS], JsValue> {
+    fn extract_diag_segments(val: &JsValue) -> Result<[Vec<u8>; TOTAL_DIAG_SEGMENTS], JsValue> {
         let arr: Array = val
             .clone()
             .dyn_into()
             .map_err(|_| JsValue::from_str("expected diagnostic segment array"))?;
-        if arr.length() as usize != SEGMENTS {
+        if arr.length() as usize != TOTAL_DIAG_SEGMENTS {
             return Err(JsValue::from_str("unexpected diagnostic segment count"));
         }
-        let mut out: [Vec<u8>; SEGMENTS] = Default::default();
+        let mut out: [Vec<u8>; TOTAL_DIAG_SEGMENTS] = Default::default();
         for (i, slot) in out.iter_mut().enumerate() {
             let bytes: Uint8Array = arr
                 .get(i as u32)
@@ -1922,7 +1924,7 @@ mod wasm {
             Ok(SavedGames::new(files, Some(reader)))
         }
 
-        /// Opens `diagnostic-log/0` … `7` in `io-worker.js` (pre-sizing each
+        /// Opens `diagnostic-log/0` … `5` in `io-worker.js` (pre-sizing each
         /// segment to 256 KiB) and returns a write-behind [`WebDiagStore`]
         /// seeded with their logical contents. Returns `Ok(None)` when
         /// `!create` and the directory does not exist.
@@ -2016,7 +2018,7 @@ mod tests {
     struct SharedRing {
         control: [AtomicI32; CONTROL_WORDS],
         data: Vec<AtomicU8>,
-        diag_disk: Mutex<[Vec<u8>; SEGMENTS]>,
+        diag_disk: Mutex<[Vec<u8>; TOTAL_DIAG_SEGMENTS]>,
         wake_lock: Mutex<u64>,
         wake_cv: Condvar,
         parked: AtomicBool,
@@ -2027,7 +2029,9 @@ mod tests {
     /// logical length at the first `0x00` byte, pre-allocates each segment on
     /// disk to `SEGMENT_BYTES`, and writes a `0x00` sentinel at `len` when
     /// `len < SEGMENT_BYTES`.
-    fn open_mock_diag_disk(disk: &mut [Vec<u8>; SEGMENTS]) -> [Vec<u8>; SEGMENTS] {
+    fn open_mock_diag_disk(
+        disk: &mut [Vec<u8>; TOTAL_DIAG_SEGMENTS],
+    ) -> [Vec<u8>; TOTAL_DIAG_SEGMENTS] {
         std::array::from_fn(|i| {
             let file = &mut disk[i];
             let disk_size = file.len() as u64;
@@ -2049,7 +2053,7 @@ mod tests {
     }
 
     impl SharedRing {
-        fn new(diag: [Vec<u8>; SEGMENTS]) -> Arc<Self> {
+        fn new(diag: [Vec<u8>; TOTAL_DIAG_SEGMENTS]) -> Arc<Self> {
             let mut data = Vec::with_capacity(DATA_BYTES);
             data.resize_with(DATA_BYTES, || AtomicU8::new(0));
             Arc::new(Self {
@@ -2170,7 +2174,7 @@ mod tests {
         vfs_handles: Vec<Vec<u8>>,
         writables: Vec<WritableBuf>,
         snapshots: HashMap<u32, Vec<u8>>,
-        diag: [Vec<u8>; SEGMENTS],
+        diag: [Vec<u8>; TOTAL_DIAG_SEGMENTS],
         sparse_huge: bool,
     }
 

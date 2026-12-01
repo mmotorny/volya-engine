@@ -525,8 +525,10 @@ pub async fn forget_user_config() -> Result<(), JsValue> {
     Ok(())
 }
 
-/// The game's log file in `logs/` (`$logs$`, `$app_data_root$\logs\`,
-/// docs/behavior/console-log.md 3.1): `xray_<user>.log`, with a fixed user
+/// The game's log folder under the OPFS namespace (`$logs$`,
+/// `$app_data_root$\logs\`, docs/behavior/console-log.md 3.1).
+pub const LOGS_DIR: &str = "logs";
+/// The game's log file in `logs/`: `xray_<user>.log`, with a fixed user
 /// name, as a browser has no Windows account (decided by the user, #646).
 pub const LOG_FILE: &str = "xray_player.log";
 /// The game's log file path under the OPFS namespace.
@@ -562,6 +564,15 @@ pub async fn has_log_file() -> Result<bool, JsValue> {
     }
 }
 
+/// Removes any stored `logs/` (`logs/xray_player.log`) from an earlier or
+/// packaged gameplay session.
+pub async fn clear_log_file() -> Result<(), JsValue> {
+    if let Some(ring) = crate::io_ring() {
+        ring.delete_entry(LOGS_DIR, true, true).await?;
+    }
+    Ok(())
+}
+
 /// Whether the player has settings or saved games stored (Settings offers
 /// to delete them).
 pub async fn has_user_data() -> Result<bool, JsValue> {
@@ -572,10 +583,11 @@ pub async fn has_user_data() -> Result<bool, JsValue> {
         || ring.exists_in_namespace(SAVED_GAMES).await?)
 }
 
-/// Deletes the user configuration file, the saved-games folder and the
-/// game's log folder (Settings, while no game runs; the log alone isn't
-/// player's data to offer this for, #646; the page deletes the diagnostic
-/// log too, #669): the next game starts from the installer's copy.
+/// Deletes the user configuration file, the saved-games folder, the game's
+/// log folder and any queued uploads (Settings' Delete saves and settings,
+/// while no game runs; the log alone isn't player's data to offer this for,
+/// #646; the page deletes the diagnostic log too, #669): the next game starts
+/// from the installer's copy.
 pub async fn forget_user_data() -> Result<(), JsValue> {
     if let Some(ring) = crate::io_ring() {
         ring.clear_user_data().await?;
