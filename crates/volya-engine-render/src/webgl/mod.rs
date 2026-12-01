@@ -1450,6 +1450,7 @@ impl Renderer {
         let distortion = Distortion {
             pass: true,
             drawn: true,
+            uv_rect: None,
         };
         let drawn = tracing::info_span!("render.post").in_scope(|| {
             self.post
@@ -1697,6 +1698,7 @@ impl Renderer {
                 let distortion = Distortion {
                     pass: true,
                     drawn: true,
+                    uv_rect: None,
                 };
                 tracing::info_span!("render.post").in_scope(|| {
                     self.post
@@ -2038,11 +2040,13 @@ impl Renderer {
         let max = self.gl.max_texture_size();
         let scaled = |(w, h): (u32, u32)| (scaled_dim(w, scale, max), scaled_dim(h, scale, max));
         let targets = sizes.map(scaled);
-        // The one decision: whether the eyes go straight into the layer.
-        let direct = (scale - 1.0).abs() <= f32::EPSILON
-            && ramp.is_none()
-            && !self.post.effects.active()
-            && !particles::distortion_visible_in_eyes(&frame.particles, eyes, targets);
+        // The one decision: whether the eyes go straight into the layer;
+        // drawn in turn, an eye no distortion sprite reaches still does.
+        let eye_distortion = particles::distortion_uv_in_eyes(&frame.particles, eyes, targets);
+        let undistorted = eye_distortion.map(|uv| uv.is_none());
+        let straight =
+            (scale - 1.0).abs() <= f32::EPSILON && ramp.is_none() && !self.post.effects.active();
+        let direct = straight && undistorted == [true; 2];
 
         if direct {
             self.post.used = false;
@@ -2090,7 +2094,8 @@ impl Renderer {
         if multiview {
             self.draw_stereo_multiview_post(layer, frame, eyes, ramp, target_size, sizes[0])
         } else if let Layer::Framebuffer(framebuffer, viewport) = layer {
-            self.draw_stereo_eyes_post(framebuffer, viewport, frame, eyes, ramp);
+            let direct_eyes = undistorted.map(|u| u && straight);
+            self.draw_stereo_eyes_post(framebuffer, viewport, frame, eyes, ramp, direct_eyes);
             StereoDrawn::Layer
         } else {
             unreachable!("an array layer is drawn through multiview")
@@ -2202,7 +2207,7 @@ impl Renderer {
         };
         let prepared_world = self.prepare_world_frame(frame);
         let cams = eyes.each_ref().map(world::CameraView::from_eye);
-        let distortion = tracing::info_span!("render.world").in_scope(|| {
+        let (distortion, eye_distortions) = tracing::info_span!("render.world").in_scope(|| {
             self.encode_offscreen(
                 &t.scene,
                 target_size,
@@ -2261,6 +2266,7 @@ impl Renderer {
                 let mut advance_noise = true;
                 for (layer_idx, eye_view) in eyes.iter().enumerate() {
                     let [_, _, vw, vh] = eye_view.viewport;
+                    let distortion = eye_distortions[layer_idx];
                     tracing::info_span!("render.post").in_scope(|| match (ramp, &ramp_target) {
                         (Some(table), Some(offscreen)) => {
                             self.post.draw_eye_offscreen_layer(
@@ -2309,7 +2315,8 @@ impl Renderer {
     }
 
     /// Each eye in turn into `framebuffer` through one shared offscreen
-    /// target.
+    /// target, or straight into its viewport where `direct_eyes` says so
+    /// (no distortion sprite reaches it, nothing else post-processes it).
     fn draw_stereo_eyes_post(
         &mut self,
         framebuffer: &WebGlFramebuffer,
@@ -2317,6 +2324,7 @@ impl Renderer {
         frame: &WorldFrame,
         eyes: &[xr::EyeView; 2],
         ramp: Option<&[u16; 256]>,
+        direct_eyes: [bool; 2],
     ) {
         let scale = self.xr_oversample.clamp(1.0, 2.0);
         let max = self.gl.max_texture_size();
@@ -2336,18 +2344,43 @@ impl Renderer {
         let ramp_target = ramp.map(|_| self.offscreen_frame(t.size));
         let mut any_distorted = false;
         let mut advance_noise = true;
-        for eye_view in eyes {
+        for (eye_view, direct) in eyes.iter().zip(direct_eyes) {
             let [_, _, vw, vh] = eye_view.viewport;
             if vw <= 0 || vh <= 0 {
                 continue;
             }
             let vp_size = eye_view.viewport_size();
+            if direct {
+                let [r, g, b] = frame.clear;
+                stats::pass();
+                self.gl.bind_draw_external(framebuffer);
+                self.gl.begin_timed_pass("world");
+                self.gl.depth_range(0.0, 1.0);
+                self.gl.set_y_flipped(false);
+                tracing::info_span!("render.world").in_scope(|| {
+                    self.encode_direct(
+                        world::WorldTarget::External {
+                            viewport: eye_view.viewport,
+                            clear_color: Some([r, g, b, 1.0]),
+                            clear_depth: Some(1.0),
+                        },
+                        vp_size,
+                        frame,
+                        &prepared_world,
+                        [eye_view],
+                    );
+                });
+                self.gl.set_scissor(None);
+                self.gl.set_y_flipped(true);
+                self.gl.invalidate_depth();
+                continue;
+            }
             let eye_size = (
                 scaled_dim(vp_size.0, scale, max),
                 scaled_dim(vp_size.1, scale, max),
             );
             let cam = world::CameraView::from_eye(eye_view);
-            let distortion = tracing::info_span!("render.world").in_scope(|| {
+            let (distortion, _) = tracing::info_span!("render.world").in_scope(|| {
                 self.encode_offscreen(
                     &t.scene,
                     eye_size,
@@ -2507,11 +2540,15 @@ impl Renderer {
             std::array::from_ref(cam),
             distort,
         )
+        .0
     }
 
     /// [`Renderer::encode_frame`] for `cams` (one view, or both eyes into
     /// 2-layer targets through multiview) with the world prepared, LOD at
-    /// `lod_size`.
+    /// `lod_size`. With a distortion pass covering little of the target,
+    /// the world keeps its depth and the pass draws only inside the
+    /// sprites' scissor box. Returns the frame's distortion and each view's,
+    /// bounded by the sprites that view sees (none: an empty box).
     #[allow(clippy::too_many_arguments)]
     fn encode_offscreen<const N: usize>(
         &mut self,
@@ -2522,7 +2559,7 @@ impl Renderer {
         prepared_world: &world::PreparedWorldFrame,
         cams: &[world::CameraView; N],
         distort: Option<&Framebuffer>,
-    ) -> Distortion {
+    ) -> (Distortion, [Distortion; N]) {
         let projections = cams
             .each_ref()
             .map(|c| world::d3d9_pixel_centres(&c.projection, size));
@@ -2535,11 +2572,12 @@ impl Renderer {
         // the clear value instead and the pass is not drawn (#433).
         let drawn = prepared.as_ref().is_some_and(|p| p.distortion_shown);
         let shown = distort.filter(|_| distorted && drawn);
+        let depth_retain = distortion_depth_retain(prepared.as_ref(), shown, size);
         self.encode_world(
             world::WorldTarget::Offscreen {
                 framebuffer,
                 size,
-                keep_depth: shown.is_some(),
+                depth_retain,
             },
             lod_size,
             frame,
@@ -2548,19 +2586,45 @@ impl Renderer {
             &projections,
             prepared.as_ref(),
         );
+        let mut scissored_uv = None;
         if let (Some(prepared), Some(distort)) = (&prepared, shown) {
             // TODO(#329): particle-drawing.md 6.2 does not state the view
             // and projection of the distortion pass; the scene's
             // (believed).
             stats::set_part(stats::Part::Particles);
-            self.particles
+            scissored_uv = self
+                .particles
                 .distort(&self.gl, prepared, distort, size, N == 2);
             stats::set_part(stats::Part::Screen);
         }
-        Distortion {
+        let shared = Distortion {
             pass: distorted,
             drawn: shown.is_some(),
-        }
+            uv_rect: scissored_uv,
+        };
+        let per_view = std::array::from_fn(|i| {
+            let Some(distort) = shown else {
+                return shared;
+            };
+            let tex_size = distort.color().map_or(size, |c| c.size());
+            let view_uv = prepared.as_ref().and_then(|p| p.distortion_uv_eyes[i]);
+            let uv_rect = match view_uv {
+                None => Some([0.0; 4]),
+                Some(uv)
+                    if scissored_uv.is_some()
+                        || particles::target_scissor_rect(uv, size, tex_size).is_some() =>
+                {
+                    Some(uv)
+                }
+                Some(_) => None,
+            };
+            Distortion {
+                pass: distorted,
+                drawn: true,
+                uv_rect,
+            }
+        });
+        (shared, per_view)
     }
 
     /// Draws `quads` in their `batches` ([`Renderer::upload_vertices`])
@@ -2795,6 +2859,24 @@ fn viewports_overlap(a: [i32; 4], b: [i32; 4]) -> bool {
         i64::from(by) + i64::from(bh),
     );
     ax0 < bx1 && bx0 < ax1 && ay0 < by1 && by0 < ay1
+}
+
+fn distortion_depth_retain(
+    prepared: Option<&particles::PreparedFrame>,
+    distort: Option<&Framebuffer>,
+    size: (u32, u32),
+) -> world::DepthRetain {
+    let (Some(prepared), Some(distort)) = (prepared, distort) else {
+        return world::DepthRetain::None;
+    };
+    if let Some(sc) = particles::ParticlePrograms::distortion_scissor(prepared, distort, size) {
+        world::DepthRetain::SubRect {
+            rect: sc.rect,
+            tex_size: sc.tex_size,
+        }
+    } else {
+        world::DepthRetain::Full
+    }
 }
 
 #[cfg(test)]

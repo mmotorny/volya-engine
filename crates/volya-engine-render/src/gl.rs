@@ -1592,6 +1592,37 @@ impl Gl {
         }
     }
 
+    /// Discards the bound draw framebuffer's `COLOR_ATTACHMENT0` outside `keep`
+    /// (`[x, y, width, height]` within `size`), leaving `keep` intact.
+    pub fn invalidate_color_outside(&self, keep: [i32; 4], size: (u32, u32)) {
+        self.invalidate_attachment_outside(C::COLOR_ATTACHMENT0, keep, size);
+    }
+
+    /// Discards the bound draw framebuffer's `DEPTH_ATTACHMENT` outside `keep`
+    /// (`[x, y, width, height]` within `size`), leaving `keep` intact for a
+    /// scissored follow-up pass.
+    pub fn invalidate_depth_outside(&self, keep: [i32; 4], size: (u32, u32)) {
+        self.invalidate_attachment_outside(C::DEPTH_ATTACHMENT, keep, size);
+    }
+
+    fn invalidate_attachment_outside(&self, attachment: u32, keep: [i32; 4], size: (u32, u32)) {
+        let full = [0, 0, size.0 as i32, size.1 as i32];
+        let (strips, count) = crate::shared::particles::complement_rects(full, keep);
+        if count == 0 {
+            return;
+        }
+        let attachments = js_sys::Array::of1(&attachment.into());
+        for &[x, y, w, h] in &strips[..count] {
+            self.count(Call::Other);
+            if let Err(e) =
+                self.gl
+                    .invalidate_sub_framebuffer(C::DRAW_FRAMEBUFFER, &attachments, x, y, w, h)
+            {
+                tracing::error!(error = ?e, "invalidateSubFramebuffer failed");
+            }
+        }
+    }
+
     /// Sets what differs from `raster`.
     pub fn set_raster(&self, raster: &RasterState) {
         let (old, y_flipped, old_gl_ff) = {

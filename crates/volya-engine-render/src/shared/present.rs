@@ -303,18 +303,142 @@ pub fn quad_flipped(
 /// Bytes of the quad's constants.
 pub(crate) const CONSTANTS: u64 = 12 * 16;
 
-/// The quad's constants ([`CONSTANTS`]) for a `screen` of W × H: its
-/// `corners` and the colour values of `e`.
-pub(crate) fn quad_constants(
-    screen: (u32, u32),
-    corners: &[Corner; 4],
-    e: &ScreenEffects,
-) -> Vec<u8> {
-    quad_constants_layer(screen, corners, e, 0)
+/// Constant UV offset applied by `fs_postprocess_d` when `$user$distort` holds
+/// its cleared neutral byte `127` (`(127 / 255 - 0.5) * 0.05`).
+pub(crate) const CLEAR_DISTORT_OFFSET: f32 = (127.0 / 255.0 - 0.5) * 0.05;
+
+/// Shifts `corners`' `tc0` and `tc1` by [`CLEAR_DISTORT_OFFSET`] so
+/// `fs_postprocess` (without `t_distort` or dependent texture reads) produces
+/// the exact neutral-distortion lookup of `fs_postprocess_d`.
+pub(crate) fn shift_corners_clear_distort(corners: &[Corner; 4]) -> [Corner; 4] {
+    corners.map(|c| Corner {
+        position: c.position,
+        tc0: [
+            c.tc0[0] + CLEAR_DISTORT_OFFSET,
+            c.tc0[1] + CLEAR_DISTORT_OFFSET,
+        ],
+        tc1: [
+            c.tc1[0] + CLEAR_DISTORT_OFFSET,
+            c.tc1[1] + CLEAR_DISTORT_OFFSET,
+        ],
+        tc2: c.tc2,
+    })
 }
 
-/// [`quad_constants`] with `screen.z` set to `layer` for `vs_quad_array` /
-/// `vs_quad_flipped_array`.
+/// Maps normalized render-region UV bounds `uv = [u0, v0, u1, v1]` (drawn into
+/// `[0..render_size.0, 0..render_size.1]` of a `target_size` distortion
+/// texture, padded by `2` target texels for rasterization and bilinear
+/// filtering) through `corners`' `tc0` mapping into an integer OpenGL scissor
+/// rectangle `[x, y, width, height]` inside `viewport = [vx, vy, vw, vh]`.
+///
+/// When `flipped` holds (`vs_quad_flipped*`, bottom-up canvas or external
+/// framebuffer), `y` is inverted (`0` at viewport bottom, `vh` at picture top).
+pub(crate) fn screen_distortion_scissor(
+    uv: [f32; 4],
+    render_size: (u32, u32),
+    target_size: (u32, u32),
+    post_screen: (u32, u32),
+    viewport: [i32; 4],
+    corners: &[Corner; 4],
+    flipped: bool,
+) -> [i32; 4] {
+    let [vx, vy, vw, vh] = viewport;
+    let [u0, v0, u1, v1] = uv;
+    let (rw, rh) = (render_size.0 as f32, render_size.1 as f32);
+    let (tw, th) = (target_size.0 as f32, target_size.1 as f32);
+    let (psw, psh) = (post_screen.0 as f32, post_screen.1 as f32);
+    if vw <= 0
+        || vh <= 0
+        || rw <= 0.0
+        || rh <= 0.0
+        || tw <= 0.0
+        || th <= 0.0
+        || psw <= 0.0
+        || psh <= 0.0
+        || !(u0 < u1 && v0 < v1)
+    {
+        return [vx, vy, 0, 0];
+    }
+    let tu_min = (u0 * rw - 2.0) / tw;
+    let tu_max = (u1 * rw + 2.0) / tw;
+    let tv_min = (v0 * rh - 2.0) / th;
+    let tv_max = (v1 * rh + 2.0) / th;
+
+    let axis_span = |p_a: f32, p_b: f32, tc_a: f32, tc_b: f32, t_min: f32, t_max: f32, n: i32| {
+        let quad_lo = p_a.min(p_b);
+        let quad_hi = p_a.max(p_b);
+        let dt = tc_b - tc_a;
+        let (lo, hi) = if dt.abs() <= 1e-7 {
+            if tc_a >= t_min && tc_a <= t_max {
+                (quad_lo, quad_hi)
+            } else {
+                return (0, 0);
+            }
+        } else {
+            let r0 = p_a + (t_min - tc_a) / dt * (p_b - p_a);
+            let r1 = p_a + (t_max - tc_a) / dt * (p_b - p_a);
+            (r0.min(r1).max(quad_lo), r0.max(r1).min(quad_hi))
+        };
+        if lo > hi {
+            return (0, 0);
+        }
+        let i0 = ((lo - 0.501).ceil() as i32).clamp(0, n);
+        let i1 = ((hi - 0.499).floor() as i32 + 1).clamp(i0, n);
+        (i0, i1 - i0)
+    };
+
+    let (vw_f, vh_f) = (vw as f32, vh as f32);
+    let (xa, xb) = if flipped {
+        (
+            corners[0].position[0] / psw * vw_f,
+            corners[3].position[0] / psw * vw_f,
+        )
+    } else {
+        (
+            (corners[0].position[0] + 0.5) / psw * vw_f,
+            (corners[3].position[0] + 0.5) / psw * vw_f,
+        )
+    };
+    let (ya, yb) = if flipped {
+        (
+            (1.0 - corners[0].position[1] / psh) * vh_f,
+            (1.0 - corners[3].position[1] / psh) * vh_f,
+        )
+    } else {
+        (
+            (corners[0].position[1] + 0.5) / psh * vh_f,
+            (corners[3].position[1] + 0.5) / psh * vh_f,
+        )
+    };
+
+    let (sx, sw) = axis_span(
+        xa,
+        xb,
+        corners[0].tc0[0],
+        corners[3].tc0[0],
+        tu_min,
+        tu_max,
+        vw,
+    );
+    let (sy, sh) = axis_span(
+        ya,
+        yb,
+        corners[0].tc0[1],
+        corners[3].tc0[1],
+        tv_min,
+        tv_max,
+        vh,
+    );
+    if sw <= 0 || sh <= 0 {
+        [vx, vy, 0, 0]
+    } else {
+        [vx + sx, vy + sy, sw, sh]
+    }
+}
+
+/// The quad's constants ([`CONSTANTS`]) for a `screen` of W × H: its
+/// `corners`, the colour values of `e`, and `screen.z = layer` (`0` for 2D
+/// targets, `0` or `1` for `vs_quad_array` / `vs_quad_flipped_array`).
 pub(crate) fn quad_constants_layer(
     screen: (u32, u32),
     corners: &[Corner; 4],
@@ -544,5 +668,38 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn screen_distortion_scissor_tracks_top_down_and_bottom_up_viewports() {
+        let e = ScreenEffects::identity();
+        // Top-quarter UV box `[0.25..0.50, 0.10..0.30]` on a `200 × 100` screen:
+        let uv = [0.25, 0.10, 0.50, 0.30];
+        let off = quad((200, 100), (200, 100), &e, [0.0, 0.0], [0, 0]);
+        let s_top_down = screen_distortion_scissor(
+            uv,
+            (200, 100),
+            (200, 100),
+            (200, 100),
+            [0, 0, 200, 100],
+            &off,
+            false,
+        );
+        // `y` sits near top (`~8..32`):
+        assert_eq!(s_top_down, [48, 8, 54, 24]);
+
+        // Bottom-up external viewport `[300, 50, 200, 100]`: picture top (`v = 0.10..0.30`)
+        // flips to the upper rows (`y = 50 + 68 .. 50 + 92` -> `[348, 118, 54, 24]`):
+        let ext = quad_flipped((200, 100), (200, 100), (200, 100), &e, [0.0, 0.0], [0, 0]);
+        let s_flipped = screen_distortion_scissor(
+            uv,
+            (200, 100),
+            (200, 100),
+            (200, 100),
+            [300, 50, 200, 100],
+            &ext,
+            true,
+        );
+        assert_eq!(s_flipped, [348, 118, 54, 24]);
     }
 }

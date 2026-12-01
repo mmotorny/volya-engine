@@ -55,6 +55,7 @@ pub(crate) struct PostProcess {
     postprocess_d_flipped: gl::Program,
     array: Option<ArrayPrograms>,
     constants: Buffer,
+    constants_clear_d: Buffer,
     scene_sampler: gl::Sampler,
     noise_sampler: gl::Sampler,
     /// The level's `fx\fx_noise2` while given; `white` otherwise.
@@ -128,6 +129,7 @@ impl PostProcess {
             postprocess_d_flipped: program(gl, "vs_quad_flipped", "fs_postprocess_d"),
             array: None,
             constants: gl.buffer(BufferKind::Uniform, CONSTANTS),
+            constants_clear_d: gl.buffer(BufferKind::Uniform, CONSTANTS),
             // s_base0, s_base1: clamped, linear without mip; s_noise
             // wrapped, linear without mip (3.4), its top level only.
             scene_sampler: gl.sampler(LINEAR_CLAMPED),
@@ -317,6 +319,106 @@ impl PostProcess {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn present_quad(
+        &self,
+        gl: &Gl,
+        empty: &VertexArray,
+        t: &Targets,
+        programs: [&gl::Program; 2],
+        distort_tex: &gl::Texture,
+        post_screen: (u32, u32),
+        layer: u32,
+        viewport: [i32; 4],
+        render_size: (u32, u32),
+        flipped: bool,
+        corners: &[Corner; 4],
+        distortion: Distortion,
+        begin_pass: impl FnOnce(&Gl),
+    ) {
+        let [prog_plain, prog_distort] = programs;
+        let split = if distortion.pass && distortion.drawn {
+            distortion.uv_rect.map(|uv| {
+                let s_screen = screen_distortion_scissor(
+                    uv,
+                    render_size,
+                    t.size,
+                    post_screen,
+                    viewport,
+                    corners,
+                    flipped,
+                );
+                let (strips, strip_count) =
+                    crate::shared::particles::complement_rects(viewport, s_screen);
+                (s_screen, strips, strip_count)
+            })
+        } else {
+            None
+        };
+
+        let need_main_consts = split.is_none_or(|(s, _, _)| s[2] > 0 && s[3] > 0);
+        if need_main_consts {
+            let bytes = quad_constants_layer(post_screen, corners, &self.effects, layer);
+            gl.write_buffer(&self.constants, 0, &bytes);
+        }
+        if let Some((_, _, strip_count)) = split
+            && strip_count > 0
+        {
+            let shifted = shift_corners_clear_distort(corners);
+            let clear_bytes = quad_constants_layer(post_screen, &shifted, &self.effects, layer);
+            gl.write_buffer(&self.constants_clear_d, 0, &clear_bytes);
+        }
+
+        begin_pass(gl);
+        // Pass states (3.4): no depth test or write, no blending.
+        gl.set_raster(&RasterState::OPAQUE);
+        gl.bind_texture(units::OTHER, &t.colour, &self.scene_sampler);
+        gl.bind_texture(units::OTHER + 1, &self.noise, &self.noise_sampler);
+        gl.bind_vertex_array(empty);
+
+        match split {
+            Some((s_screen, strips, strip_count)) => {
+                if strip_count > 0 {
+                    crate::stats::pipeline();
+                    gl.use_program(prog_plain);
+                    crate::stats::bind_group();
+                    gl.bind_uniforms(points::POST, &self.constants_clear_d, 0, CONSTANTS);
+                    for &strip in &strips[..strip_count] {
+                        gl.set_scissor(Some(strip));
+                        crate::stats::draw();
+                        gl.draw_arrays(C::TRIANGLE_STRIP, 0, 4, 1);
+                    }
+                }
+                if s_screen[2] > 0 && s_screen[3] > 0 {
+                    gl.set_scissor(Some(s_screen));
+                    crate::stats::pipeline();
+                    gl.use_program(prog_distort);
+                    crate::stats::bind_group();
+                    gl.bind_uniforms(points::POST, &self.constants, 0, CONSTANTS);
+                    gl.bind_texture(units::OTHER + 2, distort_tex, &self.scene_sampler);
+                    crate::stats::draw();
+                    gl.draw_arrays(C::TRIANGLE_STRIP, 0, 4, 1);
+                }
+                gl.set_scissor(None);
+            }
+            None => {
+                crate::stats::pipeline();
+                gl.use_program(if distortion.pass {
+                    prog_distort
+                } else {
+                    prog_plain
+                });
+                crate::stats::bind_group();
+                gl.bind_uniforms(points::POST, &self.constants, 0, CONSTANTS);
+                if distortion.pass {
+                    gl.bind_texture(units::OTHER + 2, distort_tex, &self.scene_sampler);
+                }
+                crate::stats::draw();
+                gl.draw_arrays(C::TRIANGLE_STRIP, 0, 4, 1);
+            }
+        }
+    }
+
     /// The presentation quad (3.1 step 5) into `screen`, with
     /// `postprocess_d` after a distortion pass (reading a texel of the
     /// target's clear value where the pass was not drawn), then `overlay`
@@ -345,37 +447,37 @@ impl PostProcess {
             presentation.pps,
             self.offsets,
         );
-        let bytes = quad_constants(t.screen, &corners, &self.effects);
-        gl.write_buffer(&self.constants, 0, &bytes);
         let distort = if distortion.drawn {
             &t.distort
         } else {
             &self.cleared
         };
-        Renderer::begin_pass_named(
+        let screen_size = screen.size();
+        let vp = [0, 0, screen_size.0 as i32, screen_size.1 as i32];
+        self.present_quad(
             gl,
-            "presentation",
-            &screen.framebuffer,
-            screen.size(),
-            Some([0.0, 0.0, 0.0, 1.0]),
-            None,
+            empty,
+            &t,
+            [&self.postprocess, &self.postprocess_d],
+            distort,
+            t.screen,
+            0,
+            vp,
+            t.size,
+            false,
+            &corners,
+            distortion,
+            |g| {
+                Renderer::begin_pass_named(
+                    g,
+                    "presentation",
+                    &screen.framebuffer,
+                    screen_size,
+                    Some([0.0, 0.0, 0.0, 1.0]),
+                    None,
+                );
+            },
         );
-        crate::stats::pipeline();
-        gl.use_program(if distortion.pass {
-            &self.postprocess_d
-        } else {
-            &self.postprocess
-        });
-        // Pass states (3.4): no depth test or write, no blending.
-        gl.set_raster(&RasterState::OPAQUE);
-        crate::stats::bind_group();
-        gl.bind_uniforms(points::POST, &self.constants, 0, CONSTANTS);
-        gl.bind_texture(units::OTHER, &t.colour, &self.scene_sampler);
-        gl.bind_texture(units::OTHER + 1, &self.noise, &self.noise_sampler);
-        gl.bind_texture(units::OTHER + 2, distort, &self.scene_sampler);
-        gl.bind_vertex_array(empty);
-        crate::stats::draw();
-        gl.draw_arrays(C::TRIANGLE_STRIP, 0, 4, 1);
         overlay();
         true
     }
@@ -406,29 +508,34 @@ impl PostProcess {
             presentation.pps,
             self.offsets,
         );
-        let bytes = quad_constants(t.screen, &corners, &self.effects);
-        gl.write_buffer(&self.constants, 0, &bytes);
         let distort = if distortion.drawn {
             &t.distort
         } else {
             &self.cleared
         };
-        Renderer::begin_canvas_pass_named(gl, "presentation", screen, Some([0.0, 0.0, 0.0, 1.0]));
-        crate::stats::pipeline();
-        gl.use_program(if distortion.pass {
-            &self.postprocess_d_flipped
-        } else {
-            &self.postprocess_flipped
-        });
-        gl.set_raster(&RasterState::OPAQUE);
-        crate::stats::bind_group();
-        gl.bind_uniforms(points::POST, &self.constants, 0, CONSTANTS);
-        gl.bind_texture(units::OTHER, &t.colour, &self.scene_sampler);
-        gl.bind_texture(units::OTHER + 1, &self.noise, &self.noise_sampler);
-        gl.bind_texture(units::OTHER + 2, distort, &self.scene_sampler);
-        gl.bind_vertex_array(empty);
-        crate::stats::draw();
-        gl.draw_arrays(C::TRIANGLE_STRIP, 0, 4, 1);
+        let vp = [0, 0, screen.0 as i32, screen.1 as i32];
+        self.present_quad(
+            gl,
+            empty,
+            &t,
+            [&self.postprocess_flipped, &self.postprocess_d_flipped],
+            distort,
+            t.screen,
+            0,
+            vp,
+            t.size,
+            true,
+            &corners,
+            distortion,
+            |g| {
+                Renderer::begin_canvas_pass_named(
+                    g,
+                    "presentation",
+                    screen,
+                    Some([0.0, 0.0, 0.0, 1.0]),
+                );
+            },
+        );
         overlay();
         true
     }
@@ -467,36 +574,36 @@ impl PostProcess {
             tc1: [c.tc1[0] * sx, c.tc1[1] * sy],
             tc2: c.tc2,
         });
-        let bytes = quad_constants(eye_size, &corners, &self.effects);
-        gl.write_buffer(&self.constants, 0, &bytes);
         let distort = if distortion.drawn {
             &t.distort
         } else {
             &self.cleared
         };
-        Renderer::begin_pass_named(
+        let vp = [0, 0, eye_size.0 as i32, eye_size.1 as i32];
+        self.present_quad(
             gl,
-            "presentation",
-            &screen.framebuffer,
+            empty,
+            &t,
+            [&self.postprocess, &self.postprocess_d],
+            distort,
             eye_size,
-            Some([0.0, 0.0, 0.0, 1.0]),
-            None,
+            0,
+            vp,
+            eye_size,
+            false,
+            &corners,
+            distortion,
+            |g| {
+                Renderer::begin_pass_named(
+                    g,
+                    "presentation",
+                    &screen.framebuffer,
+                    eye_size,
+                    Some([0.0, 0.0, 0.0, 1.0]),
+                    None,
+                );
+            },
         );
-        crate::stats::pipeline();
-        gl.use_program(if distortion.pass {
-            &self.postprocess_d
-        } else {
-            &self.postprocess
-        });
-        gl.set_raster(&RasterState::OPAQUE);
-        crate::stats::bind_group();
-        gl.bind_uniforms(points::POST, &self.constants, 0, CONSTANTS);
-        gl.bind_texture(units::OTHER, &t.colour, &self.scene_sampler);
-        gl.bind_texture(units::OTHER + 1, &self.noise, &self.noise_sampler);
-        gl.bind_texture(units::OTHER + 2, distort, &self.scene_sampler);
-        gl.bind_vertex_array(empty);
-        crate::stats::draw();
-        gl.draw_arrays(C::TRIANGLE_STRIP, 0, 4, 1);
         true
     }
 
@@ -534,33 +641,32 @@ impl PostProcess {
             presentation.pps,
             self.offsets,
         );
-        let bytes = quad_constants(vp_size, &corners, &self.effects);
-        gl.write_buffer(&self.constants, 0, &bytes);
         let distort = if distortion.drawn {
             &t.distort
         } else {
             &self.cleared
         };
-        crate::stats::pass();
-        gl.bind_draw_external(framebuffer);
-        gl.begin_timed_pass("presentation");
-        gl.viewport(vx, vy, vw, vh);
-        gl.depth_range(0.0, 1.0);
-        crate::stats::pipeline();
-        gl.use_program(if distortion.pass {
-            &self.postprocess_d_flipped
-        } else {
-            &self.postprocess_flipped
-        });
-        gl.set_raster(&RasterState::OPAQUE);
-        crate::stats::bind_group();
-        gl.bind_uniforms(points::POST, &self.constants, 0, CONSTANTS);
-        gl.bind_texture(units::OTHER, &t.colour, &self.scene_sampler);
-        gl.bind_texture(units::OTHER + 1, &self.noise, &self.noise_sampler);
-        gl.bind_texture(units::OTHER + 2, distort, &self.scene_sampler);
-        gl.bind_vertex_array(empty);
-        crate::stats::draw();
-        gl.draw_arrays(C::TRIANGLE_STRIP, 0, 4, 1);
+        self.present_quad(
+            gl,
+            empty,
+            &t,
+            [&self.postprocess_flipped, &self.postprocess_d_flipped],
+            distort,
+            vp_size,
+            0,
+            viewport,
+            eye_size,
+            true,
+            &corners,
+            distortion,
+            |g| {
+                crate::stats::pass();
+                g.bind_draw_external(framebuffer);
+                g.begin_timed_pass("presentation");
+                g.viewport(vx, vy, vw, vh);
+                g.depth_range(0.0, 1.0);
+            },
+        );
         true
     }
 
@@ -602,36 +708,36 @@ impl PostProcess {
             tc1: [c.tc1[0] * sx, c.tc1[1] * sy],
             tc2: c.tc2,
         });
-        let bytes = quad_constants_layer(eye_size, &corners, &self.effects, layer);
-        gl.write_buffer(&self.constants, 0, &bytes);
         let distort = if distortion.drawn {
             &t.distort
         } else {
             &arr.cleared
         };
-        Renderer::begin_pass_named(
+        let vp = [0, 0, eye_size.0 as i32, eye_size.1 as i32];
+        self.present_quad(
             gl,
-            "presentation",
-            &screen.framebuffer,
+            empty,
+            &t,
+            [&arr.postprocess, &arr.postprocess_d],
+            distort,
             eye_size,
-            Some([0.0, 0.0, 0.0, 1.0]),
-            None,
+            layer,
+            vp,
+            eye_size,
+            false,
+            &corners,
+            distortion,
+            |g| {
+                Renderer::begin_pass_named(
+                    g,
+                    "presentation",
+                    &screen.framebuffer,
+                    eye_size,
+                    Some([0.0, 0.0, 0.0, 1.0]),
+                    None,
+                );
+            },
         );
-        crate::stats::pipeline();
-        gl.use_program(if distortion.pass {
-            &arr.postprocess_d
-        } else {
-            &arr.postprocess
-        });
-        gl.set_raster(&RasterState::OPAQUE);
-        crate::stats::bind_group();
-        gl.bind_uniforms(points::POST, &self.constants, 0, CONSTANTS);
-        gl.bind_texture(units::OTHER, &t.colour, &self.scene_sampler);
-        gl.bind_texture(units::OTHER + 1, &self.noise, &self.noise_sampler);
-        gl.bind_texture(units::OTHER + 2, distort, &self.scene_sampler);
-        gl.bind_vertex_array(empty);
-        crate::stats::draw();
-        gl.draw_arrays(C::TRIANGLE_STRIP, 0, 4, 1);
         true
     }
 
@@ -669,33 +775,32 @@ impl PostProcess {
             presentation.pps,
             self.offsets,
         );
-        let bytes = quad_constants_layer(vp_size, &corners, &self.effects, layer);
-        gl.write_buffer(&self.constants, 0, &bytes);
         let distort = if distortion.drawn {
             &t.distort
         } else {
             &arr.cleared
         };
-        crate::stats::pass();
-        gl.bind_draw_external(framebuffer);
-        gl.begin_timed_pass("presentation");
-        gl.viewport(vx, vy, vw, vh);
-        gl.depth_range(0.0, 1.0);
-        crate::stats::pipeline();
-        gl.use_program(if distortion.pass {
-            &arr.postprocess_d_flipped
-        } else {
-            &arr.postprocess_flipped
-        });
-        gl.set_raster(&RasterState::OPAQUE);
-        crate::stats::bind_group();
-        gl.bind_uniforms(points::POST, &self.constants, 0, CONSTANTS);
-        gl.bind_texture(units::OTHER, &t.colour, &self.scene_sampler);
-        gl.bind_texture(units::OTHER + 1, &self.noise, &self.noise_sampler);
-        gl.bind_texture(units::OTHER + 2, distort, &self.scene_sampler);
-        gl.bind_vertex_array(empty);
-        crate::stats::draw();
-        gl.draw_arrays(C::TRIANGLE_STRIP, 0, 4, 1);
+        self.present_quad(
+            gl,
+            empty,
+            &t,
+            [&arr.postprocess_flipped, &arr.postprocess_d_flipped],
+            distort,
+            vp_size,
+            layer,
+            viewport,
+            eye_size,
+            true,
+            &corners,
+            distortion,
+            |g| {
+                crate::stats::pass();
+                g.bind_draw_external(framebuffer);
+                g.begin_timed_pass("presentation");
+                g.viewport(vx, vy, vw, vh);
+                g.depth_range(0.0, 1.0);
+            },
+        );
         true
     }
 
@@ -733,36 +838,36 @@ impl PostProcess {
             tc1: [c.tc1[0] * sx, c.tc1[1] * sy],
             tc2: c.tc2,
         });
-        let bytes = quad_constants(eye_size, &corners, &self.effects);
-        gl.write_buffer(&self.constants, 0, &bytes);
         let distort = if distortion.drawn {
             &t.distort
         } else {
             &arr.cleared
         };
-        Renderer::begin_pass_named(
+        let vp = [0, 0, eye_size.0 as i32, eye_size.1 as i32];
+        self.present_quad(
             gl,
-            "presentation",
-            screen,
+            empty,
+            &t,
+            [&arr.postprocess_mv, &arr.postprocess_d_mv],
+            distort,
             eye_size,
-            Some([0.0, 0.0, 0.0, 1.0]),
-            None,
+            0,
+            vp,
+            eye_size,
+            false,
+            &corners,
+            distortion,
+            |g| {
+                Renderer::begin_pass_named(
+                    g,
+                    "presentation",
+                    screen,
+                    eye_size,
+                    Some([0.0, 0.0, 0.0, 1.0]),
+                    None,
+                );
+            },
         );
-        crate::stats::pipeline();
-        gl.use_program(if distortion.pass {
-            &arr.postprocess_d_mv
-        } else {
-            &arr.postprocess_mv
-        });
-        gl.set_raster(&RasterState::OPAQUE);
-        crate::stats::bind_group();
-        gl.bind_uniforms(points::POST, &self.constants, 0, CONSTANTS);
-        gl.bind_texture(units::OTHER, &t.colour, &self.scene_sampler);
-        gl.bind_texture(units::OTHER + 1, &self.noise, &self.noise_sampler);
-        gl.bind_texture(units::OTHER + 2, distort, &self.scene_sampler);
-        gl.bind_vertex_array(empty);
-        crate::stats::draw();
-        gl.draw_arrays(C::TRIANGLE_STRIP, 0, 4, 1);
         true
     }
 
@@ -793,30 +898,30 @@ impl PostProcess {
             presentation.pps,
             self.offsets,
         );
-        let bytes = quad_constants(vp_size, &corners, &self.effects);
-        gl.write_buffer(&self.constants, 0, &bytes);
         let distort = if distortion.drawn {
             &t.distort
         } else {
             &arr.cleared
         };
-        gl.viewport(0, 0, vp_size.0 as i32, vp_size.1 as i32);
-        gl.depth_range(0.0, 1.0);
-        crate::stats::pipeline();
-        gl.use_program(if distortion.pass {
-            &arr.postprocess_d_flipped_mv
-        } else {
-            &arr.postprocess_flipped_mv
-        });
-        gl.set_raster(&RasterState::OPAQUE);
-        crate::stats::bind_group();
-        gl.bind_uniforms(points::POST, &self.constants, 0, CONSTANTS);
-        gl.bind_texture(units::OTHER, &t.colour, &self.scene_sampler);
-        gl.bind_texture(units::OTHER + 1, &self.noise, &self.noise_sampler);
-        gl.bind_texture(units::OTHER + 2, distort, &self.scene_sampler);
-        gl.bind_vertex_array(empty);
-        crate::stats::draw();
-        gl.draw_arrays(C::TRIANGLE_STRIP, 0, 4, 1);
+        let vp = [0, 0, vp_size.0 as i32, vp_size.1 as i32];
+        self.present_quad(
+            gl,
+            empty,
+            &t,
+            [&arr.postprocess_flipped_mv, &arr.postprocess_d_flipped_mv],
+            distort,
+            vp_size,
+            0,
+            vp,
+            eye_size,
+            true,
+            &corners,
+            distortion,
+            |g| {
+                g.viewport(0, 0, vp_size.0 as i32, vp_size.1 as i32);
+                g.depth_range(0.0, 1.0);
+            },
+        );
         true
     }
 }

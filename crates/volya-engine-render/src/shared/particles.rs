@@ -136,17 +136,14 @@ pub(crate) struct PipelineKey {
     pub(crate) cull: ParticleCull,
 }
 
-/// Whether the sprite of `corners` lies wholly outside one plane of the
-/// view volume of `view_projection` (row vectors; depth 0 … w), by a
-/// margin, so it draws no pixel.
-pub(crate) fn outside_view(view_projection: &Mat4, corners: &[ParticleVertex]) -> bool {
-    let clip: Vec<[f32; 4]> = corners
-        .iter()
-        .map(|v| {
-            let p = [v.position[0], v.position[1], v.position[2], 1.0];
-            std::array::from_fn(|i| (0..4).map(|k| p[k] * view_projection[k][i]).sum())
-        })
-        .collect();
+fn clip_point(view_projection: &Mat4, pos: [f32; 3]) -> [f32; 4] {
+    let p = [pos[0], pos[1], pos[2], 1.0];
+    std::array::from_fn(|i| (0..4).map(|k| p[k] * view_projection[k][i]).sum())
+}
+
+/// Whether a sprite's clip-space corners lie wholly outside one plane of the
+/// view volume (row vectors; depth 0 … w), by a margin, so it draws no pixel.
+fn outside_clip(clip: &[[f32; 4]]) -> bool {
     let margin = |c: &[f32; 4]| 1e-3 * c[3].abs() + 1e-6;
     let all = |f: &dyn Fn(&[f32; 4]) -> bool| clip.iter().all(f);
     all(&|c| c[0] > c[3] + margin(c))
@@ -203,14 +200,206 @@ pub(crate) fn frame_constants_multiview(
     constants
 }
 
-/// Whether some sprite of the distortion list may reach the screen: none
-/// can when every sprite lies wholly outside one plane of the view volume.
-pub(crate) fn distortion_shown(batches: &[&ParticleBatch], view_projection: &Mat4) -> bool {
-    batches.iter().any(|b| {
-        b.queue == ParticleQueue::Distortion
-            && b.vertices
-                .chunks(4)
-                .any(|q| !outside_view(view_projection, q))
+fn clip_half_space(
+    poly: &[[f32; 4]; 8],
+    len: usize,
+    dist: impl Fn(&[f32; 4]) -> f32,
+) -> ([[f32; 4]; 8], usize) {
+    let mut out = [[0.0; 4]; 8];
+    let mut n = 0usize;
+    if len == 0 {
+        return (out, 0);
+    }
+    let mut a = poly[len - 1];
+    let mut da = dist(&a);
+    for &b in &poly[..len] {
+        let db = dist(&b);
+        if da >= 0.0 {
+            out[n] = a;
+            n += 1;
+        }
+        if (da >= 0.0) != (db >= 0.0) {
+            let denom = da - db;
+            if denom.abs() > 1e-12 {
+                let t = (da / denom).clamp(0.0, 1.0);
+                out[n] = std::array::from_fn(|i| a[i] + t * (b[i] - a[i]));
+                n += 1;
+            }
+        }
+        a = b;
+        da = db;
+    }
+    (out, n)
+}
+
+/// Computes the exact 2D screen-space UV bounding rectangle `[u0, v0, u1, v1]`
+/// in `[0, 1]²` (picture top-left = `(0, 0)`, bottom-right = `(1, 1)`) of all
+/// visible [`ParticleQueue::Distortion`] quads in `batches` under
+/// `view_projection` (row vectors, D3D9 depth `0 … w`).
+pub(crate) fn distortion_uv(
+    batches: &[&ParticleBatch],
+    view_projection: &Mat4,
+) -> Option<[f32; 4]> {
+    let mut u0 = f32::INFINITY;
+    let mut v0 = f32::INFINITY;
+    let mut u1 = f32::NEG_INFINITY;
+    let mut v1 = f32::NEG_INFINITY;
+    let mut any = false;
+
+    let mut include_clip = |c: &[f32; 4]| {
+        let inv_w = 1.0 / c[3];
+        let nx = c[0] * inv_w;
+        let ny = c[1] * inv_w;
+        let u = nx * 0.5 + 0.5;
+        let v = 0.5 - ny * 0.5;
+        u0 = u0.min(u);
+        v0 = v0.min(v);
+        u1 = u1.max(u);
+        v1 = v1.max(v);
+        any = true;
+    };
+
+    for b in batches {
+        if b.queue != ParticleQueue::Distortion {
+            continue;
+        }
+        for q in b.vertices.as_chunks::<4>().0 {
+            let clip = q.map(|v| clip_point(view_projection, v.position));
+            if outside_clip(&clip) {
+                continue;
+            }
+            if clip.iter().all(|c| c[2] >= 0.0 && c[3] > 1e-6) {
+                for c in &clip {
+                    include_clip(c);
+                }
+                continue;
+            }
+            for tri in [[0usize, 1, 2], [3, 2, 1]] {
+                let mut poly = [[0.0; 4]; 8];
+                poly[0] = clip[tri[0]];
+                poly[1] = clip[tri[1]];
+                poly[2] = clip[tri[2]];
+                let (poly, len) = clip_half_space(&poly, 3, |c| c[2]);
+                let (poly, len) = clip_half_space(&poly, len, |c| c[3] - 1e-6);
+                for c in &poly[..len] {
+                    include_clip(c);
+                }
+            }
+        }
+    }
+
+    if !any {
+        return None;
+    }
+    let cu0 = u0.clamp(0.0, 1.0);
+    let cv0 = v0.clamp(0.0, 1.0);
+    let cu1 = u1.clamp(0.0, 1.0);
+    let cv1 = v1.clamp(0.0, 1.0);
+    (cu0 < cu1 && cv0 < cv1).then_some([cu0, cv0, cu1, cv1])
+}
+
+/// Unions two optional normalized UV rectangles `[u0, v0, u1, v1]`.
+pub(crate) fn union_uv(a: Option<[f32; 4]>, b: Option<[f32; 4]>) -> Option<[f32; 4]> {
+    match (a, b) {
+        (Some([au0, av0, au1, av1]), Some([bu0, bv0, bu1, bv1])) => {
+            Some([au0.min(bu0), av0.min(bv0), au1.max(bu1), av1.max(bv1)])
+        }
+        (Some(r), None) | (None, Some(r)) => Some(r),
+        (None, None) => None,
+    }
+}
+
+/// Expands normalized `uv` (`[u0, v0, u1, v1]` in `[0, 1]²` of `render_size`)
+/// by `4` target pixels into an offscreen scissor rectangle `[x, y, w, h]`
+/// within `tex_size`, returning `None` when empty or covering `>= 90%` of
+/// `tex_size`.
+pub(crate) fn target_scissor_rect(
+    [u0, v0, u1, v1]: [f32; 4],
+    render_size: (u32, u32),
+    tex_size: (u32, u32),
+) -> Option<[i32; 4]> {
+    let (rw, rh) = (render_size.0 as f32, render_size.1 as f32);
+    let (tw, th) = (tex_size.0 as i32, tex_size.1 as i32);
+    if rw <= 0.0 || rh <= 0.0 || tw <= 0 || th <= 0 || !(u0 < u1 && v0 < v1) {
+        return None;
+    }
+    let x0 = ((u0 * rw).floor() as i32 - 4).clamp(0, tw);
+    let y0 = ((v0 * rh).floor() as i32 - 4).clamp(0, th);
+    let x1 = ((u1 * rw).ceil() as i32 + 4).clamp(0, tw);
+    let y1 = ((v1 * rh).ceil() as i32 + 4).clamp(0, th);
+    let (w, h) = (x1 - x0, y1 - y0);
+    if w <= 0 || h <= 0 {
+        return None;
+    }
+    let sub_area = u64::try_from(w).unwrap_or(0) * u64::try_from(h).unwrap_or(0);
+    let full_area = u64::from(tex_size.0) * u64::from(tex_size.1);
+    (sub_area * 10 < full_area * 9).then_some([x0, y0, w, h])
+}
+
+/// Partitions `full \ inner` (`[x, y, width, height]` rectangles) into `0..=4`
+/// non-overlapping rectangles.
+pub(crate) fn complement_rects(full: [i32; 4], inner: [i32; 4]) -> ([[i32; 4]; 4], usize) {
+    let [fx, fy, fw, fh] = full;
+    let mut out = [[0; 4]; 4];
+    if fw <= 0 || fh <= 0 {
+        return (out, 0);
+    }
+    let (fx0, fy0, fx1, fy1) = (fx, fy, fx + fw, fy + fh);
+    let [ix, iy, iw, ih] = inner;
+    if iw <= 0 || ih <= 0 {
+        out[0] = full;
+        return (out, 1);
+    }
+    let cx0 = ix.clamp(fx0, fx1);
+    let cy0 = iy.clamp(fy0, fy1);
+    let cx1 = (ix + iw).clamp(cx0, fx1);
+    let cy1 = (iy + ih).clamp(cy0, fy1);
+    if cx0 >= cx1 || cy0 >= cy1 {
+        out[0] = full;
+        return (out, 1);
+    }
+    let mut n = 0usize;
+    if cy0 > fy0 {
+        out[n] = [fx0, fy0, fx1 - fx0, cy0 - fy0];
+        n += 1;
+    }
+    if fy1 > cy1 {
+        out[n] = [fx0, cy1, fx1 - fx0, fy1 - cy1];
+        n += 1;
+    }
+    if cx0 > fx0 {
+        out[n] = [fx0, cy0, cx0 - fx0, cy1 - cy0];
+        n += 1;
+    }
+    if fx1 > cx1 {
+        out[n] = [cx1, cy0, fx1 - cx1, cy1 - cy0];
+        n += 1;
+    }
+    (out, n)
+}
+
+/// Per-eye normalized UV bounds `[u0, v0, u1, v1]` of visible
+/// [`ParticleQueue::Distortion`] sprites in `batches` (`sizes` per eye;
+/// zero-area eyes return `None`), matching `ParticlePrograms::prepare_multiview`'s
+/// D3D9 pixel-centre-shifted `view · projection` check.
+pub(crate) fn distortion_uv_in_eyes(
+    batches: &[ParticleBatch],
+    eyes: &[crate::xr::EyeView; 2],
+    sizes: [(u32, u32); 2],
+) -> [Option<[f32; 4]>; 2] {
+    if !has_distortion(batches) {
+        return [None, None];
+    }
+    let drawn = drawn(batches);
+    std::array::from_fn(|i| {
+        let size = sizes[i];
+        if size.0 == 0 || size.1 == 0 {
+            return None;
+        }
+        let cam = crate::world::CameraView::from_eye(&eyes[i]);
+        let proj = crate::world::d3d9_pixel_centres(&cam.projection, size);
+        let vp = crate::world::multiply(&cam.view, &proj);
+        distortion_uv(&drawn, &vp)
     })
 }
 
@@ -218,27 +407,15 @@ pub(crate) fn distortion_shown(batches: &[&ParticleBatch], view_projection: &Mat
 /// reach either stereo eye's screen (`sizes` per eye; zero-area eyes skipped),
 /// matching `ParticlePrograms::prepare_multiview`'s D3D9 pixel-centre-shifted
 /// `view · projection` check.
+#[cfg(test)]
 pub(crate) fn distortion_visible_in_eyes(
     batches: &[ParticleBatch],
     eyes: &[crate::xr::EyeView; 2],
     sizes: [(u32, u32); 2],
 ) -> bool {
-    if !has_distortion(batches) {
-        return false;
-    }
-    let drawn = drawn(batches);
-    for (eye, size) in eyes.iter().zip(sizes) {
-        if size.0 == 0 || size.1 == 0 {
-            continue;
-        }
-        let cam = crate::world::CameraView::from_eye(eye);
-        let proj = crate::world::d3d9_pixel_centres(&cam.projection, size);
-        let vp = crate::world::multiply(&cam.view, &proj);
-        if distortion_shown(&drawn, &vp) {
-            return true;
-        }
-    }
-    false
+    distortion_uv_in_eyes(batches, eyes, sizes)
+        .iter()
+        .any(Option::is_some)
 }
 
 /// Appends the vertices of `b`'s sprites to `out`, six a sprite; the
@@ -402,10 +579,94 @@ mod tests {
         // Visible ONLY in right eye's outward frustum (`x = +2.0..+2.3` at `z = 2.0`):
         let right_only = [distort_batch(quad_sprite(2.0, 2.3, -0.2, 0.2, 2.0))];
         assert!(distortion_visible_in_eyes(&right_only, &eyes, sizes));
+        assert_eq!(
+            distortion_uv_in_eyes(&right_only, &eyes, sizes).map(|o| o.is_some()),
+            [false, true]
+        );
         assert!(!distortion_visible_in_eyes(
             &right_only,
             &eyes,
             [(64, 64), (0, 0)]
         ));
+    }
+
+    #[test]
+    fn distortion_uv_clips_near_plane_straddling_quads_and_partitions_complements() {
+        let eyes = test_stereo_eyes();
+        let cam = crate::world::CameraView::from_eye(&eyes[0]);
+        let proj = crate::world::d3d9_pixel_centres(&cam.projection, (128, 128));
+        let vp = crate::world::multiply(&cam.view, &proj);
+
+        // Quad straddling `near = 0.07` (`z = 0.02` behind near, `z = 0.50` in front):
+        let straddle = distort_batch(vec![
+            ParticleVertex {
+                position: [-0.25, 0.15, 0.02],
+                colour: 0xFFFF_FFFF,
+                uv: [0.0, 0.0],
+            },
+            ParticleVertex {
+                position: [-0.15, 0.15, 0.02],
+                colour: 0xFFFF_FFFF,
+                uv: [1.0, 0.0],
+            },
+            ParticleVertex {
+                position: [-0.25, -0.05, 0.50],
+                colour: 0xFFFF_FFFF,
+                uv: [0.0, 1.0],
+            },
+            ParticleVertex {
+                position: [-0.15, -0.05, 0.50],
+                colour: 0xFFFF_FFFF,
+                uv: [1.0, 1.0],
+            },
+        ]);
+        let uv = distortion_uv(&[&straddle], &vp).expect("near-straddling quad remains visible");
+        assert!(uv[0] >= 0.0 && uv[1] >= 0.0 && uv[2] <= 1.0 && uv[3] <= 1.0);
+        assert!(uv[0] < uv[2] && uv[1] < uv[3], "{uv:?}");
+
+        // Target scissor expands by 4px and suppresses >=90% coverage:
+        assert_eq!(
+            target_scissor_rect([0.25, 0.5, 0.5, 0.75], (200, 100), (200, 100)),
+            Some([46, 46, 58, 33])
+        );
+        assert_eq!(
+            target_scissor_rect([0.0, 0.0, 0.98, 0.98], (200, 100), (200, 100)),
+            None
+        );
+
+        // Complement strips partition `full \ inner` with exact area and no overlap:
+        let full = [10, 20, 100, 80];
+        for inner in [
+            [30, 40, 25, 30],
+            [10, 20, 100, 80],
+            [10, 20, 40, 80],
+            [0, 0, 0, 0],
+            [200, 200, 10, 10],
+        ] {
+            let (strips, n) = complement_rects(full, inner);
+            let ix0 = inner[0].clamp(10, 110);
+            let iy0 = inner[1].clamp(20, 100);
+            let ix1 = (inner[0] + inner[2].max(0)).clamp(ix0, 110);
+            let iy1 = (inner[1] + inner[3].max(0)).clamp(iy0, 100);
+            let inter_area = (ix1 - ix0) * (iy1 - iy0);
+            let strip_area: i32 = strips[..n].iter().map(|s| s[2] * s[3]).sum();
+            assert_eq!(strip_area + inter_area, 100 * 80, "inner={inner:?}");
+            for a in 0..n {
+                let [ax, ay, aw, ah] = strips[a];
+                assert!(aw > 0 && ah > 0);
+                let overlap_inner =
+                    ax < ix1 && ix0 < ax + aw && ay < iy1 && iy0 < ay + ah && inter_area > 0;
+                assert!(
+                    !overlap_inner,
+                    "strip {:?} overlaps inner {inner:?}",
+                    strips[a]
+                );
+                for b in (a + 1)..n {
+                    let [bx, by, bw, bh] = strips[b];
+                    let overlap = ax < bx + bw && bx < ax + aw && ay < by + bh && by < ay + ah;
+                    assert!(!overlap, "{:?} overlaps {:?}", strips[a], strips[b]);
+                }
+            }
+        }
     }
 }

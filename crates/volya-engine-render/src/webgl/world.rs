@@ -1762,14 +1762,29 @@ impl Renderer {
     }
 }
 
+/// Which depth pixels of an offscreen world pass must remain valid after it ends.
+#[derive(Clone, Copy)]
+pub(crate) enum DepthRetain {
+    /// Discard the entire depth attachment (`gl.invalidate_depth()`).
+    None,
+    /// Retain `rect` (`[x, y, w, h]`) inside `tex_size` for a scissored
+    /// distortion pass, discarding all depth tiles outside `rect`.
+    SubRect {
+        rect: [i32; 4],
+        tex_size: (u32, u32),
+    },
+    /// Retain the entire depth attachment.
+    Full,
+}
+
 /// Where [`Renderer::encode_world`] draws a camera view.
 pub(crate) enum WorldTarget<'a> {
     /// Internal top-down `gl::Framebuffer` of `size`, bound and cleared to
-    /// `frame.clear` + depth `1.0`, invalidating depth unless `keep_depth` holds.
+    /// `frame.clear` + depth `1.0`, invalidating depth outside `depth_retain`.
     Offscreen {
         framebuffer: &'a gl::Framebuffer,
         size: (u32, u32),
-        keep_depth: bool,
+        depth_retain: DepthRetain,
     },
     /// Already-bound external bottom-up `WebGlFramebuffer` at `viewport`
     /// (`[vx, vy, vw, vh]`, `vw > 0`, `vh > 0`), scissored to `viewport` with
@@ -1959,11 +1974,11 @@ impl Renderer {
             .world_programs
             .as_ref()
             .expect("made with the renderer");
-        let (viewport, invalidate) = match target {
+        let (viewport, depth_retain) = match target {
             WorldTarget::Offscreen {
                 framebuffer,
                 size,
-                keep_depth,
+                depth_retain,
             } => {
                 let [r, g, b] = frame.clear;
                 Self::begin_pass_named(
@@ -1974,7 +1989,7 @@ impl Renderer {
                     Some([r, g, b, 1.0]),
                     Some(1.0),
                 );
-                ([0, 0, size.0 as i32, size.1 as i32], !keep_depth)
+                ([0, 0, size.0 as i32, size.1 as i32], depth_retain)
             }
             WorldTarget::External {
                 viewport,
@@ -1987,7 +2002,7 @@ impl Renderer {
                 if clear_color.is_some() || clear_depth.is_some() {
                     gl.clear(clear_color, clear_depth);
                 }
-                (viewport, false)
+                (viewport, DepthRetain::Full)
             }
             WorldTarget::ExternalMultiview { size } => {
                 let vp = [0, 0, size.0 as i32, size.1 as i32];
@@ -1996,7 +2011,7 @@ impl Renderer {
                 gl.set_scissor(None);
                 let [r, g, b] = frame.clear;
                 gl.clear(Some([r, g, b, 1.0]), Some(1.0));
-                (vp, false)
+                (vp, DepthRetain::Full)
             }
         };
         // Section 10.3: step 1, the sky (step 3, sky.md section 10), step
@@ -2191,8 +2206,12 @@ impl Renderer {
             set_part(Part::Particles);
             prepared.draw_queue(&gl, &self.particles, ParticleQueue::Glow, multiview);
         }
-        if invalidate {
-            gl.invalidate_depth();
+        match depth_retain {
+            DepthRetain::None => gl.invalidate_depth(),
+            DepthRetain::SubRect { rect, tex_size } => {
+                gl.invalidate_depth_outside(rect, tex_size);
+            }
+            DepthRetain::Full => {}
         }
         set_part(Part::Screen);
     }

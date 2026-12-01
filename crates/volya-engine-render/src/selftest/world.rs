@@ -4888,6 +4888,90 @@ pub async fn xr_frustum_distortion_unblurred_lens_and_cached_hud_subquads(
             rgba_in_frustum != rgba_off_frustum,
             "in-frustum distortion sprite faithfully shifts scene pixels"
         );
+
+        // A small distortion sprite (under 15% of an eye: the distortion
+        // pass and the presentation split by its scissor box) matches the
+        // whole eye through postprocess_d (forced by a zero-alpha sprite
+        // over the view) within 1 LSB; a sprite only the left eye sees
+        // leaves the right eye drawn straight (4 passes, not 6).
+        let small_sprite = sprite(-0.15, 0.15, 0.15, 0.45, 1.5, 0xFFFF_FFFF);
+        let mut f_local = base_frame.clone();
+        f_local.particles = vec![batch(
+            distort_pass.clone(),
+            ParticleQueue::Distortion,
+            1.0,
+            small_sprite.clone(),
+        )];
+        r.render_xr(
+            crate::XrTarget::Framebuffer(&ext_fb, (layer_w, layer_h)),
+            &DrawList {
+                world: Some(f_local),
+                ..Default::default()
+            },
+            Color::BLACK,
+            &quad,
+            &xr_views_sbs,
+            None,
+        );
+        let rgba_local_scissored = read_external(&r, "localized scissored distortion")?;
+        let mut full_forcing = small_sprite;
+        full_forcing.extend(sprite(-2.0, 2.0, -2.0, 2.0, 1.5, 0xFF00_0000));
+        let mut f_forced_full = base_frame.clone();
+        f_forced_full.particles = vec![batch(
+            distort_pass.clone(),
+            ParticleQueue::Distortion,
+            1.0,
+            full_forcing,
+        )];
+        r.render_xr(
+            crate::XrTarget::Framebuffer(&ext_fb, (layer_w, layer_h)),
+            &DrawList {
+                world: Some(f_forced_full),
+                ..Default::default()
+            },
+            Color::BLACK,
+            &quad,
+            &xr_views_sbs,
+            None,
+        );
+        let rgba_local_full = read_external(&r, "forced full postprocess_d distortion")?;
+        let max_diff = rgba_local_scissored
+            .iter()
+            .zip(&rgba_local_full)
+            .map(|(&a, &b)| a.abs_diff(b))
+            .max()
+            .unwrap_or(0);
+        ensure!(
+            max_diff <= 1,
+            "scissor-split distortion matches full postprocess_d (max_diff={max_diff})"
+        );
+
+        let mut f_left_only = base_frame.clone();
+        f_left_only.particles = vec![batch(
+            distort_pass.clone(),
+            ParticleQueue::Distortion,
+            1.0,
+            sprite(-1.125, -1.085, -0.2, 0.2, 2.0, 0xFFFF_FFFF),
+        )];
+        r.take_frame_stats();
+        r.render_xr(
+            crate::XrTarget::Framebuffer(&ext_fb, (layer_w, layer_h)),
+            &DrawList {
+                world: Some(f_left_only),
+                ..Default::default()
+            },
+            Color::BLACK,
+            &quad,
+            &xr_views_sbs,
+            None,
+        );
+        let stats_left_only = r.take_frame_stats();
+        let _ = read_external(&r, "left-eye-only distortion stereo")?;
+        ensure_eq!(
+            stats_left_only.passes,
+            4,
+            "left-eye-only distortion: 3 offscreen passes for the left eye, 1 straight pass for the right"
+        );
         if was_mv {
             r.set_multiview_enabled(true);
         }

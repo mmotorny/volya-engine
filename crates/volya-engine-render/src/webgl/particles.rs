@@ -106,12 +106,27 @@ pub(crate) struct Prepared {
     vertices: std::ops::Range<u32>,
 }
 
+/// Scissor region of `$user$distort` when visible distortion quads cover `< 90%`
+/// of the attachment.
+#[derive(Clone, Copy)]
+pub(crate) struct DistortionScissor {
+    pub uv: [f32; 4],
+    pub rect: [i32; 4],
+    pub tex_size: (u32, u32),
+}
+
 /// The frame's particle draws.
 pub(crate) struct PreparedFrame {
     pub draws: Vec<Prepared>,
     /// Some sprite of the distortion list may reach the screen: none can
     /// when every sprite lies wholly outside one plane of the view volume.
     pub distortion_shown: bool,
+    /// Normalized UV bounds `[u0, v0, u1, v1]` of visible distortion quads
+    /// (union across both eyes for multiview).
+    pub distortion_uv: Option<[f32; 4]>,
+    /// Per-eye normalized UV bounds `[u0, v0, u1, v1]` of visible distortion
+    /// quads.
+    pub distortion_uv_eyes: [Option<[f32; 4]>; 2],
 }
 
 impl PreparedFrame {
@@ -317,8 +332,14 @@ impl ParticlePrograms {
             self.clear_last_upload();
             return None;
         }
+        let same_view =
+            std::ptr::eq(views[0], views[1]) && std::ptr::eq(projections[0], projections[1]);
         let vp0 = multiply(views[0], projections[0]);
-        let vp1 = multiply(views[1], projections[1]);
+        let vp1 = if same_view {
+            vp0
+        } else {
+            multiply(views[1], projections[1])
+        };
         gl.write_buffer(
             &self.frame,
             0,
@@ -326,7 +347,15 @@ impl ParticlePrograms {
         );
         let mut vertex_bytes = Vec::new();
         let mut draws = Vec::with_capacity(batches.len());
-        let distortion_shown = distortion_shown(&batches, &vp0) || distortion_shown(&batches, &vp1);
+        let uv0 = distortion_uv(&batches, &vp0);
+        let uv1 = if same_view {
+            uv0
+        } else {
+            distortion_uv(&batches, &vp1)
+        };
+        let distortion_uv = union_uv(uv0, uv1);
+        let distortion_shown = distortion_uv.is_some();
+        let distortion_uv_eyes = [uv0, uv1];
         for b in batches {
             let range = push_sprites(b, &mut vertex_bytes);
             let key = PipelineKey {
@@ -369,12 +398,27 @@ impl ParticlePrograms {
         Some(PreparedFrame {
             draws,
             distortion_shown,
+            distortion_uv,
+            distortion_uv_eyes,
         })
+    }
+
+    /// Scissor rectangle `[x, y, w, h]` inside `distortion`'s backing texture
+    /// when `frame`'s distortion quads cover `< 90%` of the attachment.
+    pub(crate) fn distortion_scissor(
+        frame: &PreparedFrame,
+        distortion: &Framebuffer,
+        size: (u32, u32),
+    ) -> Option<DistortionScissor> {
+        let uv = frame.distortion_uv?;
+        let tex_size = distortion.color().map_or(size, |c| c.size());
+        let rect = target_scissor_rect(uv, size, tex_size)?;
+        Some(DistortionScissor { uv, rect, tex_size })
     }
 
     /// The distortion pass (section 6.2): the distortion list drawn into
     /// the cleared `distortion` framebuffer (of `size`), back to front,
-    /// against the scene's depth.
+    /// against the scene's depth, returning `Some(uv_rect)` when scissor-clipped.
     pub(crate) fn distort(
         &self,
         gl: &Gl,
@@ -382,13 +426,26 @@ impl ParticlePrograms {
         distortion: &Framebuffer,
         size: (u32, u32),
         multiview: bool,
-    ) {
+    ) -> Option<[f32; 4]> {
         let grey = 127.0 / 255.0;
+        if let Some(sc) = Self::distortion_scissor(frame, distortion, size) {
+            Renderer::begin_pass_named(gl, "distortion", distortion, size, None, None);
+            gl.clear_rect(sc.rect, [grey; 4]);
+            gl.set_scissor(Some(sc.rect));
+            for d in sorted(frame, ParticleQueue::Distortion) {
+                frame.draw(gl, self, d, multiview);
+            }
+            gl.set_scissor(None);
+            gl.invalidate_depth();
+            gl.invalidate_color_outside(sc.rect, sc.tex_size);
+            return Some(sc.uv);
+        }
         Renderer::begin_pass_named(gl, "distortion", distortion, size, Some([grey; 4]), None);
         for d in sorted(frame, ParticleQueue::Distortion) {
             frame.draw(gl, self, d, multiview);
         }
         gl.invalidate_depth();
+        None
     }
 }
 

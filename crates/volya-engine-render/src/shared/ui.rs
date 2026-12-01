@@ -110,6 +110,11 @@ pub(crate) struct Distortion {
     pub pass: bool,
     /// The pass was drawn into the distortion target.
     pub drawn: bool,
+    /// Normalized render-region UV bounds `[u0, v0, u1, v1]` in `[0, 1]²`
+    /// (picture top-left `(0, 0)`, bottom-right `(1, 1)`) when `$user$distort`
+    /// or eye presentation is scissor-bounded (`None` when undrawn or
+    /// full-target, e.g. `MenuLens`).
+    pub uv_rect: Option<[f32; 4]>,
 }
 
 /// The vertices of `quads` and their draw batches: runs of quads sharing
