@@ -1,6 +1,47 @@
 # SPDX-FileCopyrightText: 2026 Maksym Motorny
 # SPDX-License-Identifier: BSD-3-Clause
 
+load("@bazel_skylib//rules:native_binary.bzl", "native_test")
+load("@rules_rust//rust:defs.bzl", "rust_binary", "rust_test")
+
+package(default_visibility = ["//visibility:public"])
+
+exports_files(["Cargo.toml"])
+
+# Deploys the Worker (docs/architecture/diagnostics.md): Wrangler by npx on
+# Bazel's Node.js.
+rust_binary(
+    name = "log-worker",
+    srcs = ["src/main.rs"],
+    data = [
+        "@nodejs_darwin_arm64//:node_bin",
+        "@nodejs_darwin_arm64//:npm_files",
+        "@nodejs_darwin_arm64//:npx_bin",
+    ],
+    env = {
+        "VOLYA_NODE": "$(rootpath @nodejs_darwin_arm64//:node_bin)",
+        "VOLYA_NPX": "$(rootpath @nodejs_darwin_arm64//:npx_bin)",
+    },
+    deps = ["//tools/common:volya-engine-common"],
+)
+
+rust_test(
+    name = "log-worker-unit",
+    crate = ":log-worker",
+)
+
+# The Worker's tests (node:test), on Bazel's Node.js.
+native_test(
+    name = "worker_test",
+    src = "@nodejs_darwin_arm64//:node_bin",
+    size = "small",
+    args = ["$(rootpath worker_test.mjs)"],
+    data = [
+        "worker.js",
+        "worker_test.mjs",
+    ],
+)
+
 # This package's files, for the checks that read the tree (//:all_files).
 filegroup(
     name = "all_files",

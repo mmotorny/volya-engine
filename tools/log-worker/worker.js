@@ -1,20 +1,80 @@
 // SPDX-FileCopyrightText: 2026 Maksym Motorny
 // SPDX-License-Identifier: BSD-3-Clause
 
-const MAX_ENVELOPE_BYTES = 2 * 1024 * 1024; // 2 MiB
+// Real envelopes stay under 63 KiB (Fetch's 64 KiB keepalive quota,
+// docs/architecture/diagnostics.md); anything larger isn't the app's.
+export const MAX_ENVELOPE_BYTES = 64 * 1024;
 const LOG_TTL_SECONDS = 7 * 24 * 60 * 60; // 7 days
 const MAX_LIST_KEYS = 1000;
 
-const RATE_WINDOW_MS = 60 * 1000;
-const RATE_MAX_POSTS = 10;
-const MAX_RATE_BUCKETS = 4096;
+export const RATE_WINDOW_MS = 60 * 1000;
+export const RATE_MAX_POSTS = 10;
 
-// Per-isolate sliding-window timestamps keyed only in memory by client IP.
-// Client IPs and headers are never persisted to KV or written to console.
-const rateBuckets = new Map();
+// The upload rate limit: one Durable Object per client IP (`idFromName`), so
+// it holds across Cloudflare's edge, where the Workers rate-limiting binding
+// counts per location and only approximately (documented). The window's
+// timestamps live only in the object's memory, never in its storage, KV or
+// the console; an object is evicted only after 70-140 s without requests
+// (documented), longer than the window, so eviction drops no live timestamp.
+export class UploadRateLimiter {
+    constructor() {
+        this.timestamps = [];
+    }
 
-export function resetRateLimitsForTest() {
-    rateBuckets.clear();
+    // 204 when the upload is allowed (and counted), 429 when over the limit.
+    async fetch() {
+        const nowMs = Date.now();
+        const cutoff = nowMs - RATE_WINDOW_MS;
+        this.timestamps = this.timestamps.filter((t) => t > cutoff);
+        if (this.timestamps.length >= RATE_MAX_POSTS) {
+            return new Response(null, { status: 429 });
+        }
+        this.timestamps.push(nowMs);
+        return new Response(null, { status: 204 });
+    }
+}
+
+// Whether this client may upload now; throws when the limiter can't answer.
+async function allowUpload(env, ipKey) {
+    const namespace = env.UPLOAD_RATE_LIMITER;
+    const stub = namespace.get(namespace.idFromName(ipKey));
+    const response = await stub.fetch("https://upload-rate-limiter/allow", { method: "POST" });
+    if (response.status === 204) {
+        return true;
+    }
+    if (response.status === 429) {
+        return false;
+    }
+    throw new Error(`rate limiter answered ${response.status}`);
+}
+
+// The body, or null once it exceeds `maxBytes` (read no further).
+async function readCapped(request, maxBytes) {
+    if (request.body === null) {
+        return new Uint8Array(0);
+    }
+    const reader = request.body.getReader();
+    const chunks = [];
+    let total = 0;
+    for (;;) {
+        const { done, value } = await reader.read();
+        if (done) {
+            break;
+        }
+        total += value.byteLength;
+        if (total > maxBytes) {
+            await reader.cancel();
+            return null;
+        }
+        chunks.push(value);
+    }
+    const bytes = new Uint8Array(total);
+    let offset = 0;
+    for (const chunk of chunks) {
+        bytes.set(chunk, offset);
+        offset += chunk.byteLength;
+    }
+    return bytes;
 }
 
 function isAllowedOrigin(origin) {
@@ -61,36 +121,6 @@ function jsonResponse(body, status, extraHeaders = {}) {
     });
 }
 
-function allowRateLimit(ipKey, nowMs = Date.now()) {
-    const cutoff = nowMs - RATE_WINDOW_MS;
-    if (rateBuckets.size >= MAX_RATE_BUCKETS && !rateBuckets.has(ipKey)) {
-        for (const [key, timestamps] of rateBuckets) {
-            const active = timestamps.filter((t) => t > cutoff);
-            if (active.length === 0) {
-                rateBuckets.delete(key);
-            } else {
-                rateBuckets.set(key, active);
-            }
-        }
-        if (rateBuckets.size >= MAX_RATE_BUCKETS) {
-            const oldestKey = rateBuckets.keys().next().value;
-            if (oldestKey !== undefined) {
-                rateBuckets.delete(oldestKey);
-            }
-        }
-    }
-
-    const previous = rateBuckets.get(ipKey) ?? [];
-    const active = previous.filter((t) => t > cutoff);
-    if (active.length >= RATE_MAX_POSTS) {
-        rateBuckets.set(ipKey, active);
-        return false;
-    }
-    active.push(nowMs);
-    rateBuckets.set(ipKey, active);
-    return true;
-}
-
 async function verifyAdminToken(request, env) {
     const expected = env?.ADMIN_TOKEN;
     if (typeof expected !== "string" || expected.length === 0) {
@@ -125,15 +155,6 @@ async function handlePostLogs(request, env) {
     }
     const cors = corsHeaders(origin);
 
-    const ipKey = request.headers.get("CF-Connecting-IP") ?? "unknown";
-    if (!allowRateLimit(ipKey)) {
-        return jsonResponse(
-            { error: "rate limit exceeded" },
-            429,
-            { ...cors, "Retry-After": "60" },
-        );
-    }
-
     const contentLengthHeader = request.headers.get("Content-Length");
     if (contentLengthHeader !== null && /^\d+$/.test(contentLengthHeader.trim())) {
         const declaredLength = Number(contentLengthHeader.trim());
@@ -142,13 +163,30 @@ async function handlePostLogs(request, env) {
         }
     }
 
-    const buffer = await request.arrayBuffer();
-    const bytes = new Uint8Array(buffer);
+    const ipKey = request.headers.get("CF-Connecting-IP") ?? "unknown";
+    let allowed;
+    try {
+        allowed = await allowUpload(env, ipKey);
+    } catch {
+        // The free plan's daily Durable Object quota spent, or the object
+        // failed: refuse rather than relay without a limit (the page keeps
+        // the envelope and retries).
+        return jsonResponse({ error: "unavailable" }, 503, { ...cors, "Retry-After": "60" });
+    }
+    if (!allowed) {
+        return jsonResponse(
+            { error: "rate limit exceeded" },
+            429,
+            { ...cors, "Retry-After": "60" },
+        );
+    }
+
+    const bytes = await readCapped(request, MAX_ENVELOPE_BYTES);
+    if (bytes === null) {
+        return jsonResponse({ error: "payload too large" }, 413, cors);
+    }
     if (bytes.length === 0) {
         return jsonResponse({ error: "empty payload" }, 400, cors);
-    }
-    if (bytes.length > MAX_ENVELOPE_BYTES) {
-        return jsonResponse({ error: "payload too large" }, 413, cors);
     }
 
     const key = `logs:${Date.now()}:${crypto.randomUUID().slice(0, 8)}`;

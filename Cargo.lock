@@ -1367,6 +1367,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "volya-engine-log-worker"
+version = "0.1.0"
+dependencies = [
+ "volya-engine-common",
+]
+
+[[package]]
 name = "volya-engine-logs"
 version = "0.1.0"
 dependencies = [

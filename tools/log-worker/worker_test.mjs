@@ -4,14 +4,43 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import worker, { resetRateLimitsForTest } from "./worker.js";
+import worker, {
+    MAX_ENVELOPE_BYTES,
+    RATE_MAX_POSTS,
+    RATE_WINDOW_MS,
+    UploadRateLimiter,
+} from "./worker.js";
 
 const HKDF_INFO = new TextEncoder().encode("volya-engine-log-v1");
 
-function createMockEnv(adminToken = "a".repeat(64)) {
+// A Durable Object namespace as Cloudflare's runtime presents it: one object
+// per name, shared by every isolate and location that asks for it.
+function createMockDurableObjectNamespace(objectClass) {
+    const objects = new Map();
+    const namespace = {
+        objects,
+        idFromName(name) {
+            return { name };
+        },
+        get(id) {
+            return {
+                async fetch(input, init) {
+                    if (!objects.has(id.name)) {
+                        objects.set(id.name, new objectClass({}, {}));
+                    }
+                    return objects.get(id.name).fetch(new Request(input, init));
+                },
+            };
+        },
+    };
+    return namespace;
+}
+
+function createMockEnv(adminToken = "a".repeat(64), limiter = undefined) {
     const store = new Map();
     return {
         ADMIN_TOKEN: adminToken,
+        UPLOAD_RATE_LIMITER: limiter ?? createMockDurableObjectNamespace(UploadRateLimiter),
         store,
         LOGS: {
             async put(key, value, options = {}) {
@@ -201,8 +230,7 @@ test("CORS preflight echoes allowed origins and rejects lookalikes", async () =>
     }
 });
 
-test("POST /v1/logs acts as a format-agnostic opaque relay enforcing only non-empty and <= 2 MiB limits", async () => {
-    resetRateLimitsForTest();
+test("POST /v1/logs acts as a format-agnostic opaque relay enforcing only non-empty and <= 64 KiB limits", async () => {
     const env = createMockEnv();
     const recipientPub = await generateRecipientPubRaw();
     const validEnvelope = await sealWebCrypto(
@@ -225,14 +253,14 @@ test("POST /v1/logs acts as a format-agnostic opaque relay enforcing only non-em
     assert.equal(emptyRes.status, 400);
     assert.equal(emptyRes.headers.get("Access-Control-Allow-Origin"), "https://mmotorny.github.io");
 
-    // Content-Length > 2 MiB rejected immediately with 413
+    // Content-Length > 64 KiB rejected immediately with 413
     const declaredHuge = await worker.fetch(
         new Request("https://volya-engine.example/v1/logs", {
             method: "POST",
             headers: {
                 Origin: "https://mmotorny.github.io",
                 "CF-Connecting-IP": "198.51.100.1",
-                "Content-Length": String(2 * 1024 * 1024 + 1),
+                "Content-Length": String(MAX_ENVELOPE_BYTES + 1),
             },
             body: validEnvelope,
         }),
@@ -240,8 +268,8 @@ test("POST /v1/logs acts as a format-agnostic opaque relay enforcing only non-em
     );
     assert.equal(declaredHuge.status, 413);
 
-    // Actual body > 2 MiB rejected with 413
-    const hugeBody = new Uint8Array(2 * 1024 * 1024 + 1);
+    // Actual body > 64 KiB rejected with 413
+    const hugeBody = new Uint8Array(MAX_ENVELOPE_BYTES + 1);
     hugeBody.set(validEnvelope, 0);
     const actualHuge = await worker.fetch(
         new Request("https://volya-engine.example/v1/logs", {
@@ -256,6 +284,26 @@ test("POST /v1/logs acts as a format-agnostic opaque relay enforcing only non-em
     );
     assert.equal(actualHuge.status, 413);
     assert.equal(env.store.size, 0);
+
+    // Exactly 64 KiB, streamed without Content-Length, is accepted
+    assert.equal(MAX_ENVELOPE_BYTES, 64 * 1024);
+    const atCap = new Uint8Array(MAX_ENVELOPE_BYTES).fill(0x5a);
+    const atCapRes = await worker.fetch(
+        new Request("https://volya-engine.example/v1/logs", {
+            method: "POST",
+            headers: {
+                Origin: "https://mmotorny.github.io",
+                "CF-Connecting-IP": "198.51.100.1",
+            },
+            body: new Blob([atCap.subarray(0, 1000), atCap.subarray(1000)]).stream(),
+            duplex: "half",
+        }),
+        env,
+    );
+    assert.equal(atCapRes.status, 201);
+    const atCapKey = (await atCapRes.json()).key;
+    assert.deepEqual(env.store.get(atCapKey)?.bytes, atCap);
+    env.store.delete(atCapKey);
 
     // Arbitrary small opaque binary payload (without any magic header or fixed curve-point offset) succeeds!
     const opaqueBlob = new Uint8Array([0xff]);
@@ -298,7 +346,6 @@ test("POST /v1/logs acts as a format-agnostic opaque relay enforcing only non-em
 });
 
 test("POST /v1/logs enforces per-IP sliding-window rate limit", async () => {
-    resetRateLimitsForTest();
     const env = createMockEnv();
     const recipientPub = await generateRecipientPubRaw();
     const validEnvelope = await sealWebCrypto(recipientPub, new Uint8Array([1, 2, 3, 4]));
@@ -345,8 +392,63 @@ test("POST /v1/logs enforces per-IP sliding-window rate limit", async () => {
     assert.equal(otherIp.status, 201);
 });
 
+function postFrom(ip, body) {
+    return new Request("https://volya-engine.example/v1/logs", {
+        method: "POST",
+        headers: { Origin: "https://mmotorny.github.io", "CF-Connecting-IP": ip },
+        body,
+    });
+}
+
+test("the rate limit holds across locations and slides with the window", async () => {
+    // Two locations' isolates: separate envs, one Durable Object namespace.
+    const limiter = createMockDurableObjectNamespace(UploadRateLimiter);
+    const here = createMockEnv(undefined, limiter);
+    const there = createMockEnv(undefined, limiter);
+    const body = new Uint8Array([1, 2, 3]);
+    const realNow = Date.now;
+    let now = 1_800_000_000_000;
+    Date.now = () => now;
+    try {
+        for (let i = 0; i < RATE_MAX_POSTS; i += 1) {
+            const env = i % 2 === 0 ? here : there;
+            assert.equal((await worker.fetch(postFrom("203.0.113.20", body), env)).status, 201);
+            now += 1000;
+        }
+        assert.equal((await worker.fetch(postFrom("203.0.113.20", body), here)).status, 429);
+        assert.equal((await worker.fetch(postFrom("203.0.113.20", body), there)).status, 429);
+
+        // The first post leaves the window: one more is allowed, then none.
+        now = 1_800_000_000_000 + RATE_WINDOW_MS + 1;
+        assert.equal((await worker.fetch(postFrom("203.0.113.20", body), there)).status, 201);
+        assert.equal((await worker.fetch(postFrom("203.0.113.20", body), here)).status, 429);
+    } finally {
+        Date.now = realNow;
+    }
+    assert.equal(limiter.objects.size, 1);
+});
+
+test("POST /v1/logs refuses with 503 when the rate limiter fails", async () => {
+    const failing = {
+        idFromName(name) {
+            return { name };
+        },
+        get() {
+            return {
+                async fetch() {
+                    throw new Error("Durable Object quota exceeded");
+                },
+            };
+        },
+    };
+    const env = createMockEnv(undefined, failing);
+    const res = await worker.fetch(postFrom("203.0.113.30", new Uint8Array([1])), env);
+    assert.equal(res.status, 503);
+    assert.equal(res.headers.get("Access-Control-Allow-Origin"), "https://mmotorny.github.io");
+    assert.equal(env.store.size, 0);
+});
+
 test("Admin list, get, delete, auth, and 404 routes", async () => {
-    resetRateLimitsForTest();
     const token = "0123456789abcdef".repeat(4);
     const env = createMockEnv(token);
     const recipientPub = await generateRecipientPubRaw();
