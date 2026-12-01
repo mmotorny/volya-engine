@@ -30,8 +30,7 @@
  * system libraries for it (docs/behavior/capture-recipe.md, rule 2; with a
  * client importing kernel32, runs under DynamoRIO ended with 0x502 and the
  * detach with 0xc0000005, measured on the PC). The build checks that its
- * import table names only ntdll and DynamoRIO (tools/xtask's
- * wincapture.rs). */
+ * import table names only ntdll and DynamoRIO (src/lib.rs). */
 
 #define WINDOWS
 #define X86_32

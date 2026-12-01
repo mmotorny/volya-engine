@@ -4,8 +4,7 @@
 //! HUD touch-controls art loader, procedural glyph rasterizer, atlas builder,
 //! and [`TouchOverlayDraw`] -> [`CanvasOverlay`] converter (`#1327`).
 //!
-//! Preserves the exact visual craft of `touch-art.js`, `touch-controls.js`,
-//! and `style.css`:
+//! The art:
 //! - Game UI textures decoded through [`crate::ui_image`] (`ui\ui_hud_frame_back`
 //!   gunmetal disc tiling, posture silhouettes `ui_hud_soldier_crouch`/`_creep`/
 //!   `_sprint`, segmented sprint ring `ui_hud_grenadetarget_d`, map spot ring
@@ -34,14 +33,14 @@ use crate::touch_controls::{
 use crate::ui_image::{self, Source};
 use volya_engine_formats::pe::Rgba;
 
-/// CSS pixels per texel of the tiled gunmetal backing (`touch-art.js`).
+/// CSS pixels per texel of the tiled gunmetal backing.
 pub const BUTTON_TEXEL_CSS: f32 = 0.75;
-/// CSS pixels per texel of the stick knob's tiled gunmetal (`touch-controls.js`).
+/// CSS pixels per texel of the stick knob's tiled gunmetal.
 pub const KNOB_TEXEL_CSS: f32 = 0.6;
-/// HUD rim stroke width in CSS pixels (`style.css`: `--hud-rim: 1.5px`).
+/// HUD rim stroke width in CSS pixels.
 pub const RIM_WIDTH_CSS: f32 = 1.5;
 
-/// Approximate palette when no game data is loaded (`touch-art.js`).
+/// Approximate palette when no game data is loaded.
 pub const APPROXIMATE_TEAL: [u8; 3] = [36, 178, 162];
 pub const APPROXIMATE_GREY: [u8; 3] = [178, 178, 178];
 
@@ -360,7 +359,7 @@ pub(crate) fn build_approximate_art_cpu() -> BuiltArt {
     }
 }
 
-/// Trims transparent margins whose alpha is `<= threshold` (`touch-art.js`).
+/// Trims transparent margins whose alpha is `<= threshold`.
 pub(crate) fn trim_rgba(image: &Rgba, threshold: u8) -> Rgba {
     let (w, h) = (image.width, image.height);
     let mut x0 = w;
@@ -696,7 +695,7 @@ enum VectorGlyph {
     Jump,
 }
 
-/// Rasterizes the vector glyphs of `touch-art.js:378-528` at `96 × 96` with
+/// Rasterizes a vector glyph, drawn in a `24 × 24` box, at `96 × 96` with
 /// 4×4 supersampling.
 fn rasterize_vector_glyph(glyph: VectorGlyph) -> Rgba {
     const JUMP_POLY: [[f32; 2]; 7] = [
@@ -750,7 +749,7 @@ fn rasterize_vector_glyph(glyph: VectorGlyph) -> Rgba {
     })
 }
 
-/// Sprint ahead double chevron (`touch-controls.js:113`: `M7 13l5-5 5 5`,
+/// Sprint ahead double chevron (`M7 13l5-5 5 5`,
 /// `M7 19l5-5 5 5` in `24 × 24`, stroke width `1.5`, round caps & joins).
 fn rasterize_sprint_hint() -> Rgba {
     const TOP: [[f32; 2]; 3] = [[7.0, 13.0], [12.0, 8.0], [17.0, 13.0]];
@@ -766,7 +765,7 @@ fn rasterize_sprint_hint() -> Rgba {
     })
 }
 
-/// Left edge chevron (`touch-controls.js:110`: `M11 42 4 50l7 8` inside
+/// Left edge chevron (`M11 42 4 50l7 8` inside
 /// `[0..16, 38..62]` of the `100 × 100` button frame, stroke width `2.5`).
 fn rasterize_edge_chevron() -> Rgba {
     const CHEVRON: [[f32; 2]; 3] = [[11.0, 4.0], [4.0, 12.0], [11.0, 20.0]];
@@ -784,7 +783,7 @@ fn rasterize_edge_chevron() -> Rgba {
 }
 
 // ---------------------------------------------------------------------------
-// Approximate Stand-in Art (`touch-art.js:150-311`)
+// Approximate Stand-in Art
 // ---------------------------------------------------------------------------
 
 fn approximate_frame() -> Rgba {
@@ -950,7 +949,7 @@ fn approximate_pda_icon() -> Rgba {
 }
 
 // ---------------------------------------------------------------------------
-// Crisp Geometric Sans-Serif Vector Labels (`style.css`: `600 14px/1`)
+// Crisp Geometric Sans-Serif Vector Labels (600 weight, 14 px)
 // ---------------------------------------------------------------------------
 
 fn dist_ellipse_arc(

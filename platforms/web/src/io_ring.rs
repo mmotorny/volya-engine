@@ -30,7 +30,7 @@
 //!   `OP_APPEND`, `OP_READ_WRITABLE`, `OP_CLOSE_SAVES`) execute on
 //!   already-open file descriptors or JS memory in `io-worker.js` with zero
 //!   RunLoop IPC.
-//! - Diagnostic-log [`IoDiagStore`] keeps its 4 segments in wasm memory
+//! - Diagnostic-log [`IoDiagStore`] keeps its 6 segments in wasm memory
 //!   ([`MemoryStore`]) and streams append/wrap deltas via fire-and-forget
 //!   `postMessage` (`diag_batch`) to the pre-sized 256 KiB handles in
 //!   `io-worker.js`, using a trailing `0x00` sentinel byte so steady-state
@@ -967,7 +967,7 @@ impl<T: Transport> SaveFiles for SaveReader<T> {
     }
 }
 
-/// Write-behind [`SegmentStore`] keeping the 4 diagnostic segments in wasm
+/// Write-behind [`SegmentStore`] keeping the 6 diagnostic segments in wasm
 /// memory ([`MemoryStore`]) and streaming append/wrap deltas asynchronously via
 /// `postMessage` to pre-sized 256 KiB handles in `io-worker.js`.
 ///

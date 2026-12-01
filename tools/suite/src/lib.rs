@@ -33,7 +33,7 @@ const SUITES: &[&str] = &[
     "platform",
     "import",
     "audio",
-    // Measurements (`measure.rs`), not test targets.
+    // Measurements (`tools/measure`), not test targets.
     "audio-load",
     "io-ring",
     "frame-cost",
@@ -177,7 +177,7 @@ fn references_root(path: &Path, suite: &str) -> Option<PathBuf> {
 
 /// Runs `suite` on `target` on the sites `site` and `next` with the
 /// suites in `tests` (a test's runfiles, or the workspace's for a
-/// measurement, `measure.rs`), a suite of [`REFERENCE_SUITES`] with
+/// measurement, `tools/measure`), a suite of [`REFERENCE_SUITES`] with
 /// `references` (see [`references_root`]).
 pub fn run_on(
     target: &str,
