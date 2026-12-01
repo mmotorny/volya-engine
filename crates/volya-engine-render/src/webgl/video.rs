@@ -61,6 +61,23 @@ impl VideoTexture {
     }
 }
 
+/// Tightly packed top-to-bottom rows of `plane`: borrowed directly when
+/// `stride == width`, packed into `scratch` when `stride > width`.
+fn packed_plane<'a>(plane: &Plane<'a>, scratch: &'a mut Vec<u8>) -> &'a [u8] {
+    let total = plane.width * plane.height;
+    if plane.stride == plane.width {
+        &plane.data[..total]
+    } else {
+        assert!(plane.stride > plane.width, "plane stride < width");
+        scratch.clear();
+        scratch.reserve(total);
+        for row in plane.data.chunks(plane.stride).take(plane.height) {
+            scratch.extend_from_slice(&row[..plane.width]);
+        }
+        scratch
+    }
+}
+
 /// The initial content of a video texture: zero in every channel
 /// (title-menu-video-edge.md 2.3).
 const OUTSIDE: [f32; 4] = [0.0; 4];
@@ -125,12 +142,8 @@ impl Renderer {
         let planes = video.planes.as_ref().expect("planes allocated");
         for (texture, plane) in planes.iter().zip(&frame_planes) {
             let (w, h) = size(plane);
-            video.rows.clear();
-            for row in plane.data.chunks(plane.stride).take(h as usize) {
-                video.rows.extend_from_slice(&row[..w as usize]);
-            }
-            self.gl
-                .write_texture(texture, 0, 0, 0, 0, w, h, &mut video.rows);
+            let pixels = packed_plane(plane, &mut video.rows);
+            self.gl.write_pixels(texture, 0, 0, 0, 0, w, h, pixels);
         }
         crate::stats::pass();
         let gl = &self.gl;
@@ -149,5 +162,55 @@ impl Renderer {
         crate::stats::draw();
         gl.draw_arrays(C::TRIANGLES, 0, 3, 1);
         crate::stats::submit();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tight_plane_uploads_without_copying_into_scratch() {
+        let data = [1, 2, 3, 4, 5, 6];
+        let plane = Plane {
+            width: 3,
+            height: 2,
+            stride: 3,
+            data: &data,
+        };
+        let mut scratch = Vec::new();
+        let packed = packed_plane(&plane, &mut scratch);
+        assert_eq!(packed, &data);
+        assert_eq!(packed.as_ptr(), data.as_ptr());
+        assert_eq!(scratch.capacity(), 0);
+    }
+
+    #[test]
+    fn padded_plane_packs_rows_and_reuses_scratch_capacity() {
+        let data = [10, 11, 12, 99, 20, 21, 22, 99];
+        let plane = Plane {
+            width: 3,
+            height: 2,
+            stride: 4,
+            data: &data,
+        };
+        let mut scratch = Vec::new();
+        assert_eq!(
+            packed_plane(&plane, &mut scratch),
+            &[10, 11, 12, 20, 21, 22]
+        );
+        let ptr = scratch.as_ptr();
+        let cap = scratch.capacity();
+        let next = [30, 31, 32, 88, 40, 41, 42, 88];
+        let plane2 = Plane {
+            data: &next,
+            ..plane
+        };
+        assert_eq!(
+            packed_plane(&plane2, &mut scratch),
+            &[30, 31, 32, 40, 41, 42]
+        );
+        assert_eq!(scratch.as_ptr(), ptr);
+        assert_eq!(scratch.capacity(), cap);
     }
 }

@@ -492,6 +492,45 @@ impl Gl {
         height: u32,
         data: &mut [u8],
     ) {
+        if !texture.0.format.compressed() {
+            self.write_pixels(texture, level, face, x, y, width, height, data);
+            return;
+        }
+        self.bind_upload(texture);
+        let target = if texture.0.target == C::TEXTURE_CUBE_MAP {
+            C::TEXTURE_CUBE_MAP_POSITIVE_X + face
+        } else {
+            C::TEXTURE_2D
+        };
+        let f = texture.0.format;
+        self.count(Call::Upload);
+        self.gl.compressed_tex_sub_image_2d_with_u8_array(
+            target,
+            level as i32,
+            x as i32,
+            y as i32,
+            width as i32,
+            height as i32,
+            f.internal(),
+            data,
+        );
+    }
+
+    /// Writes a region of one level (of one face, 0 – 5, of a cube map) of an
+    /// uncompressed texture: rows top to bottom, tightly packed.
+    #[allow(clippy::too_many_arguments)]
+    pub fn write_pixels(
+        &self,
+        texture: &Texture,
+        level: u32,
+        face: u32,
+        x: u32,
+        y: u32,
+        width: u32,
+        height: u32,
+        data: &[u8],
+    ) {
+        debug_assert!(!texture.0.format.compressed(), "compressed texture");
         self.bind_upload(texture);
         let target = if texture.0.target == C::TEXTURE_CUBE_MAP {
             C::TEXTURE_CUBE_MAP_POSITIVE_X + face
@@ -507,21 +546,9 @@ impl Gl {
             height as i32,
             level as i32,
         );
-        let result = if f.compressed() {
-            self.gl.compressed_tex_sub_image_2d_with_u8_array(
-                target,
-                level,
-                x,
-                y,
-                w,
-                h,
-                f.internal(),
-                data,
-            );
-            Ok(())
-        } else if f == TexFormat::Rgba32Float {
+        let result = if f == TexFormat::Rgba32Float {
             // FLOAT data must be a Float32Array (WebGL 2 specification).
-            let bytes = js_sys::Uint8Array::from(&data[..]);
+            let bytes = js_sys::Uint8Array::from(data);
             let floats = js_sys::Float32Array::new_with_byte_offset_and_length(
                 &bytes.buffer(),
                 0,

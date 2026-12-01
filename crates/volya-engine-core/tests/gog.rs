@@ -12,7 +12,9 @@ use std::time::Instant;
 
 use md5::{Digest, Md5};
 use volya_engine_core::vfs::db::DbVfs;
+use volya_engine_core::vfs::read_ahead::{READ_AHEAD, ReadAhead};
 use volya_engine_core::vfs::{EntryKind, StdVfs, Vfs, read};
+use volya_engine_formats::video::TheoraVideo;
 
 fn md5_hex(data: &[u8]) -> String {
     Md5::digest(data)
@@ -100,4 +102,30 @@ fn combines_russian_archives() {
         .open("gamedata/textures/map/map_mp_military_2.dds")
         .unwrap();
     assert_eq!(map.size(), 5_592_560);
+
+    for path in [
+        "gamedata/textures/ui/ui_mm_main_back_crop.ogm",
+        "gamedata/textures/ui/ui_mm_fire.ogm",
+    ] {
+        let source = ReadAhead::open(&vfs, path).unwrap();
+        assert!(source.size() > READ_AHEAD as u64, "{path}");
+        assert_eq!(source.held(), READ_AHEAD, "{path}");
+        let mut video = TheoraVideo::open(source.clone()).unwrap();
+        for pass in 0..2 {
+            if pass > 0 {
+                video.rewind().unwrap();
+            }
+            let mut frames = 0u64;
+            loop {
+                source.top_up(&vfs).unwrap();
+                assert!(source.held() <= READ_AHEAD, "{path} pass {pass}");
+                let Some(frame) = video.next_frame().unwrap() else {
+                    break;
+                };
+                assert_eq!(frame.number, frames);
+                frames += 1;
+            }
+            assert!(frames > 0, "{path}");
+        }
+    }
 }

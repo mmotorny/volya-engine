@@ -641,7 +641,7 @@ impl Renderer {
     pub fn create_rgba_texture(&self, width: u32, height: u32, rgba: &[u8]) -> Texture {
         let texture = self.gl.texture(TexFormat::Rgba8, width, height, 1, false);
         self.gl
-            .write_texture(&texture, 0, 0, 0, 0, width, height, &mut rgba.to_vec());
+            .write_pixels(&texture, 0, 0, 0, 0, width, height, rgba);
         Texture {
             texture,
             ycbcr: false,

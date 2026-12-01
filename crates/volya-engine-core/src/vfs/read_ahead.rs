@@ -13,8 +13,11 @@ use std::rc::Rc;
 
 use super::Vfs;
 
-/// Bytes kept ahead of the read position after a top-up.
-pub const READ_AHEAD: usize = 1 << 20;
+/// Bytes kept ahead of the read position after a top-up: matches the web
+/// `IoRing`'s 256 KiB transfer window, while its 128 KiB refill threshold
+/// stays comfortably above the largest single-frame read across every `.ogm`
+/// in the game (103 KiB in `final_peace.ogm`).
+pub const READ_AHEAD: usize = 256 << 10;
 
 #[derive(Debug)]
 struct Window {
@@ -33,16 +36,20 @@ pub struct ReadAhead(Rc<RefCell<Window>>);
 impl ReadAhead {
     /// Opens the file at `path` of `vfs`, filling the first window.
     pub fn open(vfs: &dyn Vfs, path: &str) -> io::Result<Self> {
-        let size = vfs.open(path)?.size();
-        let this = Self(Rc::new(RefCell::new(Window {
+        let mut file = vfs.open(path)?;
+        let size = file.size();
+        let initial = (READ_AHEAD as u64).min(size) as usize;
+        let mut data = vec![0; initial];
+        if initial > 0 {
+            file.read_exact(&mut data)?;
+        }
+        Ok(Self(Rc::new(RefCell::new(Window {
             path: path.to_owned(),
             size,
             start: 0,
-            data: Vec::new(),
+            data,
             pos: 0,
-        })));
-        this.top_up(vfs)?;
-        Ok(this)
+        }))))
     }
 
     /// The file's size in bytes.
@@ -62,7 +69,8 @@ impl ReadAhead {
         let mut w = self.0.borrow_mut();
         let held_end = w.start + w.data.len() as u64;
         if w.pos < w.start || w.pos > held_end {
-            // Moved outside the window (a rewind): start afresh there.
+            // Moved outside the window (a rewind): start afresh there,
+            // reusing `w.data`'s capacity.
             w.start = w.pos;
             w.data.clear();
         }
@@ -76,10 +84,15 @@ impl ReadAhead {
         w.data.drain(..consumed);
         w.start = w.pos;
         let mut file = vfs.open(&w.path)?;
-        file.seek(SeekFrom::Start(held_end))?;
+        if held_end > 0 {
+            file.seek(SeekFrom::Start(held_end))?;
+        }
         let len = w.data.len();
         w.data.resize(len + (want_end - held_end) as usize, 0);
-        file.read_exact(&mut w.data[len..])?;
+        if let Err(e) = file.read_exact(&mut w.data[len..]) {
+            w.data.truncate(len);
+            return Err(e);
+        }
         Ok(())
     }
 }
@@ -166,12 +179,17 @@ mod tests {
     fn reads_the_whole_file_holding_a_bounded_window() {
         let vfs = one(3 * READ_AHEAD + 123);
         let mut r = ReadAhead::open(&vfs, "f").unwrap();
+        let initial_ptr = r.0.borrow().data.as_ptr();
+        let initial_cap = r.0.borrow().data.capacity();
+        assert_eq!(initial_cap, READ_AHEAD);
         let mut reader = r.clone();
         let mut all = Vec::new();
         let mut buf = vec![0; 70_000];
         loop {
             r.top_up(&vfs).unwrap();
             assert!(r.held() <= READ_AHEAD, "{}", r.held());
+            assert_eq!(r.0.borrow().data.as_ptr(), initial_ptr);
+            assert_eq!(r.0.borrow().data.capacity(), initial_cap);
             let n = reader.read(&mut buf).unwrap();
             if n == 0 {
                 break;
@@ -181,9 +199,30 @@ mod tests {
         assert_eq!(all, vfs.0);
         // A few top-ups, not one read per call.
         assert!(vfs.1.get() < 10, "{} opens", vfs.1.get());
-        // Rewinding refills from the start.
+        // Rewinding refills from the start while reusing `w.data` capacity.
         r.seek(SeekFrom::Start(0)).unwrap();
         r.top_up(&vfs).unwrap();
+        assert_eq!(r.held(), READ_AHEAD);
+        assert_eq!(r.0.borrow().data.as_ptr(), initial_ptr);
+        assert_eq!(r.0.borrow().data.capacity(), initial_cap);
+        let mut head = [0; 4];
+        r.read_exact(&mut head).unwrap();
+        assert_eq!(head, [0, 1, 2, 3]);
+    }
+
+    #[test]
+    fn small_file_rewinds_within_initial_window_without_reopening() {
+        let vfs = one(READ_AHEAD - 100);
+        let mut r = ReadAhead::open(&vfs, "small").unwrap();
+        assert_eq!(vfs.1.get(), 1);
+        let mut all = Vec::new();
+        r.read_to_end(&mut all).unwrap();
+        assert_eq!(all, vfs.0);
+
+        r.seek(SeekFrom::Start(0)).unwrap();
+        r.top_up(&vfs).unwrap();
+        assert_eq!(vfs.1.get(), 1);
+        assert_eq!(r.held(), vfs.0.len());
         let mut head = [0; 4];
         r.read_exact(&mut head).unwrap();
         assert_eq!(head, [0, 1, 2, 3]);

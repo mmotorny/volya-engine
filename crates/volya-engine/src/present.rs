@@ -38,7 +38,7 @@ use volya_engine_formats::dds::Dds;
 use volya_engine_formats::level::{GEOMETRY_LOD, IDENTITY};
 use volya_engine_formats::pe::Rgba;
 use volya_engine_formats::ui::{UI_HEIGHT, UI_WIDTH};
-use volya_engine_formats::video::TheoraVideo;
+use volya_engine_formats::video::{Frame, TheoraVideo};
 
 /// `r1_lmodel_lerp` before set: the shipped `user.ltx`'s and the console's
 /// default (model-shading.md 7).
@@ -47,12 +47,12 @@ pub const LMODEL_LERP: f32 = 0.1;
 /// Most video frames decoded per video in one call when playback lags.
 const MAX_DECODE: u32 = 4;
 
-struct Player {
-    /// Decodes from `source`, which is topped up from the tree before each
-    /// call, so only a window of the file is in memory.
+struct Player<T = VideoTexture> {
+    /// Decodes from `source`, topped up from the tree before each call in a
+    /// bounded [`ReadAhead`] window (docs/architecture/memory.md rule 2).
     video: TheoraVideo<ReadAhead>,
     source: ReadAhead,
-    texture: VideoTexture,
+    texture: T,
     fps: f64,
     start_ms: u64,
     looping: bool,
@@ -64,12 +64,43 @@ struct Player {
     frames: Option<u64>,
 }
 
-impl Player {
-    /// Decodes up to the frame due at `clock`.
-    fn advance(&mut self, renderer: &Renderer, tree: &dyn Vfs, clock: u64) -> Result<(), String> {
+impl<T> Player<T> {
+    fn open(
+        tree: &dyn Vfs,
+        path: &str,
+        start_ms: u64,
+        looping: bool,
+        make_texture: impl FnOnce(u32, u32) -> T,
+    ) -> Result<Self, String> {
+        let (video, source) = ReadAhead::open(tree, path)
+            .and_then(|source| Ok((TheoraVideo::open(source.clone())?, source)))
+            .map_err(|e| e.to_string())?;
+        let info = video.info().clone();
+        Ok(Self {
+            texture: make_texture(info.width, info.height),
+            video,
+            source,
+            fps: f64::from(info.fps_numerator) / f64::from(info.fps_denominator.max(1)),
+            start_ms,
+            looping,
+            pass: 0,
+            decoded: 0,
+            frames: None,
+        })
+    }
+
+    /// Decodes up to the frame due at `clock`, uploading at most the final
+    /// decoded frame.
+    fn advance(
+        &mut self,
+        tree: &dyn Vfs,
+        clock: u64,
+        upload: impl FnOnce(&mut T, &Frame),
+    ) -> Result<(), String> {
         let elapsed = clock.saturating_sub(self.start_ms) as f64;
         let due = (elapsed * self.fps / 1000.0).floor() as u64;
         let mut budget = MAX_DECODE;
+        let mut decoded_any = false;
         // At most two rounds: the second after learning the frame count.
         for _ in 0..2 {
             let (pass, index) = match self.frames {
@@ -79,27 +110,38 @@ impl Player {
                 None => (0, due),
             };
             if pass != self.pass {
+                if budget == 0 {
+                    break;
+                }
                 self.video.rewind().map_err(|e| e.to_string())?;
                 self.pass = pass;
                 self.decoded = 0;
+                decoded_any = false;
             }
             while self.decoded <= index && budget > 0 {
-                budget -= 1;
                 self.source.top_up(tree).map_err(|e| e.to_string())?;
                 match self.video.next_frame().map_err(|e| e.to_string())? {
-                    Some(frame) => {
-                        renderer.update_video(&mut self.texture, &frame);
+                    Some(_) => {
+                        budget -= 1;
                         self.decoded += 1;
+                        decoded_any = true;
                     }
                     None => {
+                        if self.decoded == 0 {
+                            return Err("video without frames".into());
+                        }
                         self.frames = Some(self.decoded);
                         break;
                     }
                 }
             }
-            if !(self.looping && self.frames.is_some() && self.decoded <= index) {
+            if !(self.looping && self.frames.is_some() && self.decoded <= index && budget > 0) {
                 break;
             }
+        }
+        let latest_frame = decoded_any.then(|| self.video.current_frame()).flatten();
+        if let Some(frame) = latest_frame {
+            upload(&mut self.texture, &frame);
         }
         Ok(())
     }
@@ -412,23 +454,10 @@ impl Presenter {
             self.videos.remove(path);
         }
         if !self.videos.contains_key(path) {
-            let opened = ReadAhead::open(tree, path)
-                .and_then(|source| Ok((TheoraVideo::open(source.clone())?, source)))
-                .map_err(|e| e.to_string());
-            match opened {
-                Ok((video, source)) => {
-                    let info = video.info().clone();
-                    let player = Player {
-                        texture: renderer.create_video_texture(info.width, info.height),
-                        video,
-                        source,
-                        fps: f64::from(info.fps_numerator) / f64::from(info.fps_denominator.max(1)),
-                        start_ms,
-                        looping,
-                        pass: 0,
-                        decoded: 0,
-                        frames: None,
-                    };
+            match Player::open(tree, path, start_ms, looping, |w, h| {
+                renderer.create_video_texture(w, h)
+            }) {
+                Ok(player) => {
                     self.videos.insert(path.to_owned(), player);
                 }
                 Err(e) => {
@@ -438,7 +467,9 @@ impl Presenter {
             }
         }
         let player = self.videos.get_mut(path).expect("player inserted");
-        if let Err(e) = player.advance(renderer, tree, clock) {
+        if let Err(e) = player.advance(tree, clock, |texture, frame| {
+            renderer.update_video(texture, frame);
+        }) {
             self.errors.push(format!("{path}: {e}"));
             self.videos.remove(path);
             return None;
@@ -1249,5 +1280,409 @@ impl Presenter {
                 .any(|s| matches!(&s.texture, TextureId::Video { path: p, .. } if p == path))
         });
         list
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::core::vfs::read_ahead::READ_AHEAD;
+    use crate::core::vfs::{DirEntry, VfsFile};
+    use std::cell::Cell;
+    use std::io::{self, Cursor, Read, Seek, SeekFrom};
+
+    /// MSB-first bit writer matching Theora's `PackBuf` convention.
+    #[derive(Default)]
+    struct BitWriter {
+        bytes: Vec<u8>,
+        cur: u8,
+        used: u8,
+    }
+
+    impl BitWriter {
+        fn write(&mut self, value: u64, bits: u8) {
+            for shift in (0..bits).rev() {
+                let bit = ((value >> shift) & 1) as u8;
+                self.cur = (self.cur << 1) | bit;
+                self.used += 1;
+                if self.used == 8 {
+                    self.bytes.push(self.cur);
+                    self.cur = 0;
+                    self.used = 0;
+                }
+            }
+        }
+
+        fn write_bytes(&mut self, data: &[u8]) {
+            for &b in data {
+                self.write(u64::from(b), 8);
+            }
+        }
+
+        fn finish(mut self) -> Vec<u8> {
+            if self.used > 0 {
+                self.bytes.push(self.cur << (8 - self.used));
+            }
+            self.bytes
+        }
+    }
+
+    fn ogg_crc(data: &[u8]) -> u32 {
+        let mut crc = 0u32;
+        for &b in data {
+            crc ^= u32::from(b) << 24;
+            for _ in 0..8 {
+                crc = if crc & 0x8000_0000 != 0 {
+                    (crc << 1) ^ 0x04c1_1db7
+                } else {
+                    crc << 1
+                };
+            }
+        }
+        crc
+    }
+
+    /// Wraps packets into single-stream Ogg pages (spanning multiple pages when
+    /// a packet exceeds 255 lacing segments).
+    fn mux_ogg(packets: &[Vec<u8>]) -> Vec<u8> {
+        let mut out = Vec::new();
+        let mut seq = 0u32;
+        for (i, pkt) in packets.iter().enumerate() {
+            let mut segments = Vec::with_capacity(pkt.len() / 255 + 1);
+            segments.resize(pkt.len() / 255, 255u8);
+            segments.push((pkt.len() % 255) as u8);
+            let mut offset = 0usize;
+            for (chunk_idx, seg_slice) in segments.chunks(255).enumerate() {
+                let last_chunk = (chunk_idx + 1) * 255 >= segments.len();
+                let body_len: usize = seg_slice.iter().map(|&n| usize::from(n)).sum();
+                let mut header_type = 0u8;
+                if chunk_idx > 0 {
+                    header_type |= 0x01;
+                }
+                if i == 0 && chunk_idx == 0 {
+                    header_type |= 0x02;
+                }
+                if i + 1 == packets.len() && last_chunk {
+                    header_type |= 0x04;
+                }
+                let granpos: u64 = if !last_chunk {
+                    u64::MAX
+                } else if i < 3 {
+                    0
+                } else {
+                    (i - 2) as u64
+                };
+                let page_start = out.len();
+                out.extend_from_slice(b"OggS");
+                out.push(0);
+                out.push(header_type);
+                out.extend_from_slice(&granpos.to_le_bytes());
+                out.extend_from_slice(&1u32.to_le_bytes());
+                out.extend_from_slice(&seq.to_le_bytes());
+                out.extend_from_slice(&0u32.to_le_bytes());
+                out.push(seg_slice.len() as u8);
+                out.extend_from_slice(seg_slice);
+                out.extend_from_slice(&pkt[offset..offset + body_len]);
+                let crc = ogg_crc(&out[page_start..]);
+                out[page_start + 22..page_start + 26].copy_from_slice(&crc.to_le_bytes());
+                offset += body_len;
+                seq += 1;
+            }
+        }
+        out
+    }
+
+    /// Builds a 16×16 4:2:0 10-fps Ogg Theora stream of `frame_count` frames:
+    /// frame 0 is an intra keyframe, and frames `1..frame_count` are `INTER_NOMV`
+    /// P-frames that each add a positive DC residual onto the previous frame's
+    /// top-left luma block. `pad_per_frame` appends zero bytes to each frame
+    /// packet so tests can exercise multi-megabyte streams while keeping each
+    /// packet well within [`READ_AHEAD`].
+    fn synthetic_ogm(frame_count: usize, pad_per_frame: usize) -> Vec<u8> {
+        let mut id = BitWriter::default();
+        id.write(0x80, 8);
+        id.write_bytes(b"theora");
+        id.write(3, 8);
+        id.write(2, 8);
+        id.write(1, 8);
+        id.write(1, 16); // frame_width = 16
+        id.write(1, 16); // frame_height = 16
+        id.write(16, 24); // pic_width = 16
+        id.write(16, 24); // pic_height = 16
+        id.write(0, 8); // pic_x
+        id.write(0, 8); // pic_y
+        id.write(10, 32); // fps_numerator = 10 (100 ms per frame)
+        id.write(1, 32); // fps_denominator = 1
+        id.write(1, 24); // aspect_numerator
+        id.write(1, 24); // aspect_denominator
+        id.write(0, 8); // colorspace
+        id.write(0, 24); // target_bitrate
+        id.write(0, 6); // quality
+        id.write(6, 5); // keyframe_granule_shift
+        id.write(0, 2); // pixel_fmt = 4:2:0
+        id.write(0, 3); // reserved
+
+        let mut comment = Vec::with_capacity(15);
+        comment.push(0x81);
+        comment.extend_from_slice(b"theora");
+        comment.extend_from_slice(&0u32.to_le_bytes());
+        comment.extend_from_slice(&0u32.to_le_bytes());
+
+        let mut setup = BitWriter::default();
+        setup.write(0x82, 8);
+        setup.write_bytes(b"theora");
+        setup.write(0, 3); // loop_filter_limits nbits = 0
+        setup.write(0, 4); // ac_scale nbits - 1 = 0
+        setup.write(0, 64);
+        setup.write(0, 4); // dc_scale nbits - 1 = 0
+        setup.write(0, 64);
+        setup.write(0, 9); // 1 base matrix
+        for _ in 0..64 {
+            setup.write(16, 8);
+        }
+        setup.write(62, 6); // qi range of 63 covering 0..63
+        for i in 1..6 {
+            setup.write(0, 1); // reuse previous qi_ranges
+            if i >= 3 {
+                setup.write(0, 1);
+            }
+        }
+        // 80 two-leaf Huffman trees: bit 0 -> EOB1 (token 0), bit 1 -> +1 (token 9).
+        for _ in 0..80 {
+            setup.write(0, 1);
+            setup.write(1, 1);
+            setup.write(0, 5);
+            setup.write(1, 1);
+            setup.write(9, 5);
+        }
+
+        let mut packets = vec![id.finish(), comment, setup.finish()];
+        for k in 0..frame_count {
+            let mut f = BitWriter::default();
+            f.write(0, 1); // data packet
+            if k == 0 {
+                f.write(0, 1); // INTRA
+                f.write(0, 6); // qi = 0
+                f.write(0, 1); // single qi
+                f.write(0, 3); // reserved
+                f.write(0, 8); // DC Huffman tables [0, 0]
+                f.write(1, 1); // fragment 0 DC = +1
+            } else {
+                f.write(1, 1); // INTER
+                f.write(0, 6); // qi = 0
+                f.write(0, 1); // single qi
+                f.write(0, 1); // partial_sb_flags: false
+                f.write(0b11_1111, 6);
+                f.write(0, 12);
+                f.write(1, 1); // coded_sb_flags: true
+                f.write(0b11_1111, 6);
+                f.write(0, 12);
+                f.write(5, 3); // mode scheme 5 (bit 0 = INTER_NOMV)
+                f.write(0, 1); // macroblock 0 = INTER_NOMV
+                f.write(0, 1); // mv scheme
+                f.write(0, 8); // DC Huffman tables [0, 0]
+                f.write(1, 1); // fragment 0 DC residual = +1
+            }
+            let mut pkt = f.finish();
+            pkt.resize(pkt.len() + pad_per_frame, 0);
+            packets.push(pkt);
+        }
+        mux_ogg(&packets)
+    }
+
+    struct CountingVfs {
+        bytes: Arc<Vec<u8>>,
+        opens: Cell<u32>,
+        bytes_read: Cell<u64>,
+    }
+
+    struct CountingFile<'a> {
+        cursor: Cursor<&'a [u8]>,
+        bytes_read: &'a Cell<u64>,
+    }
+
+    impl Read for CountingFile<'_> {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            let n = self.cursor.read(buf)?;
+            self.bytes_read.set(self.bytes_read.get() + n as u64);
+            Ok(n)
+        }
+    }
+
+    impl Seek for CountingFile<'_> {
+        fn seek(&mut self, pos: SeekFrom) -> io::Result<u64> {
+            self.cursor.seek(pos)
+        }
+    }
+
+    impl VfsFile for CountingFile<'_> {
+        fn size(&self) -> u64 {
+            self.cursor.get_ref().len() as u64
+        }
+    }
+
+    impl Vfs for CountingVfs {
+        fn open(&self, _: &str) -> io::Result<Box<dyn VfsFile + '_>> {
+            self.opens.set(self.opens.get() + 1);
+            Ok(Box::new(CountingFile {
+                cursor: Cursor::new(&self.bytes),
+                bytes_read: &self.bytes_read,
+            }))
+        }
+
+        fn read_dir(&self, _: &str) -> io::Result<Vec<DirEntry>> {
+            Ok(Vec::new())
+        }
+    }
+
+    impl CountingVfs {
+        fn new(bytes: Vec<u8>) -> Self {
+            Self {
+                bytes: Arc::new(bytes),
+                opens: Cell::new(0),
+                bytes_read: Cell::new(0),
+            }
+        }
+    }
+
+    fn luma_rows(frame: &Frame<'_>) -> Vec<u8> {
+        let y = &frame.texture_planes()[0];
+        (0..y.height)
+            .flat_map(|r| y.row(r).iter().copied())
+            .collect()
+    }
+
+    #[test]
+    fn catch_up_decodes_intermediate_p_frames_and_uploads_only_final_frame() {
+        let ogm = synthetic_ogm(5, 0);
+        let mut reference = TheoraVideo::open(Cursor::new(ogm.as_slice())).unwrap();
+        let mut expected = Vec::new();
+        while let Some(frame) = reference.next_frame().unwrap() {
+            expected.push(luma_rows(&frame));
+        }
+        assert_eq!(expected.len(), 5);
+        for pair in expected.windows(2) {
+            assert!(
+                pair[0][0] < pair[1][0],
+                "each P-frame must accumulate onto the prior frame ({} vs {})",
+                pair[0][0],
+                pair[1][0]
+            );
+        }
+
+        let vfs = CountingVfs::new(ogm);
+        let mut player = Player::open(&vfs, "menu.ogm", 0, true, |w, h| {
+            assert_eq!((w, h), (16, 16));
+            Vec::<u8>::new()
+        })
+        .unwrap();
+
+        // Frame 0 at t = 0 ms: uploaded once.
+        let mut uploads = 0u32;
+        player
+            .advance(&vfs, 0, |tex, frame| {
+                uploads += 1;
+                *tex = luma_rows(frame);
+            })
+            .unwrap();
+        assert_eq!(uploads, 1);
+        assert_eq!(player.texture, expected[0]);
+
+        // t = 50 ms is still frame 0: zero uploads.
+        uploads = 0;
+        player
+            .advance(&vfs, 50, |_, _| {
+                uploads += 1;
+            })
+            .unwrap();
+        assert_eq!(uploads, 0);
+
+        // t = 350 ms jumps to frame 3 (frames 1, 2, 3 due): P-frames 1 and 2
+        // decode in order, and only frame 3 is uploaded.
+        uploads = 0;
+        player
+            .advance(&vfs, 350, |tex, frame| {
+                uploads += 1;
+                assert_eq!(frame.number, 3);
+                *tex = luma_rows(frame);
+            })
+            .unwrap();
+        assert_eq!(uploads, 1);
+        assert_eq!(player.texture, expected[3]);
+
+        // t = 650 ms wraps to pass 1, frame 1 (6 % 5 == 1): decodes frame 4 of
+        // pass 0, learns the length, rewinds, decodes frames 0 and 1 of pass 1,
+        // and uploads only frame 1.
+        uploads = 0;
+        player
+            .advance(&vfs, 650, |tex, frame| {
+                uploads += 1;
+                assert_eq!(frame.number, 1);
+                *tex = luma_rows(frame);
+            })
+            .unwrap();
+        assert_eq!(uploads, 1);
+        assert_eq!(player.pass, 1);
+        assert_eq!(player.texture, expected[1]);
+    }
+
+    #[test]
+    fn looping_video_streams_in_bounded_window_across_rewinds() {
+        let ogm = synthetic_ogm(8, 64 << 10);
+        let file_len = ogm.len();
+        assert!(file_len > 2 * READ_AHEAD);
+
+        let mut reference = TheoraVideo::open(Cursor::new(ogm.as_slice())).unwrap();
+        let mut expected = Vec::new();
+        while let Some(frame) = reference.next_frame().unwrap() {
+            expected.push(luma_rows(&frame));
+        }
+        assert_eq!(expected.len(), 8);
+
+        let vfs = CountingVfs::new(ogm);
+        let mut player =
+            Player::open(&vfs, "ui_mm_main_back_crop.ogm", 0, true, |_, _| Vec::new()).unwrap();
+        assert_eq!(player.source.held(), READ_AHEAD);
+        assert_eq!(vfs.opens.get(), 1);
+        assert_eq!(vfs.bytes_read.get(), READ_AHEAD as u64);
+
+        // Step across three full passes (pass 0 -> rewind -> pass 1 -> rewind -> pass 2),
+        // keeping strictly at most READ_AHEAD bytes in memory and matching every frame.
+        for step in 0..24u64 {
+            player
+                .advance(&vfs, step * 100, |tex, frame| {
+                    *tex = luma_rows(frame);
+                })
+                .unwrap();
+            assert!(player.source.held() <= READ_AHEAD);
+            assert_eq!(player.texture, expected[(step % 8) as usize]);
+        }
+        assert_eq!(player.pass, 2);
+    }
+
+    #[test]
+    fn non_looping_video_keeps_bounded_window_and_holds_last_frame() {
+        let non_loop = synthetic_ogm(10, 64 << 10);
+        assert!(non_loop.len() > 2 * READ_AHEAD);
+
+        let mut reference = TheoraVideo::open(Cursor::new(non_loop.as_slice())).unwrap();
+        let mut expected = Vec::new();
+        while let Some(frame) = reference.next_frame().unwrap() {
+            expected.push(luma_rows(&frame));
+        }
+
+        let vfs = CountingVfs::new(non_loop);
+        let mut player = Player::open(&vfs, "intro.ogm", 0, false, |_, _| Vec::new()).unwrap();
+        assert_eq!(player.source.held(), READ_AHEAD);
+        for step in 0..12u64 {
+            player
+                .advance(&vfs, step * 100, |tex, frame| {
+                    *tex = luma_rows(frame);
+                })
+                .unwrap();
+            assert!(player.source.held() <= READ_AHEAD);
+            assert_eq!(player.texture, expected[step.min(9) as usize]);
+        }
+        assert_eq!(player.pass, 0);
     }
 }

@@ -11,6 +11,18 @@ use std::io::{self, Read, Seek, SeekFrom};
 
 use theora_nrp::{Comment, DecCtx, Info, Packet, PixelFmt, SetupInfo, decode_headerin};
 
+#[cfg(test)]
+thread_local! {
+    static DEC_ALLOCS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+fn alloc_decoder(info: &Info, setup: &SetupInfo) -> io::Result<DecCtx> {
+    #[cfg(test)]
+    DEC_ALLOCS.with(|n| n.set(n.get() + 1));
+    DecCtx::alloc(info, setup)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::Unsupported, "unsupported Theora stream"))
+}
+
 /// Chroma subsampling of a video's frames.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Chroma {
@@ -141,11 +153,10 @@ fn invalid(message: impl Into<String>) -> io::Error {
 /// A Theora video read from an Ogg file. Other streams in the file (audio)
 /// are skipped.
 pub struct TheoraVideo<R: Read + Seek> {
-    reader: Option<ogg::PacketReader<R>>,
+    reader: ogg::PacketReader<R>,
     serial: u32,
-    info: Info,
-    setup: SetupInfo,
     decoder: DecCtx,
+    first_granpos: i64,
     video: VideoInfo,
     /// Video packets seen, for the decoder's packet numbers.
     packets: i64,
@@ -174,28 +185,41 @@ impl<R: Read + Seek> TheoraVideo<R> {
                 ..Packet::default()
             };
             match decode_headerin(&mut info, &mut comment, &mut setup, &theora) {
-                // A header of this stream.
+                // A header of this stream (3: info, 2: comment, 1: setup).
                 read if read > 0 => {
                     serial = Some(packet.stream_serial());
                     packets += 1;
+                    if read == 1 {
+                        break;
+                    }
                 }
                 // Some other stream's first packet: keep looking.
                 read if read < 0 && serial.is_none() => {}
-                read if read < 0 => return Err(invalid("damaged Theora headers")),
-                // All three headers were read: the first video packet comes
-                // next; rewind so `next_frame` reads it.
-                _ => break,
+                _ => return Err(invalid("damaged Theora headers")),
             }
         }
         let setup = setup.ok_or_else(|| invalid("missing Theora setup header"))?;
-        let decoder = DecCtx::alloc(&info, &setup).ok_or_else(|| {
-            io::Error::new(io::ErrorKind::Unsupported, "unsupported Theora stream")
-        })?;
         let chroma = match info.pixel_fmt {
             PixelFmt::Pf420 => Chroma::Yuv420,
             PixelFmt::Pf422 => Chroma::Yuv422,
             PixelFmt::Pf444 => Chroma::Yuv444,
             _ => return Err(invalid("reserved Theora pixel format")),
+        };
+        let decoder = alloc_decoder(&info, &setup)?;
+        let shift = if (0..=31).contains(&info.keyframe_granule_shift) {
+            info.keyframe_granule_shift
+        } else {
+            31
+        };
+        let first_granpos = if (
+            info.version_major,
+            info.version_minor,
+            info.version_subminor,
+        ) >= (3, 2, 1)
+        {
+            1i64 << shift
+        } else {
+            0
         };
         let video = VideoInfo {
             width: info.pic_width,
@@ -209,32 +233,25 @@ impl<R: Read + Seek> TheoraVideo<R> {
             fps_numerator: info.fps_numerator,
             fps_denominator: info.fps_denominator,
         };
-        let mut this = Self {
-            reader: Some(reader),
+        Ok(Self {
+            reader,
             serial: serial.ok_or_else(|| invalid("no Theora stream"))?,
-            info,
-            setup,
             decoder,
+            first_granpos,
             video,
-            packets: 0,
+            packets,
             frames: 0,
-        };
-        this.rewind()?;
-        Ok(this)
+        })
     }
 
     pub fn info(&self) -> &VideoInfo {
         &self.video
     }
 
-    /// Restarts from the first frame.
+    /// Restarts from the first frame, reusing the allocated [`DecCtx`].
     pub fn rewind(&mut self) -> io::Result<()> {
-        let mut inner = self.reader.take().expect("reader present").into_inner();
-        inner.seek(SeekFrom::Start(0))?;
-        self.reader = Some(ogg::PacketReader::new(inner));
-        self.decoder = DecCtx::alloc(&self.info, &self.setup).ok_or_else(|| {
-            io::Error::new(io::ErrorKind::Unsupported, "unsupported Theora stream")
-        })?;
+        self.reader.seek_bytes(SeekFrom::Start(0))?;
+        let _ = self.decoder.set_granpos(self.first_granpos);
         self.packets = 0;
         self.frames = 0;
         Ok(())
@@ -242,9 +259,9 @@ impl<R: Read + Seek> TheoraVideo<R> {
 
     /// Decodes the next frame, or `None` at the end of the video.
     pub fn next_frame(&mut self) -> io::Result<Option<Frame<'_>>> {
-        let reader = self.reader.as_mut().expect("reader present");
         loop {
-            let Some(packet) = reader
+            let Some(packet) = self
+                .reader
                 .read_packet()
                 .map_err(|e| invalid(format!("Ogg: {e}")))?
             else {
@@ -268,8 +285,14 @@ impl<R: Read + Seek> TheoraVideo<R> {
             }
             break;
         }
-        let number = self.frames;
         self.frames += 1;
+        Ok(self.current_frame())
+    }
+
+    /// The most recently decoded frame in the current pass, or `None` before
+    /// any frame is decoded in it.
+    pub fn current_frame(&self) -> Option<Frame<'_>> {
+        let number = self.frames.checked_sub(1)?;
         let coded = self.decoder.ycbcr_out().map(|p| Plane {
             width: p.width as usize,
             height: p.height as usize,
@@ -277,7 +300,7 @@ impl<R: Read + Seek> TheoraVideo<R> {
             data: p.data,
         });
         let v = &self.video;
-        Ok(Some(Frame {
+        Some(Frame {
             number,
             coded,
             chroma: v.chroma,
@@ -285,7 +308,7 @@ impl<R: Read + Seek> TheoraVideo<R> {
             height: v.height,
             pic_x: v.pic_x,
             pic_y: v.pic_y,
-        }))
+        })
     }
 }
 
@@ -347,5 +370,249 @@ mod tests {
         assert_eq!((y.width, y.height), (13, 11));
         assert_eq!(y.row(0)[0], 4 * 16 + 2);
         assert_eq!(cb.row(0)[0], 128 + 2 * 8 + 1);
+    }
+
+    #[derive(Default)]
+    struct BitWriter {
+        bytes: Vec<u8>,
+        cur: u8,
+        used: u8,
+    }
+
+    impl BitWriter {
+        fn write(&mut self, value: u64, bits: u8) {
+            for shift in (0..bits).rev() {
+                let bit = ((value >> shift) & 1) as u8;
+                self.cur = (self.cur << 1) | bit;
+                self.used += 1;
+                if self.used == 8 {
+                    self.bytes.push(self.cur);
+                    self.cur = 0;
+                    self.used = 0;
+                }
+            }
+        }
+
+        fn write_bytes(&mut self, data: &[u8]) {
+            for &b in data {
+                self.write(u64::from(b), 8);
+            }
+        }
+
+        fn finish(mut self) -> Vec<u8> {
+            if self.used > 0 {
+                self.bytes.push(self.cur << (8 - self.used));
+            }
+            self.bytes
+        }
+    }
+
+    fn ogg_crc(data: &[u8]) -> u32 {
+        let mut crc = 0u32;
+        for &b in data {
+            crc ^= u32::from(b) << 24;
+            for _ in 0..8 {
+                crc = if crc & 0x8000_0000 != 0 {
+                    (crc << 1) ^ 0x04c1_1db7
+                } else {
+                    crc << 1
+                };
+            }
+        }
+        crc
+    }
+
+    fn mux_ogg(packets: &[Vec<u8>]) -> Vec<u8> {
+        let mut out = Vec::new();
+        for (i, pkt) in packets.iter().enumerate() {
+            assert!(pkt.len() < 255);
+            let mut header_type = 0u8;
+            if i == 0 {
+                header_type |= 0x02;
+            }
+            if i + 1 == packets.len() {
+                header_type |= 0x04;
+            }
+            let granpos: u64 = if i < 3 { 0 } else { (i - 2) as u64 };
+            let page_start = out.len();
+            out.extend_from_slice(b"OggS");
+            out.push(0);
+            out.push(header_type);
+            out.extend_from_slice(&granpos.to_le_bytes());
+            out.extend_from_slice(&1u32.to_le_bytes());
+            out.extend_from_slice(&(i as u32).to_le_bytes());
+            out.extend_from_slice(&0u32.to_le_bytes());
+            out.push(1);
+            out.push(pkt.len() as u8);
+            out.extend_from_slice(pkt);
+            let crc = ogg_crc(&out[page_start..]);
+            out[page_start + 22..page_start + 26].copy_from_slice(&crc.to_le_bytes());
+        }
+        out
+    }
+
+    /// Builds a 16×16 4:2:0 Ogg Theora stream with intra keyframe 0 followed by
+    /// `frame_count - 1` `INTER_NOMV` P-frames that accumulate DC residuals across
+    /// Y, Cb, and Cr planes.
+    fn synthetic_theora(frame_count: usize) -> Vec<u8> {
+        let mut id = BitWriter::default();
+        id.write(0x80, 8);
+        id.write_bytes(b"theora");
+        id.write(3, 8);
+        id.write(2, 8);
+        id.write(1, 8);
+        id.write(1, 16); // frame_width = 16
+        id.write(1, 16); // frame_height = 16
+        id.write(16, 24); // pic_width = 16
+        id.write(16, 24); // pic_height = 16
+        id.write(0, 8); // pic_x
+        id.write(0, 8); // pic_y
+        id.write(25, 32); // fps_numerator
+        id.write(1, 32); // fps_denominator
+        id.write(1, 24); // aspect_numerator
+        id.write(1, 24); // aspect_denominator
+        id.write(0, 8); // colorspace
+        id.write(0, 24); // target_bitrate
+        id.write(0, 6); // quality
+        id.write(6, 5); // keyframe_granule_shift
+        id.write(0, 2); // pixel_fmt = 4:2:0
+        id.write(0, 3); // reserved
+
+        let mut comment = Vec::with_capacity(15);
+        comment.push(0x81);
+        comment.extend_from_slice(b"theora");
+        comment.extend_from_slice(&0u32.to_le_bytes());
+        comment.extend_from_slice(&0u32.to_le_bytes());
+
+        let mut setup = BitWriter::default();
+        setup.write(0x82, 8);
+        setup.write_bytes(b"theora");
+        setup.write(0, 3);
+        setup.write(0, 4);
+        setup.write(0, 64);
+        setup.write(0, 4);
+        setup.write(0, 64);
+        setup.write(0, 9);
+        for _ in 0..64 {
+            setup.write(16, 8);
+        }
+        setup.write(62, 6);
+        for i in 1..6 {
+            setup.write(0, 1);
+            if i >= 3 {
+                setup.write(0, 1);
+            }
+        }
+        // 80 two-leaf Huffman trees: bit 0 -> EOB1 (token 0), bit 1 -> +1 (token 9).
+        for _ in 0..80 {
+            setup.write(0, 1);
+            setup.write(1, 1);
+            setup.write(0, 5);
+            setup.write(1, 1);
+            setup.write(9, 5);
+        }
+
+        let mut packets = vec![id.finish(), comment, setup.finish()];
+        for k in 0..frame_count {
+            let mut f = BitWriter::default();
+            f.write(0, 1); // data packet
+            if k == 0 {
+                f.write(0, 1); // INTRA
+                f.write(0, 6); // qi = 0
+                f.write(0, 1); // single qi
+                f.write(0, 3); // reserved
+            } else {
+                f.write(1, 1); // INTER
+                f.write(0, 6); // qi = 0
+                f.write(0, 1); // single qi
+                f.write(0, 1); // partial_sb_flags: false
+                f.write(0b11_1111, 6);
+                f.write(0, 12);
+                f.write(1, 1); // coded_sb_flags: true across Y, Cb, Cr superblocks
+                f.write(0b11_1111, 6);
+                f.write(0, 12);
+                f.write(5, 3); // mode scheme 5 (bit 0 = INTER_NOMV)
+                f.write(0, 1); // macroblock 0 = INTER_NOMV
+                f.write(0, 1); // mv scheme
+            }
+            f.write(0, 8); // DC Huffman tables [0, 0]
+            // 6 fragments (4 Y, 1 Cb, 1 Cr): vary residuals across frames and planes.
+            f.write(1, 1);
+            f.write(u64::from(k % 2 == 0), 1);
+            f.write(u64::from(k % 3 == 0), 1);
+            f.write(0, 1);
+            f.write(1, 1);
+            f.write(u64::from(k % 2 == 1), 1);
+            f.write(0, 8); // AC Huffman tables [0, 0]
+            f.write(0, 6); // EOB1 for AC coefficients
+            packets.push(f.finish());
+        }
+        mux_ogg(&packets)
+    }
+
+    fn copy_planes(planes: [Plane<'_>; 3]) -> [Vec<u8>; 3] {
+        planes.map(|p| {
+            (0..p.height)
+                .flat_map(|r| p.row(r).iter().copied())
+                .collect()
+        })
+    }
+
+    #[test]
+    fn rewind_reuses_decoder_without_allocating_and_matches_fresh_decode() {
+        let stream = synthetic_theora(6);
+
+        // Reference pass from a freshly opened `TheoraVideo`, verifying `open`
+        // allocates `DecCtx` once.
+        DEC_ALLOCS.with(|n| n.set(0));
+        let mut fresh = TheoraVideo::open(std::io::Cursor::new(stream.as_slice())).unwrap();
+        assert_eq!(DEC_ALLOCS.with(|n| n.get()), 1);
+        let mut expected = Vec::new();
+        while let Some(frame) = fresh.next_frame().unwrap() {
+            expected.push((
+                copy_planes(frame.coded),
+                copy_planes(frame.picture_planes()),
+            ));
+        }
+        assert_eq!(expected.len(), 6);
+        // Confirm Y, Cb, and Cr evolve across the INTER_NOMV P-frames.
+        assert_ne!(expected[0].0[0], expected[5].0[0]);
+        assert_ne!(expected[0].0[1], expected[5].0[1]);
+        assert_ne!(expected[0].0[2], expected[5].0[2]);
+
+        // Decode pass 0 -> rewind -> pass 1 -> rewind -> pass 2 on one `TheoraVideo`.
+        DEC_ALLOCS.with(|n| n.set(0));
+        let mut video = TheoraVideo::open(std::io::Cursor::new(stream.as_slice())).unwrap();
+        assert_eq!(DEC_ALLOCS.with(|n| n.get()), 1);
+
+        let mut pass0_ptrs = Vec::new();
+        for pass in 0..3 {
+            if pass > 0 {
+                video.rewind().unwrap();
+                assert_eq!(DEC_ALLOCS.with(|n| n.get()), 1, "pass {pass} rewind");
+                assert!(video.current_frame().is_none());
+            }
+            let mut got = Vec::new();
+            while let Some(frame) = video.next_frame().unwrap() {
+                let ptr = frame.coded[0].data.as_ptr() as usize;
+                if pass == 0 {
+                    if !pass0_ptrs.contains(&ptr) {
+                        pass0_ptrs.push(ptr);
+                    }
+                } else {
+                    assert!(
+                        pass0_ptrs.contains(&ptr),
+                        "pass {pass} frame {} allocated a new reference buffer",
+                        frame.number
+                    );
+                }
+                got.push((
+                    copy_planes(frame.coded),
+                    copy_planes(frame.picture_planes()),
+                ));
+            }
+            assert_eq!(got, expected, "pass {pass} Y/Cb/Cr planes mismatch");
+        }
+        assert_eq!(DEC_ALLOCS.with(|n| n.get()), 1);
     }
 }

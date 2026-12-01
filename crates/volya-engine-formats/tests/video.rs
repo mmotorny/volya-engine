@@ -8,13 +8,15 @@
 #[path = "support/gog_archives.rs"]
 mod gog_archives;
 
+use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::fs::File;
-use std::io::{BufReader, Cursor};
+use std::io::{self, BufReader, Cursor, Read, Seek, SeekFrom};
+use std::rc::Rc;
 
 use md5::{Digest, Md5};
 use volya_engine_formats::db::{Archive, Scrambling};
-use volya_engine_formats::video::{Chroma, TheoraVideo};
+use volya_engine_formats::video::{Chroma, Plane, TheoraVideo};
 
 /// (lowercase stored path, MD5 of all frames as libtheora decodes them)
 const LIBTHEORA: &[(&str, &str)] = &[
@@ -197,18 +199,109 @@ fn every_video_decodes_like_libtheora() {
     }
     assert_eq!(videos.len(), LIBTHEORA.len(), "video count");
 
+    // Mirrors `volya_engine_core::vfs::read_ahead::ReadAhead`'s 256 KiB sliding
+    // window (refilling when < 128 KiB remains) so every `.ogm` in the game is
+    // verified never to read outside the bounded window across open, playback,
+    // and rewind.
+    const WINDOW: usize = 256 << 10;
+
+    struct WindowState<'a> {
+        data: &'a [u8],
+        start: usize,
+        end: usize,
+        pos: usize,
+    }
+
+    #[derive(Clone)]
+    struct BoundedWindow<'a>(Rc<RefCell<WindowState<'a>>>);
+
+    impl<'a> BoundedWindow<'a> {
+        fn new(data: &'a [u8]) -> Self {
+            Self(Rc::new(RefCell::new(WindowState {
+                data,
+                start: 0,
+                end: WINDOW.min(data.len()),
+                pos: 0,
+            })))
+        }
+
+        fn top_up(&self) {
+            let mut w = self.0.borrow_mut();
+            if w.pos < w.start || w.pos > w.end {
+                w.start = w.pos;
+                w.end = w.pos;
+            }
+            if w.end >= w.data.len() || w.end - w.pos >= WINDOW / 2 {
+                return;
+            }
+            w.start = w.pos;
+            w.end = (w.pos + WINDOW).min(w.data.len());
+        }
+    }
+
+    impl Read for BoundedWindow<'_> {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            let mut w = self.0.borrow_mut();
+            if w.pos >= w.data.len() {
+                return Ok(0);
+            }
+            if w.pos < w.start || w.pos >= w.end {
+                return Err(io::Error::other(format!(
+                    "read at {} outside the read-ahead window [{}..{}]",
+                    w.pos, w.start, w.end
+                )));
+            }
+            let n = buf.len().min(w.end - w.pos);
+            buf[..n].copy_from_slice(&w.data[w.pos..w.pos + n]);
+            w.pos += n;
+            Ok(n)
+        }
+    }
+
+    impl Seek for BoundedWindow<'_> {
+        fn seek(&mut self, pos: SeekFrom) -> io::Result<u64> {
+            let mut w = self.0.borrow_mut();
+            let base = match pos {
+                SeekFrom::Start(n) => n as i64,
+                SeekFrom::Current(n) => w.pos as i64 + n,
+                SeekFrom::End(n) => w.data.len() as i64 + n,
+            };
+            w.pos = usize::try_from(base)
+                .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "seek before start"))?;
+            Ok(w.pos as u64)
+        }
+    }
+
+    fn copy_planes(planes: [Plane<'_>; 3]) -> [Vec<u8>; 3] {
+        planes.map(|p| {
+            (0..p.height)
+                .flat_map(|r| p.row(r).iter().copied())
+                .collect()
+        })
+    }
+
     let mut frames = 0;
     for (path, expected) in LIBTHEORA {
         let data = videos
             .get(*path)
             .unwrap_or_else(|| panic!("{path} missing"));
-        let mut video = TheoraVideo::open(Cursor::new(data.as_slice())).unwrap();
+        let source = BoundedWindow::new(data.as_slice());
+        let mut video = TheoraVideo::open(source.clone()).unwrap();
         assert_eq!(video.info().chroma, Chroma::Yuv420, "{path}");
         let mut hash = Md5::new();
         let mut count = 0;
-        while let Some(frame) = video.next_frame().unwrap() {
+        let mut first_picture = None;
+        loop {
+            source.top_up();
+            let Some(frame) = video.next_frame().unwrap() else {
+                break;
+            };
             assert_eq!(frame.number, count);
-            for plane in &frame.picture_planes() {
+            let pic = frame.picture_planes();
+            if count == 0 {
+                first_picture = Some(copy_planes(pic));
+            }
+            for plane in &pic {
                 for r in 0..plane.height {
                     hash.update(plane.row(r));
                 }
@@ -218,18 +311,62 @@ fn every_video_decodes_like_libtheora() {
         let actual: String = hash.finalize().iter().map(|b| format!("{b:02x}")).collect();
         assert_eq!(&actual, expected, "{path}: {count} frames");
         frames += count;
+
+        // Every `.ogm` also rewinds and decodes keyframe 0 within the window.
+        video.rewind().unwrap();
+        source.top_up();
+        let rewound = video.next_frame().unwrap().unwrap();
+        assert_eq!(rewound.number, 0);
+        assert_eq!(
+            copy_planes(rewound.picture_planes()),
+            first_picture.unwrap(),
+            "{path}: rewound frame 0"
+        );
     }
     assert_eq!(frames, 43_564);
 
-    // Rewinding restarts from the first frame.
-    let data = &videos["textures\\intro\\intro_thq.ogm"];
-    let mut video = TheoraVideo::open(Cursor::new(data.as_slice())).unwrap();
-    let first: Vec<u8> = video.next_frame().unwrap().unwrap().picture_planes()[0]
-        .row(0)
-        .to_vec();
-    while video.next_frame().unwrap().is_some() {}
-    video.rewind().unwrap();
-    let again = video.next_frame().unwrap().unwrap();
-    assert_eq!(again.number, 0);
-    assert_eq!(again.picture_planes()[0].row(0), first.as_slice());
+    // Multi-pass rewind (`pass 0 -> rewind -> pass 1 -> rewind -> pass 2`) on
+    // looping menu and intro videos produces byte-for-byte identical Y, Cb, Cr
+    // planes on every frame as a freshly opened `TheoraVideo`.
+    for path in [
+        "textures\\ui\\ui_mm_main_back_crop.ogm",
+        "textures\\ui\\ui_mm_fire.ogm",
+        "textures\\intro\\intro_thq.ogm",
+    ] {
+        let data = &videos[path];
+        let mut fresh = TheoraVideo::open(Cursor::new(data.as_slice())).unwrap();
+        let mut expected_frames = Vec::new();
+        while let Some(frame) = fresh.next_frame().unwrap() {
+            expected_frames.push((
+                copy_planes(frame.coded),
+                copy_planes(frame.picture_planes()),
+            ));
+        }
+
+        let source = BoundedWindow::new(data.as_slice());
+        let mut video = TheoraVideo::open(source.clone()).unwrap();
+        for pass in 0..3 {
+            if pass > 0 {
+                video.rewind().unwrap();
+            }
+            let mut idx = 0usize;
+            loop {
+                source.top_up();
+                let Some(frame) = video.next_frame().unwrap() else {
+                    break;
+                };
+                assert_eq!(frame.number, idx as u64, "{path} pass {pass}");
+                assert_eq!(
+                    (
+                        copy_planes(frame.coded),
+                        copy_planes(frame.picture_planes()),
+                    ),
+                    expected_frames[idx],
+                    "{path} pass {pass} frame {idx}"
+                );
+                idx += 1;
+            }
+            assert_eq!(idx, expected_frames.len(), "{path} pass {pass} count");
+        }
+    }
 }
