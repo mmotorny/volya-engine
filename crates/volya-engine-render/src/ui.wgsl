@@ -16,6 +16,19 @@ fn vs(@location(0) position: vec2f, @location(1) uv: vec2f, @location(2) color: 
     return Vertex(vec4f(ndc, 0.0, 1.0), uv, color);
 }
 
+// Direct presentation into the bottom-up canvas default framebuffer (`None`):
+// negates `ndc.y` relative to `vs` so naga's `ADJUST_COORDINATE_SPACE` places
+// `position.y = 0` at `gl_Position.y = +1` (the canvas's top).
+@vertex
+fn vs_canvas(
+    @location(0) position: vec2f,
+    @location(1) uv: vec2f,
+    @location(2) color: vec4f,
+) -> Vertex {
+    let ndc = vec2f(position.x / 512.0 - 1.0, position.y / 384.0 - 1.0);
+    return Vertex(vec4f(ndc, 0.0, 1.0), uv, color);
+}
+
 @group(0) @binding(0) var image: texture_2d<f32>;
 @group(0) @binding(1) var image_sampler: sampler;
 

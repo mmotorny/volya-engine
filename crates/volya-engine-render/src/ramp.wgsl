@@ -61,14 +61,14 @@ fn fs_ramp_premultiplied(@builtin(position) p: vec4<f32>) -> @location(0) vec4<f
     return vec4(0.0);
 }
 
-// Direct presentation into an external OpenGL bottom-up framebuffer viewport
-// (`Destination::Framebuffer`, docs/architecture/vr.md §Stereo rendering),
-// flipping `v` so `frame`'s row 0 (picture top) lands at the viewport's top.
+// Direct presentation into an OpenGL bottom-up framebuffer viewport
+// (`Destination::Canvas` and `Destination::Framebuffer`), flipping `v` so
+// `frame`'s row 0 (picture top) lands at the viewport's top.
 @fragment
 fn fs_ramp_flipped(@builtin(position) p: vec4<f32>) -> @location(0) vec4<f32> {
     let r = ramp.rect;
     var c = vec3(0.0);
-    if all(p.xy >= r.xy) && all(p.xy < r.zw) {
+    if p.x >= r.x && p.x < r.z && p.y > r.y && p.y <= r.w {
         let t = (p.xy - r.xy) / (r.zw - r.xy);
         let uv = vec2(t.x, 1.0 - t.y) * ramp.uv_scale.xy;
         c = textureSampleLevel(frame, frame_sampler, uv, 0.0).rgb;
@@ -79,7 +79,7 @@ fn fs_ramp_flipped(@builtin(position) p: vec4<f32>) -> @location(0) vec4<f32> {
 @fragment
 fn fs_copy_flipped(@builtin(position) p: vec4<f32>) -> @location(0) vec4<f32> {
     let r = ramp.rect;
-    if all(p.xy >= r.xy) && all(p.xy < r.zw) {
+    if p.x >= r.x && p.x < r.z && p.y > r.y && p.y <= r.w {
         let t = (p.xy - r.xy) / (r.zw - r.xy);
         let uv = vec2(t.x, 1.0 - t.y) * ramp.uv_scale.xy;
         return vec4(textureSampleLevel(frame, frame_sampler, uv, 0.0).rgb, 1.0);
@@ -113,7 +113,7 @@ fn vs_screen_mv(
 fn fs_ramp_flipped_array(in: RampArrayOut) -> @location(0) vec4<f32> {
     let r = ramp.rect;
     var c = vec3(0.0);
-    if all(in.clip.xy >= r.xy) && all(in.clip.xy < r.zw) {
+    if in.clip.x >= r.x && in.clip.x < r.z && in.clip.y > r.y && in.clip.y <= r.w {
         let t = (in.clip.xy - r.xy) / (r.zw - r.xy);
         let uv = vec2(t.x, 1.0 - t.y) * ramp.uv_scale.xy;
         c = textureSampleLevel(frame_array, frame_sampler, uv, in.layer, 0.0).rgb;
@@ -124,7 +124,7 @@ fn fs_ramp_flipped_array(in: RampArrayOut) -> @location(0) vec4<f32> {
 @fragment
 fn fs_copy_flipped_array(in: RampArrayOut) -> @location(0) vec4<f32> {
     let r = ramp.rect;
-    if all(in.clip.xy >= r.xy) && all(in.clip.xy < r.zw) {
+    if in.clip.x >= r.x && in.clip.x < r.z && in.clip.y > r.y && in.clip.y <= r.w {
         let t = (in.clip.xy - r.xy) / (r.zw - r.xy);
         let uv = vec2(t.x, 1.0 - t.y) * ramp.uv_scale.xy;
         return vec4(textureSampleLevel(frame_array, frame_sampler, uv, in.layer, 0.0).rgb, 1.0);

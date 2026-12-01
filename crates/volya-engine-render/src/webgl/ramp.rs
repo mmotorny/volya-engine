@@ -146,9 +146,9 @@ impl RampPass {
 
     /// Draws `[0..src_size.0, 0..src_size.1]` of `frame` y-flipped directly into
     /// `rect` (`[rx, ry, rw, rh]` in top-down pixels of `viewport`) within
-    /// `viewport` (`[vx, vy, vw, vh]`) of `framebuffer`, mapping channels
-    /// through `table` when given, without `glClear` or `blitFramebuffer`
-    /// (`docs/architecture/vr.md` §Stereo rendering).
+    /// `viewport` (`[vx, vy, vw, vh]`) of `framebuffer` (`None` for the canvas
+    /// default framebuffer, `Some` for an external XR framebuffer), mapping
+    /// channels through `table` when given, without `blitFramebuffer`.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn draw_external(
         &self,
@@ -156,7 +156,7 @@ impl RampPass {
         empty: &VertexArray,
         frame: &Target,
         src_size: (u32, u32),
-        framebuffer: &web_sys::WebGlFramebuffer,
+        framebuffer: Option<&web_sys::WebGlFramebuffer>,
         viewport: [i32; 4],
         [rx, ry, rw, rh]: [f32; 4],
         table: Option<&[u16; 256]>,
@@ -185,10 +185,21 @@ impl RampPass {
         }
         gl.write_buffer(&self.constants, 0, &bytes);
         crate::stats::pass();
-        gl.bind_draw_external(framebuffer);
-        gl.begin_timed_pass("ramp");
-        gl.viewport(vx, vy, vw, vh);
-        gl.depth_range(0.0, 1.0);
+        match framebuffer {
+            Some(fb) => {
+                gl.bind_draw_external(fb);
+                gl.begin_timed_pass("ramp");
+                gl.viewport(vx, vy, vw, vh);
+                gl.depth_range(0.0, 1.0);
+            }
+            None => {
+                gl.bind_draw_framebuffer(None);
+                gl.begin_timed_pass("ramp");
+                gl.viewport(vx, vy, vw, vh);
+                gl.depth_range(0.0, 1.0);
+                gl.clear(Some([0.0, 0.0, 0.0, 1.0]), None);
+            }
+        }
         crate::stats::pipeline();
         gl.use_program(if table.is_some() {
             &self.flipped_program

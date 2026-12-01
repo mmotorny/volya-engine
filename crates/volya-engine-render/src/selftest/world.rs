@@ -5188,3 +5188,748 @@ pub async fn xr_frustum_distortion_unblurred_lens_and_cached_hud_subquads(
     cleanup(&r);
     check_result
 }
+
+/// Verifies that `Destination::Canvas` and `Destination::Hidden` present directly
+/// without allocating `frame_target` or calling `blitFramebuffer`, matching
+/// `capture_scaled_with_overlay` across:
+/// 1. `size == dst_size` + `supersample: 2` (`PostProcess` active) + asymmetric
+///    UI/video quads + asymmetric `CanvasOverlay` (1 canvas pass, 3 `Owner::Targets`
+///    textures, `Destination::Hidden` warm-up also keeping 3 textures).
+/// 2. `size == dst_size` + `supersample: 1` and identity effects (`!through`,
+///    exercising `offscreen_frame` + `world_framebuffer` depth onto a `depth: false`
+///    canvas) + UI quad + `CanvasOverlay`, then releasing `offscreen_frame` and
+///    `world_depth` on returning to `supersample: 2`.
+/// 3. `size == dst_size` UI-only (`0` `Owner::Targets` bytes, `1` pass) and
+///    `MenuLens` (`PostProcess` distortion + post-lens cursor quad + `CanvasOverlay`).
+/// 4. `size != dst_size` letterboxed + `console_lift_px > 0` + non-identity
+///    `GammaRamp` + `CanvasOverlay`, verifying upward lift, ramped letterbox bars,
+///    unramped right-side-up overlay, and releasing `offscreen_frame` when
+///    returning to native canvas size.
+pub async fn canvas_destination_presents_world_lens_ramp_lift_and_overlay_without_blit(
+    make: Make<'_>,
+) -> Outcome {
+    use super::{capture_scaled_with_overlay, ensure_near};
+    use crate::gl::{Consts as C, Owner};
+    use crate::{
+        CanvasOverlay, Color, Destination, MenuLens, OverlayDisc, OverlayGlyph, OverlayPrimitive,
+        OverlayRoundedBox, OverlaySprite, Quad, Rect,
+    };
+    use volya_engine_formats::video::{Chroma, Frame as VideoFrame, Plane as VideoPlane};
+
+    let resize_canvas = |r: &Renderer, w: u32, h: u32| -> Result<(), Problem> {
+        let raw = r.gl().context();
+        let canvas = js_sys::Reflect::get(raw.as_ref(), &"canvas".into())
+            .map_err(|e| Problem::Fail(format!("gl.canvas: {e:?}")))?;
+        js_sys::Reflect::set(&canvas, &"width".into(), &w.into())
+            .map_err(|e| Problem::Fail(format!("canvas.width: {e:?}")))?;
+        js_sys::Reflect::set(&canvas, &"height".into(), &h.into())
+            .map_err(|e| Problem::Fail(format!("canvas.height: {e:?}")))?;
+        Ok(())
+    };
+
+    let read_canvas_top_down =
+        |r: &Renderer, w: u32, h: u32, what: &str| -> Result<Vec<u8>, Problem> {
+            let raw = r.gl().context();
+            let err = raw.get_error();
+            if err != C::NO_ERROR {
+                return Err(Problem::Fail(format!("{what}: WebGL error 0x{err:x}")));
+            }
+            raw.bind_framebuffer(C::READ_FRAMEBUFFER, None);
+            let row_bytes = (w * 4) as usize;
+            let mut bottom_up = vec![0u8; row_bytes * h as usize];
+            raw.read_pixels_with_opt_u8_array(
+                0,
+                0,
+                w as i32,
+                h as i32,
+                C::RGBA,
+                C::UNSIGNED_BYTE,
+                Some(&mut bottom_up),
+            )
+            .map_err(|e| Problem::Fail(format!("{what}: readPixels: {e:?}")))?;
+            r.gl().reset_state();
+            let mut top_down = Vec::with_capacity(bottom_up.len());
+            for y in (0..h as usize).rev() {
+                top_down.extend_from_slice(&bottom_up[y * row_bytes..(y + 1) * row_bytes]);
+            }
+            Ok(top_down)
+        };
+
+    let compare_images = |actual: &[u8],
+                          expected: &[u8],
+                          w: u32,
+                          h: u32,
+                          tol: u8,
+                          what: &str|
+     -> Result<(), Problem> {
+        ensure_eq!(actual.len(), expected.len(), "{what}: byte length");
+        for y in 0..h {
+            for x in 0..w {
+                let pa = pixel(actual, w, x, y);
+                let pe = pixel(expected, w, x, y);
+                ensure_near!(pa, pe, tol, "{what} mismatch at ({x}, {y})");
+            }
+        }
+        Ok(())
+    };
+
+    // Canvas height 100 (`100 % 3 == 1 != 0`) catches any top-down vs bottom-up
+    // `gl_FragCoord.y % 3` scanline mismatch on `OverlayGlyph`.
+    let dst = (128u32, 100u32);
+    let r_init = make();
+    resize_canvas(&r_init, dst.0, dst.1)?;
+    drop(r_init);
+
+    let run_checks = async {
+        // 1. World (`supersample: 2` -> `through == true`) + asymmetric UI quad +
+        //    Y'CbCr video quad + asymmetric `CanvasOverlay` at `size == dst_size`:
+        let mut r = make();
+        let white = r.owning(Owner::Images, || r.create_rgba_texture(1, 1, &[255; 4]));
+
+        // Build asymmetric 3D world in left half (`x < 0`):
+        // - Upper-left (`x in [-1, 0], y in [0, 1]`): farther red quad (`z = 1.5`)
+        //   occluded by nearer green quad (`z = 0.8`), plus a back-facing magenta
+        //   triangle (`z = 0.5`) that front-face culling must discard.
+        // - Lower-left (`x in [-1, 0], y in [-1, 0]`): blue quad (`z = 1.0`).
+        let push_quad = |out: &mut Vec<u8>,
+                         indices: &mut Vec<u16>,
+                         x0: f32,
+                         x1: f32,
+                         y0: f32,
+                         y1: f32,
+                         z: f32,
+                         d3d_color: [u8; 4],
+                         ccw_culled: bool| {
+            let base = (out.len() / 32) as u16;
+            let mut rest = [0u8; 8];
+            rest[..4].copy_from_slice(&d3d_color);
+            for p in [[x0, y0, z], [x0, y1, z], [x1, y1, z], [x1, y0, z]] {
+                out.extend(vertex(p, 0, 0, rest));
+            }
+            if ccw_culled {
+                indices.extend([base, base + 2, base + 1, base, base + 3, base + 2]);
+            } else {
+                indices.extend([base, base + 1, base + 2, base, base + 2, base + 3]);
+            }
+        };
+        let mut vdata = Vec::new();
+        let mut idata = Vec::new();
+        push_quad(
+            &mut vdata,
+            &mut idata,
+            -1.5,
+            0.0,
+            0.0,
+            1.5,
+            1.5,
+            [0, 0, 0x7F, 0xFF],
+            false,
+        );
+        push_quad(
+            &mut vdata,
+            &mut idata,
+            -0.8,
+            0.0,
+            0.0,
+            0.8,
+            0.8,
+            [0, 0x7F, 0, 0xFF],
+            false,
+        );
+        push_quad(
+            &mut vdata,
+            &mut idata,
+            -0.5,
+            0.0,
+            0.0,
+            0.5,
+            0.5,
+            [0x7F, 0, 0x7F, 0xFF],
+            true,
+        );
+        push_quad(
+            &mut vdata,
+            &mut idata,
+            -1.0,
+            0.0,
+            -1.0,
+            0.0,
+            1.0,
+            [0x7F, 0, 0, 0xFF],
+            false,
+        );
+
+        let g = LevelGeom {
+            header: None,
+            vertex_buffers: vec![VertexBuffer {
+                elements: Layout::VertexLit.elements(),
+                layout: Some(Layout::VertexLit),
+                stride: 32,
+                vertex_count: (vdata.len() / 32) as u32,
+                data: vdata,
+            }],
+            index_buffers: vec![idata.clone()],
+            progressive_meshes: Vec::new(),
+        };
+        let surfaces = [surface(Program::VertexLit, Some(white))];
+        let world_draw = WorldDraw {
+            index_count: idata.len() as u32,
+            ..draw(0, None)
+        };
+        let world = r
+            .create_world(&g, &surfaces, &[world_draw], None)
+            .map_err(fail("canvas world"))?;
+
+        // 4-quadrant UI texture (TL=RED, TR=GREEN, BL=BLUE, BR=WHITE) in top-right:
+        let quad_tex = r.owning(Owner::Images, || {
+            let mut px = Vec::with_capacity(4 * 4 * 4);
+            for y in 0..4u32 {
+                for x in 0..4u32 {
+                    let c = match (x >= 2, y >= 2) {
+                        (false, false) => [255, 0, 0, 255],
+                        (true, false) => [0, 255, 0, 255],
+                        (false, true) => [0, 0, 255, 255],
+                        (true, true) => [255, 255, 255, 255],
+                    };
+                    px.extend_from_slice(&c);
+                }
+            }
+            r.create_rgba_texture(4, 4, &px)
+        });
+
+        // Asymmetric Y'CbCr video texture:
+        let mut video = r.create_video_texture(4, 4);
+        let luma_bytes = [
+            220u8, 220, 220, 220, 220, 220, 220, 220, 40, 40, 40, 40, 40, 40, 40, 40,
+        ];
+        let cb_bytes = [40u8, 40, 200, 200];
+        let cr_bytes = [200u8, 200, 40, 40];
+        let vframe = VideoFrame {
+            number: 0,
+            coded: [
+                VideoPlane {
+                    data: &luma_bytes,
+                    stride: 4,
+                    width: 4,
+                    height: 4,
+                },
+                VideoPlane {
+                    data: &cb_bytes,
+                    stride: 2,
+                    width: 2,
+                    height: 2,
+                },
+                VideoPlane {
+                    data: &cr_bytes,
+                    stride: 2,
+                    width: 2,
+                    height: 2,
+                },
+            ],
+            chroma: Chroma::Yuv420,
+            width: 4,
+            height: 4,
+            pic_x: 0,
+            pic_y: 0,
+        };
+        r.update_video(&mut video, &vframe);
+        let mut video_quad = Quad::new(Rect::new(560.0, 280.0, 192.0, 128.0), video.texture());
+        video_quad.source = video.frame_rect();
+
+        let ui_quad = Quad::new(Rect::new(560.0, 32.0, 384.0, 224.0), &quad_tex);
+
+        let make_overlay = |r: &Renderer, lift: f32| -> CanvasOverlay {
+            let frame_tex = r.owning(Owner::Images, || {
+                r.create_rgba_texture(
+                    2,
+                    2,
+                    &[
+                        90, 110, 140, 220, 150, 160, 175, 220, 150, 160, 175, 220, 90, 110, 140,
+                        220,
+                    ],
+                )
+            });
+            let mut atlas_px = vec![0u8; 16 * 16 * 4];
+            for y in 2..6usize {
+                for x in 2..6usize {
+                    let i = (y * 16 + x) * 4;
+                    atlas_px[i..i + 4].copy_from_slice(&[255, 255, 255, 255]);
+                }
+                for x in 10..14usize {
+                    let c = match (x >= 12, y >= 4) {
+                        (false, false) => [255, 0, 0, 255],
+                        (true, false) => [0, 255, 0, 255],
+                        (false, true) => [0, 0, 255, 255],
+                        (true, true) => [255, 255, 255, 255],
+                    };
+                    let i = (y * 16 + x) * 4;
+                    atlas_px[i..i + 4].copy_from_slice(&c);
+                }
+            }
+            let atlas_tex = r.owning(Owner::Images, || r.create_rgba_texture(16, 16, &atlas_px));
+            CanvasOverlay {
+                console_lift_px: lift,
+                frame: Some(frame_tex),
+                atlas: Some(atlas_tex),
+                primitives: vec![
+                    OverlayPrimitive::Disc(OverlayDisc {
+                        centre: [106.0, 82.0],
+                        radius: 14.0,
+                        backing: [12.0 / 255.0, 16.0 / 255.0, 22.0 / 255.0, 0.5],
+                        frame_texel_px: 2.0,
+                        frame_opacity: 0.8,
+                        disc_alpha: 1.0,
+                        active_fill: [0.0; 4],
+                        rim_width: 2.5,
+                        rim_color: [1.0, 1.0, 1.0, 1.0],
+                        opacity: 1.0,
+                    }),
+                    OverlayPrimitive::ScanlinedGlyph(OverlayGlyph {
+                        rect: [92.0, 50.0, 24.0, 15.0],
+                        source: [3.0, 3.0, 2.0, 2.0],
+                        color: [36.0 / 255.0, 178.0 / 255.0, 162.0 / 255.0, 1.0],
+                        opacity: 1.0,
+                    }),
+                    OverlayPrimitive::RoundedBox(OverlayRoundedBox {
+                        rect: [58.0, 70.0, 24.0, 24.0],
+                        corner_radius: 4.0,
+                        border_width: 2.0,
+                        fill_color: [30.0 / 255.0, 34.0 / 255.0, 40.0 / 255.0, 0.9],
+                        border_color: [1.0, 1.0, 1.0, 1.0],
+                        opacity: 1.0,
+                    }),
+                    OverlayPrimitive::Sprite(OverlaySprite {
+                        corners: [[62.0, 90.0], [62.0, 74.0], [78.0, 74.0], [78.0, 90.0]],
+                        source: [10.0, 2.0, 4.0, 4.0],
+                        color: [1.0, 1.0, 1.0, 1.0],
+                        opacity: 1.0,
+                    }),
+                ],
+            }
+        };
+
+        let overlay = make_overlay(&r, 0.0);
+        let mut wf_ss2 = frame(world.clone(), None);
+        wf_ss2.clear = [16.0 / 255.0, 32.0 / 255.0, 48.0 / 255.0];
+        wf_ss2.effects = Some(ScreenEffects::identity());
+        wf_ss2.presentation = Presentation {
+            supersample: 2,
+            pps: [0.0, 0.0],
+            frame_time: 0.0,
+            resets: 1,
+        };
+        let list_ss2 = DrawList {
+            world: Some(wf_ss2.clone()),
+            quads: vec![ui_quad.clone(), video_quad.clone()],
+            ramp: None,
+            lens: None,
+        };
+
+        r.render(&Destination::Hidden(dst), &list_ss2, Color::BLACK);
+        ensure_eq!(
+            r.gpu_live_of(Owner::Targets).textures,
+            3,
+            "Destination::Hidden warm-up allocates only 3 PostProcess textures"
+        );
+
+        r.take_frame_stats();
+        r.render_scaled_with_overlay(
+            &Destination::Canvas(dst),
+            &list_ss2,
+            Color::BLACK,
+            dst,
+            Some(&overlay),
+        );
+        let stats_ss2 = r.take_frame_stats();
+        ensure_eq!(
+            r.gpu_live_of(Owner::Targets).textures,
+            3,
+            "direct Destination::Canvas supersampled world allocates zero frame/offscreen targets"
+        );
+        ensure_eq!(
+            stats_ss2.passes,
+            2,
+            "supersampled world + UI + video + overlay uses 2 passes (scene + canvas)"
+        );
+        let actual_ss2 = read_canvas_top_down(&r, dst.0, dst.1, "canvas supersampled world")?;
+        ensure!(
+            pixel(&actual_ss2, dst.0, 20, 24)[1] > 240
+                && pixel(&actual_ss2, dst.0, 20, 24)[0] < 5
+                && pixel(&actual_ss2, dst.0, 20, 24)[2] < 5,
+            "upper-left world is nearer green: {:?}",
+            pixel(&actual_ss2, dst.0, 20, 24)
+        );
+        ensure!(
+            pixel(&actual_ss2, dst.0, 20, 76)[2] > 240 && pixel(&actual_ss2, dst.0, 20, 76)[1] < 5,
+            "lower-left world is blue: {:?}",
+            pixel(&actual_ss2, dst.0, 20, 76)
+        );
+        ensure_near!(
+            pixel(&actual_ss2, dst.0, 80, 12),
+            [255, 0, 0, 255],
+            2,
+            "UI quad top-left is RED"
+        );
+        ensure_near!(
+            pixel(&actual_ss2, dst.0, 110, 26),
+            [255, 255, 255, 255],
+            2,
+            "UI quad bottom-right is WHITE"
+        );
+
+        let expected_ss2 =
+            capture_scaled_with_overlay(&mut r, &list_ss2, Color::BLACK, dst, dst, Some(&overlay))
+                .await?;
+        compare_images(
+            &actual_ss2,
+            &expected_ss2,
+            dst.0,
+            dst.1,
+            1,
+            "canvas supersampled world + UI + video + overlay",
+        )?;
+
+        // 2. World (`supersample: 1`, identity effects -> `!through`):
+        let mut wf_ss1 = wf_ss2.clone();
+        wf_ss1.presentation = Presentation {
+            supersample: 1,
+            pps: [0.0, 0.0],
+            frame_time: 0.0,
+            resets: 2,
+        };
+        let list_ss1 = DrawList {
+            world: Some(wf_ss1),
+            quads: vec![ui_quad.clone()],
+            ramp: None,
+            lens: None,
+        };
+        r.render_scaled_with_overlay(
+            &Destination::Canvas(dst),
+            &list_ss1,
+            Color::BLACK,
+            dst,
+            Some(&overlay),
+        );
+        ensure_eq!(
+            r.presentation_target(),
+            Some(((128, 128), false)),
+            "supersample 1 identity world bypasses PostProcess"
+        );
+        ensure_eq!(
+            r.gpu_live_of(Owner::Targets).textures,
+            5,
+            "!through world allocates offscreen_frame + depth without frame_target"
+        );
+        let actual_ss1 = read_canvas_top_down(&r, dst.0, dst.1, "canvas !through world")?;
+        ensure!(
+            pixel(&actual_ss1, dst.0, 20, 24)[1] > 240 && pixel(&actual_ss1, dst.0, 20, 24)[0] < 5,
+            "!through world depth test kept green over red: {:?}",
+            pixel(&actual_ss1, dst.0, 20, 24)
+        );
+        let expected_ss1 =
+            capture_scaled_with_overlay(&mut r, &list_ss1, Color::BLACK, dst, dst, Some(&overlay))
+                .await?;
+        compare_images(
+            &actual_ss1,
+            &expected_ss1,
+            dst.0,
+            dst.1,
+            1,
+            "canvas !through world + UI + overlay",
+        )?;
+
+        let mut list_ss2_back = list_ss2.clone();
+        list_ss2_back.world.as_mut().unwrap().presentation.resets = 3;
+        r.render_scaled_with_overlay(
+            &Destination::Canvas(dst),
+            &list_ss2_back,
+            Color::BLACK,
+            dst,
+            Some(&overlay),
+        );
+        ensure_eq!(
+            r.gpu_live_of(Owner::Targets).textures,
+            3,
+            "returning to supersample 2 releases offscreen_frame and world_depth"
+        );
+        drop(r);
+
+        // 3. Fresh renderer: UI-only (`0` `Owner::Targets` bytes, `1` pass!) and `MenuLens`:
+        let mut r_ui = make();
+        let quad_tex_ui = r_ui.owning(Owner::Images, || {
+            let mut px = Vec::with_capacity(4 * 4 * 4);
+            for y in 0..4u32 {
+                for x in 0..4u32 {
+                    let c = match (x >= 2, y >= 2) {
+                        (false, false) => [255, 0, 0, 255],
+                        (true, false) => [0, 255, 0, 255],
+                        (false, true) => [0, 0, 255, 255],
+                        (true, true) => [255, 255, 255, 255],
+                    };
+                    px.extend_from_slice(&c);
+                }
+            }
+            r_ui.create_rgba_texture(4, 4, &px)
+        });
+        let overlay_ui = make_overlay(&r_ui, 0.0);
+        let clear_ui = Color {
+            r: 20.0 / 255.0,
+            g: 40.0 / 255.0,
+            b: 70.0 / 255.0,
+            a: 1.0,
+        };
+        let ui_only_list = DrawList {
+            world: None,
+            quads: vec![Quad::new(Rect::new(64.0, 48.0, 512.0, 384.0), &quad_tex_ui)],
+            ramp: None,
+            lens: None,
+        };
+        r_ui.take_frame_stats();
+        r_ui.render(&Destination::Canvas(dst), &ui_only_list, clear_ui);
+        let stats_render_ui = r_ui.take_frame_stats();
+        ensure_eq!(
+            r_ui.gpu_live_of(Owner::Targets).texture_bytes,
+            0,
+            "Renderer::render UI-only allocates 0 Owner::Targets bytes"
+        );
+        ensure_eq!(
+            stats_render_ui.passes,
+            1,
+            "Renderer::render UI-only uses 1 pass"
+        );
+        let actual_render_ui = read_canvas_top_down(&r_ui, dst.0, dst.1, "Renderer::render UI")?;
+        let expected_render_ui =
+            capture_scaled_with_overlay(&mut r_ui, &ui_only_list, clear_ui, dst, dst, None).await?;
+        compare_images(
+            &actual_render_ui,
+            &expected_render_ui,
+            dst.0,
+            dst.1,
+            1,
+            "Renderer::render UI-only",
+        )?;
+
+        r_ui.take_frame_stats();
+        r_ui.render_scaled_with_overlay(
+            &Destination::Canvas(dst),
+            &ui_only_list,
+            clear_ui,
+            dst,
+            Some(&overlay_ui),
+        );
+        let stats_ui_ov = r_ui.take_frame_stats();
+        ensure_eq!(
+            r_ui.gpu_live_of(Owner::Targets).texture_bytes,
+            0,
+            "UI-only + CanvasOverlay allocates 0 Owner::Targets bytes"
+        );
+        ensure_eq!(stats_ui_ov.passes, 1, "UI-only + CanvasOverlay uses 1 pass");
+        let actual_ui_ov = read_canvas_top_down(&r_ui, dst.0, dst.1, "canvas UI + overlay")?;
+        let expected_ui_ov = capture_scaled_with_overlay(
+            &mut r_ui,
+            &ui_only_list,
+            clear_ui,
+            dst,
+            dst,
+            Some(&overlay_ui),
+        )
+        .await?;
+        compare_images(
+            &actual_ui_ov,
+            &expected_ui_ov,
+            dst.0,
+            dst.1,
+            1,
+            "canvas UI-only + overlay",
+        )?;
+
+        // `MenuLens` (`drawn: 1`): quad 0 = background, quad 1 = lens map, quad 2 = post-lens cursor:
+        let lens_map = r_ui.owning(Owner::Images, || {
+            r_ui.create_rgba_texture(1, 1, &[255, 40, 0, 255])
+        });
+        let lens_list = DrawList {
+            world: None,
+            quads: vec![
+                Quad::new(Rect::SCREEN, &quad_tex_ui),
+                Quad::new(Rect::new(256.0, 192.0, 512.0, 384.0), &lens_map),
+                Quad::new(Rect::new(720.0, 80.0, 192.0, 160.0), &quad_tex_ui),
+            ],
+            ramp: None,
+            lens: Some(MenuLens {
+                drawn: 1,
+                presentation: Presentation {
+                    supersample: 2,
+                    pps: [0.0, 0.0],
+                    frame_time: 0.0,
+                    resets: 1,
+                },
+            }),
+        };
+        r_ui.take_frame_stats();
+        r_ui.render_scaled_with_overlay(
+            &Destination::Canvas(dst),
+            &lens_list,
+            Color::BLACK,
+            dst,
+            Some(&overlay_ui),
+        );
+        let stats_lens = r_ui.take_frame_stats();
+        ensure_eq!(
+            r_ui.gpu_live_of(Owner::Targets).textures,
+            3,
+            "MenuLens + CanvasOverlay allocates only 3 PostProcess textures"
+        );
+        ensure_eq!(
+            stats_lens.passes,
+            3,
+            "MenuLens + CanvasOverlay uses 3 passes (scene, distortion, canvas)"
+        );
+        let actual_lens = read_canvas_top_down(&r_ui, dst.0, dst.1, "canvas MenuLens")?;
+        let expected_lens = capture_scaled_with_overlay(
+            &mut r_ui,
+            &lens_list,
+            Color::BLACK,
+            dst,
+            dst,
+            Some(&overlay_ui),
+        )
+        .await?;
+        compare_images(
+            &actual_lens,
+            &expected_lens,
+            dst.0,
+            dst.1,
+            1,
+            "canvas MenuLens + cursor + overlay",
+        )?;
+
+        // 4. Letterboxed `size != dst_size` (`64 × 48` in `128 × 100`) +
+        //    `console_lift_px = 10.0` + non-identity `GammaRamp` + `CanvasOverlay`:
+        let ramp_table: [u16; 256] =
+            std::array::from_fn(|i| (257 * i as u32 + 8192).min(65535) as u16);
+        let lifted_overlay = make_overlay(&r_ui, 10.0);
+        let ramped_list = DrawList {
+            world: None,
+            quads: vec![Quad::new(Rect::SCREEN, &quad_tex_ui)],
+            ramp: Some(ramp_table),
+            lens: None,
+        };
+        let sub_size = (64u32, 48u32);
+        r_ui.render_scaled_with_overlay(
+            &Destination::Canvas(dst),
+            &ramped_list,
+            Color::BLACK,
+            sub_size,
+            Some(&lifted_overlay),
+        );
+        let actual_ramped =
+            read_canvas_top_down(&r_ui, dst.0, dst.1, "canvas letterbox + lift + ramp")?;
+        ensure_eq!(
+            pixel(&actual_ramped, dst.0, 10, 95),
+            [32, 32, 32, 255],
+            "bottom lifted bar is mapped through gamma ramp entry(0)"
+        );
+        ensure_near!(
+            pixel(&actual_ramped, dst.0, 20, 10),
+            [255, 32, 32, 255],
+            2,
+            "lifted top-left quadrant is ramped RED"
+        );
+        ensure_near!(
+            pixel(&actual_ramped, dst.0, 20, 75),
+            [32, 32, 255, 255],
+            2,
+            "lifted bottom-left quadrant is ramped BLUE"
+        );
+        let expected_ramped = capture_scaled_with_overlay(
+            &mut r_ui,
+            &ramped_list,
+            Color::BLACK,
+            sub_size,
+            dst,
+            Some(&lifted_overlay),
+        )
+        .await?;
+        compare_images(
+            &actual_ramped,
+            &expected_ramped,
+            dst.0,
+            dst.1,
+            1,
+            "canvas letterboxed + lifted + ramped + overlay",
+        )?;
+
+        let unramped_list = DrawList {
+            ramp: None,
+            ..ramped_list
+        };
+        r_ui.render_scaled_with_overlay(
+            &Destination::Canvas(dst),
+            &unramped_list,
+            Color::BLACK,
+            sub_size,
+            Some(&lifted_overlay),
+        );
+        let actual_unramped =
+            read_canvas_top_down(&r_ui, dst.0, dst.1, "canvas letterbox + lift unramped")?;
+        ensure_eq!(
+            pixel(&actual_unramped, dst.0, 10, 95),
+            [0, 0, 0, 255],
+            "unramped bottom lifted bar is opaque black"
+        );
+        let expected_unramped = capture_scaled_with_overlay(
+            &mut r_ui,
+            &unramped_list,
+            Color::BLACK,
+            sub_size,
+            dst,
+            Some(&lifted_overlay),
+        )
+        .await?;
+        compare_images(
+            &actual_unramped,
+            &expected_unramped,
+            dst.0,
+            dst.1,
+            1,
+            "canvas letterboxed + lifted unramped + overlay",
+        )?;
+        drop(r_ui);
+
+        // Switching back to native `dst` UI-only drops `offscreen_frame`:
+        let mut r_clean = make();
+        r_clean.render_scaled_with_overlay(
+            &Destination::Canvas(dst),
+            &unramped_list,
+            Color::BLACK,
+            sub_size,
+            Some(&lifted_overlay),
+        );
+        ensure_eq!(
+            r_clean.gpu_live_of(Owner::Targets).textures,
+            1,
+            "letterboxed UI-only allocates 1 offscreen_frame texture"
+        );
+        r_clean.render_scaled_with_overlay(
+            &Destination::Canvas(dst),
+            &ui_only_list,
+            clear_ui,
+            dst,
+            Some(&overlay_ui),
+        );
+        ensure_eq!(
+            r_clean.gpu_live_of(Owner::Targets).textures,
+            0,
+            "switching back to native dst UI-only drops offscreen_frame"
+        );
+
+        Ok(String::from(
+            "world+ui+video+overlay, !through, lens, and lifted+ramped letterbox matched",
+        ))
+    }
+    .await;
+
+    let r_restore = make();
+    let _ = resize_canvas(&r_restore, 4, 4);
+    run_checks
+}

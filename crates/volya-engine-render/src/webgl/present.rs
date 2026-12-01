@@ -380,6 +380,59 @@ impl PostProcess {
         true
     }
 
+    /// [`PostProcess::draw`] directly into the bottom-up canvas default
+    /// framebuffer (`None`) of `screen` pixels, then `overlay` (the menus, HUD
+    /// and canvas overlay) in the same pass.
+    pub(crate) fn draw_canvas(
+        &mut self,
+        gl: &Gl,
+        empty: &VertexArray,
+        screen: (u32, u32),
+        presentation: &Presentation,
+        distortion: Distortion,
+        overlay: impl FnOnce(),
+    ) -> bool {
+        let Some(t) = self.targets.clone() else {
+            return false;
+        };
+        if t.size.1 != t.screen.1 {
+            self.effects.blur = 1.0;
+        }
+        self.step_noise(presentation.frame_time);
+        let corners = quad_canvas(
+            t.screen,
+            t.size,
+            &self.effects,
+            presentation.pps,
+            self.offsets,
+        );
+        let bytes = quad_constants(t.screen, &corners, &self.effects);
+        gl.write_buffer(&self.constants, 0, &bytes);
+        let distort = if distortion.drawn {
+            &t.distort
+        } else {
+            &self.cleared
+        };
+        Renderer::begin_canvas_pass_named(gl, "presentation", screen, Some([0.0, 0.0, 0.0, 1.0]));
+        crate::stats::pipeline();
+        gl.use_program(if distortion.pass {
+            &self.postprocess_d_flipped
+        } else {
+            &self.postprocess_flipped
+        });
+        gl.set_raster(&RasterState::OPAQUE);
+        crate::stats::bind_group();
+        gl.bind_uniforms(points::POST, &self.constants, 0, CONSTANTS);
+        gl.bind_texture(units::OTHER, &t.colour, &self.scene_sampler);
+        gl.bind_texture(units::OTHER + 1, &self.noise, &self.noise_sampler);
+        gl.bind_texture(units::OTHER + 2, distort, &self.scene_sampler);
+        gl.bind_vertex_array(empty);
+        crate::stats::draw();
+        gl.draw_arrays(C::TRIANGLE_STRIP, 0, 4, 1);
+        overlay();
+        true
+    }
+
     /// Draws an eye's `[0..eye_size.0, 0..eye_size.1]` scene into `[0..eye_size]`
     /// of `screen` (top-down offscreen [`Target`], before a gamma-ramp pass).
     #[allow(clippy::too_many_arguments)]

@@ -14,7 +14,7 @@ use super::{LINEAR_CLAMPED, Target, Texture, link, points, units};
 
 const VERTICES_PER_QUAD: u64 = 6;
 const OVERLAY_VERTEX_BYTES: u64 = 104;
-const UNIFORM_BYTES: u64 = 16;
+const UNIFORM_BYTES: u64 = 32;
 
 const OVERLAY_LAYOUT: VertexLayout = VertexLayout {
     stride: OVERLAY_VERTEX_BYTES as u32,
@@ -246,12 +246,26 @@ impl OverlayPass {
     }
 
     pub(crate) fn draw(&mut self, gl: &Gl, target: &Target, overlay: &CanvasOverlay) {
-        if overlay.primitives.is_empty() {
-            return;
+        if self.draw_into(gl, Some(&target.framebuffer), target.size(), overlay) {
+            crate::stats::submit();
         }
-        let (tw, th) = target.size();
-        if tw == 0 || th == 0 {
-            return;
+    }
+
+    /// Composites `overlay` directly onto the bound bottom-up canvas default
+    /// framebuffer (`None`) of `size` device pixels.
+    pub(crate) fn draw_canvas(&mut self, gl: &Gl, size: (u32, u32), overlay: &CanvasOverlay) {
+        self.draw_into(gl, None, size, overlay);
+    }
+
+    fn draw_into(
+        &mut self,
+        gl: &Gl,
+        framebuffer: Option<&crate::gl::Framebuffer>,
+        (tw, th): (u32, u32),
+        overlay: &CanvasOverlay,
+    ) -> bool {
+        if overlay.primitives.is_empty() || tw == 0 || th == 0 {
+            return false;
         }
 
         let frame_tex = overlay.frame.as_ref().map_or(&self.dummy, |t| &t.texture);
@@ -266,7 +280,7 @@ impl OverlayPass {
         }
         let vertex_count = (self.scratch.len() as u64 / OVERLAY_VERTEX_BYTES) as u32;
         if vertex_count == 0 {
-            return;
+            return false;
         }
 
         if self.scratch.len() as u64 > self.vertices.buffer.size() {
@@ -277,19 +291,28 @@ impl OverlayPass {
         }
         gl.write_buffer(&self.vertices.buffer, 0, &self.scratch);
 
-        let scales = [
+        let (y_sign, y_bias) = if framebuffer.is_some() {
+            (1.0, 0.0)
+        } else {
+            (-1.0, th as f32)
+        };
+        let uniforms = [
             2.0 / tw as f32,
             2.0 / th as f32,
             1.0 / fw.max(1) as f32,
             1.0 / fh.max(1) as f32,
+            y_sign,
+            y_bias,
+            0.0,
+            0.0,
         ];
         let mut ubytes = [0u8; UNIFORM_BYTES as usize];
-        for (i, v) in scales.into_iter().enumerate() {
+        for (i, v) in uniforms.into_iter().enumerate() {
             ubytes[i * 4..i * 4 + 4].copy_from_slice(&v.to_le_bytes());
         }
         gl.write_buffer(&self.uniforms, 0, &ubytes);
 
-        gl.bind_draw_framebuffer(Some(&target.framebuffer));
+        gl.bind_draw_framebuffer(framebuffer);
         gl.viewport(0, 0, tw as i32, th as i32);
         gl.depth_range(0.0, 1.0);
         crate::stats::buffer();
@@ -303,7 +326,7 @@ impl OverlayPass {
         gl.bind_texture(units::OTHER + 1, atlas_tex, &self.atlas_sampler);
         crate::stats::draw();
         gl.draw_arrays(C::TRIANGLES, 0, vertex_count, 1);
-        crate::stats::submit();
+        true
     }
 }
 

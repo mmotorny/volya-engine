@@ -14,6 +14,9 @@
 struct OverlayUniforms {
     // `(2.0 / canvas_width, 2.0 / canvas_height, 1.0 / frame_width, 1.0 / frame_height)`
     scales: vec4<f32>,
+    // `(y_sign, y_bias, 0.0, 0.0)`: `(1.0, 0.0)` for top-down offscreen targets,
+    // `(-1.0, canvas_height)` for the bottom-up canvas default framebuffer.
+    flip: vec4<f32>,
 }
 
 @group(0) @binding(0) var<uniform> overlay: OverlayUniforms;
@@ -46,7 +49,7 @@ fn vs_overlay(
 ) -> VertexOut {
     let ndc = vec2<f32>(
         pos.x * overlay.scales.x - 1.0,
-        1.0 - pos.y * overlay.scales.y,
+        (1.0 - pos.y * overlay.scales.y) * overlay.flip.x,
     );
     var out: VertexOut;
     out.position = vec4<f32>(ndc, 0.0, 1.0);
@@ -70,7 +73,10 @@ fn sd_round_box(p: vec2<f32>, half_extents: vec2<f32>, radius: f32) -> f32 {
 fn fs_overlay(in: VertexOut) -> @location(0) vec4<f32> {
     let kind = i32(round(in.extra.y));
     let opacity = in.extra.x;
-    let p = in.position.xy;
+    let p = vec2<f32>(
+        in.position.x,
+        overlay.flip.y + overlay.flip.x * in.position.y,
+    );
 
     if kind == 0 {
         // Disc: geom = (cx, cy, radius, rim_width)

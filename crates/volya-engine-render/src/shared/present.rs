@@ -214,6 +214,34 @@ pub fn quad(
     ]
 }
 
+/// [`quad`] with `tc0`, `tc1` and `tc2` shifted back by half a screen pixel so
+/// `vs_quad_flipped` (whose positions span `[u, v] .. [u + W, v + H]` without
+/// `vs_quad`'s `+0.5` shift) samples the exact same target and noise coordinates
+/// at every top-down screen pixel `(i, j)` when drawing directly into the
+/// bottom-up canvas default framebuffer (`None`).
+pub fn quad_canvas(
+    screen: (u32, u32),
+    target: (u32, u32),
+    effects: &ScreenEffects,
+    pps: [f32; 2],
+    offsets: [u32; 2],
+) -> [Corner; 4] {
+    let base = quad(screen, target, effects, pps, offsets);
+    let (w, h) = (screen.0.max(1) as f32, screen.1.max(1) as f32);
+    let shift = |tl: [f32; 2], br: [f32; 2], c: [f32; 2]| {
+        [
+            c[0] - 0.5 * (br[0] - tl[0]) / w,
+            c[1] - 0.5 * (br[1] - tl[1]) / h,
+        ]
+    };
+    std::array::from_fn(|k| Corner {
+        position: base[k].position,
+        tc0: shift(base[0].tc0, base[3].tc0, base[k].tc0),
+        tc1: shift(base[0].tc1, base[3].tc1, base[k].tc1),
+        tc2: shift(base[0].tc2, base[3].tc2, base[k].tc2),
+    })
+}
+
 /// Quad corners for `vs_quad_flipped` drawing an eye image of `eye_size`
 /// rendered into `[0..eye_size.0, 0..eye_size.1]` of a `target` texture
 /// (`target.0 >= eye_size.0`, `target.1 >= eye_size.1`) directly into an
@@ -477,6 +505,44 @@ mod tests {
                 (v * 1024.0 - 0.5 - (2.0 * j + 0.5)).abs() < 1e-3,
                 "2x j={j}: v={v}"
             );
+        }
+    }
+
+    #[test]
+    fn canvas_quad_matches_offscreen_quad_at_every_pixel_centre() {
+        for (screen, target, dual, pps) in [
+            ((1024, 768), (1448, 1086), [0.0, 0.0], [0.0, 0.0]),
+            ((2868, 1320), (2048, 1870), [0.1, 0.2], [2.0, -3.0]),
+            ((64, 48), (64, 48), [0.05, 0.0], [0.0, 0.0]),
+        ] {
+            let mut e = ScreenEffects::identity();
+            if target.1 != screen.1 {
+                e.blur = 1.0;
+            }
+            e.dual = dual;
+            let off = quad(screen, target, &e, pps, [3, 7]);
+            let can = quad_canvas(screen, target, &e, pps, [3, 7]);
+            let (w, h) = (screen.0 as f32, screen.1 as f32);
+            for (i, j) in [(0.0f32, 0.0f32), (17.0, 29.0), (w - 1.0, h - 1.0)] {
+                // `vs_quad` shifts `off` positions by `+0.5`, evaluated at `(i + 0.5, j + 0.5)`:
+                let tx_off = (i - off[0].position[0]) / w;
+                let ty_off = (j - off[0].position[1]) / h;
+                // `vs_quad_flipped` evaluates `can` (unshifted) at `(i + 0.5, j + 0.5)`:
+                let tx_can = (i + 0.5 - can[0].position[0]) / w;
+                let ty_can = (j + 0.5 - can[0].position[1]) / h;
+                for (tl_o, br_o, tl_c, br_c) in [
+                    (off[0].tc0, off[3].tc0, can[0].tc0, can[3].tc0),
+                    (off[0].tc1, off[3].tc1, can[0].tc1, can[3].tc1),
+                    (off[0].tc2, off[3].tc2, can[0].tc2, can[3].tc2),
+                ] {
+                    let u_off = tl_o[0] + tx_off * (br_o[0] - tl_o[0]);
+                    let v_off = tl_o[1] + ty_off * (br_o[1] - tl_o[1]);
+                    let u_can = tl_c[0] + tx_can * (br_c[0] - tl_c[0]);
+                    let v_can = tl_c[1] + ty_can * (br_c[1] - tl_c[1]);
+                    assert!((u_off - u_can).abs() < 1e-5, "{u_off} != {u_can}");
+                    assert!((v_off - v_can).abs() < 1e-5, "{v_off} != {v_can}");
+                }
+            }
         }
     }
 }

@@ -179,6 +179,14 @@ const CHECKS: &[(&str, Run)] = &[
         "XR frustum-culled distortion, unblurred menu lens, and cached tight HUD sub-quads",
         |m| Box::pin(world::xr_frustum_distortion_unblurred_lens_and_cached_hud_subquads(m)),
     ),
+    (
+        "canvas destination presents world, menu lens, ramp, lift and overlay without frame blit",
+        |m| {
+            Box::pin(
+                world::canvas_destination_presents_world_lens_ramp_lift_and_overlay_without_blit(m),
+            )
+        },
+    ),
 ];
 
 /// Every check's name, in order.

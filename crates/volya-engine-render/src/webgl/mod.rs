@@ -2,9 +2,9 @@
 // SPDX-License-Identifier: BSD-3-Clause
 
 //! The renderer over the GL layer (`crate::gl`; docs/architecture/
-//! rendering.md, The GL renderer). The programs flip positions in y, so a
-//! texture's first row is the picture's top. Every pass draws into the renderer's own frame, which
-//! is then copied, flipped, into the [`Destination`].
+//! rendering.md, The GL renderer). Offscreen passes flip positions in y, so
+//! a texture's first row is the picture's top; the last pass draws straight
+//! into the [`Destination`]'s bottom-up framebuffer, with no frame copied.
 //!
 //! Colour values pass through unchanged (no sRGB conversion).
 
@@ -415,6 +415,10 @@ pub struct Renderer {
     ui: gl::Program,
     /// For Y'CbCr video textures.
     movie: gl::Program,
+    /// Unflipped UI and movie programs, for the canvas's bottom-up default
+    /// framebuffer.
+    ui_canvas: gl::Program,
+    movie_canvas: gl::Program,
     sampler: gl::Sampler,
     /// For video textures.
     movie_sampler: gl::Sampler,
@@ -434,14 +438,14 @@ pub struct Renderer {
     depth: Option<gl::Texture>,
     /// The latest target drawn straight into with that depth buffer.
     world_framebuffer: Option<Framebuffer>,
-    /// The frame every pass ends in, shown in the destination.
-    frame: Option<Target>,
-    /// The frame [`Renderer::render_scaled`] draws into.
+    /// The frame drawn at the game's size before the canvas or a layer gets
+    /// it: when scaled, lifted, ramped, or a world drawn straight (the
+    /// canvas has no depth buffer).
     offscreen: Option<Target>,
     /// Dedicated `1600 × 1200` targets for [`Renderer::render_xr`]'s world-space
     /// UI plane (`xr_screen` carries a full mip chain for trilinear sampling;
     /// `xr_offscreen` carries level 0 when a gamma ramp is active; kept separate
-    /// from `frame`/`offscreen` so per-eye stereo world targets never thrash sizes).
+    /// from `offscreen` so per-eye stereo world targets never thrash sizes).
     xr_screen: Option<Target>,
     xr_offscreen: Option<Target>,
     /// Cached unattached framebuffer, 2-layer transient depth array, and
@@ -582,6 +586,8 @@ impl Renderer {
         let mut renderer = g.owning(Owner::Renderer, || Self {
             ui,
             movie,
+            ui_canvas: link(g, "ui", "vs_canvas", "fs", &[(0, 0)], 0),
+            movie_canvas: link(g, "ui", "vs_canvas", "fs_movie", &[(0, 0)], 0),
             sampler: g.sampler(LINEAR_CLAMPED),
             movie_sampler,
             vertices: UiVertices::new(g, 64),
@@ -592,7 +598,6 @@ impl Renderer {
             light_draws: 0,
             depth: None,
             world_framebuffer: None,
-            frame: None,
             offscreen: None,
             xr_screen: None,
             xr_offscreen: None,
@@ -883,15 +888,6 @@ impl Renderer {
         Target::new(&self.gl, size)
     }
 
-    /// The frame shown in a destination of `size`.
-    fn frame_target(&mut self, size: (u32, u32)) -> Target {
-        if self.frame.as_ref().is_none_or(|t| t.size() != size) {
-            self.frame = None;
-            self.frame = Some(self.make_target(size));
-        }
-        self.frame.clone().expect("frame")
-    }
-
     /// The frame drawn into before it is scaled or shown through the ramp,
     /// `size` pixels.
     fn offscreen_frame(&mut self, size: (u32, u32)) -> Target {
@@ -986,59 +982,72 @@ impl Renderer {
         self.xr_offscreen_array.clone().expect("xr offscreen array")
     }
 
-    /// Copies `frame` into `destination`, flipped (the frame's first row is
-    /// the picture's top; a framebuffer's is its bottom). External
-    /// [`Destination::Framebuffer`] targets draw their final presentation or
-    /// ramp pass directly instead of calling `blitFramebuffer`
-    /// (`docs/architecture/vr.md` §Stereo rendering).
-    fn show(&self, frame: &Target, destination: &Destination) {
-        let (w, h) = frame.size();
-        match *destination {
-            Destination::Canvas(_) => {
-                self.gl.bind_draw_framebuffer(None);
-                self.gl
-                    .blit(&frame.framebuffer, w, h, [0, 0, w as i32, h as i32], true);
-            }
-            Destination::Framebuffer(fb, viewport) => {
-                let size = (w, h);
-                let rect = [
-                    0.0,
-                    0.0,
-                    viewport[2].max(0) as f32,
-                    viewport[3].max(0) as f32,
-                ];
-                self.ramp.draw_external(
-                    &self.gl,
-                    &self.empty,
-                    frame,
-                    size,
-                    fb,
-                    viewport,
-                    rect,
-                    None,
-                );
-                stats::submit();
-            }
-            Destination::Hidden(_) => {}
-        }
-    }
-
     /// Draws `list` into `destination` (cleared to `clear` first, or to
     /// the world's clear colour when it has a world); through the list's
-    /// gamma ramp, if any.
-    ///
-    /// A [`Destination::Framebuffer`] goes through
-    /// [`Renderer::render_scaled_with_overlay`]: stereo eyes are drawn into
-    /// their viewports without `blitFramebuffer`.
+    /// gamma ramp, if any: [`Renderer::render_scaled_with_overlay`] at the
+    /// destination's own size, its last pass straight into the destination
+    /// (no `blitFramebuffer`).
     pub fn render(&mut self, destination: &Destination, list: &DrawList, clear: Color) {
-        if let Destination::Framebuffer(..) = destination {
-            self.render_scaled_with_overlay(destination, list, clear, destination.size(), None);
+        self.render_scaled_with_overlay(destination, list, clear, destination.size(), None);
+    }
+
+    /// The warm-up's frame ([`Destination::Hidden`]) of `size`: drawn as
+    /// shown, into the presentation's targets and a 1 × 1 scratch target
+    /// rather than a frame of the canvas's size.
+    fn render_hidden_frame(&mut self, list: &DrawList, clear: Color, size: (u32, u32)) {
+        if size.0 == 0 || size.1 == 0 {
             return;
         }
-        let frame = self.frame_target(destination.size());
-        self.draw_ramped(&frame, list, clear);
-        self.show(&frame, destination);
-        self.gl.end_timed_frame();
+        if list.ramp.is_none()
+            && let Some(frame) = &list.world
+        {
+            let p = frame.presentation;
+            self.post.prepare(&self.gl, size, p.supersample, p.resets);
+            if let Some(e) = frame.effects {
+                self.post.effects = e;
+            }
+            if self.post.use_target(p.supersample)
+                && let Some(t) = self.post.targets.clone()
+            {
+                self.offscreen = None;
+                self.world_framebuffer = None;
+                self.depth = None;
+                self.post.used = true;
+                let batches = self.upload_vertices(list);
+                let cam = frame.camera_view();
+                let distortion = tracing::info_span!("render.world").in_scope(|| {
+                    self.encode_frame(&t.scene, t.size, frame, &cam, Some(&t.distortion))
+                });
+                let scratch = self.make_target((1, 1));
+                let gl = self.gl.clone();
+                let (ui, movie) = (&self.ui, &self.movie);
+                let samplers = [&self.sampler, &self.movie_sampler];
+                let vertices = &self.vertices.array;
+                tracing::info_span!("render.post").in_scope(|| {
+                    self.post
+                        .draw(&gl, &self.empty, &scratch, &p, distortion, || {
+                            draw_quads(&gl, vertices, [ui, movie], samplers, &list.quads, &batches)
+                        });
+                });
+                self.post.distorted = distortion.pass;
+                stats::submit();
+                return;
+            }
+        }
+        let frame = self.offscreen_frame(size);
+        self.draw(&frame, list, clear);
+        if let Some(table) = &list.ramp {
+            let scratch = self.make_target((1, 1));
+            self.ramp.draw(
+                &self.gl,
+                &self.empty,
+                &frame,
+                &scratch,
+                [0.0, 0.0, 1.0, 1.0],
+                table,
+            );
+            stats::submit();
+        }
     }
 
     /// Renders one WebXR frame into `target` (`docs/architecture/vr.md`
@@ -1314,6 +1323,29 @@ impl Renderer {
         Self::begin_pass_named(gl, "ui", framebuffer, size, clear, depth);
     }
 
+    /// Binds the canvas's default framebuffer for a pass of `size` pixels
+    /// and clears its colour to `clear` when given.
+    pub(crate) fn begin_canvas_pass(gl: &Gl, size: (u32, u32), clear: Option<[f32; 4]>) {
+        Self::begin_canvas_pass_named(gl, "ui", size, clear);
+    }
+
+    /// [`Renderer::begin_canvas_pass`], its GPU time counted as `name`'s.
+    pub(crate) fn begin_canvas_pass_named(
+        gl: &Gl,
+        name: &'static str,
+        size: (u32, u32),
+        clear: Option<[f32; 4]>,
+    ) {
+        stats::pass();
+        gl.bind_draw_framebuffer(None);
+        gl.begin_timed_pass(name);
+        gl.viewport(0, 0, size.0 as i32, size.1 as i32);
+        gl.depth_range(0.0, 1.0);
+        if clear.is_some() {
+            gl.clear(clear, None);
+        }
+    }
+
     /// [`Renderer::begin_pass`], its GPU time counted as `name`'s.
     pub(crate) fn begin_pass_named(
         gl: &Gl,
@@ -1446,7 +1478,7 @@ impl Renderer {
 
     /// As [`Renderer::render_scaled`], additionally shifting the letterboxed
     /// game frame upward by `overlay.console_lift_px` device pixels and
-    /// compositing `overlay` onto [`Destination::Canvas`] before presentation
+    /// compositing `overlay` straight onto [`Destination::Canvas`]
     /// (`#1327`; [`Destination::Framebuffer`] ignores `overlay`).
     pub fn render_scaled_with_overlay(
         &mut self,
@@ -1492,7 +1524,7 @@ impl Renderer {
                 &self.empty,
                 &frame,
                 size,
-                fb,
+                Some(fb),
                 viewport,
                 rect,
                 list.ramp.as_ref(),
@@ -1501,20 +1533,213 @@ impl Renderer {
             self.gl.end_timed_frame();
             return;
         }
-        let frame = self.frame_target(destination.size());
-        let lift = if matches!(destination, Destination::Canvas(_)) {
-            overlay.map_or(0.0, |o| o.console_lift_px)
-        } else {
-            0.0
-        };
-        self.draw_scaled(&frame, list, clear, size, lift);
-        if matches!(destination, Destination::Canvas(_))
-            && let Some(overlay) = overlay
-        {
-            self.overlay.draw(&self.gl, &frame, overlay);
+        match *destination {
+            Destination::Hidden(dst_size) => {
+                let size = if size.0 == 0 || size.1 == 0 {
+                    dst_size
+                } else {
+                    size
+                };
+                self.render_hidden_frame(list, clear, size);
+            }
+            Destination::Canvas(dst_size) => {
+                self.render_canvas(dst_size, list, clear, size, overlay);
+            }
+            Destination::Framebuffer(..) => unreachable!("drawn above"),
         }
-        self.show(&frame, destination);
         self.gl.end_timed_frame();
+    }
+
+    /// [`Renderer::render_scaled_with_overlay`] onto the canvas of
+    /// `dst_size`: at its own size, without a ramp or lift, straight into
+    /// it ([`Renderer::draw_canvas_direct`]); otherwise through the
+    /// offscreen frame, fitted, lifted and ramped into it in one pass.
+    fn render_canvas(
+        &mut self,
+        dst_size: (u32, u32),
+        list: &DrawList,
+        clear: Color,
+        size: (u32, u32),
+        overlay: Option<&CanvasOverlay>,
+    ) {
+        if dst_size.0 == 0 || dst_size.1 == 0 {
+            return;
+        }
+        let (size, lift) = if size.0 == 0 || size.1 == 0 {
+            (dst_size, 0.0)
+        } else {
+            let lift = overlay
+                .map(|o| o.console_lift_px)
+                .filter(|l| l.is_finite())
+                .map_or(0.0, |l| l.max(0.0));
+            (size, lift)
+        };
+        if size == dst_size
+            && lift == 0.0
+            && list.ramp.is_none()
+            && self.draw_canvas_direct(dst_size, list, clear, overlay)
+        {
+            return;
+        }
+        let frame = self.offscreen_frame(size);
+        self.draw(&frame, list, clear);
+        let [x, mut y, w, h] = if size == dst_size {
+            [0.0, 0.0, dst_size.0 as f32, dst_size.1 as f32]
+        } else {
+            volya_engine_formats::ui::Resolution::new(size.0, size.1)
+                .letterbox((dst_size.0 as f32, dst_size.1 as f32))
+        };
+        y -= lift;
+        let viewport = [
+            0,
+            0,
+            dst_size.0.min(i32::MAX as u32) as i32,
+            dst_size.1.min(i32::MAX as u32) as i32,
+        ];
+        self.ramp.draw_external(
+            &self.gl,
+            &self.empty,
+            &frame,
+            size,
+            None,
+            viewport,
+            [x, y, w, h],
+            list.ramp.as_ref(),
+        );
+        if let Some(overlay) = overlay {
+            self.overlay.draw_canvas(&self.gl, dst_size, overlay);
+        }
+        stats::submit();
+    }
+
+    /// Presents `list` and `overlay` straight into the canvas of `dst_size`,
+    /// without the offscreen frame. Returns `false` only for a world drawn
+    /// without the presentation's target, which needs the offscreen frame
+    /// and the world's depth (the canvas has no depth buffer).
+    fn draw_canvas_direct(
+        &mut self,
+        dst_size: (u32, u32),
+        list: &DrawList,
+        clear: Color,
+        overlay: Option<&CanvasOverlay>,
+    ) -> bool {
+        if let Some(frame) = &list.world {
+            let p = frame.presentation;
+            self.post
+                .prepare(&self.gl, dst_size, p.supersample, p.resets);
+            if let Some(e) = frame.effects {
+                self.post.effects = e;
+            }
+            let through = self.post.use_target(p.supersample);
+            let Some(t) = self.post.targets.clone().filter(|_| through) else {
+                return false;
+            };
+            self.offscreen = None;
+            self.world_framebuffer = None;
+            self.depth = None;
+            self.post.used = true;
+            let batches = self.upload_vertices(list);
+            let cam = frame.camera_view();
+            let distortion = tracing::info_span!("render.world")
+                .in_scope(|| self.encode_frame(&t.scene, t.size, frame, &cam, Some(&t.distortion)));
+            let gl = self.gl.clone();
+            let (ui_canvas, movie_canvas) = (&self.ui_canvas, &self.movie_canvas);
+            let samplers = [&self.sampler, &self.movie_sampler];
+            let vertices = &self.vertices.array;
+            tracing::info_span!("render.post").in_scope(|| {
+                self.post
+                    .draw_canvas(&gl, &self.empty, dst_size, &p, distortion, || {
+                        draw_quads(
+                            &gl,
+                            vertices,
+                            [ui_canvas, movie_canvas],
+                            samplers,
+                            &list.quads,
+                            &batches,
+                        )
+                    });
+            });
+            self.post.distorted = distortion.pass;
+            if let Some(overlay) = overlay {
+                self.overlay.draw_canvas(&self.gl, dst_size, overlay);
+            }
+            stats::submit();
+            return true;
+        }
+
+        self.offscreen = None;
+        self.particles.clear_last_upload();
+        let mut batches = self.upload_vertices(list);
+        if let Some(lens) = list.lens {
+            let p = lens.presentation;
+            self.post
+                .prepare(&self.gl, dst_size, p.supersample, p.resets);
+            if let Some(t) = self.post.targets.clone() {
+                let menu = clip_batches(&batches, 0..lens.drawn);
+                let map = clip_batches(&batches, lens.drawn..lens.drawn + 1);
+                let over = clip_batches(&batches, lens.drawn + 1..list.quads.len());
+                Self::begin_pass(&self.gl, &t.scene, t.size, Some(clear.rgba()), None);
+                self.draw_quads(&list.quads, &menu);
+                let neutral = 127.0 / 255.0;
+                Self::begin_pass_named(
+                    &self.gl,
+                    "distortion",
+                    &t.distortion,
+                    t.size,
+                    Some([neutral; 4]),
+                    None,
+                );
+                self.draw_quads(&list.quads, &map);
+                let gl = self.gl.clone();
+                let (ui_canvas, movie_canvas) = (&self.ui_canvas, &self.movie_canvas);
+                let samplers = [&self.sampler, &self.movie_sampler];
+                let vertices = &self.vertices.array;
+                let distortion = Distortion {
+                    pass: true,
+                    drawn: true,
+                };
+                tracing::info_span!("render.post").in_scope(|| {
+                    self.post
+                        .draw_canvas(&gl, &self.empty, dst_size, &p, distortion, || {
+                            draw_quads(
+                                &gl,
+                                vertices,
+                                [ui_canvas, movie_canvas],
+                                samplers,
+                                &list.quads,
+                                &over,
+                            )
+                        });
+                });
+                self.post.used = true;
+                self.post.distorted = true;
+                if let Some(overlay) = overlay {
+                    self.overlay.draw_canvas(&self.gl, dst_size, overlay);
+                }
+                stats::submit();
+                return true;
+            }
+            let n = list.quads.len();
+            batches = [0..lens.drawn, lens.drawn + 1..n]
+                .into_iter()
+                .flat_map(|r| clip_batches(&batches, r))
+                .collect();
+        }
+
+        Self::begin_canvas_pass(&self.gl, dst_size, Some(clear.rgba()));
+        draw_quads(
+            &self.gl,
+            &self.vertices.array,
+            [&self.ui_canvas, &self.movie_canvas],
+            [&self.sampler, &self.movie_sampler],
+            &list.quads,
+            &batches,
+        );
+        if let Some(overlay) = overlay {
+            self.overlay.draw_canvas(&self.gl, dst_size, overlay);
+        }
+        stats::submit();
+        true
     }
 
     /// The draw calls and state changes made since the last call (#387).
@@ -1707,6 +1932,8 @@ impl Renderer {
         let mut drawn = false;
         let distorted = match self.post.targets.clone().filter(|_| through) {
             Some(t) => {
+                self.world_framebuffer = None;
+                self.depth = None;
                 let cam = frame.camera_view();
                 let distortion = tracing::info_span!("render.world").in_scope(|| {
                     self.encode_frame(&t.scene, t.size, frame, &cam, Some(&t.distortion))
@@ -2052,7 +2279,7 @@ impl Renderer {
                                 &self.empty,
                                 offscreen,
                                 target_size,
-                                framebuffer,
+                                Some(framebuffer),
                                 eye_view.viewport,
                                 rect,
                                 Some(table),
@@ -2151,7 +2378,7 @@ impl Renderer {
                         &self.empty,
                         offscreen,
                         eye_size,
-                        framebuffer,
+                        Some(framebuffer),
                         eye_view.viewport,
                         rect,
                         Some(table),
