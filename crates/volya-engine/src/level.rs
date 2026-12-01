@@ -3429,7 +3429,8 @@ impl LevelScreen {
         // The previous frame's drawing gathers its objects after that
         // frame's sound rules (sound-weather-ambient.md 4.3): the player's
         // sky rays from where it ended, before this frame moves anything.
-        self.objects_gathered();
+        tracing::trace_span!(target: "bench", "level.sky_rays")
+            .in_scope(|| self.objects_gathered());
         self.frames += 1;
         self.frame_s = elapsed as f32 / 1000.0;
         // The previous frame's idle sound starts and stops were the sound
@@ -3460,39 +3461,43 @@ impl LevelScreen {
         // physics-shells.md 8.2: the objects' frame updates read their
         // shells before the frame's steps (physics-world.md 2.1).
         tracing::info_span!("engine.physics").in_scope(|| {
-            self.shells_frame_update();
+            tracing::trace_span!(target: "bench", "physics.shells_frame")
+                .in_scope(|| self.shells_frame_update());
             // physics-world.md 2.1, 2.2: the physics world's steps on the
             // movement's display frame time, each with the movement step it
             // meets (the player's body is one of its objects,
             // physics-contacts.md 5; our order, docs/architecture/simulation.md).
-            let mut physics = self.physics.borrow_mut();
-            self.player
-                .frame_with(&self.collision, now, &request, &mut physics.steps(now));
-            physics.end_frame();
-            // The leaves where their shells hold them.
-            self.doors.sync(&physics);
-            drop(physics);
+            tracing::trace_span!(target: "bench", "physics.player_and_world").in_scope(|| {
+                let mut physics = self.physics.borrow_mut();
+                self.player
+                    .frame_with(&self.collision, now, &request, &mut physics.steps(now));
+                physics.end_frame();
+                // The leaves where their shells hold them.
+                self.doors.sync(&physics);
+            });
             // use-action.md 2.1, 2.2: the crosshair's pick and the player's
             // record of it (the HUD's pick and the player's update, in an
             // order that is unestablished: ours, after the physics steps); the
             // talk's character under the crosshair is the record's.
-            self.update_crosshair(now);
-            let character = (self.crosshair.object).filter(|o| o.character);
-            self.talk.set_picked(character.map(|o| o.id));
-            // use-action.md 1.2: the press while the player character is alive
-            // (while it talks the talk screen takes the input); 3: the use
-            // action on the object under the crosshair, whatever it is, is the
-            // scripts' (script API M 6.3: its use callback, use-action.md 4;
-            // the door scheme's, 4.1), which offer a living character the talk
-            // (6.2; script API R 4.2).
-            let health = (self.character.as_ref()).map_or(0.0, |c| c.conditions.health);
-            if self.controls.use_pressed(input)
-                && health > 0.0
-                && let Some(id) = self.crosshair.id()
-            {
-                self.used = Some(id);
-            }
-            self.fall_hit();
+            tracing::trace_span!(target: "bench", "physics.crosshair").in_scope(|| {
+                self.update_crosshair(now);
+                let character = (self.crosshair.object).filter(|o| o.character);
+                self.talk.set_picked(character.map(|o| o.id));
+                // use-action.md 1.2: the press while the player character is alive
+                // (while it talks the talk screen takes the input); 3: the use
+                // action on the object under the crosshair, whatever it is, is the
+                // scripts' (script API M 6.3: its use callback, use-action.md 4;
+                // the door scheme's, 4.1), which offer a living character the talk
+                // (6.2; script API R 4.2).
+                let health = (self.character.as_ref()).map_or(0.0, |c| c.conditions.health);
+                if self.controls.use_pressed(input)
+                    && health > 0.0
+                    && let Some(id) = self.crosshair.id()
+                {
+                    self.used = Some(id);
+                }
+                self.fall_hit();
+            });
         });
         if let Some(c) = &mut self.character {
             if self.player.jump_started() {
@@ -5136,7 +5141,9 @@ impl LevelScreen {
             far: e.far_plane,
         };
         let sun = (e.sun_dir, e.sun_color);
-        (self.lights).prepare(&self.collision, eye, sun, self.visibility.get_mut());
+        tracing::trace_span!(target: "bench", "visibility.lights_prepare").in_scope(|| {
+            (self.lights).prepare(&self.collision, eye, sun, self.visibility.get_mut())
+        });
         if details {
             // The detail pass comes before the camera pass (detail-objects.md
             // 5.2); the frame's scene hands out its selection.
@@ -5145,21 +5152,25 @@ impl LevelScreen {
             });
         }
         tracing::info_span!("engine.visibility").in_scope(|| {
-            self.camera_pass(target, eye, fov, &view, &projection);
+            tracing::trace_span!(target: "bench", "visibility.camera_pass")
+                .in_scope(|| self.camera_pass(target, eye, fov, &view, &projection));
             let frustum = Frustum::view(&crate::render::world::multiply(&view, &projection));
-            self.dynamic_items(dt, &frustum);
-            let (collision, visibility) = (&self.collision, self.visibility.get_mut());
-            (self.lights).finish(collision, &camera, dt, visibility, &self.listed_lights);
-            // The fade's entries from the eye of the frame's last traversal:
-            // the last light pass's, else the camera's (portal-fade.md 2.1).
-            // `dynamic_items` leaves the frame's lists unshared.
-            if visibility.camera_sector().is_some()
-                && let Some(seen) = Arc::get_mut(&mut self.seen)
-            {
-                let eye = self.lights.passes().last().map_or(eye, |p| p.eye);
-                let (ambient, entries) = (self.environment.ambient, &mut self.pass_lists.fade);
-                portal_fade_into(visibility, eye, ambient, &mut seen.fade, entries);
-            }
+            tracing::trace_span!(target: "bench", "visibility.dynamic_items")
+                .in_scope(|| self.dynamic_items(dt, &frustum));
+            tracing::trace_span!(target: "bench", "visibility.lights_finish").in_scope(|| {
+                let (collision, visibility) = (&self.collision, self.visibility.get_mut());
+                (self.lights).finish(collision, &camera, dt, visibility, &self.listed_lights);
+                // The fade's entries from the eye of the frame's last traversal:
+                // the last light pass's, else the camera's (portal-fade.md 2.1).
+                // `dynamic_items` leaves the frame's lists unshared.
+                if visibility.camera_sector().is_some()
+                    && let Some(seen) = Arc::get_mut(&mut self.seen)
+                {
+                    let eye = self.lights.passes().last().map_or(eye, |p| p.eye);
+                    let (ambient, entries) = (self.environment.ambient, &mut self.pass_lists.fade);
+                    portal_fade_into(visibility, eye, ambient, &mut seen.fade, entries);
+                }
+            });
         });
     }
 

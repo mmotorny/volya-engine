@@ -735,7 +735,8 @@ impl Sectors {
         buffers: &mut PassBuffers,
     ) {
         let (m, eye) = (&view.view_projection, view.eye);
-        occlusion.camera_pass(view, random);
+        tracing::trace_span!(target: "bench", "camera_pass.occlusion_draw")
+            .in_scope(|| occlusion.camera_pass(view, random));
         let Some(sector) = sector.filter(|&s| usize::from(s) < self.roots.len()) else {
             out.traversal.visited.clear();
             out.traversal.fade.clear();
@@ -743,22 +744,26 @@ impl Sectors {
             out.visuals.clear();
             return;
         };
-        self.traverse_into(
-            (sector, Frustum::view(m), eye, m),
-            CAMERA_PASS,
-            thresholds,
-            &mut |p| occlusion.portal_hidden(p, view, random),
-            &mut out.traversal,
-            buffers,
-        );
-        self.static_visuals_into(
-            &out.traversal,
-            eye,
-            thresholds,
-            &mut |i, a, b| occlusion.visual_hidden(i, a, b, view, random),
-            &mut out.visuals,
-            buffers,
-        );
+        tracing::trace_span!(target: "bench", "camera_pass.traverse").in_scope(|| {
+            self.traverse_into(
+                (sector, Frustum::view(m), eye, m),
+                CAMERA_PASS,
+                thresholds,
+                &mut |p| occlusion.portal_hidden(p, view, random),
+                &mut out.traversal,
+                buffers,
+            );
+        });
+        tracing::trace_span!(target: "bench", "camera_pass.static_visuals").in_scope(|| {
+            self.static_visuals_into(
+                &out.traversal,
+                eye,
+                thresholds,
+                &mut |i, a, b| occlusion.visual_hidden(i, a, b, view, random),
+                &mut out.visuals,
+                buffers,
+            );
+        });
     }
 
     /// The number of static visuals (the size of [`Occlusion`]'s cache).

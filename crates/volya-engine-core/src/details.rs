@@ -645,8 +645,10 @@ impl Details {
         instances.clear();
         out.draws.clear();
         if previous {
-            self.update(pass.eye, pass.density, collision, random);
-            self.select(pass, random, &mut visible, instances, &mut out.draws);
+            tracing::trace_span!(target: "bench", "details.update")
+                .in_scope(|| self.update(pass.eye, pass.density, collision, random));
+            tracing::trace_span!(target: "bench", "details.select")
+                .in_scope(|| self.select(pass, random, &mut visible, instances, &mut out.draws));
         }
         self.selected = Some((pass.frame, frame.clone()));
         frame

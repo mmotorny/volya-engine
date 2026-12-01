@@ -82,6 +82,13 @@ OPT_TESTS = [
     "level_memory",
     "loading_memory",
     "transcode",
+    "xr_frame_cost",
+]
+
+NIGHTLY_OPT_TESTS = [
+    "level_memory",
+    "loading_memory",
+    "transcode",
 ]
 
 rust_test_suite(
@@ -136,10 +143,12 @@ rust_test_suite(
     for stem in OPT_TESTS
 ]
 
+# Benchmarks with no documented budget (`xr_frame_cost`) are one-offs, run by
+# name and out of `:gamedata` (docs/architecture/build.md, Test tiers).
 test_suite(
     name = "gamedata",
     tags = ["manual"],
-    tests = [":gamedata_fastbuild"] + [":" + stem for stem in OPT_TESTS],
+    tests = [":gamedata_fastbuild"] + [":" + stem for stem in NIGHTLY_OPT_TESTS],
 )
 
 # This package's files, for the checks that read the tree (//:all_files).
