@@ -44,6 +44,7 @@ use crate::character::hits::{Hit, HitType, NAMES};
 use crate::lights::{LightId, Lights};
 use crate::particles::placed::{Origin, PlacedEffects};
 use crate::particles::{Matrix, Vec3, place_direction, place_point};
+use crate::scheduler;
 
 fn invalid(message: impl Into<String>) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, message.into())
@@ -674,6 +675,17 @@ pub struct Zones {
     effects: Vec<PlayerEffect>,
     /// Frames run.
     frames: u64,
+    /// The scheduler pass's due tasks, kept between frames.
+    due: Vec<(u32, Task)>,
+}
+
+/// A task of the scheduler's pass (autosave-timing.md 2.3.2) in the
+/// level: a particle object (level-placed-effects.md 5.2) or a zone (P9
+/// 6.2).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Task {
+    Effect(usize),
+    Zone(usize),
 }
 
 /// What a frame's updates read.
@@ -1045,10 +1057,13 @@ impl Zones {
     }
 
     /// One frame of the zones: the pass over the game's objects, in which
-    /// every zone in fast mode has its zone update with the frame's time,
-    /// then the scheduler's pass over the zones that are due (P9 6.1,
-    /// 6.2; every due zone, the scheduler's budget being unestablished).
-    /// Runs only while the game is not paused.
+    /// every zone in fast mode has its zone update with the frame's time
+    /// (P9 6.1), then the scheduler's pass (autosave-timing.md 2.3.2,
+    /// 2.3.3) over the particle objects (level-placed-effects.md 5.2) and
+    /// the zones (P9 6.2) that are due, earliest due first, until it stops
+    /// on its budget. `effects` has begun the frame
+    /// ([`PlacedEffects::begin_frame`]). Runs only while the game is not
+    /// paused.
     pub fn frame(&mut self, frame: &Frame, effects: &mut PlacedEffects) -> Result<(), String> {
         self.frames += 1;
         for i in 0..self.zones.len() {
@@ -1056,26 +1071,59 @@ impl Zones {
                 self.zone_update(i, frame.elapsed, frame, effects)?;
             }
         }
-        for i in 0..self.zones.len() {
-            let z = &self.zones[i];
-            if (frame.clock.wrapping_sub(z.due) as i32) < 0 {
-                continue;
+        let mut pass = scheduler::Pass::begin(effects.perf_counter());
+        let mut due = std::mem::take(&mut self.due);
+        due.clear();
+        effects.due_tasks(&mut due, Task::Effect);
+        for (i, z) in self.zones.iter().enumerate() {
+            if scheduler::is_due(z.due, frame.clock) {
+                due.push((z.due, Task::Zone(i)));
             }
-            let elapsed = match z.previous {
-                Some(at) => frame.clock.wrapping_sub(at).clamp(1, SCHEDULED_MAX),
-                None => 1,
-            };
-            let p = z.position();
-            let d = (0..3)
-                .map(|k| f64::from(frame.camera[k] - p[k]).powi(2))
-                .sum::<f64>()
-                .sqrt();
-            let z = &mut self.zones[i];
-            z.previous = Some(frame.clock);
-            z.due = frame.clock.wrapping_add(scheduled_period(d));
-            self.scheduled_update(i, elapsed, frame, effects)?;
         }
-        Ok(())
+        scheduler::sort_due(&mut due, frame.clock);
+        let mut result = Ok(());
+        for &(_, task) in &due {
+            if pass.stopped() {
+                break;
+            }
+            match task {
+                Task::Effect(i) => effects.run_scheduled(i, frame.camera),
+                Task::Zone(i) => {
+                    result = self.run_scheduled(i, frame, effects);
+                    if result.is_err() {
+                        break;
+                    }
+                }
+            }
+            pass.ran();
+        }
+        pass.end();
+        self.due = due;
+        result
+    }
+
+    /// The scheduled run of zone `i` (P9 6.2): its elapsed time, its next
+    /// due time from the camera's distance, and its scheduled update.
+    fn run_scheduled(
+        &mut self,
+        i: usize,
+        frame: &Frame,
+        effects: &mut PlacedEffects,
+    ) -> Result<(), String> {
+        let z = &self.zones[i];
+        let elapsed = match z.previous {
+            Some(at) => frame.clock.wrapping_sub(at).clamp(1, SCHEDULED_MAX),
+            None => 1,
+        };
+        let p = z.position();
+        let d = (0..3)
+            .map(|k| f64::from(frame.camera[k] - p[k]).powi(2))
+            .sum::<f64>()
+            .sqrt();
+        let z = &mut self.zones[i];
+        z.previous = Some(frame.clock);
+        z.due = frame.clock.wrapping_add(scheduled_period(d));
+        self.scheduled_update(i, elapsed, frame, effects)
     }
 }
 

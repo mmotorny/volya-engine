@@ -40,6 +40,7 @@ pub mod particles;
 pub mod pause;
 pub mod perf_counter;
 pub mod physics;
+pub mod scheduler;
 pub mod scripted_motion_channels;
 pub mod simulation;
 pub mod sound;

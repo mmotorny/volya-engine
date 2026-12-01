@@ -3290,7 +3290,7 @@ impl LevelScreen {
         // objects, on the same clock (zone-idle-effects.md 6).
         if let Some(effects) = &mut self.effects {
             let eye = self.player.view().eye;
-            effects.frame(elapsed, eye);
+            effects.begin_frame(elapsed);
             let s = self.player.state();
             let player = self.character.as_ref().map(|c| Target {
                 position: s.position,

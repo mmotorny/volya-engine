@@ -58,7 +58,7 @@ fn run(zone: &ZoneRecord, ms: u32, step: u32, camera: Vec3) -> (Vec<u32>, Zones,
     while clock < ms {
         zones.clear_events();
         clock += step;
-        fx.frame(u64::from(step), camera);
+        fx.begin_frame(u64::from(step));
         let frame = Frame {
             clock,
             elapsed: step,
@@ -406,7 +406,7 @@ fn with_player(
     let mut clock = 0;
     while clock < ms {
         clock += 10;
-        fx.frame(10, at);
+        fx.begin_frame(10);
         let frame = Frame {
             clock,
             elapsed: 10,
@@ -562,4 +562,78 @@ fn a_box_shape_holds_points_within_its_faces() {
     assert!(!z.contains_point([11.002, 2.0, -5.0]));
     assert!(z.contains_point([10.0, 3.9, -7.9]));
     assert!(!z.contains_point([10.0, 4.1, -5.0]));
+}
+
+thread_local! {
+    static TICKS: std::cell::Cell<f64> = const { std::cell::Cell::new(0.0) };
+}
+
+/// A counter advancing 100 ms per reading: past any budget at its first
+/// test.
+fn slow() -> f64 {
+    TICKS.with(|t| {
+        t.set(t.get() + 100.0);
+        t.get()
+    })
+}
+
+fn updates(fx: &PlacedEffects) -> Vec<u64> {
+    fx.effects().map(|p| p.updates()).collect()
+}
+
+#[test]
+fn zones_and_effects_share_one_pass_earliest_due_first() {
+    // autosave-timing.md 2.3.2: one queue, earliest due first, the budget
+    // test after the 3rd task; level-placed-effects.md 5.2, P9 6.2.
+    let mut fx = effects();
+    fx.set_perf_counter(slow);
+    let mut zones = Zones::default();
+    // Due at 0.
+    zones
+        .create(&record(0, 0, 0), exact(FLAME, Behaviour::Mbald), 0, &mut fx)
+        .unwrap();
+    // Due at 5.
+    fx.advance(5);
+    for _ in 0..3 {
+        let i = fx.add("tests\\muhi", Origin::Placed).unwrap();
+        fx.start(i, &crate::particles::IDENTITY, [0.0; 3]);
+    }
+    assert_eq!(updates(&fx), [1, 1, 1]);
+    fx.begin_frame(11);
+    let frame = Frame {
+        clock: 16,
+        elapsed: 11,
+        camera: [0.0; 3],
+        colours: &NoColourAnimations,
+        player: None,
+    };
+    zones.frame(&frame, &mut fx).unwrap();
+    // The zone first, then two effects; the pass stops before the third.
+    assert_eq!(zones.zones()[0].previous, Some(16));
+    assert_eq!(updates(&fx), [2, 2, 1]);
+}
+
+#[test]
+fn a_zone_due_at_the_clock_waits_for_a_later_pass() {
+    // autosave-timing.md 2.3.2: taken while its due time is less than now.
+    let mut fx = effects();
+    let mut zones = Zones::default();
+    zones
+        .create(&record(0, 0, 0), exact(FLAME, Behaviour::Mbald), 0, &mut fx)
+        .unwrap();
+    let mut frame = Frame {
+        clock: 0,
+        elapsed: 0,
+        camera: [0.0; 3],
+        colours: &NoColourAnimations,
+        player: None,
+    };
+    zones.frame(&frame, &mut fx).unwrap();
+    assert_eq!(
+        (zones.zones()[0].previous, zones.zones()[0].due),
+        (Some(0), 0)
+    );
+    frame.clock = 1;
+    zones.frame(&frame, &mut fx).unwrap();
+    assert_eq!(zones.zones()[0].previous, Some(1));
 }

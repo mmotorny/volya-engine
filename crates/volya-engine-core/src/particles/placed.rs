@@ -13,10 +13,10 @@
 //! objects of the same kind, scheduled and drawn as P8's (P9 4.5, P11 3.3).
 //!
 //! The drawing update of section 5.3 is [`PlacedEffects::draw_update`],
-//! which the level runs for the instances it draws. The scheduler's
-//! per-frame budget
-//! is unestablished (5.2): every due instance runs in the frame (our
-//! choice).
+//! which the level runs for the instances it draws. The scheduler's pass
+//! and its time budget are [`crate::scheduler`]'s (autosave-timing.md
+//! 2.3.2, 2.3.3): in the level the zones' tasks share the pass
+//! ([`crate::zones::Zones::frame`]).
 
 use std::sync::Arc;
 
@@ -25,6 +25,7 @@ use volya_engine_formats::particles::{Library, PlacedRecord};
 use super::random::Shared;
 use super::{EffectInstance, GroupInstance, Matrix, Mode, Random, STEP_MS, Sphere, Vec3, sub};
 use crate::collision::CollisionWorld;
+use crate::scheduler;
 
 /// What a record made (section 2).
 #[derive(Clone, Debug)]
@@ -282,6 +283,10 @@ pub struct PlacedEffects {
     /// only by [`PlacedEffects::advance`], so it stands still while the
     /// game is paused or the page hidden.
     clock: u32,
+    /// The performance counter the scheduler's budget reads, ms.
+    counter: fn() -> f64,
+    /// The pass's due objects, kept between frames.
+    due: Vec<(u32, usize)>,
 }
 
 impl PlacedEffects {
@@ -313,6 +318,8 @@ impl PlacedEffects {
             effects: Vec::with_capacity(records.len()),
             queued: Vec::new(),
             clock,
+            counter: crate::perf_counter::now_ms,
+            due: Vec::new(),
         };
         for r in records {
             let i = effects.add(&r.name, Origin::Placed)?;
@@ -476,28 +483,68 @@ impl PlacedEffects {
         self.clock = self.clock.wrapping_add(ms as u32);
     }
 
-    /// The scheduler's pass of a frame (section 5.2) with the camera at
-    /// `camera`: every instance whose due time the clock is past runs, but
-    /// those asked to be destroyed.
-    pub fn schedule(&mut self, camera: Vec3) {
-        let clock = self.clock;
-        for (i, p) in self.effects.iter_mut().enumerate() {
+    /// The performance counter the scheduler's budget reads, ms
+    /// ([`crate::perf_counter::now_ms`] unless set).
+    pub fn set_perf_counter(&mut self, counter: fn() -> f64) {
+        self.counter = counter;
+    }
+
+    /// The performance counter the scheduler's budget reads.
+    pub fn perf_counter(&self) -> fn() -> f64 {
+        self.counter
+    }
+
+    /// Adds to `out` every object the scheduler's pass takes (section 5.2,
+    /// autosave-timing.md 2.3.2): its due time is less than the clock;
+    /// those asked to be destroyed are no longer scheduled (P11 3.5).
+    pub fn due_tasks<T>(&self, out: &mut Vec<(u32, T)>, task: impl Fn(usize) -> T) {
+        for (i, p) in self.effects.iter().enumerate() {
             let Some(p) = p else { continue };
-            if (clock.wrapping_sub(p.due) as i32) <= 0 || self.queued.contains(&i) {
-                continue;
+            if scheduler::is_due(p.due, self.clock) && !self.queued.contains(&i) {
+                out.push((p.due, task(i)));
             }
-            let c = p.instance.sphere().centre;
-            let d = sub(c, camera).map(f64::from);
-            p.period = period((d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt());
-            p.update(
-                clock,
-                &self.library,
-                &mut self.random,
-                self.world.as_deref(),
-            );
-            p.register();
-            p.due = clock.wrapping_add(p.period);
         }
+    }
+
+    /// The scheduled run of object `i` (section 5.2) with the camera at
+    /// `camera`: the period from the camera's distance, the update of 5.1,
+    /// the visibility sphere, and the next due time.
+    pub fn run_scheduled(&mut self, i: usize, camera: Vec3) {
+        let clock = self.clock;
+        let Some(Some(p)) = self.effects.get_mut(i) else {
+            return;
+        };
+        let c = p.instance.sphere().centre;
+        let d = sub(c, camera).map(f64::from);
+        p.period = period((d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt());
+        p.update(
+            clock,
+            &self.library,
+            &mut self.random,
+            self.world.as_deref(),
+        );
+        p.register();
+        p.due = clock.wrapping_add(p.period);
+    }
+
+    /// The scheduler's pass of a frame over these objects alone (section
+    /// 5.2; autosave-timing.md 2.3.2, 2.3.3) with the camera at `camera`:
+    /// the due ones earliest due first, until the pass stops on its budget.
+    pub fn schedule(&mut self, camera: Vec3) {
+        let mut pass = scheduler::Pass::begin(self.counter);
+        let mut due = std::mem::take(&mut self.due);
+        due.clear();
+        self.due_tasks(&mut due, |i| i);
+        scheduler::sort_due(&mut due, self.clock);
+        for &(_, i) in &due {
+            if pass.stopped() {
+                break;
+            }
+            self.run_scheduled(i, camera);
+            pass.ran();
+        }
+        pass.end();
+        self.due = due;
     }
 
     /// The drawing update of object `i` (section 5.3): advanced to the
@@ -515,11 +562,17 @@ impl PlacedEffects {
         }
     }
 
-    /// One frame: the clock moves on by `elapsed` ms, the objects asked to
-    /// be destroyed are deleted (P11 3.6), then the scheduler's pass.
-    pub fn frame(&mut self, elapsed: u64, camera: Vec3) {
+    /// A frame's start: the clock moves on by `elapsed` ms and the objects
+    /// asked to be destroyed are deleted (P11 3.6).
+    pub fn begin_frame(&mut self, elapsed: u64) {
         self.advance(elapsed);
         self.delete_queued();
+    }
+
+    /// One frame of these objects alone: [`PlacedEffects::begin_frame`],
+    /// then the scheduler's pass.
+    pub fn frame(&mut self, elapsed: u64, camera: Vec3) {
+        self.begin_frame(elapsed);
         self.schedule(camera);
     }
 
@@ -550,6 +603,8 @@ impl PlacedEffects {
                 .collect(),
             queued: Vec::new(),
             clock: self.clock,
+            counter: self.counter,
+            due: Vec::new(),
         }
     }
 
@@ -662,6 +717,69 @@ mod tests {
         }
         assert_eq!(far.get(0).unwrap().period, 525);
         assert!(far.get(0).unwrap().updates * 10 < near.get(0).unwrap().updates);
+    }
+
+    thread_local! {
+        static TICKS: std::cell::Cell<f64> = const { std::cell::Cell::new(0.0) };
+    }
+
+    /// A counter advancing 100 ms per reading: past any budget at its
+    /// first test.
+    fn slow() -> f64 {
+        TICKS.with(|t| {
+            t.set(t.get() + 100.0);
+            t.get()
+        })
+    }
+
+    fn updates(p: &PlacedEffects) -> Vec<u64> {
+        p.effects().map(PlacedEffect::updates).collect()
+    }
+
+    #[test]
+    fn a_pass_past_its_budget_stops_after_its_third_task() {
+        // autosave-timing.md 2.3.2: the budget test follows the 3rd task;
+        // the tasks still due stay due and are taken first at the next pass.
+        let library = Arc::new(Library::new(vec![muhi()], Vec::new()));
+        let records: Vec<PlacedRecord> = (0..5)
+            .map(|_| PlacedRecord {
+                name: "tests\\muhi".into(),
+                transform: super::super::IDENTITY,
+            })
+            .collect();
+        let mut p = PlacedEffects::new(library, &records, 0).unwrap();
+        p.set_perf_counter(slow);
+        let camera = [0.0, 0.01, 0.0];
+        p.frame(16, camera);
+        assert_eq!(updates(&p), [2, 2, 2, 1, 1]);
+        // The two left over (due at 0) come before the others (due at 46).
+        p.frame(16, camera);
+        assert_eq!(updates(&p), [2, 2, 2, 2, 2]);
+        // At 48 the first three are due: all three run, then the pass stops.
+        p.frame(16, camera);
+        assert_eq!(updates(&p), [3, 3, 3, 2, 2]);
+        // Each pass that stopped raised the target (2.3.3): three passes,
+        // the second one not stopped.
+        let b = scheduler::Budget::START
+            .adapted(true)
+            .adapted(false)
+            .adapted(true);
+        assert_eq!(scheduler::budget(), b);
+    }
+
+    #[test]
+    fn a_pass_within_its_budget_runs_every_due_object() {
+        let library = Arc::new(Library::new(vec![muhi()], Vec::new()));
+        let records: Vec<PlacedRecord> = (0..7)
+            .map(|_| PlacedRecord {
+                name: "tests\\muhi".into(),
+                transform: super::super::IDENTITY,
+            })
+            .collect();
+        let mut p = PlacedEffects::new(library, &records, 0).unwrap();
+        p.set_perf_counter(|| 0.0);
+        p.frame(16, [0.0, 0.01, 0.0]);
+        assert_eq!(updates(&p), [2; 7]);
     }
 
     #[test]

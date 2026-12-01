@@ -375,7 +375,7 @@ fn zones_frame_cost_from_game_data() {
     let mut times = Vec::with_capacity(600);
     for k in 1..=600u32 {
         let t = Instant::now();
-        effects.frame(16, eye);
+        effects.begin_frame(16);
         let f = Frame {
             clock: effects.clock(),
             elapsed: 16,
