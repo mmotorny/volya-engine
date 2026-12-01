@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: 2026 Maksym Motorny
 # SPDX-License-Identifier: BSD-3-Clause
 
-load("@rules_rust//rust:defs.bzl", "rust_binary")
+load("@rules_rust//rust:defs.bzl", "rust_binary", "rust_test")
 
 package(default_visibility = ["//visibility:public"])
 
@@ -13,6 +13,11 @@ rust_binary(
     name = "gog-extract",
     srcs = ["src/main.rs"],
     deps = ["//crates/volya-engine-installer"],
+)
+
+rust_test(
+    name = "gog-extract-unit",
+    crate = ":gog-extract",
 )
 
 # This package's files, for the checks that read the tree (//:all_files).
