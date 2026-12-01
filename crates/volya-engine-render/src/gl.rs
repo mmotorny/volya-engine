@@ -2050,7 +2050,7 @@ pub enum Owner {
     /// The video mode's: the frames, the supersampled target with its
     /// distortion and depth, the world's depth.
     Targets,
-    /// The particles' vertex buffer, grown to the largest need.
+    /// The particles' vertex and index buffers, grown to the largest need.
     Particles,
     /// The light passes' constants, grown to the largest need.
     Lights,
@@ -2349,6 +2349,12 @@ impl Drop for SamplerInner {
 /// A sampler (a handle).
 #[derive(Clone)]
 pub struct Sampler(Rc<SamplerInner>);
+
+impl Sampler {
+    pub(crate) fn id(&self) -> u32 {
+        self.0.id
+    }
+}
 
 struct ProgramInner {
     live: Counted,

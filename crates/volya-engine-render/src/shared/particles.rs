@@ -113,27 +113,53 @@ pub struct ParticleBatch {
     pub vertices: Vec<ParticleVertex>,
 }
 
+/// Corners stored per sprite quad.
+pub(crate) const QUAD_VERTICES: u64 = 4;
 /// Bytes of one vertex: position, colour, uv (24, section 4.4).
 pub(crate) const VERTEX_BYTES: u64 = 24;
+/// Bytes of one sprite quad in the vertex buffer (4 × 24 = 96).
+pub(crate) const SPRITE_BYTES: u64 = QUAD_VERTICES * VERTEX_BYTES;
 /// Bytes of the particle frame uniform block.
 pub(crate) const FRAME_BYTES: u64 = 176;
 
-/// Vertices of a sprite: triangles (0, 1, 2) and (3, 2, 1) of its four
+/// Indices of a sprite: triangles (0, 1, 2) and (3, 2, 1) of its four
 /// corners.
 pub(crate) const SPRITE_VERTICES: [usize; 6] = [0, 1, 2, 3, 2, 1];
 
-/// The vertex buffer's first size: 14,563 particles' vertices, more than
+/// The vertex buffer's first size: 21,845 particles' vertices, more than
 /// `l01_escape`'s effect objects can hold at once (8,122). Made
 /// with the renderer: buffers made with a level's world stay allocated amid
 /// the level freed after it and split the wasm heap.
 pub(crate) const INITIAL_BYTES: u64 = 2 * 1024 * 1024;
 
-#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) struct PipelineKey {
     pub(crate) program: ParticleProgram,
     pub(crate) blend: ParticleBlend,
     pub(crate) depth_write: bool,
     pub(crate) cull: ParticleCull,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct PassKey {
+    pub(crate) pipeline: PipelineKey,
+    pub(crate) base_tex_id: u32,
+    pub(crate) clamp: bool,
+    pub(crate) distort_tex_id: u32,
+}
+
+pub(crate) fn pass_key_of(b: &ParticleBatch) -> PassKey {
+    PassKey {
+        pipeline: PipelineKey {
+            program: b.pass.program,
+            blend: b.pass.blend,
+            depth_write: b.pass.depth_write,
+            cull: b.cull,
+        },
+        base_tex_id: b.pass.base.as_ref().map_or(0, |t| t.gl().id()),
+        clamp: b.pass.clamp,
+        distort_tex_id: b.pass.distort.as_ref().map_or(0, |t| t.gl().id()),
+    }
 }
 
 fn clip_point(view_projection: &Mat4, pos: [f32; 3]) -> [f32; 4] {
@@ -160,7 +186,7 @@ fn is_drawn(b: &ParticleBatch) -> bool {
             b.pass.program,
             ParticleProgram::Distort | ParticleProgram::Portal
         );
-    !b.vertices.is_empty() && textured
+    b.vertices.len() >= QUAD_VERTICES as usize && textured
 }
 
 /// The batches drawn: those with sprites and, but for a distortion pass,
@@ -418,24 +444,154 @@ pub(crate) fn distortion_visible_in_eyes(
         .any(Option::is_some)
 }
 
-/// Appends the vertices of `b`'s sprites to `out`, six a sprite; the
-/// vertex range they take.
-pub(crate) fn push_sprites(b: &ParticleBatch, out: &mut Vec<u8>) -> Range<u32> {
-    let first = (out.len() as u64 / VERTEX_BYTES) as u32;
-    for q in b.vertices.as_chunks::<4>().0 {
-        for v in SPRITE_VERTICES.map(|i| q[i]) {
-            for c in v.position {
-                out.extend_from_slice(&c.to_le_bytes());
-            }
-            // A, R, G, B from the top byte to (R, G, B, A) bytes.
-            let [a, r, g, bl] = v.colour.to_be_bytes();
-            out.extend_from_slice(&[r, g, bl, a]);
-            for c in v.uv {
-                out.extend_from_slice(&c.to_le_bytes());
-            }
+/// Builds the static 32-bit index buffer bytes for `quads` sprites, six indices
+/// (`[4k, 4k+1, 4k+2, 4k+3, 4k+2, 4k+1]`) per quad.
+pub(crate) fn quad_indices(quads: u32) -> Vec<u8> {
+    let mut out = Vec::with_capacity(quads as usize * SPRITE_VERTICES.len() * 4);
+    for k in 0..quads {
+        let base = k * QUAD_VERTICES as u32;
+        for v in SPRITE_VERTICES {
+            out.extend_from_slice(&(base + v as u32).to_le_bytes());
         }
     }
-    first..(out.len() as u64 / VERTEX_BYTES) as u32
+    out
+}
+
+/// Appends the four corner vertices of each sprite in `b` to `out` (96 bytes a
+/// sprite) and returns the index range (`6` indices per quad) they span.
+pub(crate) fn push_sprites(b: &ParticleBatch, out: &mut Vec<u8>) -> Range<u32> {
+    let quads = b.vertices.as_chunks::<4>().0;
+    out.reserve(quads.len() * SPRITE_BYTES as usize);
+    let first_quad = (out.len() as u64 / SPRITE_BYTES) as u32;
+    for q in quads {
+        for v in q {
+            let [px, py, pz] = v.position;
+            // A, R, G, B from the top byte to (R, G, B, A) bytes.
+            let [a, r, g, bl] = v.colour.to_be_bytes();
+            let [u, tv] = v.uv;
+            let mut bytes = [0u8; VERTEX_BYTES as usize];
+            bytes[0..4].copy_from_slice(&px.to_le_bytes());
+            bytes[4..8].copy_from_slice(&py.to_le_bytes());
+            bytes[8..12].copy_from_slice(&pz.to_le_bytes());
+            bytes[12..16].copy_from_slice(&[r, g, bl, a]);
+            bytes[16..20].copy_from_slice(&u.to_le_bytes());
+            bytes[20..24].copy_from_slice(&tv.to_le_bytes());
+            out.extend_from_slice(&bytes);
+        }
+    }
+    let end_quad = first_quad + quads.len() as u32;
+    let per = SPRITE_VERTICES.len() as u32;
+    (first_quad * per)..(end_quad * per)
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct PlannedDraw<'a> {
+    pub(crate) batch: &'a ParticleBatch,
+    pub(crate) pass_key: PassKey,
+    pub(crate) indices: Range<u32>,
+}
+
+/// Whether two adjacent `Strict` draws with no visible static draw between them
+/// can coalesce into one indexed draw call.
+pub(crate) fn can_coalesce_strict(
+    prev_key: &PassKey,
+    prev_indices: &Range<u32>,
+    next_key: &PassKey,
+    next_indices: &Range<u32>,
+) -> bool {
+    prev_key == next_key && prev_indices.end == next_indices.start
+}
+
+/// Groups non-sorted queues (`Early`, `Late`, `Fade`, `Glow`) by first-seen
+/// [`PassKey`], sorts `Strict` and `Distortion` back-to-front (preserving queue
+/// order on equal keys), merges consecutive same-pass `Distortion` draws, and
+/// packs 4-vertex quads contiguously into `vertex_bytes`.
+pub(crate) fn plan_batches<'a>(batches: &[&'a ParticleBatch]) -> (Vec<u8>, Vec<PlannedDraw<'a>>) {
+    plan_batches_with(batches, pass_key_of)
+}
+
+pub(crate) fn plan_batches_with<'a>(
+    batches: &[&'a ParticleBatch],
+    key_of: impl Fn(&ParticleBatch) -> PassKey,
+) -> (Vec<u8>, Vec<PlannedDraw<'a>>) {
+    let total_quads: usize = batches.iter().map(|b| b.vertices.len() / 4).sum();
+    let mut vertex_bytes = Vec::with_capacity(total_quads * SPRITE_BYTES as usize);
+    let mut next_in_group = vec![u32::MAX; batches.len()];
+    let mut groups: [Vec<(PassKey, u32, u32)>; 4] = Default::default();
+    let mut strict: Vec<(&'a ParticleBatch, PassKey)> = Vec::new();
+    let mut distort: Vec<(&'a ParticleBatch, PassKey)> = Vec::new();
+
+    for (idx, &b) in batches.iter().enumerate() {
+        let pk = key_of(b);
+        let q = match b.queue {
+            ParticleQueue::Early => 0,
+            ParticleQueue::Late => 1,
+            ParticleQueue::Fade => 2,
+            ParticleQueue::Glow => 3,
+            ParticleQueue::Strict => {
+                strict.push((b, pk));
+                continue;
+            }
+            ParticleQueue::Distortion => {
+                distort.push((b, pk));
+                continue;
+            }
+        };
+        if let Some((_, _, tail)) = groups[q].iter_mut().find(|(k, _, _)| *k == pk) {
+            next_in_group[*tail as usize] = idx as u32;
+            *tail = idx as u32;
+        } else {
+            groups[q].push((pk, idx as u32, idx as u32));
+        }
+    }
+
+    strict.sort_by(|a, b| b.0.key.total_cmp(&a.0.key));
+    distort.sort_by(|a, b| b.0.key.total_cmp(&a.0.key));
+
+    let group_count: usize = groups.iter().map(Vec::len).sum();
+    let mut draws = Vec::with_capacity(group_count + strict.len() + distort.len());
+
+    for g in &groups {
+        for &(pk, head, _) in g {
+            let mut cur = head;
+            let first = push_sprites(batches[cur as usize], &mut vertex_bytes);
+            let mut end = first.end;
+            cur = next_in_group[cur as usize];
+            while cur != u32::MAX {
+                end = push_sprites(batches[cur as usize], &mut vertex_bytes).end;
+                cur = next_in_group[cur as usize];
+            }
+            draws.push(PlannedDraw {
+                batch: batches[head as usize],
+                pass_key: pk,
+                indices: first.start..end,
+            });
+        }
+    }
+
+    for (b, pk) in strict {
+        let indices = push_sprites(b, &mut vertex_bytes);
+        draws.push(PlannedDraw {
+            batch: b,
+            pass_key: pk,
+            indices,
+        });
+    }
+
+    for run in distort.chunk_by(|a, b| a.1 == b.1) {
+        let first = push_sprites(run[0].0, &mut vertex_bytes);
+        let mut end = first.end;
+        for &(b, _) in &run[1..] {
+            end = push_sprites(b, &mut vertex_bytes).end;
+        }
+        draws.push(PlannedDraw {
+            batch: run[0].0,
+            pass_key: run[0].1,
+            indices: first.start..end,
+        });
+    }
+
+    (vertex_bytes, draws)
 }
 
 #[cfg(test)]
@@ -668,5 +824,157 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn indexed_quads_and_pass_batching_preserve_order_and_pack_96_bytes_per_sprite() {
+        let idx_bytes = quad_indices(3);
+        let indices: Vec<u32> = idx_bytes
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|c| u32::from_le_bytes(*c))
+            .collect();
+        assert_eq!(
+            indices,
+            vec![0, 1, 2, 3, 2, 1, 4, 5, 6, 7, 6, 5, 8, 9, 10, 11, 10, 9]
+        );
+
+        let tagged_quad = |tag: u8| -> Vec<ParticleVertex> {
+            let colour = u32::from_be_bytes([0x80, tag, 0x20, 0x40]);
+            quad_sprite(-0.5, 0.5, -0.5, 0.5, f32::from(tag))
+                .into_iter()
+                .map(|v| ParticleVertex { colour, ..v })
+                .collect()
+        };
+        let make = |queue, key, tex_tag: u32, clamp, tag: u8, count: usize| {
+            let mut vertices = Vec::new();
+            for c in 0..count {
+                vertices.extend(tagged_quad(tag + c as u8));
+            }
+            (
+                ParticleBatch {
+                    pass: ParticlePass {
+                        program: if queue == ParticleQueue::Distortion {
+                            ParticleProgram::Distort
+                        } else {
+                            ParticleProgram::Blended
+                        },
+                        blend: ParticleBlend::Alpha,
+                        depth_write: false,
+                        clamp,
+                        base: None,
+                        distort: None,
+                    },
+                    queue,
+                    cull: ParticleCull::None,
+                    key,
+                    vertices,
+                },
+                tex_tag,
+            )
+        };
+
+        // Interleaved Early batches (tex 10, 20, 10, 30, 20), Strict batches with equal
+        // and distinct keys, and Distortion batches with consecutive and non-consecutive passes:
+        let items = [
+            make(ParticleQueue::Early, 1.0, 10, true, 1, 1),
+            make(ParticleQueue::Early, 1.0, 20, true, 2, 2),
+            make(ParticleQueue::Early, 1.0, 10, true, 4, 1),
+            make(ParticleQueue::Early, 1.0, 30, false, 5, 1),
+            make(ParticleQueue::Early, 1.0, 20, true, 6, 1),
+            make(ParticleQueue::Strict, 2.0, 40, true, 10, 1),
+            make(ParticleQueue::Strict, 5.0, 40, true, 11, 1),
+            make(ParticleQueue::Strict, 5.0, 40, true, 12, 1),
+            make(ParticleQueue::Strict, 3.0, 50, true, 13, 1),
+            make(ParticleQueue::Distortion, 1.0, 70, true, 20, 1),
+            make(ParticleQueue::Distortion, 2.0, 80, true, 21, 1),
+            make(ParticleQueue::Distortion, 3.0, 70, true, 22, 1),
+            make(ParticleQueue::Distortion, 4.0, 70, true, 23, 1),
+        ];
+        let refs: Vec<&ParticleBatch> = items.iter().map(|(b, _)| b).collect();
+        let key_of = |b: &ParticleBatch| {
+            let ptr = std::ptr::from_ref(b);
+            let tex_tag = items
+                .iter()
+                .find(|(item, _)| std::ptr::eq(item, ptr))
+                .expect("item in slice")
+                .1;
+            PassKey {
+                pipeline: PipelineKey {
+                    program: b.pass.program,
+                    blend: b.pass.blend,
+                    depth_write: b.pass.depth_write,
+                    cull: b.cull,
+                },
+                base_tex_id: tex_tag,
+                clamp: b.pass.clamp,
+                distort_tex_id: tex_tag,
+            }
+        };
+
+        let (vb, planned) = plan_batches_with(&refs, key_of);
+        // 14 total quads × 96 bytes = 1,344 bytes (vs 2,016 bytes before).
+        assert_eq!(vb.len(), 14 * SPRITE_BYTES as usize);
+
+        // Helper reading the red channel tag of each packed quad in `vb`:
+        let quad_tags: Vec<u8> = vb
+            .as_chunks::<{ SPRITE_BYTES as usize }>()
+            .0
+            .iter()
+            .map(|q| q[12])
+            .collect();
+
+        // Early: 3 draws in first-seen PassKey order [10, 20, 30], intra-group order preserved:
+        let early: Vec<&PlannedDraw> = planned
+            .iter()
+            .filter(|d| d.batch.queue == ParticleQueue::Early)
+            .collect();
+        assert_eq!(early.len(), 3);
+        assert_eq!(early[0].pass_key.base_tex_id, 10);
+        assert_eq!(early[0].indices, 0..12);
+        assert_eq!(&quad_tags[0..2], &[1, 4]);
+        assert_eq!(early[1].pass_key.base_tex_id, 20);
+        assert_eq!(early[1].indices, 12..30);
+        assert_eq!(&quad_tags[2..5], &[2, 3, 6]);
+        assert_eq!(early[2].pass_key.base_tex_id, 30);
+        assert_eq!(early[2].indices, 30..36);
+        assert_eq!(&quad_tags[5..6], &[5]);
+
+        // Strict: sorted back-to-front [5.0 (tag 11), 5.0 (tag 12), 3.0 (tag 13), 2.0 (tag 10)],
+        // equal keys keeping queue order and adjacent same-pass draws contiguous for coalescing:
+        let strict: Vec<&PlannedDraw> = planned
+            .iter()
+            .filter(|d| d.batch.queue == ParticleQueue::Strict)
+            .collect();
+        assert_eq!(strict.len(), 4);
+        assert_eq!(&quad_tags[6..10], &[11, 12, 13, 10]);
+        assert!(can_coalesce_strict(
+            &strict[0].pass_key,
+            &strict[0].indices,
+            &strict[1].pass_key,
+            &strict[1].indices,
+        ));
+        assert!(!can_coalesce_strict(
+            &strict[1].pass_key,
+            &strict[1].indices,
+            &strict[2].pass_key,
+            &strict[2].indices,
+        ));
+
+        // Distortion: sorted back-to-front [4.0 (70), 3.0 (70), 2.0 (80), 1.0 (70)] ->
+        // first two merge into 1 draw (70), middle stays separate (80), last stays separate (70):
+        let distort: Vec<&PlannedDraw> = planned
+            .iter()
+            .filter(|d| d.batch.queue == ParticleQueue::Distortion)
+            .collect();
+        assert_eq!(distort.len(), 3);
+        assert_eq!(distort[0].pass_key.distort_tex_id, 70);
+        assert_eq!(distort[0].indices, 60..72);
+        assert_eq!(distort[1].pass_key.distort_tex_id, 80);
+        assert_eq!(distort[1].indices, 72..78);
+        assert_eq!(distort[2].pass_key.distort_tex_id, 70);
+        assert_eq!(distort[2].indices, 78..84);
+        assert_eq!(&quad_tags[10..14], &[23, 22, 21, 20]);
     }
 }

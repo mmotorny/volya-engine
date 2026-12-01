@@ -6017,3 +6017,225 @@ pub async fn canvas_destination_presents_world_lens_ramp_lift_and_overlay_withou
     let _ = resize_canvas(&r_restore, 4, 4);
     run_checks
 }
+
+/// #1339: particle sprites upload 4 vertices (96 bytes) per quad drawn through
+/// the static 32-bit quad index buffer (including past 16,384 sprites / 65,536
+/// vertices), non-sorted queues (`Early`, `Late`, `Glow`) group batches by
+/// first-seen pass state, and `Strict` / `Distortion` coalesce consecutive
+/// same-pass runs while preserving exact back-to-front draw order across
+/// visible static draws.
+pub async fn particles_batch_by_pass_coalesce_runs_and_upload_indexed_quads(
+    make: Make<'_>,
+) -> Outcome {
+    use crate::stats::Part;
+    use crate::world::Blend;
+
+    let mut r = make();
+    let white = r.create_rgba_texture(1, 1, &[255; 4]);
+    let tint = r.create_rgba_texture(1, 1, &[128, 255, 128, 255]);
+    let world = black_world(&mut r)?;
+
+    // 1. Interleaved Early + Late + Glow batches: 5 Early (2 passes) + 2 Late (1 pass) + 2 Glow (1 pass)
+    //    = 9 sprites (864 B) coalesced into 2 + 1 + 1 = 4 draws.
+    let mut f = frame(world.clone(), None);
+    let glow_pass = ParticlePass {
+        program: ParticleProgram::Glow,
+        blend: ParticleBlend::AlphaAdd,
+        depth_write: false,
+        clamp: true,
+        base: Some(white.clone()),
+        distort: None,
+    };
+    f.particles = vec![
+        batch(
+            pass(ParticleProgram::Set, ParticleBlend::Off, &white),
+            ParticleQueue::Early,
+            1.0,
+            sprite(-0.45, -0.25, -0.25, 0.25, 0.5, 0xFFFF_0000),
+        ),
+        batch(
+            pass(ParticleProgram::Set, ParticleBlend::Off, &tint),
+            ParticleQueue::Early,
+            1.0,
+            sprite(-0.20, 0.0, -0.25, 0.25, 0.5, 0xFFFF_FFFF),
+        ),
+        batch(
+            pass(ParticleProgram::Set, ParticleBlend::Off, &white),
+            ParticleQueue::Early,
+            1.0,
+            sprite(0.05, 0.25, -0.25, 0.25, 0.5, 0xFF00_00FF),
+        ),
+        batch(
+            pass(ParticleProgram::Set, ParticleBlend::Off, &tint),
+            ParticleQueue::Early,
+            1.0,
+            sprite(0.30, 0.45, -0.25, 0.25, 0.5, 0xFFFF_FFFF),
+        ),
+        batch(
+            pass(ParticleProgram::Set, ParticleBlend::Off, &white),
+            ParticleQueue::Early,
+            1.0,
+            sprite(-0.45, -0.25, 0.30, 0.45, 0.5, 0xFF00_FF00),
+        ),
+        batch(
+            pass(ParticleProgram::Blended, ParticleBlend::Add, &white),
+            ParticleQueue::Late,
+            1.0,
+            sprite(-0.45, -0.25, -0.25, 0.25, 0.5, 0xFF00_4000),
+        ),
+        batch(
+            pass(ParticleProgram::Blended, ParticleBlend::Add, &white),
+            ParticleQueue::Late,
+            1.0,
+            sprite(0.05, 0.25, -0.25, 0.25, 0.5, 0xFF40_0000),
+        ),
+        ParticleBatch {
+            pass: glow_pass.clone(),
+            queue: ParticleQueue::Glow,
+            cull: ParticleCull::CounterClockwise,
+            key: 0.0,
+            vertices: sprite(-0.20, 0.0, -0.25, 0.25, 0.5, 0x8040_0040),
+        },
+        ParticleBatch {
+            pass: glow_pass,
+            queue: ParticleQueue::Glow,
+            cull: ParticleCull::CounterClockwise,
+            key: 0.0,
+            vertices: sprite(0.30, 0.45, -0.25, 0.25, 0.5, 0x8000_4040),
+        },
+    ];
+    r.take_frame_stats();
+    let img = pixels(&mut r, f, 64).await?;
+    let p_stats = r.take_frame_stats().part(Part::Particles);
+    ensure_eq!(
+        r.last_particle_upload(),
+        (9, 9 * 96),
+        "9 sprites upload 864B (96B/sprite)"
+    );
+    ensure_eq!(
+        p_stats.draws,
+        4,
+        "5 Early + 2 Late + 2 Glow coalesce into 4 draws"
+    );
+    ensure_eq!(
+        p_stats.buffers,
+        2,
+        "VAO bound once for Early and once across Late+Glow"
+    );
+    expect_near(
+        pixel(&img, 64, 10, 32),
+        [255, 64, 0],
+        "Early red + Late green",
+    )?;
+    expect_near(
+        pixel(&img, 64, 42, 32),
+        [64, 0, 255],
+        "Early blue + Late red",
+    )?;
+
+    // 2. Strict coalescing with visible vs hidden strict-sorted static draws:
+    //    Static draw 0 at sphere (0, 0, 1.0) -> distance² = 1.0 (blue, alpha 0.5).
+    //    Static draw 1 at sphere (0, 0, 0.7) -> distance² = 0.49, hidden (radius 0).
+    let blue_half = r.create_rgba_texture(1, 1, &[0, 0, 255, 128]);
+    let mut strict_surf = surface(Program::SelfLight, Some(blue_half));
+    strict_surf.blend = Blend::Alpha;
+    strict_surf.depth_write = false;
+    strict_surf.strict = true;
+    let g = geom(Layout::VertexLit, 0, 0, [0; 8]);
+    let mut d0 = draw(0, None);
+    d0.sphere = [0.0, 0.0, 1.0, 4.0];
+    let mut d1 = draw(0, None);
+    d1.sphere = [0.0, 0.0, 0.7, 4.0];
+    let strict_world = r
+        .create_world(&g, &[strict_surf], &[d0, d1], None)
+        .map_err(fail("strict world"))?;
+
+    let strict_particles = vec![
+        // Nearer (`key = 0.3`): half green
+        batch(
+            pass(ParticleProgram::Blended, ParticleBlend::Alpha, &white),
+            ParticleQueue::Strict,
+            0.3,
+            sprite(-0.5, 0.5, -0.5, 0.5, 0.4, 0x8000_FF00),
+        ),
+        // Middle (`key = 0.8`, behind hidden d1 `0.49`, in front of visible d0 `1.0`): half green
+        batch(
+            pass(ParticleProgram::Blended, ParticleBlend::Alpha, &white),
+            ParticleQueue::Strict,
+            0.8,
+            sprite(-0.5, 0.5, -0.5, 0.5, 0.6, 0x8000_FF00),
+        ),
+        // Far (`key = 1.5`, behind visible d0 `1.0`): opaque red
+        batch(
+            pass(ParticleProgram::Blended, ParticleBlend::Alpha, &white),
+            ParticleQueue::Strict,
+            1.5,
+            sprite(-0.5, 0.5, -0.5, 0.5, 0.9, 0xFFFF_0000),
+        ),
+    ];
+    let mut sf = frame(strict_world.clone(), None);
+    // Keep d0 (`distance² = 1.0`) in the camera pass and hide d1 (`distance² = 0.49`):
+    sf.drawn = Some(Arc::new(vec![true, false]));
+    sf.particles = strict_particles.clone();
+    r.take_frame_stats();
+    let s_img = pixels(&mut r, sf, 64).await?;
+    let s_stats = r.take_frame_stats().part(Part::Particles);
+    ensure_eq!(
+        s_stats.draws,
+        2,
+        "visible static draw splits key 1.5 from keys 0.8+0.3 while hidden d1 does not"
+    );
+    // Order: red (255,0,0) -> blue@0.5 (128,0,128) -> green@0.5 (64,128,64) -> green@0.5 (32,192,32).
+    expect_near(
+        pixel(&s_img, 64, 32, 32),
+        [32, 192, 32],
+        "strict static interleaved between far and coalesced near particles",
+    )?;
+
+    // Hide d0 too: all 3 Strict particle batches coalesce into 1 single draw!
+    let mut sf_hidden = frame(strict_world, None);
+    sf_hidden.drawn = Some(Arc::new(vec![false, false]));
+    sf_hidden.particles = strict_particles;
+    r.take_frame_stats();
+    let sh_img = pixels(&mut r, sf_hidden, 64).await?;
+    let sh_stats = r.take_frame_stats().part(Part::Particles);
+    ensure_eq!(
+        sh_stats.draws,
+        1,
+        "all 3 Strict batches coalesce into 1 draw when static draws are hidden"
+    );
+    // Order: red (255,0,0) -> green@0.5 (128,128,0) -> green@0.5 (64,192,0).
+    expect_near(
+        pixel(&sh_img, 64, 32, 32),
+        [64, 192, 0],
+        "coalesced Strict draw order",
+    )?;
+
+    // 3. Wide 32-bit quad index buffer past 16,384 sprites (> 65,535 vertices):
+    r.reserve_particles(16_500);
+    ensure!(
+        r.particle_buffer_size() >= 16_500 * 96,
+        "reserved >= 16,500 * 96B"
+    );
+    let mut many = Vec::with_capacity(16_500 * 4);
+    let off_left = sprite(-9.0, -8.0, -0.5, 0.5, 0.5, 0xFFFF_0000);
+    for _ in 0..16_499 {
+        many.extend_from_slice(&off_left);
+    }
+    many.extend(sprite(-0.5, 0.5, -0.5, 0.5, 0.5, 0xFF00_FF80));
+    let mut wf = frame(world, None);
+    wf.particles = vec![batch(
+        pass(ParticleProgram::Set, ParticleBlend::Off, &white),
+        ParticleQueue::Early,
+        1.0,
+        many,
+    )];
+    let w_img = pixels(&mut r, wf, 32).await?;
+    ensure_eq!(r.last_particle_upload(), (16_500, 16_500 * 96));
+    ensure_eq!(
+        at(&w_img, 32, 16, 16),
+        [0, 255, 128],
+        "quad 16,499 (vertices 65,996..65,999) renders via 32-bit quad indices"
+    );
+    Ok(String::new())
+}

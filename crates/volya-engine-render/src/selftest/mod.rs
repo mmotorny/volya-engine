@@ -187,6 +187,10 @@ const CHECKS: &[(&str, Run)] = &[
             )
         },
     ),
+    (
+        "particles batch by pass, coalesce strict and distortion runs, and upload 96-byte indexed quads",
+        |m| Box::pin(world::particles_batch_by_pass_coalesce_runs_and_upload_indexed_quads(m)),
+    ),
 ];
 
 /// Every check's name, in order.

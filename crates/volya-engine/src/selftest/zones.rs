@@ -68,7 +68,7 @@ pub async fn a_campfire_is_drawn(cx: &Context<'_>) -> Outcome {
     let (off, _) = frame(&mut r, &mut presenter, tree, &screen).await?;
     let errors = presenter.take_errors();
     ensure!(errors.is_empty(), "{errors:?}");
-    ensure!(r.particle_buffer_size() >= screen.world().particle_capacity as u64 * 144);
+    ensure!(r.particle_buffer_size() >= screen.world().particle_capacity as u64 * 96);
     cx.dump("campfire", SIZE.width, SIZE.height, &on);
     cx.dump("campfire-off", SIZE.width, SIZE.height, &off);
     // Where the fire projects: within 200 px of its position on screen.

@@ -2171,24 +2171,75 @@ impl Renderer {
             hidden,
             drawn_range,
         );
+        let mut particle_state = crate::particles::ParticleDrawState::default();
         if let Some(prepared) = particles {
             set_part(Part::Particles);
-            prepared.draw_queue(&gl, &self.particles, ParticleQueue::Late, multiview);
+            prepared.draw_queue_with_state(
+                &gl,
+                &self.particles,
+                ParticleQueue::Late,
+                multiview,
+                &mut particle_state,
+            );
             // The portal fade (portal-fade.md 5).
-            prepared.draw_queue(&gl, &self.particles, ParticleQueue::Fade, multiview);
+            prepared.draw_queue_with_state(
+                &gl,
+                &self.particles,
+                ParticleQueue::Fade,
+                multiview,
+                &mut particle_state,
+            );
         }
+        let mut pending_effect: Option<(&crate::particles::Prepared, std::ops::Range<u32>)> = None;
         for (_, item) in sorted {
             let (i, d) = match item {
                 Sorted::Static(i, _) if !shows(i as u32) => continue,
                 Sorted::Static(i, d) => (i, d),
                 Sorted::Effect(e) => {
-                    if let Some(prepared) = particles {
-                        set_part(Part::Particles);
-                        prepared.draw(&gl, &self.particles, e, multiview);
+                    match &mut pending_effect {
+                        Some((prev, range))
+                            if crate::particles::can_coalesce_strict(
+                                &prev.pass_key,
+                                range,
+                                &e.pass_key,
+                                &e.indices,
+                            ) =>
+                        {
+                            range.end = e.indices.end;
+                        }
+                        Some((prev, range)) => {
+                            if let Some(prepared) = particles {
+                                set_part(Part::Particles);
+                                prepared.draw_range(
+                                    &gl,
+                                    &self.particles,
+                                    prev,
+                                    range.clone(),
+                                    multiview,
+                                    &mut particle_state,
+                                );
+                            }
+                            *pending_effect.as_mut().expect("some") = (e, e.indices.clone());
+                        }
+                        None => {
+                            pending_effect = Some((e, e.indices.clone()));
+                        }
                     }
                     continue;
                 }
             };
+            if let (Some((prev, range)), Some(prepared)) = (pending_effect.take(), particles) {
+                set_part(Part::Particles);
+                prepared.draw_range(
+                    &gl,
+                    &self.particles,
+                    prev,
+                    range,
+                    multiview,
+                    &mut particle_state,
+                );
+            }
+            particle_state = crate::particles::ParticleDrawState::default();
             set_part(Part::Strict);
             inner.bind_frame(&gl, programs);
             inner.bind_surface(&gl, programs, d.surface, multiview);
@@ -2201,10 +2252,27 @@ impl Renderer {
             let range = drawn_range(i as u32);
             gl.draw_elements(C::TRIANGLES, range.start, range.len() as u32, wide, 1);
         }
+        if let (Some((prev, range)), Some(prepared)) = (pending_effect.take(), particles) {
+            set_part(Part::Particles);
+            prepared.draw_range(
+                &gl,
+                &self.particles,
+                prev,
+                range,
+                multiview,
+                &mut particle_state,
+            );
+        }
         // Step 7: the glows (glows.md section 4).
         if let Some(prepared) = particles {
             set_part(Part::Particles);
-            prepared.draw_queue(&gl, &self.particles, ParticleQueue::Glow, multiview);
+            prepared.draw_queue_with_state(
+                &gl,
+                &self.particles,
+                ParticleQueue::Glow,
+                multiview,
+                &mut particle_state,
+            );
         }
         match depth_retain {
             DepthRetain::None => gl.invalidate_depth(),
