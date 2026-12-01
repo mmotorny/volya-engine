@@ -362,6 +362,119 @@ async fn run_selftest(ring: &IoRing) -> Result<serde_json::Value, String> {
     }))
 }
 
+fn log_ring(namespace: &str) -> MountOptions {
+    MountOptions {
+        namespace: namespace.to_owned(),
+        require_vfs: false,
+        writable_files: vec![LOG.to_owned()],
+        ..MountOptions::default()
+    }
+}
+
+const LOG: &str = "logs/xray_player.log";
+
+fn check_log(ring: &IoRing, expected: &[u8], what: &str) -> Result<(), String> {
+    let got = ring
+        .read_writable(LOG)
+        .map_err(|e| format!("{what}: {e}"))?;
+    if got.as_deref() != Some(expected) {
+        return Err(format!(
+            "{what}: log of {:?} bytes, expected {}",
+            got.map(|g| g.len()),
+            expected.len()
+        ));
+    }
+    Ok(())
+}
+
+/// The game log's kept handle (#1351): after its first flush, writes that
+/// keep or grow it within the reserved capacity reach OPFS with no
+/// asynchronous flush (`DIRTY` stays clear); a shorter log and one past the
+/// reservation flush asynchronously; the file then holds exactly the log,
+/// no reserved bytes past it, as a fresh mount reads it.
+async fn run_kept_log_test(namespace: &str) -> Result<(), String> {
+    let ring = IoRing::mount(log_ring(namespace))
+        .await
+        .map_err(|e| js_err("mount log ring", e))?;
+    let outcome = kept_log_checks(&ring).await;
+    ring.close_clean().await;
+    let expected = outcome?;
+
+    let reader = IoRing::mount(log_ring(namespace))
+        .await
+        .map_err(|e| js_err("remount log ring", e))?;
+    let read = check_log(&reader, &expected, "log on disk after close");
+    let deleted = reader.delete_entry("logs", true, true).await;
+    reader.close_clean().await;
+    read?;
+    deleted.map_err(|e| js_err("delete logs", e))
+}
+
+async fn kept_log_checks(ring: &IoRing) -> Result<Vec<u8>, String> {
+    let mut log = b"* Detected CPU\r\n".to_vec();
+    ring.write_writable(LOG, &log).map_err(|e| e.to_string())?;
+    if !ring.has_dirty() {
+        return Err("first log write should wait for an asynchronous flush".into());
+    }
+    ring.flush_dirty()
+        .await
+        .map_err(|e| js_err("first log flush", e))?;
+
+    // The engine writes the whole log each time; only its new tail goes out.
+    for i in 0..50 {
+        log.extend_from_slice(format!("line {i}\r\n").as_bytes());
+        ring.write_writable(LOG, &log).map_err(|e| e.to_string())?;
+        if ring.has_dirty() {
+            return Err(format!(
+                "growing log write {i} needed an asynchronous flush"
+            ));
+        }
+    }
+    check_log(ring, &log, "grown log")?;
+    let read = ring
+        .read_namespace_file(LOG)
+        .await
+        .map_err(|e| js_err("read kept log", e))?;
+    if read.as_deref() != Some(&log[..]) {
+        return Err("read_namespace_file of the kept log mismatch".into());
+    }
+
+    // A changed byte inside the log goes out too.
+    log[2] = b'X';
+    ring.write_writable(LOG, &log).map_err(|e| e.to_string())?;
+    if ring.has_dirty() {
+        return Err("same-length log write needed an asynchronous flush".into());
+    }
+
+    // `clear_log`: shorter, flushed asynchronously.
+    log = b"* Log file has been cleaned successfully!\r\n".to_vec();
+    ring.write_writable(LOG, &log).map_err(|e| e.to_string())?;
+    if !ring.has_dirty() {
+        return Err("shorter log write should flush asynchronously".into());
+    }
+    ring.flush_dirty()
+        .await
+        .map_err(|e| js_err("shorter log flush", e))?;
+
+    // Past the 1 MiB reservation: asynchronous once, then on the hot path.
+    log.extend((0..1_200_000).map(|i| b'a' + (i % 26) as u8));
+    ring.write_writable(LOG, &log).map_err(|e| e.to_string())?;
+    if !ring.has_dirty() {
+        return Err("log past its reservation should flush asynchronously".into());
+    }
+    ring.flush_dirty()
+        .await
+        .map_err(|e| js_err("grown log flush", e))?;
+    log.extend_from_slice(b"\r\n* tail\r\n");
+    ring.append_writable(LOG, b"\r\n* tail\r\n")
+        .map_err(|e| e.to_string())?;
+    if ring.has_dirty() {
+        return Err("append within the new reservation needed an asynchronous flush".into());
+    }
+    check_log(ring, &log, "log after growth")?;
+    Ok(log)
+}
+
 /// Runs on `Window` against `static/io-worker.js`: checks pure in-memory
 /// metadata/seek (zero wakes), `vfs::conformance::check`, read-ahead hits,
 /// multi-window (> 256 KiB) writes and reads, `user.ltx` overwrite/truncate,
@@ -374,7 +487,7 @@ pub async fn selftest() -> Result<serde_json::Value, JsValue> {
     let scratch_ns = format!("{}/{scratch_name}", opfs::NAMESPACE);
 
     let ring = IoRing::mount(MountOptions {
-        namespace: scratch_ns,
+        namespace: scratch_ns.clone(),
         vfs_root: None,
         create_vfs_root: false,
         require_vfs: false,
@@ -386,8 +499,16 @@ pub async fn selftest() -> Result<serde_json::Value, JsValue> {
     .await?;
     ring.set_measure_spin(true);
 
-    let outcome = run_selftest(&ring).await;
-    ring.close_clean().await;
+    let outcome = match run_selftest(&ring).await {
+        Ok(result) => {
+            ring.close_clean().await;
+            run_kept_log_test(&scratch_ns).await.map(|()| result)
+        }
+        Err(e) => {
+            ring.close_clean().await;
+            Err(e)
+        }
+    };
 
     // Remove the isolated scratch directory under `volya-engine/`.
     if let Some(live) = crate::io_ring() {

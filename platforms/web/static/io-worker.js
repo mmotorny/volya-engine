@@ -27,7 +27,11 @@
 //    `ASYNC_PENDING` + `WAKE_SEQ`, serialized on `msgQueue`): `Window` posts a
 //    request and `await`s the reply Promise while keeping `Window`'s RunLoop
 //    free. Dirty writable buffers flush to OPFS on `flush` and before any
-//    close or directory read.
+//    close or directory read. The game log's first flush opens a handle it
+//    keeps and reserves capacity for twice the log; later writes that only
+//    grow it within that capacity are written (from the first changed byte)
+//    and flushed on the hot path right after the reply, without `DIRTY`, so
+//    `Window` skips no frame for them (#1351).
 
 const CONTROL_WORDS = 16;
 const CONTROL_BYTES = CONTROL_WORDS * 4;
@@ -84,6 +88,9 @@ const DIAG_DIR = "diagnostic-log";
 const DIAG_SEGMENTS = 8;
 const DIAG_SEGMENT_BYTES = 256 * 1024;
 const ZERO_BYTE = new Uint8Array([0]);
+/** The game's log (game.rs `LOG_REL_PATH`): written through a kept handle. */
+const GAME_LOG = "logs/xray_player.log";
+const KEPT_RESERVE_BYTES = 1024 * 1024;
 const CONFIG_ATTEMPTS = 20;
 const CONFIG_RETRY_MS = 25;
 const CLOSED_WAIT_MS = 5000;
@@ -101,8 +108,15 @@ let parkTimer = 0;
 
 /** Read-only `FileSystemSyncAccessHandle`s indexed by `fileId`. */
 const vfsHandles = [];
-/** Pre-opened read-write mirror slots (`{ path, buf, len, existed, written, dirty }`). */
+/**
+ * Pre-opened read-write mirror slots (`{ path, buf, len, existed, written,
+ * dirty }`); the game log's is also `keep`, with its kept `handle`, the bytes
+ * its file holds (`diskLen`, equal to `buf` below `diffFrom`) and the capacity
+ * reserved for it (`reserved`).
+ */
 const writableHandles = [];
+/** A kept slot to persist once the current ring reply is out. */
+let pendingPersist = null;
 let configuredWritables = [];
 /** Saved-game `File` (`Blob`) snapshots keyed by `snapshotId`. */
 const snapshots = new Map();
@@ -188,13 +202,112 @@ function ensureBufCapacity(entry, needed) {
   let cap = Math.max(entry.buf.byteLength * 2, 4096);
   if (cap < needed) cap = needed;
   const next = new Uint8Array(cap);
-  if (entry.len > 0) next.set(entry.buf.subarray(0, entry.len), 0);
+  // The whole buffer: a kept file's bytes past `len` still mirror its disk.
+  next.set(entry.buf, 0);
   entry.buf = next;
 }
 
 function markDirty(entry) {
   entry.dirty = true;
   Atomics.store(ctrl, DIRTY, 1);
+}
+
+/**
+ * Before `len` bytes of `dataView` land at `at` in a kept entry's mirror:
+ * lowers `diffFrom` to the first byte that differs from what its file holds,
+ * so a flush writes only from there.
+ */
+function noteOverwrite(entry, at, len) {
+  if (!entry.keep) return;
+  const end = Math.min(at + len, entry.diskLen, entry.diffFrom);
+  for (let i = at; i < end; i++) {
+    if (entry.buf[i] !== dataView[i - at]) {
+      entry.diffFrom = i;
+      return;
+    }
+  }
+}
+
+/**
+ * After a ring write: a kept file whose handle is open, not shrinking and
+ * within its reserved capacity is written right after the reply
+ * (`pendingPersist`, pure fd work); anything else flushes asynchronously.
+ */
+function afterWrite(entry) {
+  entry.written = true;
+  if (!entry.keep) {
+    markDirty(entry);
+    return;
+  }
+  entry.dirty = true;
+  if (entry.handle && entry.len >= entry.diskLen && entry.len <= entry.reserved) {
+    pendingPersist = entry;
+  } else {
+    pendingPersist = pendingPersist === entry ? null : pendingPersist;
+    Atomics.store(ctrl, DIRTY, 1);
+  }
+}
+
+/**
+ * Writes a kept file's changed tail (from `diffFrom`, or its disk end) through
+ * its open handle, shrinks it when the mirror got shorter, and flushes. Pure
+ * fd work while within the reserved capacity and not shrinking: WebKit's
+ * `write` asks `RunLoop::main()` for capacity only past what the handle holds
+ * (documented: WebKit's `FileSystemSyncAccessHandle.cpp`).
+ */
+function persistKept(entry) {
+  const handle = entry.handle;
+  const from = Math.min(entry.diffFrom, entry.diskLen, entry.len);
+  if (entry.len > from) {
+    const n = handle.write(entry.buf.subarray(from, entry.len), { at: from });
+    if (n !== entry.len - from) throw new Error(`short write (${n} of ${entry.len - from} bytes)`);
+  }
+  if (entry.len < entry.diskLen) handle.truncate(entry.len);
+  handle.flush();
+  entry.diskLen = entry.len;
+  entry.diffFrom = Infinity;
+  entry.dirty = false;
+  entry.existed = true;
+}
+
+function closeKept(entry) {
+  if (pendingPersist === entry) pendingPersist = null;
+  if (!entry?.handle) return;
+  try {
+    entry.handle.close();
+  } catch {
+    // Already closed.
+  }
+  entry.handle = null;
+  entry.diskLen = 0;
+  entry.reserved = 0;
+  entry.diffFrom = Infinity;
+}
+
+/**
+ * Opens a kept file's handle once (asynchronous: creation and capacity growth
+ * wait on WebKit's `RunLoop::main()`), reserves capacity for twice its length
+ * (at least `KEPT_RESERVE_BYTES`) by growing the file with `truncate` (WebKit
+ * grants capacity rounded up and never takes it back; documented in its
+ * source), then persists, which truncates it back to the log's length.
+ */
+async function flushKeptEntry(entry) {
+  if (!entry.handle) {
+    entry.handle = await withConfigRetry(() => openReadWrite(namespaceDir, entry.path));
+    entry.diskLen = entry.handle.getSize();
+    entry.reserved = entry.diskLen;
+    entry.diffFrom = 0;
+  }
+  if (entry.len > entry.reserved) {
+    const target = Math.max(KEPT_RESERVE_BYTES, entry.len * 2);
+    if (target > entry.diskLen) {
+      entry.handle.truncate(target);
+      entry.diffFrom = Math.min(entry.diffFrom, entry.diskLen);
+      entry.diskLen = target;
+    }
+    entry.reserved = target;
+  }
+  persistKept(entry);
 }
 
 function updateDirtyFlag() {
@@ -205,6 +318,10 @@ function updateDirtyFlag() {
 
 async function flushWritableEntry(entry) {
   if (!entry || !entry.dirty) return;
+  if (entry.keep) {
+    await flushKeptEntry(entry);
+    return;
+  }
   await withConfigRetry(async () => {
     const handle = await openReadWrite(namespaceDir, entry.path);
     try {
@@ -381,7 +498,9 @@ async function closeAndCleanWritableHandles(flushFirst = true) {
       }
     }
   }
+  for (const entry of writableHandles) closeKept(entry);
   writableHandles.length = 0;
+  pendingPersist = null;
   updateDirtyFlag();
 }
 
@@ -390,7 +509,15 @@ async function openWritableSlots(paths) {
   const opened = [];
   for (const raw of paths) {
     const path = normalizeParts(raw).join("/");
-    const existing = await readExistingBytes(namespaceDir, path);
+    let existing;
+    try {
+      existing = await readExistingBytes(namespaceDir, path);
+    } catch (error) {
+      // Another copy of the app keeps the game log's handle open: its
+      // writes here then fail as a write that can't open the file does.
+      if (path !== GAME_LOG || !isLockError(error)) throw error;
+      existing = null;
+    }
     const existed = existing !== null;
     const size = existing ? existing.byteLength : 0;
     const buf = new Uint8Array(Math.max(size, 4096));
@@ -403,6 +530,11 @@ async function openWritableSlots(paths) {
       existed,
       written: existed,
       dirty: false,
+      keep: path === GAME_LOG,
+      handle: null,
+      diskLen: 0,
+      reserved: 0,
+      diffFrom: Infinity,
     });
     opened.push({ slot, path, existed, size });
   }
@@ -626,11 +758,14 @@ function runSyncOp(op) {
       }
       const end = offset + dataLen;
       ensureBufCapacity(entry, end);
-      if (offset > entry.len) entry.buf.fill(0, entry.len, offset);
+      if (offset > entry.len) {
+        entry.diffFrom = Math.min(entry.diffFrom, entry.len);
+        entry.buf.fill(0, entry.len, offset);
+      }
+      noteOverwrite(entry, offset, dataLen);
       if (dataLen > 0) entry.buf.set(dataView.subarray(0, dataLen), offset);
       entry.len = flags & WRITE_TRUNCATE ? end : Math.max(entry.len, end);
-      entry.written = true;
-      markDirty(entry);
+      afterWrite(entry);
       finishOk(dataLen, entry.len);
       return;
     }
@@ -644,10 +779,10 @@ function runSyncOp(op) {
       }
       const end = entry.len + dataLen;
       ensureBufCapacity(entry, end);
+      noteOverwrite(entry, entry.len, dataLen);
       if (dataLen > 0) entry.buf.set(dataView.subarray(0, dataLen), entry.len);
       entry.len = end;
-      entry.written = true;
-      markDirty(entry);
+      afterWrite(entry);
       finishOk(dataLen, entry.len);
       return;
     }
@@ -709,6 +844,17 @@ function serviceLoop() {
     }
     Atomics.store(ctrl, STATE, STATE_DONE);
     Atomics.notify(ctrl, STATE, 1);
+    if (pendingPersist) {
+      // After the reply, so `Window` goes on with its frame meanwhile.
+      const entry = pendingPersist;
+      pendingPersist = null;
+      try {
+        persistKept(entry);
+      } catch (error) {
+        console.warn(`${entry.path}: ${errorText(error)}`);
+        markDirty(entry);
+      }
+    }
   }
 }
 
@@ -754,6 +900,7 @@ async function handleAsyncRequest(req) {
         slotEntry.len = bytes.byteLength;
         slotEntry.written = true;
         slotEntry.dirty = true;
+        slotEntry.diffFrom = 0;
         await flushWritableEntry(slotEntry);
         updateDirtyFlag();
         return {};
@@ -776,6 +923,10 @@ async function handleAsyncRequest(req) {
       if (slotEntry?.dirty) {
         await flushWritableEntry(slotEntry);
         updateDirtyFlag();
+      }
+      if (slotEntry?.handle) {
+        // The kept handle holds the file's lock, and the mirror is its bytes.
+        return { present: true, bytes: slotEntry.buf.slice(0, slotEntry.len) };
       }
       const bytes = await readExistingBytes(namespaceDir, path);
       if (slotEntry) {
@@ -828,6 +979,7 @@ async function handleAsyncRequest(req) {
       const normPath = parts.join("/");
       for (const entry of writableHandles) {
         if (entry && (entry.path === normPath || entry.path.startsWith(`${normPath}/`))) {
+          closeKept(entry);
           entry.len = 0;
           entry.written = false;
           entry.existed = false;
