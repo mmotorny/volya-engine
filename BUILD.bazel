@@ -36,6 +36,8 @@ PACKAGES = [
     "//tools/frames-receive",
     "//tools/gc",
     "//tools/gog-extract",
+    "//tools/log-worker",
+    "//tools/logs",
     "//tools/measure",
     "//tools/parity",
     "//tools/premerge",

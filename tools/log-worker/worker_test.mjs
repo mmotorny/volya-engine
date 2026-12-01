@@ -1,0 +1,461 @@
+// SPDX-FileCopyrightText: 2026 Maksym Motorny
+// SPDX-License-Identifier: BSD-3-Clause
+
+import assert from "node:assert/strict";
+import test from "node:test";
+
+import worker, { resetRateLimitsForTest } from "./worker.js";
+
+const MAGIC = new Uint8Array([0x56, 0x4c, 0x4f, 0x47, 0x01]);
+const HKDF_INFO = new TextEncoder().encode("volya-engine-log-v1");
+
+function createMockEnv(adminToken = "a".repeat(64)) {
+    const store = new Map();
+    return {
+        ADMIN_TOKEN: adminToken,
+        store,
+        LOGS: {
+            async put(key, value, options = {}) {
+                const copy = new Uint8Array(
+                    value instanceof ArrayBuffer
+                        ? value
+                        : value.buffer.slice(value.byteOffset, value.byteOffset + value.byteLength),
+                );
+                store.set(key, {
+                    bytes: copy,
+                    expirationTtl: options.expirationTtl ?? null,
+                    metadata: options.metadata ?? null,
+                });
+            },
+            async get(key, options = {}) {
+                const entry = store.get(key);
+                if (!entry) {
+                    return null;
+                }
+                if (options.type === "arrayBuffer") {
+                    return entry.bytes.buffer.slice(
+                        entry.bytes.byteOffset,
+                        entry.bytes.byteOffset + entry.bytes.byteLength,
+                    );
+                }
+                return entry.bytes;
+            },
+            async delete(key) {
+                store.delete(key);
+            },
+            async list({ prefix = "", cursor } = {}) {
+                const matching = [...store.entries()]
+                    .filter(([k]) => k.startsWith(prefix))
+                    .sort(([a], [b]) => a.localeCompare(b));
+                const pageSize = 2;
+                const start = cursor ? Number(cursor) : 0;
+                const slice = matching.slice(start, start + pageSize);
+                const next = start + slice.length;
+                return {
+                    keys: slice.map(([name, entry]) => ({
+                        name,
+                        expiration: 1800000000,
+                        metadata: entry.metadata,
+                    })),
+                    list_complete: next >= matching.length,
+                    cursor: next < matching.length ? String(next) : undefined,
+                };
+            },
+        },
+    };
+}
+
+export async function sealWebCrypto(recipientPubRaw, plaintext) {
+    const recipientKey = await crypto.subtle.importKey(
+        "raw",
+        recipientPubRaw,
+        { name: "ECDH", namedCurve: "P-256" },
+        false,
+        [],
+    );
+    const ephemeral = await crypto.subtle.generateKey(
+        { name: "ECDH", namedCurve: "P-256" },
+        true,
+        ["deriveBits"],
+    );
+    const ephemeralPubRaw = new Uint8Array(
+        await crypto.subtle.exportKey("raw", ephemeral.publicKey),
+    );
+    const sharedBits = await crypto.subtle.deriveBits(
+        { name: "ECDH", public: recipientKey },
+        ephemeral.privateKey,
+        256,
+    );
+    const hkdfKey = await crypto.subtle.importKey(
+        "raw",
+        sharedBits,
+        "HKDF",
+        false,
+        ["deriveKey"],
+    );
+    const salt = new Uint8Array(130);
+    salt.set(ephemeralPubRaw, 0);
+    salt.set(recipientPubRaw, 65);
+    const aesKey = await crypto.subtle.deriveKey(
+        {
+            name: "HKDF",
+            hash: "SHA-256",
+            salt,
+            info: HKDF_INFO,
+        },
+        hkdfKey,
+        { name: "AES-GCM", length: 256 },
+        false,
+        ["encrypt"],
+    );
+    const iv = crypto.getRandomValues(new Uint8Array(12));
+    const aad = new Uint8Array(70);
+    aad.set(MAGIC, 0);
+    aad.set(ephemeralPubRaw, 5);
+    const ciphertextAndTag = new Uint8Array(
+        await crypto.subtle.encrypt(
+            { name: "AES-GCM", iv, additionalData: aad, tagLength: 128 },
+            aesKey,
+            plaintext,
+        ),
+    );
+    const envelope = new Uint8Array(70 + 12 + ciphertextAndTag.byteLength);
+    envelope.set(aad, 0);
+    envelope.set(iv, 70);
+    envelope.set(ciphertextAndTag, 82);
+    return envelope;
+}
+
+async function generateRecipientPubRaw() {
+    const kp = await crypto.subtle.generateKey(
+        { name: "ECDH", namedCurve: "P-256" },
+        true,
+        ["deriveBits"],
+    );
+    return new Uint8Array(await crypto.subtle.exportKey("raw", kp.publicKey));
+}
+
+test("CORS preflight echoes allowed origins and rejects lookalikes", async () => {
+    const env = createMockEnv();
+    for (const origin of [
+        "https://mmotorny.github.io",
+        "http://127.0.0.1:8080",
+        "http://localhost:3000",
+        "http://localhost",
+    ]) {
+        const res = await worker.fetch(
+            new Request("https://volya-engine.example/v1/logs", {
+                method: "OPTIONS",
+                headers: { Origin: origin },
+            }),
+            env,
+        );
+        assert.equal(res.status, 204);
+        assert.equal(res.headers.get("Access-Control-Allow-Origin"), origin);
+        assert.equal(res.headers.get("Vary"), "Origin");
+        assert.equal(res.headers.get("Cross-Origin-Resource-Policy"), "cross-origin");
+        assert.equal(res.headers.get("Access-Control-Allow-Methods"), "POST, OPTIONS");
+    }
+
+    for (const disallowed of [
+        "https://evil.example",
+        "http://localhost.evil.example",
+        "https://localhost:3000",
+    ]) {
+        const opt = await worker.fetch(
+            new Request("https://volya-engine.example/v1/logs", {
+                method: "OPTIONS",
+                headers: { Origin: disallowed },
+            }),
+            env,
+        );
+        assert.equal(opt.status, 204);
+        assert.equal(opt.headers.get("Access-Control-Allow-Origin"), null);
+
+        const post = await worker.fetch(
+            new Request("https://volya-engine.example/v1/logs", {
+                method: "POST",
+                headers: { Origin: disallowed },
+                body: new Uint8Array(94),
+            }),
+            env,
+        );
+        assert.equal(post.status, 403);
+    }
+});
+
+test("POST /v1/logs validates envelope and curve point, stores with 7-day TTL and zero IP metadata", async () => {
+    resetRateLimitsForTest();
+    const env = createMockEnv();
+    const recipientPub = await generateRecipientPubRaw();
+    const zipSample = new Uint8Array([0x50, 0x4b, 0x03, 0x04, 1, 2, 3, 4]);
+    const validEnvelope = await sealWebCrypto(recipientPub, zipSample);
+
+    // Too short
+    const shortRes = await worker.fetch(
+        new Request("https://volya-engine.example/v1/logs", {
+            method: "POST",
+            headers: {
+                Origin: "https://mmotorny.github.io",
+                "CF-Connecting-IP": "198.51.100.1",
+            },
+            body: validEnvelope.subarray(0, 93),
+        }),
+        env,
+    );
+    assert.equal(shortRes.status, 400);
+
+    // Content-Length > 2 MiB rejected immediately
+    const declaredHuge = await worker.fetch(
+        new Request("https://volya-engine.example/v1/logs", {
+            method: "POST",
+            headers: {
+                Origin: "https://mmotorny.github.io",
+                "CF-Connecting-IP": "198.51.100.1",
+                "Content-Length": String(2 * 1024 * 1024 + 1),
+            },
+            body: validEnvelope,
+        }),
+        env,
+    );
+    assert.equal(declaredHuge.status, 413);
+
+    // Actual body > 2 MiB rejected
+    const hugeBody = new Uint8Array(2 * 1024 * 1024 + 1);
+    hugeBody.set(validEnvelope, 0);
+    const actualHuge = await worker.fetch(
+        new Request("https://volya-engine.example/v1/logs", {
+            method: "POST",
+            headers: {
+                Origin: "https://mmotorny.github.io",
+                "CF-Connecting-IP": "198.51.100.1",
+            },
+            body: hugeBody,
+        }),
+        env,
+    );
+    assert.equal(actualHuge.status, 413);
+
+    // Bad magic
+    const badMagic = validEnvelope.slice();
+    badMagic[4] = 0x02;
+    const badMagicRes = await worker.fetch(
+        new Request("https://volya-engine.example/v1/logs", {
+            method: "POST",
+            headers: {
+                Origin: "https://mmotorny.github.io",
+                "CF-Connecting-IP": "198.51.100.1",
+            },
+            body: badMagic,
+        }),
+        env,
+    );
+    assert.equal(badMagicRes.status, 400);
+
+    // Invalid P-256 curve point (off-curve coordinates)
+    const offCurve = validEnvelope.slice();
+    offCurve[5] = 0x04;
+    offCurve.fill(0x11, 6, 70);
+    const offCurveRes = await worker.fetch(
+        new Request("https://volya-engine.example/v1/logs", {
+            method: "POST",
+            headers: {
+                Origin: "https://mmotorny.github.io",
+                "CF-Connecting-IP": "198.51.100.1",
+            },
+            body: offCurve,
+        }),
+        env,
+    );
+    assert.equal(offCurveRes.status, 400);
+    assert.equal(env.store.size, 0);
+
+    // Valid envelope succeeds
+    const okRes = await worker.fetch(
+        new Request("https://volya-engine.example/v1/logs", {
+            method: "POST",
+            headers: {
+                Origin: "https://mmotorny.github.io",
+                "CF-Connecting-IP": "198.51.100.1",
+            },
+            body: validEnvelope,
+        }),
+        env,
+    );
+    assert.equal(okRes.status, 201);
+    assert.equal(okRes.headers.get("Access-Control-Allow-Origin"), "https://mmotorny.github.io");
+    const body = await okRes.json();
+    assert.equal(body.ok, true);
+    assert.match(body.key, /^logs:\d+:[0-9a-f]{8}$/);
+    const stored = env.store.get(body.key);
+    assert.ok(stored);
+    assert.equal(stored.expirationTtl, 7 * 24 * 60 * 60);
+    assert.deepEqual(stored.metadata, { bytes: validEnvelope.byteLength });
+    assert.deepEqual(stored.bytes, validEnvelope);
+});
+
+test("POST /v1/logs enforces per-IP sliding-window rate limit", async () => {
+    resetRateLimitsForTest();
+    const env = createMockEnv();
+    const recipientPub = await generateRecipientPubRaw();
+    const validEnvelope = await sealWebCrypto(recipientPub, new Uint8Array([0x50, 0x4b, 0x05, 0x06]));
+
+    for (let i = 0; i < 10; i += 1) {
+        const res = await worker.fetch(
+            new Request("https://volya-engine.example/v1/logs", {
+                method: "POST",
+                headers: {
+                    Origin: "https://mmotorny.github.io",
+                    "CF-Connecting-IP": "203.0.113.9",
+                },
+                body: validEnvelope,
+            }),
+            env,
+        );
+        assert.equal(res.status, 201);
+    }
+    const eleventh = await worker.fetch(
+        new Request("https://volya-engine.example/v1/logs", {
+            method: "POST",
+            headers: {
+                Origin: "https://mmotorny.github.io",
+                "CF-Connecting-IP": "203.0.113.9",
+            },
+            body: validEnvelope,
+        }),
+        env,
+    );
+    assert.equal(eleventh.status, 429);
+    assert.equal(eleventh.headers.get("Access-Control-Allow-Origin"), "https://mmotorny.github.io");
+
+    const otherIp = await worker.fetch(
+        new Request("https://volya-engine.example/v1/logs", {
+            method: "POST",
+            headers: {
+                Origin: "https://mmotorny.github.io",
+                "CF-Connecting-IP": "203.0.113.10",
+            },
+            body: validEnvelope,
+        }),
+        env,
+    );
+    assert.equal(otherIp.status, 201);
+});
+
+test("Admin list, get, delete, auth, and 404 routes", async () => {
+    resetRateLimitsForTest();
+    const token = "0123456789abcdef".repeat(4);
+    const env = createMockEnv(token);
+    const recipientPub = await generateRecipientPubRaw();
+    const payloads = [];
+
+    for (let i = 0; i < 3; i += 1) {
+        const envBytes = await sealWebCrypto(recipientPub, new Uint8Array([0x50, 0x4b, 0x03, 0x04, i]));
+        const res = await worker.fetch(
+            new Request("https://volya-engine.example/v1/logs", {
+                method: "POST",
+                headers: {
+                    Origin: "http://127.0.0.1:8000",
+                    "CF-Connecting-IP": "192.0.2.5",
+                },
+                body: envBytes,
+            }),
+            env,
+        );
+        const { key } = await res.json();
+        payloads.push({ key, envBytes });
+    }
+
+    // Missing / wrong token / unset ADMIN_TOKEN -> 401
+    assert.equal(
+        (await worker.fetch(new Request("https://volya-engine.example/v1/logs"), env)).status,
+        401,
+    );
+    assert.equal(
+        (
+            await worker.fetch(
+                new Request("https://volya-engine.example/v1/logs", {
+                    headers: { Authorization: "Bearer wrong" },
+                }),
+                env,
+            )
+        ).status,
+        401,
+    );
+    assert.equal(
+        (
+            await worker.fetch(
+                new Request("https://volya-engine.example/v1/logs", {
+                    headers: { Authorization: `Bearer ${token}` },
+                }),
+                { ...env, ADMIN_TOKEN: "" },
+            )
+        ).status,
+        401,
+    );
+
+    // List paginates across pages (mock pageSize = 2, 3 keys stored)
+    const listRes = await worker.fetch(
+        new Request("https://volya-engine.example/v1/logs", {
+            headers: { Authorization: `Bearer ${token}` },
+        }),
+        env,
+    );
+    assert.equal(listRes.status, 200);
+    const listed = await listRes.json();
+    assert.equal(listed.keys.length, 3);
+    assert.equal(listed.keys[0].bytes, payloads[0].envBytes.byteLength);
+
+    // Get encoded key
+    const target = payloads[0];
+    const getRes = await worker.fetch(
+        new Request(
+            `https://volya-engine.example/v1/logs/${encodeURIComponent(target.key)}`,
+            { headers: { Authorization: `Bearer ${token}` } },
+        ),
+        env,
+    );
+    assert.equal(getRes.status, 200);
+    assert.equal(getRes.headers.get("Content-Type"), "application/octet-stream");
+    assert.deepEqual(new Uint8Array(await getRes.arrayBuffer()), target.envBytes);
+
+    // Invalid key prefix -> 400
+    const badKeyRes = await worker.fetch(
+        new Request("https://volya-engine.example/v1/logs/other%3A123", {
+            headers: { Authorization: `Bearer ${token}` },
+        }),
+        env,
+    );
+    assert.equal(badKeyRes.status, 400);
+
+    // Delete key, then GET -> 404
+    const delRes = await worker.fetch(
+        new Request(
+            `https://volya-engine.example/v1/logs/${encodeURIComponent(target.key)}`,
+            {
+                method: "DELETE",
+                headers: { Authorization: `Bearer ${token}` },
+            },
+        ),
+        env,
+    );
+    assert.equal(delRes.status, 200);
+    assert.deepEqual(await delRes.json(), { deleted: true });
+
+    const missingRes = await worker.fetch(
+        new Request(
+            `https://volya-engine.example/v1/logs/${encodeURIComponent(target.key)}`,
+            { headers: { Authorization: `Bearer ${token}` } },
+        ),
+        env,
+    );
+    assert.equal(missingRes.status, 404);
+
+    // Unknown route -> 404
+    const unknownRes = await worker.fetch(
+        new Request("https://volya-engine.example/v2/other"),
+        env,
+    );
+    assert.equal(unknownRes.status, 404);
+    assert.deepEqual(await unknownRes.json(), { error: "not found" });
+});

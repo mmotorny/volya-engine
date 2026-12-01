@@ -1,0 +1,10 @@
+# SPDX-FileCopyrightText: 2026 Maksym Motorny
+# SPDX-License-Identifier: BSD-3-Clause
+
+name = "volya-engine"
+main = "worker.js"
+compatibility_date = "2026-01-01"
+
+[[kv_namespaces]]
+binding = "LOGS"
+id = "264f4870a17d42eb92e2274586f309e5"
