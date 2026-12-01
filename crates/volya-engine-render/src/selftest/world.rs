@@ -5553,6 +5553,7 @@ pub async fn canvas_destination_presents_world_lens_ramp_lift_and_overlay_withou
             let atlas_tex = r.owning(Owner::Images, || r.create_rgba_texture(16, 16, &atlas_px));
             CanvasOverlay {
                 console_lift_px: lift,
+                zoom: None,
                 frame: Some(frame_tex),
                 atlas: Some(atlas_tex),
                 primitives: vec![

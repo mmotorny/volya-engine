@@ -548,6 +548,26 @@ export async function twoFingerSlide(dy) {
   for (const [id, fx] of fingers) touchCanvas("pointerup", id, [fx, y + dy]);
 }
 
+/** Two fingers of trackpad emulation pinching about the surface's centre,
+ * their distance apart (60 CSS px) multiplied by `ratio`, then lifted: the
+ * picture's magnification (#1360). */
+export async function pinch(ratio) {
+  const tc = await cursorControls();
+  const [x, y] = trackpadSpot(tc);
+  const fingers = [
+    [nextTouch(), -1],
+    [nextTouch(), 1],
+  ];
+  const at = (side, gap) => [x + (side * gap) / 2, y];
+  for (const [id, side] of fingers) touchCanvas("pointerdown", id, at(side, 60));
+  for (let i = 1; i <= 5; i++) {
+    const gap = 60 * (1 + ((ratio - 1) * i) / 5);
+    for (const [id, side] of fingers) touchCanvas("pointermove", id, at(side, gap));
+    await sleep(20);
+  }
+  for (const [id, side] of fingers) touchCanvas("pointerup", id, at(side, 60 * ratio));
+}
+
 /** A tap of trackpad emulation (one finger "click", two "right-click") or on
  * Menu ("menu"), past the double-click time of an earlier click, waiting
  * out the tap's wait for a drag: a click at the cursor. */

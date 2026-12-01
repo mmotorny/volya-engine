@@ -218,7 +218,19 @@ pub fn sync_touch_controls() {
 
 /// Produces the renderer-ready [`TouchOverlayDraw`] at `now_ms`.
 pub fn touch_overlay_draw(now_ms: f64) -> TouchOverlayDraw {
-    STATE.with(|s| s.borrow().touch_controls.draw(now_ms))
+    STATE.with(|s| {
+        let s = s.borrow();
+        let mut draw = s.touch_controls.draw(now_ms);
+        // The pinch magnifies about the cursor, which so stays where it is
+        // drawn unmagnified, as a pointer does under a zoom that follows it
+        // continuously (#1360).
+        let [x, y] = s.input.cursor_ui();
+        draw.zoom_focus = [
+            x / volya_engine::core::input::UI_WIDTH,
+            y / volya_engine::core::input::UI_HEIGHT,
+        ];
+        draw
+    })
 }
 
 /// Processes a synchronous `touch` (`kind = 0`) or `pen` (`kind = 1`) pointer

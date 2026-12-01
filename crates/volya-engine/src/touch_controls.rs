@@ -63,6 +63,9 @@ pub const TAP_DRAG_MS: f64 = 200.0;
 /// Trackpad emulation: two fingers' mean vertical travel per wheel step,
 /// CSS pixels (our value).
 pub const WHEEL_STEP_PX: f32 = 40.0;
+/// Trackpad emulation's pinch (#1360): the most it magnifies the picture
+/// (our value, as the ergonomic mode's pinch had, #807).
+pub const MAX_ZOOM: f32 = 4.0;
 /// Trackpad emulation's gain at or below [`TRACK_SLOW_SPEED`]: the cursor's
 /// travel per finger travel, in picture heights per canvas height (our
 /// value).
@@ -721,6 +724,13 @@ pub struct TouchOverlayDraw {
     pub turned: bool,
     pub idle_opacity: f32,
     pub console_lift: f32,
+    /// The pinch's magnification of the game's picture (#1360), `1.0`
+    /// unmagnified, about [`TouchOverlayDraw::zoom_focus`].
+    pub zoom: f32,
+    /// The picture's point the magnification keeps in place, as fractions
+    /// of its width and height: the cursor's, which the caller fills in
+    /// (`[0.5, 0.5]` from [`TouchControls::draw`]).
+    pub zoom_focus: [f32; 2],
     pub stick: Option<StickDraw>,
     pub buttons: Vec<ButtonDraw>,
     pub console_strip: Option<ConsoleStripDraw>,
@@ -775,6 +785,8 @@ pub struct TouchControlsSnapshot {
     pub pda_open: bool,
     pub faded: bool,
     pub console_lift: f32,
+    /// The pinch's magnification of the picture (#1360), `1.0` unmagnified.
+    pub zoom: f32,
     pub move_area: Option<[f32; 4]>,
     pub look_area: Option<[f32; 4]>,
     /// The surface of trackpad emulation (#1359): the whole canvas while
@@ -884,6 +896,19 @@ struct Finger {
     at: [f32; 2],
 }
 
+/// What two fingers on trackpad emulation's surface do (#1360).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+enum TwoFingers {
+    /// Neither has slid yet.
+    #[default]
+    Undecided,
+    /// They slide together: the wheel.
+    Scroll,
+    /// Their distance changes: the picture's magnification, from `zoom` at
+    /// their distance `gap`, CSS pixels.
+    Pinch { gap: f32, zoom: f32 },
+}
+
 /// Trackpad emulation's gesture state (#1359).
 #[derive(Clone, Debug, Default)]
 struct Trackpad {
@@ -903,6 +928,9 @@ struct Trackpad {
     /// Two fingers' vertical travel not yet a wheel step, CSS pixels (+
     /// toward the content's end).
     scroll_due: f32,
+    /// Whether two fingers scroll or pinch, decided once and kept until
+    /// both lift.
+    two: TwoFingers,
     /// The left button is held by a tap or a drag.
     left: bool,
     /// A tap's left button is held until this time, ms, for a drag.
@@ -929,6 +957,8 @@ pub struct TouchControls {
     looking: HashMap<i32, LookDrag>,
     buttons: [ButtonRuntime; 9],
     trackpad: Trackpad,
+    /// The pinch's magnification of the picture (#1360), `1.0..=MAX_ZOOM`.
+    zoom: f32,
     console_down_pointers: Vec<i32>,
     strip_keys: [StripKeyRuntime; 7],
     active_pointers: HashMap<i32, PointerTarget>,
@@ -960,6 +990,7 @@ impl TouchControls {
             looking: HashMap::new(),
             buttons: std::array::from_fn(|_| ButtonRuntime::default()),
             trackpad: Trackpad::default(),
+            zoom: 1.0,
             console_down_pointers: Vec::new(),
             strip_keys: std::array::from_fn(|_| StripKeyRuntime::default()),
             active_pointers: HashMap::new(),
@@ -1234,6 +1265,8 @@ impl TouchControls {
             turned: self.layout.turned,
             idle_opacity,
             console_lift,
+            zoom: self.zoom,
+            zoom_focus: [0.5, 0.5],
             stick,
             buttons,
             console_strip,
@@ -1335,6 +1368,7 @@ impl TouchControls {
             pda_open: self.pda_shown,
             faded: idle_opacity < 1.0,
             console_lift,
+            zoom: self.zoom,
             move_area,
             look_area,
             trackpad_area,
@@ -1384,6 +1418,10 @@ impl TouchControls {
             self.release_button(ButtonId::Pda, events);
         }
 
+        if next_view != View::Cursor {
+            // The magnification is trackpad emulation's.
+            self.zoom = 1.0;
+        }
         if next_view != self.view || next_pda_shown != self.pda_shown {
             self.view = next_view;
             self.pda_shown = next_pda_shown;
@@ -1904,11 +1942,19 @@ impl TouchControls {
         }
     }
 
+    /// The pinch's magnification of the game's picture (#1360): `1.0`, or
+    /// up to [`MAX_ZOOM`] while trackpad emulation runs.
+    pub fn zoom(&self) -> f32 {
+        self.zoom
+    }
+
     /// Trackpad emulation's touch scale: UI units per CSS pixel at a gain
-    /// of 1, the canvas's height spanning the UI's.
+    /// of 1, the canvas's height spanning the UI's, divided by the
+    /// magnification, so the cursor crosses the magnified picture as fast
+    /// as the plain one.
     fn trackpad_scale(&self) -> f32 {
         if self.layout.height > 0.0 {
-            UI_HEIGHT / self.layout.height
+            UI_HEIGHT / self.layout.height / self.zoom
         } else {
             0.0
         }
@@ -2013,7 +2059,15 @@ impl TouchControls {
                 // Natural scrolling: fingers moving up bring the content's
                 // end, as a wheel turned toward the user does.
                 pad.scroll_due -= (at[1] - prev[1]) * 0.5;
-                if pad.slid {
+                if pad.slid && pad.two == TwoFingers::Undecided {
+                    pad.two = two_fingers(&pad.fingers, self.zoom);
+                }
+                if let TwoFingers::Pinch { gap, zoom } = pad.two {
+                    let now = finger_gap(&pad.fingers, false);
+                    if gap > 0.0 && now > 0.0 {
+                        self.zoom = (zoom * now / gap).clamp(1.0, MAX_ZOOM);
+                    }
+                } else if pad.slid {
                     let steps = (pad.scroll_due / WHEEL_STEP_PX).trunc();
                     if steps != 0.0 {
                         pad.scroll_due -= steps * WHEEL_STEP_PX;
@@ -2407,6 +2461,44 @@ impl TouchControls {
             orientation,
             keys,
         })
+    }
+}
+
+/// Two fingers' distance apart, CSS pixels, where they landed (`start`)
+/// or are now.
+fn finger_gap(fingers: &[Finger], start: bool) -> f32 {
+    let at = |f: &Finger| if start { f.start } else { f.at };
+    match fingers {
+        [a, b] => {
+            let (a, b) = (at(a), at(b));
+            (a[0] - b[0]).hypot(a[1] - b[1])
+        }
+        _ => 0.0,
+    }
+}
+
+/// Whether two fingers that have just slid pinch or scroll (#1360): a
+/// pinch when their distance has changed more than their midpoint has
+/// moved (fingers moving apart or together, or one still while the other
+/// moves toward or away from it), a scroll when they move together.
+/// Trackpads tell them apart by the fingers' relative motion (libinput
+/// documents a pinch as fingers changing their distance; this measure is
+/// ours). A pinch magnifies from `zoom` at their distance then.
+fn two_fingers(fingers: &[Finger], zoom: f32) -> TwoFingers {
+    let [a, b] = fingers else {
+        return TwoFingers::Undecided;
+    };
+    let spread = (finger_gap(fingers, false) - finger_gap(fingers, true)).abs();
+    let mid = |p: [f32; 2], q: [f32; 2]| [(p[0] + q[0]) / 2.0, (p[1] + q[1]) / 2.0];
+    let (m0, m1) = (mid(a.start, b.start), mid(a.at, b.at));
+    let shift = (m1[0] - m0[0]).hypot(m1[1] - m0[1]);
+    if spread > shift {
+        TwoFingers::Pinch {
+            gap: finger_gap(fingers, true),
+            zoom,
+        }
+    } else {
+        TwoFingers::Scroll
     }
 }
 
@@ -3273,6 +3365,86 @@ mod tests {
         ev(&mut tc, 16, Down, [500.0, 400.0], 1000.0);
         assert_eq!(ev(&mut tc, 16, Up, [500.0, 400.0], 30.0).0, [click(true)]);
         assert_eq!(tc.sync_state(level_state(), t.get() + 10.0), [click(false)]);
+    }
+
+    #[test]
+    fn cursor_mode_pinch_magnifies_the_picture_and_never_reaches_the_game() {
+        let mut tc = TouchControls::new(true);
+        tc.sync_state(cursor_state(), 0.0);
+        let t = std::cell::Cell::new(0.0);
+        let ev = |tc: &mut TouchControls, id, phase, at: [f32; 2]| {
+            t.set(t.get() + 10.0);
+            let out = tc.on_pointer(id, PointerKind::Touch, phase, at, t.get());
+            assert!(out.consumed);
+            out.events
+        };
+        use PointerPhase::{Down, Move, Up};
+        assert_eq!(tc.zoom(), 1.0);
+        assert_eq!(tc.draw(0.0).zoom, 1.0);
+
+        // Fingers moving apart magnify by their distance's ratio, sending
+        // nothing to the game.
+        assert!(ev(&mut tc, 1, Down, [400.0, 400.0]).is_empty());
+        assert!(ev(&mut tc, 2, Down, [500.0, 400.0]).is_empty());
+        assert!(ev(&mut tc, 1, Move, [380.0, 400.0]).is_empty());
+        assert!(ev(&mut tc, 2, Move, [520.0, 400.0]).is_empty());
+        assert!((tc.zoom() - 1.4).abs() < 1e-5, "{}", tc.zoom());
+        // Their vertical slide now is still the pinch, no wheel.
+        assert!(ev(&mut tc, 1, Move, [380.0, 300.0]).is_empty());
+        assert!(ev(&mut tc, 2, Move, [520.0, 300.0]).is_empty());
+        assert!((tc.zoom() - 1.4).abs() < 1e-5);
+        // Up to MAX_ZOOM at most.
+        assert!(ev(&mut tc, 2, Move, [1000.0, 300.0]).is_empty());
+        assert_eq!(tc.zoom(), MAX_ZOOM);
+        assert!(ev(&mut tc, 1, Up, [380.0, 300.0]).is_empty());
+        assert!(ev(&mut tc, 2, Up, [1000.0, 300.0]).is_empty());
+        assert_eq!(tc.snapshot(t.get()).zoom, MAX_ZOOM);
+        assert_eq!(tc.draw(t.get()).zoom, MAX_ZOOM);
+
+        // Magnified, the cursor crosses the picture as fast as unmagnified:
+        // its UI travel divided by the zoom.
+        ev(&mut tc, 3, Down, [100.0, 300.0]);
+        let mut x = 0.0;
+        for i in 1..=10 {
+            t.set(t.get() + 190.0);
+            for e in ev(&mut tc, 3, Move, [100.0 + 20.0 * i as f32, 300.0]) {
+                if let Event::CursorMotion { delta } = e {
+                    x += delta[0];
+                }
+            }
+        }
+        ev(&mut tc, 3, Up, [300.0, 300.0]);
+        assert!((x - 200.0 * TRACK_GAIN_SLOW / MAX_ZOOM).abs() < 0.5, "{x}");
+
+        // One finger still and the other moving toward it pinches in, down
+        // to the picture's own size.
+        ev(&mut tc, 4, Down, [200.0, 400.0]);
+        ev(&mut tc, 5, Down, [600.0, 400.0]);
+        assert!(ev(&mut tc, 5, Move, [400.0, 400.0]).is_empty());
+        assert!((tc.zoom() - MAX_ZOOM / 2.0).abs() < 1e-5, "{}", tc.zoom());
+        assert!(ev(&mut tc, 5, Move, [210.0, 400.0]).is_empty());
+        assert_eq!(tc.zoom(), 1.0);
+        ev(&mut tc, 4, Up, [200.0, 400.0]);
+        ev(&mut tc, 5, Up, [210.0, 400.0]);
+
+        // Fingers sliding together scroll and never zoom, even as their
+        // distance then changes.
+        ev(&mut tc, 6, Down, [400.0, 400.0]);
+        ev(&mut tc, 7, Down, [500.0, 400.0]);
+        assert!(ev(&mut tc, 6, Move, [400.0, 388.0]).is_empty());
+        ev(&mut tc, 7, Move, [500.0, 388.0]);
+        ev(&mut tc, 7, Move, [700.0, 388.0]);
+        assert_eq!(tc.zoom(), 1.0);
+        ev(&mut tc, 6, Up, [400.0, 388.0]);
+        ev(&mut tc, 7, Up, [700.0, 388.0]);
+
+        // Leaving the cursor's screens ends the magnification.
+        ev(&mut tc, 8, Down, [400.0, 400.0]);
+        ev(&mut tc, 9, Down, [500.0, 400.0]);
+        ev(&mut tc, 9, Move, [600.0, 400.0]);
+        assert_eq!(tc.zoom(), 2.0);
+        tc.sync_state(level_state(), t.get());
+        assert_eq!(tc.zoom(), 1.0);
     }
 
     #[test]

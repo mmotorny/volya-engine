@@ -80,6 +80,9 @@ pub struct CanvasOverlay {
     /// Vertical upward shift in canvas device pixels applied to the
     /// letterboxed game frame (`0.0` when unlifted).
     pub console_lift_px: f32,
+    /// Magnifies the game frame about a point of it (#1360), a presentation
+    /// transform only; the overlay's primitives stay as they are.
+    pub zoom: Option<PictureZoom>,
     /// Repeat-tiled gunmetal backing texture (`ui\ui_hud_frame_back`) for
     /// [`OverlayPrimitive::Disc`] items.
     pub frame: Option<Texture>,
@@ -90,6 +93,34 @@ pub struct CanvasOverlay {
     /// Primitives drawn back-to-front in canvas device pixels
     /// (`[0..canvas_width, 0..canvas_height]`, `+y` down).
     pub primitives: Vec<OverlayPrimitive>,
+}
+
+/// The game frame magnified `scale` times about `focus`, its point as
+/// fractions of its width and height, which stays where it was (#1360).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PictureZoom {
+    pub scale: f32,
+    pub focus: [f32; 2],
+}
+
+impl PictureZoom {
+    /// Where the frame drawn at `rect` (`[x, y, width, height]`) goes
+    /// magnified; `rect` itself unless the zoom magnifies.
+    pub fn apply(self, rect: [f32; 4]) -> [f32; 4] {
+        let [x, y, w, h] = rect;
+        let s = self.scale;
+        if !(s.is_finite() && s > 1.0) {
+            return rect;
+        }
+        let [fx, fy] = self.focus.map(|f| {
+            if f.is_finite() {
+                f.clamp(0.0, 1.0)
+            } else {
+                0.5
+            }
+        });
+        [x + fx * w * (1.0 - s), y + fy * h * (1.0 - s), w * s, h * s]
+    }
 }
 
 impl CanvasOverlay {

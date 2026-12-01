@@ -933,7 +933,7 @@ pub fn frame(time: f64) {
         let has_prims = overlay_draw.stick.is_some()
             || !overlay_draw.buttons.is_empty()
             || overlay_draw.console_strip.is_some();
-        let has_overlay = has_prims || overlay_draw.console_lift > 0.0;
+        let has_overlay = has_prims || overlay_draw.console_lift > 0.0 || overlay_draw.zoom > 1.0;
         if gpu.renderer.is_some() || list.is_some() {
             gpu.ensure_touch_art(crate::engine::level_controls().is_some(), has_prims);
         }

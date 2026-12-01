@@ -15,7 +15,7 @@ use super::{
 use crate::gl::Owner;
 use crate::{
     CanvasOverlay, Color, Destination, DrawList, OverlayDisc, OverlayGlyph, OverlayPrimitive,
-    OverlayRoundedBox, OverlaySprite, Quad, Rect, Renderer, TexturePath,
+    OverlayRoundedBox, OverlaySprite, PictureZoom, Quad, Rect, Renderer, TexturePath,
 };
 
 const RED: [u8; 4] = [255, 0, 0, 255];
@@ -701,6 +701,45 @@ pub async fn canvas_overlay_draws_discs_scanlines_lift_and_key_strip(make: Make<
         "same-size lifted row 18 black"
     );
 
+    // The pinch's magnification (#1360): twice about the picture's right
+    // edge's middle, so its right half (green) fills the letterboxed
+    // picture's place, its left quarter the left bar's, and the right bar,
+    // past the picture's edge, stays black.
+    let green = renderer.owning(Owner::Images, || renderer.create_rgba_texture(1, 1, &GREEN));
+    let mut halves = DrawList::default();
+    halves.quads.push(Quad::new(Rect::SCREEN, &red));
+    halves
+        .quads
+        .push(Quad::new(Rect::new(512.0, 0.0, 512.0, 768.0), &green));
+    let zoomed = CanvasOverlay {
+        zoom: Some(PictureZoom {
+            scale: 2.0,
+            focus: [1.0, 0.5],
+        }),
+        ..Default::default()
+    };
+    let img = capture_scaled_with_overlay(
+        &mut renderer,
+        &halves,
+        Color::BLACK,
+        (32, 24),
+        (64, 24),
+        Some(&zoomed),
+    )
+    .await?;
+    ensure_eq!(
+        pixel(&img, 64, 8, 12),
+        RED,
+        "zoomed left quarter over the bar"
+    );
+    ensure_eq!(pixel(&img, 64, 20, 0), GREEN, "zoomed right half, top");
+    ensure_eq!(pixel(&img, 64, 44, 23), GREEN, "zoomed right half, bottom");
+    ensure_eq!(
+        pixel(&img, 64, 56, 12),
+        OPAQUE_BLACK,
+        "right bar stays black"
+    );
+
     // 2. Analytical SDF `Disc`, `ScanlinedGlyph` (`PERIOD = 3`, `DIM = 0.2`),
     //    `RoundedBox`, and rotated `-90°` CCW `Sprite`.
     let frame_tex = renderer.owning(Owner::Images, || {
@@ -738,6 +777,7 @@ pub async fn canvas_overlay_draws_discs_scanlines_lift_and_key_strip(make: Make<
 
     let overlay = CanvasOverlay {
         console_lift_px: 0.0,
+        zoom: None,
         frame: Some(frame_tex),
         atlas: Some(atlas_tex),
         primitives: vec![

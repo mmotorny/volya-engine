@@ -24,7 +24,7 @@ use crate::data::GameData;
 use crate::render::gl::Owner;
 use crate::render::{
     CanvasOverlay, OverlayDisc, OverlayGlyph, OverlayPrimitive, OverlayRoundedBox, OverlaySprite,
-    Renderer, Texture,
+    PictureZoom, Renderer, Texture,
 };
 use crate::touch_controls::{
     ButtonDraw, ButtonGlyph, ButtonRim, CONSOLE_STRIP_KEYS, ConsoleStripDraw, EdgeChevron,
@@ -212,11 +212,16 @@ impl TouchArt {
         } else {
             0.0
         };
-        if primitives.is_empty() && lift == 0.0 {
+        let zoom = (draw.zoom > 1.0).then_some(PictureZoom {
+            scale: draw.zoom,
+            focus: draw.zoom_focus,
+        });
+        if primitives.is_empty() && lift == 0.0 && zoom.is_none() {
             return CanvasOverlay::default();
         }
         CanvasOverlay {
             console_lift_px: lift,
+            zoom,
             frame: (!primitives.is_empty()).then(|| self.frame.clone()),
             atlas: (!primitives.is_empty()).then(|| self.atlas.clone()),
             primitives,

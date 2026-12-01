@@ -174,7 +174,7 @@ export const tests = {
     assertEqual(summary(actions), ["press mouse4", "press mouse5", "release mouse5", "release mouse4"]);
   },
 
-  "touch controls (#856, #1328, #1359): with the game's cursor the canvas is a trackpad (slides move it, taps click, two-finger taps right-click) and Menu is back; in the level they are not": async () => {
+  "touch controls (#856, #1328, #1359): with the game's cursor the canvas is a trackpad (slides move it, taps click, two-finger taps right-click, pinches magnify the picture) and Menu is back; in the level they are not": async () => {
     const touchState = () => volya.call("touch_controls_state");
     const debugTouch = (args) => volya.call("debug_touch_state", args);
     const centre = ([x, y, w, h]) => [x + w / 2, y + h / 2];
@@ -237,6 +237,21 @@ export const tests = {
         ],
         "the taps and Menu",
       );
+      // A pinch (#1360) magnifies the picture by the ratio of the fingers'
+      // distances, up to 4 times, and sends the game nothing.
+      await sleep(300);
+      const beforePinch = await state();
+      touch("pointerdown", [spot[0] - 30, spot[1]], 7);
+      touch("pointerdown", [spot[0] + 30, spot[1]], 8);
+      for (let i = 1; i <= 5; i++) {
+        touch("pointermove", [spot[0] - 30 - 6 * i, spot[1]], 7);
+        touch("pointermove", [spot[0] + 30 + 6 * i, spot[1]], 8);
+      }
+      touch("pointerup", [spot[0] - 60, spot[1]], 7);
+      touch("pointerup", [spot[0] + 60, spot[1]], 8);
+      tc = await touchState();
+      assert(Math.abs(tc.zoom - 2) < 1e-3, `the pinch's magnification: ${tc.zoom}`);
+      assertEqual(summary((await since(beforePinch)).actions), [], "the pinch reaches no game");
       // Tap, then touch again and hold: the left button held; as the screen
       // goes, released as it was pressed.
       await sleep(300);
@@ -247,6 +262,7 @@ export const tests = {
       assertEqual((await state()).held, ["mouse_left"], "the left button held");
       tc = await debugTouch({ cursor_shown: false, level: true });
       assertEqual(tc.view, "level", "the level's controls");
+      assertEqual(tc.zoom, 1, "the magnification ends with the cursor's screens");
       assertEqual((await state()).held, [], "the left button let go");
       assertEqual(summary((await since(beforeLevel)).actions), ["press mouse_left", "release mouse_left"], "let go");
       touch("pointerup", spot, 8);

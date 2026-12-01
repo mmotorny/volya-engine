@@ -27,6 +27,7 @@ import {
   key,
   needsGame,
   nextTouch,
+  pinch,
   pointer,
   quitToTitle,
   rectCentre,
@@ -654,7 +655,7 @@ export const tests = {
     return "";
   },
 
-  "the PDA map: M opens it, flying to the player's marks; the wheel forward zooms out; on touch a slide and taps on zoom in zoom back in, and two fingers sliding down zoom out, up in": async () => {
+  "the PDA map: M opens it, flying to the player's marks; the wheel forward zooms out; on touch a slide and taps on zoom in zoom back in, and two fingers sliding down zoom out, up in; a pinch magnifies the picture, not the map": async () => {
     needsGame();
     key("KeyM");
     let s = await until((s) => s.pda?.tab === 1 && s.pda.map?.shown, "M to open the map");
@@ -685,9 +686,32 @@ export const tests = {
     s = await until((s) => !s.pda.map.moving, "the zoom to settle");
     await twoFingerSlide(-60);
     s = await until((s) => s.pda.map.zoom > 5.9, "two fingers up to zoom in");
+    // A pinch magnifies the whole picture about the cursor (#1360), never
+    // the map: the map's zoom stays on the wheel and its tools (#803).
+    s = await until((s) => !s.pda.map.moving, "the zoom to settle");
+    const mapZoom = s.pda.map.zoom;
+    const plain = gpu.state === "ready" && (await volya.call("debug_capture", { width: 320, height: 180, overlay: true }));
+    await pinch(2);
+    await untilTouch((tc) => Math.abs(tc.zoom - 2) < 1e-3, "the pinch to magnify twice");
+    s = await state();
+    assertEqual(s.pda.map.zoom, mapZoom, "the map's zoom kept");
+    let differ = 0;
+    if (plain) {
+      const zoomed = await volya.call("debug_capture", { width: 320, height: 180, overlay: true });
+      for (let i = 0; i < plain.rgba.length; i += 4) {
+        const d = [0, 1, 2].reduce((n, c) => n + Math.abs(plain.rgba[i + c] - zoomed.rgba[i + c]), 0);
+        if (d > 24) differ++;
+      }
+      assert(differ > plain.rgba.length / 4 / 10, `the picture magnified (${differ} pixels changed)`);
+    }
+    await pinch(0.25);
+    await untilTouch((tc) => tc.zoom === 1, "pinching in to the picture's own size");
+    assertEqual((await state()).pda.map.zoom, mapZoom, "the map's zoom still kept");
+    await pinch(1.5);
+    await untilTouch((tc) => tc.zoom > 1.4, "magnified again");
     key("Escape");
     s = await until((s) => s.phase === "level" && !s.pda, "Escape to close it");
-    await untilTouch((tc) => tc.live, "level controls back");
+    await untilTouch((tc) => tc.live && tc.zoom === 1, "level controls back, unmagnified");
     return "";
   },
 

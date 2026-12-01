@@ -37,6 +37,7 @@ use crate::stats;
 
 pub use overlay::{
     CanvasOverlay, OverlayDisc, OverlayGlyph, OverlayPrimitive, OverlayRoundedBox, OverlaySprite,
+    PictureZoom,
 };
 pub use texture::{
     TextureError, TexturePath, TextureUpload, Transcoded, transcode, transcode_into, transcoded_len,
@@ -1575,8 +1576,10 @@ impl Renderer {
                 .map_or(0.0, |l| l.max(0.0));
             (size, lift)
         };
+        let zoom = overlay.and_then(|o| o.zoom);
         if size == dst_size
             && lift == 0.0
+            && zoom.is_none()
             && list.ramp.is_none()
             && self.draw_canvas_direct(dst_size, list, clear, overlay)
         {
@@ -1591,6 +1594,7 @@ impl Renderer {
                 .letterbox((dst_size.0 as f32, dst_size.1 as f32))
         };
         y -= lift;
+        let [x, y, w, h] = zoom.map_or([x, y, w, h], |z| z.apply([x, y, w, h]));
         let viewport = [
             0,
             0,
@@ -1786,6 +1790,7 @@ impl Renderer {
         clear: Color,
         size: (u32, u32),
         console_lift_px: f32,
+        zoom: Option<PictureZoom>,
     ) {
         let target_size = target.size();
         let lift = if console_lift_px.is_finite() {
@@ -1793,7 +1798,7 @@ impl Renderer {
         } else {
             0.0
         };
-        if (size == target_size && lift == 0.0) || size.0 == 0 || size.1 == 0 {
+        if (size == target_size && lift == 0.0 && zoom.is_none()) || size.0 == 0 || size.1 == 0 {
             self.draw_ramped(target, list, clear);
             return;
         }
@@ -1802,6 +1807,7 @@ impl Renderer {
         let [x, mut y, w, h] = volya_engine_formats::ui::Resolution::new(size.0, size.1)
             .letterbox((target_size.0 as f32, target_size.1 as f32));
         y -= lift;
+        let [x, y, w, h] = zoom.map_or([x, y, w, h], |z| z.apply([x, y, w, h]));
         if let Some(table) = &list.ramp {
             self.ramp
                 .draw(&self.gl, &self.empty, &frame, target, [x, y, w, h], table);
@@ -2700,7 +2706,8 @@ impl Renderer {
     ) -> impl Future<Output = Result<Vec<u8>, String>> + use<> {
         let target = self.make_target((width, height));
         let lift = overlay.map_or(0.0, |o| o.console_lift_px);
-        self.draw_scaled(&target, list, clear, size, lift);
+        let zoom = overlay.and_then(|o| o.zoom);
+        self.draw_scaled(&target, list, clear, size, lift, zoom);
         if let Some(overlay) = overlay {
             self.overlay.draw(&self.gl, &target, overlay);
         }
