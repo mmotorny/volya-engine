@@ -439,8 +439,18 @@ pub mod hidden {
     }
 }
 
+/// Resolves once `io-worker.js` runs no asynchronous request, so the
+/// synchronous code after it (with no `await` between) may read and write
+/// the game's files ([`crate::io_ring::IoRing::idle`]).
+pub async fn io_idle() {
+    if let Some(ring) = crate::io_ring() {
+        ring.idle().await;
+    }
+}
+
 /// Releases the imported files so they can be rewritten or removed.
 pub async fn unmount() {
+    io_idle().await;
     crate::engine::stop("unmounted", "the game's files were released");
     crate::audio::stop_all();
     let had_game = GAME.with(|g| g.borrow_mut().take()).is_some();

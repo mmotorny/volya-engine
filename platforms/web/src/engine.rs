@@ -158,6 +158,7 @@ pub async fn launch() -> Result<serde_json::Value, JsValue> {
         web_sys::console::error_1(&e);
         Default::default()
     });
+    crate::game::io_idle().await;
     // The renderer released at the last game's exit, made again.
     crate::gpu::restore();
     let splash = crate::game::with_trees(|_, root| app::splash(root))?.map_err(error)?;
@@ -169,6 +170,7 @@ pub async fn launch() -> Result<serde_json::Value, JsValue> {
     crate::input::set_capture(true);
     // Let the frame loop show the splash before loading blocks the thread.
     crate::opfs::sleep(100).await?;
+    crate::game::io_idle().await;
     let native = RESOLUTION.with(|r| *r.borrow());
     let started = js_sys::Date::now();
     let loaded = crate::game::with_trees(|tree, root| GameData::load(tree, Some(root), native))

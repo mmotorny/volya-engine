@@ -889,6 +889,8 @@ mod runtime {
     pub async fn call(op: String, args: String) -> Result<String, JsValue> {
         let args: serde_json::Value = serde_json::from_str(&args).unwrap_or_default();
         let text = |key: &str| args.get(key).and_then(|v| v.as_str()).unwrap_or_default();
+        // Synchronous ops read and write the game's files over the I/O ring.
+        game::io_idle().await;
         match op.as_str() {
             "status" => to_json(&status()),
             "vfs_selftest" => to_json(&io_ring_test::selftest().await?),

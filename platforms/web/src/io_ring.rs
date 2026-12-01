@@ -303,12 +303,26 @@ impl<T: Transport> Inner<T> {
 
     /// Executes one synchronous request/response round-trip over the shared
     /// control header and data window.
+    ///
+    /// # Panics
+    ///
+    /// While an asynchronous request is queued or running: in WebKit that
+    /// request may wait on `Window`'s RunLoop, which this spin blocks, so the
+    /// call would deadlock (#1350). Callers yield first: the frame loop skips
+    /// frames while [`IoRingCore::is_async_busy`], async code awaits
+    /// `IoRing::idle`.
     fn call<R>(
         &self,
         req: Request,
         input: &[(usize, &[u8])],
         on_ok: impl FnOnce(&T, Reply) -> R,
     ) -> io::Result<R> {
+        assert!(
+            self.async_ops.get() == 0,
+            "I/O ring: synchronous op {} while {} asynchronous operation(s) pending",
+            req.op,
+            self.async_ops.get()
+        );
         if self.closed.get() {
             return Err(io::Error::other("I/O ring is closed"));
         }
@@ -572,7 +586,7 @@ impl<T: Transport> IoRingCore<T> {
 
     /// Whether an asynchronous `postMessage` OPFS request is currently queued
     /// or running on `io-worker.js` (during which `Window` must yield rather
-    /// than spin in `Atomics.load`).
+    /// than spin in `Atomics.load`; a synchronous call then panics).
     pub fn is_async_busy(&self) -> bool {
         self.inner.async_ops.get() > 0
     }
@@ -1707,6 +1721,22 @@ mod wasm {
             result
         }
 
+        /// Resolves once no asynchronous request is queued or running, so the
+        /// synchronous code that follows it (with no `await` between) may make
+        /// synchronous ring calls.
+        pub async fn idle(&self) {
+            while self.is_async_busy() {
+                let tail = {
+                    let guard = self.inner.transport.borrow();
+                    guard.as_ref().and_then(|t| t.async_queue.borrow().clone())
+                };
+                let Some(gate) = tail else {
+                    return;
+                };
+                let _ = JsFuture::from(gate).await;
+            }
+        }
+
         /// Mounts (or re-mounts) `subpath` under the namespace as the read-only
         /// VFS tree without restarting `io-worker.js`.
         pub async fn mount_vfs(&self, subpath: &str, create: bool) -> Result<(), JsValue> {
@@ -2476,6 +2506,27 @@ mod tests {
         let stats = ring.stats();
         assert!(stats.notify_retries >= 1, "{stats:?}");
         assert!(stats.spins >= u64::from(NOTIFY_RETRY_SPINS), "{stats:?}");
+        ring.close();
+    }
+
+    #[test]
+    fn synchronous_call_while_asynchronous_pending_panics_without_waking() {
+        let mut opfs = MockOpfs::default();
+        opfs.namespace
+            .insert("game/hello.txt".to_owned(), b"volya".to_vec());
+        let ring = spawn_mock_worker(opfs, Some("game"), &[], Vec::new(), false);
+
+        ring.inner.async_ops.set(1);
+        assert!(ring.is_async_busy());
+        let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _ = read(&ring, "hello.txt");
+        }));
+        assert!(panicked.is_err());
+        let state = ring.inner.transport.borrow().as_ref().unwrap().load(STATE);
+        assert_eq!(state, STATE_IDLE);
+
+        ring.inner.async_ops.set(0);
+        assert_eq!(read(&ring, "hello.txt").unwrap(), b"volya");
         ring.close();
     }
 
