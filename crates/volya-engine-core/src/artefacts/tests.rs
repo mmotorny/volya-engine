@@ -31,6 +31,22 @@ fn effects() -> PlacedEffects {
     PlacedEffects::new(library, &[], 0).unwrap()
 }
 
+/// One 16 ms frame of the level's objects with the camera at `camera`:
+/// the effects' frame start, then the zones' and artefacts' frame with
+/// its scheduler pass.
+fn frame(fx: &mut PlacedEffects, list: &mut Artefacts, camera: Vec3) {
+    use crate::zones::{Frame, NoColourAnimations, Zones};
+    fx.begin_frame(16);
+    let f = Frame {
+        clock: fx.clock(),
+        elapsed: 16,
+        camera,
+        colours: &NoColourAnimations,
+        player: None,
+    };
+    Zones::default().frame(&f, fx, list).unwrap();
+}
+
 /// `esc_af_medusa` as P10 8 gives it: *X* with row 3 at its position,
 /// bone 0 of `artefact_blackdrip` at rest, its model's sphere.
 fn medusa(parent: bool) -> ArtefactRecord {
@@ -147,9 +163,8 @@ fn a_lying_artefact_shows_its_effect_at_bone_0() {
     assert!(p.registered().is_some());
     assert_eq!(p.updates(), 1, "the immediate 33 ms update");
     // It stays playing and in the list as it moves with the artefact.
-    for clock in (16..2000).step_by(16) {
-        fx.frame(16, q);
-        list.frame(&Frame { clock, camera: q }, &mut fx);
+    for _ in (16..2000).step_by(16) {
+        frame(&mut fx, &mut list, q);
     }
     let a = list.get(3).unwrap();
     assert_eq!(a.effects.len(), 1);
@@ -157,9 +172,8 @@ fn a_lying_artefact_shows_its_effect_at_bone_0() {
     // Fast within 50 m of its placed sphere (6.2).
     assert!(a.fast);
     let far = [q[0] + 60.0, q[1], q[2]];
-    for clock in (2000..3000).step_by(16) {
-        fx.frame(16, far);
-        list.frame(&Frame { clock, camera: far }, &mut fx);
+    for _ in (2000..3000).step_by(16) {
+        frame(&mut fx, &mut list, far);
     }
     assert!(!list.get(3).unwrap().fast);
 }
@@ -250,4 +264,55 @@ fn an_unknown_effect_is_an_error() {
         list.create(&medusa(false), section("af_medusa").unwrap(), &mut fx)
             .is_err()
     );
+}
+
+thread_local! {
+    static TICKS: std::cell::Cell<f64> = const { std::cell::Cell::new(0.0) };
+}
+
+/// A counter advancing 100 ms per reading: past any budget at its first
+/// test.
+fn slow() -> f64 {
+    TICKS.with(|t| {
+        t.set(t.get() + 100.0);
+        t.get()
+    })
+}
+
+#[test]
+fn artefacts_share_the_scheduler_pass() {
+    // P10 6.2, autosave-timing.md 2.3.2: one queue with the particle
+    // objects, due strictly before the clock, earliest due first, the
+    // budget test after the 3rd task.
+    use crate::zones::{Frame, NoColourAnimations, Zones};
+    let mut fx = effects();
+    fx.set_perf_counter(slow);
+    let mut list = Artefacts::default();
+    // Due at 0, without effects of its own.
+    list.create(&medusa(false), section("af_dummy_spring").unwrap(), &mut fx)
+        .unwrap();
+    let mut f = Frame {
+        clock: 0,
+        elapsed: 0,
+        camera: [0.0; 3],
+        colours: &NoColourAnimations,
+        player: None,
+    };
+    Zones::default().frame(&f, &mut fx, &mut list).unwrap();
+    assert_eq!(list.get(3).unwrap().due, 0, "not taken at its due time");
+    // Three particle objects due at 5.
+    fx.advance(5);
+    for _ in 0..3 {
+        let i = fx.add("tests\\muhi", Origin::Placed).unwrap();
+        fx.start(i, &crate::particles::IDENTITY, [0.0; 3]);
+    }
+    fx.begin_frame(11);
+    f.clock = fx.clock();
+    f.elapsed = 11;
+    Zones::default().frame(&f, &mut fx, &mut list).unwrap();
+    // The artefact first (about 250 m away: 525 ms), then two objects;
+    // the pass stops before the third.
+    assert_eq!(list.get(3).unwrap().due, 16 + 525);
+    let updates: Vec<u64> = fx.effects().map(|p| p.updates()).collect();
+    assert_eq!(updates, [2, 2, 1]);
 }

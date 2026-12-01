@@ -20,6 +20,7 @@ mod gog_archives;
 use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
 
+use volya_engine::core::artefacts::Artefacts;
 use volya_engine::core::camera::Angles;
 use volya_engine::core::input::Input;
 use volya_engine::core::pause::GlobalClock;
@@ -383,7 +384,9 @@ fn zones_frame_cost_from_game_data() {
             colours: &NoColourAnimations,
             player: None,
         };
-        zones.frame(&f, &mut effects).unwrap();
+        zones
+            .frame(&f, &mut effects, &mut Artefacts::default())
+            .unwrap();
         let e = t.elapsed();
         total += e;
         worst = worst.max(e);

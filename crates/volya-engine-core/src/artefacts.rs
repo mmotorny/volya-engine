@@ -9,7 +9,9 @@
 //! The effect objects are the level's particle objects
 //! ([`crate::particles::placed`]); the light is kept here as its record's
 //! values and given to its record among the level's dynamic lights (P16)
-//! by [`Artefacts::sync_lights`].
+//! by [`Artefacts::sync_lights`]. The client updates run in the level's
+//! pass over the objects and the scheduled updates are tasks of its
+//! scheduler pass ([`crate::zones::Zones::frame`]).
 //!
 //! What waits for other specifications:
 //! - Activation (section 7): the player never activates an artefact (7.1),
@@ -32,6 +34,7 @@ use volya_engine_formats::ltx::{Section, value};
 use crate::lights::{LightId, Lights};
 use crate::particles::placed::{Origin, PlacedEffects, period};
 use crate::particles::{Matrix, Vec3, place_point};
+use crate::scheduler;
 
 fn invalid(message: impl Into<String>) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, message.into())
@@ -344,14 +347,6 @@ impl Artefact {
     }
 }
 
-/// What a frame's updates read.
-pub struct Frame {
-    /// The clock *C* (ms).
-    pub clock: u32,
-    /// The camera position *E*.
-    pub camera: Vec3,
-}
-
 /// The level's artefact objects.
 #[derive(Clone, Debug, Default)]
 pub struct Artefacts {
@@ -454,39 +449,51 @@ impl Artefacts {
         a.idle_start(effects)
     }
 
-    /// One frame of the artefacts: the pass over the game's objects, in
-    /// which every artefact has its client update (6.1), then the
-    /// scheduler's pass over those due (6.2; every due one, the
-    /// scheduler's budget being unestablished). Runs only while the game
-    /// is not paused.
-    pub fn frame(&mut self, frame: &Frame, effects: &mut PlacedEffects) {
+    /// The client updates of a frame's pass over the game's objects (6.1),
+    /// before the scheduler's pass. Runs only while the game is not paused.
+    pub fn client_updates(&mut self, effects: &mut PlacedEffects) {
         for a in &mut self.artefacts {
             a.list_update(effects);
             if a.fast {
                 a.workload();
             }
         }
-        for a in &mut self.artefacts {
-            if (frame.clock.wrapping_sub(a.due) as i32) < 0 {
-                continue;
+    }
+
+    /// Adds to `out` every artefact the scheduler's pass at clock `clock`
+    /// takes (6.2, autosave-timing.md 2.3.2): its due time is less than
+    /// the clock.
+    pub fn due_tasks<T>(&self, clock: u32, out: &mut Vec<(u32, T)>, task: impl Fn(usize) -> T) {
+        for (i, a) in self.artefacts.iter().enumerate() {
+            if scheduler::is_due(a.due, clock) {
+                out.push((a.due, task(i)));
             }
-            let p = a.position();
-            let d = (0..3)
-                .map(|k| f64::from(frame.camera[k] - p[k]).powi(2))
-                .sum::<f64>()
-                .sqrt();
-            a.due = frame.clock.wrapping_add(period(d));
-            // The kept frame number's test (6.2) is left out: believed to
-            // hold only in the device's frame 0, before any level runs.
-            let (c, r) = a.placed_sphere();
-            let e: f32 = (0..3)
-                .map(|k| (frame.camera[k] - c[k]).powi(2))
-                .sum::<f32>()
-                .sqrt();
-            a.fast = a.state == State::Lying && e - r < FAST_DISTANCE;
-            if !a.fast {
-                a.workload();
-            }
+        }
+    }
+
+    /// The scheduled update of artefact `i` (6.2) at clock `clock` with the
+    /// camera at `camera`: its next due time from the camera's distance,
+    /// the fast flag, and the workload while the flag is clear.
+    pub fn run_scheduled(&mut self, i: usize, clock: u32, camera: Vec3) {
+        let Some(a) = self.artefacts.get_mut(i) else {
+            return;
+        };
+        let p = a.position();
+        let d = (0..3)
+            .map(|k| f64::from(camera[k] - p[k]).powi(2))
+            .sum::<f64>()
+            .sqrt();
+        a.due = clock.wrapping_add(period(d));
+        // The kept frame number's test (6.2) is left out: believed to hold
+        // only in the device's frame 0, before any level runs.
+        let (c, r) = a.placed_sphere();
+        let e: f32 = (0..3)
+            .map(|k| (camera[k] - c[k]).powi(2))
+            .sum::<f32>()
+            .sqrt();
+        a.fast = a.state == State::Lying && e - r < FAST_DISTANCE;
+        if !a.fast {
+            a.workload();
         }
     }
 

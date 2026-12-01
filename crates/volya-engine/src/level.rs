@@ -3286,8 +3286,9 @@ impl LevelScreen {
         // item, the hidden page), when the app runs no update but
         // [`LevelScreen::paused`] or none at all, so the elapsed time here is
         // the global clock's.
-        // The zones' updates after the scheduler's pass over the effect
-        // objects, on the same clock (zone-idle-effects.md 6).
+        // The zones' updates and one scheduler pass over the effect
+        // objects, zones and artefacts, on the same clock
+        // (zone-idle-effects.md 6, autosave-timing.md 2.3.2).
         if let Some(effects) = &mut self.effects {
             let eye = self.player.view().eye;
             effects.begin_frame(elapsed);
@@ -3307,16 +3308,12 @@ impl LevelScreen {
                 colours: self.lights.animations(),
                 player,
             };
-            if let Err(e) = self.zones.frame(&frame, effects) {
+            // The artefacts' client updates in the same pass over the
+            // objects and their scheduled updates in the scheduler's
+            // (artefact-idle-effects.md 6).
+            if let Err(e) = self.zones.frame(&frame, effects, &mut self.artefacts) {
                 self.fatal.get_or_insert(e);
             }
-            // The artefacts' client and scheduled updates in the same pass
-            // (artefact-idle-effects.md 6).
-            let frame = crate::core::artefacts::Frame {
-                clock: effects.clock(),
-                camera: eye,
-            };
-            self.artefacts.frame(&frame, effects);
             // The player's detectors (sound-detector.md 3 – 5) in the same
             // pass over the objects and the scheduler's after it, on the
             // same clock, following the inventory as it stands.

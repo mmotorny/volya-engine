@@ -40,6 +40,7 @@ use std::io;
 use volya_engine_formats::ltx::{Section, value};
 use volya_engine_formats::object::{Object, ObjectRecord, Shape, Zone as ZoneBlock};
 
+use crate::artefacts::Artefacts;
 use crate::character::hits::{Hit, HitType, NAMES};
 use crate::lights::{LightId, Lights};
 use crate::particles::placed::{Origin, PlacedEffects};
@@ -680,12 +681,13 @@ pub struct Zones {
 }
 
 /// A task of the scheduler's pass (autosave-timing.md 2.3.2) in the
-/// level: a particle object (level-placed-effects.md 5.2) or a zone (P9
-/// 6.2).
+/// level: a particle object (level-placed-effects.md 5.2), a zone (P9
+/// 6.2) or an artefact (artefact-idle-effects.md 6.2).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Task {
     Effect(usize),
     Zone(usize),
+    Artefact(usize),
 }
 
 /// What a frame's updates read.
@@ -1056,21 +1058,29 @@ impl Zones {
         self.switching_test(i, frame.clock, effects)
     }
 
-    /// One frame of the zones: the pass over the game's objects, in which
-    /// every zone in fast mode has its zone update with the frame's time
-    /// (P9 6.1), then the scheduler's pass (autosave-timing.md 2.3.2,
-    /// 2.3.3) over the particle objects (level-placed-effects.md 5.2) and
-    /// the zones (P9 6.2) that are due, earliest due first, until it stops
-    /// on its budget. `effects` has begun the frame
+    /// One frame of the zones and the artefacts: the pass over the game's
+    /// objects, in which every zone in fast mode has its zone update with
+    /// the frame's time (P9 6.1) and every artefact its client update
+    /// (artefact-idle-effects.md 6.1), then the scheduler's pass
+    /// (autosave-timing.md 2.3.2, 2.3.3) over the particle objects
+    /// (level-placed-effects.md 5.2), the zones (P9 6.2) and the artefacts
+    /// (artefact-idle-effects.md 6.2) that are due, earliest due first,
+    /// until it stops on its budget. `effects` has begun the frame
     /// ([`PlacedEffects::begin_frame`]). Runs only while the game is not
     /// paused.
-    pub fn frame(&mut self, frame: &Frame, effects: &mut PlacedEffects) -> Result<(), String> {
+    pub fn frame(
+        &mut self,
+        frame: &Frame,
+        effects: &mut PlacedEffects,
+        artefacts: &mut Artefacts,
+    ) -> Result<(), String> {
         self.frames += 1;
         for i in 0..self.zones.len() {
             if self.zones[i].fast {
                 self.zone_update(i, frame.elapsed, frame, effects)?;
             }
         }
+        artefacts.client_updates(effects);
         let mut pass = scheduler::Pass::begin(effects.perf_counter());
         let mut due = std::mem::take(&mut self.due);
         due.clear();
@@ -1080,6 +1090,7 @@ impl Zones {
                 due.push((z.due, Task::Zone(i)));
             }
         }
+        artefacts.due_tasks(frame.clock, &mut due, Task::Artefact);
         scheduler::sort_due(&mut due, frame.clock);
         let mut result = Ok(());
         for &(_, task) in &due {
@@ -1094,6 +1105,7 @@ impl Zones {
                         break;
                     }
                 }
+                Task::Artefact(i) => artefacts.run_scheduled(i, frame.clock, frame.camera),
             }
             pass.ran();
         }
