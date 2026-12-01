@@ -35,7 +35,7 @@ import {
   sleep,
   state,
   storedEnds,
-  stickTo,
+  slideTo,
   tapClick,
   cursorButton,
   until,
@@ -61,22 +61,23 @@ export const tests = {
     assert(!entry.parentElement.hidden, "the text entry shows");
     const centre = [fx + fw / 2, fy + fh / 2];
     assert(document.elementFromPoint(...client(...centre)) !== entry, "the text entry takes taps");
-    // A tap on the field, or Click with the cursor elsewhere, focuses
-    // nothing.
-    await stickTo([100, 100]);
+    // A tap on the field with the cursor elsewhere clicks there and
+    // focuses nothing.
+    await slideTo([100, 100]);
     const t = { pointerType: "touch", pointerId: nextTouch(), isPrimary: true, button: 0 };
     pointer("pointerdown", client(...centre), { ...t, buttons: 1 });
     pointer("pointerup", client(...centre), { ...t, buttons: 0 });
     await tapClick();
     await sleep(200);
     assert(document.activeElement !== entry && !(await save()).focused, "a tap on the field focused it");
-    // The stick over the field: Click clicks it, and the page focuses its
-    // input in Click's lift (the device's keyboard rises only so).
-    await stickTo(centre);
+    // The cursor slid over the field: a tap clicks it, and the page
+    // focuses its input in the tap's lift (the device's keyboard rises
+    // only so).
+    await slideTo(centre);
     await sleep(200);
     await tapClick();
-    assertEqual(document.activeElement, entry, "the input focused in Click's lift");
-    await until((s) => s.menu?.save_screen?.focused, "the field focused by Click");
+    assertEqual(document.activeElement, entry, "the input focused in the tap's lift");
+    await until((s) => s.menu?.save_screen?.focused, "the field focused by the tap");
     // Typed text reaches the field by its own rules (Cyrillic types nothing).
     entry.value = "Ab1ж";
     entry.dispatchEvent(new InputEvent("input", { inputType: "insertText", data: "Ab1ж", bubbles: true }));
@@ -216,8 +217,8 @@ export const tests = {
     const scene = await volya.call("menu_scene", { width: 1024, height: 768 });
     assertEqual(bounds(scene, "dialog").slice(0, 2), [414.5, 167.5], "dialog");
     assert(scene.sprites.some((s) => s.layer === "list_renderer line"), "renderer line");
-    // A tap in the black bars beside a 4:3 picture clicks nothing (the
-    // standard touch controls, #856), and the cursor stays where it is.
+    // A tap in the black bars beside a 4:3 picture is a tap of trackpad
+    // emulation (#1359): a click at the cursor, which stays where it is.
     const rect = view().getBoundingClientRect();
     const rotated = rect.width < rect.height !== view().clientWidth < view().clientHeight;
     if (rotated || view().clientWidth / view().clientHeight < render[0] / render[1] + 0.05) {
@@ -232,32 +233,32 @@ export const tests = {
     const bar = [rect.left + 2, rect.top + rect.height / 2];
     pointer("pointerdown", bar, { ...touch, buttons: 1 });
     pointer("pointerup", bar, { ...touch, buttons: 0 });
-    await sleep(100);
+    await sleep(400);
     const after = await volya.call("input_state");
     const actions = after.recent.filter((a) => a.seq > before.count).map((a) => `${a.action} ${a.control}`);
-    assertEqual(actions, [], "nothing");
+    assertEqual(actions, ["press mouse_left", "release mouse_left"], "a click at the cursor");
     assertEqual(after.ui, before.ui, "the cursor after a tap in the bar");
-    return "a tap in the bar clicks nothing";
+    return "a tap in the bar clicks at the cursor";
   },
 
-  "touch: Click held drags a slider and scrolls the key table's scroll bar with the stick": async () => {
+  "touch: tap and slide drags a slider and scrolls the key table's scroll bar": async () => {
     needsGame();
-    await stickTo(centreOf(button(await options(), "tab 1")));
+    await slideTo(centreOf(button(await options(), "tab 1")));
     await tapClick();
     let o = await untilOptions((o) => o.page === "sound", "the sound tab");
-    // On the music volume's bar: Click held, the stick left past the
+    // On the music volume's bar: tap, touch again and slide left past the
     // bar's start.
     const bar = control(o, "track_musicvolume");
-    await stickTo(centreOf(bar));
+    await slideTo(centreOf(bar));
     const value = () => options().then((o) => parseFloat(control(o, "track_musicvolume").value));
     await sleep(300);
     await cursorButton("click", true);
-    await stickTo([bar.rect[0] - 30, centreOf(bar)[1]]);
+    await slideTo([bar.rect[0] - 30, centreOf(bar)[1]]);
     await sleep(100);
     assertEqual((await volya.call("input_state")).held, ["mouse_left"], "held while dragging");
     assertEqual(await value(), 0, "dragged to the bar's start");
-    // The page losing focus mid-drag releases it; Click's lift then does
-    // nothing.
+    // The page losing focus mid-drag releases it; the finger's lift then
+    // does nothing.
     dispatchEvent(new Event("blur"));
     await sleep(100);
     const blurred = await volya.call("input_state");
@@ -265,22 +266,22 @@ export const tests = {
     await cursorButton("click", false);
     await sleep(100);
     const after = await volya.call("input_state");
-    assertEqual([after.ui, after.count], [blurred.ui, blurred.count], "Click's lift after the blur");
-    // The controls tab; Click held on the key table's scroll bar thumb
-    // drags it down with the stick, then back to the top.
-    await stickTo(centreOf(button(await options(), "tab 3")));
+    assertEqual([after.ui, after.count], [blurred.ui, blurred.count], "the lift after the blur");
+    // The controls tab; tap and slide on the key table's scroll bar thumb
+    // drags it down, then back to the top.
+    await slideTo(centreOf(button(await options(), "tab 3")));
     await tapClick();
     o = await untilOptions((o) => o.page === "controls", "the controls tab");
     const top = o.scroll[1];
     const [bx, by, bw, bh] = o.scroll_bars[1];
     const thumbTop = [bx + bw / 2, by + 22];
-    await stickTo(thumbTop);
+    await slideTo(thumbTop);
     await sleep(300);
     await cursorButton("click", true);
-    await stickTo([bx + bw / 2, by + bh - 24]);
+    await slideTo([bx + bw / 2, by + bh - 24]);
     o = await untilOptions((o) => o.scroll[1] > top, "the key table to scroll");
     const scrolled = o.scroll[1];
-    await stickTo([bx + bw / 2, by + 18]);
+    await slideTo([bx + bw / 2, by + 18]);
     o = await untilOptions((o) => o.scroll[1] === top, "the key table to scroll back");
     await cursorButton("click", false);
     assertEqual(o.page, "controls", "nothing clicked");
@@ -305,13 +306,13 @@ export const tests = {
     await untilOptions((o) => o.waiting === "forward:0", "the cell to wait");
     key("KeyT");
     o = await untilOptions((o) => o.cells.find((c) => c.action === "forward" && c.slot === 0).key === "kT", "kT");
-    // Touch (the touch controls' stick and Click): the cursor to the sound
-    // tab, Click; then to the EAX check box, Click.
-    await stickTo(centreOf(button(o, "tab 1")));
+    // Touch (trackpad emulation): the cursor slid to the sound tab, a tap;
+    // then to the EAX check box, a tap.
+    await slideTo(centreOf(button(o, "tab 1")));
     await tapClick();
     o = await untilOptions((o) => o.page === "sound", "the sound tab");
     const eax = control(o, "check_eax").value;
-    await stickTo(centreOf(control(o, "check_eax")));
+    await slideTo(centreOf(control(o, "check_eax")));
     await tapClick();
     o = await untilOptions((o) => control(o, "check_eax").value !== eax, "the tap to toggle EAX");
     clickAt(centreOf(button(o, "btn_accept")));

@@ -104,8 +104,6 @@ pub(crate) struct AtlasRects {
     pub torch_beam: [f32; 4],
     pub use_door: [f32; 4],
     pub jump: [f32; 4],
-    pub click: [f32; 4],
-    pub right_click: [f32; 4],
     pub sprint_hint: [f32; 4],
     pub edge_chevron: [f32; 4],
     pub strip_labels: [[f32; 4]; 7],
@@ -124,8 +122,6 @@ impl AtlasRects {
             ButtonGlyph::Jump => self.jump,
             ButtonGlyph::CrouchNormal | ButtonGlyph::CrouchOn => self.crouch,
             ButtonGlyph::CrouchLow => self.creep,
-            ButtonGlyph::Click => self.click,
-            ButtonGlyph::RightClick => self.right_click,
         }
     }
 }
@@ -575,8 +571,6 @@ fn pack_atlas(
     let torch_beam = p.push(rasterize_vector_glyph(VectorGlyph::Torch), true);
     let use_door = p.push(rasterize_vector_glyph(VectorGlyph::Use), true);
     let jump = p.push(rasterize_vector_glyph(VectorGlyph::Jump), true);
-    let click = p.push(rasterize_vector_glyph(VectorGlyph::Click), true);
-    let right_click = p.push(rasterize_vector_glyph(VectorGlyph::RightClick), true);
     let sprint_hint = p.push(rasterize_sprint_hint(), true);
     let edge_chevron = p.push(rasterize_edge_chevron(), true);
 
@@ -602,8 +596,6 @@ fn pack_atlas(
             torch_beam,
             use_door,
             jump,
-            click,
-            right_click,
             sprint_hint,
             edge_chevron,
             strip_labels,
@@ -702,8 +694,6 @@ enum VectorGlyph {
     Torch,
     Use,
     Jump,
-    Click,
-    RightClick,
 }
 
 /// Rasterizes the vector glyphs of `touch-art.js:378-528` at `96 × 96` with
@@ -754,19 +744,6 @@ fn rasterize_vector_glyph(glyph: VectorGlyph) -> Rgba {
                     && !in_round_rect(p, [8.0, 14.4, 8.0, 5.2, 1.4]);
                 let inside = in_round_rect(p, [9.5, 15.9, 5.0, 2.2, 0.6]);
                 loop_ring || bag || inside
-            }
-            VectorGlyph::Click | VectorGlyph::RightClick => {
-                let d_body = sd_round_rect(p, [6.0, 2.5, 12.0, 19.0], 6.0);
-                let outline = d_body.abs() <= 1.0;
-                let btn_rect = if matches!(glyph, VectorGlyph::Click) {
-                    [6.0, 2.5, 6.0, 7.5]
-                } else {
-                    [12.0, 2.5, 6.0, 7.5]
-                };
-                let fill = d_body <= 0.0 && in_rect(p, btn_rect);
-                let part_v = in_rect(p, [11.0, 2.5, 2.0, 7.5]);
-                let part_h = in_rect(p, [6.0, 9.0, 12.0, 2.0]);
-                outline || fill || part_v || part_h
             }
         };
         if hit { 1.0 } else { 0.0 }
@@ -1507,8 +1484,6 @@ mod tests {
             built.rects.torch_beam,
             built.rects.use_door,
             built.rects.jump,
-            built.rects.click,
-            built.rects.right_click,
             built.rects.sprint_hint,
             built.rects.edge_chevron,
         ];

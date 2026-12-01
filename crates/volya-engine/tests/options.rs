@@ -133,6 +133,24 @@ fn stick_to(run: &mut Run, to: [f32; 2]) {
     });
 }
 
+/// Slides the cursor to `to` by trackpad emulation's relative motion
+/// (#1359), at most 40 UI units a frame.
+fn slide(run: &mut Run, to: [f32; 2]) {
+    for _ in 0..600 {
+        let [x, y] = run.state().cursor;
+        let (dx, dy) = (to[0] - x, to[1] - y);
+        let d = dx.hypot(dy);
+        if d < 0.5 {
+            break;
+        }
+        let k = (40.0 / d).min(1.0);
+        run.input.handle(Event::CursorMotion {
+            delta: [dx * k, dy * k],
+        });
+        run.frame();
+    }
+}
+
 /// Steers the cursor to `to` with a stick `push`ed by its value, half way
 /// out, then lets it go.
 fn steer(run: &mut Run, to: [f32; 2], push: impl Fn(&mut Input, [f32; 2])) {
@@ -451,15 +469,13 @@ fn options_screen_from_game_data() {
     assert_eq!(run.console.video_mode(), (1024, 768), "Cancel undid it");
     assert!(run.screen.take_closed().unwrap().video_restart);
 
-    // Touch and gamepad (our design): the standard touch controls' stick
-    // moves the cursor and Click clicks at it (#856); the gamepad's left
+    // Touch and gamepad (our design): trackpad emulation's slides move the
+    // cursor and its taps click at it (#1359); the gamepad's left
     // stick moves it (#835), south clicks, east is Escape.
     run.screen
         .open(run.data, &mut run.console, XGA, run.now, [512.0, 384.0]);
     let tap = |run: &mut Run, at: [f32; 2]| {
-        steer(run, at, |input, value| {
-            input.handle(Event::CursorStick { value })
-        });
+        slide(run, at);
         // Past the double-click time of an earlier click.
         for _ in 0..20 {
             run.frame();

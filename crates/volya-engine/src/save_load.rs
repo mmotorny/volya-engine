@@ -1935,13 +1935,13 @@ mod tests {
     }
 
     #[test]
-    fn the_on_screen_click_held_drags_the_load_list_thumb() {
+    fn a_trackpad_drag_drags_the_load_list_thumb() {
         use crate::core::input::{CursorButton, Event, Input};
         let tree = crate::fixture::tree();
         let data = crate::fixture::data(&tree);
         let mut l = list(30);
         let mut input = Input::new();
-        // The standard touch controls (#856), as the app has them.
+        // Trackpad emulation (#1359), as the app has it.
         input.set_pad_cursor(true);
         let mut cursor = input.cursor_ui();
         let mut events = Vec::new();
@@ -1965,25 +1965,22 @@ mod tests {
                 let [x, y] = input.cursor_ui();
                 let (dx, dy) = (to[0] - x, to[1] - y);
                 let d = dx.hypot(dy);
-                if d < 1.0 {
+                if d < 0.5 {
                     break;
                 }
-                // Slower near the end, so it doesn't overshoot.
-                let push = if d < 20.0 { 0.4 } else { 0.7 };
-                input.handle(Event::CursorStick {
-                    value: [dx / d * push, dy / d * push],
+                let k = (10.0 / d).min(1.0);
+                input.handle(Event::CursorMotion {
+                    delta: [dx * k, dy * k],
                 });
                 frame(input, l);
             }
-            input.handle(Event::CursorStick { value: [0.0, 0.0] });
-            frame(input, l);
         };
         let click = |pressed| Event::CursorButton {
             button: CursorButton::Click,
             pressed,
         };
         // The cursor on the thumb (from y 415, 16 below the bar's top);
-        // Click held takes it, and the stick drags it.
+        // a tap then a touch held takes it, and a slide drags it.
         let thumb = l.thumb_rect();
         steer(
             &mut input,

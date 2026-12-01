@@ -598,7 +598,6 @@ fn decode(message: &Array) -> Result<Option<Vec<Event>>, JsValue> {
             }
             return Ok(Some(events));
         }
-        "cursor_stick" => Event::CursorStick { value: at()? },
         "cursor_button" => Event::CursorButton {
             button: CursorButton::from_name(&text(1)?).ok_or_else(bad)?,
             pressed: flag(2)?,

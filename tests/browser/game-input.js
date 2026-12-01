@@ -5,7 +5,7 @@
 // full screen offer and Keyboard Lock, the keyboard (walk, jump, torch, the
 // console and its clipboard), the touch controls and zoom guard, the
 // inventory screen (pointer lock, mouse, touch), the PDA window (its keys,
-// mouse, the touch PDA button, the touch controls' stick and Click), the
+// mouse, the touch PDA button, trackpad emulation's slides and taps), the
 // touch controls (the stick and its sprint lock, the look curve, Jump,
 // Crouch and Menu), and a gamepad.
 
@@ -33,7 +33,8 @@ import {
   render,
   sleep,
   state,
-  stickTo,
+  slideTo,
+  twoFingerSlide,
   tapClick,
   touchCanvas,
   touchControlsState,
@@ -405,7 +406,7 @@ export const tests = {
     assertEqual(visualViewport.scale, 1, "visualViewport.scale");
   },
 
-  "the inventory: I opens it over the running level (a held W walks on, Control crouches under it), the outfit dragged to the backpack, bread eaten, the touch button opens it, the touch controls' stick and Click select, Right-click opens the menu, Click held drags, Escape and the exit button close it": async () => {
+  "the inventory: I opens it over the running level (a held W walks on, Control crouches under it), the outfit dragged to the backpack, bread eaten, the touch button opens it, trackpad slides and taps select, a two-finger tap opens the menu, tap and slide drags, Escape and the exit button close it": async () => {
     needsGame();
     const centreOf4 = ([x, y, w, h], within) => {
       // Within the list (the outfit's cell item is wider than it).
@@ -550,42 +551,42 @@ export const tests = {
     touchCanvas("pointerdown", 61, rectCentre(inv), { isPrimary: true });
     touchCanvas("pointerup", 61, rectCentre(inv), { isPrimary: true });
     s = await until((s) => s.inventory, "the touch button to open the screen");
-    // The cursor's controls show over it (#856): the stick, Menu, Click
-    // and Right-click.
+    // Trackpad emulation shows over it (#1359): Menu, the canvas a
+    // trackpad.
     const cur = await cursorControls();
-    assertEqual(cur.buttons.map((b) => b.name).sort(), ["click", "menu", "right_click"], "the cursor's buttons");
-    // The stick moves the cursor onto the outfit in the backpack, Click
-    // selects it, Right-click opens its menu, whose first row («одеть
-    // костюм») Click chooses.
+    assertEqual(cur.buttons.map((b) => b.name), ["menu"], "the cursor's buttons");
+    // A slide moves the cursor onto the outfit in the backpack, a tap
+    // selects it, a two-finger tap opens its menu, whose first row («одеть
+    // костюм») a tap chooses.
     const bag = s.inventory.lists.find((l) => l.list === "bag");
     const suitCell = bag.cells.find((c) => c.section === "novice_outfit");
-    await stickTo(centreOf4(suitCell.rect));
+    await slideTo(centreOf4(suitCell.rect));
     await tapClick();
     s = await until((s) => s.inventory?.selected === suitCell.items[0], "Click to select the outfit");
     await tapClick("right-click");
     s = await until((s) => s.inventory?.menu, "Right-click to open the context menu");
     assertEqual(s.inventory.menu.entries, ["st_dress_outfit", "st_drop"], "the outfit's entries");
-    await stickTo(centreOf({ rect: s.inventory.menu.rows[0] }));
+    await slideTo(centreOf({ rect: s.inventory.menu.rows[0] }));
     await tapClick();
     s = await until((s) => item(s, "novice_outfit")?.place === "slot", "the outfit worn again");
-    // Click held on the character picture drags the outfit with the
-    // stick; let go on the backpack, it is undressed.
+    // Tap, then touch again on the character picture and slide: the
+    // outfit dragged; let go on the backpack, it is undressed.
     const worn = s.inventory.lists.find((l) => l.list === "outfit");
-    await stickTo(centreOf4(worn.cells[0].rect, worn.rect));
+    await slideTo(centreOf4(worn.cells[0].rect, worn.rect));
     await sleep(300);
     await cursorButton("click", true);
     const bagNow = s.inventory.lists.find((l) => l.list === "bag");
-    await stickTo(centreOf4(bagNow.rect));
+    await slideTo(centreOf4(bagNow.rect));
     s = await until((s) => s.inventory?.dragging === worn.cells[0].items[0], "Click held to drag");
     await cursorButton("click", false);
     s = await until((s) => item(s, "novice_outfit")?.place === "backpack", "the drag to the backpack");
     s = await until((s) => s.inventory && s.inventory.dragging == null, "the drag to end");
     // Dragged back onto the character, worn again.
     const inBag = s.inventory.lists.find((l) => l.list === "bag").cells.find((c) => c.section === "novice_outfit");
-    await stickTo(centreOf4(inBag.rect));
+    await slideTo(centreOf4(inBag.rect));
     await sleep(300);
     await cursorButton("click", true);
-    await stickTo(centreOf4(worn.rect));
+    await slideTo(centreOf4(worn.rect));
     await cursorButton("click", false);
     s = await until((s) => item(s, "novice_outfit")?.place === "slot", "dragged back on");
     // The exit button closes it.
@@ -596,7 +597,7 @@ export const tests = {
     return `game time ran ${((s.level.game_time - clock) / 1000).toFixed(1)} s under the screen; pointer lock ${granted ? "granted" : "stubbed"}`;
   },
 
-  "the PDA: P opens it on the tasks tab, M switches to the map and closes it, a click on a caption switches tabs, Escape closes it without the menu; on touch the PDA button opens it, the stick and Click switch tabs, and the PDA button over it closes it": async () => {
+  "the PDA: P opens it on the tasks tab, M switches to the map and closes it, a click on a caption switches tabs, Escape closes it without the menu; on touch the PDA button opens it, a slide and a tap switch tabs, and the PDA button over it closes it": async () => {
     needsGame();
     const live = (on) => untilTouch((tc) => tc.live === on, "the level's controls live");
     // The keys bound to `active_jobs` (P) and `map` (M)
@@ -641,10 +642,10 @@ export const tests = {
     s = await until((s) => s.pda, "the PDA button to open it");
     assertEqual(s.pda.tab, 0, "the tasks tab, as P");
     tc = await untilTouch((tc) => tc.pda_open && tc.view === "cursor", "the PDA button over the window");
-    // With the cursor's controls (#856).
-    assertEqual(tc.buttons.map((b) => b.name).sort(), ["click", "menu", "pda", "right_click"], "the PDA button and the cursor's");
-    // The stick onto the contacts' caption, Click switches to it.
-    await stickTo(centreOf({ rect: s.pda.tabs[3].rect }));
+    // With trackpad emulation (#1359).
+    assertEqual(tc.buttons.map((b) => b.name).sort(), ["menu", "pda"], "the PDA button and Menu");
+    // A slide onto the contacts' caption, a tap switches to it.
+    await slideTo(centreOf({ rect: s.pda.tabs[3].rect }));
     await tapClick();
     s = await until((s) => s.pda?.tab === 3, "Click to switch to the contacts");
     await pressPda();
@@ -653,7 +654,7 @@ export const tests = {
     return "";
   },
 
-  "the PDA map: M opens it, flying to the player's marks; the wheel forward zooms out; on touch the stick and Click on zoom in zoom back in": async () => {
+  "the PDA map: M opens it, flying to the player's marks; the wheel forward zooms out; on touch a slide and taps on zoom in zoom back in, and two fingers sliding down zoom out, up in": async () => {
     needsGame();
     key("KeyM");
     let s = await until((s) => s.pda?.tab === 1 && s.pda.map?.shown, "M to open the map");
@@ -669,13 +670,21 @@ export const tests = {
     await sleep(100);
     view().dispatchEvent(new WheelEvent("wheel", { deltaY: -1, deltaMode: 1, bubbles: true, cancelable: true }));
     s = await until((s) => Math.abs(s.pda.map.zoom - 4) < 1e-3, "the wheel forward to zoom out");
-    // Touch: the stick and Click select the map toolbar's `zoom_in_btn` (`tools[2]`), then Click on the map zooms in (pda-map.md 5.4).
-    await stickTo(centreOf({ rect: s.pda.map.tools[2] }));
+    // Touch: a slide and a tap select the map toolbar's `zoom_in_btn` (`tools[2]`), then Click on the map zooms in (pda-map.md 5.4).
+    await slideTo(centreOf({ rect: s.pda.map.tools[2] }));
     await tapClick();
     s = await until((s) => s.pda.map.tool === 2, "zoom_in_btn to toggle on");
-    await stickTo(centreOf({ rect: s.pda.map.main }));
+    await slideTo(centreOf({ rect: s.pda.map.main }));
     await tapClick();
     s = await until((s) => s.pda.map.zoom > 5.9, "Click with zoom_in_btn to zoom in");
+    // Two fingers sliding are the wheel (#1359), naturally: down a step is
+    // wheel up, zooming out (pda-map.md 5.5); up zooms back in.
+    s = await until((s) => !s.pda.map.moving, "the zoom to settle");
+    await twoFingerSlide(60);
+    s = await until((s) => Math.abs(s.pda.map.zoom - 4) < 1e-3, "two fingers down to zoom out");
+    s = await until((s) => !s.pda.map.moving, "the zoom to settle");
+    await twoFingerSlide(-60);
+    s = await until((s) => s.pda.map.zoom > 5.9, "two fingers up to zoom in");
     key("Escape");
     s = await until((s) => s.phase === "level" && !s.pda, "Escape to close it");
     await untilTouch((tc) => tc.live, "level controls back");
@@ -808,7 +817,7 @@ export const tests = {
     return report;
   },
 
-  "touch: the stick walks and its sprint lock sprints, drags look (from Jump too), Crouch and its swipe down, Menu opens the menu, where the stick and Click return to the game, and Menu does": async () => {
+  "touch: the stick walks and its sprint lock sprints, drags look (from Jump too), Crouch and its swipe down, Menu opens the menu, where a slide and a tap return to the game, and Menu does": async () => {
     needsGame();
     // A touch anywhere shows them (a touch device).
     const tap = { pointerType: "touch", pointerId: 30, isPrimary: true, button: 0 };
@@ -988,10 +997,10 @@ export const tests = {
     await sleep(100);
     const held = (await volya.call("input_state")).held;
     assert(!held.some((h) => h.startsWith("touch_")), `held after the level's controls went: ${held}`);
-    // The stick (#856): "Возврат к игре" under the cursor, selected and
+    // A slide (#1359): "Возврат к игре" under the cursor, selected and
     // under the glass once the bar rests; Click activates it; the level's
     // controls show again.
-    await stickTo(centreOfRow(0));
+    await slideTo(centreOfRow(0));
     await until((s) => inGame(s)?.selected === 0 && !inGame(s).moving, "item 0 at rest", 3000);
     await tapClick();
     await until((s) => s.phase === "level" && !s.menu, "back in the game");

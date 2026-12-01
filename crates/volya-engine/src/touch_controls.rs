@@ -16,7 +16,7 @@ use crate::app::App;
 pub use crate::controls::{
     LOCK_MIN_REACH, LOCK_RADIUS, LOCK_REACH, SPRINT_CONE, SPRINT_RIM, SPRINT_RIM_EXIT,
 };
-use crate::core::input::{CursorButton, Event, Key, STICK_REACH, TouchButton};
+use crate::core::input::{CursorButton, Event, Key, STICK_REACH, TouchButton, UI_HEIGHT};
 
 /// Safe-area margin from the viewport edges, CSS pixels.
 pub const EDGE: f32 = 16.0;
@@ -49,6 +49,43 @@ pub const IDLE_ALPHA: f32 = 0.6;
 /// Cosine of 35°: downward cone within which a drag from Crouch triggers the
 /// low crouch.
 pub const SWIPE_CONE: f32 = 0.819_152_06;
+
+/// Trackpad emulation (#1359): the longest touch that is a tap,
+/// milliseconds (our value; libinput documents its tap timeout as
+/// implementation-defined).
+pub const TAP_MS: f64 = 200.0;
+/// Trackpad emulation: the travel past which a touch slides instead of
+/// tapping, CSS pixels (our value).
+pub const TAP_SLOP: f32 = BUTTON_DRAG;
+/// Trackpad emulation: how long a tap's left button stays held after it,
+/// awaiting the touch that makes it a drag, milliseconds (our value).
+pub const TAP_DRAG_MS: f64 = 200.0;
+/// Trackpad emulation: two fingers' mean vertical travel per wheel step,
+/// CSS pixels (our value).
+pub const WHEEL_STEP_PX: f32 = 40.0;
+/// Trackpad emulation's gain at or below [`TRACK_SLOW_SPEED`]: the cursor's
+/// travel per finger travel, in picture heights per canvas height (our
+/// value).
+pub const TRACK_GAIN_SLOW: f32 = 0.6;
+/// Trackpad emulation's gain at or above [`TRACK_FAST_SPEED`] (our value).
+pub const TRACK_GAIN_FAST: f32 = 2.4;
+/// Finger speed up to which the slow gain holds, CSS pixels a second.
+pub const TRACK_SLOW_SPEED: f32 = 150.0;
+/// Finger speed from which the fast gain holds, CSS pixels a second.
+pub const TRACK_FAST_SPEED: f32 = 1500.0;
+
+/// Trackpad emulation's acceleration (#1359): the gain at a finger speed of
+/// `speed` CSS pixels a second, rising linearly from [`TRACK_GAIN_SLOW`] to
+/// [`TRACK_GAIN_FAST`] between [`TRACK_SLOW_SPEED`] and
+/// [`TRACK_FAST_SPEED`], as a Mac's tracking moves the pointer further the
+/// faster the fingers move (Apple publishes no curve; this one is ours).
+pub fn trackpad_gain(speed: f32) -> f32 {
+    let t = (speed - TRACK_SLOW_SPEED) / (TRACK_FAST_SPEED - TRACK_SLOW_SPEED);
+    if t.is_nan() {
+        return TRACK_GAIN_SLOW;
+    }
+    TRACK_GAIN_SLOW + (TRACK_GAIN_FAST - TRACK_GAIN_SLOW) * t.clamp(0.0, 1.0)
+}
 
 /// Full touch-target height of the console key strip, CSS pixels.
 pub const CONSOLE_STRIP_HEIGHT: f32 = 44.0;
@@ -214,13 +251,13 @@ impl ViewportLayout {
                 64.0,
                 64.0,
             ],
-            ButtonId::Jump | ButtonId::Click => [
+            ButtonId::Jump => [
                 w - safe.right - EDGE - 80.0,
                 h - safe.bottom - EDGE - 80.0,
                 80.0,
                 80.0,
             ],
-            ButtonId::Crouch | ButtonId::RightClick => [
+            ButtonId::Crouch => [
                 w - safe.right - EDGE - 100.0 - 64.0,
                 h - safe.bottom - EDGE - 4.0 - 64.0,
                 64.0,
@@ -289,12 +326,10 @@ pub enum ButtonId {
     Use,
     Jump,
     Crouch,
-    Click,
-    RightClick,
 }
 
 impl ButtonId {
-    pub const ALL: [ButtonId; 11] = [
+    pub const ALL: [ButtonId; 9] = [
         ButtonId::Menu,
         ButtonId::Console,
         ButtonId::Inventory,
@@ -304,8 +339,6 @@ impl ButtonId {
         ButtonId::Use,
         ButtonId::Jump,
         ButtonId::Crouch,
-        ButtonId::Click,
-        ButtonId::RightClick,
     ];
 
     pub fn name(self) -> &'static str {
@@ -319,8 +352,6 @@ impl ButtonId {
             ButtonId::Use => "use",
             ButtonId::Jump => "jump",
             ButtonId::Crouch => "crouch",
-            ButtonId::Click => "click",
-            ButtonId::RightClick => "right_click",
         }
     }
 
@@ -332,8 +363,8 @@ impl ButtonId {
             | ButtonId::Pda
             | ButtonId::Torch
             | ButtonId::NightVision => 44.0,
-            ButtonId::Use | ButtonId::Crouch | ButtonId::RightClick => 64.0,
-            ButtonId::Jump | ButtonId::Click => 80.0,
+            ButtonId::Use | ButtonId::Crouch => 64.0,
+            ButtonId::Jump => 80.0,
         }
     }
 }
@@ -552,8 +583,6 @@ pub enum ButtonGlyph {
     CrouchNormal,
     CrouchOn,
     CrouchLow,
-    Click,
-    RightClick,
 }
 
 impl ButtonGlyph {
@@ -565,12 +594,11 @@ impl ButtonGlyph {
             ButtonGlyph::Pda => [44.0 * 0.7, 44.0 * 0.35],
             ButtonGlyph::TorchOff | ButtonGlyph::TorchOn => [44.0 * 0.58, 44.0 * 0.58],
             ButtonGlyph::NightOff | ButtonGlyph::NightOn => [44.0 * 0.74, 44.0 * 0.37],
-            ButtonGlyph::Use | ButtonGlyph::RightClick => [64.0 * 0.56, 64.0 * 0.56],
+            ButtonGlyph::Use => [64.0 * 0.56, 64.0 * 0.56],
             ButtonGlyph::Jump => [80.0 * 0.56, 80.0 * 0.56],
             ButtonGlyph::CrouchNormal | ButtonGlyph::CrouchOn | ButtonGlyph::CrouchLow => {
                 [64.0 * 0.62, 64.0 * 0.62]
             }
-            ButtonGlyph::Click => [80.0 * 0.5, 80.0 * 0.5],
         }
     }
 
@@ -582,11 +610,7 @@ impl ButtonGlyph {
             | ButtonGlyph::Pda
             | ButtonGlyph::TorchOff
             | ButtonGlyph::NightOff => GlyphColor::Grey,
-            ButtonGlyph::Use
-            | ButtonGlyph::Jump
-            | ButtonGlyph::CrouchNormal
-            | ButtonGlyph::Click
-            | ButtonGlyph::RightClick => GlyphColor::Teal,
+            ButtonGlyph::Use | ButtonGlyph::Jump | ButtonGlyph::CrouchNormal => GlyphColor::Teal,
             ButtonGlyph::TorchOn
             | ButtonGlyph::NightOn
             | ButtonGlyph::CrouchOn
@@ -642,7 +666,7 @@ pub struct SprintLockDraw {
     pub target_lit: bool,
 }
 
-/// Renderer-ready description of the move / cursor stick.
+/// Renderer-ready description of the move stick.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct StickDraw {
     pub centre: [f32; 2],
@@ -749,6 +773,9 @@ pub struct TouchControlsSnapshot {
     pub console_lift: f32,
     pub move_area: Option<[f32; 4]>,
     pub look_area: Option<[f32; 4]>,
+    /// The surface of trackpad emulation (#1359): the whole canvas while
+    /// the game's cursor shows (buttons on it keep their touches).
+    pub trackpad_area: Option<[f32; 4]>,
     pub buttons: Vec<ButtonSnapshot>,
     pub stick: Option<StickSnapshot>,
     pub console_area: Option<[f32; 4]>,
@@ -770,7 +797,6 @@ struct ActiveStick {
     value: [f32; 2],
     past: bool,
     on_target: bool,
-    cursor: bool,
     preview: bool,
 }
 
@@ -841,9 +867,45 @@ enum PointerTarget {
     Button(ButtonId),
     ConsoleArea(PointerKind),
     LevelStick,
-    CursorStick,
+    Trackpad,
     Look,
     IgnoredConsumed,
+}
+
+/// A finger on trackpad emulation's surface.
+#[derive(Clone, Copy, Debug)]
+struct Finger {
+    id: i32,
+    start: [f32; 2],
+    at: [f32; 2],
+}
+
+/// Trackpad emulation's gesture state (#1359).
+#[derive(Clone, Debug, Default)]
+struct Trackpad {
+    /// Fingers down, at most two, in the order they landed.
+    fingers: Vec<Finger>,
+    /// The most fingers down at once in this gesture.
+    most: usize,
+    /// When the gesture's first finger landed, ms.
+    began_ms: f64,
+    /// A finger travelled past [`TAP_SLOP`]: not a tap.
+    slid: bool,
+    /// The one finger's smoothed speed, CSS pixels a second, its last time
+    /// and the travel since.
+    speed: f64,
+    speed_ms: f64,
+    pending: f64,
+    /// Two fingers' vertical travel not yet a wheel step, CSS pixels (+
+    /// toward the content's end).
+    scroll_due: f32,
+    /// The left button is held by a tap or a drag.
+    left: bool,
+    /// A tap's left button is held until this time, ms, for a drag.
+    tap_wait: Option<f64>,
+    /// This gesture began within a tap's wait: the left button stays held
+    /// until it ends.
+    drag: bool,
 }
 
 /// Complete touch controls and console key strip state machine.
@@ -861,7 +923,8 @@ pub struct TouchControls {
     let_go: Option<LockedStick>,
     locked_stick: Option<LockedStick>,
     looking: HashMap<i32, LookDrag>,
-    buttons: [ButtonRuntime; 11],
+    buttons: [ButtonRuntime; 9],
+    trackpad: Trackpad,
     console_down_pointers: Vec<i32>,
     strip_keys: [StripKeyRuntime; 7],
     active_pointers: HashMap<i32, PointerTarget>,
@@ -892,6 +955,7 @@ impl TouchControls {
             locked_stick: None,
             looking: HashMap::new(),
             buttons: std::array::from_fn(|_| ButtonRuntime::default()),
+            trackpad: Trackpad::default(),
             console_down_pointers: Vec::new(),
             strip_keys: std::array::from_fn(|_| StripKeyRuntime::default()),
             active_pointers: HashMap::new(),
@@ -981,14 +1045,9 @@ impl TouchControls {
     /// Displays the move stick held at `origin` with deflection `value` (or on
     /// the sprint-lock target when `value` is `None`; UX audit board).
     pub fn show_stick(&mut self, origin: [f32; 2], value: Option<[f32; 2]>) {
-        let cursor = self.compute_main_view() == View::Cursor;
-        let centre = if cursor {
-            [0.0, -LOCK_REACH]
-        } else {
-            self.layout.aim(origin)
-        };
+        let centre = self.layout.aim(origin);
         let at = value.unwrap_or(centre);
-        let past = !cursor && past_rim(at, centre, false);
+        let past = past_rim(at, centre, false);
         let on_target = past && on_lock_target(at, centre);
         self.locked_stick = None;
         self.stick = Some(ActiveStick {
@@ -999,7 +1058,6 @@ impl TouchControls {
             value: at,
             past,
             on_target,
-            cursor,
             preview: true,
         });
     }
@@ -1069,6 +1127,7 @@ impl TouchControls {
     pub fn sync_state(&mut self, state: EngineControlState, now_ms: f64) -> Vec<Event> {
         let mut events = Vec::new();
         self.state = state;
+        self.trackpad_expire(now_ms, &mut events);
 
         if self.state.torch.is_none() {
             self.release_button(ButtonId::Torch, &mut events);
@@ -1113,17 +1172,16 @@ impl TouchControls {
         for k in &mut self.strip_keys {
             k.pressed = false;
         }
+        self.trackpad.left = false;
+        self.trackpad.tap_wait = None;
+        self.trackpad.drag = false;
         let mut events = Vec::new();
         if self.view != View::Hidden
             && let Some(stick) = &self.stick
             && !stick.preview
             && stick.value != [0.0, 0.0]
         {
-            if stick.cursor {
-                events.push(Event::CursorStick { value: stick.value });
-            } else {
-                events.push(Event::TouchStick { value: stick.value });
-            }
+            events.push(Event::TouchStick { value: stick.value });
         }
         events
     }
@@ -1181,9 +1239,9 @@ impl TouchControls {
         let width = self.layout.width;
         let height = self.layout.height;
 
-        let move_area =
-            matches!(view, View::Level | View::Cursor).then_some([0.0, 0.0, width * 0.5, height]);
+        let move_area = (view == View::Level).then_some([0.0, 0.0, width * 0.5, height]);
         let look_area = (view == View::Level).then_some([width * 0.5, 0.0, width * 0.5, height]);
+        let trackpad_area = (view == View::Cursor).then_some([0.0, 0.0, width, height]);
 
         let menu_visible = matches!(view, View::Level | View::Cursor);
         let mut buttons = Vec::new();
@@ -1270,6 +1328,7 @@ impl TouchControls {
             console_lift,
             move_area,
             look_area,
+            trackpad_area,
             buttons,
             stick,
             console_area,
@@ -1353,6 +1412,7 @@ impl TouchControls {
         self.let_go = None;
         self.locked_stick = None;
         self.looking.clear();
+        self.trackpad_let_go(events);
         for id in ButtonId::ALL {
             if id == ButtonId::Console {
                 continue;
@@ -1405,7 +1465,6 @@ impl TouchControls {
             ButtonId::Torch => self.view == View::Level && self.state.torch.is_some(),
             ButtonId::NightVision => self.view == View::Level && self.state.night_vision.is_some(),
             ButtonId::Use => self.view == View::Level && self.state.usable,
-            ButtonId::Click | ButtonId::RightClick => self.view == View::Cursor,
         }
     }
 
@@ -1439,6 +1498,7 @@ impl TouchControls {
         }
 
         let mut events = Vec::new();
+        let woke = kind == PointerKind::Touch && !self.touched;
         if kind == PointerKind::Touch
             && !self.touched
             && (self.state.level
@@ -1560,7 +1620,6 @@ impl TouchControls {
                             value: [0.0, 0.0],
                             past: false,
                             on_target: false,
-                            cursor: false,
                             preview: false,
                         });
                         self.active_pointers.insert(id, PointerTarget::LevelStick);
@@ -1582,26 +1641,14 @@ impl TouchControls {
             }
             View::Cursor => {
                 self.wake(time_ms);
-                if at[0] < self.layout.width * 0.5 && self.stick.as_ref().is_none_or(|s| s.preview)
-                {
-                    self.locked_stick = None;
-                    self.stick = Some(ActiveStick {
-                        id,
-                        origin: at,
-                        centre: [0.0, -LOCK_REACH],
-                        centre_reach: LOCK_REACH,
-                        value: [0.0, 0.0],
-                        past: false,
-                        on_target: false,
-                        cursor: true,
-                        preview: false,
-                    });
-                    self.active_pointers.insert(id, PointerTarget::CursorStick);
-                    events.push(Event::CursorStick { value: [0.0, 0.0] });
+                // The touch that shows the controls only shows them: no
+                // tap before the trackpad is there.
+                let target = if woke {
+                    PointerTarget::IgnoredConsumed
                 } else {
-                    self.active_pointers
-                        .insert(id, PointerTarget::IgnoredConsumed);
-                }
+                    self.trackpad_down(id, at, time_ms, &mut events)
+                };
+                self.active_pointers.insert(id, target);
                 PointerOutcome {
                     consumed: true,
                     events,
@@ -1636,15 +1683,7 @@ impl TouchControls {
                     events.push(Event::TouchStick { value });
                 }
             }
-            PointerTarget::CursorStick => {
-                if let Some(stick) = &mut self.stick
-                    && stick.id == id
-                {
-                    let value = clamp_cursor_stick(reach_of(at, stick.origin));
-                    stick.value = value;
-                    events.push(Event::CursorStick { value });
-                }
-            }
+            PointerTarget::Trackpad => self.trackpad_move(id, at, time_ms, &mut events),
             PointerTarget::Look => {
                 if let Some(ev) = self.look_to(id, at, time_ms) {
                     events.push(ev);
@@ -1701,7 +1740,7 @@ impl TouchControls {
         }
     }
 
-    fn on_pointer_up(&mut self, id: i32, at: [f32; 2], _time_ms: f64) -> PointerOutcome {
+    fn on_pointer_up(&mut self, id: i32, at: [f32; 2], time_ms: f64) -> PointerOutcome {
         let Some(target) = self.active_pointers.remove(&id) else {
             return PointerOutcome::default();
         };
@@ -1758,10 +1797,6 @@ impl TouchControls {
             }
             PointerTarget::Button(button) => {
                 let idx = button as usize;
-                let clicked = button == ButtonId::Click
-                    && self.buttons[idx].pressed
-                        == Some(PressedButtonEvent::Cursor(CursorButton::Click))
-                    && self.buttons[idx].held.contains_key(&id);
                 if let Some(touch) = self.buttons[idx].held.remove(&id) {
                     if touch.waiting {
                         let msg = self.button_message(button);
@@ -1778,9 +1813,6 @@ impl TouchControls {
                         events.push(pressed.into_event(false));
                     }
                 }
-                if clicked {
-                    activation = Some(ActivationHint::FocusText);
-                }
             }
             PointerTarget::LevelStick => {
                 if let Some(stick) = &self.stick
@@ -1790,12 +1822,8 @@ impl TouchControls {
                     self.end_stick(false, value, &mut events);
                 }
             }
-            PointerTarget::CursorStick => {
-                if let Some(stick) = &self.stick
-                    && stick.id == id
-                {
-                    self.end_stick(false, [0.0, 0.0], &mut events);
-                }
+            PointerTarget::Trackpad => {
+                activation = self.trackpad_up(id, at, time_ms, &mut events);
             }
             PointerTarget::Look => {
                 self.looking.remove(&id);
@@ -1847,7 +1875,8 @@ impl TouchControls {
                     }
                 }
             }
-            PointerTarget::LevelStick | PointerTarget::CursorStick => {
+            PointerTarget::Trackpad => self.trackpad_cancel(id, &mut events),
+            PointerTarget::LevelStick => {
                 if let Some(stick) = &self.stick
                     && stick.id == id
                 {
@@ -1866,6 +1895,187 @@ impl TouchControls {
         }
     }
 
+    /// Trackpad emulation's touch scale: UI units per CSS pixel at a gain
+    /// of 1, the canvas's height spanning the UI's.
+    fn trackpad_scale(&self) -> f32 {
+        if self.layout.height > 0.0 {
+            UI_HEIGHT / self.layout.height
+        } else {
+            0.0
+        }
+    }
+
+    fn trackpad_left(&mut self, pressed: bool, events: &mut Vec<Event>) {
+        if self.trackpad.left != pressed {
+            self.trackpad.left = pressed;
+            events.push(Event::CursorButton {
+                button: CursorButton::Click,
+                pressed,
+            });
+        }
+    }
+
+    /// Releases a tap's left button once its wait for a drag is over.
+    fn trackpad_expire(&mut self, now_ms: f64, events: &mut Vec<Event>) {
+        if self.trackpad.tap_wait.is_some_and(|until| now_ms >= until) {
+            self.trackpad.tap_wait = None;
+            self.trackpad_left(false, events);
+        }
+    }
+
+    /// Ends every gesture (the view changing), releasing the left button.
+    fn trackpad_let_go(&mut self, events: &mut Vec<Event>) {
+        self.trackpad_left(false, events);
+        self.trackpad = Trackpad::default();
+    }
+
+    fn trackpad_down(
+        &mut self,
+        id: i32,
+        at: [f32; 2],
+        time_ms: f64,
+        events: &mut Vec<Event>,
+    ) -> PointerTarget {
+        self.trackpad_expire(time_ms, events);
+        let pad = &mut self.trackpad;
+        if pad.fingers.len() >= 2 {
+            return PointerTarget::IgnoredConsumed;
+        }
+        if pad.fingers.is_empty() {
+            *pad = Trackpad {
+                began_ms: time_ms,
+                speed_ms: time_ms,
+                left: pad.left,
+                // Within a tap's wait: a drag, the left button held on.
+                drag: pad.tap_wait.is_some(),
+                ..Trackpad::default()
+            };
+        } else if pad.drag {
+            if pad.slid {
+                // A second finger during a drag does nothing.
+                return PointerTarget::IgnoredConsumed;
+            }
+            // Two fingers after all: no drag.
+            pad.drag = false;
+            self.trackpad_left(false, events);
+        }
+        let pad = &mut self.trackpad;
+        pad.fingers.push(Finger { id, start: at, at });
+        pad.most = pad.most.max(pad.fingers.len());
+        PointerTarget::Trackpad
+    }
+
+    fn trackpad_move(&mut self, id: i32, at: [f32; 2], time_ms: f64, events: &mut Vec<Event>) {
+        let scale = self.trackpad_scale();
+        let pad = &mut self.trackpad;
+        let Some(finger) = pad.fingers.iter_mut().find(|f| f.id == id) else {
+            return;
+        };
+        let prev = finger.at;
+        let start = finger.start;
+        finger.at = at;
+        let crossed = !pad.slid && (at[0] - start[0]).hypot(at[1] - start[1]) >= TAP_SLOP;
+        if crossed {
+            pad.slid = true;
+        }
+        match (pad.most, pad.fingers.len()) {
+            (1, 1) => {
+                let (dx, dy) = (at[0] - prev[0], at[1] - prev[1]);
+                pad.pending += (dx as f64).hypot(dy as f64);
+                let dt = time_ms - pad.speed_ms;
+                if dt > 0.0 {
+                    let weight = 1.0 - (-dt / LOOK_SMOOTH_MS).exp();
+                    pad.speed += weight * ((pad.pending / dt) * 1000.0 - pad.speed);
+                    pad.pending = 0.0;
+                    pad.speed_ms = time_ms;
+                }
+                if pad.slid {
+                    // The travel held back while it might have been a tap
+                    // goes with the first motion.
+                    let from = if crossed { start } else { prev };
+                    let k = trackpad_gain(pad.speed as f32) * scale;
+                    let delta = [(at[0] - from[0]) * k, (at[1] - from[1]) * k];
+                    if delta != [0.0, 0.0] {
+                        events.push(Event::CursorMotion { delta });
+                    }
+                }
+            }
+            (2, 2) => {
+                // Natural scrolling: fingers moving up bring the content's
+                // end, as a wheel turned toward the user does.
+                pad.scroll_due -= (at[1] - prev[1]) * 0.5;
+                if pad.slid {
+                    let steps = (pad.scroll_due / WHEEL_STEP_PX).trunc();
+                    if steps != 0.0 {
+                        pad.scroll_due -= steps * WHEEL_STEP_PX;
+                        events.push(Event::Wheel {
+                            steps: steps as i32,
+                        });
+                    }
+                }
+            }
+            // The finger left of two: nothing until both are up.
+            _ => {}
+        }
+    }
+
+    fn trackpad_up(
+        &mut self,
+        id: i32,
+        at: [f32; 2],
+        time_ms: f64,
+        events: &mut Vec<Event>,
+    ) -> Option<ActivationHint> {
+        self.trackpad_move(id, at, time_ms, events);
+        let pad = &mut self.trackpad;
+        pad.fingers.retain(|f| f.id != id);
+        if !pad.fingers.is_empty() {
+            return None;
+        }
+        let tap = !pad.slid && time_ms - pad.began_ms <= TAP_MS;
+        let most = pad.most;
+        if pad.drag {
+            // The drag drops; a second tap instead is a double click.
+            pad.drag = false;
+            self.trackpad_left(false, events);
+            if tap {
+                self.trackpad_left(true, events);
+                self.trackpad_left(false, events);
+            }
+            return None;
+        }
+        if !tap {
+            return None;
+        }
+        if most == 2 {
+            for pressed in [true, false] {
+                events.push(Event::CursorButton {
+                    button: CursorButton::RightClick,
+                    pressed,
+                });
+            }
+            return None;
+        }
+        self.trackpad_left(true, events);
+        if self.state.over_text_field {
+            // Over the name field the click is whole at once, so the page
+            // focuses its input within this very gesture (#94).
+            self.trackpad_left(false, events);
+            return Some(ActivationHint::FocusText);
+        }
+        self.trackpad.tap_wait = Some(time_ms + TAP_DRAG_MS);
+        None
+    }
+
+    fn trackpad_cancel(&mut self, id: i32, events: &mut Vec<Event>) {
+        let pad = &mut self.trackpad;
+        pad.fingers.retain(|f| f.id != id);
+        if pad.fingers.is_empty() && pad.drag {
+            pad.drag = false;
+            self.trackpad_left(false, events);
+        }
+    }
+
     fn record_tap_activation(
         &mut self,
         kind: PointerKind,
@@ -1880,15 +2090,8 @@ impl TouchControls {
     }
 
     fn button_message(&self, button: ButtonId) -> PressedButtonEvent {
-        if self.view == View::Cursor {
-            match button {
-                ButtonId::Menu => return PressedButtonEvent::Cursor(CursorButton::Back),
-                ButtonId::Click => return PressedButtonEvent::Cursor(CursorButton::Click),
-                ButtonId::RightClick => {
-                    return PressedButtonEvent::Cursor(CursorButton::RightClick);
-                }
-                _ => {}
-            }
+        if self.view == View::Cursor && button == ButtonId::Menu {
+            return PressedButtonEvent::Cursor(CursorButton::Back);
         }
         let tb = match button {
             ButtonId::Menu => TouchButton::Menu,
@@ -1900,7 +2103,6 @@ impl TouchControls {
             ButtonId::Use => TouchButton::Use,
             ButtonId::Jump => TouchButton::Jump,
             ButtonId::Crouch => TouchButton::Crouch,
-            ButtonId::Click | ButtonId::RightClick => TouchButton::Jump,
         };
         PressedButtonEvent::Touch(tb)
     }
@@ -1910,11 +2112,6 @@ impl TouchControls {
             return;
         };
         if stick.preview {
-            return;
-        }
-        if stick.cursor {
-            events.push(Event::CursorStick { value: [0.0, 0.0] });
-            self.locked_stick = None;
             return;
         }
         if cancelled {
@@ -1972,22 +2169,20 @@ impl TouchControls {
     }
 
     fn build_stick_draw(&self, view: View, idle_opacity: f32) -> Option<StickDraw> {
-        if !matches!(view, View::Level | View::Cursor) {
+        if view != View::Level {
             return None;
         }
         let rest = self.layout.stick_rest_centre();
 
         if let Some(stick) = &self.stick {
-            let most = if stick.cursor {
-                1.0
-            } else if stick.past {
-                stick.centre_reach
-            } else {
-                1.0
-            };
+            let most = if stick.past { stick.centre_reach } else { 1.0 };
             let knob_offset = clamp_knob_px(stick.value, most);
-            let sprint_lock = (!stick.cursor)
-                .then(|| sprint_lock_draw(stick.origin, stick.centre, stick.past, stick.on_target));
+            let sprint_lock = Some(sprint_lock_draw(
+                stick.origin,
+                stick.centre,
+                stick.past,
+                stick.on_target,
+            ));
             return Some(StickDraw {
                 centre: stick.origin,
                 radius: STICK_RADIUS,
@@ -2021,9 +2216,7 @@ impl TouchControls {
             });
         }
 
-        if view == View::Level
-            && let Some(locked) = &self.locked_stick
-        {
+        if let Some(locked) = &self.locked_stick {
             let centre_px = locked.origin.unwrap_or(rest);
             let knob_offset = [
                 locked.centre[0] * STICK_RADIUS,
@@ -2122,8 +2315,6 @@ impl TouchControls {
                         ButtonGlyph::CrouchNormal
                     }
                 }
-                ButtonId::Click => ButtonGlyph::Click,
-                ButtonId::RightClick => ButtonGlyph::RightClick,
             };
             let chevrons: &'static [EdgeChevron] = if down {
                 match id {
@@ -2219,15 +2410,6 @@ fn reach_of([px, py]: [f32; 2], [ox, oy]: [f32; 2]) -> [f32; 2] {
         ((px - ox) / STICK_RADIUS).clamp(-STICK_MAX_REACH, STICK_MAX_REACH),
         ((py - oy) / STICK_RADIUS).clamp(-STICK_MAX_REACH, STICK_MAX_REACH),
     ]
-}
-
-fn clamp_cursor_stick([x, y]: [f32; 2]) -> [f32; 2] {
-    let len = x.hypot(y);
-    if len > 1.0 {
-        [x / len, y / len]
-    } else {
-        [x, y]
-    }
 }
 
 fn clamp_knob_px([mut x, mut y]: [f32; 2], most: f32) -> [f32; 2] {
@@ -2896,146 +3078,202 @@ mod tests {
     }
 
     #[test]
-    fn cursor_mode_stick_buttons_extra_touch_ignored_and_right_half_consumed() {
+    fn cursor_mode_is_trackpad_emulation_with_taps_drags_and_two_finger_wheel() {
         let mut tc = TouchControls::new(true);
         tc.sync_state(cursor_state(), 0.0);
         assert_eq!(tc.main_view(), View::Cursor);
-        assert!(tc.draw(0.0).stick.unwrap().sprint_lock.is_none());
-
+        // No stick and no cursor buttons: Menu, and the whole canvas a
+        // trackpad.
+        assert!(tc.draw(0.0).stick.is_none());
         let snap = tc.snapshot(0.0);
-        let click_pt = rect_centre(snap.button("click").unwrap().rect);
-        let rclick_pt = rect_centre(snap.button("right_click").unwrap().rect);
+        assert!(snap.stick.is_none() && snap.move_area.is_none());
+        assert_eq!(snap.trackpad_area, Some([0.0, 0.0, 1024.0, 768.0]));
+        assert_eq!(
+            snap.buttons.iter().map(|b| b.name).collect::<Vec<_>>(),
+            ["menu"]
+        );
         let menu_pt = rect_centre(snap.button("menu").unwrap().rect);
+        let click = |pressed| Event::CursorButton {
+            button: CursorButton::Click,
+            pressed,
+        };
+        let right = |pressed| Event::CursorButton {
+            button: CursorButton::RightClick,
+            pressed,
+        };
+        let t = std::cell::Cell::new(0.0);
+        let ev = |tc: &mut TouchControls, id, phase, at: [f32; 2], dt: f64| {
+            t.set(t.get() + dt);
+            let out = tc.on_pointer(id, PointerKind::Touch, phase, at, t.get());
+            assert!(out.consumed);
+            (out.events, out.activation, t.get())
+        };
+        use PointerPhase::{Down, Move, Up};
 
-        // 1. Click emits FocusText on lift; RightClick and Menu emit CursorButton.
-        let c_down = tc.on_pointer(1, PointerKind::Touch, PointerPhase::Down, click_pt, 10.0);
+        // Menu is Back.
         assert_eq!(
-            c_down.events,
-            vec![Event::CursorButton {
-                button: CursorButton::Click,
-                pressed: true
-            }]
-        );
-        assert_eq!(c_down.activation, None);
-        let c_up = tc.on_pointer(1, PointerKind::Touch, PointerPhase::Up, click_pt, 20.0);
-        assert_eq!(
-            c_up.events,
-            vec![Event::CursorButton {
-                button: CursorButton::Click,
-                pressed: false
-            }]
-        );
-        assert_eq!(c_up.activation, Some(ActivationHint::FocusText));
-
-        assert_eq!(
-            tc.on_pointer(2, PointerKind::Touch, PointerPhase::Down, rclick_pt, 30.0)
-                .events,
-            vec![Event::CursorButton {
-                button: CursorButton::RightClick,
-                pressed: true
-            }]
-        );
-        tc.on_pointer(2, PointerKind::Touch, PointerPhase::Up, rclick_pt, 40.0);
-
-        assert_eq!(
-            tc.on_pointer(3, PointerKind::Touch, PointerPhase::Down, menu_pt, 50.0)
-                .events,
-            vec![Event::CursorButton {
+            ev(&mut tc, 1, Down, menu_pt, 10.0).0,
+            [Event::CursorButton {
                 button: CursorButton::Back,
                 pressed: true
             }]
         );
-        tc.on_pointer(3, PointerKind::Touch, PointerPhase::Up, menu_pt, 60.0);
+        ev(&mut tc, 1, Up, menu_pt, 10.0);
 
-        // 2. Holding Click + left-half stick finger drags; extra left-half touch is ignored/consumed
-        // without cancelling the held stick; right-half touch/pen outside buttons is consumed with 0 events!
-        tc.on_pointer(10, PointerKind::Touch, PointerPhase::Down, click_pt, 70.0);
+        // A slide moves the cursor relatively, but only past the tap's slop,
+        // then with the travel held back; no click.
+        assert!(ev(&mut tc, 2, Down, [500.0, 400.0], 1000.0).0.is_empty());
+        assert!(ev(&mut tc, 2, Move, [505.0, 400.0], 10.0).0.is_empty());
+        let (out, ..) = ev(&mut tc, 2, Move, [520.0, 400.0], 10.0);
+        let [Event::CursorMotion { delta: [dx, dy] }] = out[..] else {
+            panic!("{out:?}");
+        };
+        assert!(dx > 20.0 * TRACK_GAIN_SLOW && dx < 20.0 * TRACK_GAIN_FAST && dy == 0.0);
+        assert!(ev(&mut tc, 2, Up, [520.0, 400.0], 10.0).0.is_empty());
+
+        // Acceleration: the same travel goes further fast than slowly.
+        let slide = |tc: &mut TouchControls, id, step_ms: f64| {
+            ev(tc, id, Down, [100.0, 300.0], 1000.0);
+            let mut x = 0.0;
+            for i in 1..=10 {
+                for e in ev(tc, id, Move, [100.0 + 20.0 * i as f32, 300.0], step_ms).0 {
+                    if let Event::CursorMotion { delta } = e {
+                        x += delta[0];
+                    }
+                }
+            }
+            ev(tc, id, Up, [300.0, 300.0], step_ms);
+            x
+        };
+        let slow = slide(&mut tc, 3, 200.0);
+        let fast = slide(&mut tc, 4, 5.0);
+        assert!((slow - 200.0 * TRACK_GAIN_SLOW).abs() < 1.0, "{slow}");
+        assert!(fast > 2.0 * slow, "{fast} against {slow}");
+
+        // A tap is the left button, pressed at once and released once no
+        // touch follows within the drag wait.
+        let (_, _, t0) = ev(&mut tc, 5, Down, [500.0, 400.0], 1000.0);
+        assert_eq!(ev(&mut tc, 5, Up, [503.0, 401.0], 50.0).0, [click(true)]);
+        assert!(tc.sync_state(cursor_state(), t0 + 100.0).is_empty());
         assert_eq!(
-            tc.on_pointer(
-                11,
-                PointerKind::Touch,
-                PointerPhase::Down,
-                [150.0, 500.0],
-                75.0,
-            )
-            .events,
-            vec![Event::CursorStick { value: [0.0, 0.0] }]
-        );
-        // Move half radius (28 px) and past rim (200 px -> clamped to 1.0):
-        assert_eq!(
-            tc.on_pointer(
-                11,
-                PointerKind::Touch,
-                PointerPhase::Move,
-                [178.0, 500.0],
-                80.0,
-            )
-            .events,
-            vec![Event::CursorStick { value: [0.5, 0.0] }]
-        );
-        assert_eq!(
-            tc.on_pointer(
-                11,
-                PointerKind::Touch,
-                PointerPhase::Move,
-                [350.0, 500.0],
-                85.0,
-            )
-            .events,
-            vec![Event::CursorStick { value: [1.0, 0.0] }]
+            tc.sync_state(cursor_state(), t0 + 50.0 + TAP_DRAG_MS),
+            [click(false)]
         );
 
-        // Extra touch on left half while stick is held: consumed, zero events, stick stays held!
-        let extra_left = tc.on_pointer(
-            12,
-            PointerKind::Touch,
-            PointerPhase::Down,
-            [220.0, 400.0],
-            86.0,
-        );
-        assert!(extra_left.consumed);
-        assert!(extra_left.events.is_empty());
-        assert!(tc.snapshot(86.0).stick.unwrap().held);
-        tc.on_pointer(
-            12,
-            PointerKind::Touch,
-            PointerPhase::Up,
-            [220.0, 400.0],
-            87.0,
-        );
-        assert!(tc.snapshot(87.0).stick.unwrap().held);
-
-        // Right-half touch and pen outside buttons: consumed with zero events!
-        for (pid, kind) in [(13, PointerKind::Touch), (14, PointerKind::Pen)] {
-            let right_down = tc.on_pointer(pid, kind, PointerPhase::Down, [700.0, 300.0], 88.0);
-            assert!(right_down.consumed);
-            assert!(right_down.events.is_empty());
-            let right_up = tc.on_pointer(pid, kind, PointerPhase::Up, [700.0, 300.0], 89.0);
-            assert!(right_up.consumed);
-            assert!(right_up.events.is_empty());
-        }
-
-        // Blur re-emits held non-zero cursor stick without re-pressing Click:
+        // Two taps are a double click: the second's press follows its
+        // release at once.
+        ev(&mut tc, 6, Down, [500.0, 400.0], 1000.0);
+        assert_eq!(ev(&mut tc, 6, Up, [500.0, 400.0], 40.0).0, [click(true)]);
+        assert!(ev(&mut tc, 7, Down, [500.0, 400.0], 60.0).0.is_empty());
         assert_eq!(
-            tc.on_blur_or_unlock(),
-            vec![Event::CursorStick { value: [1.0, 0.0] }]
+            ev(&mut tc, 7, Up, [500.0, 400.0], 40.0).0,
+            [click(false), click(true), click(false)]
         );
+
+        // Tap, then touch again and slide: a drag with the left button
+        // held; lifting drops.
+        ev(&mut tc, 8, Down, [500.0, 400.0], 1000.0);
+        assert_eq!(ev(&mut tc, 8, Up, [500.0, 400.0], 40.0).0, [click(true)]);
+        assert!(ev(&mut tc, 9, Down, [500.0, 400.0], 60.0).0.is_empty());
+        let (out, _, t1) = ev(&mut tc, 9, Move, [540.0, 400.0], 300.0);
+        assert!(matches!(out[..], [Event::CursorMotion { .. }]));
+        assert!(tc.sync_state(cursor_state(), t1).is_empty(), "held on");
+        assert_eq!(ev(&mut tc, 9, Up, [540.0, 400.0], 10.0).0, [click(false)]);
+
+        // A two-finger tap is the right button.
+        ev(&mut tc, 10, Down, [400.0, 400.0], 1000.0);
+        assert!(ev(&mut tc, 11, Down, [500.0, 400.0], 20.0).0.is_empty());
+        // A third finger does nothing.
+        assert!(ev(&mut tc, 12, Down, [600.0, 400.0], 5.0).0.is_empty());
+        assert!(ev(&mut tc, 12, Up, [600.0, 400.0], 5.0).0.is_empty());
+        assert!(ev(&mut tc, 10, Up, [400.0, 400.0], 30.0).0.is_empty());
         assert_eq!(
-            tc.on_pointer(
-                11,
-                PointerKind::Touch,
-                PointerPhase::Up,
-                [350.0, 500.0],
-                90.0,
+            ev(&mut tc, 11, Up, [500.0, 400.0], 10.0).0,
+            [right(true), right(false)]
+        );
+
+        // Two fingers sliding vertically are wheel steps, up toward the
+        // content's end (natural scrolling); sideways nothing.
+        ev(&mut tc, 13, Down, [400.0, 400.0], 1000.0);
+        ev(&mut tc, 14, Down, [500.0, 400.0], 10.0);
+        assert_eq!(
+            ev(
+                &mut tc,
+                13,
+                Move,
+                [400.0, 400.0 - 2.0 * WHEEL_STEP_PX],
+                10.0
             )
-            .events,
-            vec![Event::CursorStick { value: [0.0, 0.0] }]
+            .0,
+            [Event::Wheel { steps: 1 }]
+        );
+        assert_eq!(
+            ev(
+                &mut tc,
+                14,
+                Move,
+                [500.0, 400.0 - 2.0 * WHEEL_STEP_PX],
+                10.0
+            )
+            .0,
+            [Event::Wheel { steps: 1 }]
         );
         assert!(
-            tc.on_pointer(10, PointerKind::Touch, PointerPhase::Up, click_pt, 95.0)
-                .events
-                .is_empty()
+            ev(
+                &mut tc,
+                13,
+                Move,
+                [600.0, 400.0 - 2.0 * WHEEL_STEP_PX],
+                10.0
+            )
+            .0
+            .is_empty()
         );
+        assert_eq!(
+            ev(
+                &mut tc,
+                14,
+                Move,
+                [500.0, 400.0 + 2.0 * WHEEL_STEP_PX],
+                10.0
+            )
+            .0,
+            [Event::Wheel { steps: -2 }]
+        );
+        // Lifted one by one: no tap, and the finger left moves nothing.
+        assert!(ev(&mut tc, 13, Up, [600.0, 320.0], 10.0).0.is_empty());
+        assert!(ev(&mut tc, 14, Move, [700.0, 600.0], 10.0).0.is_empty());
+        assert!(ev(&mut tc, 14, Up, [700.0, 600.0], 10.0).0.is_empty());
+
+        // Over the name field a tap clicks whole and asks the page to focus
+        // its input within the gesture.
+        tc.sync_state(
+            EngineControlState {
+                over_text_field: true,
+                ..cursor_state()
+            },
+            t.get() + 1000.0,
+        );
+        ev(&mut tc, 15, Down, [500.0, 400.0], 1000.0);
+        let (out, activation, _) = ev(&mut tc, 15, Up, [500.0, 400.0], 30.0);
+        assert_eq!(out, [click(true), click(false)]);
+        assert_eq!(activation, Some(ActivationHint::FocusText));
+
+        // A tap's button held as the view changes is released.
+        tc.sync_state(cursor_state(), t.get() + 1000.0);
+        ev(&mut tc, 16, Down, [500.0, 400.0], 1000.0);
+        assert_eq!(ev(&mut tc, 16, Up, [500.0, 400.0], 30.0).0, [click(true)]);
+        assert_eq!(tc.sync_state(level_state(), t.get() + 10.0), [click(false)]);
+    }
+
+    #[test]
+    fn trackpad_gain_rises_linearly_between_the_speeds() {
+        assert_eq!(trackpad_gain(0.0), TRACK_GAIN_SLOW);
+        assert_eq!(trackpad_gain(TRACK_SLOW_SPEED), TRACK_GAIN_SLOW);
+        assert_eq!(trackpad_gain(10_000.0), TRACK_GAIN_FAST);
+        let mid = (TRACK_SLOW_SPEED + TRACK_FAST_SPEED) * 0.5;
+        assert!((trackpad_gain(mid) - (TRACK_GAIN_SLOW + TRACK_GAIN_FAST) * 0.5).abs() < 1e-5);
+        assert_eq!(trackpad_gain(f32::NAN), TRACK_GAIN_SLOW);
     }
 
     #[test]

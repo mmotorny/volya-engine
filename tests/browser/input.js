@@ -174,7 +174,7 @@ export const tests = {
     assertEqual(summary(actions), ["press mouse4", "press mouse5", "release mouse5", "release mouse4"]);
   },
 
-  "touch controls (#856, #1328): with the game's cursor the stick and Click, Right-click and Menu are the cursor's; in the level they are not": async () => {
+  "touch controls (#856, #1328, #1359): with the game's cursor the canvas is a trackpad (slides move it, taps click, two-finger taps right-click) and Menu is back; in the level they are not": async () => {
     const touchState = () => volya.call("touch_controls_state");
     const debugTouch = (args) => volya.call("debug_touch_state", args);
     const centre = ([x, y, w, h]) => [x + w / 2, y + h / 2];
@@ -196,26 +196,33 @@ export const tests = {
       tc = await debugTouch({ cursor_shown: true, touched: true });
       await new Promise((r) => requestAnimationFrame(r));
       assertEqual(tc.view, "cursor", "the cursor's controls");
-      assert(tc.move_area !== null && tc.look_area === null, "move half active, no look half");
-      assertEqual(tc.buttons.map((b) => b.name).sort(), ["click", "menu", "right_click"], "cursor buttons");
-      // The stick: its reach, to the rim at most, and zero when let go.
+      assert(tc.move_area === null && tc.look_area === null && tc.stick === null, "no stick, no look half");
+      assertEqual(tc.trackpad_area, [0, 0, w, h], "the whole canvas a trackpad");
+      assertEqual(tc.buttons.map((b) => b.name), ["menu"], "Menu alone");
+      // Trackpad emulation (#1359): a one-finger slide moves the cursor
+      // relatively, without a click.
+      const spot = [w / 2, h / 2];
       const origin = [100, h - 100];
-      touch("pointerdown", origin);
-      assertNear((await touchState()).stick.knob, [0, 0], "stick at origin");
-      touch("pointermove", [origin[0] + 28, origin[1]]);
-      assertNear((await touchState()).stick.knob, [28, 0], "half reach");
-      touch("pointermove", [origin[0] + 400, origin[1]]);
-      assertNear((await touchState()).stick.knob, [56, 0], "clamped to rim");
-      touch("pointerup", [origin[0] + 400, origin[1]]);
-      assertNear((await touchState()).stick.knob, [0, 0], "stick at rest");
-      // Click, Right-click; Menu is back (Click focusing the save field's
-      // text entry in its lift: game-screens).
+      const beforeSlide = await state();
+      touch("pointerdown", spot);
+      touch("pointermove", [spot[0] + 40, spot[1]]);
+      touch("pointerup", [spot[0] + 40, spot[1]]);
+      const slid = (await since(beforeSlide)).actions;
+      assert(summary(slid).length > 0 && summary(slid).every((a) => a === "cursor"), `the slide: ${summary(slid)}`);
+      // A tap is the left button (focusing the save field's text entry in
+      // its lift: game-screens); a two-finger tap is the right button; Menu
+      // is back.
       tc = await touchState();
       const before = await state();
-      touch("pointerdown", centre(button(tc, "click").rect));
-      touch("pointerup", centre(button(tc, "click").rect));
-      touch("pointerdown", centre(button(tc, "right_click").rect));
-      touch("pointerup", centre(button(tc, "right_click").rect));
+      touch("pointerdown", spot);
+      touch("pointerup", spot);
+      // Past the tap's wait for a drag (TAP_DRAG_MS), so its release goes.
+      await sleep(300);
+      await touchState();
+      touch("pointerdown", spot, 7);
+      touch("pointerdown", [spot[0] + 60, spot[1]], 8);
+      touch("pointerup", spot, 7);
+      touch("pointerup", [spot[0] + 60, spot[1]], 8);
       touch("pointerdown", centre(button(tc, "menu").rect));
       touch("pointerup", centre(button(tc, "menu").rect));
       assertEqual(
@@ -228,20 +235,21 @@ export const tests = {
           "press escape",
           "release escape",
         ],
-        "the buttons",
+        "the taps and Menu",
       );
-      // Held as the screen goes: released as it was pressed.
+      // Tap, then touch again and hold: the left button held; as the screen
+      // goes, released as it was pressed.
       await sleep(300);
       const beforeLevel = await state();
-      touch("pointerdown", centre(button(tc, "click").rect), 7);
-      touch("pointerdown", origin, 8);
-      assertEqual((await state()).held, ["mouse_left"], "Click held");
+      touch("pointerdown", spot, 7);
+      touch("pointerup", spot, 7);
+      touch("pointerdown", spot, 8);
+      assertEqual((await state()).held, ["mouse_left"], "the left button held");
       tc = await debugTouch({ cursor_shown: false, level: true });
       assertEqual(tc.view, "level", "the level's controls");
-      assertEqual((await state()).held, [], "Click let go");
+      assertEqual((await state()).held, [], "the left button let go");
       assertEqual(summary((await since(beforeLevel)).actions), ["press mouse_left", "release mouse_left"], "let go");
-      touch("pointerup", origin, 7);
-      touch("pointerup", origin, 8);
+      touch("pointerup", spot, 8);
       // Two-thumb `pointermove` (#1291): cached canvas geometry (zero `getBoundingClientRect`).
       const movePts = [0, 14, 28, 56].map((dx) => [origin[0] + dx, origin[1]]);
       const lookPts = [0, 20, 40].map((dx) => [w - 140 + dx, origin[1]]);
@@ -296,7 +304,7 @@ export const tests = {
       // The PDA open over the level: the cursor's controls and PDA.
       tc = await debugTouch({ level: false, pda: true, cursor_shown: true });
       assertEqual(tc.view, "cursor", "over the PDA");
-      assertEqual(tc.buttons.map((b) => b.name).sort(), ["click", "menu", "pda", "right_click"], "PDA and Click");
+      assertEqual(tc.buttons.map((b) => b.name).sort(), ["menu", "pda"], "Menu and PDA");
       // The console open: none of them.
       tc = await debugTouch({ pda: false, console_open: true, cursor_shown: true });
       assertEqual(tc.view, "hidden", "hidden under the console");

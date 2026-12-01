@@ -783,7 +783,7 @@ pub fn set_debug_touch_state(args: &serde_json::Value) {
 }
 
 /// Whether the game shows its mouse cursor ([`App::cursor_shown`]): the
-/// page's touch drives the cursor then (#856).
+/// page's touch drives the cursor then (trackpad emulation, #1359).
 pub fn cursor_shown() -> bool {
     let app_cursor = RUNNING.with(|r| r.borrow().as_ref().is_some_and(|r| r.app.cursor_shown()));
     #[cfg(feature = "test-ops")]

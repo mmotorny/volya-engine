@@ -401,8 +401,8 @@ export function clickAt(at) {
   pointer("pointerup", p, { button: 0, buttons: 0 });
 }
 
-// Touch where the game shows its cursor: the standard touch controls'
-// stick and cursor buttons on `<canvas id="view">` (`touch_controls_state`, #856, #1328).
+// Touch where the game shows its cursor: trackpad emulation on
+// `<canvas id="view">` (`touch_controls_state`, #1359, #1328).
 export let touchId = 100;
 export const touchControlsState = () => volya.call("touch_controls_state");
 export const rectCentre = ([x, y, w, h]) => [x + w / 2, y + h / 2];
@@ -427,7 +427,7 @@ export function touchCanvas(type, id, at, { isPrimary = false } = {}) {
 
 /** The touch controls snapshot once they show the cursor's controls: on a touch
  * device at once, elsewhere once a touch is seen (a tap on the picture,
- * which clicks nothing). */
+ * which the controls take only to show themselves). */
 export async function cursorControls() {
   let tc = await touchControlsState();
   if (tc.view !== "cursor") {
@@ -443,55 +443,125 @@ export async function cursorControls() {
   return tc;
 }
 
-/** The stick's radius, CSS pixels (`touch_controls.rs`). */
-const STICK_RADIUS = 56;
+/** Trackpad emulation's slow gain and its wait after a tap for a drag
+ * (`touch_controls.rs`: `TRACK_GAIN_SLOW`, `TAP_DRAG_MS`). */
+const TRACK_GAIN_SLOW = 0.6;
+const TAP_DRAG_MS = 200;
 
-/** Steers the game's cursor to UI point `target` with the touch controls'
- * stick (#856), pushed less as the cursor nears it, then lets it go. */
-export async function stickTo(target) {
-  await cursorControls();
-  const origin = [100, view().clientHeight - 100];
-  const id = nextTouch();
-  touchCanvas("pointerdown", id, origin);
-  let sent = null;
+/** The finger held down by `cursorButton("click", true)`, dragging. */
+let dragFinger = null;
+
+/** Where a trackpad finger lands: the canvas's centre, away from its buttons. */
+const trackpadSpot = (tc) => rectCentre(tc.trackpad_area);
+
+/** Slides the game's cursor to UI point `target` with one finger of trackpad
+ * emulation (#1359), in steps smaller as the cursor nears it, then lifts it;
+ * during a drag (`cursorButton("click", true)`) the dragging finger slides. */
+export async function slideTo(target) {
+  const tc = await cursorControls();
+  const near = async () => {
+    const { ui } = await volya.call("input_state");
+    return [target[0] - ui[0], target[1] - ui[1]];
+  };
+  // Already there: no touch, which would be a tap.
+  if (Math.hypot(...(await near())) < 2) return;
+  const own = !dragFinger;
+  const finger = dragFinger ?? { id: nextTouch(), at: trackpadSpot(tc) };
+  if (own) touchCanvas("pointerdown", finger.id, finger.at);
+  // UI units per CSS pixel of the finger at the slow gain.
+  const perPx = (TRACK_GAIN_SLOW * 768) / tc.trackpad_area[3];
   try {
     const started = performance.now();
     while (performance.now() - started < 20000) {
-      const { ui } = await volya.call("input_state");
-      const [dx, dy] = [target[0] - ui[0], target[1] - ui[1]];
+      const [dx, dy] = await near();
       const d = Math.hypot(dx, dy);
       if (d < 2) return;
-      // About 370, 140 and 40 UI units a second (the gamepad's speed),
-      // slower over clickable elements.
-      const push = d > 80 ? 0.8 : d > 20 ? 0.45 : 0.3;
-      const value = [(dx / d) * push, (dy / d) * push];
-      if (!sent || Math.hypot(value[0] - sent[0], value[1] - sent[1]) > 0.02) {
-        sent = value;
-        touchCanvas("pointermove", id, [origin[0] + value[0] * STICK_RADIUS, origin[1] + value[1] * STICK_RADIUS]);
-      }
+      // At most 12 px a step: about the slow gain's speeds.
+      const k = Math.min(1, (12 * perPx) / d);
+      finger.at = [finger.at[0] + (dx / perPx) * k, finger.at[1] + (dy / perPx) * k];
+      touchCanvas("pointermove", finger.id, finger.at);
       await sleep(25);
     }
     const { ui } = await volya.call("input_state");
-    throw new Error(`the stick took the cursor to ${ui}, not ${target}`);
+    throw new Error(`the slide took the cursor to ${ui}, not ${target}`);
   } finally {
-    touchCanvas("pointerup", id, origin);
+    if (own) touchCanvas("pointerup", finger.id, finger.at);
   }
 }
 
-/** Presses (`pressed`) or releases a cursor button of the touch controls:
- * "click", "right_click" (or "right-click") or "menu". */
+/** Presses (`pressed`) or releases a mouse button by trackpad emulation, or
+ * the Menu button: "click" pressed taps, then touches again and holds (a
+ * drag, slid by `slideTo`), released lifts; "right_click" (or
+ * "right-click") pressed is a two-finger tap; "menu" is its button. */
 export async function cursorButton(name, pressed) {
   const tc = await cursorControls();
   const key = name.replaceAll("-", "_");
-  const b = tc.buttons.find((btn) => btn.name === key);
-  assert(b, `no cursor button ${key}`);
-  touchCanvas(pressed ? "pointerdown" : "pointerup", 90, rectCentre(b.rect));
+  if (key === "menu") {
+    const b = tc.buttons.find((btn) => btn.name === key);
+    assert(b, "no Menu button");
+    touchCanvas(pressed ? "pointerdown" : "pointerup", 90, rectCentre(b.rect));
+    return;
+  }
+  const spot = trackpadSpot(tc);
+  if (key === "right_click") {
+    if (!pressed) return;
+    const [a, b] = [nextTouch(), nextTouch()];
+    const other = [spot[0] + 60, spot[1]];
+    touchCanvas("pointerdown", a, spot);
+    touchCanvas("pointerdown", b, other);
+    touchCanvas("pointerup", a, spot);
+    touchCanvas("pointerup", b, other);
+    await sleep(TAP_DRAG_MS + 50);
+    return;
+  }
+  assertEqual(key, "click", "a cursor button");
+  if (pressed) {
+    assert(!dragFinger, "the left button held already");
+    // Past the double-click time of an earlier click.
+    await sleep(300);
+    const tap = nextTouch();
+    touchCanvas("pointerdown", tap, spot);
+    touchCanvas("pointerup", tap, spot);
+    dragFinger = { id: nextTouch(), at: spot };
+    touchCanvas("pointerdown", dragFinger.id, dragFinger.at);
+  } else if (dragFinger) {
+    touchCanvas("pointerup", dragFinger.id, dragFinger.at);
+    dragFinger = null;
+  }
 }
 
-/** A tap on the touch controls' Click (or `name`), past the double-click
- * time of an earlier one: a click at the cursor. */
+/** Two fingers of trackpad emulation sliding `dy` CSS pixels vertically
+ * (+ down) and lifted: the wheel (#1359), a step per 40 px, naturally
+ * (fingers down are wheel up). */
+export async function twoFingerSlide(dy) {
+  const tc = await cursorControls();
+  const [x, y] = trackpadSpot(tc);
+  const fingers = [
+    [nextTouch(), x],
+    [nextTouch(), x + 60],
+  ];
+  for (const [id, fx] of fingers) touchCanvas("pointerdown", id, [fx, y]);
+  for (let i = 1; i <= 5; i++) {
+    for (const [id, fx] of fingers) touchCanvas("pointermove", id, [fx, y + (dy * i) / 5]);
+    await sleep(20);
+  }
+  for (const [id, fx] of fingers) touchCanvas("pointerup", id, [fx, y + dy]);
+}
+
+/** A tap of trackpad emulation (one finger "click", two "right-click") or on
+ * Menu ("menu"), past the double-click time of an earlier click, waiting
+ * out the tap's wait for a drag: a click at the cursor. */
 export async function tapClick(name = "click") {
   await sleep(300);
+  const key = name.replaceAll("-", "_");
+  if (key === "click") {
+    const tc = await cursorControls();
+    const id = nextTouch();
+    touchCanvas("pointerdown", id, trackpadSpot(tc));
+    touchCanvas("pointerup", id, trackpadSpot(tc));
+    await sleep(TAP_DRAG_MS + 50);
+    return;
+  }
   await cursorButton(name, true);
   await cursorButton(name, false);
 }

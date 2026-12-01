@@ -2949,7 +2949,7 @@ impl App {
     /// Whether the frame shows the game's mouse cursor: the title menu and
     /// its screens, before a game and during one, the inventory screen and
     /// the PDA window (their scenes draw it). Platforms' touch controls
-    /// drive the cursor then (the user's design, #856).
+    /// drive the cursor then (the user's design, #856, #1359).
     pub fn cursor_shown(&self) -> bool {
         matches!(
             &self.phase,
@@ -3356,7 +3356,7 @@ mod tests {
         );
         let scene = app.scene(&tree, Resolution::new(1024, 768)).unwrap();
         assert!(scene.first("background").is_some());
-        // The menu draws its cursor: touch's stick drives it (#856).
+        // The menu draws its cursor: trackpad emulation drives it (#1359).
         assert!(app.cursor_shown() && scene.first("cursor").is_some());
         app.take_log_file();
         press(&mut input, Key::Q);
@@ -4267,7 +4267,7 @@ mod tests {
         // inventory-screen.md 1.3: the cursor shows, the page's touch
         // controls and pointer lock go (our design), the game runs on.
         assert!(app.level_controls().is_none());
-        // Touch's stick drives its cursor (#856).
+        // Trackpad emulation drives its cursor (#1359).
         assert!(app.cursor_shown());
         // Keys still reach the character: the page forwards Control.
         assert!(app.character_takes_keys());

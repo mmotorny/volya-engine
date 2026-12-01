@@ -886,7 +886,7 @@ mod runtime {
     }
 
     /// Whether the game shows its mouse cursor: the page's touch drives the
-    /// cursor then (the on-screen stick, #856).
+    /// cursor then (trackpad emulation, #1359).
     #[wasm_bindgen]
     pub fn cursor_shown() -> bool {
         engine::cursor_shown()

@@ -1109,10 +1109,10 @@ mod tests {
     }
 
     #[test]
-    fn the_on_screen_stick_selects_by_moving_the_cursor_and_click_clicks_at_it() {
+    fn a_trackpad_slide_selects_by_moving_the_cursor_and_a_tap_clicks_at_it() {
         let mut r = Run::open(0);
         r.frame(1000);
-        // The standard touch controls (#856), as the app has them: the
+        // Trackpad emulation (#1359), as the app has it: the
         // gamepad cursor's frame before the menu's.
         r.input.set_pad_cursor(true);
         let frame = |r: &mut Run, now: u64| {
@@ -1132,23 +1132,23 @@ mod tests {
         click(&mut r, 1000);
         let s = r.state(1000);
         assert_eq!((s.selected, s.activations.len()), (0, 0));
-        // The stick steers the cursor onto item 4, which selects it.
+        // A slide moves the cursor onto item 4, which selects it.
         let target = [782.0, 419.0 + 120.0 + 15.0];
         let mut now = 1000;
         for _ in 0..200 {
             let [x, y] = r.input.cursor_ui();
             let (dx, dy) = (target[0] - x, target[1] - y);
             let d = dx.hypot(dy);
-            if d < 3.0 {
+            if d < 0.5 {
                 break;
             }
-            r.input.handle(Event::CursorStick {
-                value: [dx / d * 0.6, dy / d * 0.6],
+            let k = (30.0 / d).min(1.0);
+            r.input.handle(Event::CursorMotion {
+                delta: [dx * k, dy * k],
             });
             now += 16;
             frame(&mut r, now);
         }
-        r.input.handle(Event::CursorStick { value: [0.0, 0.0] });
         frame(&mut r, now + 500);
         let s = r.state(now + 500);
         assert_eq!((s.selected, s.activations.len()), (4, 0));

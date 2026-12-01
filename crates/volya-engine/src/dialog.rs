@@ -6,7 +6,7 @@
 //! input events, the push button, and the message box.
 //!
 //! **Input.** These screens are mouse screens (section 3.1). Touch reaches
-//! them through the touch controls' stick and cursor buttons (#856,
+//! them through trackpad emulation (#1359,
 //! [`crate::core::input`]), a gamepad as a mouse (#835,
 //! [`Input::set_pad_cursor`]): its left stick moves the cursor, south
 //! (A / cross) is the left button; east (B / circle) and Menu are the key

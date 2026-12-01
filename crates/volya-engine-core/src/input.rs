@@ -11,14 +11,15 @@
 //! the original game's (it has no touch or gamepad support), chosen to give
 //! every input path the same reach:
 //!
-//! - **The on-screen stick and cursor buttons** wherever the game shows
-//!   its cursor (the user's design, #856): the page's stick
-//!   ([`Event::CursorStick`]) moves the cursor as a gamepad's left stick
-//!   does, through [`Input::pad_cursor_frame`]; its Click and Right-click
-//!   buttons are the gamepad's south and west there, the mouse buttons at
-//!   the cursor, and Back is its east ([`Event::CursorButton`]). Two
-//!   fingers on the picture are wheel steps. A touch never clicks where it
-//!   lands there.
+//! - **Trackpad emulation** wherever the game shows its cursor (the user's
+//!   design, #1359): the touch screen is a Mac trackpad's surface. One
+//!   finger sliding moves the cursor relatively, with acceleration
+//!   ([`Event::CursorMotion`]); a one-finger tap is the left button, a
+//!   two-finger tap the right one, tap then touch again and slide drags
+//!   with the left button held ([`Event::CursorButton`], acting as the
+//!   gamepad's south and west there); two fingers sliding vertically are
+//!   wheel steps ([`Event::Wheel`]). The Menu button is Back, the gamepad's
+//!   east. A touch never clicks where it lands there.
 //! - **Touch** elsewhere (a primary touch pointer, [`Event::Touch`]): the
 //!   contact point moves the cursor there, then presses the left mouse
 //!   button; lifting releases it. Screens that react to keys only (the logo
@@ -683,8 +684,9 @@ impl TouchButton {
     }
 }
 
-/// The on-screen buttons wherever the game shows its cursor (the user's
-/// design, #856): those of a gamepad driving the cursor
+/// Touch's buttons wherever the game shows its cursor (the user's design,
+/// #856, #1359: trackpad taps and the Menu button): those of a gamepad
+/// driving the cursor
 /// ([`GamepadButton::cursor_control`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum CursorButton {
@@ -745,15 +747,16 @@ pub enum Event {
         pressed: bool,
         time: f64,
     },
-    /// The on-screen stick while the game shows its cursor (#856): its
-    /// reach in stick radii (+x right, +y down; zero when let go), at most
-    /// 1 long. It moves the cursor as a gamepad's left stick does
-    /// ([`Input::pad_cursor_frame`]).
-    CursorStick {
-        value: [f32; 2],
+    /// Relative cursor motion from trackpad emulation while the game shows
+    /// its cursor (#1359), in UI units, acceleration applied: moves the
+    /// cursor as a mouse's motion does, while the gamepad's cursor mode is on
+    /// ([`Input::set_pad_cursor`]).
+    CursorMotion {
+        delta: [f32; 2],
     },
-    /// An on-screen cursor button pressed or released while the game shows
-    /// its cursor (#856), as the gamepad's ([`CursorButton`]).
+    /// A trackpad emulation tap or the Menu button pressed or released while
+    /// the game shows its cursor (#856, #1359), as the gamepad's
+    /// ([`CursorButton`]).
     CursorButton {
         button: CursorButton,
         pressed: bool,
@@ -970,8 +973,6 @@ pub struct Input {
     pointer_unlocked: bool,
     /// The gamepad drives the game's cursor ([`Input::set_pad_cursor`]).
     pad_cursor: bool,
-    /// The on-screen stick's reach for the cursor ([`Event::CursorStick`]).
-    cursor_stick: [f32; 2],
     /// The on-screen Back button holds the gamepad's east.
     cursor_back: bool,
     /// The platform time of the latest [`Input::pad_cursor_frame`], ms: a
@@ -1019,7 +1020,6 @@ impl Default for Input {
             sticks_released: [false; 2],
             pointer_unlocked: false,
             pad_cursor: false,
-            cursor_stick: [0.0; 2],
             cursor_back: false,
             pad_clock: None,
             nudges: Default::default(),
@@ -1274,7 +1274,6 @@ impl Input {
             self.pad_changes.push((button, false));
         }
         self.touch_stick = [0.0; 2];
-        self.cursor_stick = [0.0; 2];
         self.cursor_back = false;
         self.sticks_released = [true; 2];
     }
@@ -1338,10 +1337,14 @@ impl Input {
                 }
                 self.mouse_button(Source::Mouse, button, pressed, time);
             }
-            Event::CursorStick { value } => {
-                let [x, y] = value.map(|v| if v.is_finite() { v } else { 0.0 });
-                let d = x.hypot(y);
-                self.cursor_stick = if d > 1.0 { [x / d, y / d] } else { [x, y] };
+            Event::CursorMotion { delta: [dx, dy] } => {
+                if self.pad_cursor && dx.is_finite() && dy.is_finite() {
+                    let [x, y] = self.cursor_ui();
+                    self.set_cursor([
+                        clamp_unit((x + dx) * 2.0 / UI_WIDTH - 1.0),
+                        clamp_unit((y + dy) * 2.0 / UI_HEIGHT - 1.0),
+                    ]);
+                }
             }
             Event::CursorButton {
                 button: CursorButton::Back,
@@ -1498,9 +1501,8 @@ impl Input {
     }
 
     /// The gamepad cursor's frame at platform time `time_ms`, before the
-    /// screens read the frame (our design, #835): the left stick, or the
-    /// on-screen stick where it is pushed further ([`Event::CursorStick`],
-    /// #856), moves the cursor by [`pad_cursor_motion`], slowed over any of `targets` (the
+    /// screens read the frame (our design, #835): the left stick moves the
+    /// cursor by [`pad_cursor_motion`], slowed over any of `targets` (the
     /// clickable elements, UI rectangles x, y, width, height); each d-pad
     /// press nudges it [`PAD_NUDGE`] units, repeating while held; the
     /// shoulders are the wheel (left up, right down), repeating while
@@ -1522,19 +1524,7 @@ impl Input {
             return;
         }
         let [mut x, mut y] = self.cursor_ui();
-        let pad = [self.axis(GamepadAxis::LeftX), self.axis(GamepadAxis::LeftY)];
-        let length = |[x, y]: [f32; 2]| {
-            if x.is_finite() && y.is_finite() {
-                x.hypot(y)
-            } else {
-                0.0
-            }
-        };
-        let stick = if length(self.cursor_stick) > length(pad) {
-            self.cursor_stick
-        } else {
-            pad
-        };
+        let stick = [self.axis(GamepadAxis::LeftX), self.axis(GamepadAxis::LeftY)];
         let [dx, dy] = pad_cursor_motion(stick, dt, over_target([x, y], targets));
         x += dx;
         y += dy;
@@ -1952,34 +1942,32 @@ mod tests {
     }
 
     #[test]
-    fn the_on_screen_stick_and_buttons_drive_the_cursor_as_a_gamepad_does() {
+    fn trackpad_motion_and_taps_drive_the_cursor_as_a_mouse_and_gamepad_do() {
         let mut input = Input::new();
         input.set_screen(SCREEN);
         input.set_pad_cursor(true);
         input.pad_cursor_frame(0.0, &[], true);
         let start = input.cursor_ui();
-        // Past its rim it reaches no further than a gamepad's full tilt.
-        input.handle(Event::CursorStick { value: [3.0, 0.0] });
-        input.pad_cursor_frame(100.0, &[], true);
-        let moved = input.cursor_ui()[0] - start[0];
-        assert!((moved - PAD_CURSOR_MAX_SPEED * 0.1).abs() < 0.5, "{moved}");
-        // The same curve and friction as the gamepad's left stick.
-        let target = [0.0, 0.0, UI_WIDTH, UI_HEIGHT];
-        input.handle(Event::CursorStick { value: [0.0, 0.6] });
-        let before = input.cursor_ui();
-        input.pad_cursor_frame(200.0, &[target], true);
-        let [_, dy] = pad_cursor_motion([0.0, 0.6], 0.1, true);
-        assert!((input.cursor_ui()[1] - before[1] - dy).abs() < 0.01);
-        // Within the dead zone, or let go, nothing.
-        input.handle(Event::CursorStick { value: [0.1, 0.1] });
-        let at = input.cursor_ui();
-        input.pad_cursor_frame(300.0, &[], true);
-        assert_eq!(input.cursor_ui(), at);
-        input.handle(Event::CursorStick {
-            value: [f32::NAN, 0.0],
+        // Motion moves the cursor by its UI units, clamped to the screen.
+        input.handle(Event::CursorMotion {
+            delta: [30.0, -20.0],
         });
+        assert_eq!(input.cursor_ui(), [start[0] + 30.0, start[1] - 20.0]);
+        assert!(matches!(input.actions(), [Action::Cursor { .. }]));
+        input.handle(Event::CursorMotion {
+            delta: [5000.0, 0.0],
+        });
+        assert_eq!(input.cursor_ui()[0], UI_WIDTH);
+        input.handle(Event::CursorMotion {
+            delta: [-5000.0, f32::NAN],
+        });
+        assert_eq!(input.cursor_ui()[0], UI_WIDTH);
+        input.handle(Event::CursorMotion {
+            delta: [-512.0, 20.0],
+        });
+        let at = input.cursor_ui();
+        assert_eq!(at, start);
         input.pad_cursor_frame(400.0, &[], true);
-        assert_eq!(input.cursor_ui(), at);
         input.end_frame();
         // Click is the left button at the cursor, a second press within the
         // double-click time a double click, timed by the frames.
@@ -2012,8 +2000,7 @@ mod tests {
             ]
         );
         // Held, it drags: the cursor moves with the button down.
-        input.handle(Event::CursorStick { value: [1.0, 0.0] });
-        input.pad_cursor_frame(1000.0, &[], true);
+        input.handle(Event::CursorMotion { delta: [10.0, 0.0] });
         assert!(input.is_held(left) && input.cursor_ui()[0] > at[0]);
         click(&mut input, false);
         assert!(!input.is_held(left));
@@ -2047,7 +2034,7 @@ mod tests {
             [press(escape), Action::Release { control: escape }]
         );
         input.end_frame();
-        // Off (the on-screen keyboard takes the gamepad), the stick and the
+        // Off (the on-screen keyboard takes the gamepad), motion and the
         // buttons do nothing; a release still releases.
         click(&mut input, true);
         input.set_pad_cursor(false);
@@ -2055,9 +2042,8 @@ mod tests {
         assert!(input.held().is_empty());
         click(&mut input, true);
         assert!(input.held().is_empty());
-        input.handle(Event::CursorStick { value: [1.0, 0.0] });
         let at = input.cursor_ui();
-        input.pad_cursor_frame(1100.0, &[], true);
+        input.handle(Event::CursorMotion { delta: [10.0, 0.0] });
         assert_eq!(input.cursor_ui(), at);
     }
 

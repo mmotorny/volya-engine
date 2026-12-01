@@ -591,12 +591,14 @@ mod tests {
             self.key(Key::Enter)
         }
 
-        /// The standard touch controls (#856): the on-screen stick bringing
-        /// the cursor to UI point `at`, then a tap on Click.
+        /// Trackpad emulation (#1359): a slide bringing the cursor to UI
+        /// point `at`, then a tap.
         fn tap(&mut self, at: [f32; 2]) -> MenuFrame {
-            self.steer(at, |input, value| {
-                input.handle(Event::CursorStick { value })
+            let [x, y] = self.input.cursor_ui();
+            self.input.handle(Event::CursorMotion {
+                delta: [at[0] - x, at[1] - y],
             });
+            self.frame();
             for pressed in [true, false] {
                 self.input.handle(Event::CursorButton {
                     button: CursorButton::Click,

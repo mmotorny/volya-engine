@@ -8,12 +8,12 @@
 //
 // An unseen text input lies where the field is while the save screen shows
 // it (the engine reports where: `text_field()`), on touch devices only. Touch
-// drives the cursor there with the touch controls' stick and Click (#856), so
+// drives the cursor there with trackpad emulation (#1359), so
 // the field is clicked with the cursor like everything else, and the input
 // never takes taps itself. A device's keyboard rises only for an input
 // focused within a user gesture (iOS; that a pointerup handler counts is
 // believed, not measured): so the engine reports whether the cursor is over
-// the field, and when Click is lifted with the cursor over it, input.js
+// the field, and when a tap is lifted with the cursor over it, input.js
 // calls `click()` in that very event handler, which focuses the input while
 // the click awaits the next animation frame (`pendingFocus`); right after that frame runs on `Window`, `afterFrame(focused)` blurs the
 // input at once if the engine did not focus its field. What is typed into the
@@ -32,7 +32,7 @@ const EDITING = { Backspace: "backspace", Delete: "delete", Enter: "enter", Arro
  * The text entry; `send(message)` posts one input message to the engine.
  * `update({ rect, focused, over })` follows the engine's field: canvas CSS
  * pixels, or `rect: null` when it doesn't show; `over` while the cursor is
- * over it. `click()` runs in the handler of Click's lift at the cursor.
+ * over it. `click()` runs in the handler of a tap's lift at the cursor.
  */
 export function createTextEntry(send) {
   // Laid out as the canvas is (turned on upright phones, style.css), so the
