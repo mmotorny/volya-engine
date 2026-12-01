@@ -20,7 +20,7 @@ Builds on (not repeated):
   updated), P7 (drawing, including which effects are drawn in a frame);
 - `docs/formats/chunks.md` (sections 4 and 5: sequential iteration, compressed chunks);
 - `docs/behavior/autosave-timing.md` (section 1: the world clock; section 2.3: the engine's scheduler, its due
-  rule and its per-frame budget);
+  rule, its pass and its time budget);
 - `docs/behavior/object-visual-and-transform.md` (matrix convention: row vectors, a point **p** placed as
   [**p** 1] · *M*; row 3 the translation, section 4).
 
@@ -136,8 +136,9 @@ three per update, the rest of a longer time dropped).
 Each instance is a task of the engine's scheduler (autosave-timing.md section 2.3), registered when it is made
 (section 2), in the scheduler's prioritised queue (not the queue of tasks run every frame) [B6]:
 
-- It is first due at the clock at which its registration takes effect, and runs at the scheduler's first pass in a
-  frame whose clock is past that time [B6].
+- It is first due at the clock at which its registration takes effect, and runs at a pass of the scheduler in a
+  frame whose clock is past that time [B6]: the first such pass, unless that pass stops on its time budget before
+  taking the instance (autosave-timing.md 2.3.2, 2.3.3).
 - Each run: the scheduler computes the next period from a **scale** *s* taken just before, runs the update of 5.1
   (the scheduler's own elapsed time is not used), and sets the next due time to the clock of the pass plus the
   period [B6]. The task is never dropped by the scheduler [B6].
@@ -151,9 +152,10 @@ Each instance is a task of the engine's scheduler (autosave-timing.md section 2.
 The period is thus 30 ms at the camera and grows by 2.475 ms per metre to 525 ms at 200 m and beyond (test
 vectors in section 8). Combined with P2 8.2, an effect that is not drawn and is updated only by the schedule runs
 in real time while the period is at most 99 ms (30.3 steps per second), and slower beyond: 3 steps per period, e.g.
-19.6 steps per second at 153 ms and 5.71 at 525 ms; the rest of the clock time is dropped [D9]. Which frames run
-the scheduler while the loading image of level-loading.md 2.3 is shown, and the scheduler's per-frame budget
-(autosave-timing.md 2.3), are **unestablished**.
+19.6 steps per second at 153 ms and 5.71 at 525 ms; the rest of the clock time is dropped [D9]. A pass that stops
+on its budget leaves the instance due until a later pass (autosave-timing.md 2.3.2), so its update then comes later
+and covers more clock time. Which frames run the scheduler while the loading image of level-loading.md 2.3 is shown is
+**unestablished**.
 
 ### 5.3 Drawing
 
@@ -236,8 +238,7 @@ Test vectors [D9]:
 
 - What a payload too short for the 64 transform bytes gives (1.2).
 - What follows the assertion for a name that is neither an effect nor a group (2).
-- Which frames run the scheduler while the post-load loading image is shown, and the scheduler's per-frame budget
-  (5.2).
+- Which frames run the scheduler while the post-load loading image is shown (5.2).
 - Whether a load that reloads the simulation in place keeps the instances (7).
 - Group behaviour itself (P6) and which frames draw an instance (P7) are outside this specification.
 

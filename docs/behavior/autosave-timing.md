@@ -32,8 +32,8 @@ Conventions:
 - **Single-player** means the game type that the console command `save` accepts ("for single-mode only"
   otherwise, `sav` 1.1); the same test is used wherever this document says single-player [P1].
 - Bracketed ids name the checks that back the statement next to them. They are in the dirty workspace's
-  `checks/autosave-timing/`: `bin.py` (static analysis of `bin\xrGame.dll`, `bin\XR_3DA.exe`,
-  `bin\xrCore.dll`), `data.py` (game data, after `extract.py`); `run.py` runs both.
+  `checks/autosave-timing/`: `bin.py` and `budget.py` (static analysis of `bin\xrGame.dll`, `bin\XR_3DA.exe`,
+  `bin\xrCore.dll`), `data.py` (game data, after `extract.py`); `run.py` runs them all.
 - "Static" marks behaviour read from the program without running it; **believed** marks an inference
   the program does not show directly; **unestablished** marks what this investigation could not
   establish.
@@ -87,12 +87,69 @@ The periodic save is driven by one **schedule** per client level. It holds the i
 
 ### 2.3 When the schedule is checked
 
-The schedule is a task of the engine's scheduler. Its update interval is configured as a minimum and a
-maximum of 5000 ms with a priority scale of 0.5, which the scheduler turns into a fixed period: after
-each check the next check is due 3000 ms of world clock later [S1, S2]. The first check is due at
-creation [K1b]. A due task runs at the scheduler's next pass in a frame whose clock value is past the due time;
-when the scheduler's time budget for a frame is used up, the remaining due tasks wait for a later frame
-[S3] (the budget itself is **unestablished** here).
+The schedule is a task of the engine's scheduler, in its prioritised queue. Its update interval is configured as a
+minimum and a maximum of 5000 ms with a priority scale of 0.5, which the scheduler turns into a fixed period: after
+each check the next check is due 3000 ms of world clock later [S1, S2]. The first check is due at creation [K1b]. A
+due task runs at a pass of the scheduler (2.3.2) in a frame whose clock value is past the due time: at the first such
+pass, unless that pass stops on its time budget before taking the task, and then at a later one [S3, S4, S7].
+
+#### 2.3.1 The scheduler's update
+
+The scheduler's update is made from one place only, the game's per-frame update, while a level is loaded, and not
+while the pause of section 4 is on [S12]. That it is made once per frame is believed; the exact condition on the level
+is **unestablished**. Each update does, in this order [S8]:
+
+1. It reads the system's high-resolution performance counter (Windows `QueryPerformanceCounter`; its frequency, in
+   ticks per second, is read once at program start with `QueryPerformanceFrequency`) [S10], and sets the
+   **deadline** to that reading plus ⌈*B*⌉ × frequency / 1000 ticks: *B* is the budget of 2.3.3 in milliseconds,
+   ⌈*B*⌉ is *B* rounded up to a whole number [S9], and the 64-bit product is divided by 1000 rounding down [S8].
+   The budget is thus real time, not the world clock.
+2. It applies the pending registrations and removals of tasks.
+3. It runs the queue of tasks run every frame, with no budget; the time this takes counts against the deadline.
+4. It makes the prioritised-queue pass (2.3.2).
+5. It adapts the budget (2.3.3).
+6. It applies the pending registrations and removals again.
+
+#### 2.3.2 The prioritised-queue pass
+
+*Now* is the world clock of the frame (section 1.1) [K1b]. The pass repeatedly takes the task with the earliest due
+time out of the queue, as long as the queue is not empty and that due time is less than *now* [S3, S4]. The order
+among tasks with equal due times is not specified here. For each task taken [S5, S6]:
+
+- If the task has no object, or its object answers no to the scheduler's readiness query (which objects answer no
+  is their own specifications'), the task is removed from the queue without running.
+- Otherwise the task runs and gets its next due time; it is held aside and returned to the queue only when the pass
+  ends, so a task runs at most once per pass.
+
+**Budget test** [S7]: the pass counts the tasks it takes, removed ones included. Right after running a task that is
+the 3rd, 6th, 9th, … task taken in this pass, it reads the performance counter, and if the reading is greater than the
+deadline, the pass stops. A removed task is never followed by the test. The test does not look at whether further
+tasks are due. So the pass does not always run every due task: once the deadline has passed it stops at the next
+test. Tasks still due when it stops stay in the queue with their due times, and are therefore taken before later-due
+tasks at the following passes.
+
+#### 2.3.3 The budget
+
+The budget *B* and a target *T* are two single-precision values kept by the engine for the whole run of the program;
+both are 10.0 at program start, and nothing else sets them: not a level change, a load or New Game [S11]. After each
+pass [S11]:
+
+1. if the pass stopped on the budget test, *T* ← *T* + 0.3;
+2. *T* ← *T* − 0.1;
+3. *T* is clamped to 3.0 … 66.0;
+4. *B* ← *T* × 0.1 + *B* × 0.9.
+
+Every operation rounds to single precision, with the constants 0.3, 0.1 and 0.9 as single-precision values
+(0x3E99999A, 0x3DCCCCCD, 0x3F666666). <!-- spec-lint: constant -->
+A paused frame makes no pass and leaves both unchanged [S12]. Each pass that stops on the budget thus raises *T* by
+0.2 and each other pass lowers it by 0.1, and *B* follows *T* slowly.
+
+Test vectors: the whole-millisecond budget ⌈*B*⌉ of a pass, after *n* earlier passes of the program [S13]:
+
+| *n* | 0 | 1 | 10 | 50 | 100 | 200 | 300 | 1000 |
+|---|---|---|---|---|---|---|---|---|
+| no pass stopped | 10 | 10 | 10 | 6 | 4 | 3 | 3 | 3 |
+| every pass stopped | 10 | 11 | 11 | 19 | 29 | 49 | 66 | 66 |
 
 ### 2.4 Each check
 
@@ -271,6 +328,9 @@ is valid, as in `screens` 9.2. The single-player game itself takes no key before
 - `[alife]`: `autosave_interval = 01:05:00` → 3 900 000 ms, `delay_autosave_interval = 00:00:30` →
   30 000 ms [D1].
 - Check period of the schedule: 3000 ms (configured minimum and maximum 5000 ms, priority scale 0.5) [S2].
+- The scheduler's budget: 10.0 ms at program start, adapted after each pass as in 2.3.3 within a target of 3.0 …
+  66.0 ms; tested after every third task taken by a pass, against the performance counter [S7, S8, S11]; test vectors
+  in 2.3.3 [S13].
 - The automatic-save message lasts 3.0 s of the world clock [A5].
 - Action identifiers of the key-action table: `pause` 0x28, `screenshot` 0x2E, `quit` 0x2F, `console`
   0x30, `quick_save` 0x4B, `quick_load` 0x4C [I5].
@@ -283,7 +343,8 @@ is valid, as in `screens` 9.2. The single-player game itself takes no key before
 - Whether anything in the shipped game turns on the fixed-step mode of the world clock (1.4).
 - What an `[alife]` time value with fewer than three fields gives (2.1).
 - Whether a load that reloads the simulation in place keeps the schedule and its last-save time (2.2).
-- The scheduler's per-frame time budget (2.3).
+- The exact condition on the level under which the scheduler's update is made, and that it is made once per frame
+  (2.3.1; believed).
 - Which candidates are removed when not every candidate is `wounded` (3). **Disputed in review:** established
   in section 3 (the `wounded` ones).
 - Whether a dead creature still performs enemy-choice updates (3).
@@ -297,14 +358,15 @@ is valid, as in `screens` 9.2. The single-player game itself takes no key before
 
 ## Provenance
 
-- Date: 2026-11-24.
+- Date: 2026-11-24; section 2.3 revised 2026-12-01 (the scheduler's pass and its budget).
 - Edition: S.T.A.L.K.E.R.: Shadow of Chernobyl, Russian edition (GOG); archives `gamedata.db0` …
   `gamedata.dbd`; binaries `bin\xrGame.dll`, `bin\XR_3DA.exe`, `bin\xrCore.dll`; all modules of `bin\`
   scanned for imports.
 - Data examined: `config\alife.ltx`, `config\system.ltx`, `config\creatures\actor.ltx`,
   `config\ui\ui_custom_msgs.xml`, every `scripts\*.script` (winning copies).
 - Analysis: static analysis (disassembly and decompilation with Ghidra, headless) of the periodic-save
-  schedule, the engine clock, pause and scheduler, the creatures' enemy choice as far as it changes the
+  schedule, the engine clock, pause and scheduler (including its prioritised-queue pass, its time budget and the
+  performance counter of the core library), the creatures' enemy choice as far as it changes the
   suppression counter, the level's input handling, the script functions `level.disable_input`,
   `level.enable_input` and `wounded`, and every place the pause is changed; reading of the scripts. The
   original was not run. Every bracketed claim is reproduced by the checks named in the conventions.
@@ -314,3 +376,7 @@ is valid, as in `screens` 9.2. The single-player game itself takes no key before
 - The player character's script binder replaces its script storage with an empty one when the player
   character is reinitialised, which discards any record of section 5.3; whether that happens before the
   spawn check of section 5.3 (and so whether "unless a record is present" can ever apply) is not stated.
+- Section 2.3.2 does not say how the periodic-save schedule answers the scheduler's readiness query: it always
+  answers yes, so the schedule is never removed from the queue.
+- Section 2.3.1, step 3 does not say that a task of the every-frame queue runs only when its object answers yes to
+  the readiness query; one that answers no is skipped for that frame and stays in the queue.
