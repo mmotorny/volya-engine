@@ -3,3 +3,6 @@ dist
 dist-next
 .cache
 .claude
+.gemini
+.agents
+.agent

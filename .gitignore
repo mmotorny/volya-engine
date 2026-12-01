@@ -4,6 +4,7 @@
 /.cache
 .DS_Store
 /.claude/worktrees/
+/.gemini/
 /user.bazelrc
 /bazel-*
 /rust-project.json

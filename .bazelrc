@@ -25,8 +25,9 @@ build --local_resources=browser=1
 test --build_tests_only
 
 # The machine's own settings, never committed: the main checkout's
-# user.bazelrc, which its worktrees (.claude/worktrees/<name>) share, then
-# this checkout's. Set the game data there (docs/testing.md, Game data):
+# user.bazelrc, which its harnesses' worktrees (`.<harness>/worktrees/<name>`)
+# share, then this checkout's (a worktree elsewhere sets its own). Set the
+# game data there (docs/testing.md, Game data):
 #   common --repo_env=VOLYA_GOG_INSTALLER=<dir>
 try-import %workspace%/../../../user.bazelrc
 try-import %workspace%/user.bazelrc

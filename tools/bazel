@@ -3,14 +3,18 @@
 # SPDX-License-Identifier: BSD-3-Clause
 
 # Bazelisk's wrapper (AGENTS.md: the one shell script): runs Bazel
-# ($BAZEL_REAL) with the GOG installer's identity, so replacing the installer
-# re-keys the game data (docs/architecture/build.md, Game data). The
-# installer is VOLYA_GOG_INSTALLER, from the environment or user.bazelrc
-# (the main checkout's, then this checkout's); without one, no flags.
+# ($BAZEL_REAL, set by Bazelisk) with the GOG installer's identity, so
+# replacing the installer re-keys the game data (docs/architecture/build.md,
+# Game data). The installer is VOLYA_GOG_INSTALLER, from the environment or
+# the user.bazelrc files .bazelrc imports, the last one setting it winning;
+# without one, no flags.
 
 set -eu
 
+: "${BAZEL_REAL:?is set by Bazelisk: run bazel, not tools/bazel}"
+
 root=$(cd "$(dirname "$0")/.." && pwd)
+
 dir=${VOLYA_GOG_INSTALLER:-}
 if [ -z "$dir" ]; then
   prefix='common --repo_env=VOLYA_GOG_INSTALLER='
