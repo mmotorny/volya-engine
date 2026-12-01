@@ -7,13 +7,20 @@ module(name = "volya_engine")
 
 # First, so its C toolchain (Xcode's clang) is the one registered.
 bazel_dep(name = "apple_support", version = "2.12.0")
+# Its coverage features override rules_cc's (our patch, until
+# https://github.com/bazelbuild/apple_support/issues/697 is fixed).
+single_version_override(
+    module_name = "apple_support",
+    patch_strip = 1,
+    patches = ["//third_party/apple_support:coverage-feature-overrides.patch"],
+)
 # run_binary with directory outputs, copy_to_directory, platform transitions
 # (the Windows runners' actions, the web sites).
 bazel_dep(name = "bazel_lib", version = "3.8.0")
 bazel_dep(name = "bazel_skylib", version = "1.9.2")
 bazel_dep(name = "platforms", version = "1.1.0")
 # Native C tests (tools/wincapture:detheap_test).
-bazel_dep(name = "rules_cc", version = "0.2.28")
+bazel_dep(name = "rules_cc", version = "0.2.29")
 bazel_dep(name = "rules_rust", version = "0.75.0")
 
 rust = use_extension("@rules_rust//rust:extensions.bzl", "rust")
@@ -299,9 +306,9 @@ filegroup(
     visibility = ["//visibility:public"],
 )
 """,
-    sha256 = "d2d3bf3fb97a90b22e908a306d7362631ef1bab229d988fe6669595dc29cd9ed",
-    strip_prefix = "SDL3-3.4.20",
-    url = "https://github.com/libsdl-org/SDL/releases/download/release-3.4.20/SDL3-devel-3.4.20-mingw.tar.gz",
+    sha256 = "ae41d22d9ce52214e9d691415caaa1205d9e3eedd0a903a87b0202dba73975c0",
+    strip_prefix = "SDL3-3.4.22",
+    url = "https://github.com/libsdl-org/SDL/releases/download/release-3.4.22/SDL3-devel-3.4.22-mingw.tar.gz",
 )
 
 # Tools installed on the machine, with their versions (build/local_tools.bzl).
