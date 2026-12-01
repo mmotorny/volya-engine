@@ -916,9 +916,6 @@ dependencies = [
 [[package]]
 name = "volya-engine-common"
 version = "0.1.0"
-dependencies = [
- "volya-engine-devserver",
-]
 
 [[package]]
 name = "volya-engine-core"
@@ -939,8 +936,8 @@ dependencies = [
 name = "volya-engine-d3d9probes"
 version = "0.1.0"
 dependencies = [
- "sha2",
  "volya-engine-common",
+ "volya-engine-winrunner",
 ]
 
 [[package]]
@@ -1004,6 +1001,7 @@ name = "volya-engine-measure"
 version = "0.1.0"
 dependencies = [
  "volya-engine-common",
+ "volya-engine-suite",
 ]
 
 [[package]]
@@ -1020,6 +1018,7 @@ dependencies = [
  "volya-engine-common",
  "volya-engine-devserver",
  "volya-engine-site",
+ "volya-engine-suite",
 ]
 
 [[package]]
@@ -1057,6 +1056,7 @@ name = "volya-engine-sim"
 version = "0.1.0"
 dependencies = [
  "volya-engine-common",
+ "volya-engine-suite",
 ]
 
 [[package]]
@@ -1064,6 +1064,7 @@ name = "volya-engine-simrec"
 version = "0.1.0"
 dependencies = [
  "volya-engine-common",
+ "volya-engine-suite",
 ]
 
 [[package]]
@@ -1071,6 +1072,7 @@ name = "volya-engine-simshot"
 version = "0.1.0"
 dependencies = [
  "volya-engine-common",
+ "volya-engine-suite",
 ]
 
 [[package]]
@@ -1092,6 +1094,7 @@ name = "volya-engine-suite"
 version = "0.1.0"
 dependencies = [
  "volya-engine-common",
+ "volya-engine-devserver",
 ]
 
 [[package]]
@@ -1131,7 +1134,15 @@ name = "volya-engine-wincapture"
 version = "0.1.0"
 dependencies = [
  "volya-engine-common",
- "volya-engine-d3d9probes",
+ "volya-engine-winrunner",
+]
+
+[[package]]
+name = "volya-engine-winrunner"
+version = "0.1.0"
+dependencies = [
+ "sha2",
+ "volya-engine-common",
 ]
 
 [[package]]

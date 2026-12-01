@@ -23,7 +23,8 @@ use volya_engine_devserver::{BASE, Server};
 
 use volya_engine_site::copy_dir;
 
-use volya_engine_common::{Result, cmd, e2e, output, root, step};
+use volya_engine_common::{Result, cmd, output, root, step};
+use volya_engine_suite::{KeptProfile, chrome, listen, passed, run_id};
 
 const SUITE: &str = "parity";
 const TIMEOUT: Duration = Duration::from_secs(1500);
@@ -99,8 +100,8 @@ fn run(args: &[&str]) -> Result {
         })
         .map_err(|e| format!("dev server: {e}"))?;
     let server = Arc::new(server);
-    let profile = e2e::KeptProfile::take()?;
-    let (port, listeners) = e2e::listen(true)?;
+    let profile = KeptProfile::take()?;
+    let (port, listeners) = listen(true)?;
     for listener in listeners {
         let running = Arc::clone(&server);
         thread::spawn(move || running.run_shared(listener));
@@ -108,16 +109,16 @@ fn run(args: &[&str]) -> Result {
 
     let suite = |label: &str| -> Result<String> {
         step(&format!("Parity suite on the {label} build"));
-        let id = e2e::run_id("chrome", SUITE);
+        let id = run_id("chrome", SUITE);
         let url = format!("http://localhost:{port}{BASE}__test/run/{id}/{SUITE}.html");
-        let report = e2e::chrome(&url, &id, true, &reports, TIMEOUT)?;
+        let report = chrome(&url, &id, true, &reports, TIMEOUT)?;
         println!("{report}");
         Ok(report)
     };
     let io = |e: std::io::Error| format!("dev server: {e}");
     server.set_dumps(Some(&frames_first)).map_err(io)?;
     let before = suite(rev)?;
-    if !e2e::passed(&before) {
+    if !passed(&before) {
         return Err(format!("the parity suite failed on the build at {rev}"));
     }
     server.set_dumps(Some(&frames_second)).map_err(io)?;
@@ -125,7 +126,7 @@ fn run(args: &[&str]) -> Result {
     server.set_next(true);
     let after = suite("working tree's")?;
     profile.check_size()?;
-    if e2e::passed(&after) {
+    if passed(&after) {
         step(&format!("The working tree draws the views as {rev} does"));
         Ok(())
     } else {

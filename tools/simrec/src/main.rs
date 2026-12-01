@@ -21,10 +21,7 @@ fn main() -> ExitCode {
                 .parse::<f64>()
                 .map_err(|e| format!("seconds: {e}"))
                 .and_then(|s| {
-                    volya_engine_common::e2e::record_for(
-                        Path::new(path),
-                        Duration::from_secs_f64(s),
-                    )
+                    volya_engine_suite::record_for(Path::new(path), Duration::from_secs_f64(s))
                 }),
         ),
         _ => None,

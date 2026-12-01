@@ -1,7 +1,8 @@
 // SPDX-FileCopyrightText: 2026 Maksym Motorny
 // SPDX-License-Identifier: BSD-3-Clause
 
-//! The Direct3D 9 probes' actions (`run_binary` actions in tests/d3d9probes and tests/odeharness).
+//! The Windows runners' build actions (`run_binary` actions in
+//! `tests/d3d9probes`, `tests/odeharness` and `tools/wincapture`).
 //!
 //! - `build CLANG OUT SRC...`: `d3d9probes.exe` compiled with llvm-mingw's
 //!   `CLANG`, into `OUT`.
@@ -14,7 +15,7 @@
 use std::path::Path;
 use std::process::ExitCode;
 
-use volya_engine_d3d9probes as d3d9probes;
+use volya_engine_winrunner as winrunner;
 
 fn main() -> ExitCode {
     volya_engine_common::start();
@@ -22,14 +23,14 @@ fn main() -> ExitCode {
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
     let result = match args.as_slice() {
         ["build", clang, out, sources @ ..] if !sources.is_empty() => {
-            d3d9probes::build(Path::new(clang), Path::new(out), sources)
+            winrunner::build(Path::new(clang), Path::new(out), sources)
         }
         ["build-odeharness", clang, out, sources @ ..] if !sources.is_empty() => {
-            d3d9probes::build_odeharness(Path::new(clang), Path::new(out), sources)
+            winrunner::build_odeharness(Path::new(clang), Path::new(out), sources)
         }
-        ["zip", out, files @ ..] if !files.is_empty() => d3d9probes::zip(Path::new(out), files),
-        ["references", out, files @ ..] => d3d9probes::references(Path::new(out), files),
-        _ => Err("usage: d3d9probes-action build CLANG OUT SRC... \
+        ["zip", out, files @ ..] if !files.is_empty() => winrunner::zip(Path::new(out), files),
+        ["references", out, files @ ..] => winrunner::references(Path::new(out), files),
+        _ => Err("usage: winrunner-action build CLANG OUT SRC... \
                   | build-odeharness CLANG OUT SRC... | zip OUT FILE... [--under FOLDER FILE...]... \
                   | references OUT FILE..."
             .into()),
@@ -37,7 +38,7 @@ fn main() -> ExitCode {
     match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
-            eprintln!("d3d9probes-action: {error}");
+            eprintln!("winrunner-action: {error}");
             ExitCode::FAILURE
         }
     }

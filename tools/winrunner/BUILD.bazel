@@ -1,0 +1,34 @@
+# SPDX-FileCopyrightText: 2026 Maksym Motorny
+# SPDX-License-Identifier: BSD-3-Clause
+
+load("//build:rust.bzl", "volya_binary", "volya_library")
+
+package(default_visibility = ["//visibility:public"])
+
+exports_files(["Cargo.toml"])
+
+# Shared Windows runner helpers (docs/architecture/build.md): deterministic
+# llvm-mingw compilation, stored runner zips, hardware reference layout and
+# GitHub prerelease publishing.
+volya_library(
+    name = "volya-engine-winrunner",
+    deps = ["//tools/common:volya-engine-common"],
+)
+
+# The `run_binary` actions' tool of tests/d3d9probes, tests/odeharness and
+# tools/wincapture:runner.
+volya_binary(
+    name = "action",
+    srcs = ["src/bin/action.rs"],
+    deps = [
+        ":volya-engine-winrunner",
+        "//tools/common:volya-engine-common",
+    ],
+)
+
+# This package's files, for the checks that read the tree (//:all_files).
+filegroup(
+    name = "all_files",
+    srcs = glob(["**"]),
+    visibility = ["//:__pkg__"],
+)

@@ -12,6 +12,3 @@ publish = false
 
 [lints]
 workspace = true
-
-[dependencies]
-volya-engine-devserver = { path = "../devserver" }

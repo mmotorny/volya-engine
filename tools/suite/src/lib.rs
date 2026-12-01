@@ -8,17 +8,25 @@
 use std::net::TcpListener;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, Command, ExitCode, Stdio};
 use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use std::{env, fs};
 
+use volya_engine_common::machine::{self, SimulatorLock};
+use volya_engine_common::{Result, cmd, output, root, run as run_cmd, runfile, step};
 use volya_engine_devserver::{BASE, Server};
 
-use super::{Result, cmd, output, root, run as run_cmd, step};
-use crate::machine::SimulatorLock;
+/// A Simulator tool's `main`: handles the hidden [`REAPER`] subprocess that
+/// [`Simulator::take`] spawns, otherwise [`volya_engine_common::main`].
+pub fn main(usage: &str, task: impl FnOnce(&[&str]) -> Option<Result>) -> ExitCode {
+    volya_engine_common::main(usage, |args| match args {
+        [REAPER, holder, udid] => Some(reap(holder, udid)),
+        args => task(args),
+    })
+}
 
 const SUITES: &[&str] = &[
     "smoke",
@@ -118,13 +126,12 @@ pub fn suite(
         ));
     }
     let tests = env::var_os("VOLYA_TESTS").ok_or("VOLYA_TESTS is unset")?;
-    let references =
-        references.and_then(|path| references_root(&crate::runfile(Path::new(path)), suite));
+    let references = references.and_then(|path| references_root(&runfile(Path::new(path)), suite));
     run_on(
         target,
         suite,
-        &crate::runfile(Path::new(site)),
-        &crate::runfile(Path::new(next)),
+        &runfile(Path::new(site)),
+        &runfile(Path::new(next)),
         Path::new(&tests),
         references.as_deref(),
     )
@@ -163,7 +170,7 @@ pub fn run_on(
         .parent()
         .expect("a file's directory")
         .to_path_buf();
-    crate::machine::wait_memory()?;
+    machine::wait_memory()?;
     let simulator = if target == "iphone" {
         Some(Simulator::take()?)
     } else {
@@ -719,7 +726,7 @@ impl Recording {
 /// Runs `steps` (one per argument; see tools/simdriver) in the test
 /// simulator with real touches, through an XCUITest that drives Safari.
 pub fn sim(steps: &[&str]) -> Result {
-    crate::machine::wait_memory()?;
+    machine::wait_memory()?;
     let sim = Simulator::take()?;
     let udid = &sim.udid;
     let derived = root().join("target/simdriver");
@@ -833,11 +840,11 @@ pub const REAPER: &str = "simulator-reaper";
 /// unless another process holds the simulator by then.
 pub fn reap(holder: &str, udid: &str) -> Result {
     let holder: u32 = holder.parse().map_err(|e| format!("pid: {e}"))?;
-    while crate::machine::alive(holder) {
+    while machine::alive(holder) {
         thread::sleep(Duration::from_secs(2));
     }
-    match crate::machine::simulator_holder() {
-        Some(pid) if pid != holder && crate::machine::alive(pid) => {}
+    match machine::simulator_holder() {
+        Some(pid) if pid != holder && machine::alive(pid) => {}
         _ => quit_safari(udid),
     }
     Ok(())

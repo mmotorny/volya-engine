@@ -9,7 +9,7 @@
 
 use std::process::ExitCode;
 
-use volya_engine_common::{Result, e2e, root, step};
+use volya_engine_common::{Result, root, step};
 
 /// The measurements, each a page in `tests/browser/`.
 const MEASUREMENTS: &[&str] = &["audio-load"];
@@ -23,7 +23,7 @@ audio-load (12 minutes of a level's sounds) on chrome or iphone, on the test
 site.";
 
 fn main() -> ExitCode {
-    volya_engine_common::main(USAGE, |args| Some(run(args)))
+    volya_engine_suite::main(USAGE, |args| Some(run(args)))
 }
 
 /// The measurement and target `args` name: `MEASUREMENT --target TARGET`.
@@ -53,7 +53,7 @@ fn run(args: &[&str]) -> Result {
     step("The test site");
     let site = volya_engine_common::data("VOLYA_SITE")?;
     let next = volya_engine_common::data("VOLYA_SITE_NEXT")?;
-    e2e::run_on(
+    volya_engine_suite::run_on(
         target,
         measurement,
         &site,

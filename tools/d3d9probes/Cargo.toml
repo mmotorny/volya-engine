@@ -3,7 +3,7 @@
 
 [package]
 name = "volya-engine-d3d9probes"
-description = "Volya Engine: the Direct3D 9 probes' and the physics library comparison's Windows runners."
+description = "Volya Engine: publishes the Direct3D 9 probes' and the physics library comparison's Windows runners."
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -13,6 +13,14 @@ publish = false
 [lints]
 workspace = true
 
+[[bin]]
+name = "release"
+path = "src/bin/release.rs"
+
+[[bin]]
+name = "odeharness-release"
+path = "src/bin/odeharness-release.rs"
+
 [dependencies]
-sha2.workspace = true
 volya-engine-common = { path = "../common" }
+volya-engine-winrunner = { path = "../winrunner" }

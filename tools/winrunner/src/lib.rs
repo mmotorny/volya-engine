@@ -1,10 +1,10 @@
 // SPDX-FileCopyrightText: 2026 Maksym Motorny
 // SPDX-License-Identifier: BSD-3-Clause
 
-//! The Direct3D 9 probes (`tests/d3d9probes/`, docs/testing.md): built with
-//! llvm-mingw and packed into the Windows runner zip (Bazel's `run_binary`
-//! actions, through the `action` tool), and that zip
-//! published as a GitHub release (`bazel run //tools/d3d9probes:release`).
+//! Shared Windows runner helpers (docs/architecture/build.md): deterministic
+//! llvm-mingw C compilation (`build`, `build_odeharness`), stored runner zips
+//! (`zip`), hardware reference directories (`references`), and GitHub
+//! prerelease publishing (`publish`).
 
 use std::fs;
 use std::path::Path;
@@ -12,8 +12,8 @@ use std::process::{Command, Stdio};
 
 use volya_engine_common::{Result, cmd, output, run, step};
 
-/// The flags the probes were written against, statically linked, and no
-/// link timestamp, so the same sources give the same executable.
+/// The flags the Direct3D 9 probes were written against, statically linked, and
+/// no link timestamp, so the same sources give the same executable.
 const FLAGS: &[&str] = &[
     "-O2",
     "-static",
@@ -21,10 +21,6 @@ const FLAGS: &[&str] = &[
     "-Wextra",
     "-Wl,--no-insert-timestamp",
 ];
-
-/// The runner zip's Bazel target and the release tags' prefix.
-pub const RUNNER: &str = "//tests/d3d9probes:runner";
-const TAG_PREFIX: &str = "d3d9probes-";
 
 /// The physics library comparison's flags (`tests/odeharness/`): as the
 /// probes', with single-precision SSE arithmetic (so the scenarios' own
@@ -41,9 +37,6 @@ const ODEHARNESS_FLAGS: &[&str] = &[
     "-Wl,--no-insert-timestamp",
     "-Wl,--stack,16777216",
 ];
-
-/// The comparison's runner zip.
-pub const ODEHARNESS: &str = "//tests/odeharness:runner";
 
 fn copy(from: &Path, to: &Path) -> Result {
     fs::copy(from, to)
@@ -255,25 +248,6 @@ fn tag(prefix: &str, zip: &[u8]) -> String {
         .map(|b| format!("{b:02x}"))
         .collect();
     format!("{prefix}{hash}")
-}
-
-/// `d3d9probes-release`: publishes the runner zip `zip` (built by
-/// [`RUNNER`]) as [`publish`] does.
-pub fn release(zip: &Path) -> Result {
-    let notes = format!(
-        "The Direct3D 9 probes' Windows runner (tests/d3d9probes/, built by \
-         `{RUNNER}`). Steps: docs/testing.md, Direct3D 9 probes on real hardware."
-    );
-    publish(zip, TAG_PREFIX, "d3d9probes.zip", &notes)
-}
-
-/// `odeharness-release`: publishes the comparison's runner zip
-/// (built by [`ODEHARNESS`]) as [`publish`] does.
-pub fn release_odeharness(zip: &Path) -> Result {
-    let notes = "The physics library comparison's Windows runner (tests/odeharness/, \
-                 built by `//tests/odeharness:runner`). Steps: docs/testing.md, The \
-                 physics library against the shipped one.";
-    publish(zip, "odeharness-", "odeharness.zip", notes)
 }
 
 /// Publishes the zip `zip` as the asset `asset` of a prerelease tagged by

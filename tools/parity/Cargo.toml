@@ -21,3 +21,4 @@ path = "src/main.rs"
 volya-engine-common = { path = "../common" }
 volya-engine-devserver = { path = "../devserver" }
 volya-engine-site = { path = "../site" }
+volya-engine-suite = { path = "../suite" }

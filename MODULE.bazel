@@ -71,6 +71,7 @@ crate.from_cargo(
         "//tools/update:Cargo.toml",
         "//tools/wait-memory:Cargo.toml",
         "//tools/wincapture:Cargo.toml",
+        "//tools/winrunner:Cargo.toml",
     ],
     supported_platform_triples = [
         "aarch64-apple-darwin",

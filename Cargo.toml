@@ -26,6 +26,7 @@ members = [
     "tools/update",
     "tools/wait-memory",
     "tools/wincapture",
+    "tools/winrunner",
 ]
 
 [workspace.package]

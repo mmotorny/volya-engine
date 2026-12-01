@@ -226,7 +226,7 @@ run_binary(
 # `bazel run //tools/wincapture:release` publishes it), with
 # DynamoRIO's 32-bit drrun and runtime in dynamorio\, laid out as in its
 # release, and the licences of MojoAL and SDL 3 in mojoal\ and sdl3\
-# (`:action zip`, src/lib.rs of tools/d3d9probes).
+# (`//tools/winrunner:action zip`, tools/winrunner/src/lib.rs).
 _RUNNER = [
     "README.txt",
     ":counter",
@@ -263,9 +263,9 @@ run_binary(
             "$(execpaths %s)" % files,
         ]
     ],
-    mnemonic = "D3d9ProbesZip",
+    mnemonic = "WinrunnerZip",
     progress_message = "Packing the runner: %{label}",
-    tool = "//tools/d3d9probes:action",
+    tool = "//tools/winrunner:action",
 )
 
 # The capture's builds, its plan and its release (src/lib.rs).
@@ -278,7 +278,7 @@ volya_library(
     ],
     deps = [
         "//tools/common:volya-engine-common",
-        "//tools/d3d9probes:volya-engine-d3d9probes",
+        "//tools/winrunner:volya-engine-winrunner",
     ],
 )
 

@@ -94,9 +94,9 @@ run_binary(
         "$(execpath scenarios.c)",
         "$(execpath win32.c)",
     ],
-    mnemonic = "D3d9ProbesBuild",
+    mnemonic = "WinrunnerBuild",
     progress_message = "Building a Windows runner with llvm-mingw: %{label}",
-    tool = "//tools/d3d9probes:action",
+    tool = "//tools/winrunner:action",
     tools = [
         "@llvm_mingw//:bin/i686-w64-mingw32-clang",
         "@llvm_mingw//:files",
@@ -143,9 +143,9 @@ run_binary(
         "$(execpath :exe)",
         "$(execpath :ours)",
     ],
-    mnemonic = "D3d9ProbesZip",
+    mnemonic = "WinrunnerZip",
     progress_message = "Packing the runner: %{label}",
-    tool = "//tools/d3d9probes:action",
+    tool = "//tools/winrunner:action",
 )
 
 # This package's files, for the checks that read the tree (//:all_files).

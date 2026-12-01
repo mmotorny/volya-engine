@@ -1,29 +1,11 @@
 # SPDX-FileCopyrightText: 2026 Maksym Motorny
 # SPDX-License-Identifier: BSD-3-Clause
 
-load("//build:rust.bzl", "volya_binary", "volya_library")
+load("//build:rust.bzl", "volya_binary")
 
 package(default_visibility = ["//visibility:public"])
 
 exports_files(["Cargo.toml"])
-
-# The Direct3D 9 probes' and the physics library comparison's Windows
-# runners (tests/d3d9probes, tests/odeharness): built, zipped, published.
-volya_library(
-    name = "volya-engine-d3d9probes",
-    deps = ["//tools/common:volya-engine-common"],
-)
-
-# The probes' actions' tool (the `run_binary` targets of tests/d3d9probes,
-# tests/odeharness and tools/wincapture's runner).
-volya_binary(
-    name = "action",
-    srcs = ["src/bin/action.rs"],
-    deps = [
-        ":volya-engine-d3d9probes",
-        "//tools/common:volya-engine-common",
-    ],
-)
 
 # The runners' releases: their zips, built by `bazel run` before the tools
 # start.
@@ -33,8 +15,8 @@ volya_binary(
     data = ["//tests/d3d9probes:runner"],
     env = {"VOLYA_RUNNER": "$(rootpath //tests/d3d9probes:runner)"},
     deps = [
-        ":volya-engine-d3d9probes",
         "//tools/common:volya-engine-common",
+        "//tools/winrunner:volya-engine-winrunner",
     ],
 )
 
@@ -44,8 +26,8 @@ volya_binary(
     data = ["//tests/odeharness:runner"],
     env = {"VOLYA_RUNNER": "$(rootpath //tests/odeharness:runner)"},
     deps = [
-        ":volya-engine-d3d9probes",
         "//tools/common:volya-engine-common",
+        "//tools/winrunner:volya-engine-winrunner",
     ],
 )
 

@@ -15,11 +15,11 @@ suites in VOLYA_TESTS, comparing with REFERENCES: the folder holding
 <suite>/, or a file in it. Paths are runfiles paths.";
 
 fn main() -> ExitCode {
-    volya_engine_common::main(USAGE, |args| match args {
-        [target, suite, site, next] => Some(volya_engine_common::e2e::suite(
-            target, suite, site, next, None,
-        )),
-        [target, suite, site, next, references] => Some(volya_engine_common::e2e::suite(
+    volya_engine_suite::main(USAGE, |args| match args {
+        [target, suite, site, next] => {
+            Some(volya_engine_suite::suite(target, suite, site, next, None))
+        }
+        [target, suite, site, next, references] => Some(volya_engine_suite::suite(
             target,
             suite,
             site,

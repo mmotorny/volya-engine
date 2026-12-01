@@ -408,7 +408,7 @@ pub fn release(zip: &Path) -> Result {
          the frame clock's winmm.dll, volyacapture.exe and its plan. Steps: \
          docs/testing.md, The original on Windows."
     );
-    volya_engine_d3d9probes::publish(zip, TAG_PREFIX, "wincapture.zip", &notes)
+    volya_engine_winrunner::publish(zip, TAG_PREFIX, "wincapture.zip", &notes)
 }
 
 /// The views' configuration file the capture starts the game with: the

@@ -3,7 +3,7 @@
 
 [package]
 name = "volya-engine-suite"
-description = "Volya Engine's suite tool: runs one browser suite on one target."
+description = "Volya Engine's browser suites and simulator runner, and the suite tool."
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -15,7 +15,8 @@ workspace = true
 
 [[bin]]
 name = "suite"
-path = "src/main.rs"
+path = "src/bin/suite.rs"
 
 [dependencies]
 volya-engine-common = { path = "../common" }
+volya-engine-devserver = { path = "../devserver" }

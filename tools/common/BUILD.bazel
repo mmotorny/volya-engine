@@ -8,12 +8,8 @@ package(default_visibility = ["//visibility:public"])
 exports_files(["Cargo.toml"])
 
 # What the tools share (docs/architecture/build.md, Commands): commands, the
-# source tree and runfiles, the memory gate and the Simulator lock, and the
-# browser suites' runner.
-volya_library(
-    name = "volya-engine-common",
-    deps = ["//tools/devserver:volya-engine-devserver"],
-)
+# source tree and runfiles, and the memory gate and the Simulator lock.
+volya_library(name = "volya-engine-common")
 
 # This package's files, for the checks that read the tree (//:all_files).
 filegroup(

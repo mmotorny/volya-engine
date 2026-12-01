@@ -12,6 +12,7 @@ volya_binary(
     srcs = ["src/main.rs"],
     deps = [
         "//tools/common:volya-engine-common",
+        "//tools/suite:volya-engine-suite",
     ],
 )
 

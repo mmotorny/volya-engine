@@ -18,13 +18,14 @@ volya_binary(
         "//platforms/web:site_test",
     ],
     env = {
-        # Served to the page (tools/common/src/e2e.rs).
+        # Served to the page (tools/suite/src/lib.rs).
         "VOLYA_GOG_INSTALLER": GOG_INSTALLER,
         "VOLYA_SITE": "$(rootpath //platforms/web:site_test)",
         "VOLYA_SITE_NEXT": "$(rootpath //platforms/web:site_next)",
     },
     deps = [
         "//tools/common:volya-engine-common",
+        "//tools/suite:volya-engine-suite",
     ],
 )
 

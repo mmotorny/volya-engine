@@ -17,6 +17,7 @@ volya_binary(
         "//tools/common:volya-engine-common",
         "//tools/devserver:volya-engine-devserver",
         "//tools/site:volya-engine-site",
+        "//tools/suite:volya-engine-suite",
     ],
 )
 

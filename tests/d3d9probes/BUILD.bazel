@@ -10,7 +10,7 @@ _SOURCES = glob([
     "*.h",
 ])
 
-# d3d9probes.exe, built with llvm-mingw (tools/d3d9probes/src/lib.rs).
+# d3d9probes.exe, built with llvm-mingw (tools/winrunner/src/lib.rs).
 run_binary(
     name = "exe",
     srcs = _SOURCES,
@@ -20,9 +20,9 @@ run_binary(
         "$(execpath @llvm_mingw//:bin/i686-w64-mingw32-clang)",
         "$@",
     ] + ["$(execpath %s)" % f for f in _SOURCES],
-    mnemonic = "D3d9ProbesBuild",
+    mnemonic = "WinrunnerBuild",
     progress_message = "Building a Windows runner with llvm-mingw: %{label}",
-    tool = "//tools/d3d9probes:action",
+    tool = "//tools/winrunner:action",
     tools = [
         "@llvm_mingw//:bin/i686-w64-mingw32-clang",
         "@llvm_mingw//:files",
@@ -45,9 +45,9 @@ run_binary(
         "references",
         "$@",
     ] + ["$(execpath %s)" % f for f in _HARDWARE],
-    mnemonic = "D3d9ProbesReferences",
+    mnemonic = "WinrunnerReferences",
     progress_message = "Gathering the D3D9 probes' references: %{label}",
-    tool = "//tools/d3d9probes:action",
+    tool = "//tools/winrunner:action",
 )
 
 # The Windows runner, d3d9probes.exe and README.txt (docs/testing.md;
@@ -65,9 +65,9 @@ run_binary(
         "$(execpath README.txt)",
         "$(execpath :exe)",
     ],
-    mnemonic = "D3d9ProbesZip",
+    mnemonic = "WinrunnerZip",
     progress_message = "Packing the runner: %{label}",
-    tool = "//tools/d3d9probes:action",
+    tool = "//tools/winrunner:action",
 )
 
 # This package's files, for the checks that read the tree (//:all_files).

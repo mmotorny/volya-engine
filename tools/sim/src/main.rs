@@ -13,7 +13,7 @@ Real touches in the iOS Simulator (tools/simdriver): runs the steps, e.g.
 'open URL' 'tap-text Play' 'screenshot out.png'.";
 
 fn main() -> ExitCode {
-    volya_engine_common::main(USAGE, |steps| {
-        (!steps.is_empty()).then(|| volya_engine_common::e2e::sim(steps))
+    volya_engine_suite::main(USAGE, |steps| {
+        (!steps.is_empty()).then(|| volya_engine_suite::sim(steps))
     })
 }

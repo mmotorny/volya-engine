@@ -31,7 +31,7 @@ def _local_tools_impl(rctx):
         chrome = _run(rctx, ["/usr/libexec/PlistBuddy", "-c", "Print CFBundleShortVersionString", _CHROME_PLIST])
     rctx.file("chrome_version.txt", (chrome or "missing") + "\n")
 
-    # The newest iOS Simulator runtime, as the suite runner (e2e.rs) picks it;
+    # The newest iOS Simulator runtime, as the suite runner (tools/suite/src/lib.rs) picks it;
     # read again when this repository is (`bazel fetch --force @local_tools`).
     runtimes = _run(rctx, ["xcrun", "simctl", "list", "runtimes"]) or ""
     ios = [line.split(" ")[-1] for line in runtimes.splitlines() if "SimRuntime.iOS-" in line]

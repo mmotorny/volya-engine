@@ -4,7 +4,7 @@
 load("//build:browser.bzl", "browser_suite", "suite_group")
 
 # The browser suites (docs/architecture/build.md, Browser suites; the list
-# is tools/common/src/e2e.rs's SUITES): `bazel test
+# is tools/suite/src/lib.rs's SUITES): `bazel test
 # //tests/browser:<suite>_<target>`, or a group. Every suite is `manual`,
 # out of `bazel test //...`; the groups `:chrome` and `:iphone` are the
 # nightly tier's (//:nightly), and d3d9probes, in no group, is one-off.
@@ -12,7 +12,7 @@ load("//build:browser.bzl", "browser_suite", "suite_group")
 # Measurements and the iOS Simulator: alone on the machine.
 ALONE = ["exclusive"]
 
-# Report timeouts (e2e.rs) of 240 s and of 1500 s.
+# Report timeouts (tools/suite/src/lib.rs) of 240 s and of 1500 s.
 SLOW = "long"
 
 WHOLE_GAME = "eternal"

@@ -15,4 +15,4 @@ workspace = true
 
 [dependencies]
 volya-engine-common = { path = "../common" }
-volya-engine-d3d9probes = { path = "../d3d9probes" }
+volya-engine-winrunner = { path = "../winrunner" }

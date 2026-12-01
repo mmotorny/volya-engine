@@ -46,6 +46,7 @@ PACKAGES = [
     "//tools/update",
     "//tools/wait-memory",
     "//tools/wincapture",
+    "//tools/winrunner",
 ]
 
 # The nightly tier (docs/architecture/build.md, Test tiers): `bazel test

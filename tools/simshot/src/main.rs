@@ -15,8 +15,8 @@ temporary directory). Prints its path.";
 
 fn main() -> ExitCode {
     volya_engine_common::main(USAGE, |args| match args {
-        [] => Some(volya_engine_common::e2e::screenshot(None).map(drop)),
-        [path] => Some(volya_engine_common::e2e::screenshot(Some(Path::new(path))).map(drop)),
+        [] => Some(volya_engine_suite::screenshot(None).map(drop)),
+        [path] => Some(volya_engine_suite::screenshot(Some(Path::new(path))).map(drop)),
         _ => None,
     })
 }
