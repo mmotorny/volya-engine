@@ -38,6 +38,7 @@ const SUITES: &[&str] = &[
     "io-ring",
     "frame-cost",
     "render",
+    "render-multiview",
     "render-screens",
     "render-level",
     "draw-calls",
@@ -78,6 +79,20 @@ const KEPT_PROFILE: &[&str] = &[
     "io-ring",
     "frame-cost",
 ];
+/// Suites run in Chrome with flags of their own: `render-multiview` on
+/// ANGLE's SwiftShader backend, which exposes `OVR_multiview2` in headless
+/// Chrome on macOS, where ANGLE Metal (the default, and the only other
+/// backend giving WebGL 2 there) exposes neither it nor `OCULUS_multiview`
+/// (measured, Chrome 158, #1355).
+const CHROME_FLAGS: &[(&str, &[&str])] = &[("render-multiview", &["--use-angle=swiftshader"])];
+
+fn chrome_flags(suite: &str) -> &'static [&'static str] {
+    CHROME_FLAGS
+        .iter()
+        .find(|(s, _)| *s == suite)
+        .map_or(&[], |(_, flags)| flags)
+}
+
 const REPORT_TIMEOUT: Duration = Duration::from_secs(60);
 /// Suites importing gigabytes from the installer get longer (the audio
 /// suite takes about a minute in the iOS Simulator); the game suites
@@ -288,6 +303,7 @@ fn run_suite(
             &url,
             &id,
             KEPT_PROFILE.contains(&suite),
+            chrome_flags(suite),
             reports,
             report_timeout(suite),
         ),
@@ -525,6 +541,7 @@ pub fn chrome(
     url: &str,
     id: &str,
     keep: bool,
+    flags: &[&str],
     reports: &Receiver<String>,
     timeout: Duration,
 ) -> Result<String> {
@@ -550,9 +567,10 @@ pub fn chrome(
             "--mute-audio",
             &format!("--user-data-dir={}", profile.display()),
             &format!("--disk-cache-dir={}", cache.display()),
-            url,
         ],
     )
+    .args(flags)
+    .arg(url)
     .stdout(Stdio::null())
     .stderr(Stdio::null())
     .spawn()

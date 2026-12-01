@@ -98,7 +98,7 @@ fn run(args: &[&str]) -> Result {
         step(&format!("Parity suite on the {label} build"));
         let id = run_id("chrome", SUITE);
         let url = format!("http://localhost:{port}{BASE}__test/run/{id}/{SUITE}.html");
-        let report = chrome(&url, &id, true, &reports, TIMEOUT)?;
+        let report = chrome(&url, &id, true, &[], &reports, TIMEOUT)?;
         println!("{report}");
         Ok(report)
     };
