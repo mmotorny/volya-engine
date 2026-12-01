@@ -72,6 +72,9 @@ struct State {
     console_focused: bool,
     /// Platform-free HUD touch controls and console key strip state machine.
     touch_controls: TouchControls,
+    /// An `immersive-vr` session owns the screen: ray positions arrive in
+    /// `1024 × 768` UI units without canvas letterboxing.
+    xr: bool,
 }
 
 impl State {
@@ -79,6 +82,14 @@ impl State {
     /// is the letterboxed picture (shifted up by `console_lift` when active),
     /// not the canvas.
     fn fit(&mut self) {
+        if self.xr {
+            self.offset = [0.0, 0.0];
+            self.input.set_screen([
+                volya_engine::core::input::UI_WIDTH,
+                volya_engine::core::input::UI_HEIGHT,
+            ]);
+            return;
+        }
         let [w, h] = self.css;
         let [x, y, fw, fh] = match self.render {
             Some(r) => r.letterbox((w, h)),
@@ -171,11 +182,11 @@ pub fn set_console_focused(focused: bool) {
 /// Synchronizes [`EngineControlState`] from [`crate::engine`] into
 /// [`TouchControls`], feeding any transition events into [`Input`].
 pub fn sync_touch_controls() {
-    let (capture, console_focused) = STATE.with(|s| {
+    let (capture, xr, console_focused) = STATE.with(|s| {
         let s = s.borrow();
-        (s.capture, s.console_focused)
+        (s.capture, s.xr, s.console_focused)
     });
-    let ecs = crate::engine::control_state(capture, console_focused);
+    let ecs = crate::engine::control_state(capture, xr, console_focused);
     let now = crate::now();
     STATE.with(|s| {
         let mut s = s.borrow_mut();
@@ -188,8 +199,9 @@ pub fn sync_touch_controls() {
         }
         s.was_cursor_shown = ecs.cursor_shown;
         #[cfg(feature = "test-ops")]
-        if !crate::engine::active() {
-            let pad_cursor = ecs.cursor_shown && !ecs.console_open;
+        if !crate::engine::active() && !ecs.xr {
+            let pad_cursor =
+                ecs.cursor_shown && !ecs.console_open && !crate::engine::debug_keyboard_open();
             with_recent(&mut s, |input| input.set_pad_cursor(pad_cursor));
         }
         let events = s.touch_controls.sync_state(ecs, now);
@@ -346,8 +358,8 @@ pub fn set_debug_touched(touched: bool) {
     });
 }
 
-/// Steps [`Input::pad_cursor_frame`] when no game runs (`debug_touch_state`,
-/// tests).
+/// Steps [`Input::pad_cursor_frame`] when no game runs (`debug_save_keyboard` /
+/// `debug_touch_state`, tests).
 #[cfg(feature = "test-ops")]
 pub fn pad_cursor_frame_recent(time: f64) {
     STATE.with(|s| {
@@ -382,6 +394,19 @@ pub fn set_render(render: Option<Resolution>) {
             s.fit();
         }
     });
+}
+
+/// Switches input coordinate mapping between the `1024 × 768` XR theatre quad
+/// (`on`) and the letterboxed `<canvas id="view">`.
+pub fn set_xr(on: bool) {
+    STATE.with(|s| {
+        let mut s = s.borrow_mut();
+        if s.xr != on {
+            s.xr = on;
+            s.fit();
+        }
+    });
+    sync_touch_controls();
 }
 
 /// UI rectangle `r` (1024 × 768 over the drawn area) in canvas CSS pixels:

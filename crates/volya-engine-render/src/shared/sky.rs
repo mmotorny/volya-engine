@@ -169,7 +169,7 @@ pub struct SkyFrame {
 }
 
 /// Bytes of the sky constants.
-pub(crate) const SKY_BYTES: u64 = 336;
+pub(crate) const SKY_BYTES: u64 = 528;
 
 pub(crate) fn bytes_of<T: Copy>(values: &[T], each: impl Fn(&T, &mut Vec<u8>)) -> Vec<u8> {
     let mut out = Vec::new();
@@ -220,8 +220,27 @@ pub(crate) fn constants(
     time: f32,
     mip_bias: f32,
 ) -> Vec<u8> {
+    constants_multiview(
+        frame,
+        [eye, eye],
+        [view_projection, view_projection],
+        time,
+        mip_bias,
+    )
+}
+
+/// The sky constants of `frame` ([`SKY_BYTES`]) for single-pass stereo
+/// multiview (`eyes[0]` / `view_projections[0]` for view 0, `eyes[1]` /
+/// `view_projections[1]` for view 1).
+pub(crate) fn constants_multiview(
+    frame: &SkyFrame,
+    eyes: [[f32; 3]; 2],
+    view_projections: [&Mat4; 2],
+    time: f32,
+    mip_bias: f32,
+) -> Vec<u8> {
     let (s, c) = frame.rotation.sin_cos();
-    let world = |h: f32, v: f32| -> Mat4 {
+    let world = |eye: [f32; 3], h: f32, v: f32| -> Mat4 {
         [
             [h * c, 0.0, -h * s, 0.0],
             [0.0, v, 0.0, 0.0],
@@ -231,9 +250,15 @@ pub(crate) fn constants(
     };
     let byte = |b: [u8; 4]| b.map(|v| f32::from(v) / 255.0);
     let mut out = Vec::with_capacity(SKY_BYTES as usize);
-    push_mat(&mut out, &multiply(&world(1.0, 1.0), view_projection));
-    push_mat(&mut out, &multiply(&world(10.0, 0.4), view_projection));
-    push_mat(&mut out, view_projection);
+    push_mat(
+        &mut out,
+        &multiply(&world(eyes[0], 1.0, 1.0), view_projections[0]),
+    );
+    push_mat(
+        &mut out,
+        &multiply(&world(eyes[0], 10.0, 0.4), view_projections[0]),
+    );
+    push_mat(&mut out, view_projections[0]);
     push_vec4(&mut out, byte(frame.color));
     let (directions, color) = frame.clouds.unwrap_or_default();
     push_vec4(&mut out, byte(directions));
@@ -244,6 +269,16 @@ pub(crate) fn constants(
         push_vec4(&mut out, [p[0], p[1], p[2], 1.0]);
     }
     push_vec4(&mut out, byte(sun));
+    push_mat(
+        &mut out,
+        &multiply(&world(eyes[1], 1.0, 1.0), view_projections[1]),
+    );
+    push_mat(
+        &mut out,
+        &multiply(&world(eyes[1], 10.0, 0.4), view_projections[1]),
+    );
+    push_mat(&mut out, view_projections[1]);
+    debug_assert_eq!(out.len(), SKY_BYTES as usize);
     out
 }
 

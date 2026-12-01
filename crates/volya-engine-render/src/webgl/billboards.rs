@@ -72,29 +72,41 @@ pub(crate) struct BillboardPrograms {
     frame: Buffer,
     opaque: gl::Program,
     blended: gl::Program,
+    mv: Option<(gl::Program, gl::Program)>,
     sampler: gl::Sampler,
     level: Option<Level>,
 }
 
+fn program(gl: &Gl, vs: &str, fs: &str) -> gl::Program {
+    link(
+        gl,
+        "billboards",
+        vs,
+        fs,
+        &[(1, 0), (1, 1)],
+        points::BILLBOARDS,
+    )
+}
+
 impl BillboardPrograms {
     pub(crate) fn new(gl: &Gl) -> Self {
-        let bindings = [(1, 0), (1, 1)];
-        let program = |fs| {
-            link(
-                gl,
-                "billboards",
-                "vs_lod",
-                fs,
-                &bindings,
-                points::BILLBOARDS,
-            )
-        };
         Self {
             frame: gl.buffer(BufferKind::Uniform, FRAME_BYTES),
-            opaque: program("fs_lod_opaque"),
-            blended: program("fs_lod_blended"),
+            opaque: program(gl, "vs_lod", "fs_lod_opaque"),
+            blended: program(gl, "vs_lod", "fs_lod_blended"),
+            mv: None,
             sampler: gl.sampler(SAMPLER),
             level: None,
+        }
+    }
+
+    /// Links the multiview programs once (the first stereo frame).
+    pub(crate) fn link_multiview(&mut self, gl: &Gl) {
+        if self.mv.is_none() {
+            self.mv = Some((
+                program(gl, "vs_lod_mv", "fs_lod_opaque"),
+                program(gl, "vs_lod_mv", "fs_lod_blended"),
+            ));
         }
     }
 
@@ -138,6 +150,25 @@ impl BillboardPrograms {
         light: &WorldLight,
         mip_bias: f32,
     ) -> bool {
+        self.prepare_multiview(
+            gl,
+            frame,
+            [view_projection, view_projection],
+            light,
+            mip_bias,
+        )
+    }
+
+    /// Writes the frame's multiview constants and vertices; whether there is
+    /// anything to draw.
+    pub(crate) fn prepare_multiview(
+        &self,
+        gl: &Gl,
+        frame: &BillboardFrame,
+        view_projections: [&Mat4; 2],
+        light: &WorldLight,
+        mip_bias: f32,
+    ) -> bool {
         let Some(level) = &self.level else {
             return false;
         };
@@ -147,7 +178,7 @@ impl BillboardPrograms {
         gl.write_buffer(
             &self.frame,
             0,
-            &frame_constants(view_projection, light, mip_bias),
+            &frame_constants_multiview(view_projections, light, mip_bias),
         );
         let room = (level.vertices.size() / VERTEX_BYTES) as usize;
         let n = frame.vertices.len().min(room);
@@ -161,15 +192,23 @@ impl BillboardPrograms {
 
     /// Draws the frame's billboards with element 4 (`opaque`) or element
     /// 1 into the bound framebuffer.
-    pub(crate) fn draw(&self, gl: &Gl, frame: &BillboardFrame, opaque: bool) {
+    pub(crate) fn draw(&self, gl: &Gl, frame: &BillboardFrame, opaque: bool, multiview: bool) {
         let Some(level) = &self.level else {
             return;
+        };
+        let prog = if multiview {
+            let (op, bl) = self.mv.as_ref().expect("multiview billboard programs");
+            if opaque { op } else { bl }
+        } else if opaque {
+            &self.opaque
+        } else {
+            &self.blended
         };
         let room = (level.vertices.size() / VERTEX_BYTES) as u32;
         crate::stats::bind_group();
         gl.bind_uniforms(points::BILLBOARDS, &self.frame, 0, FRAME_BYTES);
         crate::stats::pipeline();
-        gl.use_program(if opaque { &self.opaque } else { &self.blended });
+        gl.use_program(prog);
         gl.set_raster(if opaque { &OPAQUE } else { &BLENDED });
         crate::stats::buffer();
         gl.bind_vertex_array(&level.array);

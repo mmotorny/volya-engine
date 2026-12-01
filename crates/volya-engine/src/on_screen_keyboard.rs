@@ -228,6 +228,53 @@ impl OnScreenKeyboard {
         None
     }
 
+    /// Highlights whichever key contains `cursor` (`1024 × 768` UI units).
+    pub fn hover(&mut self, cursor: [f32; 2]) {
+        if let Some(i) = self
+            .keys
+            .iter()
+            .position(|k| crate::dialog::contains(key_rect(k), cursor))
+        {
+            self.selected = i;
+        }
+    }
+
+    /// Presses whichever key contains `cursor` (`1024 × 768` UI units), such as
+    /// a WebXR controller ray click (`docs/architecture/vr.md` §World-space UI).
+    pub fn click(&mut self, cursor: [f32; 2]) -> Option<Press> {
+        let i = self
+            .keys
+            .iter()
+            .position(|k| crate::dialog::contains(key_rect(k), cursor))?;
+        self.selected = i;
+        self.activate()
+    }
+
+    /// Centre `[x, y]` in `1024 × 768` UI units of the key whose current
+    /// [`Self::label`] equals `label`.
+    pub fn key_centre(&self, label: &str) -> Option<[f32; 2]> {
+        let k = self.keys.iter().find(|k| self.label(k) == label)?;
+        let r = key_rect(k);
+        Some([r.x + r.width * 0.5, r.y + r.height * 0.5])
+    }
+
+    /// Panel rectangle and `(rect, selected, shift_lit)` of every key in UI units.
+    pub fn layout_rects(&self) -> (Rect, Vec<(Rect, bool, bool)>) {
+        let keys = self
+            .keys
+            .iter()
+            .enumerate()
+            .map(|(i, k)| {
+                (
+                    key_rect(k),
+                    i == self.selected,
+                    k.kind == Kind::Shift && self.shift,
+                )
+            })
+            .collect();
+        (panel(), keys)
+    }
+
     fn activate(&mut self) -> Option<Press> {
         match self.keys[self.selected].kind {
             Kind::Char(key) => Some(Press::Char(key, self.shift)),
@@ -486,5 +533,33 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn pointer_hover_and_click_drive_shift_characters_backspace_and_done() {
+        let mut k = OnScreenKeyboard::default();
+        let shift = k.key_centre("Shift").expect("Shift key");
+        k.hover(shift);
+        assert_eq!(k.state().selected, "Shift");
+        assert_eq!(k.click(shift), None);
+        assert!(k.state().shift);
+
+        let v = k.key_centre("V").expect("V key");
+        assert_eq!(k.click(v), Some(Press::Char(Key::V, true)));
+        assert_eq!(k.state().selected, "V");
+
+        assert_eq!(k.click(shift), None);
+        assert!(!k.state().shift);
+        let r = k.key_centre("r").expect("r key");
+        assert_eq!(k.click(r), Some(Press::Char(Key::R, false)));
+
+        let bs = k.key_centre("Backspace").expect("Backspace key");
+        assert_eq!(k.click(bs), Some(Press::Backspace));
+
+        let done = k.key_centre("Done").expect("Done key");
+        assert_eq!(k.click(done), Some(Press::Done));
+
+        // Clicking outside the keyboard panel presses nothing.
+        assert_eq!(k.click([50.0, 50.0]), None);
     }
 }

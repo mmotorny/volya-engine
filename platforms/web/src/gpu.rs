@@ -20,7 +20,7 @@ use volya_engine::formats::pe::Rgba;
 use volya_engine::formats::ui::Resolution;
 use volya_engine::level::LevelWorld;
 use volya_engine::present::Presenter;
-use volya_engine::render::{Color, DrawList, Quad, Rect, Renderer, VideoTexture};
+use volya_engine::render::{Color, DrawList, Quad, Rect, Renderer, VideoTexture, XrTarget};
 use volya_engine_formats::dds::{Dds, Format};
 use volya_engine_formats::video::TheoraVideo;
 use wasm_bindgen::JsValue;
@@ -92,6 +92,27 @@ thread_local! {
     /// The draw calls and state changes of the last frame drawn (#387).
     static LAST_STATS: std::cell::Cell<volya_engine::render::stats::FrameStats> =
         std::cell::Cell::new(Default::default());
+    /// Stationary `1.6 m × 1.2 m` world-space UI quad anchored for the current XR session.
+    static XR_QUAD: Cell<Option<volya_engine::render::xr::TheatreQuad>> =
+        const { Cell::new(None) };
+    /// Whether `XR_QUAD` is currently locked for an open `cursor_shown` screen.
+    static XR_CURSOR_ANCHORED: Cell<bool> = const { Cell::new(false) };
+    /// Stereo XR world oversample factor in `[1.0, 2.0]` (`xr_set_render_scale`).
+    static XR_OVERSAMPLE: Cell<f32> = const { Cell::new(1.0) };
+    /// Whether single-pass multiview is allowed when the WebGL 2 context exposes it (`debug_render`).
+    static MULTIVIEW_ENABLED: Cell<bool> = const { Cell::new(true) };
+    /// The XR framebuffer, eye viewports, oversample, and multiview mode last
+    /// logged as `"xr video mode"`.
+    static XR_DRAWN: Cell<Option<XrDrawn>> = const { Cell::new(None) };
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct XrDrawn {
+    layer: (u32, u32),
+    left_eye: (u32, u32),
+    right_eye: (u32, u32),
+    oversample_bits: u32,
+    multiview: &'static str,
 }
 
 fn error(e: impl std::fmt::Display) -> JsValue {
@@ -113,7 +134,15 @@ fn watch_context_loss(canvas: &HtmlCanvasElement) {
     lost.forget();
 }
 
-fn webgl_context_options() -> js_sys::Object {
+fn has_webxr() -> bool {
+    js_sys::Reflect::get(&js_sys::global(), &"navigator".into())
+        .ok()
+        .filter(|nav| !nav.is_null() && !nav.is_undefined())
+        .and_then(|nav| js_sys::Reflect::get(&nav, &"xr".into()).ok())
+        .is_some_and(|xr| !xr.is_null() && !xr.is_undefined())
+}
+
+fn webgl_context_options(xr_compatible: bool) -> js_sys::Object {
     let options = js_sys::Object::new();
     for (key, value) in [
         ("alpha", false),
@@ -122,6 +151,9 @@ fn webgl_context_options() -> js_sys::Object {
         ("stencil", false),
     ] {
         let _ = js_sys::Reflect::set(&options, &key.into(), &value.into());
+    }
+    if xr_compatible {
+        let _ = js_sys::Reflect::set(&options, &"xrCompatible".into(), &true.into());
     }
     options
 }
@@ -178,7 +210,7 @@ fn configure_webgl_context(
 /// canvas-size renderbuffer by default, Depth32Float on Metal: 15 MB at
 /// 2868 × 1320) nothing reads (#443).
 fn make_webgl_context(canvas: &HtmlCanvasElement) -> Option<web_sys::WebGl2RenderingContext> {
-    let options = webgl_context_options();
+    let options = webgl_context_options(has_webxr());
     configure_webgl_context(
         canvas.get_context_with_context_options("webgl2", &options),
         true,
@@ -189,11 +221,101 @@ fn make_webgl_context(canvas: &HtmlCanvasElement) -> Option<web_sys::WebGl2Rende
 fn make_offscreen_webgl_context(
     canvas: &web_sys::OffscreenCanvas,
 ) -> Option<web_sys::WebGl2RenderingContext> {
-    let options = webgl_context_options();
+    let options = webgl_context_options(false);
     configure_webgl_context(
         canvas.get_context_with_context_options("webgl2", &options),
         false,
     )
+}
+
+/// The `<canvas id="view">`'s WebGL 2 context, for `XRWebGLLayer` (`xr.js`).
+pub fn webgl_context() -> Option<web_sys::WebGl2RenderingContext> {
+    GPU.with(|g| {
+        g.borrow()
+            .as_ref()
+            .map(|gpu| gpu.device.gl().context().clone())
+    })
+}
+
+/// Whether the WebGL 2 context supports single-pass stereo multiview
+/// (`OCULUS_multiview` or `OVR_multiview2`) and multiview is enabled.
+pub fn xr_supports_multiview() -> bool {
+    if !MULTIVIEW_ENABLED.get() {
+        return false;
+    }
+    GPU.with(|g| {
+        g.borrow().as_ref().is_some_and(|gpu| {
+            gpu.renderer.as_ref().map_or_else(
+                || gpu.device.gl().multiview().is_some(),
+                |r| r.multiview_mode().is_some(),
+            )
+        })
+    })
+}
+
+/// Resets the XR UI quad anchor on entering or leaving VR, and marks the
+/// canvas dirty when returning to flat presentation.
+pub fn set_xr_active(on: bool) {
+    XR_QUAD.set(None);
+    XR_CURSOR_ANCHORED.set(false);
+    XR_DRAWN.set(None);
+    if !on {
+        let _ = with_gpu(|gpu| {
+            gpu.dirty = true;
+            Ok(())
+        });
+    }
+}
+
+/// Re-anchors the XR UI quad on the next XR frame (`XRReferenceSpace` `reset`).
+pub fn xr_reanchor() {
+    XR_QUAD.set(None);
+    XR_CURSOR_ANCHORED.set(false);
+}
+
+/// Sets the stereo XR world oversample factor (`[1.0, 2.0]`; values `< 1.0` or
+/// non-finite clamp/fall back to `1.0`) on the live [`Renderer`] and remembers
+/// it across [`release`] / [`restore`].
+pub fn set_xr_oversample(scale: f32) {
+    let clamped = if scale.is_finite() {
+        scale.clamp(1.0, 2.0)
+    } else {
+        1.0
+    };
+    XR_OVERSAMPLE.set(clamped);
+    let _ = with_gpu(|gpu| {
+        if let Some(renderer) = &mut gpu.renderer {
+            renderer.set_xr_oversample(clamped);
+        }
+        Ok(())
+    });
+}
+
+/// Updates the `1.6 m × 1.2 m` XR UI quad anchor from `viewer`:
+/// - anchors on first frame or after [`xr_reanchor`];
+/// - re-anchors and locks whenever `cursor_shown` transitions `false → true`
+///   (e.g. opening Inventory, PDA, Pause menu, or Title menu after turning the head);
+/// - follows `viewer`'s horizontal yaw while `!cursor_shown` over a live 3D world (`follow_hud`).
+pub fn xr_sync_anchor(
+    viewer: volya_engine::render::xr::Pose,
+    cursor_shown: bool,
+    follow_hud: bool,
+) {
+    let was_cursor = XR_CURSOR_ANCHORED.get();
+    if XR_QUAD.get().is_none() || (cursor_shown && !was_cursor) || (!cursor_shown && follow_hud) {
+        XR_QUAD.set(Some(volya_engine::render::xr::TheatreQuad::anchor(viewer)));
+    }
+    XR_CURSOR_ANCHORED.set(cursor_shown);
+}
+
+/// Intersects `ray_pose` (`targetRaySpace` in engine coordinates) with the
+/// anchored XR theatre quad.
+pub fn xr_ray_hit(
+    ray_pose: volya_engine::render::xr::Pose,
+) -> Option<volya_engine::render::xr::QuadHit> {
+    let quad = XR_QUAD.get()?;
+    let ray = volya_engine::render::xr::ControllerRay::from_pose(ray_pose);
+    volya_engine::render::xr::ray_intersect_quad(ray.origin, ray.direction, &quad)
 }
 
 /// Sets up WebGL 2 on `canvas`; on failure records why and returns
@@ -208,7 +330,9 @@ pub async fn init(canvas: HtmlCanvasElement) {
 async fn connect(canvas: HtmlCanvasElement) -> Result<Gpu, String> {
     watch_context_loss(&canvas);
     let context = make_webgl_context(&canvas);
-    let (device, renderer, renderer_name) = device::Device::connect(canvas, context).await?;
+    let (device, mut renderer, renderer_name) = device::Device::connect(canvas, context).await?;
+    renderer.set_xr_oversample(XR_OVERSAMPLE.get());
+    renderer.set_multiview_enabled(MULTIVIEW_ENABLED.get());
     Ok(Gpu {
         device,
         textures: renderer.texture_path().name(),
@@ -313,6 +437,7 @@ pub fn abandon_prepared() {
 /// context stays: the renderer is made again when a game is launched
 /// ([`restore`]).
 pub fn release() {
+    XR_DRAWN.set(None);
     GPU.with(|g| {
         if let Ok(mut g) = g.try_borrow_mut()
             && let Some(gpu) = g.as_mut()
@@ -383,6 +508,7 @@ pub fn touch_art_info() -> serde_json::Value {
 /// Makes the renderer again after [`release`], for a game launched.
 pub fn restore() {
     DRAWN.set(None);
+    XR_DRAWN.set(None);
     let _ = with_gpu(|gpu| {
         gpu.renderer();
         Ok(())
@@ -577,6 +703,9 @@ pub fn world_stats() -> serde_json::Value {
             // The prefetched models' textures kept for the game type.
             "kept_textures": g.as_ref().map(|gpu| gpu.renderer.as_ref().map_or(0, |r| r.kept_count())),
             "preparing_world": g.as_ref().map(|gpu| gpu.presenter.preparing_world()),
+            "presentation_target": g.as_ref().and_then(|gpu| gpu.renderer.as_ref()?.presentation_target()),
+            "xr_ui_target": g.as_ref().and_then(|gpu| gpu.renderer.as_ref()?.xr_ui_target()),
+            "multiview": g.as_ref().and_then(|gpu| gpu.renderer.as_ref()?.multiview_mode().map(|m| m.name())),
         })
     })
 }
@@ -694,6 +823,18 @@ pub fn set_details_drawn(on: bool) {
     DETAILS_DRAWN.set(on);
 }
 
+/// Whether single-pass multiview is enabled when supported (tests, #1323).
+#[cfg(feature = "test-ops")]
+pub fn set_multiview_enabled(on: bool) {
+    MULTIVIEW_ENABLED.set(on);
+    let _ = with_gpu(|gpu| {
+        if let Some(renderer) = &mut gpu.renderer {
+            renderer.set_multiview_enabled(on);
+        }
+        Ok(())
+    });
+}
+
 thread_local! {
     /// Frames presented, for `debug_gl_calls`.
     static PRESENTED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
@@ -782,7 +923,7 @@ pub fn frame(time: f64) {
         });
         // The game's screen, redrawn every frame while it runs (videos and
         // the cursor animate); otherwise what `debug_draw` set.
-        let list = crate::engine::active().then(|| {
+        let list = crate::engine::has_draw_list().then(|| {
             let (_, renderer, presenter) = gpu.parts();
             tracing::info_span!("render.scene")
                 .in_scope(|| crate::engine::draw_list(renderer, presenter, resolution))
@@ -868,6 +1009,226 @@ pub fn frame(time: f64) {
     });
 }
 
+/// Clamped `1600 × 1200` (`4:3`) offscreen target resolution for the WebXR
+/// world-space UI quad (`docs/architecture/vr.md` §World-space UI).
+pub fn xr_ui_resolution() -> Resolution {
+    let max = GPU.with(|g| {
+        g.borrow()
+            .as_ref()
+            .map_or(u32::MAX, |gpu| gpu.device.max_texture_size())
+    });
+    Resolution::new(
+        volya_engine::render::xr::XR_UI_TARGET_WIDTH.clamp(1, max),
+        volya_engine::render::xr::XR_UI_TARGET_HEIGHT.clamp(1, max),
+    )
+}
+
+/// One WebXR animation frame into `framebuffer` (`layer_size` pixels;
+/// `XRWebGLLayer`): renders the stereo 3D world when present and composites
+/// the `1600 × 1200` mipmapped world-space UI quad (plus `ray` when
+/// `cursor_shown` holds) into `views`.
+pub fn xr_frame(
+    time: f64,
+    framebuffer: &web_sys::WebGlFramebuffer,
+    layer_size: (u32, u32),
+    head_pose: Option<volya_engine::render::xr::Pose>,
+    cursor_shown: bool,
+    views: &[volya_engine::render::xr::XrEyeView],
+    ray: Option<volya_engine::render::xr::ControllerRay>,
+) {
+    run_xr_frame(
+        time,
+        XrTarget::Framebuffer(framebuffer, layer_size),
+        head_pose,
+        cursor_shown,
+        views,
+        ray,
+    );
+}
+
+/// One WebXR animation frame into a 2-layer `TEXTURE_2D_ARRAY` swapchain
+/// (`eye_size` pixels per eye; `XRProjectionLayer` with `OCULUS_multiview` /
+/// `OVR_multiview2`): renders the stereo 3D world and world-space UI quad /
+/// controller ray in single-pass multiview.
+pub fn xr_frame_multiview(
+    time: f64,
+    color_texture: &web_sys::WebGlTexture,
+    eye_size: (u32, u32),
+    head_pose: Option<volya_engine::render::xr::Pose>,
+    cursor_shown: bool,
+    views: &[volya_engine::render::xr::XrEyeView],
+    ray: Option<volya_engine::render::xr::ControllerRay>,
+) {
+    run_xr_frame(
+        time,
+        XrTarget::TextureArray(color_texture, eye_size),
+        head_pose,
+        cursor_shown,
+        views,
+        ray,
+    );
+}
+
+fn run_xr_frame(
+    time: f64,
+    target: XrTarget<'_>,
+    head_pose: Option<volya_engine::render::xr::Pose>,
+    cursor_shown: bool,
+    views: &[volya_engine::render::xr::XrEyeView],
+    ray: Option<volya_engine::render::xr::ControllerRay>,
+) {
+    let _ = with_gpu(|gpu| {
+        tracing::info_span!("render.poll").in_scope(|| gpu.device.poll());
+        if crate::engine::world_to_prepare().is_none() {
+            gpu.presenter.hold_world(None);
+        }
+        let max = gpu.device.max_texture_size();
+        let resolution = Resolution::new(
+            volya_engine::render::xr::XR_UI_TARGET_WIDTH.clamp(1, max),
+            volya_engine::render::xr::XR_UI_TARGET_HEIGHT.clamp(1, max),
+        );
+        let list = crate::engine::has_draw_list()
+            .then(|| {
+                let (_, renderer, presenter) = gpu.parts();
+                tracing::info_span!("render.scene")
+                    .in_scope(|| crate::engine::draw_list(renderer, presenter, resolution))
+            })
+            .flatten();
+        let has_world = list
+            .as_ref()
+            .map_or_else(|| gpu.list.world.is_some(), |l| l.world.is_some());
+        if let Some(viewer) = head_pose {
+            xr_sync_anchor(viewer, cursor_shown, has_world);
+        }
+        let quad = XR_QUAD.get().unwrap_or_else(|| {
+            let default_viewer = head_pose.unwrap_or_default();
+            let q = volya_engine::render::xr::TheatreQuad::anchor(default_viewer);
+            XR_QUAD.set(Some(q));
+            q
+        });
+        let mode_dims = match target {
+            XrTarget::Framebuffer(_, layer_size) => views.first().map(|first| {
+                let left_eye = (
+                    first.viewport[2].max(0) as u32,
+                    first.viewport[3].max(0) as u32,
+                );
+                let right_eye = views.get(1).map_or(left_eye, |v| {
+                    (v.viewport[2].max(0) as u32, v.viewport[3].max(0) as u32)
+                });
+                (layer_size, left_eye, right_eye)
+            }),
+            XrTarget::TextureArray(_, eye_size) => Some((eye_size, eye_size, eye_size)),
+        };
+        let encode = |renderer: &mut Renderer, list: &DrawList| {
+            renderer.render_xr(target, list, CLEAR, &quad, views, ray);
+        };
+        let stats = match list {
+            Some(mut list) => {
+                if !DETAILS_DRAWN.get()
+                    && let Some(world) = &mut list.world
+                {
+                    world.details = None;
+                }
+                let renderer = gpu.renderer();
+                renderer.take_frame_stats();
+                tracing::info_span!("render.encode").in_scope(|| encode(renderer, &list));
+                let stats = renderer.take_frame_stats();
+                gpu.presenter.recycle(list);
+                stats
+            }
+            None => {
+                gpu.advance_video(time);
+                #[cfg(not(feature = "test-ops"))]
+                let list = std::mem::take(&mut gpu.list);
+                #[cfg(feature = "test-ops")]
+                let mut list = std::mem::take(&mut gpu.list);
+                #[cfg(feature = "test-ops")]
+                if let Some(w) = &mut list.world {
+                    w.stereo = crate::engine::xr_stereo().and_then(|(h, e)| {
+                        volya_engine::render::xr::StereoViews::new(
+                            h,
+                            e,
+                            volya_engine::render::xr::XR_WORLD_NEAR,
+                            100.0,
+                        )
+                        .map(|s| s.eyes)
+                    });
+                }
+                let renderer = gpu.renderer();
+                renderer.take_frame_stats();
+                tracing::info_span!("render.encode").in_scope(|| encode(renderer, &list));
+                let stats = renderer.take_frame_stats();
+                #[cfg(feature = "test-ops")]
+                if let Some(w) = &mut list.world {
+                    w.stereo = None;
+                }
+                gpu.list = list;
+                stats
+            }
+        };
+        if let Some((layer_size, left_eye, right_eye)) = mode_dims {
+            let oversample = XR_OVERSAMPLE.get();
+            let mv_mode = gpu.renderer().multiview_mode();
+            let multiview = match (&target, mv_mode) {
+                (XrTarget::TextureArray(..), Some(m)) => m.name(),
+                (XrTarget::Framebuffer(..), Some(m))
+                    if oversample > 1.0 + f32::EPSILON && left_eye == right_eye =>
+                {
+                    m.name()
+                }
+                _ => "none",
+            };
+            let drawn = XrDrawn {
+                layer: layer_size,
+                left_eye,
+                right_eye,
+                oversample_bits: oversample.to_bits(),
+                multiview,
+            };
+            if XR_DRAWN.get() != Some(drawn) {
+                XR_DRAWN.set(Some(drawn));
+                if right_eye == left_eye {
+                    tracing::info!(
+                        layer_width = layer_size.0,
+                        layer_height = layer_size.1,
+                        eye_width = left_eye.0,
+                        eye_height = left_eye.1,
+                        oversample = f64::from(oversample),
+                        multiview,
+                        "xr video mode"
+                    );
+                } else {
+                    tracing::info!(
+                        layer_width = layer_size.0,
+                        layer_height = layer_size.1,
+                        eye_width = left_eye.0,
+                        eye_height = left_eye.1,
+                        right_eye_width = right_eye.0,
+                        right_eye_height = right_eye.1,
+                        oversample = f64::from(oversample),
+                        multiview,
+                        "xr video mode"
+                    );
+                }
+            }
+        }
+        LAST_STATS.set(stats);
+        if has_world {
+            use volya_engine::core::diagnostics::metric;
+            let t = stats.total();
+            metric("render.draws", f64::from(t.draws));
+            metric("render.pipelines", f64::from(t.pipelines));
+            metric("render.bind_groups", f64::from(t.bind_groups));
+            metric("render.buffers", f64::from(t.buffers));
+        }
+        gpu.watch_done();
+        PRESENTED.set(PRESENTED.get() + 1);
+        gpu.dirty = true;
+        gpu.gpu_times();
+        Ok(())
+    });
+}
+
 impl Gpu {
     /// The renderer, made again on the context after [`release`].
     fn renderer(&mut self) -> &mut Renderer {
@@ -878,9 +1239,12 @@ impl Gpu {
     /// presenter, for drawing.
     fn parts(&mut self) -> (&mut device::Device, &mut Renderer, &mut Presenter) {
         let device = &mut self.device;
-        let renderer = self
-            .renderer
-            .get_or_insert_with(|| Renderer::new(device.gl()));
+        let renderer = self.renderer.get_or_insert_with(|| {
+            let mut r = Renderer::new(device.gl());
+            r.set_xr_oversample(XR_OVERSAMPLE.get());
+            r.set_multiview_enabled(MULTIVIEW_ENABLED.get());
+            r
+        });
         (device, renderer, &mut self.presenter)
     }
 
@@ -1502,6 +1866,7 @@ pub fn debug_draw_particles(case: &str) -> Result<serde_json::Value, JsValue> {
                 filtering: Default::default(),
                 geometry_lod: 1.0,
                 drawn: None,
+                stereo: None,
             }),
             ..Default::default()
         };
@@ -1675,6 +2040,182 @@ pub fn debug_draw_lights(case: &str) -> Result<serde_json::Value, JsValue> {
                 filtering: Default::default(),
                 geometry_lod: 1.0,
                 drawn: None,
+                stereo: None,
+            }),
+            ..Default::default()
+        };
+        gpu.video = None;
+        gpu.dirty = true;
+        Ok(json!({}))
+    })
+}
+
+/// The `debug_draw_pattern` op (tests): sets the debug draw list to four
+/// distinct quadrant colours in `1024 × 768` UI coordinates (red top-left,
+/// green top-right, blue bottom-left, yellow bottom-right) with zero game data,
+/// verifying upright unmirrored stereo quad orientation and canvas restore.
+#[cfg(feature = "test-ops")]
+pub fn debug_draw_pattern() -> Result<serde_json::Value, JsValue> {
+    with_gpu(|gpu| {
+        let r = gpu.renderer();
+        let red = r.create_rgba_texture(1, 1, &[255, 0, 0, 255]);
+        let green = r.create_rgba_texture(1, 1, &[0, 255, 0, 255]);
+        let blue = r.create_rgba_texture(1, 1, &[0, 0, 255, 255]);
+        let yellow = r.create_rgba_texture(1, 1, &[255, 255, 0, 255]);
+        let quad = |x: f32, y: f32, tex: &volya_engine::render::Texture| {
+            Quad::new(
+                Rect {
+                    x,
+                    y,
+                    width: 512.0,
+                    height: 384.0,
+                },
+                tex,
+            )
+        };
+        gpu.list = DrawList {
+            quads: vec![
+                quad(0.0, 0.0, &red),
+                quad(512.0, 0.0, &green),
+                quad(0.0, 384.0, &blue),
+                quad(512.0, 384.0, &yellow),
+            ],
+            ..Default::default()
+        };
+        gpu.video = None;
+        gpu.dirty = true;
+        Ok(json!({}))
+    })
+}
+
+/// The `debug_draw_stereo_world` op (tests): sets the debug draw list to a
+/// synthetic 4-quadrant 3D stereo [`WorldFrame`] at `z = 1.0 m` (red top-left,
+/// green top-right, blue bottom-left, yellow bottom-right) with zero game data,
+/// verifying WebXR stereo world supersampling (`100%`–`200%`), `Owner::Targets`
+/// GPU memory scaling, and full-viewport `quad_flipped` downsampling.
+#[cfg(feature = "test-ops")]
+pub fn debug_draw_stereo_world() -> Result<serde_json::Value, JsValue> {
+    use volya_engine::render::present::ScreenEffects;
+    use volya_engine::render::world::{Blend, Program, Surface, WorldLight};
+    use volya_engine::render::{WorldDraw, WorldFrame};
+    use volya_engine_formats::level_geom::{Layout, LevelGeom, VertexBuffer};
+
+    let mut identity = [[0.0; 4]; 4];
+    (0..4).for_each(|i| identity[i][i] = 1.0);
+    let quad_verts = |x0: f32, x1: f32, y0: f32, y1: f32, z: f32| {
+        let corners = [[x0, y0, z], [x0, y1, z], [x1, y1, z], [x1, y0, z]];
+        let mut out = Vec::with_capacity(4 * 32);
+        for p in corners {
+            out.extend(p.iter().flat_map(|c| c.to_le_bytes()));
+            out.extend([128, 255, 128, 255, 128, 128, 255, 0, 255, 128, 128, 0]);
+            out.extend([0xFF, 0xFF, 0xFF, 0xFF, 0, 0, 0, 0]);
+        }
+        out
+    };
+    let mut data = Vec::with_capacity(24 * 32);
+    data.extend(quad_verts(-2.5, 0.0, 0.0, 2.5, 1.0));
+    data.extend(quad_verts(0.0, 2.5, 0.0, 2.5, 1.0));
+    data.extend(quad_verts(-2.5, 0.0, -2.5, 0.0, 1.0));
+    data.extend(quad_verts(0.0, 2.5, -2.5, 0.0, 1.0));
+    // Farther full-view magenta quad (`z = 2.0`, drawn after `0..4`) and closer
+    // back-facing cyan quad (`z = 0.5`, counter-clockwise): direct-to-layer
+    // depth testing occludes the former and unflipped `FrontFace::Cw` culling
+    // rejects the latter.
+    data.extend(quad_verts(-2.5, 2.5, -2.5, 2.5, 2.0));
+    data.extend(quad_verts(2.5, -2.5, -2.5, 2.5, 0.5));
+    let geom = LevelGeom {
+        header: None,
+        vertex_buffers: vec![VertexBuffer {
+            elements: Layout::VertexLit.elements(),
+            layout: Some(Layout::VertexLit),
+            stride: 32,
+            vertex_count: 24,
+            data,
+        }],
+        index_buffers: vec![vec![0, 1, 2, 0, 2, 3]],
+        progressive_meshes: Vec::new(),
+    };
+    with_gpu(|gpu| {
+        let r = gpu.renderer();
+        let colours = [
+            r.create_rgba_texture(1, 1, &[255, 0, 0, 255]),
+            r.create_rgba_texture(1, 1, &[0, 255, 0, 255]),
+            r.create_rgba_texture(1, 1, &[0, 0, 255, 255]),
+            r.create_rgba_texture(1, 1, &[255, 255, 0, 255]),
+            r.create_rgba_texture(1, 1, &[255, 0, 255, 255]),
+            r.create_rgba_texture(1, 1, &[0, 255, 255, 255]),
+        ];
+        let surfaces: Vec<Surface<volya_engine::render::Texture>> = colours
+            .into_iter()
+            .map(|tex| Surface {
+                program: Program::SelfLight,
+                blend: Blend::Off,
+                depth_write: true,
+                fog: false,
+                alpha_ref: None,
+                detail_scale: None,
+                priority: 1,
+                strict: false,
+                object_lod: true,
+                textures: [Some(tex), None, None, None],
+                env: None,
+                light: None,
+            })
+            .collect();
+        let draws: Vec<WorldDraw> = (0..6)
+            .map(|i| WorldDraw {
+                surface: i,
+                vertex_buffer: 0,
+                first_vertex: i * 4,
+                index_buffer: 0,
+                first_index: 0,
+                index_count: 6,
+                transform: identity,
+                sphere: [0.0, 0.0, 1.0, 10.0],
+                tree: None,
+                object: None,
+                windows: [0, 0],
+                kept: None,
+            })
+            .collect();
+        let world = r
+            .create_world(&geom, &surfaces, &draws, None)
+            .map_err(error)?;
+        let (n, z) = (0.1, 100.0);
+        let mut projection = identity;
+        projection[2] = [0.0, 0.0, z / (z - n), 1.0];
+        projection[3] = [0.0, 0.0, -n * z / (z - n), 0.0];
+        gpu.list = DrawList {
+            world: Some(WorldFrame {
+                world,
+                view: identity,
+                projection,
+                eye: [0.0; 3],
+                forward: [0.0, 0.0, 1.0],
+                fov_y_degrees: 90.0,
+                light: WorldLight {
+                    ambient: [0.0; 3],
+                    hemi: [0.0; 3],
+                    sun_color: [0.0; 3],
+                    sun_dir: [0.0, -1.0, 0.0],
+                    fog_color: [0.0; 3],
+                    fog_near: 10.0,
+                    fog_far: 90.0,
+                },
+                time: 0.0,
+                sky: None,
+                clear: [0.0; 3],
+                particles: Vec::new(),
+                lights: Vec::new(),
+                presentation: Default::default(),
+                effects: Some(ScreenEffects::identity()),
+                details: None,
+                billboards: None,
+                projected: None,
+                filtering: Default::default(),
+                geometry_lod: 1.0,
+                drawn: None,
+                stereo: None,
             }),
             ..Default::default()
         };

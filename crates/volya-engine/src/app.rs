@@ -935,6 +935,21 @@ pub struct App {
     /// The game's scripts, once the platform started them
     /// ([`App::start_scripts`]).
     scripts: Option<GameScripts>,
+    /// Active WebXR stereo head pose and per-eye asymmetric inputs
+    /// (`docs/architecture/vr.md` §Stereo rendering).
+    stereo_view: Option<(
+        crate::render::xr::Pose,
+        [crate::render::xr::StereoEyeInput; 2],
+    )>,
+    /// Player-configured standing VR eye height in metres (`[1.38, 2.00]`);
+    /// `None` uses Marked One's `1.53 m` default (`docs/architecture/vr.md`).
+    xr_eye_height: Option<f32>,
+    /// Stereo XR world oversample factor (`[1.0, 2.0]`, default `1.0`) for
+    /// the offscreen eye target (`docs/architecture/vr.md`).
+    xr_oversample: f32,
+    /// Offscreen UI target resolution (`1600 × 1200` `4:3`) while a WebXR
+    /// session owns the screen (`None` uses `self.video`; `docs/architecture/vr.md`).
+    xr_ui_resolution: Option<Resolution>,
 }
 
 /// The layout surface of the main menu while it asks for the
@@ -1136,6 +1151,10 @@ impl App {
             quick_info: None,
             hint_line: HintLine::default(),
             scripts: None,
+            stereo_view: None,
+            xr_eye_height: None,
+            xr_oversample: 1.0,
+            xr_ui_resolution: None,
             applied: console.generation(),
             console,
             screens: MenuScreens::default(),
@@ -1403,52 +1422,56 @@ impl App {
         }
         // The scripts' objects and story follow the level's frame (script
         // APIs M, P); a script error ends the game.
-        if let (Some(Phase::Level { level, .. }), Some(scripts)) =
-            (&mut self.phase, &mut self.scripts)
-            && let Err(e) = crate::scripts::level_frame(
-                scripts,
-                level,
-                tree,
-                &self.data,
-                self.clock,
-                self.pause.is_on(),
-            )
-        {
-            self.failed.get_or_insert(e.message);
-        }
-        // The stalkers' motions (stalker-motions.md 3.2).
-        if let (Some(Phase::Level { level, .. }), Some(scripts)) =
-            (&mut self.phase, &mut self.scripts)
-            && let Err(e) = crate::scripts::stalker_motions_frame(
-                scripts,
-                level,
-                tree,
-                &self.data,
-                self.pause.is_on(),
-            )
-        {
-            self.failed.get_or_insert(e.message);
-        }
-        // The traders' motion channels follow, their check after the level
-        // update (scripted-motion-channels.md 4.1).
-        if let (Some(Phase::Level { level, .. }), Some(scripts)) =
-            (&mut self.phase, &mut self.scripts)
-        {
-            let mut sounds = crate::core::scripted_motion_channels::SystemSounds {
-                system: audio.sounds(),
-                tree,
-                aliases: &self.data.aliases,
-            };
-            let frame = crate::scripts::motion_channels_frame(
-                scripts,
-                level,
-                tree,
-                &self.data,
-                &mut sounds,
-            );
-            if let Err(e) = frame {
-                self.failed.get_or_insert(e.message);
-            }
+        if matches!(self.phase, Some(Phase::Level { .. })) && self.scripts.is_some() {
+            tracing::info_span!("engine.scripts").in_scope(|| {
+                if let (Some(Phase::Level { level, .. }), Some(scripts)) =
+                    (&mut self.phase, &mut self.scripts)
+                    && let Err(e) = crate::scripts::level_frame(
+                        scripts,
+                        level,
+                        tree,
+                        &self.data,
+                        self.clock,
+                        self.pause.is_on(),
+                    )
+                {
+                    self.failed.get_or_insert(e.message);
+                }
+                // The stalkers' motions (stalker-motions.md 3.2).
+                if let (Some(Phase::Level { level, .. }), Some(scripts)) =
+                    (&mut self.phase, &mut self.scripts)
+                    && let Err(e) = crate::scripts::stalker_motions_frame(
+                        scripts,
+                        level,
+                        tree,
+                        &self.data,
+                        self.pause.is_on(),
+                    )
+                {
+                    self.failed.get_or_insert(e.message);
+                }
+                // The traders' motion channels follow, their check after the level
+                // update (scripted-motion-channels.md 4.1).
+                if let (Some(Phase::Level { level, .. }), Some(scripts)) =
+                    (&mut self.phase, &mut self.scripts)
+                {
+                    let mut sounds = crate::core::scripted_motion_channels::SystemSounds {
+                        system: audio.sounds(),
+                        tree,
+                        aliases: &self.data.aliases,
+                    };
+                    let frame = crate::scripts::motion_channels_frame(
+                        scripts,
+                        level,
+                        tree,
+                        &self.data,
+                        &mut sounds,
+                    );
+                    if let Err(e) = frame {
+                        self.failed.get_or_insert(e.message);
+                    }
+                }
+            });
         }
         // A fatal error the level met, or a placed effect's group
         // (particle-groups.md 2.3): the game ends with it.
@@ -1674,7 +1697,7 @@ impl App {
                 overlay,
                 ..
             }) => {
-                let v = level.player().view();
+                let v = level.camera().view;
                 sounds.set_listener(Listener {
                     position: v.eye,
                     direction: v.direction,
@@ -1869,6 +1892,7 @@ impl App {
                 self.pause.is_on(),
             );
         }
+        let effective_supersample = self.effective_supersample();
         if let Some(Phase::Level { level, .. }) = &mut self.phase {
             // The lamps' clock (hanging-lamps.md 4.3).
             level.set_global_clock(self.global_clock.now());
@@ -1877,9 +1901,12 @@ impl App {
             level_settings(
                 level,
                 &self.console,
-                (self.video, self.supersample),
+                (self.video, effective_supersample),
                 self.sound_run.wind.strength,
             );
+            level.set_xr_eye_height(self.xr_eye_height);
+            level.set_xr_oversample(self.xr_oversample);
+            level.set_stereo_view(self.stereo_view);
             // The previous frame's physics timers (physics-world.md 6).
             self.stats.physics_measured(level.take_physics_timers());
             // player-hits.md 3: the immunities follow `g_game_difficulty`.
@@ -1890,11 +1917,12 @@ impl App {
         let now = self.clock;
         let title = self.opening(false);
         let in_game = self.opening(true);
+        let ui_video = self.ui_video();
         let data = &self.data;
         let phase = self
             .phase
             .get_or_insert_with(|| Phase::Startup(Startup::new(now)));
-        let resolutions = (self.native, self.video);
+        let resolutions = (self.native, ui_video);
         match phase {
             Phase::Startup(startup) => {
                 startup.update(data, now, quit_presses(data, input), audio);
@@ -1903,7 +1931,9 @@ impl App {
                 }
                 if startup.finished(data) {
                     // Shown within one frame of the sequence's end.
-                    *phase = Phase::Menu(TitleMenu::open(data, now, input, audio, title));
+                    let mut menu = TitleMenu::open(data, now, input, audio, title);
+                    menu.resized(data, ui_video);
+                    *phase = Phase::Menu(menu);
                     self.screens.menu_opened();
                 }
             }
@@ -1933,11 +1963,13 @@ impl App {
                         crate::scripts::set_resolution(scripts, self.video);
                     }
                     self.supersample = supersample(&self.console);
-                    self.full_screen_request =
-                        display_mode_request(&self.console, self.page_full_screen);
+                    if self.screens.xr_video_mode().is_none() {
+                        self.full_screen_request =
+                            display_mode_request(&self.console, self.page_full_screen);
+                    }
                     // A device reset (texture-quality-filtering.md 7.3).
                     self.samplers.reset(&self.console);
-                    menu.resized(data, self.video);
+                    menu.resized(data, self.xr_ui_resolution.unwrap_or(self.video));
                 }
                 if out.sound_restart {
                     // `snd_restart`, after `vid_restart` (options-screens.md
@@ -2084,13 +2116,16 @@ impl App {
                 }
                 match step {
                     Ok(None) => {}
-                    Ok(Some((level, screen))) => {
+                    Ok(Some((mut level, screen))) => {
+                        level.set_xr_eye_height(self.xr_eye_height);
+                        level.set_xr_oversample(self.xr_oversample);
+                        level.set_stereo_view(self.stereo_view);
                         // The level's in-game interface: the inventory
                         // screen's layout at the `_16` rule of now
                         // (inventory-screen.md section 2), then the PDA
                         // window, its tab bar laid out in the fonts of now
                         // (pda-window.md 1, 3.2).
-                        let video = self.video;
+                        let video = ui_video;
                         // The talk window with them (talk-window.md 1).
                         let interface = InventoryScreen::load(tree, data, video).and_then(|i| {
                             let fonts = self.assets.fonts(tree, data, video.height)?;
@@ -2167,11 +2202,13 @@ impl App {
                         crate::scripts::set_resolution(scripts, self.video);
                     }
                     self.supersample = supersample(&self.console);
-                    self.full_screen_request =
-                        display_mode_request(&self.console, self.page_full_screen);
+                    if self.screens.xr_video_mode().is_none() {
+                        self.full_screen_request =
+                            display_mode_request(&self.console, self.page_full_screen);
+                    }
                     // A device reset (texture-quality-filtering.md 7.3).
                     self.samplers.reset(&self.console);
-                    menu.resized(data, self.video);
+                    menu.resized(data, self.xr_ui_resolution.unwrap_or(self.video));
                 }
                 if out.sound_restart {
                     // `snd_restart`, after `vid_restart` (options-screens.md
@@ -2367,9 +2404,9 @@ impl App {
                     let keys = inventory_keys(data, level.controls());
                     level.controls_mut().keys_only = Some(keys.used());
                     // Measured with once per size drawn at.
-                    if self.menu_font.as_ref().map(|(r, _)| *r) != Some(self.video) {
-                        match menu_font(tree, data, &mut self.assets, screen, self.video) {
-                            Ok(f) => self.menu_font = Some((self.video, f)),
+                    if self.menu_font.as_ref().map(|(r, _)| *r) != Some(ui_video) {
+                        match menu_font(tree, data, &mut self.assets, screen, ui_video) {
+                            Ok(f) => self.menu_font = Some((ui_video, f)),
                             Err(e) => {
                                 self.failed.get_or_insert(e.to_string());
                                 return;
@@ -2425,7 +2462,7 @@ impl App {
                     let player = pda_window::map::MapPlayer {
                         level: &level.world().name,
                         position: [x, z],
-                        yaw: p.angles().yaw,
+                        yaw: level.camera().yaw,
                     };
                     window.update(pda_window::Frame {
                         data,
@@ -2531,6 +2568,142 @@ impl App {
     /// menu or a screen of it already open stays as it is, and nothing opens
     /// during the loading or the intro. The platform suspends its audio
     /// output and idles its frame loop meanwhile.
+    /// Sets or clears the WebXR stereo head pose and per-eye asymmetric inputs
+    /// for stereo world rendering (`docs/architecture/vr.md` §Stereo rendering).
+    pub fn set_stereo_view(
+        &mut self,
+        stereo: Option<(
+            crate::render::xr::Pose,
+            [crate::render::xr::StereoEyeInput; 2],
+        )>,
+    ) {
+        self.stereo_view = stereo;
+        if let Some(Phase::Level { level, .. }) = &self.phase {
+            level.set_stereo_view(stereo);
+        }
+    }
+
+    /// Sets or clears the player-configured VR standing eye height in metres
+    /// (`[1.38, 2.00]`; `None` uses Marked One's `1.53 m` default), forwarding
+    /// immediately to any running level and preserving it across level loads
+    /// and save restores (`docs/architecture/vr.md`).
+    pub fn set_xr_eye_height(&mut self, height: Option<f32>) {
+        let clamped = height.filter(|h| h.is_finite() && *h > 0.0).map(|h| {
+            h.clamp(
+                crate::level::XR_MIN_EYE_HEIGHT,
+                crate::level::XR_MAX_EYE_HEIGHT,
+            )
+        });
+        self.xr_eye_height = clamped;
+        if let Some(Phase::Level { level, .. }) = &mut self.phase {
+            level.set_xr_eye_height(clamped);
+        }
+    }
+
+    /// Configured VR standing eye height override, if any.
+    pub fn xr_eye_height(&self) -> Option<f32> {
+        self.xr_eye_height
+    }
+
+    /// Sets the stereo XR world oversample factor (`[1.0, 2.0]`; values `< 1.0`
+    /// or non-finite clamp/fall back to `1.0`), forwarding immediately to any
+    /// running level and preserving it across level loads (`docs/architecture/vr.md`).
+    pub fn set_xr_oversample(&mut self, scale: f32) {
+        let clamped = if scale.is_finite() {
+            scale.clamp(1.0, 2.0)
+        } else {
+            1.0
+        };
+        self.xr_oversample = clamped;
+        if let Some(Phase::Level { level, .. }) = &mut self.phase {
+            level.set_xr_oversample(clamped);
+        }
+    }
+
+    /// Configured stereo XR world oversample factor (`[1.0, 2.0]`).
+    pub fn xr_oversample(&self) -> f32 {
+        self.xr_oversample
+    }
+
+    /// Rotates the active level's WebXR stage yaw by `delta_yaw` radians
+    /// (`docs/architecture/vr.md` §Camera, movement and comfort).
+    pub fn xr_snap_turn(&mut self, delta_yaw: f32) {
+        if let Some(Phase::Level { level, .. }) = &mut self.phase {
+            level.xr_snap_turn(delta_yaw);
+        }
+    }
+
+    /// Resets the active level's WebXR stage anchor (`XRReferenceSpace` `reset`).
+    pub fn xr_reanchor(&self) {
+        if let Some(Phase::Level { level, .. }) = &self.phase {
+            level.xr_reanchor();
+        }
+    }
+
+    /// Enables or disables automatic [`crate::on_screen_keyboard::OnScreenKeyboard`]
+    /// activation on the save screen (`docs/architecture/vr.md` §World-space UI).
+    pub fn set_on_screen_keyboard(&mut self, on: bool) {
+        self.screens.set_on_screen_keyboard(on);
+    }
+
+    pub(crate) fn ui_video(&self) -> Resolution {
+        self.xr_ui_resolution.unwrap_or(self.video)
+    }
+
+    /// Sets or clears the offscreen UI target resolution (`1600 × 1200` `4:3`)
+    /// while a WebXR session owns the screen, keeping [`App::video_mode`] (`vid_mode`)
+    /// untouched (`docs/architecture/vr.md` §World-space UI).
+    pub fn set_xr_ui_resolution(&mut self, resolution: Option<Resolution>) {
+        let was_wide = self.ui_video().is_wide();
+        self.xr_ui_resolution = resolution;
+        let ui_video = self.ui_video();
+        if ui_video.is_wide() != was_wide {
+            self.screens.clear_layout_cache();
+        }
+        match &mut self.phase {
+            Some(Phase::Menu(menu)) => menu.resized(&self.data, ui_video),
+            Some(Phase::Level {
+                menu: Some(menu), ..
+            }) => menu.resized(&self.data, ui_video),
+            _ => {}
+        }
+    }
+
+    /// Configured WebXR UI target resolution override, if any.
+    pub fn xr_ui_resolution(&self) -> Option<Resolution> {
+        self.xr_ui_resolution
+    }
+
+    /// Sets or clears the live WebXR per-eye swapchain resolution for the
+    /// options screen (`docs/architecture/screens.md`, #1333), disabling
+    /// flat-only display controls and forcing `Scene` presentation
+    /// supersampling to `1` while `Some` without mutating `Console` / `user.ltx`.
+    pub fn set_xr_video_mode(&mut self, eye_resolution: Option<Resolution>) {
+        self.screens.set_xr_video_mode(eye_resolution);
+        if eye_resolution.is_none() {
+            self.supersample = supersample(&self.console);
+            self.screens
+                .sync_flat_video_controls(&self.data, &self.console, self.native);
+        }
+        let effective = self.effective_supersample();
+        if let Some(Phase::Level { level, .. }) = &mut self.phase {
+            level.set_supersample(effective);
+        }
+    }
+
+    /// Configured live WebXR per-eye swapchain resolution, if any.
+    pub fn xr_video_mode(&self) -> Option<Resolution> {
+        self.screens.xr_video_mode()
+    }
+
+    fn effective_supersample(&self) -> u32 {
+        if self.screens.xr_video_mode().is_some() {
+            1
+        } else {
+            self.supersample
+        }
+    }
+
     pub fn set_hidden(&mut self, hidden: bool, input: &Input, audio: &mut dyn AudioOut) {
         if hidden == self.hidden {
             return;
@@ -2630,14 +2803,17 @@ impl App {
             crate::scripts::set_resolution(scripts, self.video);
         }
         self.supersample = supersample(&self.console);
-        self.full_screen_request = display_mode_request(&self.console, self.page_full_screen);
+        if self.xr_video_mode().is_none() {
+            self.full_screen_request = display_mode_request(&self.console, self.page_full_screen);
+        }
         // A device reset (texture-quality-filtering.md 7.3).
         self.samplers.reset(&self.console);
+        let ui_video = self.ui_video();
         match &mut self.phase {
-            Some(Phase::Menu(menu)) => menu.resized(&self.data, self.video),
+            Some(Phase::Menu(menu)) => menu.resized(&self.data, ui_video),
             Some(Phase::Level {
                 menu: Some(menu), ..
-            }) => menu.resized(&self.data, self.video),
+            }) => menu.resized(&self.data, ui_video),
             _ => {}
         }
     }
@@ -2693,7 +2869,7 @@ impl App {
     pub fn set_full_screen(&mut self, on: bool, supported: bool) {
         self.screens.set_full_screen_supported(supported);
         self.page_full_screen = supported.then_some(on);
-        if supported && self.console.on("rs_fullscreen") != on {
+        if supported && self.xr_video_mode().is_none() && self.console.on("rs_fullscreen") != on {
             let value = if on { "on" } else { "off" };
             self.console.exec(&format!("rs_fullscreen {value}"));
         }
@@ -2746,7 +2922,7 @@ impl App {
             frame_settings(
                 scene,
                 &self.console,
-                self.supersample,
+                self.effective_supersample(),
                 &self.samplers,
                 self.texture_quality(),
                 self.frame_ms,
@@ -2798,6 +2974,7 @@ impl App {
     }
 
     fn compose_scene(&mut self, tree: &dyn Vfs, resolution: Resolution) -> io::Result<Scene> {
+        let effective_supersample = self.effective_supersample();
         let mut ctx = Ctx {
             tree,
             data: &self.data,
@@ -2806,7 +2983,7 @@ impl App {
             surface: crate::draw::Surface::screen(resolution),
             clock_ms: self.clock,
         };
-        let menu_surface = main_menu_surface(resolution, self.supersample);
+        let menu_surface = main_menu_surface(resolution, effective_supersample);
         match &self.phase {
             None => Ok(Scene::new(resolution)),
             Some(Phase::Startup(s)) => s.scene(&mut ctx),
@@ -5056,5 +5233,164 @@ mod tests {
         let s = splash_scene(Resolution::new(1920, 1080), (500, 268));
         assert_eq!(s.sprites[0].bounds(), [709.5, 405.5, 1209.5, 673.5]);
         assert_eq!(s.sprites[0].texture, TextureId::Splash);
+    }
+
+    #[test]
+    fn set_xr_eye_height_and_oversample_clamp_and_forward_to_running_and_subsequent_levels() {
+        let (tree, mut app, mut input, mut audio) = in_level();
+        assert_eq!(app.xr_eye_height(), None);
+        assert_eq!(app.level().unwrap().xr_eye_height(), None);
+        assert_eq!(app.xr_oversample(), 1.0);
+        assert_eq!(app.level().unwrap().xr_oversample(), 1.0);
+
+        app.set_xr_eye_height(Some(1.10));
+        assert_eq!(app.xr_eye_height(), Some(1.38));
+        assert_eq!(app.level().unwrap().xr_eye_height(), Some(1.38));
+
+        app.set_xr_eye_height(Some(1.75));
+        assert_eq!(app.xr_eye_height(), Some(1.75));
+        assert_eq!(app.level().unwrap().xr_eye_height(), Some(1.75));
+
+        app.set_xr_eye_height(Some(2.50));
+        assert_eq!(app.xr_eye_height(), Some(2.00));
+        assert_eq!(app.level().unwrap().xr_eye_height(), Some(2.00));
+
+        // Oversample clamps to `[1.0, 2.0]` (sub-1.0 is handled on XRWebGLLayer)
+        // while keeping `StereoViews::target_size` at the `1.0×` base eye viewport
+        // and `EyeView::viewport` in XRWebGLLayer pixels (#1321).
+        let head = crate::render::xr::Pose {
+            position: [0.0, 1.53, 0.0],
+            orientation: [0.0, 0.0, 0.0, 1.0],
+        };
+        let fov = crate::render::xr::FovTangents {
+            up: 0.75,
+            down: -0.75,
+            left: -0.75,
+            right: 0.75,
+        };
+        let eyes = [
+            crate::render::xr::StereoEyeInput {
+                pose: head,
+                fov,
+                viewport: [0, 0, 500, 520],
+            },
+            crate::render::xr::StereoEyeInput {
+                pose: head,
+                fov,
+                viewport: [500, 0, 512, 520],
+            },
+        ];
+        app.set_stereo_view(Some((head, eyes)));
+        assert_eq!(
+            app.level().unwrap().stereo_views().unwrap().target_size,
+            (512, 520)
+        );
+
+        app.set_xr_oversample(0.5);
+        assert_eq!(app.xr_oversample(), 1.0);
+        app.set_xr_oversample(f32::NAN);
+        assert_eq!(app.xr_oversample(), 1.0);
+
+        app.set_xr_oversample(1.5);
+        assert_eq!(app.xr_oversample(), 1.5);
+        assert_eq!(app.level().unwrap().xr_oversample(), 1.5);
+        let scaled = app.level().unwrap().stereo_views().unwrap();
+        assert_eq!(scaled.target_size, (512, 520));
+        assert_eq!(scaled.eyes[0].viewport, [0, 0, 500, 520]);
+        assert_eq!(scaled.eyes[1].viewport, [500, 0, 512, 520]);
+
+        app.set_xr_oversample(3.0);
+        assert_eq!(app.xr_oversample(), 2.0);
+        assert_eq!(
+            app.level().unwrap().stereo_views().unwrap().target_size,
+            (512, 520)
+        );
+
+        // A newly attached level picks up `App::xr_eye_height` and
+        // `App::xr_oversample` on the next update too.
+        let controls = app.data.controls.clone();
+        if let Some(Phase::Level { level, .. }) = &mut app.phase {
+            **level = LevelScreen::empty(controls, 0);
+            assert_eq!(level.xr_eye_height(), None);
+            assert_eq!(level.xr_oversample(), 1.0);
+        }
+        app.update(&tree, 16.0, &mut input, &mut audio);
+        assert_eq!(app.level().unwrap().xr_eye_height(), Some(2.00));
+        assert_eq!(app.level().unwrap().xr_oversample(), 2.0);
+
+        app.set_xr_eye_height(None);
+        app.set_xr_oversample(1.0);
+        assert_eq!(app.xr_eye_height(), None);
+        assert_eq!(app.level().unwrap().xr_eye_height(), None);
+        assert_eq!(app.xr_oversample(), 1.0);
+        assert_eq!(app.level().unwrap().xr_oversample(), 1.0);
+    }
+
+    #[test]
+    fn set_xr_ui_resolution_uses_4_by_3_1600x1200_ui_without_altering_video_mode() {
+        let (_tree, mut app, _input, _audio) = in_level();
+        app.set_video_mode(Resolution::new(1920, 1080));
+        assert_eq!(app.video_mode(), Resolution::new(1920, 1080));
+        assert_eq!(app.xr_ui_resolution(), None);
+        assert!(app.ui_video().is_wide());
+
+        let xr_res = Resolution::new(
+            crate::render::xr::XR_UI_TARGET_WIDTH,
+            crate::render::xr::XR_UI_TARGET_HEIGHT,
+        );
+        app.set_xr_ui_resolution(Some(xr_res));
+        assert_eq!(app.xr_ui_resolution(), Some(xr_res));
+        assert_eq!(app.ui_video(), Resolution::new(1600, 1200));
+        assert!(!app.ui_video().is_wide());
+        assert_eq!(app.video_mode(), Resolution::new(1920, 1080));
+
+        app.set_xr_ui_resolution(None);
+        assert_eq!(app.xr_ui_resolution(), None);
+        assert_eq!(app.ui_video(), Resolution::new(1920, 1080));
+        assert!(app.ui_video().is_wide());
+    }
+
+    #[test]
+    fn xr_video_mode_forces_scene_supersample_to_one_and_resumes_flat_on_exit() {
+        let (tree, mut app, mut input, mut audio) = in_level();
+        app.set_supersample(4);
+        app.set_full_screen(false, true);
+        app.exec("rs_fullscreen on");
+        let flat = Resolution::new(1024, 768);
+        let xr_ui = Resolution::new(1600, 1200);
+        assert_eq!(app.scene(&tree, flat).unwrap().presentation.supersample, 4);
+
+        let eye_res = Resolution::new(2064, 2208);
+        app.set_xr_video_mode(Some(eye_res));
+        assert_eq!(app.xr_video_mode(), Some(eye_res));
+        assert_eq!(app.scene(&tree, xr_ui).unwrap().presentation.supersample, 1);
+
+        // Open the in-game menu and verify menu scenes (feeding MenuLens) also
+        // present with supersample == 1 and ignore fullscreen requests in VR.
+        press(&mut input, Key::Escape);
+        app.update(&tree, 32.0, &mut input, &mut audio);
+        input.end_frame();
+        assert!(menu_open(&app));
+        assert_eq!(app.scene(&tree, xr_ui).unwrap().presentation.supersample, 1);
+        app.exec("vid_restart");
+        app.update(&tree, 48.0, &mut input, &mut audio);
+        input.end_frame();
+        assert_eq!(app.take_full_screen_request(), None);
+        assert!(app.console().on("rs_fullscreen"));
+
+        // Browser fullscreen events during VR do not overwrite rs_fullscreen.
+        app.set_full_screen(false, true);
+        assert!(app.console().on("rs_fullscreen"));
+
+        // Leaving VR restores Console's r__supersample on both menu and level scenes.
+        app.exec("r__supersample 2");
+        app.set_xr_video_mode(None);
+        assert_eq!(app.xr_video_mode(), None);
+        assert_eq!(app.scene(&tree, flat).unwrap().presentation.supersample, 2);
+        press(&mut input, Key::Escape);
+        app.update(&tree, 64.0, &mut input, &mut audio);
+        input.end_frame();
+        assert!(!menu_open(&app));
+        assert_eq!(app.scene(&tree, flat).unwrap().presentation.supersample, 2);
     }
 }

@@ -698,3 +698,340 @@ fn the_title_menu_opens_the_options_screen() {
             .contains("bind forward kT\r\n")
     );
 }
+
+#[test]
+fn xr_video_mode_locks_flat_display_options_and_shows_eye_resolution() {
+    use volya_engine::app::{App, AppState};
+    use volya_engine::audio::Silent;
+
+    let Some(archives) = gog_archives::archives() else {
+        return;
+    };
+    let cache = archives[0].file.parent().unwrap();
+    let root = StdVfs::new(cache);
+    let tree = DbVfs::open_game(&root, Some("mods")).unwrap();
+    let mut data = GameData::load(&tree, None, XGA).unwrap();
+    data.set_user_config(shipped_user_ltx());
+
+    let opt = OptionsData::load(&tree, &data, XGA).unwrap();
+    let screen = OptionsScreen::new(&data, &opt).unwrap();
+    let mut console = data.console();
+    console.exec("vid_mode 1280x720");
+    console.exec("r__supersample 3");
+    console.exec("rs_fullscreen on");
+    console.exec("rs_v_sync off");
+    console.exec("rs_refresh_60hz on");
+
+    let mut run = Run {
+        data: &data,
+        screen,
+        console,
+        input: Input::new(),
+        now: 1000,
+    };
+    let wide = Resolution::new(1920, 1080);
+    run.screen
+        .open(run.data, &mut run.console, wide, run.now, [512.0, 384.0]);
+    run.screen.set_full_screen_supported(true);
+    assert_eq!(run.control("list_resolution").value, "1280x720");
+    assert_eq!(run.control("track_ssample").value, "3");
+
+    // Open `list_resolution` in flat mode, then enter VR: the open resolution
+    // dropdown closes at once, all five flat-only controls disable, and
+    // `list_resolution` / `track_ssample` show live VR values without mutating Console.
+    run.click(centre(run.control("list_resolution").rect));
+    assert_eq!(run.state().open_list.as_deref(), Some("list_resolution"));
+
+    let quest3_eye = Resolution::new(2064, 2208);
+    run.screen.set_xr_video_mode(Some(quest3_eye));
+    assert_eq!(run.screen.xr_video_mode(), Some(quest3_eye));
+    assert_eq!(run.state().open_list, None);
+
+    const LOCKED: [&str; 5] = [
+        "check_fullscreen",
+        "list_resolution",
+        "track_ssample",
+        "check_vsync",
+        "check_60hz",
+    ];
+    for name in LOCKED {
+        let c = run.control(name);
+        assert!(!c.enabled, "{name} should be disabled in VR");
+        assert!(!c.changed, "{name} should not count as changed in VR");
+    }
+    assert_eq!(run.control("list_resolution").value, "2064x2208");
+    assert_eq!(run.control("track_ssample").value, "1");
+    assert_eq!(run.console.video_mode(), (1280, 720));
+    assert_eq!(run.console.status("r__supersample").as_deref(), Some("3"));
+
+    // All other Video / Advanced Video controls remain enabled as usual.
+    for name in [
+        "list_presets",
+        "list_renderer",
+        "track_brightness",
+        "track_contrast",
+        "track_gamma",
+        "track_vis_dist",
+        "track_geometry_lod",
+        "track_detail_density",
+        "track_texture_lod",
+        "track_aniso",
+        "check_npc_torch",
+    ] {
+        assert!(
+            run.control(name).enabled,
+            "{name} should stay enabled in VR"
+        );
+    }
+
+    // Live eye-resolution change while Options is open updates `list_resolution`.
+    let boosted_eye = Resolution::new(2580, 2760);
+    run.screen.set_xr_video_mode(Some(boosted_eye));
+    assert_eq!(run.control("list_resolution").value, "2580x2760");
+    run.screen.set_xr_video_mode(Some(quest3_eye));
+    assert_eq!(run.control("list_resolution").value, "2064x2208");
+
+    // Clicks on `check_fullscreen` and `list_resolution` are ignored.
+    run.click(centre(run.control("check_fullscreen").rect));
+    assert_eq!(run.control("check_fullscreen").value, "on");
+    run.click(centre(run.control("list_resolution").rect));
+    assert_eq!(run.state().open_list, None);
+
+    // Switch to Advanced Video: verify `track_ssample` thumb is drawn at minimum
+    // (`r.x`, value 1.0) and ignores clicks/drags, and `check_vsync` / `check_60hz`
+    // ignore clicks even when scrolled into view.
+    run.click(run.button("btn_advanced"));
+    assert_eq!(run.state().page, Page::Advanced);
+    let mut assets = Assets::default();
+    {
+        let mut ctx = Ctx {
+            tree: &tree,
+            data: run.data,
+            assets: &mut assets,
+            resolution: XGA,
+            surface: volya_engine::draw::Surface::screen(XGA),
+            clock_ms: run.now,
+        };
+        let sc = run.screen.scene(&mut ctx).unwrap();
+        let thumb = sc.first("track_ssample thumb").expect("ssample thumb");
+        let bar_x = run.control("track_ssample").rect[0];
+        assert!((thumb.corners[0][0] - (bar_x - 0.5)).abs() < 1.0);
+    }
+    let ss_rect = run.control("track_ssample").rect;
+    let right_end = [ss_rect[0] + ss_rect[2] - 4.0, ss_rect[1] + 10.0];
+    run.input.handle(Event::PointerMoved {
+        at: [ss_rect[0] + 12.0, ss_rect[1] + 10.0],
+    });
+    run.input.handle(Event::PointerButton {
+        at: None,
+        button: MouseButton::Left,
+        pressed: true,
+        time: 0.0,
+    });
+    run.frame();
+    run.input.handle(Event::PointerMoved { at: right_end });
+    run.frame();
+    run.input.handle(Event::PointerButton {
+        at: None,
+        button: MouseButton::Left,
+        pressed: false,
+        time: 0.0,
+    });
+    run.frame();
+    assert_eq!(run.control("track_ssample").value, "1");
+    assert_eq!(run.console.status("r__supersample").as_deref(), Some("3"));
+
+    for _ in 0..3 {
+        run.input.handle(Event::PointerMoved { at: [700.0, 400.0] });
+        run.input.handle(Event::Wheel { steps: 1 });
+        run.frame();
+    }
+    assert_eq!(run.state().scroll[0], 78);
+    run.click(centre(run.control("check_vsync").rect));
+    run.click(centre(run.control("check_60hz").rect));
+    assert_eq!(run.control("check_vsync").value, "off");
+    assert_eq!(run.control("check_60hz").value, "on");
+
+    // Toggle an unrelated checkbox (`check_npc_torch`), then leave VR while
+    // Options is open: flat controls re-enable (respecting `full_screen_supported`),
+    // `list_resolution` and `track_ssample` restore Console's values, and the
+    // unsaved edit on `check_npc_torch` is preserved.
+    assert_eq!(run.control("check_npc_torch").value, "on");
+    run.click(centre(run.control("check_npc_torch").rect));
+    assert_eq!(run.control("check_npc_torch").value, "off");
+
+    run.screen.set_full_screen_supported(false);
+    run.screen.set_xr_video_mode(None);
+    assert_eq!(run.screen.xr_video_mode(), None);
+    assert!(!run.control("check_fullscreen").enabled);
+    for name in [
+        "list_resolution",
+        "track_ssample",
+        "check_vsync",
+        "check_60hz",
+    ] {
+        assert!(
+            run.control(name).enabled,
+            "{name} should re-enable outside VR"
+        );
+    }
+    run.screen.set_full_screen_supported(true);
+    assert!(run.control("check_fullscreen").enabled);
+    assert_eq!(run.control("list_resolution").value, "1280x720");
+    assert_eq!(run.control("track_ssample").value, "3");
+    assert_eq!(run.control("check_npc_torch").value, "off");
+
+    // End-to-end through `App`: enter VR, open Options, switch preset from Low
+    // to Extreme and click Apply — Extreme applies in Console while flat
+    // `vid_mode` / `rs_fullscreen` / `rs_v_sync` / `rs_refresh_60hz` stay intact,
+    // `App::scene` forces `presentation.supersample == 1`, and leaving VR resumes
+    // Console's `r__supersample == 2`.
+    let mut app_data = GameData::load(&tree, None, XGA).unwrap();
+    app_data.set_user_config(shipped_user_ltx());
+    let mut app = App::new(app_data).unwrap();
+    app.resized(wide);
+    app.set_video_mode(Resolution::new(1280, 720));
+    app.exec("_preset Low");
+    app.exec("rs_fullscreen off");
+    app.exec("rs_v_sync on");
+    app.exec("rs_refresh_60hz off");
+    app.set_full_screen(false, true);
+    app.set_xr_ui_resolution(Some(Resolution::new(1600, 1200)));
+    app.set_xr_video_mode(Some(quest3_eye));
+
+    let mut input = Input::new();
+    let mut t = 0.0;
+    let step_keys = |app: &mut App, input: &mut Input, t: &mut f64, keys: &[Key]| {
+        for &key in keys {
+            input.handle(Event::Key { key, pressed: true });
+            input.handle(Event::Key {
+                key,
+                pressed: false,
+            });
+        }
+        *t += 100.0;
+        app.update(&tree, *t, input, &mut Silent);
+        input.end_frame();
+    };
+    let app_click = |app: &mut App, input: &mut Input, t: &mut f64, at: [f32; 2]| {
+        input.handle(Event::PointerMoved { at });
+        for pressed in [true, false] {
+            input.handle(Event::PointerButton {
+                at: None,
+                button: MouseButton::Left,
+                pressed,
+                time: *t,
+            });
+            *t += 16.0;
+            app.update(&tree, *t, input, &mut Silent);
+            input.end_frame();
+        }
+    };
+
+    step_keys(&mut app, &mut input, &mut t, &[]);
+    for _ in 0..5 {
+        step_keys(&mut app, &mut input, &mut t, &[Key::Escape]);
+    }
+    // Open Options from the title menu.
+    for _ in 0..3 {
+        step_keys(&mut app, &mut input, &mut t, &[Key::Down]);
+    }
+    step_keys(&mut app, &mut input, &mut t, &[Key::Enter]);
+
+    let options_state = |app: &App| -> OptionsState {
+        let AppState::Menu { menu, .. } = app.state() else {
+            panic!("expected menu");
+        };
+        *menu.options.expect("expected open options")
+    };
+    let find_ctrl = |s: &OptionsState, name: &str| {
+        s.controls
+            .iter()
+            .find(|c| c.name == name)
+            .unwrap_or_else(|| panic!("no {name}"))
+            .clone()
+    };
+    let find_btn = |s: &OptionsState, name: &str| {
+        let b = s.buttons.iter().find(|b| b.name == name).unwrap();
+        centre(b.rect)
+    };
+
+    let s = options_state(&app);
+    assert_eq!(find_ctrl(&s, "list_resolution").value, "2064x2208");
+    assert_eq!(find_ctrl(&s, "track_ssample").value, "1");
+    assert!(!find_ctrl(&s, "track_ssample").enabled);
+
+    // Choose `_preset Extreme` (entry 4) and click Apply.
+    let preset_rect = find_ctrl(&s, "list_presets").rect;
+    app_click(&mut app, &mut input, &mut t, centre(preset_rect));
+    app_click(
+        &mut app,
+        &mut input,
+        &mut t,
+        [
+            preset_rect[0] + 20.0,
+            preset_rect[1] + 23.0 + 4.0 * 18.0 + 9.0,
+        ],
+    );
+    let s = options_state(&app);
+    assert_eq!(find_ctrl(&s, "list_presets").value, "максимальные");
+    assert_eq!(find_ctrl(&s, "list_resolution").value, "2064x2208");
+    assert_eq!(find_ctrl(&s, "track_ssample").value, "1");
+    assert!(!find_ctrl(&s, "track_ssample").enabled);
+    assert_eq!(find_ctrl(&s, "track_aniso").value, "16");
+
+    app_click(&mut app, &mut input, &mut t, find_btn(&s, "btn_accept"));
+    let AppState::Menu { menu, .. } = app.state() else {
+        panic!("expected menu after Apply");
+    };
+    assert!(menu.options.is_none());
+
+    // Extreme applied in Console, flat display settings preserved, and App's
+    // Scene runs with presentation.supersample == 1 while in VR.
+    assert_eq!(app.console().status("_preset").as_deref(), Some("Extreme"));
+    assert_eq!(app.console().status("r__tf_aniso").as_deref(), Some("16"));
+    assert_eq!(
+        app.console().status("r__detail_density").as_deref(),
+        Some("0.2")
+    );
+    assert_eq!(app.console().status("r__supersample").as_deref(), Some("2"));
+    assert_eq!(app.console().video_mode(), (1280, 720));
+    assert!(!app.console().on("rs_fullscreen"));
+    assert!(app.console().on("rs_v_sync"));
+    assert!(!app.console().on("rs_refresh_60hz"));
+    let saved = String::from_utf8(app.take_save().unwrap()).unwrap();
+    assert!(saved.contains("vid_mode 1280x720\r\n"));
+    assert!(saved.contains("r__supersample 2\r\n"));
+    assert!(saved.contains("rs_fullscreen off\r\n"));
+    assert!(saved.contains("rs_v_sync on\r\n"));
+    assert!(saved.contains("rs_refresh_60hz off\r\n"));
+
+    let xr_scene = app.scene(&tree, Resolution::new(1600, 1200)).unwrap();
+    assert_eq!(xr_scene.presentation.supersample, 1);
+
+    // Reopen Options in VR, then leave VR while Options is open (with identical
+    // 4:3 UI aspect so the screen stays open): flat values restore from Console
+    // and App resumes Console's r__supersample == 2.
+    app.set_video_mode(XGA);
+    step_keys(&mut app, &mut input, &mut t, &[Key::Enter]);
+    let s = options_state(&app);
+    assert_eq!(find_ctrl(&s, "list_resolution").value, "2064x2208");
+    assert_eq!(find_ctrl(&s, "track_ssample").value, "1");
+
+    app.set_xr_ui_resolution(None);
+    app.set_xr_video_mode(None);
+    let s = options_state(&app);
+    for name in LOCKED {
+        assert!(
+            find_ctrl(&s, name).enabled,
+            "{name} enabled after leaving VR"
+        );
+    }
+    assert_eq!(find_ctrl(&s, "list_resolution").value, "1024x768");
+    assert_eq!(find_ctrl(&s, "track_ssample").value, "2");
+    let flat_scene = app.scene(&tree, XGA).unwrap();
+    assert_eq!(flat_scene.presentation.supersample, 2);
+    eprintln!(
+        "xr_video_mode_locks_flat_display_options_and_shows_eye_resolution: ran with game data"
+    );
+}

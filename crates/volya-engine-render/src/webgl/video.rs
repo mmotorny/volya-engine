@@ -161,6 +161,7 @@ impl Renderer {
         gl.bind_vertex_array(&self.empty);
         crate::stats::draw();
         gl.draw_arrays(C::TRIANGLES, 0, 3, 1);
+        video.texture.texture.bump_generation();
         crate::stats::submit();
     }
 }

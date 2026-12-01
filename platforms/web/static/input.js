@@ -509,8 +509,9 @@ export function startInput(
     send(["unlock"]);
   });
   let polling = false;
+  let xrActive = false;
   const poll = () => {
-    if (!capture) return;
+    if (!capture || xrActive) return;
     const list = navigator.getGamepads?.();
     if (!list) return;
     let hasStandard = false;
@@ -551,7 +552,7 @@ export function startInput(
     });
   };
   const pollFrame = () => {
-    if (!capture) {
+    if (!capture || xrActive) {
       polling = false;
       return;
     }
@@ -580,7 +581,16 @@ export function startInput(
     // The engine takes touch gestures (no scrolling or zooming).
     document.documentElement.toggleAttribute("data-engine-input", on);
     pads.clear();
-    if (!pollExternally && on && !polling) {
+    if (!pollExternally && on && !xrActive && !polling) {
+      polling = true;
+      requestAnimationFrame(pollFrame);
+    }
+  };
+  const setXrActive = (on) => {
+    if (on === xrActive) return;
+    xrActive = on;
+    pads.clear();
+    if (!pollExternally && !on && capture && !polling) {
       polling = true;
       requestAnimationFrame(pollFrame);
     }
@@ -606,7 +616,9 @@ export function startInput(
     setCursor,
     setConsole,
     setConsoleFocused,
+    setXrActive,
     syncViewport,
+    releaseAll,
     poll,
     consoleKeys,
   };

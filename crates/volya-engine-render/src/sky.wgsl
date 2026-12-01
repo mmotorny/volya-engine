@@ -20,9 +20,20 @@ struct Sky {
     // The sun sprite's corners (world) and colour / 255.
     sun_corners: array<vec4<f32>, 4>,
     sun_color: vec4<f32>,
+    // Right-eye matrices for single-pass stereo multiview (`*_mv`).
+    sky_wvp_right: mat4x4<f32>,
+    clouds_wvp_right: mat4x4<f32>,
+    view_projection_right: mat4x4<f32>,
 }
 
 @group(0) @binding(0) var<uniform> sky: Sky;
+
+fn pick_mat(a: mat4x4<f32>, b: mat4x4<f32>, view_id: u32) -> mat4x4<f32> {
+    if view_id != 0u {
+        return b;
+    }
+    return a;
+}
 
 // Each pass below is compiled on its own with the part above (the passes
 // bind different textures at group 1).
@@ -41,6 +52,19 @@ struct SkyOut {
 fn vs_sky(@location(0) p: vec3<f32>, @location(1) c: vec3<f32>) -> SkyOut {
     var out: SkyOut;
     out.clip = sky.sky_wvp * vec4(p, 1.0);
+    out.c = c;
+    return out;
+}
+
+@vertex
+fn vs_sky_mv(
+    @builtin(view_index) view_id: u32,
+    @location(0) p: vec3<f32>,
+    @location(1) c: vec3<f32>,
+) -> SkyOut {
+    let wvp = pick_mat(sky.sky_wvp, sky.sky_wvp_right, view_id);
+    var out: SkyOut;
+    out.clip = wvp * vec4(p, 1.0);
     out.c = c;
     return out;
 }
@@ -66,11 +90,9 @@ struct CloudsOut {
     @location(2) color: vec4<f32>,
 }
 
-// Section 6.3.
-@vertex
-fn vs_clouds(@location(0) p: vec3<f32>) -> CloudsOut {
+fn clouds_vert(p: vec3<f32>, wvp: mat4x4<f32>) -> CloudsOut {
     var out: CloudsOut;
-    out.clip = sky.clouds_wvp * vec4(p, 1.0);
+    out.clip = wvp * vec4(p, 1.0);
     let k0 = sky.clouds_directions.xy * 2.0 - 1.0;
     let k1 = sky.clouds_directions.wz * 2.0 - 1.0;
     let drift = 0.1 * sky.time.x;
@@ -78,6 +100,17 @@ fn vs_clouds(@location(0) p: vec3<f32>) -> CloudsOut {
     out.uv1 = p.xz * 2.8 + k1 * drift * 0.05;
     out.color = vec4(sky.clouds_color.rgb, sky.clouds_color.a * pow(max(p.y, 0.0), 25.0));
     return out;
+}
+
+// Section 6.3.
+@vertex
+fn vs_clouds(@location(0) p: vec3<f32>) -> CloudsOut {
+    return clouds_vert(p, sky.clouds_wvp);
+}
+
+@vertex
+fn vs_clouds_mv(@builtin(view_index) view_id: u32, @location(0) p: vec3<f32>) -> CloudsOut {
+    return clouds_vert(p, pick_mat(sky.clouds_wvp, sky.clouds_wvp_right, view_id));
 }
 
 @fragment
@@ -96,15 +129,24 @@ struct SunOut {
     @location(0) uv: vec2<f32>,
 }
 
+fn sun_vert(i: u32, vp: mat4x4<f32>) -> SunOut {
+    let corner = array(0u, 1u, 2u, 3u, 2u, 1u)[i];
+    var out: SunOut;
+    out.clip = vp * vec4(sky.sun_corners[corner].xyz, 1.0);
+    out.uv = vec2(f32(corner / 2u), f32(corner % 2u));
+    return out;
+}
+
 // Corners 0 … 3 with texture coordinates (0, 0), (0, 1), (1, 0), (1, 1);
 // triangles (0, 1, 2), (3, 2, 1) (section 7.4).
 @vertex
 fn vs_sun(@builtin(vertex_index) i: u32) -> SunOut {
-    let corner = array(0u, 1u, 2u, 3u, 2u, 1u)[i];
-    var out: SunOut;
-    out.clip = sky.view_projection * vec4(sky.sun_corners[corner].xyz, 1.0);
-    out.uv = vec2(f32(corner / 2u), f32(corner % 2u));
-    return out;
+    return sun_vert(i, sky.view_projection);
+}
+
+@vertex
+fn vs_sun_mv(@builtin(vertex_index) i: u32, @builtin(view_index) view_id: u32) -> SunOut {
+    return sun_vert(i, pick_mat(sky.view_projection, sky.view_projection_right, view_id));
 }
 
 // Texel × vertex colour; alpha test ref 2 (section 7.5).

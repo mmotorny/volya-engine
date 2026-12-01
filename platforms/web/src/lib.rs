@@ -658,34 +658,7 @@ mod runtime {
             .map_or_else(js_sys::Date::now, |p| p.time_origin() + p.now())
     }
 
-    /// Runs one animation frame; `time` in milliseconds.
-    #[wasm_bindgen]
-    pub fn frame(time: f64) {
-        if io_busy() && game::is_mounted() {
-            return;
-        }
-        // The diagnostic log's spans (#346): the frame and what runs in it.
-        let span = tracing::info_span!("frame").entered();
-        let start = now();
-        tracing::info_span!("engine").in_scope(|| engine::frame(time));
-        let sound_start = now();
-        tracing::info_span!("sound").in_scope(|| audio::sound_frame(time));
-        let sound = now() - sound_start;
-        let render_start = now();
-        tracing::info_span!("render").in_scope(|| gpu::frame(time));
-        // For the statistics overlay (`rs_stats`), shown next frame.
-        engine::set_frame_times(volya_engine::statistics_overlay::FrameTimes {
-            engine_ms: sound_start - start,
-            render_ms: now() - render_start,
-            sound_ms: sound,
-            draws: gpu::last_draws(),
-        });
-        input::end_frame();
-        tracing::info_span!("textures").in_scope(textures::poll);
-        #[cfg(feature = "test-ops")]
-        while now() - start < FRAME_COST.with(std::cell::Cell::get) {}
-        let cpu = now() - start;
-        drop(span);
+    fn finish_frame(time: f64, cpu: f64, sound: f64) {
         #[cfg(feature = "test-ops")]
         audio::capture::frame(cpu);
         if HEAP_LOG.with(|l| l.borrow().is_some()) {
@@ -738,6 +711,290 @@ mod runtime {
             s.frames += 1;
         });
         diagnostics::tick(false);
+    }
+
+    /// Runs one animation frame; `time` in milliseconds.
+    #[wasm_bindgen]
+    pub fn frame(time: f64) {
+        if io_busy() && game::is_mounted() {
+            return;
+        }
+        // The diagnostic log's spans (#346): the frame and what runs in it.
+        let span = tracing::info_span!("frame").entered();
+        let start = now();
+        tracing::info_span!("engine").in_scope(|| engine::frame(time));
+        let sound_start = now();
+        tracing::info_span!("sound").in_scope(|| audio::sound_frame(time));
+        let sound = now() - sound_start;
+        let render_start = now();
+        tracing::info_span!("render").in_scope(|| gpu::frame(time));
+        // For the statistics overlay (`rs_stats`), shown next frame.
+        engine::set_frame_times(volya_engine::statistics_overlay::FrameTimes {
+            engine_ms: sound_start - start,
+            render_ms: now() - render_start,
+            sound_ms: sound,
+            draws: gpu::last_draws(),
+        });
+        input::end_frame();
+        tracing::info_span!("textures").in_scope(textures::poll);
+        #[cfg(feature = "test-ops")]
+        while now() - start < FRAME_COST.with(std::cell::Cell::get) {}
+        let cpu = now() - start;
+        drop(span);
+        finish_frame(time, cpu, sound);
+    }
+
+    /// The `<canvas id="view">`'s WebGL 2 context, for `XRWebGLLayer` (`xr.js`).
+    #[wasm_bindgen]
+    pub fn webgl_context() -> Option<web_sys::WebGl2RenderingContext> {
+        gpu::webgl_context()
+    }
+
+    /// Whether the WebGL 2 context supports single-pass stereo multiview
+    /// (`OCULUS_multiview` or `OVR_multiview2`) for `XRProjectionLayer` (`xr.js`).
+    #[wasm_bindgen]
+    pub fn xr_supports_multiview() -> bool {
+        gpu::xr_supports_multiview()
+    }
+
+    /// Switches input coordinates and presentation state when entering or
+    /// leaving an `immersive-vr` session.
+    #[wasm_bindgen]
+    pub fn xr_set_active(on: bool) {
+        input::set_xr(on);
+        engine::set_xr_active(on);
+        gpu::set_xr_active(on);
+    }
+
+    /// Re-anchors the XR UI quad and active level stage anchor on the next XR frame.
+    #[wasm_bindgen]
+    pub fn xr_reanchor() {
+        gpu::xr_reanchor();
+        engine::xr_reanchor();
+    }
+
+    /// Steps the active level's XR stage yaw by `delta_yaw` radians (`±π / 6` snap turn).
+    #[wasm_bindgen]
+    pub fn xr_snap_turn(delta_yaw: f32) {
+        engine::xr_snap_turn(delta_yaw);
+    }
+
+    /// Sets the standing VR eye height in metres (`[1.38, 2.00]`; non-finite or
+    /// non-positive resets to `None`, i.e. Marked One's `1.53 m` default).
+    #[wasm_bindgen]
+    pub fn xr_set_eye_height(meters: f32) {
+        engine::set_xr_eye_height(meters);
+    }
+
+    /// Sets the stereo XR world oversample factor (`[1.0, 2.0]`; values `< 1.0`
+    /// or non-finite clamp/fall back to `1.0`) on both the engine (`App` /
+    /// `LevelScreen` target thresholds) and the WebGL 2 [`Renderer`].
+    #[wasm_bindgen]
+    pub fn xr_set_render_scale(scale: f32) {
+        engine::set_xr_oversample(scale);
+        gpu::set_xr_oversample(scale);
+    }
+
+    /// Anchors (or re-anchors on `cursor_shown` opening) the `1.6 m × 1.2 m`
+    /// XR UI quad from the viewer's WebXR `local` pose (`px, py, pz`,
+    /// `qx, qy, qz, qw`).
+    #[wasm_bindgen]
+    pub fn xr_anchor_if_needed(px: f32, py: f32, pz: f32, qx: f32, qy: f32, qz: f32, qw: f32) {
+        let viewer = volya_engine::render::xr::Pose::from_webxr([px, py, pz], [qx, qy, qz, qw]);
+        gpu::xr_sync_anchor(viewer, engine::cursor_shown(), false);
+    }
+
+    /// Intersects a WebXR `targetRaySpace` `local` pose (`px, py, pz`,
+    /// `qx, qy, qz, qw`) against the anchored XR theatre quad, returning
+    /// `[inside, ui_x, ui_y, clamped_x, clamped_y, distance]`.
+    #[wasm_bindgen]
+    pub fn xr_ray_hit(
+        px: f32,
+        py: f32,
+        pz: f32,
+        qx: f32,
+        qy: f32,
+        qz: f32,
+        qw: f32,
+    ) -> Option<Vec<f32>> {
+        let pose = volya_engine::render::xr::Pose::from_webxr([px, py, pz], [qx, qy, qz, qw]);
+        gpu::xr_ray_hit(pose).map(|h| {
+            vec![
+                if h.inside { 1.0 } else { 0.0 },
+                h.ui[0],
+                h.ui[1],
+                h.clamped_ui[0],
+                h.clamped_ui[1],
+                h.distance,
+            ]
+        })
+    }
+
+    /// Steps and renders one WebXR animation frame into `XRWebGLLayer.framebuffer`.
+    /// `head` is 7 floats `[px, py, pz, qx, qy, qz, qw]` of `XRViewerPose` in
+    /// `local` space. Each entry of `views` is 27 floats:
+    /// `[px, py, pz, qx, qy, qz, qw, proj0..16, vx, vy, vw, vh]`. `ray` is empty
+    /// or 7 floats `[px, py, pz, qx, qy, qz, qw]` of the active controller's
+    /// `targetRaySpace`.
+    #[wasm_bindgen]
+    pub fn xr_frame(
+        time: f64,
+        framebuffer: JsValue,
+        layer_width: u32,
+        layer_height: u32,
+        head: &[f32],
+        views: &[f32],
+        ray: &[f32],
+    ) -> Result<(), JsValue> {
+        use wasm_bindgen::JsCast;
+        let framebuffer = framebuffer
+            .dyn_into::<web_sys::WebGlFramebuffer>()
+            .map_err(|_| JsValue::from_str("xr_frame: expected a WebGLFramebuffer"))?;
+        step_xr_frame(
+            time,
+            head,
+            views,
+            ray,
+            |head_pose, cursor_shown, eye_views, active_ray| {
+                gpu::xr_frame(
+                    time,
+                    &framebuffer,
+                    (layer_width, layer_height),
+                    head_pose,
+                    cursor_shown,
+                    eye_views,
+                    active_ray,
+                );
+            },
+        )
+    }
+
+    /// Steps and renders one WebXR animation frame into a 2-layer
+    /// `TEXTURE_2D_ARRAY` (`XRProjectionLayer` `subImage.colorTexture`,
+    /// `eye_width × eye_height` per eye) using `OCULUS_multiview` /
+    /// `OVR_multiview2`.
+    #[wasm_bindgen]
+    pub fn xr_frame_multiview(
+        time: f64,
+        color_texture: JsValue,
+        eye_width: u32,
+        eye_height: u32,
+        head: &[f32],
+        views: &[f32],
+        ray: &[f32],
+    ) -> Result<(), JsValue> {
+        use wasm_bindgen::JsCast;
+        let color_texture = color_texture
+            .dyn_into::<web_sys::WebGlTexture>()
+            .map_err(|_| JsValue::from_str("xr_frame_multiview: expected a WebGLTexture"))?;
+        step_xr_frame(
+            time,
+            head,
+            views,
+            ray,
+            |head_pose, cursor_shown, eye_views, active_ray| {
+                gpu::xr_frame_multiview(
+                    time,
+                    &color_texture,
+                    (eye_width, eye_height),
+                    head_pose,
+                    cursor_shown,
+                    eye_views,
+                    active_ray,
+                );
+            },
+        )
+    }
+
+    fn step_xr_frame(
+        time: f64,
+        head: &[f32],
+        views: &[f32],
+        ray: &[f32],
+        render_fn: impl FnOnce(
+            Option<volya_engine::render::xr::Pose>,
+            bool,
+            &[volya_engine::render::xr::XrEyeView],
+            Option<volya_engine::render::xr::ControllerRay>,
+        ),
+    ) -> Result<(), JsValue> {
+        let head_pose = (head.len() >= 7).then(|| {
+            volya_engine::render::xr::Pose::from_webxr(
+                [head[0], head[1], head[2]],
+                [head[3], head[4], head[5], head[6]],
+            )
+        });
+        let mut stereo_inputs = Vec::with_capacity(views.len() / 27);
+        let mut eye_views = Vec::with_capacity(views.len() / 27);
+        for chunk in views.as_chunks::<27>().0 {
+            let pos = [chunk[0], chunk[1], chunk[2]];
+            let rot = [chunk[3], chunk[4], chunk[5], chunk[6]];
+            let proj: [f32; 16] = chunk[7..23].try_into().unwrap();
+            let viewport = [
+                chunk[23] as i32,
+                chunk[24] as i32,
+                chunk[25] as i32,
+                chunk[26] as i32,
+            ];
+            if let Some(input) =
+                volya_engine::render::xr::StereoEyeInput::from_webxr(pos, rot, &proj, viewport)
+            {
+                stereo_inputs.push(input);
+                eye_views.push(volya_engine::render::xr::XrEyeView::from_input(input));
+            }
+        }
+        let active_ray = (ray.len() >= 7).then(|| {
+            let pose = volya_engine::render::xr::Pose::from_webxr(
+                [ray[0], ray[1], ray[2]],
+                [ray[3], ray[4], ray[5], ray[6]],
+            );
+            volya_engine::render::xr::ControllerRay::from_pose(pose)
+        });
+
+        if io_busy() && game::is_mounted() {
+            return Ok(());
+        }
+        let stereo = match (head_pose, stereo_inputs.as_slice()) {
+            (Some(h), [e0, e1, ..]) => Some((h, [*e0, *e1])),
+            _ => None,
+        };
+        engine::set_stereo_view(stereo);
+        if let Some(first) = eye_views.first()
+            && first.viewport[2] > 0
+            && first.viewport[3] > 0
+        {
+            engine::set_xr_video_mode(Some((first.viewport[2] as u32, first.viewport[3] as u32)));
+        }
+        let span = tracing::info_span!("xr_frame").entered();
+        let start = now();
+        tracing::info_span!("engine").in_scope(|| engine::frame(time));
+        let sound_start = now();
+        tracing::info_span!("sound").in_scope(|| audio::sound_frame(time));
+        let sound = now() - sound_start;
+        let render_start = now();
+        let cursor_shown = engine::cursor_shown();
+        tracing::info_span!("render").in_scope(|| {
+            render_fn(
+                head_pose,
+                cursor_shown,
+                &eye_views,
+                active_ray.filter(|_| cursor_shown),
+            );
+        });
+        engine::set_frame_times(volya_engine::statistics_overlay::FrameTimes {
+            engine_ms: sound_start - start,
+            render_ms: now() - render_start,
+            sound_ms: sound,
+            draws: gpu::last_draws(),
+        });
+        input::end_frame();
+        tracing::info_span!("textures").in_scope(textures::poll);
+        #[cfg(feature = "test-ops")]
+        while now() - start < FRAME_COST.with(std::cell::Cell::get) {}
+        let cpu = now() - start;
+        drop(span);
+        finish_frame(time, cpu, sound);
+        Ok(())
     }
 
     /// The page was hidden (`hidden`) or shown again (our design, #93): the
@@ -1398,6 +1655,38 @@ mod runtime {
             // `{case}`: a light pass or a glow drawn (tests).
             #[cfg(feature = "test-ops")]
             "debug_draw_lights" => to_json(&gpu::debug_draw_lights(text("case"))?),
+            // Four-quadrant synthetic test pattern for non-gamedata XR/canvas tests.
+            #[cfg(feature = "test-ops")]
+            "debug_draw_pattern" => to_json(&gpu::debug_draw_pattern()?),
+            #[cfg(feature = "test-ops")]
+            "debug_draw_stereo_world" => to_json(&gpu::debug_draw_stereo_world()?),
+            // Forces `cursor_shown()` when no game runs (`{"on": true}`, tests).
+            #[cfg(feature = "test-ops")]
+            "debug_cursor_shown" => {
+                engine::set_debug_cursor_shown(
+                    args.get("on").and_then(|v| v.as_bool()).unwrap_or(false),
+                );
+                Ok("null".into())
+            }
+            // Synthetic save-name field + `OnScreenKeyboard` when no game runs (tests).
+            #[cfg(feature = "test-ops")]
+            "debug_save_keyboard" => {
+                let res = engine::debug_save_keyboard(args.get("on").and_then(|v| v.as_bool()));
+                input::sync_touch_controls();
+                to_json(&res)
+            }
+            // Synthetic empty `LevelScreen` when no game runs (`{"on": true}` / `{}`, tests).
+            #[cfg(feature = "test-ops")]
+            "debug_xr_level" => {
+                let res = engine::debug_xr_level(args.get("on").and_then(|v| v.as_bool()));
+                input::sync_touch_controls();
+                to_json(&res)
+            }
+            // Minimal `App` with `OptionsScreen` open when no game runs (`{"on": true}` / `{}`, tests).
+            #[cfg(feature = "test-ops")]
+            "debug_xr_options" => to_json(&engine::debug_xr_options(
+                args.get("on").and_then(|v| v.as_bool()),
+            )?),
             #[cfg(feature = "test-ops")]
             "particles_state" => to_json(&engine::particles_state()?),
             // The zones and the weather's ambient effect (tests).
@@ -1442,6 +1731,9 @@ mod runtime {
                 }
                 if let Some(on) = args.get("details").and_then(|v| v.as_bool()) {
                     gpu::set_details_drawn(on);
+                }
+                if let Some(on) = args.get("multiview").and_then(|v| v.as_bool()) {
+                    gpu::set_multiview_enabled(on);
                 }
                 Ok("null".into())
             }

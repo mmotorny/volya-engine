@@ -387,4 +387,42 @@ mod tests {
         a.frame(2, &flares, 1.0, 10.0);
         assert!((a.fade - 0.05).abs() < 1e-5);
     }
+
+    #[test]
+    fn sun_sprite_follows_rolled_head_basis() {
+        let mut env = environment();
+        let (forward, up) = crate::core::camera::Angles {
+            yaw: 0.3,
+            pitch: -0.2,
+            roll: 0.65,
+        }
+        .direction_up();
+        let view = crate::core::camera::view_matrix([0.0, 1.65, 0.0], forward, up);
+        let right = [view[0][0], view[1][0], view[2][0]];
+        // Put the sun straight ahead (`sun_dir` travels from sun toward scene: `-forward`).
+        env.sun_dir = forward.map(|c| -c);
+        let sun = SunSource {
+            texture: "fx\\fx_sun_rise".into(),
+            radius: 0.04,
+            ignore_color: false,
+        };
+        let cam = SkyCamera {
+            eye: [0.0, 1.65, 0.0],
+            forward,
+            right,
+        };
+        let (corners, _) = sky_frame(&env, 0, &cam, Some((0, &sun)), 1.0)
+            .sun
+            .expect("sun visible");
+        // Horizontal edge (`corners[0] - corners[2]`) aligns with rolled `right`;
+        // vertical edge (`corners[0] - corners[1]`) aligns with rolled `up`.
+        let sub3 = |a: Vec3, b: Vec3| [a[0] - b[0], a[1] - b[1], a[2] - b[2]];
+        let horiz = sub3(corners[0], corners[2]);
+        let vert = sub3(corners[0], corners[1]);
+        let want_side = 2.0 * sun.radius * 0.75 * env.far_plane;
+        assert!((dot(horiz, right) - want_side).abs() < 1e-3);
+        assert!(dot(horiz, up).abs() < 1e-3);
+        assert!((dot(vert, up) - want_side).abs() < 1e-3);
+        assert!(dot(vert, right).abs() < 1e-3);
+    }
 }

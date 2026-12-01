@@ -12,3 +12,4 @@ pub mod sky;
 pub mod texture;
 pub mod ui;
 pub mod world;
+pub mod xr;

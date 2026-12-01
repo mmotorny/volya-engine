@@ -19,6 +19,8 @@ struct Frame {
     // x: the alpha reference × 255 (−1: no alpha test); y: the mip bias in
     // force (texture-quality-filtering.md 5).
     params: vec4<f32>,
+    // Right-eye view-projection for single-pass stereo multiview (`*_mv`).
+    view_projection_right: mat4x4<f32>,
 }
 
 @group(0) @binding(0) var<uniform> frame: Frame;
@@ -55,16 +57,32 @@ fn instance_colour(v: Vertex) -> vec3<f32> {
     return frame.ambient.rgb + frame.hemi.rgb * v.turn_light.w + frame.sun.rgb * 0.5 * v.turn_light.z;
 }
 
-@vertex
-fn vs_still(v: Vertex) -> Out {
+fn still_vert(v: Vertex, vp: mat4x4<f32>) -> Out {
     var out: Out;
-    out.clip = frame.view_projection * vec4(world_position(v), 1.0);
+    out.clip = vp * vec4(world_position(v), 1.0);
     out.uv = v.uv_phi.xy;
     out.colour = saturate(vec4(instance_colour(v), 1.0));
     return out;
 }
 
-fn wave(v: Vertex, w: vec4<f32>, dir: vec4<f32>) -> Out {
+@vertex
+fn vs_still(v: Vertex) -> Out {
+    return still_vert(v, frame.view_projection);
+}
+
+fn vp_of(view_id: u32) -> mat4x4<f32> {
+    if view_id != 0u {
+        return frame.view_projection_right;
+    }
+    return frame.view_projection;
+}
+
+@vertex
+fn vs_still_mv(@builtin(view_index) view_id: u32, v: Vertex) -> Out {
+    return still_vert(v, vp_of(view_id));
+}
+
+fn wave(v: Vertex, vp: mat4x4<f32>, w: vec4<f32>, dir: vec4<f32>) -> Out {
     var p = world_position(v);
     let phi = v.uv_phi.z;
     let g = dot(p, w.xyz) + w.w;
@@ -74,7 +92,7 @@ fn wave(v: Vertex, w: vec4<f32>, dir: vec4<f32>) -> Out {
     p.x = p.x + dir.x * h * gamma * phi;
     p.z = p.z + dir.z * h * gamma * phi;
     var out: Out;
-    out.clip = frame.view_projection * vec4(p, 1.0);
+    out.clip = vp * vec4(p, 1.0);
     out.uv = v.uv_phi.xy;
     let k = 0.9 + 0.25 * max(0.0, gamma) * phi;
     out.colour = saturate(vec4(instance_colour(v), 1.0) * k);
@@ -83,12 +101,22 @@ fn wave(v: Vertex, w: vec4<f32>, dir: vec4<f32>) -> Out {
 
 @vertex
 fn vs_wave1(v: Vertex) -> Out {
-    return wave(v, frame.wave1, frame.dir1);
+    return wave(v, frame.view_projection, frame.wave1, frame.dir1);
+}
+
+@vertex
+fn vs_wave1_mv(@builtin(view_index) view_id: u32, v: Vertex) -> Out {
+    return wave(v, vp_of(view_id), frame.wave1, frame.dir1);
 }
 
 @vertex
 fn vs_wave2(v: Vertex) -> Out {
-    return wave(v, frame.wave2, frame.dir2);
+    return wave(v, frame.view_projection, frame.wave2, frame.dir2);
+}
+
+@vertex
+fn vs_wave2_mv(@builtin(view_index) view_id: u32, v: Vertex) -> Out {
+    return wave(v, vp_of(view_id), frame.wave2, frame.dir2);
 }
 
 // detail: t.rgb · C.rgb · 2, alpha t.a, then the alpha test (6.2, 6.4).

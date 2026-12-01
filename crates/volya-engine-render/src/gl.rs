@@ -100,6 +100,22 @@ impl Counts {
     }
 }
 
+/// Single-sampled stereo multiview capability (`OVR_multiview2` or
+/// `OCULUS_multiview` via `framebufferTextureMultiviewOVR`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MultiviewMode {
+    /// Single-sampled `OVR_multiview2` (or `OCULUS_multiview` without MSAA).
+    Ovr,
+}
+
+impl MultiviewMode {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Ovr => "ovr",
+        }
+    }
+}
+
 /// The optional extensions the renderer uses.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Extensions {
@@ -111,6 +127,46 @@ pub struct Extensions {
     pub anisotropic: bool,
     /// `EXT_color_buffer_float`: float colour attachments.
     pub color_buffer_float: bool,
+    /// Single-pass stereo multiview (`OVR_multiview2` or `OCULUS_multiview`).
+    pub multiview: Option<MultiviewMode>,
+}
+
+struct MultiviewExt {
+    ext: js_sys::wasm_bindgen::JsValue,
+    multiview_fn: js_sys::Function,
+}
+
+fn probe_multiview(gl: &C) -> (Option<MultiviewMode>, Option<MultiviewExt>) {
+    use js_sys::wasm_bindgen::{JsCast, JsValue};
+    // MAX_VIEWS_OVR (`OVR_multiview2` / `OCULUS_multiview`).
+    const MAX_VIEWS_OVR: u32 = 0x9631;
+
+    let get_fn = |obj: &JsValue, name: &str| -> Option<js_sys::Function> {
+        js_sys::Reflect::get(obj, &name.into())
+            .ok()
+            .and_then(|v| v.dyn_into::<js_sys::Function>().ok())
+    };
+
+    for ext_name in ["OVR_multiview2", "OCULUS_multiview"] {
+        if let Ok(Some(ext_obj)) = gl.get_extension(ext_name) {
+            let ext: JsValue = ext_obj.into();
+            let max_views = gl
+                .get_parameter(MAX_VIEWS_OVR)
+                .ok()
+                .and_then(|v| v.as_f64())
+                .unwrap_or(0.0) as u32;
+            if max_views >= 2
+                && let Some(multiview_fn) = get_fn(&ext, "framebufferTextureMultiviewOVR")
+            {
+                return (
+                    Some(MultiviewMode::Ovr),
+                    Some(MultiviewExt { ext, multiview_fn }),
+                );
+            }
+        }
+    }
+
+    (None, None)
 }
 
 /// A unique number for each object, so the state cache compares numbers
@@ -146,6 +202,15 @@ struct State {
     viewport: [i32; 4],
     /// The depth range's near and far, as bits (WebGL's default 0, 1).
     depth_range: [u32; 2],
+    scissor_enabled: bool,
+    scissor_box: Option<[i32; 4]>,
+    /// Whether vertex programs' `ADJUST_COORDINATE_SPACE` leaves clip `y`
+    /// flipped (`true` for top-down offscreen targets, `false` when the
+    /// projection already negated `y` for a bottom-up external framebuffer).
+    y_flipped: bool,
+    /// The WebGL `frontFace` (`C::CW` or `C::CCW`) last set, or `0` before
+    /// any [`Gl::set_raster`] call.
+    gl_front_face: u32,
     raster: Option<RasterState>,
     /// The first-instance uniform's value by program.
     first_instance: HashMap<u32, u32>,
@@ -156,6 +221,7 @@ impl State {
     fn fresh() -> Self {
         Self {
             depth_range: [0f32.to_bits(), 1f32.to_bits()],
+            y_flipped: true,
             ..Self::default()
         }
     }
@@ -178,6 +244,7 @@ pub struct Gl {
     state: RefCell<State>,
     counts: Cell<Counts>,
     extensions: Extensions,
+    multiview_ext: Option<MultiviewExt>,
     max_texture_size: u32,
     max_anisotropy: f32,
     /// Samplers by description, made once each.
@@ -189,11 +256,13 @@ impl Gl {
     /// extensions the renderer uses.
     pub fn new(gl: C) -> Self {
         let has = |name: &str| gl.get_extension(name).ok().flatten().is_some();
+        let (multiview, multiview_ext) = probe_multiview(&gl);
         let extensions = Extensions {
             bc: has("WEBGL_compressed_texture_s3tc"),
             etc2: has("WEBGL_compressed_texture_etc"),
             anisotropic: has("EXT_texture_filter_anisotropic"),
             color_buffer_float: has("EXT_color_buffer_float"),
+            multiview,
         };
         let max_texture_size = gl
             .get_parameter(C::MAX_TEXTURE_SIZE)
@@ -219,6 +288,7 @@ impl Gl {
             state: RefCell::new(State::fresh()),
             counts: Cell::default(),
             extensions,
+            multiview_ext,
             max_texture_size,
             max_anisotropy,
             samplers: RefCell::default(),
@@ -227,6 +297,12 @@ impl Gl {
 
     pub fn extensions(&self) -> Extensions {
         self.extensions
+    }
+
+    /// Single-pass stereo multiview mode (`OVR_multiview2` or `OCULUS_multiview`),
+    /// if supported by the WebGL 2 context.
+    pub fn multiview(&self) -> Option<MultiviewMode> {
+        self.extensions.multiview
     }
 
     /// The buffers, textures and vertex arrays made and not yet deleted.
@@ -415,21 +491,23 @@ impl Gl {
     ) -> Texture {
         self.count(Call::Create);
         let raw = self.gl.create_texture().expect("a WebGL texture");
-        let target = if cube {
-            C::TEXTURE_CUBE_MAP
+        let (target, layers) = if cube {
+            (C::TEXTURE_CUBE_MAP, 6)
         } else {
-            C::TEXTURE_2D
+            (C::TEXTURE_2D, 1)
         };
         let t = Texture(Rc::new(TextureInner {
             live: self.counted(),
             gl: self.gl.clone(),
             raw,
             id: next_id(),
+            generation: Cell::new(1),
             target,
             format,
             width,
             height,
             levels,
+            layers,
             drawn_into: Cell::new(None),
             name: RefCell::new(None),
             recorded: Cell::new(0),
@@ -455,6 +533,94 @@ impl Gl {
         self.gl
             .tex_parameteri(target, C::TEXTURE_MAX_LEVEL, levels as i32 - 1);
         t
+    }
+
+    /// A 2D array texture (`TEXTURE_2D_ARRAY`) of `layers` layers and `levels`
+    /// mip levels, contents undefined until written.
+    pub fn texture_array(
+        &self,
+        format: TexFormat,
+        width: u32,
+        height: u32,
+        levels: u32,
+        layers: u32,
+    ) -> Texture {
+        self.count(Call::Create);
+        let raw = self.gl.create_texture().expect("a WebGL texture array");
+        let target = C::TEXTURE_2D_ARRAY;
+        let t = Texture(Rc::new(TextureInner {
+            live: self.counted(),
+            gl: self.gl.clone(),
+            raw,
+            id: next_id(),
+            generation: Cell::new(1),
+            target,
+            format,
+            width,
+            height,
+            levels,
+            layers,
+            drawn_into: Cell::new(None),
+            name: RefCell::new(None),
+            recorded: Cell::new(0),
+        }));
+        t.0.live.named(t.0.id, Named::Texture(Rc::downgrade(&t.0)));
+        t.0.live.update(|l| {
+            l.textures += 1;
+            l.texture_bytes += t.bytes();
+        });
+        self.bind_upload(&t);
+        self.count(Call::Create);
+        self.gl.tex_storage_3d(
+            target,
+            levels as i32,
+            format.internal(),
+            width as i32,
+            height as i32,
+            layers as i32,
+        );
+        self.count(Call::Other);
+        self.gl.tex_parameteri(target, C::TEXTURE_BASE_LEVEL, 0);
+        self.count(Call::Other);
+        self.gl
+            .tex_parameteri(target, C::TEXTURE_MAX_LEVEL, levels as i32 - 1);
+        t
+    }
+
+    /// Writes uncompressed bytes into one `layer` of a `TEXTURE_2D_ARRAY`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn write_pixels_layer(
+        &self,
+        texture: &Texture,
+        level: u32,
+        layer: u32,
+        x: u32,
+        y: u32,
+        width: u32,
+        height: u32,
+        data: &[u8],
+    ) {
+        debug_assert_eq!(texture.0.target, C::TEXTURE_2D_ARRAY);
+        debug_assert!(!texture.0.format.compressed());
+        texture.bump_generation();
+        self.bind_upload(texture);
+        let f = texture.0.format;
+        self.count(Call::Upload);
+        if let Err(e) = self.gl.tex_sub_image_3d_with_opt_u8_array(
+            C::TEXTURE_2D_ARRAY,
+            level as i32,
+            x as i32,
+            y as i32,
+            layer as i32,
+            width as i32,
+            height as i32,
+            1,
+            f.format(),
+            f.data_type(),
+            Some(data),
+        ) {
+            tracing::error!(error = ?e, "texture array upload failed");
+        }
     }
 
     fn bind_upload(&self, t: &Texture) {
@@ -496,6 +662,7 @@ impl Gl {
             self.write_pixels(texture, level, face, x, y, width, height, data);
             return;
         }
+        texture.bump_generation();
         self.bind_upload(texture);
         let target = if texture.0.target == C::TEXTURE_CUBE_MAP {
             C::TEXTURE_CUBE_MAP_POSITIVE_X + face
@@ -531,6 +698,7 @@ impl Gl {
         data: &[u8],
     ) {
         debug_assert!(!texture.0.format.compressed(), "compressed texture");
+        texture.bump_generation();
         self.bind_upload(texture);
         let target = if texture.0.target == C::TEXTURE_CUBE_MAP {
             C::TEXTURE_CUBE_MAP_POSITIVE_X + face
@@ -583,6 +751,17 @@ impl Gl {
         if let Err(e) = result {
             tracing::error!(error = ?e, "texture upload failed");
         }
+    }
+
+    /// Generates mip levels `1 .. levels` from level `0` of a color-renderable
+    /// texture.
+    pub fn generate_mipmap(&self, texture: &Texture) {
+        if texture.0.levels <= 1 {
+            return;
+        }
+        self.bind_upload(texture);
+        self.count(Call::Other);
+        self.gl.generate_mipmap(texture.0.target);
     }
 
     /// The sampler of `desc`, made at its first use.
@@ -651,6 +830,12 @@ impl Gl {
         unit: impl Fn((u32, u32)) -> u32,
         point: impl Fn((u32, u32)) -> u32,
     ) -> Result<Program, String> {
+        if (vs.multiview || fs.multiview) && self.multiview().is_none() {
+            return Err(format!(
+                "{} {} + {}: multiview shader requires OCULUS_multiview or OVR_multiview2",
+                vs.module, vs.entry, fs.entry
+            ));
+        }
         let compile = |stage: &Stage, kind: u32| -> Result<WebGlShader, String> {
             self.count(Call::Create);
             let shader = self.gl.create_shader(kind).ok_or("no shader")?;
@@ -815,6 +1000,39 @@ impl Gl {
         self.attributes(buffer, offset, layout, false);
     }
 
+    fn mark_drawn_into(t: &Texture, colour: bool) {
+        if t.0.drawn_into.replace(Some(colour)).is_none() {
+            let bytes = t.bytes();
+            t.0.live.update(|l| {
+                if colour {
+                    l.targets += 1;
+                } else {
+                    l.depths += 1;
+                }
+                l.target_bytes += bytes;
+            });
+        }
+    }
+
+    fn attach_multiview_raw(&self, attachment: u32, texture: Option<&WebGlTexture>) {
+        use js_sys::wasm_bindgen::JsValue;
+        let Some(mv) = &self.multiview_ext else {
+            return;
+        };
+        let tex_val: JsValue = texture.map_or(JsValue::NULL, |t| t.clone().into());
+        let args = js_sys::Array::new();
+        args.push(&JsValue::from_f64(f64::from(C::DRAW_FRAMEBUFFER)));
+        args.push(&JsValue::from_f64(f64::from(attachment)));
+        args.push(&tex_val);
+        args.push(&JsValue::from_f64(0.0));
+        args.push(&JsValue::from_f64(0.0));
+        args.push(&JsValue::from_f64(2.0));
+        self.count(Call::Framebuffer);
+        if let Err(e) = mv.multiview_fn.apply(&mv.ext, &args) {
+            tracing::error!(error = ?e, "multiview framebuffer attachment failed");
+        }
+    }
+
     /// A framebuffer drawing into level 0 of `color` (if any) with `depth`
     /// (if any).
     pub fn framebuffer(&self, color: Option<&Texture>, depth: Option<&Texture>) -> Framebuffer {
@@ -830,18 +1048,7 @@ impl Gl {
         self.bind_draw_framebuffer(Some(&fb));
         for (attachment, t) in [(C::COLOR_ATTACHMENT0, color), (C::DEPTH_ATTACHMENT, depth)] {
             if let Some(t) = t {
-                let colour = attachment == C::COLOR_ATTACHMENT0;
-                if t.0.drawn_into.replace(Some(colour)).is_none() {
-                    let bytes = t.bytes();
-                    t.0.live.update(|l| {
-                        if colour {
-                            l.targets += 1;
-                        } else {
-                            l.depths += 1;
-                        }
-                        l.target_bytes += bytes;
-                    });
-                }
+                Self::mark_drawn_into(t, attachment == C::COLOR_ATTACHMENT0);
                 self.count(Call::Create);
                 self.gl.framebuffer_texture_2d(
                     C::DRAW_FRAMEBUFFER,
@@ -858,6 +1065,70 @@ impl Gl {
             self.gl.draw_buffers(&none);
         }
         fb
+    }
+
+    /// A single-sampled 2-view (`baseViewIndex = 0, numViews = 2`) multiview
+    /// framebuffer drawing into level 0 of 2-layer `TEXTURE_2D_ARRAY` `color`
+    /// (if any) and `depth` (if any) via `framebufferTextureMultiviewOVR`.
+    pub fn framebuffer_multiview(
+        &self,
+        color: Option<&Texture>,
+        depth: Option<&Texture>,
+    ) -> Framebuffer {
+        self.count(Call::Create);
+        let raw = self.gl.create_framebuffer().expect("a WebGL framebuffer");
+        let fb = Framebuffer(Rc::new(FramebufferInner {
+            gl: self.gl.clone(),
+            raw,
+            id: next_id(),
+            color: color.cloned(),
+            depth: depth.cloned(),
+        }));
+        self.bind_draw_framebuffer(Some(&fb));
+        for (attachment, t) in [(C::COLOR_ATTACHMENT0, color), (C::DEPTH_ATTACHMENT, depth)] {
+            if let Some(t) = t {
+                Self::mark_drawn_into(t, attachment == C::COLOR_ATTACHMENT0);
+                self.attach_multiview_raw(attachment, Some(&t.0.raw));
+            }
+        }
+        if color.is_none() {
+            let none = js_sys::Array::of1(&C::NONE.into());
+            self.count(Call::Create);
+            self.gl.draw_buffers(&none);
+        }
+        fb
+    }
+
+    /// An unattached framebuffer for rebinding external WebXR swapchain array
+    /// textures ([`Gl::bind_external_multiview`]).
+    pub fn external_framebuffer(&self) -> Framebuffer {
+        self.count(Call::Create);
+        let raw = self.gl.create_framebuffer().expect("a WebGL framebuffer");
+        Framebuffer(Rc::new(FramebufferInner {
+            gl: self.gl.clone(),
+            raw,
+            id: next_id(),
+            color: None,
+            depth: None,
+        }))
+    }
+
+    /// Binds `framebuffer` as `DRAW_FRAMEBUFFER` and attaches 2 views (`0..2`)
+    /// of external `color_array` (`XRProjectionLayer`'s `colorTexture`) and
+    /// optional `depth_array` (`TEXTURE_2D_ARRAY`) single-sampled via
+    /// `framebufferTextureMultiviewOVR`.
+    pub fn bind_external_multiview(
+        &self,
+        framebuffer: &Framebuffer,
+        color_array: &WebGlTexture,
+        depth_array: Option<&Texture>,
+    ) {
+        self.bind_draw_framebuffer(Some(framebuffer));
+        if let Some(d) = depth_array {
+            Self::mark_drawn_into(d, false);
+        }
+        self.attach_multiview_raw(C::COLOR_ATTACHMENT0, Some(color_array));
+        self.attach_multiview_raw(C::DEPTH_ATTACHMENT, depth_array.map(|d| &d.0.raw));
     }
 
     // Drawing state.
@@ -994,6 +1265,42 @@ impl Gl {
         }
     }
 
+    /// Enables or disables `SCISSOR_TEST`, setting the scissor box when
+    /// `Some([x, y, width, height])`.
+    pub fn set_scissor(&self, rect: Option<[i32; 4]>) {
+        let mut s = self.state.borrow_mut();
+        match rect {
+            Some(r) => {
+                if !s.scissor_enabled {
+                    s.scissor_enabled = true;
+                    self.count(Call::State);
+                    self.gl.enable(C::SCISSOR_TEST);
+                }
+                if s.scissor_box != Some(r) {
+                    s.scissor_box = Some(r);
+                    self.count(Call::State);
+                    self.gl.scissor(r[0], r[1], r[2], r[3]);
+                }
+            }
+            None => {
+                if s.scissor_enabled {
+                    s.scissor_enabled = false;
+                    self.count(Call::State);
+                    self.gl.disable(C::SCISSOR_TEST);
+                }
+            }
+        }
+    }
+
+    /// Sets whether vertex positions are y-flipped (`true` for top-down
+    /// offscreen framebuffers, `false` when rendering directly into a
+    /// bottom-up external framebuffer with negated projection `y`),
+    /// flipping [`FrontFace`] accordingly on subsequent [`Gl::set_raster`]
+    /// calls.
+    pub fn set_y_flipped(&self, y_flipped: bool) {
+        self.state.borrow_mut().y_flipped = y_flipped;
+    }
+
     /// Discards the bound draw framebuffer's depth, which nothing reads
     /// after.
     pub fn invalidate_depth(&self) {
@@ -1006,8 +1313,12 @@ impl Gl {
 
     /// Sets what differs from `raster`.
     pub fn set_raster(&self, raster: &RasterState) {
-        let old = self.state.borrow().raster;
-        if old.as_ref() == Some(raster) {
+        let (old, y_flipped, old_gl_ff) = {
+            let s = self.state.borrow();
+            (s.raster, s.y_flipped, s.gl_front_face)
+        };
+        let want_gl_ff = raster.front_face.gl(y_flipped);
+        if old.as_ref() == Some(raster) && old_gl_ff == want_gl_ff {
             return;
         }
         let toggle = |cap: u32, on: bool, was: Option<bool>| {
@@ -1061,16 +1372,18 @@ impl Gl {
             self.count(Call::State);
             self.gl.cull_face(c);
         }
-        if old.map(|o| o.front_face) != Some(raster.front_face) {
+        if old_gl_ff != want_gl_ff {
             self.count(Call::State);
-            self.gl.front_face(raster.front_face.gl());
+            self.gl.front_face(want_gl_ff);
         }
         if old.map(|o| o.color_mask) != Some(raster.color_mask) {
             let [r, g, b, a] = raster.color_mask;
             self.count(Call::State);
             self.gl.color_mask(r, g, b, a);
         }
-        self.state.borrow_mut().raster = Some(*raster);
+        let mut s = self.state.borrow_mut();
+        s.raster = Some(*raster);
+        s.gl_front_face = want_gl_ff;
     }
 
     /// Clears the bound framebuffer's colour to `color` and depth to
@@ -1107,14 +1420,10 @@ impl Gl {
         let mut raster = self.state.borrow().raster.unwrap_or(RasterState::OPAQUE);
         raster.color_mask = [true; 4];
         self.set_raster(&raster);
-        self.count(Call::State);
-        self.gl.enable(C::SCISSOR_TEST);
-        self.count(Call::State);
-        self.gl.scissor(rect[0], rect[1], rect[2], rect[3]);
+        self.set_scissor(Some(rect));
         self.count(Call::Clear);
         self.gl.clear_bufferfv_with_f32_array(C::COLOR, 0, &color);
-        self.count(Call::State);
-        self.gl.disable(C::SCISSOR_TEST);
+        self.set_scissor(None);
     }
 
     /// Draws `count` vertices from `first` of the bound vertex array.
@@ -1273,6 +1582,7 @@ pub enum TexFormat {
     R8,
     Rg8,
     Rgba32Float,
+    Depth24,
     Depth32Float,
     Bc1,
     Bc2,
@@ -1289,6 +1599,7 @@ impl TexFormat {
             TexFormat::R8 => C::R8,
             TexFormat::Rg8 => C::RG8,
             TexFormat::Rgba32Float => C::RGBA32F,
+            TexFormat::Depth24 => C::DEPTH_COMPONENT24,
             TexFormat::Depth32Float => C::DEPTH_COMPONENT32F,
             // WEBGL_compressed_texture_s3tc.
             TexFormat::Bc1 => 0x83F1,
@@ -1305,7 +1616,7 @@ impl TexFormat {
         match self {
             TexFormat::R8 => C::RED,
             TexFormat::Rg8 => C::RG,
-            TexFormat::Depth32Float => C::DEPTH_COMPONENT,
+            TexFormat::Depth24 | TexFormat::Depth32Float => C::DEPTH_COMPONENT,
             _ => C::RGBA,
         }
     }
@@ -1313,6 +1624,7 @@ impl TexFormat {
     fn data_type(self) -> u32 {
         match self {
             TexFormat::Rgba32Float | TexFormat::Depth32Float => C::FLOAT,
+            TexFormat::Depth24 => C::UNSIGNED_INT,
             _ => C::UNSIGNED_BYTE,
         }
     }
@@ -1325,6 +1637,7 @@ impl TexFormat {
                 | TexFormat::R8
                 | TexFormat::Rg8
                 | TexFormat::Rgba32Float
+                | TexFormat::Depth24
                 | TexFormat::Depth32Float
         )
     }
@@ -1334,7 +1647,7 @@ impl TexFormat {
         match self {
             TexFormat::R8 => 1,
             TexFormat::Rg8 => 2,
-            TexFormat::Rgba8 | TexFormat::Depth32Float => 4,
+            TexFormat::Rgba8 | TexFormat::Depth24 | TexFormat::Depth32Float => 4,
             TexFormat::Rgba32Float => 16,
             TexFormat::Bc1 | TexFormat::Etc2Rgb8 | TexFormat::Etc2Rgb8A1 => 8,
             TexFormat::Bc2 | TexFormat::Bc3 | TexFormat::Etc2Rgba8 => 16,
@@ -1347,11 +1660,13 @@ struct TextureInner {
     gl: C,
     raw: WebGlTexture,
     id: u32,
+    generation: Cell<u64>,
     target: u32,
     format: TexFormat,
     width: u32,
     height: u32,
     levels: u32,
+    layers: u32,
     /// Once a framebuffer draws into it: as its colour (true) or depth.
     drawn_into: Cell<Option<bool>>,
     /// [`Texture::set_name`].
@@ -1381,14 +1696,9 @@ impl Drop for TextureInner {
     }
 }
 
-/// Bytes `t`'s levels (and faces) take.
+/// Bytes `t`'s levels and layers/faces take.
 fn texture_bytes(t: &TextureInner) -> u64 {
     let f = t.format;
-    let faces = if t.target == C::TEXTURE_CUBE_MAP {
-        6
-    } else {
-        1
-    };
     (0..t.levels)
         .map(|l| {
             let (w, h) = ((t.width >> l).max(1), (t.height >> l).max(1));
@@ -1400,7 +1710,7 @@ fn texture_bytes(t: &TextureInner) -> u64 {
             u64::from(w) * u64::from(h) * u64::from(f.bytes())
         })
         .sum::<u64>()
-        * faces
+        * u64::from(t.layers)
 }
 
 /// Who a resource is made for, by lifetime (docs/architecture/memory.md,
@@ -1605,6 +1915,10 @@ impl Texture {
         self.0.levels
     }
 
+    pub fn layers(&self) -> u32 {
+        self.0.layers
+    }
+
     pub fn format(&self) -> TexFormat {
         self.0.format
     }
@@ -1613,9 +1927,25 @@ impl Texture {
         self.0.target == C::TEXTURE_CUBE_MAP
     }
 
+    pub fn is_array(&self) -> bool {
+        self.0.target == C::TEXTURE_2D_ARRAY
+    }
+
     /// Whether `other` is this texture.
     pub fn same(&self, other: &Texture) -> bool {
         self.0.id == other.0.id
+    }
+
+    pub(crate) fn id(&self) -> u32 {
+        self.0.id
+    }
+
+    pub(crate) fn generation(&self) -> u64 {
+        self.0.generation.get()
+    }
+
+    pub(crate) fn bump_generation(&self) {
+        self.0.generation.set(self.0.generation.get() + 1);
     }
 
     /// Bytes its levels (and faces) take.
@@ -1866,11 +2196,14 @@ pub enum FrontFace {
 }
 
 impl FrontFace {
-    /// Flipped: the programs flip positions in y.
-    fn gl(self) -> u32 {
-        match self {
-            FrontFace::Ccw => C::CW,
-            FrontFace::Cw => C::CCW,
+    /// Flipped (`Cw -> CCW`, `Ccw -> CW`) when `y_flipped` holds (the
+    /// vertex programs flip positions in `y`); unflipped (`Cw -> CW`,
+    /// `Ccw -> CCW`) when the projection already negated `y` for a
+    /// bottom-up external framebuffer.
+    fn gl(self, y_flipped: bool) -> u32 {
+        match (self, y_flipped) {
+            (FrontFace::Ccw, true) | (FrontFace::Cw, false) => C::CW,
+            (FrontFace::Cw, true) | (FrontFace::Ccw, false) => C::CCW,
         }
     }
 }

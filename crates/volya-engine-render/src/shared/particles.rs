@@ -115,6 +115,8 @@ pub struct ParticleBatch {
 
 /// Bytes of one vertex: position, colour, uv (24, section 4.4).
 pub(crate) const VERTEX_BYTES: u64 = 24;
+/// Bytes of the particle frame uniform block.
+pub(crate) const FRAME_BYTES: u64 = 176;
 
 /// Vertices of a sprite: triangles (0, 1, 2) and (3, 2, 1) of its four
 /// corners.
@@ -155,39 +157,49 @@ pub(crate) fn outside_view(view_projection: &Mat4, corners: &[ParticleVertex]) -
         || all(&|c| c[2] < -margin(c))
 }
 
+fn is_drawn(b: &ParticleBatch) -> bool {
+    let textured = b.pass.base.is_some()
+        || matches!(
+            b.pass.program,
+            ParticleProgram::Distort | ParticleProgram::Portal
+        );
+    !b.vertices.is_empty() && textured
+}
+
 /// The batches drawn: those with sprites and, but for a distortion pass,
 /// a texture (a normal pass without one is left out, reported where it
 /// failed to load).
 pub(crate) fn drawn(batches: &[ParticleBatch]) -> Vec<&ParticleBatch> {
-    batches
-        .iter()
-        .filter(|b| {
-            let textured = b.pass.base.is_some()
-                || matches!(
-                    b.pass.program,
-                    ParticleProgram::Distort | ParticleProgram::Portal
-                );
-            !b.vertices.is_empty() && textured
-        })
-        .collect()
+    batches.iter().filter(|b| is_drawn(b)).collect()
 }
 
-/// The frame's constants (96 bytes): the view-projection, the fog plane
-/// and the fog colour (`fog`: colour, near, far) with the mip bias in
-/// force.
-pub(crate) fn frame_constants(
-    view_projection: &Mat4,
+/// Whether `batches` has any drawn batch in [`ParticleQueue::Distortion`].
+pub(crate) fn has_distortion(batches: &[ParticleBatch]) -> bool {
+    batches
+        .iter()
+        .any(|b| b.queue == ParticleQueue::Distortion && is_drawn(b))
+}
+
+/// The frame's constants ([`FRAME_BYTES`]) for single-pass stereo multiview (or
+/// single-view when both matrices match).
+pub(crate) fn frame_constants_multiview(
+    view_projections: [&Mat4; 2],
     fog: ([f32; 3], f32, f32),
     mip_bias: f32,
 ) -> Vec<u8> {
-    let mut constants = Vec::with_capacity(96);
-    push_mat(&mut constants, view_projection);
-    for v in fog_plane(view_projection, fog.1, fog.2) {
+    let mut constants = Vec::with_capacity(FRAME_BYTES as usize);
+    push_mat(&mut constants, view_projections[0]);
+    for v in fog_plane(view_projections[0], fog.1, fog.2) {
         constants.extend_from_slice(&v.to_le_bytes());
     }
     for v in [fog.0[0], fog.0[1], fog.0[2], mip_bias] {
         constants.extend_from_slice(&v.to_le_bytes());
     }
+    push_mat(&mut constants, view_projections[1]);
+    for v in fog_plane(view_projections[1], fog.1, fog.2) {
+        constants.extend_from_slice(&v.to_le_bytes());
+    }
+    debug_assert_eq!(constants.len(), FRAME_BYTES as usize);
     constants
 }
 
@@ -200,6 +212,33 @@ pub(crate) fn distortion_shown(batches: &[&ParticleBatch], view_projection: &Mat
                 .chunks(4)
                 .any(|q| !outside_view(view_projection, q))
     })
+}
+
+/// Whether any drawn [`ParticleQueue::Distortion`] sprite in `batches` may
+/// reach either stereo eye's screen (`sizes` per eye; zero-area eyes skipped),
+/// matching `ParticlePrograms::prepare_multiview`'s D3D9 pixel-centre-shifted
+/// `view · projection` check.
+pub(crate) fn distortion_visible_in_eyes(
+    batches: &[ParticleBatch],
+    eyes: &[crate::xr::EyeView; 2],
+    sizes: [(u32, u32); 2],
+) -> bool {
+    if !has_distortion(batches) {
+        return false;
+    }
+    let drawn = drawn(batches);
+    for (eye, size) in eyes.iter().zip(sizes) {
+        if size.0 == 0 || size.1 == 0 {
+            continue;
+        }
+        let cam = crate::world::CameraView::from_eye(eye);
+        let proj = crate::world::d3d9_pixel_centres(&cam.projection, size);
+        let vp = crate::world::multiply(&cam.view, &proj);
+        if distortion_shown(&drawn, &vp) {
+            return true;
+        }
+    }
+    false
 }
 
 /// Appends the vertices of `b`'s sprites to `out`, six a sprite; the
@@ -220,4 +259,153 @@ pub(crate) fn push_sprites(b: &ParticleBatch, out: &mut Vec<u8>) -> Range<u32> {
         }
     }
     first..(out.len() as u64 / VERTEX_BYTES) as u32
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::xr::{EyeView, FovTangents, Pose, XR_WORLD_NEAR};
+
+    fn quad_sprite(x0: f32, x1: f32, y0: f32, y1: f32, z: f32) -> Vec<ParticleVertex> {
+        vec![
+            ParticleVertex {
+                position: [x0, y1, z],
+                colour: 0xFFFF_FFFF,
+                uv: [0.0, 0.0],
+            },
+            ParticleVertex {
+                position: [x1, y1, z],
+                colour: 0xFFFF_FFFF,
+                uv: [1.0, 0.0],
+            },
+            ParticleVertex {
+                position: [x0, y0, z],
+                colour: 0xFFFF_FFFF,
+                uv: [0.0, 1.0],
+            },
+            ParticleVertex {
+                position: [x1, y0, z],
+                colour: 0xFFFF_FFFF,
+                uv: [1.0, 1.0],
+            },
+        ]
+    }
+
+    fn distort_batch(vertices: Vec<ParticleVertex>) -> ParticleBatch {
+        ParticleBatch {
+            pass: ParticlePass {
+                program: ParticleProgram::Distort,
+                blend: ParticleBlend::Alpha,
+                depth_write: false,
+                clamp: true,
+                base: None,
+                distort: None,
+            },
+            queue: ParticleQueue::Distortion,
+            cull: ParticleCull::None,
+            key: 1.0,
+            vertices,
+        }
+    }
+
+    fn test_stereo_eyes() -> [EyeView; 2] {
+        let near = XR_WORLD_NEAR;
+        let far = 20.0;
+        [
+            EyeView::new(
+                Pose {
+                    position: [-0.20, 0.0, 0.0],
+                    orientation: [0.0, 0.0, 0.0, 1.0],
+                },
+                FovTangents {
+                    left: -1.20,
+                    right: 0.80,
+                    up: 1.0,
+                    down: -1.0,
+                },
+                near,
+                far,
+                [0, 0, 64, 64],
+            ),
+            EyeView::new(
+                Pose {
+                    position: [0.20, 0.0, 0.0],
+                    orientation: [0.0, 0.0, 0.0, 1.0],
+                },
+                FovTangents {
+                    left: -0.80,
+                    right: 1.20,
+                    up: 1.0,
+                    down: -1.0,
+                },
+                near,
+                far,
+                [64, 0, 64, 64],
+            ),
+        ]
+    }
+
+    #[test]
+    fn distortion_frustum_culling_checks_both_asymmetric_stereo_eyes() {
+        let eyes = test_stereo_eyes();
+        let sizes = [(64, 64), (64, 64)];
+
+        // Empty list or empty distortion batch is not visible.
+        assert!(!distortion_visible_in_eyes(&[], &eyes, sizes));
+        assert!(!distortion_visible_in_eyes(
+            &[distort_batch(Vec::new())],
+            &eyes,
+            sizes
+        ));
+
+        // Non-distortion batch in front of both eyes does not trigger distortion.
+        let mut early = distort_batch(quad_sprite(-0.5, 0.5, -0.5, 0.5, 2.0));
+        early.queue = ParticleQueue::Early;
+        early.pass.program = ParticleProgram::Portal;
+        assert!(!distortion_visible_in_eyes(&[early], &eyes, sizes));
+
+        // Campfire behind the viewer (`z = -3.0`), closer than `near` (`z = 0.02`),
+        // beyond `far` (`z = 120.0`), above (`y = 5..6` at `z = 2.0`), below
+        // (`y = -6..-5` at `z = 2.0`), or far left/right (`x = ±6..±7` at `z = 2.0`):
+        for off_frustum in [
+            quad_sprite(-1.0, 1.0, -1.0, 1.0, -3.0),
+            quad_sprite(-0.02, 0.02, -0.02, 0.02, 0.02),
+            quad_sprite(-1.0, 1.0, -1.0, 1.0, 120.0),
+            quad_sprite(-0.5, 0.5, 5.0, 6.0, 2.0),
+            quad_sprite(-0.5, 0.5, -6.0, -5.0, 2.0),
+            quad_sprite(-7.0, -6.0, -0.5, 0.5, 2.0),
+            quad_sprite(6.0, 7.0, -0.5, 0.5, 2.0),
+        ] {
+            let batches = [distort_batch(off_frustum)];
+            assert!(has_distortion(&batches));
+            assert!(!distortion_visible_in_eyes(&batches, &eyes, sizes));
+        }
+
+        // Visible in front of both eyes (`z = 2.0`):
+        assert!(distortion_visible_in_eyes(
+            &[distort_batch(quad_sprite(-0.3, 0.3, -0.3, 0.3, 2.0))],
+            &eyes,
+            sizes,
+        ));
+
+        // Visible ONLY in left eye's outward frustum (`x = -2.3..-2.0` at `z = 2.0`:
+        // left eye `left = -1.2` reaches `x = -0.2 - 2.4 = -2.6`, while right eye
+        // `left = -0.8` stops at `x = +0.2 - 1.6 = -1.4`):
+        let left_only = [distort_batch(quad_sprite(-2.3, -2.0, -0.2, 0.2, 2.0))];
+        assert!(distortion_visible_in_eyes(&left_only, &eyes, sizes));
+        assert!(!distortion_visible_in_eyes(
+            &left_only,
+            &eyes,
+            [(0, 0), (64, 64)]
+        ));
+
+        // Visible ONLY in right eye's outward frustum (`x = +2.0..+2.3` at `z = 2.0`):
+        let right_only = [distort_batch(quad_sprite(2.0, 2.3, -0.2, 0.2, 2.0))];
+        assert!(distortion_visible_in_eyes(&right_only, &eyes, sizes));
+        assert!(!distortion_visible_in_eyes(
+            &right_only,
+            &eyes,
+            [(64, 64), (0, 0)]
+        ));
+    }
 }

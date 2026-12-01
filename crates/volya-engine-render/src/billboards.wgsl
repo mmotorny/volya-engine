@@ -17,6 +17,9 @@ struct Frame {
     // rgb: the fog unit's colour; w: the mip bias in force
     // (texture-quality-filtering.md 5).
     fog_color: vec4<f32>,
+    // Right-eye constants for single-pass stereo multiview (`vs_lod_mv`).
+    view_projection_right: mat4x4<f32>,
+    fog_plane_right: vec4<f32>,
 }
 
 @group(0) @binding(0) var<uniform> frame: Frame;
@@ -48,8 +51,7 @@ struct Out {
     @location(3) f_fog: vec2<f32>,
 }
 
-@vertex
-fn vs_lod(v: Vertex) -> Out {
+fn lod_vert(v: Vertex, vp: mat4x4<f32>, fog_plane: vec4<f32>) -> Out {
     let f = v.colour.w;
     let p = mix(v.position0, v.position1, f);
     var n = normalize(mix(v.normal0, v.normal1, f));
@@ -58,15 +60,28 @@ fn vs_lod(v: Vertex) -> Out {
     let g = mix(v.rgbh0, v.rgbh1, f) * 1.55;
     let sigma = mix(v.colour.x, v.colour.y, f) * 1.55;
     var out: Out;
-    out.clip = frame.view_projection * vec4(p, 1.0);
+    out.clip = vp * vec4(p, 1.0);
     out.uv0 = v.uv0;
     out.uv1 = v.uv1;
     let c = g.rgb + frame.hemi.rgb * g.w
         + frame.sun_color.rgb * sigma * (1.0 + 0.7 * dot(n, frame.sun_dir.xyz)) + frame.ambient.rgb;
     out.c = vec4(saturate(c), v.colour.z);
-    let fog = clamp(dot(vec4(p, 1.0), frame.fog_plane), 0.0, 1.0);
+    let fog = clamp(dot(vec4(p, 1.0), fog_plane), 0.0, 1.0);
     out.f_fog = vec2(f, fog);
     return out;
+}
+
+@vertex
+fn vs_lod(v: Vertex) -> Out {
+    return lod_vert(v, frame.view_projection, frame.fog_plane);
+}
+
+@vertex
+fn vs_lod_mv(@builtin(view_index) view_id: u32, v: Vertex) -> Out {
+    if view_id != 0u {
+        return lod_vert(v, frame.view_projection_right, frame.fog_plane_right);
+    }
+    return lod_vert(v, frame.view_projection, frame.fog_plane);
 }
 
 // base = lerp(B0, B1, f) · c, h = lerp(H0, H1, f).a,

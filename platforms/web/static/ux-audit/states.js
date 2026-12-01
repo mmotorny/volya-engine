@@ -53,6 +53,35 @@ export const SECTIONS = [
       { id: "home", name: "Ready", game: imported },
       { id: "home-starting", name: "Starting the game (Play pressed)", game: imported, starting: true },
       { id: "home-play-failed", name: "Play failed", game: imported, launchError: "level.geom: unexpected end of file" },
+      { id: "home-vr", name: "Ready with a VR headset: VR selected", game: imported, vr: true, devices: ["desktop"] },
+      {
+        id: "home-vr-screen",
+        name: "Ready with a VR headset: This screen selected",
+        game: imported,
+        vr: { mode: "screen" },
+        devices: ["desktop"],
+      },
+      {
+        id: "home-vr-menu",
+        name: "Launch mode menu open",
+        game: imported,
+        vr: { menuOpen: true },
+        devices: ["desktop"],
+      },
+      {
+        id: "home-vr-starting",
+        name: "Starting in VR (Play pressed)",
+        game: imported,
+        vr: { starting: true },
+        devices: ["desktop"],
+      },
+      {
+        id: "home-vr-failed",
+        name: "VR couldn't start (session refused by the browser)",
+        game: imported,
+        vr: { error: "The session request was denied" },
+        devices: ["desktop"],
+      },
       // An update, in order: offered (automatic downloads off), downloading
       // on request or after Check for updates found it, downloaded (either way).
       {
@@ -98,6 +127,23 @@ export const SECTIONS = [
         screen: "settings",
         check: "failed",
       },
+      // VR player height, resolution scale and foveated rendering (#1308, #1310, #1319): shown only where `immersive-vr` is supported.
+      {
+        id: "settings-vr",
+        name: "With a VR headset: player height, resolution scale and foveated rendering at defaults",
+        game: imported,
+        screen: "settings",
+        vr: {},
+        devices: ["desktop"],
+      },
+      {
+        id: "settings-vr-custom",
+        name: "VR player height, resolution scale and foveated rendering adjusted",
+        game: imported,
+        screen: "settings",
+        vr: { playerHeight: 180, renderScale: 1.5, foveation: 1.0 },
+        devices: ["desktop"],
+      },
       // Automatic log uploads (#1298, #1307): off by default in the states above.
       {
         id: "settings-logs-empty",
@@ -135,7 +181,7 @@ export const SECTIONS = [
         screen: "settings",
         logUpload: { state: "waiting", count: 2 },
       },
-      // Danger zone: the game's saves and settings (#535, #1300); its note names the stored logs too (#1362).
+      // Danger zone: the game's saves and settings (#535, #1300); its note names the VR settings only with a VR headset (settings-vr-custom, #1362).
       {
         id: "settings-delete-user-data",
         name: "Delete saves and settings pressed: confirming",

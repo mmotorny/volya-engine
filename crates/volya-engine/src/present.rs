@@ -24,7 +24,7 @@ use crate::render::particles::{
     ParticleBatch, ParticleBlend, ParticleCull, ParticlePass as RenderPass, ParticleProgram,
     ParticleQueue, ParticleVertex,
 };
-use crate::render::present::ScreenEffects;
+use crate::render::present::{EffectValues, ScreenEffects};
 use crate::render::sky::{SkySection, SkyTextures};
 use crate::render::world::{
     GeometryUpload, LightPass, LightTextures, ObjectGeometry, ProjectedCell, ProjectedFrame,
@@ -631,6 +631,7 @@ impl Presenter {
             billboards: (scene.seen.as_ref())
                 .map(|s| s.billboards.clone())
                 .filter(|b| !b.draws.is_empty()),
+            stereo: scene.stereo,
         })
     }
 
@@ -1168,9 +1169,17 @@ impl Presenter {
             self.quality = scene.texture_quality.clone();
         }
         // The off-screen target, made at the game's size before any level
-        // (frame-presentation.md 1.2).
-        let screen = (scene.resolution.width, scene.resolution.height);
-        renderer.prepare_presentation(screen, &scene.presentation);
+        // (frame-presentation.md 1.2); stereo XR world frames size `post`
+        // through `PostProcess::prepare_eye` instead so `1600 × 1200` UI
+        // resolution never thrashes the stereo eye target.
+        let stereo_world = scene
+            .world
+            .as_ref()
+            .is_some_and(|w| !w.covered && w.stereo.is_some());
+        if !stereo_world {
+            let screen = (scene.resolution.width, scene.resolution.height);
+            renderer.prepare_presentation(screen, &scene.presentation);
+        }
         match &scene.world {
             Some(world) => {
                 // Uploaded (or kept) even when covered, so it is ready; the
@@ -1189,7 +1198,7 @@ impl Presenter {
                     // The level hands over the identity: no screen effect
                     // exists yet (frame-presentation.md 2.2 step 3).
                     // TODO(#190): the effects' values (screen-effects).
-                    f.effects = Some(ScreenEffects::identity());
+                    f.effects = Some(head_faded(world.head_fade));
                     f
                 });
             }
@@ -1281,6 +1290,24 @@ impl Presenter {
         });
         list
     }
+}
+
+/// The screen effects handed over with a WebXR head `fade` (0 … 1) into
+/// level geometry (`docs/architecture/vr.md` §Camera, movement and
+/// comfort): the identity with its base and added colours scaled by
+/// 1 − `fade`, so the post-process (frame-presentation.md 3.4) darkens
+/// the world toward black; the identity itself at 0.
+fn head_faded(fade: f32) -> ScreenEffects {
+    let keep = 1.0 - fade.clamp(0.0, 1.0);
+    if keep >= 1.0 {
+        return ScreenEffects::identity();
+    }
+    let identity = EffectValues::IDENTITY;
+    ScreenEffects::handed_over(&EffectValues {
+        color_base: identity.color_base.map(|c| c * keep),
+        color_add: identity.color_add.map(|c| c * keep),
+        ..identity
+    })
 }
 
 #[cfg(test)]
@@ -1550,6 +1577,18 @@ mod tests {
         (0..y.height)
             .flat_map(|r| y.row(r).iter().copied())
             .collect()
+    }
+
+    #[test]
+    fn head_fade_darkens_the_identity_to_black() {
+        assert_eq!(head_faded(0.0), ScreenEffects::identity());
+        assert!(!head_faded(0.0).active());
+        let half = head_faded(0.5);
+        assert!(half.active());
+        assert_eq!(half.color_base, [64; 3]);
+        let black = head_faded(1.0);
+        assert_eq!(black.color_base, [0; 3]);
+        assert_eq!(black.color_add, [0; 3]);
     }
 
     #[test]

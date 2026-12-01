@@ -18,6 +18,7 @@ import * as diagnostics from "./diagnostics.js";
 import * as logUpload from "./log-upload.js";
 import { ensureIsolated } from "./isolation.js";
 import { createRing, ringTarget } from "./audio-ring.js";
+import { createXr } from "./xr.js";
 
 // No browser zoom anywhere in the app, first (#345).
 blockZoom();
@@ -87,7 +88,10 @@ function syncDiagnosticsSession() {
     const nextPid = session?.pid ?? null;
     if (nextPid !== lastDiagPid) {
       lastDiagPid = nextPid;
-      if (nextPid !== null && audio) logAudioState(audio);
+      if (nextPid !== null) {
+        if (audio) logAudioState(audio);
+        xr?.relogProjectionLayer();
+      }
     }
     const activePid = engine.diagnostics_active_game_session();
     if (Number.isInteger(activePid)) logUpload.noteActiveGameSession(activePid);
@@ -314,16 +318,17 @@ function syncCapture(afterFrame = false) {
 let hidden = false;
 let scheduled = false;
 let broken = false;
-/** Asks for the next animation frame unless one is queued, the page is hidden, or the engine broke. */
+let xr = null;
+/** Asks for the next animation frame unless one is queued, XR owns the loop, the page is hidden, or the engine broke. */
 function schedule() {
-  if (scheduled || hidden || broken || !engine) return;
+  if (scheduled || hidden || broken || !engine || xr?.isActive()) return;
   scheduled = true;
   requestAnimationFrame(loop);
 }
 
 function loop(time) {
   scheduled = false;
-  if (hidden || !engine) return;
+  if (hidden || !engine || xr?.isActive()) return;
   try {
     if (capture) {
       forward.poll();
@@ -387,18 +392,10 @@ async function call(op, args = {}) {
 // resumes from the menu. `visibilitychange` is the one event every browser
 // fires on all of these (documented, MDN); Chrome's `freeze` only ever follows
 // it (documented, Page Lifecycle API) and `pagehide` closes OPFS handles anyway.
-function visibilityChanged() {
-  hidden = document.visibilityState === "hidden";
-  // The engine records the end and flushes it (a hidden page may be ended
-  // without notice); kept in localStorage too should the page close before
-  // `io-worker.js` finishes flushing.
-  if (hidden) {
-    syncDiagnosticsSession();
-    diagnostics.keepEnd("page_hidden", "the page was hidden");
-  } else diagnostics.forgetEnd();
+function applyEngineVisibility(nowHidden) {
   if (engine) {
     try {
-      engine.visibility(hidden);
+      engine.visibility(nowHidden);
       flushAudio();
       syncCapture(false);
       void flushDirty();
@@ -408,10 +405,28 @@ function visibilityChanged() {
     schedule();
   }
   if (!audio) return;
-  if (hidden) audio.suspend().catch(() => {});
+  if (nowHidden) audio.suspend().catch(() => {});
   // Resume unconditionally: a suspend just requested may not show in `state`
   // yet. iOS may refuse without a gesture; the next gesture resumes it (below).
   else audio.resume().catch(() => {});
+}
+
+function visibilityChanged() {
+  const docHidden = document.visibilityState === "hidden";
+  // The engine records the end and flushes it (a hidden page may be ended
+  // without notice); kept in localStorage too should the page close before
+  // `io-worker.js` finishes flushing.
+  if (docHidden) {
+    syncDiagnosticsSession();
+    diagnostics.keepEnd("page_hidden", "the page was hidden");
+  } else diagnostics.forgetEnd();
+  const effectiveHidden = docHidden || Boolean(xr?.isHidden());
+  if (effectiveHidden === hidden && engine) {
+    schedule();
+    return;
+  }
+  hidden = effectiveHidden;
+  applyEngineVisibility(hidden);
 }
 document.addEventListener("visibilitychange", visibilityChanged);
 
@@ -460,6 +475,9 @@ function applyViewportToEngine(box) {
 
 globalThis.volya = {
   call,
+  get xr() {
+    return xr;
+  },
   status: () => call("status"),
   connectAudio,
   audioState: () => audio?.state,
@@ -507,6 +525,54 @@ consoleEntry = createConsoleEntry(forward.consoleKeys, {
 const resized = () => {
   forward.syncViewport();
 };
+xr = createXr({
+  getEngine: () => engine,
+  send,
+  setXrInputActive: (on) => forward.setXrActive(on),
+  releaseFlatInput: () => forward.releaseAll(),
+  afterFrame: () => {
+    flushAudio();
+    syncCapture(true);
+    void flushDirty();
+    checkEndedGameSession();
+  },
+  onVisibilityChange: (xrHidden) => {
+    const effective = document.visibilityState === "hidden" || xrHidden;
+    if (effective !== hidden) {
+      hidden = effective;
+      applyEngineVisibility(hidden);
+    }
+  },
+  onSessionEnded: ({ wasHidden }) => {
+    resized();
+    const docHidden = document.visibilityState === "hidden";
+    hidden = docHidden;
+    if (engine) {
+      try {
+        if (wasHidden) {
+          if (!docHidden) applyEngineVisibility(false);
+        } else if ((engine.level_controls() & 1) !== 0) {
+          // Headset-initiated exit over a live level: open the pause menu and
+          // leave the canvas frame loop live when the page is visible.
+          engine.visibility(true);
+          if (!docHidden) engine.visibility(false);
+          flushAudio();
+          syncCapture(false);
+          void flushDirty();
+        }
+      } catch (error) {
+        console.warn(`xr end: ${message(error)}`);
+      }
+    }
+    schedule();
+  },
+  onFrameError: (error) => {
+    console.error(`xr frame: ${message(error)}`);
+    broken = true;
+    ended("engine_error", error?.stack ?? message(error), 1);
+    void xr.exit();
+  },
+});
 setCursor = (shown) => {
   forward.setCursor(shown);
 };
@@ -525,7 +591,10 @@ setCapture = (on) => {
   forward.setCapture(on);
   consoleEntry.setCapture(on);
   document.querySelector("main").hidden = on;
-  if (!on) offer.leave();
+  if (!on) {
+    offer.leave();
+    void xr?.exit();
+  }
 };
 setLevel = (c) => {
   forward.setLevel(c.level, c.keys);
@@ -551,6 +620,8 @@ async function startEngine() {
   engine = wasm;
   engine.set_coarse_pointer(matchMedia("(pointer: coarse)").matches);
   engine.set_console_focused(consoleEntry.isFocused());
+  xr?.syncEyeHeight();
+  xr?.syncRenderScale();
   logging = Boolean(diagStatus?.on);
   lastDiagPid = diagStatus?.on ? (diagStatus.session?.pid ?? null) : null;
   diagnostics.setStatus(diagStatus);
@@ -592,7 +663,7 @@ try {
   if (document.visibilityState === "hidden") audio.suspend().catch(() => {});
   // Not isolated, nothing plays: the interface says so before anything else.
   if (isolated) output = await connectAudio(audio);
-  const resume = () => document.visibilityState === "visible" && audio.state !== "running" && audio.resume();
+  const resume = () => document.visibilityState === "visible" && !xr?.isHidden() && audio.state !== "running" && audio.resume();
   for (const event of ["pointerdown", "keydown", "touchend"]) addEventListener(event, resume);
   await import("./game-ui.js").then((ui) => ui.start(call, updates, { isolated }));
 } catch (error) {

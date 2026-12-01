@@ -185,6 +185,7 @@ pub(crate) struct WorldPrograms {
     /// The light passes (dynamic-lights.md 6): their programs, the
     /// attenuation sampler and the constants (one slot per pass).
     light_programs: HashMap<LightProgram, gl::Program>,
+    light_programs_mv: Option<HashMap<LightProgram, gl::Program>>,
     light_sampler: gl::Sampler,
     light_constants: Buffer,
     light_slots: u64,
@@ -219,7 +220,30 @@ const CELL_RASTER: RasterState = RasterState {
     color_mask: [true; 4],
 };
 
+/// The light passes' programs, of the vertex stages `entry` names.
+fn light_programs(
+    gl: &Gl,
+    entry: fn(LightProgram) -> &'static str,
+) -> HashMap<LightProgram, gl::Program> {
+    LightProgram::ALL
+        .iter()
+        .map(|&p| {
+            let program = link_with(gl, "world", entry(p), "fs_light", world_unit, world_point);
+            (p, program)
+        })
+        .collect()
+}
+
 impl WorldPrograms {
+    /// Links the light passes' and the sky's multiview programs once (the
+    /// first stereo frame).
+    pub(crate) fn link_multiview(&mut self, gl: &Gl) {
+        if self.light_programs_mv.is_none() {
+            self.light_programs_mv = Some(light_programs(gl, LightProgram::entry_point_mv));
+        }
+        self.sky.link_multiview(gl);
+    }
+
     pub(crate) fn new(gl: &Gl, unblended_trees: bool) -> Self {
         let white = gl.texture(TexFormat::Rgba8, 1, 1, 1, false);
         gl.write_texture(&white, 0, 0, 0, 0, 1, 1, &mut [255; 4]);
@@ -227,20 +251,7 @@ impl WorldPrograms {
         for face in 0..6 {
             gl.write_texture(&white_cube, 0, face, 0, 0, 1, 1, &mut [255; 4]);
         }
-        let light_programs = LightProgram::ALL
-            .iter()
-            .map(|&p| {
-                let program = link_with(
-                    gl,
-                    "world",
-                    p.entry_point(),
-                    "fs_light",
-                    world_unit,
-                    world_point,
-                );
-                (p, program)
-            })
-            .collect();
+        let light_programs = light_programs(gl, LightProgram::entry_point);
         Self {
             unblended_trees,
             programs: HashMap::new(),
@@ -261,6 +272,7 @@ impl WorldPrograms {
             white,
             white_cube,
             light_programs,
+            light_programs_mv: None,
             // dynamic-lights.md 6.2: s_lmap and s_att clamp, linear, the
             // first level only.
             light_sampler: gl.sampler(SamplerDesc {
@@ -356,6 +368,15 @@ impl WorldPrograms {
         };
         (program, raster)
     }
+
+    /// The multiview program of `program`.
+    fn program_mv(&mut self, gl: &Gl, program: Program) -> gl::Program {
+        let entry = program.entry_points_mv();
+        self.programs
+            .entry(entry)
+            .or_insert_with(|| link_with(gl, "world", entry.0, entry.1, world_unit, world_point))
+            .clone()
+    }
 }
 
 /// The light passes' states: one / one, the result added and clamped
@@ -380,11 +401,13 @@ struct SurfaceTextures {
 /// draws of one surface and buffers whose vertices are their own and whose
 /// ranges follow one another as one call (the same triangles in the same
 /// order, #387).
+#[allow(clippy::too_many_arguments)]
 fn draw_static(
     gl: &Gl,
     programs: &WorldPrograms,
     inner: &Inner,
     step: &Step,
+    multiview: bool,
     shows: impl Fn(u32) -> bool,
     hidden: impl Fn(u32) -> bool,
     drawn_range: impl Fn(u32) -> std::ops::Range<u32>,
@@ -413,7 +436,7 @@ fn draw_static(
                 draws,
             );
             emitted(Kind::Merged);
-            gl.set_first_instance(&inner.surface_programs[surface as usize].0, 0);
+            gl.set_first_instance(&inner.surface_program(surface, multiview), 0);
             gl.draw_elements(C::TRIANGLES, range.start, range.len() as u32, wide, 1);
         }
     };
@@ -439,7 +462,7 @@ fn draw_static(
             if surface != Some(d.surface) {
                 flush(&mut pending);
                 surface = Some(d.surface);
-                inner.bind_surface(gl, programs, d.surface);
+                inner.bind_surface(gl, programs, d.surface, multiview);
             }
             let a = inner.arrays_of[i as usize];
             if array != Some(a) {
@@ -473,7 +496,7 @@ fn draw_static(
         if surface != Some(d.surface) {
             flush(&mut pending);
             surface = Some(d.surface);
-            inner.bind_surface(gl, programs, d.surface);
+            inner.bind_surface(gl, programs, d.surface, multiview);
         }
         let a = inner.arrays_of[i as usize];
         if array != Some(a) {
@@ -510,7 +533,7 @@ fn draw_static(
         } else {
             Kind::Single
         });
-        gl.set_first_instance(&inner.surface_programs[d.surface as usize].0, i);
+        gl.set_first_instance(&inner.surface_program(d.surface, multiview), i);
         let range = drawn_range(i);
         gl.draw_elements(C::TRIANGLES, range.start, range.len() as u32, wide, 1);
     }
@@ -538,6 +561,9 @@ struct Inner {
     /// Each surface's textures, its program and states.
     surface_textures: Vec<SurfaceTextures>,
     surface_programs: Vec<(gl::Program, RasterState)>,
+    /// Each surface's multiview program, linked on its first stereo frame
+    /// (empty before).
+    surface_programs_mv: RefCell<Vec<gl::Program>>,
     /// Program of each surface.
     programs: Vec<Program>,
     /// Each surface's alpha reference as its records hold it (−1: none).
@@ -648,11 +674,20 @@ impl Inner {
         self.bind_base(gl, programs, s);
     }
 
+    fn surface_program(&self, s: u32, multiview: bool) -> gl::Program {
+        if multiview {
+            self.surface_programs_mv.borrow()[s as usize].clone()
+        } else {
+            self.surface_programs[s as usize].0.clone()
+        }
+    }
+
     /// Uses surface `s`'s program and states and binds its textures.
-    fn bind_surface(&self, gl: &Gl, programs: &WorldPrograms, s: u32) {
-        let (program, raster) = &self.surface_programs[s as usize];
+    fn bind_surface(&self, gl: &Gl, programs: &WorldPrograms, s: u32, multiview: bool) {
+        let (_, raster) = &self.surface_programs[s as usize];
+        let program = self.surface_program(s, multiview);
         crate::stats::pipeline();
-        gl.use_program(program);
+        gl.use_program(&program);
         gl.set_raster(raster);
         let t = &self.surface_textures[s as usize];
         let [_, lmap, hemi] = &programs.samplers;
@@ -1570,6 +1605,7 @@ impl Renderer {
             frame,
             surface_textures,
             surface_programs,
+            surface_programs_mv: RefCell::default(),
             programs: surfaces.iter().map(|s| s.program).collect(),
             alpha_refs: (surfaces.iter())
                 .map(|s| s.alpha_ref.map_or(-1.0, f32::from))
@@ -1724,40 +1760,139 @@ impl Renderer {
         self.world_framebuffer = Some(fb.clone());
         fb
     }
+}
 
-    /// Draws the world pass of `frame` into `framebuffer` (its colour and
-    /// depth, `size`): cleared to the frame's clear colour, then the static
-    /// world in the order of section 10.3. `particles` are the frame's
-    /// prepared effects; `keep_depth` keeps the depth for the distortion
-    /// pass.
+/// Where [`Renderer::encode_world`] draws a camera view.
+pub(crate) enum WorldTarget<'a> {
+    /// Internal top-down `gl::Framebuffer` of `size`, bound and cleared to
+    /// `frame.clear` + depth `1.0`, invalidating depth unless `keep_depth` holds.
+    Offscreen {
+        framebuffer: &'a gl::Framebuffer,
+        size: (u32, u32),
+        keep_depth: bool,
+    },
+    /// Already-bound external bottom-up `WebGlFramebuffer` at `viewport`
+    /// (`[vx, vy, vw, vh]`, `vw > 0`, `vh > 0`), scissored to `viewport` with
+    /// optional per-viewport colour/depth clear; the caller invalidates depth
+    /// once after all viewports finish.
+    External {
+        viewport: [i32; 4],
+        clear_color: Option<[f32; 4]>,
+        clear_depth: Option<f32>,
+    },
+    /// Already-bound external multiview `XRProjectionLayer` swapchain of `size`
+    /// (`[0, 0, size.0, size.1]` across both layers `0..2`), cleared to
+    /// `frame.clear` + depth `1.0`; the caller invalidates depth after any
+    /// in-pass UI/ray compositing finishes.
+    ExternalMultiview { size: (u32, u32) },
+}
+
+/// Eye-independent world setup shared across camera views of a [`WorldFrame`]
+/// (`docs/architecture/vr.md` §Stereo rendering, #1321).
+pub(crate) struct PreparedWorldFrame {
+    kept: Option<Vec<bool>>,
+}
+
+impl Renderer {
+    /// Prepares the eye-independent world state of `frame` once: draws new
+    /// projected light cells, updates receiver records, and expands
+    /// `frame.drawn` into the world's `kept` draw bitvec.
+    pub(crate) fn prepare_world(&mut self, frame: &WorldFrame) -> PreparedWorldFrame {
+        // The projected light texture's cells, then its receivers' records
+        // (object-projected-light.md 4, 6), before the frame's geometry.
+        if let Some(p) = &frame.projected {
+            self.draw_cells(frame, p);
+            self.place_receivers(&frame.world, p);
+        }
+        let inner = &frame.world.0;
+        let kept_len = inner.spheres.borrow().len();
+        // The draws the camera pass keeps, by kept draw.
+        let kept = frame.drawn.as_ref().map(|drawn| {
+            let mut kept = vec![false; kept_len];
+            for (w, k) in inner.kept_of.iter().enumerate() {
+                if let (Some(k), Some(&d)) = (k, drawn.get(w)) {
+                    kept[*k as usize] = d;
+                }
+            }
+            kept
+        });
+        PreparedWorldFrame { kept }
+    }
+
+    /// Draws the world pass of `frame` into `target` (`ssa_min` and
+    /// `detail_bounds` evaluated at `lod_size`, clip positions using
+    /// `projections`), in the order of section 10.3, for one camera view or,
+    /// with two `cams` (`[left, right]`), both eyes in one multiview pass:
+    /// that keeps static draws in the union of both eyes' frustums +
+    /// `ssa_min` (`may_show_multiview`) and evaluates progressive mesh detail
+    /// windows and back-to-front strict sorting at the inter-ocular midpoint
+    /// (`docs/architecture/vr.md` §Stereo rendering). `particles` are the
+    /// frame's prepared effects.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn encode_world(
         &mut self,
-        framebuffer: &gl::Framebuffer,
-        size: (u32, u32),
+        target: WorldTarget<'_>,
+        lod_size: (u32, u32),
         frame: &WorldFrame,
+        prepared_world: &PreparedWorldFrame,
+        cams: &[CameraView],
+        projections: &[Mat4],
         particles: Option<&crate::particles::PreparedFrame>,
-        keep_depth: bool,
     ) {
+        debug_assert!(matches!(cams.len(), 1 | 2) && projections.len() == cams.len());
+        let multiview = cams.len() == 2;
         let inner = &frame.world.0;
+        if multiview && inner.surface_programs_mv.borrow().is_empty() {
+            let programs = self
+                .world_programs
+                .as_mut()
+                .expect("made with the renderer");
+            let linked = (inner.programs.iter())
+                .map(|&p| programs.program_mv(&self.gl, p))
+                .collect();
+            *inner.surface_programs_mv.borrow_mut() = linked;
+        }
         EMITTED.set([0; 5]);
-        let view_projection = multiply(&frame.view, &d3d9_pixel_centres(&frame.projection, size));
+        let vp0 = multiply(&cams[0].view, &projections[0]);
+        let vp1 = if multiview {
+            multiply(&cams[1].view, &projections[1])
+        } else {
+            vp0
+        };
         let l = &frame.light;
         let t = frame.time;
         let gl = self.gl.clone();
-        let constants = frame_constants(frame, &view_projection, size);
+        let constants = if multiview {
+            frame_constants_multiview(frame, &[&cams[0], &cams[1]], &[&vp0, &vp1], lod_size)
+        } else {
+            frame_constants(frame, &cams[0], &vp0, lod_size)
+        };
         gl.write_buffer(&inner.frame, 0, &constants);
         let filtering = frame.filtering;
         let sky = inner.sky.as_ref().zip(frame.sky.as_ref());
         if let Some((resources, sky_frame)) = sky {
-            resources.write(
-                &gl,
-                sky_frame,
-                frame.eye,
-                &view_projection,
-                t,
-                filtering.mip_bias,
-            );
+            if multiview {
+                resources.write_multiview(
+                    &gl,
+                    sky_frame,
+                    [cams[0].eye, cams[1].eye],
+                    [&vp0, &vp1],
+                    t,
+                    filtering.mip_bias,
+                );
+            } else {
+                resources.write(&gl, sky_frame, cams[0].eye, &vp0, t, filtering.mip_bias);
+            }
         }
+
+        let (lod_eye, lod_fov) = if multiview {
+            (
+                std::array::from_fn(|i| (cams[0].eye[i] + cams[1].eye[i]) * 0.5),
+                cams[0].fov_y_degrees.min(cams[1].fov_y_degrees),
+            )
+        } else {
+            (cams[0].eye, cams[0].fov_y_degrees)
+        };
 
         // Step 6 order: decreasing squared distance (back to front), the
         // strict-sorted effects among them by their keys (particle-drawing.md
@@ -1766,7 +1901,7 @@ impl Renderer {
         let strict = inner.strict.borrow().clone();
         let distance = |d: &WorldDraw| {
             (0..3)
-                .map(|i| (d.sphere[i] - frame.eye[i]).powi(2))
+                .map(|i| (d.sphere[i] - lod_eye[i]).powi(2))
                 .sum::<f32>()
         };
         enum Sorted<'a> {
@@ -1787,33 +1922,76 @@ impl Renderer {
         }
         sorted.sort_by(|a, b| b.0.total_cmp(&a.0));
 
-        let lights = self.prepare_lights(frame, &view_projection);
+        let lights = if multiview {
+            self.prepare_lights(frame, &[&vp0, &vp1])
+        } else {
+            self.prepare_lights(frame, &[&vp0])
+        };
         let details = frame.details.as_ref().filter(|d| {
             let _span = tracing::info_span!("render.details").entered();
-            self.details.prepare(
-                &gl,
-                d,
-                &view_projection,
-                [l.ambient, l.hemi, l.sun_color],
-                filtering.mip_bias,
-            )
+            if multiview {
+                self.details.prepare_multiview(
+                    &gl,
+                    d,
+                    [&vp0, &vp1],
+                    [l.ambient, l.hemi, l.sun_color],
+                    filtering.mip_bias,
+                )
+            } else {
+                self.details.prepare(
+                    &gl,
+                    d,
+                    &vp0,
+                    [l.ambient, l.hemi, l.sun_color],
+                    filtering.mip_bias,
+                )
+            }
         });
-        // The projected light texture's cells, then its receivers' records
-        // (object-projected-light.md 4, 6), before the frame's geometry.
-        if let Some(p) = &frame.projected {
-            self.draw_cells(frame, p);
-            self.place_receivers(&frame.world, p);
-        }
-        let billboards = frame
-            .billboards
-            .as_ref()
-            .filter(|b| (self.billboards).prepare(&gl, b, &view_projection, l, filtering.mip_bias));
+        let billboards = frame.billboards.as_ref().filter(|b| {
+            if multiview {
+                self.billboards
+                    .prepare_multiview(&gl, b, [&vp0, &vp1], l, filtering.mip_bias)
+            } else {
+                self.billboards.prepare(&gl, b, &vp0, l, filtering.mip_bias)
+            }
+        });
         let programs = self
             .world_programs
             .as_ref()
             .expect("made with the renderer");
-        let [r, g, b] = frame.clear;
-        Self::begin_pass(&gl, framebuffer, size, Some([r, g, b, 1.0]), Some(1.0));
+        let (viewport, invalidate) = match target {
+            WorldTarget::Offscreen {
+                framebuffer,
+                size,
+                keep_depth,
+            } => {
+                let [r, g, b] = frame.clear;
+                Self::begin_pass(&gl, framebuffer, size, Some([r, g, b, 1.0]), Some(1.0));
+                ([0, 0, size.0 as i32, size.1 as i32], !keep_depth)
+            }
+            WorldTarget::External {
+                viewport,
+                clear_color,
+                clear_depth,
+            } => {
+                gl.viewport(viewport[0], viewport[1], viewport[2], viewport[3]);
+                gl.depth_range(0.0, 1.0);
+                gl.set_scissor(Some(viewport));
+                if clear_color.is_some() || clear_depth.is_some() {
+                    gl.clear(clear_color, clear_depth);
+                }
+                (viewport, false)
+            }
+            WorldTarget::ExternalMultiview { size } => {
+                let vp = [0, 0, size.0 as i32, size.1 as i32];
+                gl.viewport(0, 0, vp[2], vp[3]);
+                gl.depth_range(0.0, 1.0);
+                gl.set_scissor(None);
+                let [r, g, b] = frame.clear;
+                gl.clear(Some([r, g, b, 1.0]), Some(1.0));
+                (vp, false)
+            }
+        };
         // Section 10.3: step 1, the sky (step 3, sky.md section 10), step
         // 5, then step 6; the effects within steps 1, 5 and 6
         // (particle-drawing.md 7.4).
@@ -1821,23 +1999,45 @@ impl Renderer {
         use crate::stats::{Part, set_part};
         // The static draws that may show (the camera's frustum and the size
         // test, conservatively; the shaders still drop the rest).
-        let planes = frustum_planes(&view_projection);
-        let ssa = ssa_min(size.0, size.1, frame.fov_y_degrees, frame.geometry_lod);
-        let bounds = detail_bounds(size.0, size.1, frame.fov_y_degrees, frame.geometry_lod);
-        let drawn_range = |k: u32| inner.drawn_range(k, frame.eye, bounds);
+        let planes0 = frustum_planes(&vp0);
+        let planes1 = if multiview {
+            frustum_planes(&vp1)
+        } else {
+            planes0
+        };
+        let ssa0 = ssa_min(
+            lod_size.0,
+            lod_size.1,
+            cams[0].fov_y_degrees,
+            frame.geometry_lod,
+        );
+        let ssa1 = if multiview {
+            ssa_min(
+                lod_size.0,
+                lod_size.1,
+                cams[1].fov_y_degrees,
+                frame.geometry_lod,
+            )
+        } else {
+            ssa0
+        };
+        let bounds = detail_bounds(lod_size.0, lod_size.1, lod_fov, frame.geometry_lod);
+        let drawn_range = |k: u32| inner.drawn_range(k, lod_eye, bounds);
         let spheres = inner.spheres.borrow();
-        // The draws the camera pass keeps, by kept draw.
-        let kept: Option<Vec<bool>> = frame.drawn.as_ref().map(|drawn| {
-            let mut kept = vec![false; spheres.len()];
-            for (w, k) in inner.kept_of.iter().enumerate() {
-                if let (Some(k), Some(&d)) = (k, drawn.get(w)) {
-                    kept[*k as usize] = d;
-                }
+        let kept = prepared_world.kept.as_deref();
+        let in_pass = |i: u32| kept.is_none_or(|k| k[i as usize]);
+        let may = |i: u32| {
+            if multiview {
+                may_show_multiview(
+                    spheres[i as usize],
+                    &[planes0, planes1],
+                    [cams[0].eye, cams[1].eye],
+                    [ssa0, ssa1],
+                )
+            } else {
+                may_show(spheres[i as usize], &planes0, cams[0].eye, ssa0)
             }
-            kept
-        });
-        let in_pass = |i: u32| kept.as_ref().is_none_or(|k| k[i as usize]);
-        let may = |i: u32| may_show(spheres[i as usize], &planes, frame.eye, ssa);
+        };
         let shows = |i: u32| in_pass(i) && may(i);
         let hidden = |i: u32| !in_pass(i) && may(i);
         set_part(Part::WorldEarly);
@@ -1846,37 +2046,46 @@ impl Renderer {
             programs,
             inner,
             &inner.early,
+            multiview,
             shows,
             hidden,
             drawn_range,
         );
         if let Some(prepared) = particles {
             set_part(Part::Particles);
-            prepared.draw_queue(&gl, &self.particles, ParticleQueue::Early);
+            prepared.draw_queue(&gl, &self.particles, ParticleQueue::Early, multiview);
         }
         // The detail objects after the priority 0–1 draws, before the sky
         // (detail-objects.md 6.1).
         if let Some(d) = details {
             set_part(Part::Details);
-            self.details.draw(&gl, d);
+            self.details.draw(&gl, d, multiview);
         }
         // The billboards: element 4 before the sky, element 1 after it
         // (static-shading.md 10.3 steps 2 – 4).
         if let Some(b) = billboards {
             set_part(Part::Billboards);
-            self.billboards.draw(&gl, b, true);
+            self.billboards.draw(&gl, b, true, multiview);
         }
         if let Some((resources, sky_frame)) = sky {
             set_part(Part::Sky);
-            resources.draw(&gl, &programs.sky, sky_frame, size);
+            resources.draw(&gl, &programs.sky, sky_frame, viewport, multiview);
         }
         if let Some(b) = billboards {
             set_part(Part::Billboards);
-            self.billboards.draw(&gl, b, false);
+            self.billboards.draw(&gl, b, false, multiview);
         }
         set_part(Part::Lights);
         // The light passes follow the sky (dynamic-lights.md 5.1).
         if let Some(textures) = self.light_textures.as_ref().filter(|_| !lights.is_empty()) {
+            let light_map = if multiview {
+                programs
+                    .light_programs_mv
+                    .as_ref()
+                    .expect("multiview light programs")
+            } else {
+                &programs.light_programs
+            };
             inner.bind_frame(&gl, programs);
             gl.set_raster(&LIGHT_RASTER);
             for (offset, spot, draws) in &lights {
@@ -1902,7 +2111,7 @@ impl Renderer {
                 for &j in draws {
                     let d = &inner.lit[j as usize];
                     debug_assert_eq!(d.first_vertex, 0);
-                    let p = &programs.light_programs[&d.program];
+                    let p = &light_map[&d.program];
                     if program != Some(d.program) {
                         program = Some(d.program);
                         crate::stats::pipeline();
@@ -1935,15 +2144,16 @@ impl Renderer {
             programs,
             inner,
             &inner.late,
+            multiview,
             shows,
             hidden,
             drawn_range,
         );
         if let Some(prepared) = particles {
             set_part(Part::Particles);
-            prepared.draw_queue(&gl, &self.particles, ParticleQueue::Late);
+            prepared.draw_queue(&gl, &self.particles, ParticleQueue::Late, multiview);
             // The portal fade (portal-fade.md 5).
-            prepared.draw_queue(&gl, &self.particles, ParticleQueue::Fade);
+            prepared.draw_queue(&gl, &self.particles, ParticleQueue::Fade, multiview);
         }
         for (_, item) in sorted {
             let (i, d) = match item {
@@ -1952,19 +2162,19 @@ impl Renderer {
                 Sorted::Effect(e) => {
                     if let Some(prepared) = particles {
                         set_part(Part::Particles);
-                        prepared.draw(&gl, &self.particles, e);
+                        prepared.draw(&gl, &self.particles, e, multiview);
                     }
                     continue;
                 }
             };
             set_part(Part::Strict);
             inner.bind_frame(&gl, programs);
-            inner.bind_surface(&gl, programs, d.surface);
+            inner.bind_surface(&gl, programs, d.surface, multiview);
             crate::stats::buffer();
             gl.bind_vertex_array(&inner.arrays[inner.arrays_of[i] as usize]);
             crate::stats::draw();
             emitted(Kind::Strict);
-            gl.set_first_instance(&inner.surface_programs[d.surface as usize].0, i as u32);
+            gl.set_first_instance(&inner.surface_program(d.surface, multiview), i as u32);
             let wide = inner.index_wide[d.index_buffer as usize];
             let range = drawn_range(i as u32);
             gl.draw_elements(C::TRIANGLES, range.start, range.len() as u32, wide, 1);
@@ -1972,9 +2182,9 @@ impl Renderer {
         // Step 7: the glows (glows.md section 4).
         if let Some(prepared) = particles {
             set_part(Part::Particles);
-            prepared.draw_queue(&gl, &self.particles, ParticleQueue::Glow);
+            prepared.draw_queue(&gl, &self.particles, ParticleQueue::Glow, multiview);
         }
-        if !keep_depth {
+        if invalidate {
             gl.invalidate_depth();
         }
         set_part(Part::Screen);
@@ -2032,9 +2242,10 @@ impl Renderer {
         Renderer::begin_pass(&gl, &projector.framebuffer, size, None, Some(1.0));
         gl.bind_texture(units::RECORDS, &inner.draw_texels, &programs.nearest);
         gl.bind_texture(units::BONES, &inner.bones.borrow().0, &programs.nearest);
+        let cell_cam = frame.camera_view();
         for (n, cell) in cells.iter().enumerate() {
             let offset = n as u64 * CELL_SLOT;
-            let constants = frame_constants(frame, &cell.view_projection, size);
+            let constants = frame_constants(frame, &cell_cam, &cell.view_projection, size);
             gl.write_buffer(&projector.constants, offset, &constants);
             crate::stats::bind_group();
             gl.bind_uniforms(points::WORLD, &projector.constants, offset, FRAME_BYTES);
@@ -2159,7 +2370,11 @@ impl Renderer {
     /// camera's pass.
     // TODO(#347): the first-person models' part of each pass (section 5.5)
     // waits for hud-scope.md item 26.
-    fn prepare_lights(&mut self, frame: &WorldFrame, camera: &Mat4) -> Vec<(u32, bool, Vec<u32>)> {
+    fn prepare_lights(
+        &mut self,
+        frame: &WorldFrame,
+        cameras: &[&Mat4],
+    ) -> Vec<(u32, bool, Vec<u32>)> {
         let Some(p) = self.world_programs.as_mut() else {
             return Vec::new();
         };
@@ -2170,12 +2385,12 @@ impl Renderer {
         p.light_room(&self.gl, frame.lights.len() as u64);
         let inner = &frame.world.0;
         let spheres = inner.spheres.borrow();
-        // The lit draws the camera's frustum meets, once for every pass.
-        let camera = frustum_planes(camera);
+        // The lit draws any active camera frustum meets, once for every pass.
+        let cam_planes: Vec<[[f32; 4]; 6]> = cameras.iter().map(|m| frustum_planes(m)).collect();
         let seen: Vec<u32> = (inner.lit.iter().enumerate())
             .filter(|(_, d)| {
                 let s = spheres[d.kept as usize];
-                s[3] > 0.0 && meets(&camera, s)
+                s[3] > 0.0 && cam_planes.iter().any(|c| meets(c, s))
             })
             .map(|(j, _)| j as u32)
             .collect();

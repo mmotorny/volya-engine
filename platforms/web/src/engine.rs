@@ -93,6 +93,22 @@ thread_local! {
     static LOG_FILE_FAILED: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
     /// The output size in pixels, as the canvas was last sized.
     static RESOLUTION: RefCell<Resolution> = const { RefCell::new(Resolution::new(1024, 768)) };
+    /// Whether an `immersive-vr` WebXR session is active (`xr_set_active`).
+    static XR_ACTIVE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Latest WebXR viewer head pose and per-eye asymmetric inputs (`xr_frame`).
+    static XR_STEREO: std::cell::Cell<
+        Option<(
+            volya_engine::render::xr::Pose,
+            [volya_engine::render::xr::StereoEyeInput; 2],
+        )>,
+    > = const { std::cell::Cell::new(None) };
+    /// Player-configured standing VR eye height in metres (`xr_set_eye_height`).
+    static XR_EYE_HEIGHT: std::cell::Cell<Option<f32>> = const { std::cell::Cell::new(None) };
+    /// Stereo XR world oversample factor in `[1.0, 2.0]` (`xr_set_render_scale`).
+    static XR_OVERSAMPLE: std::cell::Cell<f32> = const { std::cell::Cell::new(1.0) };
+    /// Live WebXR per-eye swapchain resolution (`set_xr_video_mode`).
+    static XR_EYE_RESOLUTION: std::cell::Cell<Option<Resolution>> =
+        const { std::cell::Cell::new(None) };
     /// Overrides [`cursor_shown`] when no game is running (`debug_cursor_shown`, tests).
     #[cfg(feature = "test-ops")]
     static DEBUG_CURSOR_SHOWN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
@@ -101,6 +117,19 @@ thread_local! {
     #[cfg(feature = "test-ops")]
     static DEBUG_TOUCH_STATE: std::cell::Cell<DebugTouchState> =
         const { std::cell::Cell::new(DebugTouchState::new()) };
+    /// Synthetic save-name field + [`OnScreenKeyboard`] harness when no game is
+    /// running (`debug_save_keyboard`, tests).
+    #[cfg(feature = "test-ops")]
+    static DEBUG_SAVE_KEYBOARD: RefCell<Option<DebugSaveKeyboard>> = const { RefCell::new(None) };
+    /// Empty [`volya_engine::level::LevelScreen`] harness when no game is running
+    /// (`debug_xr_level`, tests).
+    #[cfg(feature = "test-ops")]
+    static DEBUG_XR_LEVEL: RefCell<Option<volya_engine::level::LevelScreen>> =
+        const { RefCell::new(None) };
+    /// Minimal [`App`] with `OptionsScreen` open when no game is running
+    /// (`debug_xr_options`, tests).
+    #[cfg(feature = "test-ops")]
+    static DEBUG_XR_OPTIONS: RefCell<Option<(DebugMemVfs, App)>> = const { RefCell::new(None) };
 }
 
 #[cfg(feature = "test-ops")]
@@ -141,6 +170,7 @@ pub fn build_touch_art(renderer: &Renderer) -> Option<volya_engine::touch_art::T
 
 pub fn control_state(
     capture: bool,
+    xr: bool,
     console_focused: bool,
 ) -> volya_engine::touch_controls::EngineControlState {
     let over_text = text_field().is_some_and(|(_, _, over)| over);
@@ -149,6 +179,7 @@ pub fn control_state(
             volya_engine::touch_controls::EngineControlState::from_app(
                 &running.app,
                 capture,
+                xr,
                 console_focused,
                 over_text,
             )
@@ -159,6 +190,7 @@ pub fn control_state(
     let lc = level_controls();
     volya_engine::touch_controls::EngineControlState {
         capture,
+        xr,
         level: lc.is_some(),
         crouch: lc.is_some_and(|c| c.crouch),
         low: lc.is_some_and(|c| c.low_crouch),
@@ -182,6 +214,14 @@ fn error(e: impl std::fmt::Display) -> JsValue {
 
 pub fn active() -> bool {
     RUNNING.with(|r| r.borrow().is_some()) || SPLASH.with(|s| s.borrow().is_some())
+}
+
+pub fn has_draw_list() -> bool {
+    #[cfg(feature = "test-ops")]
+    if DEBUG_SAVE_KEYBOARD.with(|k| k.borrow().is_some()) {
+        return true;
+    }
+    active()
 }
 
 /// Launches the game: the splash shows while the data loads (startup.md
@@ -259,6 +299,12 @@ pub async fn launch() -> Result<serde_json::Value, JsValue> {
             if let Some((on, supported)) = PAGE_FULL_SCREEN.get() {
                 app.set_full_screen(on, supported);
             }
+            app.set_on_screen_keyboard(XR_ACTIVE.get());
+            app.set_xr_ui_resolution(XR_ACTIVE.get().then(crate::gpu::xr_ui_resolution));
+            app.set_xr_video_mode(XR_ACTIVE.get().then(|| XR_EYE_RESOLUTION.get()).flatten());
+            app.set_xr_eye_height(XR_EYE_HEIGHT.get());
+            app.set_xr_oversample(XR_OVERSAMPLE.get());
+            app.set_stereo_view(XR_STEREO.get());
             Ok(app)
         });
     SPLASH.with(|s| *s.borrow_mut() = None);
@@ -524,8 +570,12 @@ pub fn resized(resolution: Resolution) {
 /// plays its sounds; quitting ends the game.
 pub fn frame(time: f64) {
     #[cfg(feature = "test-ops")]
-    if !active() && cursor_shown() && !console_open() {
-        crate::input::pad_cursor_frame_recent(time);
+    if !active() {
+        if cursor_shown() && !console_open() && !debug_keyboard_open() {
+            crate::input::pad_cursor_frame_recent(time);
+        }
+        step_debug_save_keyboard();
+        step_debug_xr_level(time);
     }
     let quit = RUNNING.with(|r| {
         let mut r = r.borrow_mut();
@@ -661,6 +711,13 @@ pub fn draw_list(
         let empty = volya_engine::core::vfs::db::DbVfs::<std::io::Empty>::new();
         return Some(presenter.draw_list(renderer, &empty, &scene, 0));
     }
+    #[cfg(feature = "test-ops")]
+    if !active()
+        && let Some(scene) = debug_save_keyboard_scene(resolution)
+    {
+        let empty = volya_engine::core::vfs::db::DbVfs::<std::io::Empty>::new();
+        return Some(presenter.draw_list(renderer, &empty, &scene, 0));
+    }
     let list = RUNNING.with(|r| {
         let mut r = r.borrow_mut();
         let running = r.as_mut()?;
@@ -692,7 +749,8 @@ pub fn draw_list(
 /// pointer lock only then.
 pub fn level_controls() -> Option<app::LevelControls> {
     #[cfg(feature = "test-ops")]
-    if !active() && DEBUG_TOUCH_STATE.get().level {
+    if !active() && (DEBUG_XR_LEVEL.with(|l| l.borrow().is_some()) || DEBUG_TOUCH_STATE.get().level)
+    {
         return Some(app::LevelControls {
             crouch: false,
             sprint: false,
@@ -813,15 +871,214 @@ pub fn set_debug_touch_state(args: &serde_json::Value) {
     crate::input::sync_touch_controls();
 }
 
+/// Enables or disables XR mode on the running [`App`] (`on_screen_keyboard`,
+/// `xr_ui_resolution`, `xr_video_mode`, and clearing stereo views when leaving XR).
+pub fn set_xr_active(on: bool) {
+    XR_ACTIVE.set(on);
+    if !on {
+        XR_STEREO.set(None);
+        XR_EYE_RESOLUTION.set(None);
+        #[cfg(feature = "test-ops")]
+        DEBUG_XR_LEVEL.with(|slot| {
+            if let Some(level) = slot.borrow().as_ref() {
+                level.set_stereo_view(None);
+            }
+        });
+    }
+    let xr_ui = on.then(crate::gpu::xr_ui_resolution);
+    let xr_eye = if on { XR_EYE_RESOLUTION.get() } else { None };
+    #[cfg(feature = "test-ops")]
+    if !active() {
+        DEBUG_XR_OPTIONS.with(|slot| {
+            if let Some((_, app)) = slot.borrow_mut().as_mut() {
+                app.set_on_screen_keyboard(on);
+                app.set_xr_ui_resolution(xr_ui);
+                app.set_xr_video_mode(xr_eye);
+                if !on {
+                    app.set_stereo_view(None);
+                }
+            }
+        });
+    }
+    RUNNING.with(|r| {
+        if let Some(running) = r.borrow_mut().as_mut() {
+            running.app.set_on_screen_keyboard(on);
+            running.app.set_xr_ui_resolution(xr_ui);
+            running.app.set_xr_video_mode(xr_eye);
+            if !on {
+                running.app.set_stereo_view(None);
+            }
+        }
+    });
+}
+
+/// Updates the live WebXR per-eye swapchain resolution (`Some((w, h))` with
+/// `w > 0 && h > 0`, else `None`), forwarding to the running [`App`] only when
+/// changed so steady-state XR frames stay O(1).
+pub fn set_xr_video_mode(size: Option<(u32, u32)>) {
+    let next = size
+        .filter(|&(w, h)| w > 0 && h > 0)
+        .map(|(w, h)| Resolution::new(w, h));
+    XR_EYE_RESOLUTION.set(next);
+    #[cfg(feature = "test-ops")]
+    if !active() {
+        DEBUG_XR_OPTIONS.with(|slot| {
+            if let Some((_, app)) = slot.borrow_mut().as_mut()
+                && app.xr_video_mode() != next
+            {
+                app.set_xr_video_mode(next);
+            }
+        });
+    }
+    RUNNING.with(|r| {
+        if let Some(running) = r.borrow_mut().as_mut()
+            && running.app.xr_video_mode() != next
+        {
+            running.app.set_xr_video_mode(next);
+        }
+    });
+}
+
+/// Steps the active level's XR stage yaw by `delta_yaw` radians (`±π / 6` snap turn).
+pub fn xr_snap_turn(delta_yaw: f32) {
+    #[cfg(feature = "test-ops")]
+    if !active() {
+        DEBUG_XR_LEVEL.with(|slot| {
+            if let Some(level) = slot.borrow_mut().as_mut() {
+                level.xr_snap_turn(delta_yaw);
+            }
+        });
+    }
+    RUNNING.with(|r| {
+        if let Some(running) = r.borrow_mut().as_mut() {
+            running.app.xr_snap_turn(delta_yaw);
+        }
+    });
+}
+
+/// Resets the active level's XR stage anchor (`XRReferenceSpace` `reset`).
+pub fn xr_reanchor() {
+    #[cfg(feature = "test-ops")]
+    if !active() {
+        DEBUG_XR_LEVEL.with(|slot| {
+            if let Some(level) = slot.borrow().as_ref() {
+                level.xr_reanchor();
+            }
+        });
+    }
+    RUNNING.with(|r| {
+        if let Some(running) = r.borrow().as_ref() {
+            running.app.xr_reanchor();
+        }
+    });
+}
+
+/// Sets or clears the standing VR eye height in metres (`[1.38, 2.00]`;
+/// non-finite or non-positive resets to `None`, i.e. Marked One's `1.53 m`
+/// default) on the running [`App`] and any synthetic `debug_xr_level`.
+pub fn set_xr_eye_height(meters: f32) {
+    use volya_engine::level::{XR_MAX_EYE_HEIGHT, XR_MIN_EYE_HEIGHT};
+    let height = (meters.is_finite() && meters > 0.0)
+        .then(|| meters.clamp(XR_MIN_EYE_HEIGHT, XR_MAX_EYE_HEIGHT));
+    XR_EYE_HEIGHT.set(height);
+    #[cfg(feature = "test-ops")]
+    if !active() {
+        DEBUG_XR_LEVEL.with(|slot| {
+            if let Some(level) = slot.borrow_mut().as_mut() {
+                level.set_xr_eye_height(height);
+            }
+        });
+    }
+    RUNNING.with(|r| {
+        if let Some(running) = r.borrow_mut().as_mut() {
+            running.app.set_xr_eye_height(height);
+        }
+    });
+}
+
+/// Sets the stereo XR world oversample factor (`[1.0, 2.0]`; values `< 1.0` or
+/// non-finite clamp/fall back to `1.0`) on the running [`App`] and any
+/// synthetic `debug_xr_level`.
+pub fn set_xr_oversample(scale: f32) {
+    let clamped = if scale.is_finite() {
+        scale.clamp(1.0, 2.0)
+    } else {
+        1.0
+    };
+    XR_OVERSAMPLE.set(clamped);
+    #[cfg(feature = "test-ops")]
+    if !active() {
+        DEBUG_XR_LEVEL.with(|slot| {
+            if let Some(level) = slot.borrow_mut().as_mut() {
+                level.set_xr_oversample(clamped);
+            }
+        });
+    }
+    RUNNING.with(|r| {
+        if let Some(running) = r.borrow_mut().as_mut() {
+            running.app.set_xr_oversample(clamped);
+        }
+    });
+}
+
+/// Latest WebXR stereo viewer head pose and per-eye asymmetric inputs (tests).
+#[cfg(feature = "test-ops")]
+pub fn xr_stereo() -> Option<(
+    volya_engine::render::xr::Pose,
+    [volya_engine::render::xr::StereoEyeInput; 2],
+)> {
+    XR_STEREO.get()
+}
+
+/// Sets or clears the WebXR stereo viewer head pose and per-eye asymmetric
+/// inputs on the running [`App`].
+pub fn set_stereo_view(
+    stereo: Option<(
+        volya_engine::render::xr::Pose,
+        [volya_engine::render::xr::StereoEyeInput; 2],
+    )>,
+) {
+    XR_STEREO.set(stereo);
+    #[cfg(feature = "test-ops")]
+    if !active() {
+        DEBUG_XR_LEVEL.with(|slot| {
+            if let Some(level) = slot.borrow().as_ref() {
+                level.set_stereo_view(stereo);
+            }
+        });
+    }
+    RUNNING.with(|r| {
+        if let Some(running) = r.borrow_mut().as_mut() {
+            running.app.set_stereo_view(stereo);
+        }
+    });
+}
+
 /// Whether the game shows its mouse cursor ([`App::cursor_shown`]): the
 /// page's touch drives the cursor then (trackpad emulation, #1359).
 pub fn cursor_shown() -> bool {
     let app_cursor = RUNNING.with(|r| r.borrow().as_ref().is_some_and(|r| r.app.cursor_shown()));
     #[cfg(feature = "test-ops")]
     if !active() {
+        if DEBUG_SAVE_KEYBOARD.with(|k| k.borrow().is_some()) {
+            return true;
+        }
         return DEBUG_CURSOR_SHOWN.get();
     }
     app_cursor
+}
+
+/// Forces [`cursor_shown`] when no game is running (`debug_cursor_shown` op, tests).
+#[cfg(feature = "test-ops")]
+pub fn set_debug_cursor_shown(on: bool) {
+    DEBUG_CURSOR_SHOWN.set(on);
+    crate::input::sync_touch_controls();
+}
+
+/// Whether the synthetic `debug_save_keyboard` on-screen keyboard is open.
+#[cfg(feature = "test-ops")]
+pub fn debug_keyboard_open() -> bool {
+    DEBUG_SAVE_KEYBOARD.with(|k| k.borrow().as_ref().is_some_and(|d| d.keyboard.is_some()))
 }
 
 /// The save screen's name field while it shows ([`App::text_field`]), in
@@ -829,6 +1086,25 @@ pub fn cursor_shown() -> bool {
 /// it (a click now would focus it: the page raises the device's keyboard
 /// in the tap, #108).
 pub fn text_field() -> Option<([f32; 4], bool, bool)> {
+    if XR_ACTIVE.get() {
+        return None;
+    }
+    #[cfg(feature = "test-ops")]
+    if !active()
+        && let Some((rect, focused)) = DEBUG_SAVE_KEYBOARD.with(|k| {
+            let k = k.borrow();
+            let d = k.as_ref()?;
+            if d.keyboard.is_some() {
+                return None;
+            }
+            Some((d.field_rect, d.field.is_focused()))
+        })
+    {
+        let [x, y] = crate::input::with_input(|i| i.cursor_ui());
+        let over = (rect.x..rect.x + rect.width).contains(&x)
+            && (rect.y..rect.y + rect.height).contains(&y);
+        return Some((crate::input::css_from_ui(rect), focused, over));
+    }
     let (rect, focused) = RUNNING.with(|r| r.borrow().as_ref()?.app.text_field())?;
     let [x, y] = crate::input::with_input(|i| i.cursor_ui());
     let over =
@@ -1078,5 +1354,629 @@ pub fn scene(resolution: Resolution) -> Result<serde_json::Value, JsValue> {
         let scene = crate::game::with_trees(|tree, _| running.app.scene(tree, resolution))?
             .map_err(error)?;
         serde_json::to_value(scene).map_err(error)
+    })
+}
+
+#[cfg(feature = "test-ops")]
+struct DebugSaveKeyboard {
+    field_rect: volya_engine::formats::ui::layout::Rect,
+    field: volya_engine::save_load::NameField,
+    keyboard: Option<volya_engine::on_screen_keyboard::OnScreenKeyboard>,
+    cursor: [f32; 2],
+}
+
+#[cfg(feature = "test-ops")]
+fn step_debug_save_keyboard() {
+    use volya_engine::core::input::{Action, Control, GamepadButton, MouseButton};
+    DEBUG_SAVE_KEYBOARD.with(|slot| {
+        let mut slot = slot.borrow_mut();
+        let Some(d) = slot.as_mut() else {
+            return;
+        };
+        crate::input::with_input(|input| {
+            let typing = d.keyboard.is_some();
+            if let Some(k) = &mut d.keyboard {
+                for &(b, pressed) in input.pad_changes() {
+                    if pressed && let Some(p) = k.press(b) {
+                        d.field.keyboard(p, None);
+                    }
+                }
+            }
+            let mut field_clicked = false;
+            for action in input.actions() {
+                match *action {
+                    Action::Cursor { to } => {
+                        let ui = [(to[0] + 1.0) * 512.0, (to[1] + 1.0) * 384.0];
+                        d.cursor = ui;
+                        if let Some(k) = &mut d.keyboard {
+                            k.hover(ui);
+                        }
+                    }
+                    Action::Press {
+                        control: Control::Mouse(MouseButton::Left),
+                        ..
+                    } => {
+                        if typing {
+                            let c = d.cursor;
+                            if let Some(k) = &mut d.keyboard
+                                && let Some(p) = k.click(c)
+                            {
+                                d.field.keyboard(p, None);
+                            }
+                        } else if volya_engine::dialog::contains(d.field_rect, d.cursor) {
+                            d.field.focus();
+                            field_clicked = true;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            let south = input.pad_changes().contains(&(GamepadButton::South, true));
+            let open_kb = south || (XR_ACTIVE.get() && field_clicked);
+            if !typing
+                && open_kb
+                && d.field.is_focused()
+                && volya_engine::dialog::contains(d.field_rect, d.cursor)
+            {
+                d.keyboard = Some(volya_engine::on_screen_keyboard::OnScreenKeyboard::default());
+            }
+            if !d.field.is_focused() {
+                d.keyboard = None;
+            }
+        });
+    });
+}
+
+#[cfg(feature = "test-ops")]
+fn debug_save_keyboard_scene(resolution: Resolution) -> Option<Scene> {
+    use volya_engine::formats::ui::Color;
+    use volya_engine::formats::ui::picture::Quad;
+    use volya_engine::scene::{Sprite, TextureId};
+
+    DEBUG_SAVE_KEYBOARD.with(|slot| {
+        let slot = slot.borrow();
+        let d = slot.as_ref()?;
+        let (sx, sy) = (
+            resolution.width as f32 / 1024.0,
+            resolution.height as f32 / 768.0,
+        );
+        let mut scene = Scene::new(resolution);
+        let push = |scene: &mut Scene,
+                    layer: &str,
+                    r: volya_engine::formats::ui::layout::Rect,
+                    c: Color| {
+            scene.sprites.push(Sprite::picture(
+                layer,
+                TextureId::White,
+                &Quad {
+                    min: (r.x * sx, r.y * sy),
+                    max: ((r.x + r.width) * sx, (r.y + r.height) * sy),
+                    uv_min: (0.0, 0.0),
+                    uv_max: (1.0, 1.0),
+                    color: c,
+                },
+            ));
+        };
+        let field_col = if d.field.is_focused() {
+            Color::rgba(60, 120, 180, 255)
+        } else {
+            Color::rgba(40, 45, 55, 255)
+        };
+        push(&mut scene, "edit", d.field_rect, field_col);
+        if let Some(k) = &d.keyboard {
+            let (panel, keys) = k.layout_rects();
+            push(&mut scene, "keyboard", panel, Color::rgba(0, 0, 0, 240));
+            for (r, selected, shift_lit) in keys {
+                let col = if selected {
+                    Color::rgba(240, 217, 182, 255)
+                } else if shift_lit {
+                    Color::rgba(255, 255, 255, 90)
+                } else {
+                    Color::rgba(255, 255, 255, 36)
+                };
+                push(&mut scene, "keyboard key", r, col);
+            }
+        }
+        Some(scene)
+    })
+}
+
+/// The `debug_save_keyboard` op (tests): enables (`{"on": true}`), disables
+/// (`{"on": false}`), or queries (`{}`) a synthetic save-name field +
+/// [`volya_engine::on_screen_keyboard::OnScreenKeyboard`] driven by engine
+/// input without game data.
+#[cfg(feature = "test-ops")]
+pub fn debug_save_keyboard(on: Option<bool>) -> serde_json::Value {
+    use volya_engine::formats::ui::layout::Rect;
+    DEBUG_SAVE_KEYBOARD.with(|slot| {
+        let mut slot = slot.borrow_mut();
+        if let Some(enable) = on {
+            *slot = enable.then(|| DebugSaveKeyboard {
+                field_rect: Rect::new(490.0, 224.0, 265.0, 23.0),
+                field: Default::default(),
+                keyboard: None,
+                cursor: [512.0, 384.0],
+            });
+        }
+        let Some(d) = slot.as_ref() else {
+            return json!({ "active": false });
+        };
+        let kb_ref = volya_engine::on_screen_keyboard::OnScreenKeyboard::default();
+        let mut shifted_ref = kb_ref.clone();
+        if let Some(s) = kb_ref.key_centre("Shift") {
+            shifted_ref.click(s);
+        }
+        let f = d.field_rect;
+        json!({
+            "active": true,
+            "field": [f.x, f.y, f.width, f.height],
+            "focused": d.field.is_focused(),
+            "name": d.field.text(),
+            "cursor": d.cursor,
+            "keyboard": d.keyboard.as_ref().map(|k| k.state()),
+            "keys": {
+                "Shift": kb_ref.key_centre("Shift"),
+                "V": shifted_ref.key_centre("V"),
+                "r": kb_ref.key_centre("r"),
+                "Backspace": kb_ref.key_centre("Backspace"),
+                "Done": kb_ref.key_centre("Done"),
+            },
+        })
+    })
+}
+
+#[cfg(feature = "test-ops")]
+fn step_debug_xr_level(time: f64) {
+    DEBUG_XR_LEVEL.with(|slot| {
+        let mut slot = slot.borrow_mut();
+        let Some(level) = slot.as_mut() else {
+            return;
+        };
+        crate::input::with_input(|input| {
+            level.update(time.max(0.0) as u64, input);
+        });
+    });
+}
+
+/// The `debug_xr_level` op (tests): enables (`{"on": true}`), disables
+/// (`{"on": false}`), or queries (`{}`) a minimal [`volya_engine::level::LevelScreen`]
+/// without game data so headless XR tests can exercise `xr_snap_turn`, `right_y`
+/// pitch lock, thumbstick locomotion and `XRReferenceSpace` `reset` re-anchoring.
+#[cfg(feature = "test-ops")]
+pub fn debug_xr_level(on: Option<bool>) -> serde_json::Value {
+    use std::sync::Arc;
+    use volya_engine::controls::{Bindings, Controls};
+    use volya_engine::core::collision::{CollisionWorld, map_materials};
+    use volya_engine::core::movement::Settings;
+    use volya_engine::formats::gamemtl::GameMaterial;
+    use volya_engine::formats::level_cform::{Cform, CformTriangle};
+    use volya_engine::level::LevelScreen;
+    DEBUG_XR_LEVEL.with(|slot| {
+        let mut slot = slot.borrow_mut();
+        if let Some(enable) = on {
+            *slot = enable.then(|| {
+                let materials = vec![GameMaterial {
+                    id: 0,
+                    name: "default".into(),
+                    flags: 0,
+                    friction: 1.0,
+                    spring: 1.0,
+                    damping: 1.0,
+                    ..GameMaterial::default()
+                }];
+                let mut triangles = vec![
+                    CformTriangle {
+                        vertices: [0, 1, 2],
+                        attributes: 0,
+                    },
+                    CformTriangle {
+                        vertices: [0, 2, 3],
+                        attributes: 0,
+                    },
+                ];
+                map_materials(&mut triangles, &materials).expect("materials");
+                let cform = Cform {
+                    bbox_min: [-50.0, -1.0, -50.0],
+                    bbox_max: [50.0, 5.0, 50.0],
+                    vertices: vec![
+                        [-50.0, 0.0, -50.0],
+                        [-50.0, 0.0, 50.0],
+                        [50.0, 0.0, 50.0],
+                        [50.0, 0.0, -50.0],
+                    ],
+                    triangles,
+                };
+                let world = Arc::new(CollisionWorld::new(cform, materials).expect("floor"));
+                let mut level =
+                    LevelScreen::empty(Controls::new(Bindings::default(), Settings::default()), 0)
+                        .with_collision(world);
+                level.set_xr_eye_height(XR_EYE_HEIGHT.get());
+                level.set_xr_oversample(XR_OVERSAMPLE.get());
+                level.set_stereo_view(XR_STEREO.get());
+                level
+            });
+        }
+        let Some(level) = slot.as_ref() else {
+            return json!({ "active": false });
+        };
+        let v = level.camera().view;
+        let target_size = level
+            .stereo_views()
+            .map(|s| [s.target_size.0, s.target_size.1]);
+        json!({
+            "active": true,
+            "eye": v.eye,
+            "direction": v.direction,
+            "up": v.up,
+            "yaw": level.camera().yaw,
+            "position": level.player().body().position(),
+            "posture": level.player().body().box_index(),
+            "sprint": level.player().state().flags.sprint,
+            "oversample": level.xr_oversample(),
+            "target_size": target_size,
+        })
+    })
+}
+
+#[cfg(feature = "test-ops")]
+struct DebugMemVfs(std::collections::HashMap<String, Vec<u8>>);
+
+#[cfg(feature = "test-ops")]
+struct DebugMemFile(std::io::Cursor<Vec<u8>>);
+
+#[cfg(feature = "test-ops")]
+impl std::io::Read for DebugMemFile {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        self.0.read(buf)
+    }
+}
+
+#[cfg(feature = "test-ops")]
+impl std::io::Seek for DebugMemFile {
+    fn seek(&mut self, pos: std::io::SeekFrom) -> std::io::Result<u64> {
+        self.0.seek(pos)
+    }
+}
+
+#[cfg(feature = "test-ops")]
+impl volya_engine::core::vfs::VfsFile for DebugMemFile {
+    fn size(&self) -> u64 {
+        self.0.get_ref().len() as u64
+    }
+}
+
+#[cfg(feature = "test-ops")]
+impl volya_engine::core::vfs::Vfs for DebugMemVfs {
+    fn open(&self, path: &str) -> std::io::Result<Box<dyn volya_engine::core::vfs::VfsFile + '_>> {
+        let key = volya_engine::core::vfs::normalize(path)?.to_ascii_lowercase();
+        match self.0.get(&key) {
+            Some(bytes) => Ok(Box::new(DebugMemFile(std::io::Cursor::new(bytes.clone())))),
+            None => Err(std::io::Error::new(std::io::ErrorKind::NotFound, key)),
+        }
+    }
+
+    fn read_dir(&self, _: &str) -> std::io::Result<Vec<volya_engine::core::vfs::DirEntry>> {
+        Err(std::io::Error::other("not listed"))
+    }
+}
+
+#[cfg(feature = "test-ops")]
+fn build_debug_xr_options_app() -> Result<(DebugMemVfs, App), JsValue> {
+    use volya_engine::core::input::{Event, Input, Key};
+    use volya_engine::formats::dds::build::{PixelFormat, file as dds_file};
+
+    let mut files = std::collections::HashMap::new();
+    let mut add = |path: &str, bytes: Vec<u8>| {
+        files.insert(path.to_ascii_lowercase(), bytes);
+    };
+    let blank_dds = |w: u32, h: u32| {
+        dds_file(
+            w,
+            h,
+            0,
+            false,
+            PixelFormat::FourCc(b"DXT5"),
+            &vec![0; (w * h) as usize],
+        )
+    };
+
+    let c = "gamedata/config/";
+    add(
+        &format!("{c}system.ltx"),
+        String::from("[texture_desc]\nfiles = ui_common\n[evaluation]\nline1 = \"\"\nline2 = \"\"\nline3 = \"\"\n").into_bytes(),
+    );
+    add(&format!("{c}game.ltx"), b"[levels]\nx = 1\n".into());
+    add(
+        &format!("{c}default_controls.ltx"),
+        b"bind quit kESCAPE\r\n".into(),
+    );
+    add(
+        &format!("{c}localization.ltx"),
+        b"[string_table]\nlanguage = rus\nfiles = ui_st_mm\n".into(),
+    );
+    add(
+        &format!("{c}text/rus/ui_st_mm.xml"),
+        b"<string_table/>".into(),
+    );
+    add(&format!("{c}ui/color_defs.xml"), b"<colors/>".into());
+    let mut ui_common = String::from("<ui_texture><file_name>ui\\ui_common</file_name>");
+    for id in ["u", "d", "b", "x"] {
+        ui_common.push_str(&format!(
+            "<texture id=\"{id}\" x=\"0\" y=\"0\" width=\"8\" height=\"8\"/>"
+        ));
+    }
+    for (base, suffixes) in [
+        ("ui_checker", &["e", "d", "t", "h"][..]),
+        ("ui_slider_button", &["e", "d", "t", "h"][..]),
+        ("ui_slider_e", &["b", "back", "e"][..]),
+        ("ui_slider_d", &["b", "back", "e"][..]),
+        ("ui_cb_linetext_e", &["b", "back", "e"][..]),
+        ("ui_cb_linetext_h", &["b", "back", "e"][..]),
+        ("ui_cb_listline", &["b", "back", "e"][..]),
+        ("ui_options_string", &["b", "back", "e"][..]),
+        (
+            "ui_cb_listbox",
+            &["lt", "t", "rt", "l", "back", "r", "lb", "b", "rb"][..],
+        ),
+    ] {
+        for s in suffixes {
+            ui_common.push_str(&format!(
+                "<texture id=\"{base}_{s}\" x=\"0\" y=\"0\" width=\"8\" height=\"8\"/>"
+            ));
+        }
+    }
+    ui_common.push_str("</ui_texture>");
+    add(&format!("{c}ui/ui_common.xml"), ui_common.into_bytes());
+    add("gamedata/textures/ui/ui_common.dds", blank_dds(64, 64));
+    let fonts: String = volya_engine::formats::text::font::UiFont::ALL
+        .iter()
+        .map(|f| format!("[{}]\nshader = font\ntexture = ui\\font\n", f.section()))
+        .collect();
+    add(&format!("{c}fonts.ltx"), fonts.into());
+    let mut font_ini = "[symbol_coords]\nheight = 16\n".to_owned();
+    for i in 0..256u32 {
+        let (x, y) = ((i % 16) * 16, (i / 16) * 16);
+        let w = if i < 32 { 0 } else { 8 };
+        font_ini.push_str(&format!("{i:03} = {x}, {y}, {}, {}\n", x + w, y + 16));
+    }
+    add("gamedata/textures/ui/font.ini", font_ini.into());
+    add("gamedata/textures/ui/font.dds", blank_dds(256, 256));
+    add(
+        &format!("{c}ui/ui_mm_main.xml"),
+        br#"<window>
+<back_movie x="148" y="0" width="876" height="400"/>
+<background x="0" y="0" width="1024" height="768"/>
+<fire_movie x="525" y="459" width="128" height="256"/>
+<shniaga_wnd x="590" y="419" width="392" height="280">
+  <buttons_region x="110" y="0" width="164" height="280" always_show_scroll="false"/>
+  <shniaga x="9" y="0" width="392" height="73">
+    <magnifire x="76" y="22" width="232" height="36" stretch="1"><y_offset>0</y_offset></magnifire>
+    <left_grating x="0" y="4" width="55" height="67"/>
+    <right_grating x="337" y="4" width="55" height="67"/>
+    <left_anim x="43" y="37" width="55" height="55" alignment="c" stretch="1" heading="1"/>
+    <right_anim x="340" y="37" width="55" height="55" alignment="c" stretch="1" heading="1"/>
+  </shniaga>
+</shniaga_wnd>
+<static_version x="15" y="740" width="100" height="30"><text align="l" font="graffiti19"/></static_version>
+<menu_main btn_height="30" font="graffiti22" a="255" r="0" g="0" b="0">
+  <btn name="btn_new_game" caption="ui_mm_newgame"/><btn name="btn_load" caption="ui_mm_load_game"/>
+  <btn name="btn_multiplayer" caption="ui_mm_multiplayer_n"/><btn name="btn_options" caption="ui_mm_options_n"/>
+  <btn name="btn_credits" caption="ui_mm_credits"/><btn name="btn_quit" caption="ui_mm_quit2windows"/>
+</menu_main>
+<menu_new_game btn_height="30" font="graffiti22" a="255" r="0" g="0" b="0">
+  <btn name="btn_novice" caption="ui_mm_novice"/><btn name="btn_new_back" caption="ui_mm_back"/>
+</menu_new_game>
+<menu_main_single btn_height="30" font="graffiti22" a="255" r="0" g="0" b="0">
+  <btn name="btn_ret" caption="ui_mm_return_game"/><btn name="btn_options" caption="ui_mm_options_n"/>
+  <btn name="btn_quit" caption="ui_mm_quit2windows"/>
+</menu_main_single>
+<menu_sound random="0"><menu_music>music\wasteland2</menu_music></menu_sound>
+</window>"#
+            .into(),
+    );
+    add(
+        &format!("{c}ui/game_tutorials.xml"),
+        br#"<window><intro_logo><global_wnd x="0" y="0" width="1024" height="768"/><play_each_item>1</play_each_item></intro_logo></window>"#
+            .into(),
+    );
+    add(
+        "gamedata/textures/ui/ui_ani_cursor.seq",
+        b"19\r\nui\\ui_ani_cursor_01\r\n".into(),
+    );
+    add(
+        "gamedata/textures/ui/ui_ani_cursor_01.dds",
+        blank_dds(64, 64),
+    );
+    add(
+        &format!("{c}ui/message_box.xml"),
+        br#"<window><message_box_restart_game x="0" y="0" width="100" height="100">
+<picture x="0" y="0" width="10" height="10"/>
+<message_text x="0" y="0" width="10" height="10"/>
+<button_ok x="0" y="0" width="10" height="10"/>
+</message_box_restart_game></window>"#
+            .into(),
+    );
+    add(
+        &format!("{c}ui/scroll_bar.xml"),
+        br#"<window><default height="16"><up_arrow><texture_e>u</texture_e></up_arrow>
+<down_arrow><texture_e>d</texture_e></down_arrow><back_v><texture>b</texture></back_v>
+<box_v><texture>x</texture></box_v></default></window>"#
+            .into(),
+    );
+    add(
+        &format!("{c}ui/ui_keybinding.xml"),
+        br#"<keybingidg><group name="kb_grp"><command id="kb_fwd" exe="forward"/></group></keybingidg>"#
+            .into(),
+    );
+
+    let mut opt = String::from(
+        r#"<w>
+<back_video x="0" y="0" width="10" height="10"/>
+<background x="0" y="0" width="10" height="10"/>
+<rug_video x="0" y="0" width="10" height="10"/>
+<frame x="0" y="0" width="10" height="10"/>
+<frame_videoadv x="0" y="0" width="10" height="10"/>
+<frame_gameplay x="0" y="0" width="10" height="10"/>
+<main_dialog><dialog x="0" y="0" width="560" height="460"/>
+<cap_options x="0" y="0" width="10" height="10"/>
+<btn_accept x="0" y="0" width="80" height="24"/>
+<btn_cancel x="90" y="0" width="80" height="24"/>
+<tab x="0" y="30" width="400" height="24">
+<button x="0" y="0" width="80" height="24"/>
+<button x="80" y="0" width="80" height="24"/>
+<button x="160" y="0" width="80" height="24"/>
+<button x="240" y="0" width="80" height="24"/>
+</tab></main_dialog>
+<tab_video>
+<cap_fullscreen x="0" y="0" width="10" height="10"/>
+<check_fullscreen x="0" y="20" width="32" height="23"><options_item entry="rs_fullscreen" group="mm_opt_video"/></check_fullscreen>
+<cap_brightness x="0" y="0" width="10" height="10"/><track_brightness x="0" y="0" width="100" height="21"/>
+<cap_contrast x="0" y="0" width="10" height="10"/><track_contrast x="0" y="0" width="100" height="21"/>
+<cap_gamma x="0" y="0" width="10" height="10"/><track_gamma x="0" y="0" width="100" height="21"/>
+<cap_resolution x="0" y="0" width="10" height="10"/>
+<list_resolution x="0" y="50" width="160" height="23" list_length="4"><options_item entry="vid_mode" group="mm_opt_video"/></list_resolution>
+<cap_preset x="0" y="0" width="10" height="10"/><list_presets x="0" y="0" width="100" height="23"/>
+<cap_renderer x="0" y="0" width="10" height="10"/><list_renderer x="0" y="0" width="100" height="23"/>
+<btn_advanced x="0" y="90" width="100" height="24"/>
+</tab_video>
+<video_adv><scroll_v x="0" y="0" width="400" height="300"/>
+<btn_to_simply x="0" y="310" width="100" height="24"/>"#,
+    );
+    for (row, prefix, item) in [
+        ("vis_dist", "track", None),
+        ("geometry_lod", "track", None),
+        ("detail_density", "track", None),
+        ("texture_lod", "track", None),
+        ("aniso", "track", None),
+        (
+            "ssample",
+            "track",
+            Some(("r__supersample", " is_integer=\"1\" step=\"1\"")),
+        ),
+        ("r2_sun", "check", None),
+        ("r2_sun_details", "check", None),
+        ("light_distance", "track", None),
+        ("npc_torch", "check", None),
+        ("particles_distance", "track", None),
+        ("vsync", "check", Some(("rs_v_sync", ""))),
+        ("60hz", "check", Some(("rs_refresh_60hz", ""))),
+    ] {
+        opt.push_str(&format!(
+            "<cap_{row} x=\"0\" y=\"0\" width=\"10\" height=\"10\"/>"
+        ));
+        match item {
+            Some((entry, attrs)) => opt.push_str(&format!(
+                "<{prefix}_{row} x=\"0\" y=\"0\" width=\"120\" height=\"21\"{attrs}><options_item entry=\"{entry}\" group=\"mm_opt_video_adv\"/></{prefix}_{row}>"
+            )),
+            None => opt.push_str(&format!(
+                "<{prefix}_{row} x=\"0\" y=\"0\" width=\"120\" height=\"21\"/>"
+            )),
+        }
+    }
+    opt.push_str(
+        r#"</video_adv>
+<tab_sound>
+<cap_mastervolume x="0" y="0" width="10" height="10"/>
+<cap_musicvolume x="0" y="0" width="10" height="10"/>
+<check_eax x="0" y="0" width="32" height="23"/>
+<track_musicvolume x="0" y="0" width="100" height="21"/>
+<track_mastervolume x="0" y="0" width="100" height="21"/>
+</tab_sound>
+<tab_gameplay>
+<cap_difficulty x="0" y="0" width="10" height="10"/>
+<check_tips x="0" y="0" width="32" height="23"/>
+<check_crosshair x="0" y="0" width="32" height="23"/>
+<check_dyn_crosshair x="0" y="0" width="32" height="23"/>
+<check_show_weapon x="0" y="0" width="32" height="23"/>
+<check_dist x="0" y="0" width="32" height="23"/>
+<list_difficulty x="0" y="0" width="100" height="23"/>
+<btn_check_updates x="0" y="0" width="100" height="24"/>
+</tab_gameplay>
+<tab_controls>
+<cap_mousesens x="0" y="0" width="10" height="10"/>
+<cap_keyboardsetup x="0" y="0" width="10" height="10"/>
+<track_mousesens x="0" y="0" width="100" height="21"/>
+<check_mouseinvert x="0" y="0" width="32" height="23"/>
+<key_binding x="0" y="0" width="430" height="200">
+<header_1 x="0" y="0" width="100" height="20"/>
+<header_2 x="229" y="0" width="100" height="20"/>
+<header_3 x="330" y="0" width="100" height="20"/>
+<frame x="0" y="20" width="430" height="180"/>
+<scroll_view x="0" y="20" width="430" height="180" vert_interval="2">
+<item_group x="0" y="0" width="200" height="18"/>
+<item_key x="0" y="0" width="200" height="18"/>
+</scroll_view></key_binding>
+<btn_default x="0" y="210" width="100" height="24"/>
+</tab_controls></w>"#,
+    );
+    add(&format!("{c}ui/ui_mm_opt.xml"), opt.into_bytes());
+
+    let tree = DebugMemVfs(files);
+    let xga = Resolution::new(1024, 768);
+    let data = GameData::read(&tree, None, xga).map_err(error)?;
+    let mut app = App::new(data).map_err(error)?;
+    app.resized(xga);
+    app.set_full_screen(false, true);
+    app.exec("vid_mode 1024x768");
+    app.exec("r__supersample 2");
+    app.set_supersample(2);
+    app.set_on_screen_keyboard(XR_ACTIVE.get());
+    app.set_xr_ui_resolution(XR_ACTIVE.get().then(crate::gpu::xr_ui_resolution));
+    app.set_xr_video_mode(XR_ACTIVE.get().then(|| XR_EYE_RESOLUTION.get()).flatten());
+
+    let mut input = Input::new();
+    let mut t = 0.0;
+    let mut step_key = |k: Option<Key>| {
+        if let Some(key) = k {
+            input.handle(Event::Key { key, pressed: true });
+            t += 16.0;
+            app.update(&tree, t, &mut input, &mut Silent);
+            input.end_frame();
+            input.handle(Event::Key {
+                key,
+                pressed: false,
+            });
+        }
+        t += 16.0;
+        app.update(&tree, t, &mut input, &mut Silent);
+        input.end_frame();
+    };
+    step_key(None);
+    step_key(None);
+    for _ in 0..3 {
+        step_key(Some(Key::Down));
+    }
+    step_key(Some(Key::Enter));
+    Ok((tree, app))
+}
+
+/// The `debug_xr_options` op (tests): enables (`{"on": true}`), disables
+/// (`{"on": false}`), or queries (`{}`) a minimal [`App`] with `OptionsScreen`
+/// open without game data, verifying `App::xr_video_mode`, `Scene` presentation
+/// supersampling, and `OptionsScreen` flat display control locking across live
+/// `xr_frame` / `xr_frame_multiview` frames and XR exit.
+#[cfg(feature = "test-ops")]
+pub fn debug_xr_options(on: Option<bool>) -> Result<serde_json::Value, JsValue> {
+    DEBUG_XR_OPTIONS.with(|slot| {
+        let mut slot = slot.borrow_mut();
+        if let Some(enable) = on {
+            *slot = if enable {
+                Some(build_debug_xr_options_app()?)
+            } else {
+                None
+            };
+        }
+        let Some((tree, app)) = slot.as_mut() else {
+            return Ok(json!({ "active": false }));
+        };
+        let scene_res = app.xr_ui_resolution().unwrap_or_else(|| app.video_mode());
+        let scene = app.scene(tree, scene_res).map_err(error)?;
+        let app_state = serde_json::to_value(app.state()).unwrap_or_default();
+        Ok(json!({
+            "active": true,
+            "xr_video_mode": app.xr_video_mode().map(|r| [r.width, r.height]),
+            "scene_supersample": scene.presentation.supersample,
+            "options": app_state.get("options").cloned(),
+        }))
     })
 }

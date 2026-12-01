@@ -302,6 +302,68 @@ fn a_source_on_the_right_is_heard_on_the_right() {
 }
 
 #[test]
+fn a_rolled_listener_pans_along_the_tilted_head_right_axis() {
+    // Roll head 90° clockwise around +z: forward stays +z, head up tilts to +x,
+    // so the right ear points down along -y and the left ear points up along +y.
+    let mut s = system(16, &[sparks1()]);
+    let below = create(&mut s, "ambient\\sparks1", Category::Effects);
+    let mut now = 0;
+    let mut device = Recorder::default();
+    s.set_listener(Listener {
+        position: [0.0, 1.65, 0.0],
+        direction: [0.0, 0.0, 1.0],
+        up: [1.0, 0.0, 0.0],
+    });
+    s.play_at(below, [0.0, -0.35, 0.0], PlayFlags::default());
+    run(&mut s, &mut now, 1, &mut device);
+    let dev_listener = device
+        .0
+        .iter()
+        .rev()
+        .find_map(|e| match e {
+            Event::Listener(l) => Some(*l),
+            _ => None,
+        })
+        .expect("listener recorded");
+    let dev_below = device
+        .0
+        .iter()
+        .rev()
+        .find_map(|e| match e {
+            Event::Source(0, src) => Some(*src),
+            _ => None,
+        })
+        .expect("source recorded");
+    assert!(close(heard(&dev_below, &dev_listener).1, 1.0));
+
+    let src_at = |p| DeviceSource {
+        position: to_device(p),
+        ..dev_below
+    };
+    // Source directly above (+y, on the tilted-up left ear) pans full left (-1),
+    // while a source along +x (above the crown of the 90°-rolled head) is centred (0).
+    assert!(close(
+        heard(&src_at([0.0, 3.65, 0.0]), &dev_listener).1,
+        -1.0
+    ));
+    assert!(close(
+        heard(&src_at([2.0, 1.65, 0.0]), &dev_listener).1,
+        0.0
+    ));
+
+    // Roll head 45° clockwise (`up = (s, s, 0)`, right ear along `(s, -s, 0)`).
+    let k = std::f32::consts::FRAC_1_SQRT_2;
+    let rolled_45 = DeviceListener {
+        position: to_device([0.0, 0.0, 0.0]),
+        at: to_device([0.0, 0.0, 1.0]),
+        up: to_device([k, k, 0.0]),
+    };
+    assert!(close(heard(&src_at([2.0, -2.0, 0.0]), &rolled_45).1, 1.0));
+    assert!(close(heard(&src_at([-2.0, 2.0, 0.0]), &rolled_45).1, -1.0));
+    assert!(close(heard(&src_at([2.0, 2.0, 0.0]), &rolled_45).1, 0.0));
+}
+
+#[test]
 fn device_parameters_of_a_voice() {
     let mut s = system(16, &[sparks1()]);
     let id = create(&mut s, "ambient\\sparks1", Category::Effects);

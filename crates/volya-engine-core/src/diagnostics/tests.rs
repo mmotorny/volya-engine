@@ -606,3 +606,58 @@ fn session_ring_keeps_chunk_zero_evicts_middle_chunks_persists_crash_recovery_an
     assert_eq!(post_clear_evs[2]["name"], "session");
     assert_eq!(post_clear_evs.last().unwrap()["name"], "after_clear");
 }
+
+#[test]
+fn long_ms_threshold_covers_frame_and_xr_frame() {
+    assert_eq!(long_ms("frame"), 50.0);
+    assert_eq!(long_ms("xr_frame"), 50.0);
+    assert_eq!(long_ms("audio"), 10.0);
+    assert_eq!(long_ms("textures"), 10.0);
+    assert_eq!(long_ms(""), 10.0);
+
+    let d = Diagnostics::new(clock, "2026-11-30 08:00 · cafe1234", 11, "Volya Engine");
+    let subscriber = tracing_subscriber::registry().with(d.layer());
+    tracing::subscriber::with_default(subscriber, || {
+        // 25 ms `xr_frame` (> 10 ms, < 50 ms) is counted in `time ms` without emitting `X`.
+        let xr_short = tracing::info_span!(target: "volya", "xr_frame").entered();
+        tracing::info_span!(target: "volya", "engine").in_scope(|| {
+            tracing::info_span!(target: "volya", "engine.physics").in_scope(|| advance(25_000.0));
+        });
+        drop(xr_short);
+
+        // 55 ms `xr_frame` (>= 50 ms) is emitted whole with its nested spans.
+        let xr_long = tracing::info_span!(target: "volya", "xr_frame").entered();
+        tracing::info_span!(target: "volya", "engine").in_scope(|| {
+            tracing::info_span!(target: "volya", "engine.physics").in_scope(|| advance(55_000.0));
+        });
+        drop(xr_long);
+
+        // 15 ms non-frame root span (>= 10 ms) still emits whole at the 10 ms threshold.
+        tracing::info_span!(target: "volya", "prepare.world").in_scope(|| advance(15_000.0));
+    });
+    d.summarize();
+    let t = trace(&d);
+    let complete = events(&t, "X");
+    let names: Vec<&str> = complete
+        .iter()
+        .map(|e| e["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        names,
+        ["xr_frame", "engine.physics", "engine", "prepare.world"]
+    );
+    assert_eq!(complete[0]["dur"], 55_000);
+    let times = &events(&t, "C")
+        .into_iter()
+        .find(|e| e["name"] == "time ms")
+        .unwrap()["args"];
+    assert_eq!(
+        [
+            &times["xr_frame mean"],
+            &times["xr_frame max"],
+            &times["xr_frame n"]
+        ],
+        [40.0, 55.0, 2.0]
+    );
+    assert_eq!(times["engine.physics n"], 2);
+}

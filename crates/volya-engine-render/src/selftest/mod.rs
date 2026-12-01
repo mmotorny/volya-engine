@@ -156,6 +156,29 @@ const CHECKS: &[(&str, Run)] = &[
     ("glows add after the world", |m| {
         Box::pin(world::glows_add_after_the_world(m))
     }),
+    (
+        "stereo world views draw into an external framebuffer",
+        |m| Box::pin(world::stereo_world_views_draw_into_external_framebuffer(m)),
+    ),
+    (
+        "stereo world deduplicates projected cells and keeps oversample LOD",
+        |m| Box::pin(world::stereo_world_deduplicates_projected_cells_and_keeps_oversample_lod(m)),
+    ),
+    (
+        "direct stereo world matches offscreen and falls back on effects",
+        |m| Box::pin(world::direct_stereo_world_matches_offscreen_and_falls_back_on_effects(m)),
+    ),
+    ("world-space UI quad composites over stereo world", |m| {
+        Box::pin(world::world_space_ui_quad_composites_over_stereo_world(m))
+    }),
+    (
+        "single-pass multiview matches two-pass and halves world draws",
+        |m| Box::pin(world::single_pass_multiview_matches_two_pass_and_halves_world_draws(m)),
+    ),
+    (
+        "XR frustum-culled distortion, unblurred menu lens, and cached tight HUD sub-quads",
+        |m| Box::pin(world::xr_frustum_distortion_unblurred_lens_and_cached_hud_subquads(m)),
+    ),
 ];
 
 /// Every check's name, in order.

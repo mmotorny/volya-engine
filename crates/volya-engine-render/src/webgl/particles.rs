@@ -31,9 +31,6 @@ const LAYOUT: gl::VertexLayout = gl::VertexLayout {
     ],
 };
 
-/// Bytes of the frame constants.
-const FRAME_BYTES: u64 = 96;
-
 fn blend_state(b: ParticleBlend) -> Option<gl::Blend> {
     match b {
         ParticleBlend::Off => None,
@@ -79,6 +76,7 @@ struct Vertices {
 /// Programs and fixed resources for drawing particles.
 pub(crate) struct ParticlePrograms {
     programs: HashMap<ParticleProgram, gl::Program>,
+    programs_mv: Option<HashMap<ParticleProgram, gl::Program>>,
     /// `s_base` clamped and wrapped (anisotropic, linear mip), `s_distort`
     /// (wrap, linear).
     clamp: gl::Sampler,
@@ -119,8 +117,13 @@ impl PreparedFrame {
     }
 
     /// Draws `draw` into the bound framebuffer.
-    pub fn draw(&self, gl: &Gl, p: &ParticlePrograms, draw: &Prepared) {
-        let Some(program) = p.programs.get(&draw.program) else {
+    pub fn draw(&self, gl: &Gl, p: &ParticlePrograms, draw: &Prepared, multiview: bool) {
+        let map = if multiview {
+            p.programs_mv.as_ref().expect("multiview particle programs")
+        } else {
+            &p.programs
+        };
+        let Some(program) = map.get(&draw.program) else {
             return;
         };
         crate::stats::pipeline();
@@ -143,9 +146,9 @@ impl PreparedFrame {
     }
 
     /// Draws every batch of `queue` in queue order.
-    pub fn draw_queue(&self, gl: &Gl, p: &ParticlePrograms, queue: ParticleQueue) {
+    pub fn draw_queue(&self, gl: &Gl, p: &ParticlePrograms, queue: ParticleQueue, multiview: bool) {
         for d in self.draws.iter().filter(|d| d.queue == queue) {
-            self.draw(gl, p, d);
+            self.draw(gl, p, d, multiview);
         }
     }
 }
@@ -186,18 +189,9 @@ impl ParticlePrograms {
         });
     }
 
-    pub(crate) fn new(gl: &Gl) -> Self {
-        let program = |fs| {
-            link(
-                gl,
-                "particle",
-                "vs_particle",
-                fs,
-                &[(1, 0), (1, 2)],
-                points::PARTICLES,
-            )
-        };
-        let programs = [
+    /// The programs of vertex stage `vs`, one per fragment stage.
+    fn programs(gl: &Gl, vs: &str) -> HashMap<ParticleProgram, gl::Program> {
+        [
             (ParticleProgram::Set, "fs_set"),
             (ParticleProgram::Portal, "fs_portal"),
             (ParticleProgram::Blended, "fs_blended"),
@@ -207,13 +201,29 @@ impl ParticlePrograms {
             (ParticleProgram::Flare, "fs_flare"),
         ]
         .into_iter()
-        .map(|(p, fs)| (p, program(fs)))
-        .collect();
+        .map(|(p, fs)| {
+            (
+                p,
+                link(gl, "particle", vs, fs, &[(1, 0), (1, 2)], points::PARTICLES),
+            )
+        })
+        .collect()
+    }
+
+    /// Links the multiview programs once (the first stereo frame).
+    pub(crate) fn link_multiview(&mut self, gl: &Gl) {
+        if self.programs_mv.is_none() {
+            self.programs_mv = Some(Self::programs(gl, "vs_particle_mv"));
+        }
+    }
+
+    pub(crate) fn new(gl: &Gl) -> Self {
         let linear = LINEAR;
         let black = gl.texture(TexFormat::Rgba8, 1, 1, 1, false);
         gl.write_texture(&black, 0, 0, 0, 0, 1, 1, &mut [0, 0, 0, 255]);
         Self {
-            programs,
+            programs: Self::programs(gl, "vs_particle"),
+            programs_mv: None,
             wrap: gl.sampler(SamplerDesc {
                 anisotropy: 16,
                 ..linear
@@ -267,19 +277,41 @@ impl ParticlePrograms {
         fog: ([f32; 3], f32, f32),
         mip_bias: f32,
     ) -> Option<PreparedFrame> {
+        self.prepare_multiview(
+            gl,
+            batches,
+            [view, view],
+            [projection, projection],
+            fog,
+            mip_bias,
+        )
+    }
+
+    /// Writes the frame's vertices and stereo multiview constants once across
+    /// both eyes and makes each batch's draw.
+    pub(crate) fn prepare_multiview(
+        &mut self,
+        gl: &Gl,
+        batches: &[ParticleBatch],
+        views: [&Mat4; 2],
+        projections: [&Mat4; 2],
+        fog: ([f32; 3], f32, f32),
+        mip_bias: f32,
+    ) -> Option<PreparedFrame> {
         let batches = drawn(batches);
         if batches.is_empty() {
             return None;
         }
-        let view_projection = multiply(view, projection);
+        let vp0 = multiply(views[0], projections[0]);
+        let vp1 = multiply(views[1], projections[1]);
         gl.write_buffer(
             &self.frame,
             0,
-            &frame_constants(&view_projection, fog, mip_bias),
+            &frame_constants_multiview([&vp0, &vp1], fog, mip_bias),
         );
         let mut vertex_bytes = Vec::new();
         let mut draws = Vec::with_capacity(batches.len());
-        let distortion_shown = distortion_shown(&batches, &view_projection);
+        let distortion_shown = distortion_shown(&batches, &vp0) || distortion_shown(&batches, &vp1);
         for b in batches {
             let range = push_sprites(b, &mut vertex_bytes);
             let key = PipelineKey {
@@ -330,11 +362,12 @@ impl ParticlePrograms {
         frame: &PreparedFrame,
         distortion: &Framebuffer,
         size: (u32, u32),
+        multiview: bool,
     ) {
         let grey = 127.0 / 255.0;
         Renderer::begin_pass(gl, distortion, size, Some([grey; 4]), None);
         for d in sorted(frame, ParticleQueue::Distortion) {
-            frame.draw(gl, self, d);
+            frame.draw(gl, self, d, multiview);
         }
         gl.invalidate_depth();
     }

@@ -27,6 +27,20 @@ struct Frame {
     wind: vec4<f32>,
     // x: r1_lmodel_lerp (object-projected-light.md 6).
     projector: vec4<f32>,
+    // Right-eye camera constants for single-pass stereo multiview (`*_mv`).
+    view_projection_right: mat4x4<f32>,
+    view_right: mat4x4<f32>,
+    eye_right: vec4<f32>,
+    forward_right: vec4<f32>,
+    fog_plane_right: vec4<f32>,
+}
+
+struct EyeCam {
+    view_projection: mat4x4<f32>,
+    view: mat4x4<f32>,
+    eye: vec4<f32>,
+    forward: vec4<f32>,
+    fog_plane: vec4<f32>,
 }
 
 struct Draw {
@@ -183,59 +197,85 @@ fn sun_term(n: vec3<f32>) -> vec3<f32> {
     return frame.sun_color.rgb * max(0.0, dot(n, -frame.sun_dir.xyz));
 }
 
+fn cam0() -> EyeCam {
+    return EyeCam(frame.view_projection, frame.view, frame.eye, frame.forward, frame.fog_plane);
+}
+
+fn cam_of(view_id: u32) -> EyeCam {
+    if view_id != 0u {
+        return EyeCam(
+            frame.view_projection_right,
+            frame.view_right,
+            frame.eye_right,
+            frame.forward_right,
+            frame.fog_plane_right,
+        );
+    }
+    return cam0();
+}
+
 // Whether draw `d` is drawn this frame (ssa above ssa_min, section 10.2).
-fn visible(d: Draw) -> bool {
-    let to = frame.eye.xyz - d.sphere.xyz;
-    return d.sphere.w / (dot(to, to) + 1e-5) > frame.eye.w;
+fn visible(cam: EyeCam, d: Draw) -> bool {
+    let to = cam.eye.xyz - d.sphere.xyz;
+    return d.sphere.w / (dot(to, to) + 1e-5) > cam.eye.w;
 }
 
 // Whether draw `d` takes element 0, the near variant.
-fn near(d: Draw) -> bool {
-    return length(frame.eye.xyz - d.sphere.xyz) - d.sphere.w < NEAR_DISTANCE;
+fn near(cam: EyeCam, d: Draw) -> bool {
+    return length(cam.eye.xyz - d.sphere.xyz) - d.sphere.w < NEAR_DISTANCE;
 }
 
 // Detail fade: (dt_mul, dt_add) at world position p.
-fn detail_fade(p: vec3<f32>) -> vec2<f32> {
-    let f = length(p - frame.eye.xyz) * DETAIL_FADE;
+fn detail_fade(cam: EyeCam, p: vec3<f32>) -> vec2<f32> {
+    let f = length(p - cam.eye.xyz) * DETAIL_FADE;
     let delta = min(f * f, 1.0);
     return vec2(1.0 - delta, delta / 2.0);
 }
 
-fn fog_factor(p: vec3<f32>) -> f32 {
-    return clamp(dot(vec4(p, 1.0), frame.fog_plane), 0.0, 1.0);
+fn fog_factor(cam: EyeCam, p: vec3<f32>) -> f32 {
+    return clamp(dot(vec4(p, 1.0), cam.fog_plane), 0.0, 1.0);
 }
 
 // The common outputs; `detail` is whether element 0 with detail applies.
-fn start(d: Draw, p: vec3<f32>, detail: bool) -> Out {
+fn start(cam: EyeCam, d: Draw, p: vec3<f32>, detail: bool) -> Out {
     var out: Out;
-    out.clip = frame.view_projection * vec4(p, 1.0);
-    if !visible(d) {
+    out.clip = cam.view_projection * vec4(p, 1.0);
+    if !visible(cam, d) {
         // Outside the clip volume: the whole draw is dropped.
         out.clip = vec4(2.0, 2.0, 2.0, 1.0);
     }
-    out.fog = fog_factor(p);
+    out.fog = fog_factor(cam, p);
     out.pass_flags = vec3(d.params.w, d.flags.x, select(0.0, 1.0, detail));
     return out;
 }
 
-fn uses_detail(d: Draw) -> bool {
-    return d.params.z > 0.0 && near(d);
+fn uses_detail(cam: EyeCam, d: Draw) -> bool {
+    return d.params.z > 0.0 && near(cam, d);
+}
+
+fn lmap_vert(v: LightMapped, cam: EyeCam) -> Out {
+    let d = level_record(v.id, v.record);
+    let detail = uses_detail(cam, d);
+    var out = start(cam, d, v.position, detail);
+    let n = unpack_vec(v.normal);
+    out.uv = base_uv(v.tc0, v.tangent, v.binormal);
+    out.uv2 = vec2<f32>(v.tc1) / 32768.0;
+    out.detail_uv = out.uv * d.params.z;
+    let fade = detail_fade(cam, v.position);
+    out.c0 = vec4(saturate(frame.hemi.rgb), fade.x);
+    out.c1 = vec4(saturate(sun_term(n)), fade.y);
+    return out;
 }
 
 // lmap / lmap_dt (section 7.1).
 @vertex
 fn vs_lmap(v: LightMapped) -> Out {
-    let d = level_record(v.id, v.record);
-    let detail = uses_detail(d);
-    var out = start(d, v.position, detail);
-    let n = unpack_vec(v.normal);
-    out.uv = base_uv(v.tc0, v.tangent, v.binormal);
-    out.uv2 = vec2<f32>(v.tc1) / 32768.0;
-    out.detail_uv = out.uv * d.params.z;
-    let fade = detail_fade(v.position);
-    out.c0 = vec4(saturate(frame.hemi.rgb), fade.x);
-    out.c1 = vec4(saturate(sun_term(n)), fade.y);
-    return out;
+    return lmap_vert(v, cam0());
+}
+
+@vertex
+fn vs_lmap_mv(@builtin(view_index) view_id: u32, v: LightMapped) -> Out {
+    return lmap_vert(v, cam_of(view_id));
 }
 
 fn alpha_test(a: f32, flags: vec3<f32>) {
@@ -274,11 +314,9 @@ fn fs_lmap(in: Out) -> @location(0) vec4<f32> {
     return finish(c, b.a, in);
 }
 
-// impl_dt, terrain (section 7.4).
-@vertex
-fn vs_terrain(v: LightMapped) -> Out {
+fn terrain_vert(v: LightMapped, cam: EyeCam) -> Out {
     let d = level_record(v.id, v.record);
-    var out = start(d, v.position, d.params.z > 0.0);
+    var out = start(cam, d, v.position, d.params.z > 0.0);
     let n = unpack_vec(v.normal);
     out.uv = base_uv(v.tc0, v.tangent, v.binormal);
     out.uv2 = out.uv;
@@ -286,6 +324,17 @@ fn vs_terrain(v: LightMapped) -> Out {
     out.c0 = vec4(saturate(frame.hemi.rgb), 0.0);
     out.c1 = vec4(saturate(sun_term(n)), 0.0);
     return out;
+}
+
+// impl_dt, terrain (section 7.4).
+@vertex
+fn vs_terrain(v: LightMapped) -> Out {
+    return terrain_vert(v, cam0());
+}
+
+@vertex
+fn vs_terrain_mv(@builtin(view_index) view_id: u32, v: LightMapped) -> Out {
+    return terrain_vert(v, cam_of(view_id));
 }
 
 @fragment
@@ -308,18 +357,27 @@ fn vertex_light(v: VertexLit, n: vec3<f32>) -> vec3<f32> {
         + frame.ambient.rgb);
 }
 
-@vertex
-fn vs_vert(v: VertexLit) -> Out {
+fn vert_vert(v: VertexLit, cam: EyeCam) -> Out {
     let d = level_record(v.id, v.record);
-    let detail = uses_detail(d);
-    var out = start(d, v.position, detail);
+    let detail = uses_detail(cam, d);
+    var out = start(cam, d, v.position, detail);
     let n = unpack_vec(v.normal);
     out.uv = base_uv(v.tc0, v.tangent, v.binormal);
     out.detail_uv = out.uv * d.params.z;
-    let fade = detail_fade(v.position);
+    let fade = detail_fade(cam, v.position);
     out.c0 = vec4(vertex_light(v, n), fade.x);
     out.c1 = vec4(fade.y);
     return out;
+}
+
+@vertex
+fn vs_vert(v: VertexLit) -> Out {
+    return vert_vert(v, cam0());
+}
+
+@vertex
+fn vs_vert_mv(@builtin(view_index) view_id: u32, v: VertexLit) -> Out {
+    return vert_vert(v, cam_of(view_id));
 }
 
 // vert / vert_dt pixel stage: also trees and wall marks.
@@ -347,19 +405,17 @@ fn tree_wave(world: vec3<f32>, x: mat4x4<f32>, m: vec4<f32>) -> vec3<f32> {
     return p;
 }
 
-// tree_w / tree_s (with _dt), section 7.3.
-@vertex
-fn vs_tree(v: TreeVertex) -> Out {
+fn tree_vert(v: TreeVertex, cam: EyeCam) -> Out {
     let d = level_record(v.id, v.record);
     let x = d.transform;
-    let detail = uses_detail(d);
+    let detail = uses_detail(cam, d);
     let m = vec4<f32>(v.tc);
     var p = (x * vec4(v.position, 1.0)).xyz;
     // Element 0 of a tree without object LOD waves; everything else stays.
-    if near(d) && d.flags.y < 0.5 {
+    if near(cam, d) && d.flags.y < 0.5 {
         p = tree_wave(p, x, m);
     }
-    var out = start(d, p, detail);
+    var out = start(cam, d, p, detail);
     let nw = (x * vec4(unpack_vec(v.normal), 0.0)).xyz;
     let l = v.normal.w;
     let u = d.c_scale * l + d.c_bias + vec4(frame.ambient.rgb, 0.0);
@@ -367,40 +423,69 @@ fn vs_tree(v: TreeVertex) -> Out {
         * (l * d.params.x + d.params.y);
     out.uv = m.xy / 2048.0;
     out.detail_uv = out.uv * d.params.z;
-    let fade = detail_fade(p);
+    let fade = detail_fade(cam, p);
     out.c0 = vec4(saturate(u.rgb + frame.hemi.rgb * u.w + sun), fade.x);
     out.c1 = vec4(fade.y);
     return out;
 }
 
+// tree_w / tree_s (with _dt), section 7.3.
+@vertex
+fn vs_tree(v: TreeVertex) -> Out {
+    return tree_vert(v, cam0());
+}
+
+@vertex
+fn vs_tree_mv(@builtin(view_index) view_id: u32, v: TreeVertex) -> Out {
+    return tree_vert(v, cam_of(view_id));
+}
+
 // The wall marks' position pushed off the surface (section 8.3).
-fn wmark_position(position: vec3<f32>, n: vec3<f32>) -> vec3<f32> {
-    let e = frame.eye.xyz;
+fn wmark_position(cam: EyeCam, position: vec3<f32>, n: vec3<f32>) -> vec3<f32> {
+    let e = cam.eye.xyz;
     var p = position + 0.007 * n;
     let s = mix(0.003, 0.011, length(e - position));
-    p -= normalize(frame.forward.xyz + normalize(p - e)) * s;
+    p -= normalize(cam.forward.xyz + normalize(p - e)) * s;
     return p;
+}
+
+fn wmark_vert(v: VertexLit, cam: EyeCam) -> Out {
+    let d = level_record(v.id, v.record);
+    let n = unpack_vec(v.normal);
+    let p = wmark_position(cam, v.position, n);
+    var out = start(cam, d, p, false);
+    out.uv = base_uv(v.tc0, v.tangent, v.binormal);
+    out.c0 = vec4(vertex_light(v, n), 0.0);
+    return out;
 }
 
 // wmark (section 8.3).
 @vertex
 fn vs_wmark(v: VertexLit) -> Out {
+    return wmark_vert(v, cam0());
+}
+
+@vertex
+fn vs_wmark_mv(@builtin(view_index) view_id: u32, v: VertexLit) -> Out {
+    return wmark_vert(v, cam_of(view_id));
+}
+
+fn simple_vert(v: VertexLit, cam: EyeCam) -> Out {
     let d = level_record(v.id, v.record);
-    let n = unpack_vec(v.normal);
-    let p = wmark_position(v.position, n);
-    var out = start(d, p, false);
+    var out = start(cam, d, v.position, false);
     out.uv = base_uv(v.tc0, v.tangent, v.binormal);
-    out.c0 = vec4(vertex_light(v, n), 0.0);
     return out;
 }
 
 // simple: self-lit (section 8.1).
 @vertex
 fn vs_simple(v: VertexLit) -> Out {
-    let d = level_record(v.id, v.record);
-    var out = start(d, v.position, false);
-    out.uv = base_uv(v.tc0, v.tangent, v.binormal);
-    return out;
+    return simple_vert(v, cam0());
+}
+
+@vertex
+fn vs_simple_mv(@builtin(view_index) view_id: u32, v: VertexLit) -> Out {
+    return simple_vert(v, cam_of(view_id));
 }
 
 @fragment
@@ -409,16 +494,25 @@ fn fs_simple(in: Out) -> @location(0) vec4<f32> {
     return finish(b.rgb, b.a, in);
 }
 
+fn lplanes_vert(v: VertexLit, cam: EyeCam) -> Out {
+    let d = level_record(v.id, v.record);
+    var out = start(cam, d, v.position, false);
+    out.uv = base_uv(v.tc0, v.tangent, v.binormal);
+    let pv = normalize((cam.view * vec4(v.position, 1.0)).xyz);
+    let nv = normalize((cam.view * vec4(unpack_vec(v.normal), 0.0)).xyz);
+    out.c0 = vec4(0.0, 0.0, 0.0, abs(dot(pv, nv)));
+    return out;
+}
+
 // base_lplanes (section 8.2).
 @vertex
 fn vs_lplanes(v: VertexLit) -> Out {
-    let d = level_record(v.id, v.record);
-    var out = start(d, v.position, false);
-    out.uv = base_uv(v.tc0, v.tangent, v.binormal);
-    let pv = normalize((frame.view * vec4(v.position, 1.0)).xyz);
-    let nv = normalize((frame.view * vec4(unpack_vec(v.normal), 0.0)).xyz);
-    out.c0 = vec4(0.0, 0.0, 0.0, abs(dot(pv, nv)));
-    return out;
+    return lplanes_vert(v, cam0());
+}
+
+@vertex
+fn vs_lplanes_mv(@builtin(view_index) view_id: u32, v: VertexLit) -> Out {
+    return lplanes_vert(v, cam_of(view_id));
 }
 
 @fragment
@@ -524,25 +618,34 @@ fn projected(d: Draw, p: vec3<f32>) -> vec4<f32> {
 }
 
 // The fade φ = c + (1 − c) g², g = (|E − C′| + R) / (50 R), R = h / 1.1.
-fn projected_fade(d: Draw) -> f32 {
+fn projected_fade(cam: EyeCam, d: Draw) -> f32 {
     let r = d.c_bias.w / 1.1;
-    let g = (length(frame.eye.xyz - d.c_bias.xyz) + r) / (50.0 * r);
+    let g = (length(cam.eye.xyz - d.c_bias.xyz) + r) / (50.0 * r);
     let c = frame.projector.x;
     return c + (1.0 - c) * g * g;
+}
+
+fn model_vert(v: ModelVertex, cam: EyeCam) -> Out {
+    let d = record(v.draw);
+    let m = model_point(d, v);
+    var out = start(cam, d, m.p, false);
+    out.uv = m.uv;
+    out.c0 = vec4(model_light(d, m.n), projected_fade(cam, d));
+    out.c1 = projected(d, m.p);
+    out.sun = saturate(sun_term(m.n));
+    return out;
 }
 
 // model_def_lq, or model_def_hq for a receiver (model-shading.md 7): Q
 // in c0.rgb, φ in c0.a, the projected coordinate in c1, S(n) in sun.
 @vertex
 fn vs_model(v: ModelVertex) -> Out {
-    let d = record(v.draw);
-    let m = model_point(d, v);
-    var out = start(d, m.p, false);
-    out.uv = m.uv;
-    out.c0 = vec4(model_light(d, m.n), projected_fade(d));
-    out.c1 = projected(d, m.p);
-    out.sun = saturate(sun_term(m.n));
-    return out;
+    return model_vert(v, cam0());
+}
+
+@vertex
+fn vs_model_mv(@builtin(view_index) view_id: u32, v: ModelVertex) -> Out {
+    return model_vert(v, cam_of(view_id));
 }
 
 // A receiver's light lerp(t.rgb + S(n) · t.a, Q, φ); Q for the others.
@@ -561,19 +664,28 @@ fn fs_model(in: Out) -> @location(0) vec4<f32> {
     return finish(2.0 * receiver_light(in) * b.rgb, b.a, in);
 }
 
+fn model_env_vert(v: ModelVertex, cam: EyeCam) -> Out {
+    let d = record(v.draw);
+    let m = model_point(d, v);
+    var out = start(cam, d, m.p, false);
+    out.uv = m.uv;
+    out.c0 = vec4(model_light(d, m.n), projected_fade(cam, d));
+    out.c1 = projected(d, m.p);
+    out.sun = saturate(sun_term(m.n));
+    out.reflection = reflect(normalize(m.p - cam.eye.xyz), m.n);
+    return out;
+}
+
 // model_env_lq: the view direction reflected about the normal picks the
 // environment texel (our reading of calc_reflection).
 @vertex
 fn vs_model_env(v: ModelVertex) -> Out {
-    let d = record(v.draw);
-    let m = model_point(d, v);
-    var out = start(d, m.p, false);
-    out.uv = m.uv;
-    out.c0 = vec4(model_light(d, m.n), projected_fade(d));
-    out.c1 = projected(d, m.p);
-    out.sun = saturate(sun_term(m.n));
-    out.reflection = reflect(normalize(m.p - frame.eye.xyz), m.n);
-    return out;
+    return model_env_vert(v, cam0());
+}
+
+@vertex
+fn vs_model_env_mv(@builtin(view_index) view_id: u32, v: ModelVertex) -> Out {
+    return model_env_vert(v, cam_of(view_id));
 }
 
 // model_env_lq / model_env_hq.
@@ -585,27 +697,45 @@ fn fs_model_env(in: Out) -> @location(0) vec4<f32> {
     return finish(2.0 * receiver_light(in) * base, b.a, in);
 }
 
+fn model_simple_vert(v: ModelVertex, cam: EyeCam) -> Out {
+    let d = record(v.draw);
+    let m = model_point(d, v);
+    var out = start(cam, d, m.p, false);
+    out.uv = m.uv;
+    return out;
+}
+
 // model_def_lqs with simple: the base texel, unlit.
 @vertex
 fn vs_model_simple(v: ModelVertex) -> Out {
+    return model_simple_vert(v, cam0());
+}
+
+@vertex
+fn vs_model_simple_mv(@builtin(view_index) view_id: u32, v: ModelVertex) -> Out {
+    return model_simple_vert(v, cam_of(view_id));
+}
+
+fn model_lplanes_vert(v: ModelVertex, cam: EyeCam) -> Out {
     let d = record(v.draw);
     let m = model_point(d, v);
-    var out = start(d, m.p, false);
+    var out = start(cam, d, m.p, false);
     out.uv = m.uv;
+    let pv = normalize((cam.view * vec4(m.p, 1.0)).xyz);
+    let nv = normalize((cam.view * vec4(m.n, 0.0)).xyz);
+    out.c0 = vec4(0.0, 0.0, 0.0, abs(dot(pv, nv)));
     return out;
 }
 
 // model_def_lplanes: faded by |view direction · normal| (as 8.2).
 @vertex
 fn vs_model_lplanes(v: ModelVertex) -> Out {
-    let d = record(v.draw);
-    let m = model_point(d, v);
-    var out = start(d, m.p, false);
-    out.uv = m.uv;
-    let pv = normalize((frame.view * vec4(m.p, 1.0)).xyz);
-    let nv = normalize((frame.view * vec4(m.n, 0.0)).xyz);
-    out.c0 = vec4(0.0, 0.0, 0.0, abs(dot(pv, nv)));
-    return out;
+    return model_lplanes_vert(v, cam0());
+}
+
+@vertex
+fn vs_model_lplanes_mv(@builtin(view_index) view_id: u32, v: ModelVertex) -> Out {
+    return model_lplanes_vert(v, cam_of(view_id));
 }
 
 // The dynamic light passes (docs/behavior/dynamic-lights.md section 6):
@@ -643,17 +773,17 @@ struct LightOut {
 }
 
 // Section 6.3's vertex stage at world position p with normal n.
-fn light_vertex(d: Draw, p: vec3<f32>, n: vec3<f32>, uv: vec2<f32>) -> LightOut {
+fn light_vertex(cam: EyeCam, d: Draw, p: vec3<f32>, n: vec3<f32>, uv: vec2<f32>) -> LightOut {
     var out: LightOut;
-    out.clip = frame.view_projection * vec4(p, 1.0);
+    out.clip = cam.view_projection * vec4(p, 1.0);
     // The projected-size measure, as in the camera's pass (5.5 rule 3).
-    if !visible(d) {
+    if !visible(cam, d) {
         out.clip = vec4(2.0, 2.0, 2.0, 1.0);
     }
     out.uv = uv;
     let l = normalize(p - light.pos.xyz);
     let s = dot(n, -l);
-    out.c = saturate(light.color * s * fog_factor(p));
+    out.c = saturate(light.color * s * fog_factor(cam, p));
     if light.kind.x > 0.5 {
         let sigma = light.xform * vec4(p, 1.0);
         out.t1 = vec3(sigma.x, sigma.y, sigma.w);
@@ -667,35 +797,59 @@ fn light_vertex(d: Draw, p: vec3<f32>, n: vec3<f32>, uv: vec2<f32>) -> LightOut 
     return out;
 }
 
+fn light_lmap_vert(v: LightMapped, cam: EyeCam) -> LightOut {
+    let d = level_record(v.id, v.record);
+    return light_vertex(cam, d, v.position, unpack_vec(v.normal),
+        base_uv(v.tc0, v.tangent, v.binormal));
+}
+
 // lmap_*, impl_* (section 6.5): the vertex position and unpacked normal.
 @vertex
 fn vs_light_lmap(v: LightMapped) -> LightOut {
+    return light_lmap_vert(v, cam0());
+}
+
+@vertex
+fn vs_light_lmap_mv(@builtin(view_index) view_id: u32, v: LightMapped) -> LightOut {
+    return light_lmap_vert(v, cam_of(view_id));
+}
+
+fn light_vert_vert(v: VertexLit, cam: EyeCam) -> LightOut {
     let d = level_record(v.id, v.record);
-    return light_vertex(d, v.position, unpack_vec(v.normal),
+    return light_vertex(cam, d, v.position, unpack_vec(v.normal),
         base_uv(v.tc0, v.tangent, v.binormal));
 }
 
 // vert_*, simple_*.
 @vertex
 fn vs_light_vert(v: VertexLit) -> LightOut {
+    return light_vert_vert(v, cam0());
+}
+
+@vertex
+fn vs_light_vert_mv(@builtin(view_index) view_id: u32, v: VertexLit) -> LightOut {
+    return light_vert_vert(v, cam_of(view_id));
+}
+
+fn light_wmark_vert(v: VertexLit, cam: EyeCam) -> LightOut {
     let d = level_record(v.id, v.record);
-    return light_vertex(d, v.position, unpack_vec(v.normal),
+    let n = unpack_vec(v.normal);
+    return light_vertex(cam, d, wmark_position(cam, v.position, n), n,
         base_uv(v.tc0, v.tangent, v.binormal));
 }
 
 // wmark_*: the wall mark's shifted position.
 @vertex
 fn vs_light_wmark(v: VertexLit) -> LightOut {
-    let d = level_record(v.id, v.record);
-    let n = unpack_vec(v.normal);
-    return light_vertex(d, wmark_position(v.position, n), n,
-        base_uv(v.tc0, v.tangent, v.binormal));
+    return light_wmark_vert(v, cam0());
 }
 
-// tree_w_* (waving) unless the definition is object LOD (tree_s_*), with
-// the normal turned by X's rotation and normalised.
 @vertex
-fn vs_light_tree(v: TreeVertex) -> LightOut {
+fn vs_light_wmark_mv(@builtin(view_index) view_id: u32, v: VertexLit) -> LightOut {
+    return light_wmark_vert(v, cam_of(view_id));
+}
+
+fn light_tree_vert(v: TreeVertex, cam: EyeCam) -> LightOut {
     let d = level_record(v.id, v.record);
     let x = d.transform;
     let m = vec4<f32>(v.tc);
@@ -704,16 +858,37 @@ fn vs_light_tree(v: TreeVertex) -> LightOut {
         p = tree_wave(p, x, m);
     }
     let n = normalize((x * vec4(unpack_vec(v.normal), 0.0)).xyz);
-    return light_vertex(d, p, n, m.xy / 2048.0);
+    return light_vertex(cam, d, p, n, m.xy / 2048.0);
+}
+
+// tree_w_* (waving) unless the definition is object LOD (tree_s_*), with
+// the normal turned by X's rotation and normalised.
+@vertex
+fn vs_light_tree(v: TreeVertex) -> LightOut {
+    return light_tree_vert(v, cam0());
+}
+
+@vertex
+fn vs_light_tree_mv(@builtin(view_index) view_id: u32, v: TreeVertex) -> LightOut {
+    return light_tree_vert(v, cam_of(view_id));
+}
+
+fn light_model_vert(v: ModelVertex, cam: EyeCam) -> LightOut {
+    let d = record(v.draw);
+    let m = model_point(d, v);
+    return light_vertex(cam, d, m.p, m.n, m.uv);
 }
 
 // model_def_*: the model as its camera passes draw it, by the object's
 // matrix.
 @vertex
 fn vs_light_model(v: ModelVertex) -> LightOut {
-    let d = record(v.draw);
-    let m = model_point(d, v);
-    return light_vertex(d, m.p, m.n, m.uv);
+    return light_model_vert(v, cam0());
+}
+
+@vertex
+fn vs_light_model_mv(@builtin(view_index) view_id: u32, v: ModelVertex) -> LightOut {
+    return light_model_vert(v, cam_of(view_id));
 }
 
 // add_point / add_spot: C = 2 · B.rgb · B.a · a₁.rgb · a₂.rgb · c.rgb,

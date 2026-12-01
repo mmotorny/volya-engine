@@ -734,7 +734,7 @@ impl FieldFont {
 
 /// The save screen's name field (section 4.4).
 #[derive(Clone, Debug, Default)]
-struct NameField {
+pub struct NameField {
     text: String,
     focused: bool,
     /// The caret, in characters.
@@ -746,6 +746,14 @@ struct NameField {
 }
 
 impl NameField {
+    pub fn text(&self) -> &str {
+        &self.text
+    }
+
+    pub fn is_focused(&self) -> bool {
+        self.focused
+    }
+
     /// The text's length in characters.
     fn chars(&self) -> usize {
         self.text.chars().count()
@@ -880,7 +888,7 @@ impl NameField {
 
     /// A press on the on-screen keyboard (our design, #94): its character
     /// key with its own shift, Backspace, or Done (Enter).
-    fn keyboard(&mut self, press: Press, font: Option<&FieldFont>) {
+    pub fn keyboard(&mut self, press: Press, font: Option<&FieldFont>) {
         match press {
             Press::Char(key, shift) => {
                 if let Some(c) = typed(key, shift) {
@@ -898,7 +906,7 @@ impl NameField {
         }
     }
 
-    fn focus(&mut self) {
+    pub fn focus(&mut self) {
         if !self.focused {
             self.focused = true;
             self.caret = self.chars();
@@ -1148,10 +1156,13 @@ fn delete_selected(list: &mut SaveList, saves: &mut SavedGames, out: &mut Outcom
 pub struct SaveScreen {
     screen: Screen,
     field: NameField,
-    /// The on-screen keyboard, while a gamepad types the name (#94).
+    /// The on-screen keyboard, while a gamepad or XR pointer types the name (#94, #1265).
     keyboard: Option<OnScreenKeyboard>,
     /// Gamepad buttons held as the keyboard closed are not yet released.
     pad_swallowed: bool,
+    /// Forces the in-engine [`OnScreenKeyboard`] when clicking the name field
+    /// and suppresses platform DOM text entry (`docs/architecture/vr.md` §World-space UI).
+    on_screen_keyboard: bool,
 }
 
 impl SaveScreen {
@@ -1165,7 +1176,12 @@ impl SaveScreen {
             field: NameField::default(),
             keyboard: None,
             pad_swallowed: false,
+            on_screen_keyboard: false,
         }
+    }
+
+    pub fn set_on_screen_keyboard(&mut self, on: bool) {
+        self.on_screen_keyboard = on;
     }
 
     /// Shows the screen at `now` with the cursor at `cursor`, keeping its
@@ -1187,10 +1203,10 @@ impl SaveScreen {
 
     /// The name field's rectangle (UI units) and whether it has focus, for
     /// a platform's text entry over it (the device's keyboard on touch
-    /// screens, #94); `None` while a box or the on-screen keyboard covers
-    /// the screen.
+    /// screens, #94); `None` while a box, the on-screen keyboard or XR mode
+    /// (`on_screen_keyboard`, #1265) covers it.
     pub fn text_field(&self) -> Option<(Rect, bool)> {
-        if self.screen.message.is_some() || self.keyboard.is_some() {
+        if self.on_screen_keyboard || self.screen.message.is_some() || self.keyboard.is_some() {
             return None;
         }
         Some((self.field_rect(), self.field.focused))
@@ -1244,14 +1260,35 @@ impl SaveScreen {
                 self.field.keyboard(p, font);
             }
         }
+        let mut field_clicked = false;
         for e in self.screen.events(data, input, pad) {
             if out.closed {
                 break;
             }
-            // The keyboard over the screen: the mouse and touch don't reach
-            // what is under it (our choice); keys still do.
-            if typing && !matches!(e, Ev::Key { .. } | Ev::Text(_) | Ev::Quit { .. }) {
-                continue;
+            // While the on-screen keyboard covers the screen, pointer hover and
+            // clicks drive its keys directly (#1265), never reaching the list
+            // or buttons underneath; keyboard keys still reach the field.
+            if typing {
+                self.screen.follow(&e);
+                match e {
+                    Ev::Move(at) => {
+                        if let Some(k) = &mut self.keyboard {
+                            k.hover(at);
+                        }
+                        continue;
+                    }
+                    Ev::Press { .. } => {
+                        let cursor = self.screen.cursor;
+                        if let Some(k) = &mut self.keyboard
+                            && let Some(p) = k.click(cursor)
+                        {
+                            self.field.keyboard(p, font);
+                        }
+                        continue;
+                    }
+                    Ev::Key { .. } | Ev::Text(_) | Ev::Quit { .. } => {}
+                    _ => continue,
+                }
             }
             self.screen.follow(&e);
             let c = self.screen.cursor;
@@ -1283,6 +1320,7 @@ impl SaveScreen {
                 _ => {
                     if matches!(e, Ev::Press { double: false }) && contains(self.field_rect(), c) {
                         self.field.focus();
+                        field_clicked = true;
                     }
                     if let ListEvent::Clicked(_) = self.screen.list.event(e, c) {
                         self.take_focused_name();
@@ -1300,10 +1338,15 @@ impl SaveScreen {
                 }
             }
         }
-        // A gamepad's south pressing inside the field (giving it focus)
-        // opens the on-screen keyboard; it closes with the focus (#94).
+        // A gamepad's south pressing inside the field (or any click in XR when
+        // `on_screen_keyboard` holds, #1265) opens the on-screen keyboard; it
+        // closes with the focus (#94).
         let south = input.pad_changes().contains(&(GamepadButton::South, true));
-        if !typing && south && self.field.focused && contains(self.field_rect(), self.screen.cursor)
+        let open_keyboard = south || (self.on_screen_keyboard && field_clicked);
+        if !typing
+            && open_keyboard
+            && self.field.focused
+            && contains(self.field_rect(), self.screen.cursor)
         {
             self.keyboard = Some(OnScreenKeyboard::default());
         }

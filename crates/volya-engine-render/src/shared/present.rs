@@ -214,6 +214,64 @@ pub fn quad(
     ]
 }
 
+/// Quad corners for `vs_quad_flipped` drawing an eye image of `eye_size`
+/// rendered into `[0..eye_size.0, 0..eye_size.1]` of a `target` texture
+/// (`target.0 >= eye_size.0`, `target.1 >= eye_size.1`) directly into an
+/// external framebuffer viewport of `vp_size`: positions and noise coordinates
+/// span `[u, v]` to `[u + vp_size.0, v + vp_size.1]` without `vs_quad`'s `+0.5`
+/// vertex shift (covering 100 % of `viewport`, including MSAA samples), while
+/// scene UVs `tc0`/`tc1` span `[0..eye_size.0 / target.0]` and
+/// `[0..eye_size.1 / target.1]` (y-flipped to `[eye_size.1 / target.1 .. 0]` in
+/// bottom-up OpenGL viewport space by `vs_quad_flipped`) so `1×` hits exact
+/// texel centres and `2×` averages each destination pixel's `2×2` texel block.
+pub fn quad_flipped(
+    vp_size: (u32, u32),
+    eye_size: (u32, u32),
+    target: (u32, u32),
+    effects: &ScreenEffects,
+    pps: [f32; 2],
+    offsets: [u32; 2],
+) -> [Corner; 4] {
+    let screen_base = quad(vp_size, vp_size, effects, pps, offsets);
+    let eye_base = quad(eye_size, eye_size, effects, pps, offsets);
+    let vw = vp_size.0.max(1) as f32;
+    let vh = vp_size.1.max(1) as f32;
+    let ew = eye_size.0.max(1) as f32;
+    let eh = eye_size.1.max(1) as f32;
+    let sx = ew / target.0.max(1) as f32;
+    let sy = eh / target.1.max(1) as f32;
+    let shift = |tl: [f32; 2], br: [f32; 2], c: [f32; 2], dim: [f32; 2], scale_xy: [f32; 2]| {
+        [
+            (c[0] - 0.5 * (br[0] - tl[0]) / dim[0]) * scale_xy[0],
+            (c[1] - 0.5 * (br[1] - tl[1]) / dim[1]) * scale_xy[1],
+        ]
+    };
+    std::array::from_fn(|k| Corner {
+        position: screen_base[k].position,
+        tc0: shift(
+            eye_base[0].tc0,
+            eye_base[3].tc0,
+            eye_base[k].tc0,
+            [ew, eh],
+            [sx, sy],
+        ),
+        tc1: shift(
+            eye_base[0].tc1,
+            eye_base[3].tc1,
+            eye_base[k].tc1,
+            [ew, eh],
+            [sx, sy],
+        ),
+        tc2: shift(
+            screen_base[0].tc2,
+            screen_base[3].tc2,
+            screen_base[k].tc2,
+            [vw, vh],
+            [1.0, 1.0],
+        ),
+    })
+}
+
 /// Bytes of the quad's constants.
 pub(crate) const CONSTANTS: u64 = 12 * 16;
 
@@ -223,6 +281,17 @@ pub(crate) fn quad_constants(
     screen: (u32, u32),
     corners: &[Corner; 4],
     e: &ScreenEffects,
+) -> Vec<u8> {
+    quad_constants_layer(screen, corners, e, 0)
+}
+
+/// [`quad_constants`] with `screen.z` set to `layer` for `vs_quad_array` /
+/// `vs_quad_flipped_array`.
+pub(crate) fn quad_constants_layer(
+    screen: (u32, u32),
+    corners: &[Corner; 4],
+    e: &ScreenEffects,
+    layer: u32,
 ) -> Vec<u8> {
     let mut bytes = Vec::with_capacity(CONSTANTS as usize);
     let mut push = |v: [f32; 4]| {
@@ -242,7 +311,7 @@ pub(crate) fn quad_constants(
     push([r, g, b, alpha(e.gray)]);
     let [r, g, b] = e.color_add.map(unit);
     push([r, g, b, 0.0]);
-    push([screen.0 as f32, screen.1 as f32, 0.0, 0.0]);
+    push([screen.0 as f32, screen.1 as f32, layer as f32, 0.0]);
     bytes
 }
 
@@ -358,5 +427,56 @@ mod tests {
         assert_eq!((h.noise_grain, h.dual), (1.0, [0.5, 0.25]));
         v.noise_grain = 5000.0;
         assert_eq!(ScreenEffects::handed_over(&v).noise_grain, 1000.0);
+    }
+
+    #[test]
+    fn flipped_quad_covers_viewport_and_preserves_pixel_centre_and_supersampled_texels() {
+        let e = ScreenEffects::identity();
+        let c = quad_flipped((64, 48), (64, 48), (80, 64), &e, [0.0, 0.0], [0, 0]);
+        assert_eq!(c[0].position, [0.0, 0.0]);
+        assert_eq!(c[3].position, [64.0, 48.0]);
+        // At pixel `(i, j)` from top-left (`t = (i + 0.5)/W, (j + 0.5)/H`),
+        // `tc0 * target - 0.5` equals `(i, j)` at `1×`.
+        for (i, j) in [(0.0f32, 0.0f32), (31.0, 23.0), (63.0, 47.0)] {
+            let tx = (i + 0.5) / 64.0;
+            let ty = (j + 0.5) / 48.0;
+            let u = c[0].tc0[0] + tx * (c[3].tc0[0] - c[0].tc0[0]);
+            let v = c[0].tc0[1] + ty * (c[3].tc0[1] - c[0].tc0[1]);
+            assert!((u * 80.0 - 0.5 - i).abs() < 1e-4, "i={i}: u={u}");
+            assert!((v * 64.0 - 0.5 - j).abs() < 1e-4, "j={j}: v={v}");
+        }
+
+        // At `2×` supersampling into an asymmetric viewport (`500 × 512` viewport,
+        // `1000 × 1024` eye image inside a `1024 × 1024` shared target), positions
+        // still span `[0..500, 0..512]` while `tc0` spans `[0..1000/1024, 0..1]`
+        // and samples `(2i + 0.5, 2j + 0.5)` (`2×2` texel block midpoint).
+        let s2 = quad_flipped(
+            (500, 512),
+            (1000, 1024),
+            (1024, 1024),
+            &e,
+            [0.0, 0.0],
+            [0, 0],
+        );
+        assert_eq!(s2[0].position, [0.0, 0.0]);
+        assert_eq!(s2[3].position, [500.0, 512.0]);
+        assert!((s2[0].tc0[0]).abs() < 1e-6);
+        assert!((s2[3].tc0[0] - 1000.0 / 1024.0).abs() < 1e-6);
+        assert!((s2[0].tc0[1]).abs() < 1e-6);
+        assert!((s2[3].tc0[1] - 1.0).abs() < 1e-6);
+        for (i, j) in [(0.0f32, 0.0f32), (249.0, 255.0), (499.0, 511.0)] {
+            let tx = (i + 0.5) / 500.0;
+            let ty = (j + 0.5) / 512.0;
+            let u = s2[0].tc0[0] + tx * (s2[3].tc0[0] - s2[0].tc0[0]);
+            let v = s2[0].tc0[1] + ty * (s2[3].tc0[1] - s2[0].tc0[1]);
+            assert!(
+                (u * 1024.0 - 0.5 - (2.0 * i + 0.5)).abs() < 1e-3,
+                "2x i={i}: u={u}"
+            );
+            assert!(
+                (v * 1024.0 - 0.5 - (2.0 * j + 0.5)).abs() < 1e-3,
+                "2x j={j}: v={v}"
+            );
+        }
     }
 }

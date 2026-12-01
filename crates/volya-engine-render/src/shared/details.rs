@@ -16,7 +16,7 @@ pub(crate) const VERTEX_BYTES: u64 = 24;
 /// and the light factors.
 pub const INSTANCE_BYTES: u64 = 32;
 /// Bytes of the frame constants.
-pub(crate) const FRAME_BYTES: u64 = 192;
+pub(crate) const FRAME_BYTES: u64 = 256;
 
 /// The lists, as [`DetailDraw::list`] numbers them.
 pub const SWAY_1: u8 = 0;
@@ -133,18 +133,17 @@ pub(crate) fn level_bytes(models: &[DetailGeometry]) -> (Vec<u8>, Vec<u8>, Vec<R
     (vertices, indices, ranges)
 }
 
-/// The frame constants ([`FRAME_BYTES`]): the view-projection, the sway
-/// constants, the ambient, hemisphere and sun colours, and the alpha
-/// reference × 255 (−1 for none) and the mip bias in force.
-pub(crate) fn frame_constants(
+/// The frame constants ([`FRAME_BYTES`]) for single-pass stereo multiview (or
+/// single-view when both matrices match).
+pub(crate) fn frame_constants_multiview(
     frame: &DetailFrame,
-    view_projection: &Mat4,
+    view_projections: [&Mat4; 2],
     light: [[f32; 3]; 3],
     alpha_ref: f32,
     mip_bias: f32,
 ) -> Vec<u8> {
     let mut constants = Vec::with_capacity(FRAME_BYTES as usize);
-    push_mat(&mut constants, view_projection);
+    push_mat(&mut constants, view_projections[0]);
     for c in wave_constants(frame.sway, frame.time) {
         push_vec4(&mut constants, c);
     }
@@ -152,6 +151,8 @@ pub(crate) fn frame_constants(
         push_vec4(&mut constants, [r, g, b, 0.0]);
     }
     push_vec4(&mut constants, [alpha_ref, mip_bias, 0.0, 0.0]);
+    push_mat(&mut constants, view_projections[1]);
+    debug_assert_eq!(constants.len(), FRAME_BYTES as usize);
     constants
 }
 

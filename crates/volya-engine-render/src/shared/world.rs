@@ -249,6 +249,22 @@ impl Program {
             Self::ModelLightPlanes => ("vs_model_lplanes", "fs_lplanes"),
         }
     }
+
+    pub(crate) fn entry_points_mv(self) -> (&'static str, &'static str) {
+        match self {
+            Self::LightMapped => ("vs_lmap_mv", "fs_lmap"),
+            Self::Terrain => ("vs_terrain_mv", "fs_terrain"),
+            Self::VertexLit => ("vs_vert_mv", "fs_vert"),
+            Self::Tree => ("vs_tree_mv", "fs_vert"),
+            Self::Wallmark => ("vs_wmark_mv", "fs_vert"),
+            Self::SelfLight => ("vs_simple_mv", "fs_simple"),
+            Self::LightPlanes => ("vs_lplanes_mv", "fs_lplanes"),
+            Self::Model => ("vs_model_mv", "fs_model"),
+            Self::ModelEnv => ("vs_model_env_mv", "fs_model_env"),
+            Self::ModelSelfLight => ("vs_model_simple_mv", "fs_simple"),
+            Self::ModelLightPlanes => ("vs_model_lplanes_mv", "fs_lplanes"),
+        }
+    }
 }
 
 /// The vertex program of a surface's light elements (2 point, 3 spot;
@@ -284,6 +300,16 @@ impl LightProgram {
             Self::Wallmark => "vs_light_wmark",
             Self::Tree => "vs_light_tree",
             Self::Model => "vs_light_model",
+        }
+    }
+
+    pub(crate) fn entry_point_mv(self) -> &'static str {
+        match self {
+            Self::LightMapped => "vs_light_lmap_mv",
+            Self::VertexLit => "vs_light_vert_mv",
+            Self::Wallmark => "vs_light_wmark_mv",
+            Self::Tree => "vs_light_tree_mv",
+            Self::Model => "vs_light_model_mv",
         }
     }
 
@@ -420,7 +446,7 @@ pub(crate) const DRAW_TEXELS: u32 = (DRAW_BYTES / 16) as u32;
 pub(crate) const DRAWS_PER_ROW: u32 = 64;
 
 /// Bytes of the frame constants.
-pub(crate) const FRAME_BYTES: u64 = 304;
+pub(crate) const FRAME_BYTES: u64 = 480;
 
 /// The blended environment's values the passes use (section 6).
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -480,6 +506,45 @@ pub struct WorldFrame {
     /// By world draw: those the camera pass keeps (visibility-scope.md 5);
     /// `None` draws every one that may show.
     pub drawn: Option<std::sync::Arc<Vec<bool>>>,
+    /// Per-eye cameras and destination viewports when drawing a stereo XR
+    /// world frame (`docs/architecture/vr.md` §Stereo rendering); `None` for
+    /// a single-view frame.
+    pub stereo: Option<[crate::xr::EyeView; 2]>,
+}
+
+/// Active camera parameters for one world pass (the primary view of a
+/// [`WorldFrame`], or one stereo [`crate::xr::EyeView`]).
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct CameraView {
+    pub(crate) eye: [f32; 3],
+    pub(crate) forward: [f32; 3],
+    pub(crate) fov_y_degrees: f32,
+    pub(crate) view: Mat4,
+    pub(crate) projection: Mat4,
+}
+
+impl WorldFrame {
+    pub(crate) fn camera_view(&self) -> CameraView {
+        CameraView {
+            eye: self.eye,
+            forward: self.forward,
+            fov_y_degrees: self.fov_y_degrees,
+            view: self.view,
+            projection: self.projection,
+        }
+    }
+}
+
+impl CameraView {
+    pub(crate) fn from_eye(eye: &crate::xr::EyeView) -> Self {
+        Self {
+            eye: eye.eye,
+            forward: eye.forward,
+            fov_y_degrees: eye.fov_y_degrees,
+            view: eye.view,
+            projection: eye.projection,
+        }
+    }
 }
 
 /// A cell of the projected light texture to draw
@@ -640,42 +705,89 @@ pub(crate) fn vec4(v: [f32; 3], w: f32) -> [f32; 4] {
     [v[0], v[1], v[2], w]
 }
 
-/// The frame constants of `frame` ([`FRAME_BYTES`]) with `view_projection`
-/// for a target of `size`.
+/// The frame constants of `frame` ([`FRAME_BYTES`]) with `cam` and
+/// `view_projection`, and `ssa_min` computed at `lod_size`.
 pub(crate) fn frame_constants(
     frame: &WorldFrame,
+    cam: &CameraView,
     view_projection: &Mat4,
-    size: (u32, u32),
+    lod_size: (u32, u32),
 ) -> Vec<u8> {
-    let l = &frame.light;
-    let (wave, wind) = sway_constants(frame.time);
+    frame_constants_multiview(
+        frame,
+        &[cam, cam],
+        &[view_projection, view_projection],
+        lod_size,
+    )
+}
+
+/// The frame constants of `frame` ([`FRAME_BYTES`]) for single-pass stereo
+/// multiview (`cams[0]` / `view_projections[0]` for view 0, `cams[1]` /
+/// `view_projections[1]` for view 1), with each eye's `ssa_min` evaluated at
+/// `lod_size`.
+pub(crate) fn frame_constants_multiview(
+    frame: &WorldFrame,
+    cams: &[&CameraView; 2],
+    view_projections: &[&Mat4; 2],
+    lod_size: (u32, u32),
+) -> Vec<u8> {
+    let lerp = frame.projected.as_ref().map_or(0.0, |p| p.lerp);
+    pack_frame_constants_multiview(
+        &frame.light,
+        frame.time,
+        frame.geometry_lod,
+        frame.filtering.mip_bias,
+        lerp,
+        cams,
+        view_projections,
+        lod_size,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn pack_frame_constants_multiview(
+    l: &WorldLight,
+    time: f32,
+    geometry_lod: f32,
+    mip_bias: f32,
+    lerp: f32,
+    cams: &[&CameraView; 2],
+    view_projections: &[&Mat4; 2],
+    lod_size: (u32, u32),
+) -> Vec<u8> {
+    let (wave, wind) = sway_constants(time);
     let mut constants = Vec::with_capacity(FRAME_BYTES as usize);
-    push_mat(&mut constants, view_projection);
-    push_mat(&mut constants, &frame.view);
-    push_vec4(
-        &mut constants,
+    let eye_vec = |c: &CameraView| {
         vec4(
-            frame.eye,
-            ssa_min(size.0, size.1, frame.fov_y_degrees, frame.geometry_lod),
-        ),
-    );
-    push_vec4(
-        &mut constants,
-        vec4(frame.forward, frame.filtering.mip_bias),
-    );
+            c.eye,
+            ssa_min(lod_size.0, lod_size.1, c.fov_y_degrees, geometry_lod),
+        )
+    };
+    push_mat(&mut constants, view_projections[0]);
+    push_mat(&mut constants, &cams[0].view);
+    push_vec4(&mut constants, eye_vec(cams[0]));
+    push_vec4(&mut constants, vec4(cams[0].forward, mip_bias));
     push_vec4(&mut constants, vec4(l.ambient, 0.0));
     push_vec4(&mut constants, vec4(l.hemi, 0.0));
     push_vec4(&mut constants, vec4(l.sun_color, 0.0));
     push_vec4(&mut constants, vec4(l.sun_dir, 0.0));
     push_vec4(
         &mut constants,
-        fog_plane(view_projection, l.fog_near, l.fog_far),
+        fog_plane(view_projections[0], l.fog_near, l.fog_far),
     );
     push_vec4(&mut constants, vec4(l.fog_color, 0.0));
     push_vec4(&mut constants, wave);
     push_vec4(&mut constants, wind);
-    let lerp = frame.projected.as_ref().map_or(0.0, |p| p.lerp);
     push_vec4(&mut constants, [lerp, 0.0, 0.0, 0.0]);
+    push_mat(&mut constants, view_projections[1]);
+    push_mat(&mut constants, &cams[1].view);
+    push_vec4(&mut constants, eye_vec(cams[1]));
+    push_vec4(&mut constants, vec4(cams[1].forward, mip_bias));
+    push_vec4(
+        &mut constants,
+        fog_plane(view_projections[1], l.fog_near, l.fog_far),
+    );
+    debug_assert_eq!(constants.len(), FRAME_BYTES as usize);
     constants
 }
 
@@ -734,6 +846,18 @@ pub fn d3d9_pixel_centres(projection: &Mat4, size: (u32, u32)) -> Mat4 {
     multiply(projection, &shift)
 }
 
+/// [`d3d9_pixel_centres`] with its clip `y` output column negated so naga's
+/// `ADJUST_COORDINATE_SPACE` (`-gl_Position.y`) places D3D9 row `0` (picture
+/// top) at OpenGL row `size.1 - 1` (viewport top) when drawing straight into a
+/// bottom-up external framebuffer (`docs/architecture/vr.md` §Stereo rendering).
+pub fn d3d9_pixel_centres_flipped_y(projection: &Mat4, size: (u32, u32)) -> Mat4 {
+    let mut m = d3d9_pixel_centres(projection, size);
+    for row in &mut m {
+        row[1] = -row[1];
+    }
+    m
+}
+
 /// fog_plane from the view-projection matrix (section 9.3): with
 /// q = third column + fourth column and ℓ = |q.xyz|,
 /// (−q.xyz / (ℓ (far − near)), 1 − (q.w/ℓ − near)/(far − near)).
@@ -786,6 +910,19 @@ pub(crate) fn may_show(s: [f32; 4], planes: &[[f32; 4]; 6], eye: [f32; 3], ssa_m
     }
     let d2: f32 = (0..3).map(|i| (eye[i] - s[i]).powi(2)).sum();
     s[3] / (d2 + 1e-5) > ssa_min * 0.99
+}
+
+/// Whether a draw with bounding sphere `s` may show in either stereo eye
+/// (`planes` and `ssa_min` per eye): kept whenever left OR right keeps it, so
+/// single-pass multiview never culls geometry visible at either eye's outer
+/// frustum edge (`docs/architecture/vr.md` §Stereo rendering).
+pub(crate) fn may_show_multiview(
+    s: [f32; 4],
+    planes: &[[[f32; 4]; 6]; 2],
+    eyes: [[f32; 3]; 2],
+    ssa_min: [f32; 2],
+) -> bool {
+    may_show(s, &planes[0], eyes[0], ssa_min[0]) || may_show(s, &planes[1], eyes[1], ssa_min[1])
 }
 
 thread_local! {
@@ -1196,6 +1333,29 @@ mod tests {
             .map(|c| (0..4).map(|k| v[k] * m[k][c]).sum())
             .collect();
         assert_eq!(out, [2.0 / 2048.0, -2.0 / 1024.0, 0.0, 2.0]);
+
+        // Direct bottom-up external framebuffer projection: after naga's
+        // `-gl_Position.y`, top-down pixel `j = 0` (`cy / cw = +1`) lands at
+        // OpenGL window `y = H - 0.5` (row `H - 1`) and `j = H - 1` lands at
+        // `y = 0.5` (row `0`), while `frustum_planes` encloses the same volume.
+        let mf = d3d9_pixel_centres_flipped_y(&p, (64, 48));
+        let win_y = |cy: f32| {
+            let v = [0.0, cy * 2.0, 0.0, 2.0f32];
+            let clip_y: f32 = (0..4).map(|k| v[k] * mf[k][1]).sum();
+            let ndc_y = -clip_y / 2.0; // naga ADJUST_COORDINATE_SPACE
+            (ndc_y + 1.0) * 0.5 * 48.0
+        };
+        assert!((win_y(1.0) - 47.5).abs() < 1e-5);
+        assert!((win_y(1.0 - 2.0 * 47.0 / 48.0) - 0.5).abs() < 1e-5);
+        let p0 = frustum_planes(&d3d9_pixel_centres(&p, (64, 48)));
+        let pf = frustum_planes(&mf);
+        for s in [
+            [0.0, 0.0, 0.5, 0.1],
+            [0.0, 1.5, 0.5, 0.1],
+            [0.0, -1.5, 0.5, 0.1],
+        ] {
+            assert_eq!(meets(&p0, s), meets(&pf, s));
+        }
     }
 
     #[test]
@@ -1261,5 +1421,101 @@ mod tests {
         // A higher detail draws finer windows.
         let fine = detail_bounds(1024, 768, 90.0, 1.2);
         assert!(fine[0] < lo && fine[1] < hi);
+    }
+
+    #[test]
+    fn multiview_culling_keeps_union_of_stereo_frustums_and_packs_frame_constants() {
+        // Symmetric 90° perspective projection looking along +z.
+        let (n, z) = (0.1f32, 300.0f32);
+        let mut proj: Mat4 = [[0.0; 4]; 4];
+        proj[0][0] = 1.0;
+        proj[1][1] = 1.0;
+        proj[2][2] = z / (z - n);
+        proj[2][3] = 1.0;
+        proj[3][2] = -n * z / (z - n);
+
+        // Two parallel eyes separated along X by 2.0 m ([-1, 0, 0] and [+1, 0, 0]).
+        // At z = 10 with 90° FOV, left eye covers x in [-11, +9], right eye covers x in [-9, +11].
+        let trans_view = |eye_x: f32| -> Mat4 {
+            let mut v: Mat4 = [[0.0; 4]; 4];
+            v[0][0] = 1.0;
+            v[1][1] = 1.0;
+            v[2][2] = 1.0;
+            v[3] = [-eye_x, 0.0, 0.0, 1.0];
+            v
+        };
+        let eye_l = [-1.0, 0.0, 0.0];
+        let eye_r = [1.0, 0.0, 0.0];
+        let view_l = trans_view(eye_l[0]);
+        let view_r = trans_view(eye_r[0]);
+        let vp_l = multiply(&view_l, &proj);
+        let vp_r = multiply(&view_r, &proj);
+        let planes = [frustum_planes(&vp_l), frustum_planes(&vp_r)];
+        let ssa = [
+            ssa_min(1024, 1024, 90.0, 1.0),
+            ssa_min(1024, 1024, 90.0, 1.0),
+        ];
+
+        // Sphere at (-10.2, 0, 10) radius 0.4: inside left eye's outer frustum (x >= -11),
+        // outside right eye's inner frustum (x < -9.4).
+        let left_only = [-10.2, 0.0, 10.0, 0.4];
+        assert!(may_show(left_only, &planes[0], eye_l, ssa[0]));
+        assert!(!may_show(left_only, &planes[1], eye_r, ssa[1]));
+        assert!(may_show_multiview(left_only, &planes, [eye_l, eye_r], ssa));
+
+        // Sphere at (+10.2, 0, 10) radius 0.4: inside right eye's outer frustum (x <= +11),
+        // outside left eye's inner frustum (x > +9.4).
+        let right_only = [10.2, 0.0, 10.0, 0.4];
+        assert!(!may_show(right_only, &planes[0], eye_l, ssa[0]));
+        assert!(may_show(right_only, &planes[1], eye_r, ssa[1]));
+        assert!(may_show_multiview(right_only, &planes, [eye_l, eye_r], ssa));
+
+        // Center sphere (0, 0, 10): visible in both.
+        let center = [0.0, 0.0, 10.0, 0.5];
+        assert!(may_show_multiview(center, &planes, [eye_l, eye_r], ssa));
+
+        // Behind both cameras (0, 0, -5): culled.
+        let behind = [0.0, 0.0, -5.0, 0.5];
+        assert!(!may_show_multiview(behind, &planes, [eye_l, eye_r], ssa));
+
+        // Sub-pixel dust speck inside both frustums at (0, 0, 200) with tiny radius: culled by ssa_min.
+        let tiny = [0.0, 0.0, 200.0, 1e-6];
+        assert!(!may_show_multiview(tiny, &planes, [eye_l, eye_r], ssa));
+
+        // Frame constants pack both eyes into exactly FRAME_BYTES.
+        let light = WorldLight {
+            ambient: [0.1, 0.1, 0.1],
+            hemi: [0.2, 0.2, 0.2],
+            sun_color: [0.8, 0.7, 0.6],
+            sun_dir: [0.0, -1.0, 0.0],
+            fog_color: [0.5, 0.5, 0.5],
+            fog_near: 10.0,
+            fog_far: 200.0,
+        };
+        let cam_l = CameraView {
+            eye: eye_l,
+            forward: [0.0, 0.0, 1.0],
+            fov_y_degrees: 90.0,
+            view: view_l,
+            projection: proj,
+        };
+        let cam_r = CameraView {
+            eye: eye_r,
+            forward: [0.0, 0.0, 1.0],
+            fov_y_degrees: 90.0,
+            view: view_r,
+            projection: proj,
+        };
+        let bytes = pack_frame_constants_multiview(
+            &light,
+            1.5,
+            1.0,
+            0.0,
+            0.0,
+            &[&cam_l, &cam_r],
+            &[&vp_l, &vp_r],
+            (1024, 1024),
+        );
+        assert_eq!(bytes.len() as u64, FRAME_BYTES);
     }
 }

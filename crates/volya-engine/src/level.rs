@@ -127,6 +127,14 @@ pub const LEVEL_FILES: [&str; 4] = ["level", "level.ltx", "level.geom", "level.c
 /// `rs_vis_distance` of the shipped `user.ltx` (view-projection.md 2.1),
 /// in force until the app hands over the console's.
 pub const VIS_DISTANCE: f32 = 1.0;
+/// Minimum configurable VR standing eye height, metres (`docs/architecture/vr.md`).
+pub const XR_MIN_EYE_HEIGHT: f32 = 1.38;
+/// Maximum configurable VR standing eye height, metres (`docs/architecture/vr.md`).
+pub const XR_MAX_EYE_HEIGHT: f32 = 2.00;
+/// Clearance kept between a scaled crouched/low-crouched VR eye and the top of
+/// `PlayerBody`'s crouch (`1.50 m`) / low-crouch (`1.20 m`) collision box so
+/// taller players never poke above vent ceilings (`docs/architecture/vr.md`).
+const XR_CROUCH_CEILING_MARGIN: f32 = 0.10;
 /// Longest frame the sun's fade advances by, seconds (our choice).
 const MAX_STEP: f32 = 0.1;
 
@@ -435,6 +443,10 @@ pub struct LevelScreen {
     controls: Controls,
     /// The near plane of the current view (view-projection.md 3.1).
     near: f32,
+    /// How far a WebXR head inside level geometry fades the view to black,
+    /// 0 … 1 (`docs/architecture/vr.md` §Camera, movement and comfort);
+    /// 0 in flat play.
+    head_fade: f32,
     weather: Weather,
     /// The game clock (sav.md sections 5, 12).
     clock: GameClock,
@@ -491,6 +503,25 @@ pub struct LevelScreen {
     /// camera pass's view and size thresholds and the effects' view test
     /// take it.
     view_size: std::cell::Cell<(u32, u32)>,
+    /// Active WebXR stereo head pose and per-eye asymmetric inputs
+    /// (`docs/architecture/vr.md` §Stereo rendering); `None` in flat 2D.
+    stereo_view: std::cell::Cell<
+        Option<(
+            crate::render::xr::Pose,
+            [crate::render::xr::StereoEyeInput; 2],
+        )>,
+    >,
+    /// Stationary head-tracking anchor (`local` reference space) and snap-turn
+    /// yaw (`docs/architecture/vr.md` §Camera, movement and comfort); `None`
+    /// until the first XR frame (or after a re-anchor).
+    xr_stage: std::cell::Cell<Option<XrStage>>,
+    /// Player-configured standing VR eye height in metres (`[1.38, 2.00]`);
+    /// `None` uses Marked One's `Player::base_eye()` (`1.53 m` standing).
+    xr_eye_height: Option<f32>,
+    /// Stereo XR world oversample factor (`[1.0, 2.0]`, default `1.0`) for
+    /// the offscreen eye target while `StereoViews::target_size` stays at the
+    /// `1.0×` base eye viewport (`docs/architecture/vr.md`).
+    xr_oversample: f32,
     /// `r__supersample` in force: the frame's target size, and with it the
     /// size thresholds (static-shading.md 10.2, frame-presentation.md 1.1).
     supersample: u32,
@@ -2939,6 +2970,7 @@ impl NewGameLoad {
             character: Some(character),
             controls,
             near: camera::NEAR,
+            head_fade: 0.0,
             environment,
             weather,
             clock,
@@ -2958,6 +2990,10 @@ impl NewGameLoad {
             attached_items,
             effects,
             view_size: std::cell::Cell::new((1024, 768)),
+            stereo_view: std::cell::Cell::new(None),
+            xr_stage: std::cell::Cell::new(None),
+            xr_eye_height: None,
+            xr_oversample: 1.0,
             supersample: 1,
             vis_distance: VIS_DISTANCE,
             geometry_lod: [GEOMETRY_LOD, SSA_LOD_A, SSA_LOD_B],
@@ -3008,6 +3044,55 @@ impl NewGameLoad {
     }
 }
 
+#[derive(Clone, Copy, Debug)]
+struct XrStage {
+    yaw: f32,
+    anchor_pos: [f32; 3],
+}
+
+/// The level's camera from [`LevelScreen::camera`], the one source every
+/// camera read goes through: the player's flat view, or while WebXR stereo
+/// is active the 6DoF head anchored onto the player's eye
+/// (`docs/architecture/vr.md` §Camera, movement and comfort).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct LevelCamera {
+    pub view: crate::core::movement::View,
+    /// Horizontal facing, radians.
+    pub yaw: f32,
+    /// Pitch, radians, positive looking down.
+    pub pitch: f32,
+    /// The near plane away from walls (view-projection.md 3.1; WebXR's
+    /// comfort near plane).
+    pub near: f32,
+    /// Whether a WebXR head drives it: the player's look input and
+    /// scripted turns leave it alone.
+    pub head_tracked: bool,
+}
+
+/// One frame's drawing camera from [`LevelScreen::frame_camera`]: the
+/// stereo views' enclosing head while they exist, else the player's view.
+struct FrameCamera {
+    target: (u32, u32),
+    eye: Vec3,
+    forward: Vec3,
+    up: Vec3,
+    right: Vec3,
+    fov_y_degrees: f32,
+    view: Mat4,
+    projection: Mat4,
+    stereo: Option<crate::render::xr::StereoViews>,
+}
+
+fn rot_xz(yaw: f32, [x, z]: [f32; 2]) -> [f32; 2] {
+    let (s, c) = yaw.sin_cos();
+    [x * c + z * s, -x * s + z * c]
+}
+
+fn rot_y(yaw: f32, [x, y, z]: [f32; 3]) -> [f32; 3] {
+    let (s, c) = yaw.sin_cos();
+    [x * c + z * s, y, -x * s + z * c]
+}
+
 impl LevelScreen {
     /// Loads the new game's level at engine clock `now`: every stage of
     /// [`NewGameLoad`] at once.
@@ -3028,6 +3113,7 @@ impl LevelScreen {
             .config
             .eye_height(self.player.body().box_index());
         self.player.place([eye[0], eye[1] - h, eye[2]], angles);
+        self.xr_stage.set(None);
         self.update_view();
         self.lights_frame(0.0, false);
     }
@@ -3051,13 +3137,216 @@ impl LevelScreen {
         &self.collision
     }
 
+    fn ensure_xr_stage(&self, head: crate::render::xr::Pose) -> XrStage {
+        if let Some(stage) = self.xr_stage.get() {
+            return stage;
+        }
+        let stage = XrStage {
+            yaw: self.player.angles().yaw - head.horizontal_yaw(),
+            anchor_pos: head.position,
+        };
+        self.xr_stage.set(Some(stage));
+        stage
+    }
+
+    /// Sets or clears the player-configured VR standing eye height in metres
+    /// (`[1.38, 2.00]`; `None` uses Marked One's `1.53 m` default). `PlayerBody`
+    /// physics, collision boxes, and flat `Player::view()` stay untouched.
+    pub fn set_xr_eye_height(&mut self, height: Option<f32>) {
+        self.xr_eye_height = height
+            .filter(|h| h.is_finite() && *h > 0.0)
+            .map(|h| h.clamp(XR_MIN_EYE_HEIGHT, XR_MAX_EYE_HEIGHT));
+    }
+
+    /// Configured VR standing eye height override, if any.
+    pub fn xr_eye_height(&self) -> Option<f32> {
+        self.xr_eye_height
+    }
+
+    /// Sets the stereo XR world oversample factor (`[1.0, 2.0]`; values `< 1.0`
+    /// or non-finite clamp/fall back to `1.0`).
+    pub fn set_xr_oversample(&mut self, scale: f32) {
+        self.xr_oversample = if scale.is_finite() {
+            scale.clamp(1.0, 2.0)
+        } else {
+            1.0
+        };
+    }
+
+    /// Stereo XR world oversample factor (`[1.0, 2.0]`).
+    pub fn xr_oversample(&self) -> f32 {
+        self.xr_oversample
+    }
+
+    /// Base eye anchor for WebXR head tracking: starts from [`Player::base_eye`]
+    /// (preserving `eye_feet` rising-step smoothing) and, when `xr_eye_height`
+    /// is set, scales the posture's eye height proportionally while clamping
+    /// crouch (`box 1`, `1.50 m`) and low crouch (`box 2`, `1.20 m`) at least
+    /// `0.10 m` below the posture's collision box top (`1.40 m` / `1.10 m`).
+    pub fn xr_base_eye(&self) -> Vec3 {
+        let mut base = self.player.base_eye();
+        if let Some(target_h) = self.xr_eye_height {
+            let target_h = target_h.clamp(XR_MIN_EYE_HEIGHT, XR_MAX_EYE_HEIGHT);
+            let box_idx = self.player.body().box_index();
+            let standing_orig = self.player.config.eye_height(0);
+            let posture_orig = self.player.config.eye_height(box_idx);
+            if (target_h - standing_orig).abs() > 1e-5 && standing_orig > 1e-4 {
+                let mut scaled = posture_orig * (target_h / standing_orig);
+                if box_idx > 0 {
+                    let box_h = 2.0 * self.player.config.body.boxes[box_idx][1];
+                    scaled = scaled.min(box_h - XR_CROUCH_CEILING_MARGIN);
+                }
+                base[1] += scaled - posture_orig;
+            }
+        }
+        base
+    }
+
+    fn xr_world_head(&self, head: crate::render::xr::Pose) -> crate::render::xr::Pose {
+        let stage = self.ensure_xr_stage(head);
+        let raw = [
+            head.position[0] - stage.anchor_pos[0],
+            head.position[1] - stage.anchor_pos[1],
+            head.position[2] - stage.anchor_pos[2],
+        ];
+        let delta = if raw.iter().all(|c| c.is_finite()) {
+            raw
+        } else {
+            [0.0; 3]
+        };
+        let base_eye = self.xr_base_eye();
+        let offset = rot_y(stage.yaw, delta);
+        let world_pos = [
+            base_eye[0] + offset[0],
+            base_eye[1] + offset[1],
+            base_eye[2] + offset[2],
+        ];
+        crate::render::xr::Pose::from_feet_yaw(world_pos, stage.yaw).transform_pose(
+            crate::render::xr::Pose {
+                position: [0.0; 3],
+                orientation: head.orientation,
+            },
+        )
+    }
+
+    /// The level's camera, the one source every camera read goes through:
+    /// while WebXR stereo is active the 6DoF world-space head (bypassing
+    /// desktop `cam_inert`, pitch clamp, zero-roll lock, walk bob and FoV
+    /// zoom) at the stereo views' field of view, otherwise [`Player::view`]
+    /// at the player's angles.
+    pub fn camera(&self) -> LevelCamera {
+        let Some((head, _)) = self.stereo_view.get() else {
+            let angles = self.player.angles();
+            return LevelCamera {
+                view: self.player.view(),
+                yaw: angles.yaw,
+                pitch: angles.pitch,
+                near: camera::NEAR,
+                head_tracked: false,
+            };
+        };
+        let world_head = self.xr_world_head(head);
+        let fov_y_degrees = self
+            .stereo_views()
+            .map_or_else(|| self.player.view().fov_y_degrees, |s| s.fov_y_degrees);
+        let direction = world_head.forward();
+        LevelCamera {
+            view: crate::core::movement::View {
+                eye: world_head.position,
+                direction,
+                up: world_head.up(),
+                fov_y_degrees,
+            },
+            yaw: world_head.horizontal_yaw(),
+            pitch: (-direction[1].clamp(-1.0, 1.0)).asin(),
+            near: crate::render::xr::XR_WORLD_NEAR,
+            head_tracked: true,
+        }
+    }
+
+    /// The camera a frame `width` × `height` draws from: the stereo views'
+    /// enclosing head while they exist, else the player's view and
+    /// [`LevelScreen::view_projection`].
+    fn frame_camera(&self, width: u32, height: u32) -> FrameCamera {
+        if let Some(s) = self.stereo_views() {
+            return FrameCamera {
+                target: s.target_size,
+                eye: s.head.position,
+                forward: s.head.forward(),
+                up: s.head.up(),
+                right: s.head.right(),
+                fov_y_degrees: s.fov_y_degrees,
+                view: s.view,
+                projection: s.projection,
+                stereo: Some(s),
+            };
+        }
+        let (view, projection) = self.view_projection(width, height);
+        let v = self.player.view();
+        FrameCamera {
+            target: crate::render::present::target_size(width, height, self.supersample),
+            eye: v.eye,
+            forward: v.direction,
+            up: v.up,
+            right: [view[0][0], view[1][0], view[2][0]],
+            fov_y_degrees: v.fov_y_degrees,
+            view,
+            projection,
+            stereo: None,
+        }
+    }
+
+    /// Rotates the WebXR stage yaw by `delta_yaw` radians (e.g. `±π / 6` snap
+    /// turn; `docs/architecture/vr.md` §Camera, movement and comfort), pivoting
+    /// around the current head XZ so `world_head.position` never jumps.
+    pub fn xr_snap_turn(&mut self, delta_yaw: f32) {
+        if !delta_yaw.is_finite() || delta_yaw == 0.0 {
+            return;
+        }
+        if let Some((head, _)) = self.stereo_view.get() {
+            let mut stage = self.ensure_xr_stage(head);
+            let offset = [
+                head.position[0] - stage.anchor_pos[0],
+                head.position[2] - stage.anchor_pos[2],
+            ];
+            let rotated_offset = rot_xz(-delta_yaw, offset);
+            stage.anchor_pos[0] = head.position[0] - rotated_offset[0];
+            stage.anchor_pos[2] = head.position[2] - rotated_offset[1];
+            stage.yaw += delta_yaw;
+            self.xr_stage.set(Some(stage));
+            let world_head = self.xr_world_head(head);
+            let pitch = (-world_head.forward()[1].clamp(-1.0, 1.0)).asin();
+            self.player.sync_xr_yaw(world_head.horizontal_yaw(), pitch);
+        } else {
+            let a = self.player.angles();
+            self.player.turn_camera(a.yaw + delta_yaw, a.pitch);
+        }
+    }
+
+    /// Resets the WebXR head-tracking anchor (`XRReferenceSpace` `reset` event)
+    /// so the next XR frame re-anchors the player's neutral head pose onto
+    /// Marked One's current eye position and facing.
+    pub fn xr_reanchor(&self) {
+        self.xr_stage.set(None);
+    }
+
     /// The environment at the camera at the clock's time of day
     /// (static-shading.md 9.2) and the near
     /// plane: 0.01 m while the cube of half-size 0.2 m around the eye meets
     /// a static collision triangle (view-projection.md 3.1; movable
     /// objects do not exist here).
+    ///
+    /// While a WebXR head drives the camera, also how far its near sphere
+    /// in the level's collision geometry fades the view
+    /// ([`crate::core::head_fade`]); flat play never fades.
     fn update_view(&mut self) {
-        let eye = self.player.view().eye;
+        let LevelCamera {
+            view,
+            near,
+            head_tracked,
+            ..
+        } = self.camera();
+        let eye = view.eye;
         let (a, b, t) = self.weather.bracket(self.clock.time_of_day());
         self.environment = Environment::blend(a, b, t, &self.modifiers, eye, self.vis_distance);
         let c = camera::NEAR_CLEARANCE;
@@ -3071,10 +3360,12 @@ impl LevelScreen {
         let close = found
             .iter()
             .any(|&t| geometry::box_intersects(eye, axes, [c; 3], &self.collision.corners(t)));
-        self.near = if close {
-            camera::NEAR_CLOSE
+        self.near = if close { camera::NEAR_CLOSE } else { near };
+        self.head_fade = if head_tracked {
+            let body_eye = self.xr_base_eye();
+            crate::core::head_fade::fade(&self.collision, body_eye, eye, &mut found)
         } else {
-            camera::NEAR
+            0.0
         };
     }
 
@@ -3147,8 +3438,16 @@ impl LevelScreen {
         self.clock.set_paused(false);
         self.clock.advance(elapsed);
         self.deliver_portions();
+        let view_camera = self.camera();
+        if view_camera.head_tracked {
+            self.player.sync_xr_yaw(view_camera.yaw, view_camera.pitch);
+        }
         let player = self.player.state();
-        let (request, back) = self.controls.request(input, &player);
+        let (mut request, back) = self.controls.request(input, &player);
+        if view_camera.head_tracked {
+            request.mouse = [0.0; 2];
+            request.turn = [0.0; 2];
+        }
         // player-state.md 4.3: the condition's limits for this frame's
         // movement; 4.4: a jump's cost; 4.1, 4.2: the conditions over the
         // game time this frame advanced, with the state the movement left.
@@ -3160,39 +3459,41 @@ impl LevelScreen {
         self.player.set_step_clock(self.global_ms as u32);
         // physics-shells.md 8.2: the objects' frame updates read their
         // shells before the frame's steps (physics-world.md 2.1).
-        self.shells_frame_update();
-        // physics-world.md 2.1, 2.2: the physics world's steps on the
-        // movement's display frame time, each with the movement step it
-        // meets (the player's body is one of its objects,
-        // physics-contacts.md 5; our order, docs/architecture/simulation.md).
-        let mut physics = self.physics.borrow_mut();
-        self.player
-            .frame_with(&self.collision, now, &request, &mut physics.steps(now));
-        physics.end_frame();
-        // The leaves where their shells hold them.
-        self.doors.sync(&physics);
-        drop(physics);
-        // use-action.md 2.1, 2.2: the crosshair's pick and the player's
-        // record of it (the HUD's pick and the player's update, in an
-        // order that is unestablished: ours, after the physics steps); the
-        // talk's character under the crosshair is the record's.
-        self.update_crosshair(now);
-        let character = (self.crosshair.object).filter(|o| o.character);
-        self.talk.set_picked(character.map(|o| o.id));
-        // use-action.md 1.2: the press while the player character is alive
-        // (while it talks the talk screen takes the input); 3: the use
-        // action on the object under the crosshair, whatever it is, is the
-        // scripts' (script API M 6.3: its use callback, use-action.md 4;
-        // the door scheme's, 4.1), which offer a living character the talk
-        // (6.2; script API R 4.2).
-        let health = (self.character.as_ref()).map_or(0.0, |c| c.conditions.health);
-        if self.controls.use_pressed(input)
-            && health > 0.0
-            && let Some(id) = self.crosshair.id()
-        {
-            self.used = Some(id);
-        }
-        self.fall_hit();
+        tracing::info_span!("engine.physics").in_scope(|| {
+            self.shells_frame_update();
+            // physics-world.md 2.1, 2.2: the physics world's steps on the
+            // movement's display frame time, each with the movement step it
+            // meets (the player's body is one of its objects,
+            // physics-contacts.md 5; our order, docs/architecture/simulation.md).
+            let mut physics = self.physics.borrow_mut();
+            self.player
+                .frame_with(&self.collision, now, &request, &mut physics.steps(now));
+            physics.end_frame();
+            // The leaves where their shells hold them.
+            self.doors.sync(&physics);
+            drop(physics);
+            // use-action.md 2.1, 2.2: the crosshair's pick and the player's
+            // record of it (the HUD's pick and the player's update, in an
+            // order that is unestablished: ours, after the physics steps); the
+            // talk's character under the crosshair is the record's.
+            self.update_crosshair(now);
+            let character = (self.crosshair.object).filter(|o| o.character);
+            self.talk.set_picked(character.map(|o| o.id));
+            // use-action.md 1.2: the press while the player character is alive
+            // (while it talks the talk screen takes the input); 3: the use
+            // action on the object under the crosshair, whatever it is, is the
+            // scripts' (script API M 6.3: its use callback, use-action.md 4;
+            // the door scheme's, 4.1), which offer a living character the talk
+            // (6.2; script API R 4.2).
+            let health = (self.character.as_ref()).map_or(0.0, |c| c.conditions.health);
+            if self.controls.use_pressed(input)
+                && health > 0.0
+                && let Some(id) = self.crosshair.id()
+            {
+                self.used = Some(id);
+            }
+            self.fall_hit();
+        });
         if let Some(c) = &mut self.character {
             if self.player.jump_started() {
                 c.jump();
@@ -3219,7 +3520,7 @@ impl LevelScreen {
             }
         }
         self.back |= back;
-        self.simulate();
+        tracing::info_span!("engine.simulation").in_scope(|| self.simulate());
         // The player's torches (torch.md 4, 6, 8, 15.3) after the
         // movement, aimed by this frame's camera.
         self.torches.take_sounds();
@@ -3247,21 +3548,23 @@ impl LevelScreen {
         // `time_global()`, the global clock, then their poses, the
         // traders' heads turned toward the player (head-bone-turning.md
         // 3.1: the controlled object).
-        self.motions.controlled = Some(self.player.state().position);
-        self.motions.update(crate::core::motion_playback::Clock {
-            time_global: self.global_ms as u32,
-            frame: self.frame as u32,
+        tracing::info_span!("engine.poses").in_scope(|| {
+            self.motions.controlled = Some(self.player.state().position);
+            self.motions.update(crate::core::motion_playback::Clock {
+                time_global: self.global_ms as u32,
+                frame: self.frame as u32,
+            });
+            // Their notifications reach the traders' motion channels, whose
+            // check follows (scripted-motion-channels.md 4.1).
+            // The stalkers' are their next motion update's
+            // (stalker-motions.md 3.5).
+            let notified = self.motions.take_notifications();
+            self.stalker_motions.tracks_updated(&notified);
+            (self.motion_channels).tracks_updated(notified);
+            // character-items.md 8.5: the attached items placed as their
+            // holders' bones were computed.
+            self.place_attached_items();
         });
-        // Their notifications reach the traders' motion channels, whose
-        // check follows (scripted-motion-channels.md 4.1).
-        // The stalkers' are their next motion update's
-        // (stalker-motions.md 3.5).
-        let notified = self.motions.take_notifications();
-        self.stalker_motions.tracks_updated(&notified);
-        (self.motion_channels).tracks_updated(notified);
-        // character-items.md 8.5: the attached items placed as their
-        // holders' bones were computed.
-        self.place_attached_items();
         // The placed effects on the world clock, which is the global clock
         // (autosave-timing.md 1, sound-weather-ambient.md 3.1): it stands
         // still while the pause is on (the menu, a `pause_state on` intro
@@ -3271,44 +3574,47 @@ impl LevelScreen {
         // The zones' updates and one scheduler pass over the effect
         // objects, zones and artefacts, on the same clock
         // (zone-idle-effects.md 6, autosave-timing.md 2.3.2).
-        if let Some(effects) = &mut self.effects {
-            let eye = self.player.view().eye;
-            effects.begin_frame(elapsed);
-            let s = self.player.state();
-            let player = self.character.as_ref().map(|c| Target {
-                position: s.position,
-                // TODO(#684, env 4.2, 10): the radius of the item in the
-                // active slot is unestablished; only the model's counts.
-                radius: self.player_sphere.1,
-                alive: c.conditions.alive(),
-                speed: geometry::length(s.velocity),
-            });
-            let frame = crate::core::zones::Frame {
-                clock: effects.clock(),
-                elapsed: elapsed as u32,
-                camera: eye,
-                colours: self.lights.animations(),
-                player,
-            };
-            // The artefacts' client updates in the same pass over the
-            // objects and their scheduled updates in the scheduler's
-            // (artefact-idle-effects.md 6).
-            if let Err(e) = self.zones.frame(&frame, effects, &mut self.artefacts) {
-                self.fatal.get_or_insert(e);
+        tracing::info_span!("engine.particles").in_scope(|| {
+            let simulation_eye = self.camera().view.eye;
+            if let Some(effects) = &mut self.effects {
+                let eye = simulation_eye;
+                effects.begin_frame(elapsed);
+                let s = self.player.state();
+                let player = self.character.as_ref().map(|c| Target {
+                    position: s.position,
+                    // TODO(#684, env 4.2, 10): the radius of the item in the
+                    // active slot is unestablished; only the model's counts.
+                    radius: self.player_sphere.1,
+                    alive: c.conditions.alive(),
+                    speed: geometry::length(s.velocity),
+                });
+                let frame = crate::core::zones::Frame {
+                    clock: effects.clock(),
+                    elapsed: elapsed as u32,
+                    camera: eye,
+                    colours: self.lights.animations(),
+                    player,
+                };
+                // The artefacts' client updates in the same pass over the
+                // objects and their scheduled updates in the scheduler's
+                // (artefact-idle-effects.md 6).
+                if let Err(e) = self.zones.frame(&frame, effects, &mut self.artefacts) {
+                    self.fatal.get_or_insert(e);
+                }
+                // The player's detectors (sound-detector.md 3 – 5) in the same
+                // pass over the objects and the scheduler's after it, on the
+                // same clock, following the inventory as it stands.
+                let feet = self.player.state().position;
+                if let Some(c) = &self.character {
+                    self.detectors.sync(c, feet);
+                }
+                self.detectors
+                    .frame(effects.clock(), elapsed as u32, feet, eye, &self.zones);
             }
-            // The player's detectors (sound-detector.md 3 – 5) in the same
-            // pass over the objects and the scheduler's after it, on the
-            // same clock, following the inventory as it stands.
-            let feet = self.player.state().position;
-            if let Some(c) = &self.character {
-                self.detectors.sync(c, feet);
-            }
-            self.detectors
-                .frame(effects.clock(), elapsed as u32, feet, eye, &self.zones);
-        }
-        self.zone_hits();
-        // The idle lights of zones updated or created this frame.
-        self.sync_zone_lights();
+            self.zone_hits();
+            // The idle lights of zones updated or created this frame.
+            self.sync_zone_lights();
+        });
         // sky.md 7.3, k_t from the game clock.
         let (a, b, t) = self.weather.bracket_indices(self.clock.time_of_day());
         self.sun_fade.frame(
@@ -3372,17 +3678,15 @@ impl LevelScreen {
             self.torches
                 .sync(c, &mut self.lights.lights, &mut self.lights.glows);
         }
-        let v = self.player.view();
-        let a = self.player.angles();
-        let aim = crate::core::torch::Aim {
-            yaw: a.yaw,
-            pitch: a.pitch,
-        };
+        let LevelCamera {
+            view, yaw, pitch, ..
+        } = self.camera();
+        let aim = crate::core::torch::Aim { yaw, pitch };
         let (animations, lights, glows) = self.lights.parts_mut();
         self.torches.frame(
             self.player.state().position,
             aim,
-            v.eye,
+            view.eye,
             dt,
             self.global_ms as f32 / 1000.0,
             animations,
@@ -3629,7 +3933,7 @@ impl LevelScreen {
     /// models' bone shapes in the current pose ([`crosshair`]); which
     /// other objects have a collision form the pick meets is TODO(#1114).
     fn update_crosshair(&mut self, now: u64) {
-        let view = self.player.view();
+        let view = self.camera().view;
         let length = crosshair::RAY_LENGTH * self.environment.far_plane;
         let shared = self.simulation.borrow();
         let sim = shared.simulation.as_ref();
@@ -3752,6 +4056,7 @@ impl LevelScreen {
     /// What this frame's sound rules read.
     pub fn sound_inputs(&mut self) -> SoundInputs<'_> {
         let sky_visibility = self.read_sky_visibility();
+        let eye = self.camera().view.eye;
         let (a, b, t) = self.weather.bracket(self.clock.time_of_day());
         SoundInputs {
             tau: (self.clock.time() % crate::core::clock::DAY_MS) as u32,
@@ -3759,7 +4064,7 @@ impl LevelScreen {
             t,
             far_plane: self.environment.far_plane,
             sun_dir: self.environment.sun_dir,
-            eye: self.player.view().eye,
+            eye,
             sky_visibility,
         }
     }
@@ -3768,6 +4073,7 @@ impl LevelScreen {
     /// weather's ambient effect objects (weather-ambient-effects.md 3).
     pub fn sound_frame_parts(&mut self) -> (SoundInputs<'_>, WeatherParticles<'_>) {
         let sky_visibility = self.read_sky_visibility();
+        let eye = self.camera().view.eye;
         let (a, b, t) = self.weather.bracket(self.clock.time_of_day());
         let inputs = SoundInputs {
             tau: (self.clock.time() % crate::core::clock::DAY_MS) as u32,
@@ -3775,7 +4081,7 @@ impl LevelScreen {
             t,
             far_plane: self.environment.far_plane,
             sun_dir: self.environment.sun_dir,
-            eye: self.player.view().eye,
+            eye,
             sky_visibility,
         };
         let particles = WeatherParticles {
@@ -4117,14 +4423,19 @@ impl LevelScreen {
     /// The player's view turned toward `partner` over `dt` seconds
     /// (talk.md 4): toward its model's bounding sphere.
     pub fn talk_turn_camera(&mut self, partner: u16, dt: f32) {
+        let view_camera = self.camera();
+        if view_camera.head_tracked {
+            return;
+        }
         let objects = &self.world.objects;
         let Some(&k) = self.instances.get(&partner) else {
             return;
         };
         let sphere = objects.instances[k].sphere;
-        let a = self.player.angles();
-        let eye = self.player.view().eye;
-        let (yaw, pitch) = crate::core::talk::turn_view(eye, sphere, a.yaw, a.pitch, dt);
+        let LevelCamera {
+            view, yaw, pitch, ..
+        } = view_camera;
+        let (yaw, pitch) = crate::core::talk::turn_view(view.eye, sphere, yaw, pitch, dt);
         self.player.turn_camera(yaw, pitch);
     }
 
@@ -4736,6 +5047,52 @@ impl LevelScreen {
         self.view_size.set((resolution.width, resolution.height));
     }
 
+    /// Sets or clears the WebXR stereo head pose and per-eye asymmetric inputs
+    /// for the next update and scene (`docs/architecture/vr.md` §Stereo rendering).
+    pub fn set_stereo_view(
+        &self,
+        stereo: Option<(
+            crate::render::xr::Pose,
+            [crate::render::xr::StereoEyeInput; 2],
+        )>,
+    ) {
+        if stereo.is_none() {
+            self.xr_stage.set(None);
+        }
+        self.stereo_view.set(stereo);
+    }
+
+    /// Enclosing head camera/frustum and per-eye [`crate::render::xr::EyeView`]s
+    /// for the current near and far clip planes when stereo XR is active,
+    /// anchored to [`Player::base_eye`] with unclamped 1:1 3D head translation
+    /// and per-eye stereo baseline (`docs/architecture/vr.md` §Camera, movement
+    /// and comfort).
+    pub fn stereo_views(&self) -> Option<crate::render::xr::StereoViews> {
+        let (head, eyes) = self.stereo_view.get()?;
+        let stage = self.ensure_xr_stage(head);
+        let world_head = self.xr_world_head(head);
+        let eye_frame = crate::render::xr::Pose::from_feet_yaw(world_head.position, stage.yaw);
+        let world_eyes = eyes.map(|mut e| {
+            let rel = [
+                e.pose.position[0] - head.position[0],
+                e.pose.position[1] - head.position[1],
+                e.pose.position[2] - head.position[2],
+            ];
+            e.pose = eye_frame.transform_pose(crate::render::xr::Pose {
+                position: rel,
+                orientation: e.pose.orientation,
+            });
+            e
+        });
+        let near = self.near.min(crate::render::xr::XR_WORLD_NEAR);
+        crate::render::xr::StereoViews::new(
+            world_head,
+            world_eyes,
+            near,
+            self.environment.far_plane,
+        )
+    }
+
     /// The far plane in force (tests).
     pub fn far_plane(&self) -> f32 {
         self.environment.far_plane
@@ -4763,37 +5120,47 @@ impl LevelScreen {
 
     fn frame_passes(&mut self, dt: f32, details: bool) {
         let (w, h) = self.view_size.get();
-        let (view, projection) = self.view_projection(w, h);
+        let FrameCamera {
+            target,
+            eye,
+            fov_y_degrees: fov,
+            view,
+            projection,
+            ..
+        } = self.frame_camera(w, h);
         let e = &self.environment;
         let camera = LightCamera {
-            eye: self.player.view().eye,
+            eye,
             view,
             projection,
             far: e.far_plane,
         };
         let sun = (e.sun_dir, e.sun_color);
-        let eye = camera.eye;
         (self.lights).prepare(&self.collision, eye, sun, self.visibility.get_mut());
         if details {
             // The detail pass comes before the camera pass (detail-objects.md
             // 5.2); the frame's scene hands out its selection.
-            self.details_pass((w, h), &view, &projection);
+            tracing::info_span!("engine.details").in_scope(|| {
+                self.details_pass(target, eye, fov, &view, &projection);
+            });
         }
-        self.camera_pass(w, h, &view, &projection);
-        let frustum = Frustum::view(&crate::render::world::multiply(&view, &projection));
-        self.dynamic_items(dt, &frustum);
-        let (collision, visibility) = (&self.collision, self.visibility.get_mut());
-        (self.lights).finish(collision, &camera, dt, visibility, &self.listed_lights);
-        // The fade's entries from the eye of the frame's last traversal:
-        // the last light pass's, else the camera's (portal-fade.md 2.1).
-        // `dynamic_items` leaves the frame's lists unshared.
-        if visibility.camera_sector().is_some()
-            && let Some(seen) = Arc::get_mut(&mut self.seen)
-        {
-            let eye = self.lights.passes().last().map_or(eye, |p| p.eye);
-            let (ambient, entries) = (self.environment.ambient, &mut self.pass_lists.fade);
-            portal_fade_into(visibility, eye, ambient, &mut seen.fade, entries);
-        }
+        tracing::info_span!("engine.visibility").in_scope(|| {
+            self.camera_pass(target, eye, fov, &view, &projection);
+            let frustum = Frustum::view(&crate::render::world::multiply(&view, &projection));
+            self.dynamic_items(dt, &frustum);
+            let (collision, visibility) = (&self.collision, self.visibility.get_mut());
+            (self.lights).finish(collision, &camera, dt, visibility, &self.listed_lights);
+            // The fade's entries from the eye of the frame's last traversal:
+            // the last light pass's, else the camera's (portal-fade.md 2.1).
+            // `dynamic_items` leaves the frame's lists unshared.
+            if visibility.camera_sector().is_some()
+                && let Some(seen) = Arc::get_mut(&mut self.seen)
+            {
+                let eye = self.lights.passes().last().map_or(eye, |p| p.eye);
+                let (ambient, entries) = (self.environment.ambient, &mut self.pass_lists.fade);
+                portal_fade_into(visibility, eye, ambient, &mut seen.fade, entries);
+            }
+        });
     }
 
     /// The dynamic part of the camera pass (object-visibility.md 1, 3 –
@@ -4813,7 +5180,7 @@ impl LevelScreen {
     /// 5.3) if it is an object drawn, `dt` the frame time in seconds.
     fn dynamic_items(&mut self, dt: f32, frustum: &Frustum) {
         use DynamicItem as Kind;
-        let eye = self.player.view().eye;
+        let eye = self.camera().view.eye;
         let d2 = |c: Vec3| {
             let d = [c[0] - eye[0], c[1] - eye[1], c[2] - eye[2]];
             (d[0] * d[0] + d[1] * d[1]) + d[2] * d[2]
@@ -5044,16 +5411,21 @@ impl LevelScreen {
     }
 
     /// The camera pass (visibility-scope.md 1) of the latest frame's view
-    /// at `w` × `h`.
-    fn camera_pass(&mut self, w: u32, h: u32, view: &Mat4, projection: &Mat4) {
-        let (tw, th) = crate::render::present::target_size(w, h, self.supersample);
+    /// at target `(tw, th)`.
+    fn camera_pass(
+        &mut self,
+        (tw, th): (u32, u32),
+        eye: Vec3,
+        fov: f32,
+        view: &Mat4,
+        projection: &Mat4,
+    ) {
         let [lod, a, b] = self.geometry_lod;
-        let fov = self.player.view().fov_y_degrees;
         let thresholds = Thresholds::new(tw, th, fov, lod, a, b);
         let view = View {
             frame: self.frame as u32,
             view_projection: crate::render::world::multiply(view, projection),
-            eye: self.player.view().eye,
+            eye,
             menu_shown: false,
         };
         let (collision, visibility) = (&self.collision, self.visibility.get_mut());
@@ -5090,8 +5462,10 @@ impl LevelScreen {
     /// The effect objects the latest camera pass kept, queued for a frame
     /// at `resolution` (particle-drawing.md 7.1, 7.2), into the scene's
     /// lists.
-    fn particle_draws(&self, resolution: Resolution, lists: &mut SceneLists) {
-        self.view_size.set((resolution.width, resolution.height));
+    fn particle_draws(&self, resolution: Resolution, frame: &FrameCamera, lists: &mut SceneLists) {
+        if frame.stereo.is_none() {
+            self.view_size.set((resolution.width, resolution.height));
+        }
         let (out, vertices) = (
             refilled(&mut lists.particles),
             refilled(&mut lists.particle_vertices),
@@ -5099,18 +5473,13 @@ impl LevelScreen {
         let Some(effects) = self.effects.as_ref() else {
             return;
         };
-        let v = self.player.view();
         let camera = crate::core::particles::sprite::Camera {
-            eye: v.eye,
-            forward: v.direction,
-            up: v.up,
+            eye: frame.eye,
+            forward: frame.forward,
+            up: frame.up,
         };
-        let (w, h) = crate::render::present::target_size(
-            resolution.width,
-            resolution.height,
-            self.supersample,
-        );
-        let ssa_min = crate::render::world::ssa_min(w, h, v.fov_y_degrees, self.geometry_lod[0]);
+        let ((w, h), fov) = (frame.target, frame.fov_y_degrees);
+        let ssa_min = crate::render::world::ssa_min(w, h, fov, self.geometry_lod[0]);
         let origin = |o: Origin| match o {
             Origin::Placed => 0,
             Origin::Zone => 1,
@@ -5242,6 +5611,7 @@ impl LevelScreen {
     pub fn force_player_position(&mut self, position: Vec3) {
         let angles = self.player.angles();
         self.player.place(position, angles);
+        self.xr_stage.set(None);
     }
 
     /// The player's camera given heading, pitch and roll `angles` (script
@@ -5249,6 +5619,7 @@ impl LevelScreen {
     pub fn set_camera_angles(&mut self, [yaw, pitch, roll]: [f32; 3]) {
         let position = self.player.state().position;
         self.player.place(position, Angles { yaw, pitch, roll });
+        self.xr_stage.set(None);
     }
 
     /// Object `id`'s instance hidden or shown by the engine's visibility
@@ -5368,24 +5739,19 @@ impl LevelScreen {
     fn details_pass(
         &self,
         (w, h): (u32, u32),
+        eye: Vec3,
+        fov_y_degrees: f32,
         view: &Mat4,
         projection: &Mat4,
     ) -> Option<DetailsScene> {
         let details = self.details.as_ref()?;
         let mut d = details.borrow_mut();
-        let (w, h) = crate::render::present::target_size(w, h, self.supersample);
         let view_projection = crate::render::world::multiply(view, projection);
-        let eye = self.player.view().eye;
         let pass = crate::core::details::Pass {
             frame: self.frame,
             eye,
             view_projection,
-            ssa_min: crate::render::world::ssa_min(
-                w,
-                h,
-                self.player.view().fov_y_degrees,
-                self.geometry_lod[0],
-            ),
+            ssa_min: crate::render::world::ssa_min(w, h, fov_y_degrees, self.geometry_lod[0]),
             density: self.detail_density,
         };
         // The entries' occlusion tests (detail-objects.md 5.2 step 3) at
@@ -5421,23 +5787,32 @@ impl LevelScreen {
     }
 
     fn composed(&self, resolution: Resolution, covered: bool) -> Scene {
-        let (view, projection) = self.view_projection(resolution.width, resolution.height);
+        let frame = self.frame_camera(resolution.width, resolution.height);
+        let FrameCamera {
+            target,
+            eye,
+            forward: d,
+            right,
+            fov_y_degrees,
+            view,
+            projection,
+            stereo,
+            ..
+        } = frame;
         let details = if covered {
             None
         } else {
             // The pass ran in the frame's update; a frame without one (the
             // menu closed in it, a camera placed) runs it here.
-            self.details_pass((resolution.width, resolution.height), &view, &projection)
+            self.details_pass(target, eye, fov_y_degrees, &view, &projection)
         };
-        let v = self.player.view();
-        let d = v.direction;
         let (a, _, _) = self.weather.bracket_indices(self.clock.time_of_day());
         let sun = self.sun_fade.taken.and_then(|s| {
             let sun = self.world.flares.get(s)?.sun.as_ref()?;
             Some((s, sun))
         });
         let mut lists = self.scene_lists.borrow_mut();
-        self.particle_draws(resolution, &mut lists);
+        self.particle_draws(resolution, &frame, &mut lists);
         refilled(&mut lists.lights).extend_from_slice(self.lights.passes());
         refilled(&mut lists.glows).extend_from_slice(self.lights.sprites());
         let mut scene = Scene::new(resolution);
@@ -5449,11 +5824,13 @@ impl LevelScreen {
             covered,
             details,
             world: self.world.clone(),
-            eye: v.eye,
+            eye,
             forward: d,
-            fov_y_degrees: v.fov_y_degrees,
+            fov_y_degrees,
             view,
             projection,
+            stereo: stereo.map(|s| s.eyes),
+            head_fade: self.head_fade,
             environment: self.environment.clone(),
             // The engine's global time in seconds, single precision: the
             // trees' sway (tree-sway.md 3.1) and the clouds' drift (sky.md).
@@ -5465,9 +5842,9 @@ impl LevelScreen {
                 &self.environment,
                 a,
                 &SkyCamera {
-                    eye: v.eye,
+                    eye,
                     forward: d,
-                    right: [view[0][0], view[1][0], view[2][0]],
+                    right,
                 },
                 sun,
                 self.sun_fade.fade,
@@ -5487,17 +5864,22 @@ impl LevelScreen {
             climbing,
             ..
         } = p.flags;
-        let angles = self.player.angles();
+        let LevelCamera {
+            view: active,
+            yaw,
+            pitch,
+            ..
+        } = self.camera();
         let tau = self.clock.time_of_day();
         let (a, b, t) = self.weather.bracket_indices(tau);
         let section = |i: usize| self.weather.sections[i].1.name.clone();
         LevelState {
             name: self.world.name.clone(),
             draws: self.world.draw_items.len(),
-            eye: self.player.view().eye,
-            yaw: angles.yaw,
-            pitch: angles.pitch,
-            fov: self.player.view().fov_y_degrees,
+            eye: active.eye,
+            yaw,
+            pitch,
+            fov: active.fov_y_degrees,
             far_plane: self.environment.far_plane,
             near_plane: self.near,
             game_time: self.clock.time(),
@@ -5628,10 +6010,20 @@ impl LevelScreen {
         ))));
         self
     }
+}
+
+impl LevelScreen {
+    /// Replaces the level's collision world (headless XR and unit tests).
+    #[doc(hidden)]
+    pub fn with_collision(mut self, collision: Arc<CollisionWorld>) -> Self {
+        self.collision = collision;
+        self
+    }
 
     /// A level with nothing in it, its player standing at the origin with
-    /// `controls` (unit tests of what runs a level; not drawn).
-    pub(crate) fn empty(controls: Controls, now: u64) -> Self {
+    /// `controls` (unit and headless XR tests of what runs a level; not drawn).
+    #[doc(hidden)]
+    pub fn empty(controls: Controls, now: u64) -> Self {
         use crate::core::collision::body::BodyConfig;
         use crate::core::movement::Bobbing;
         let weather = Weather::load(
@@ -5744,6 +6136,7 @@ impl LevelScreen {
             character: None,
             controls,
             near: camera::NEAR,
+            head_fade: 0.0,
             environment,
             weather,
             clock,
@@ -5763,6 +6156,10 @@ impl LevelScreen {
             attached_items: AttachedItems::default(),
             effects: None,
             view_size: std::cell::Cell::new((1024, 768)),
+            stereo_view: std::cell::Cell::new(None),
+            xr_stage: std::cell::Cell::new(None),
+            xr_eye_height: None,
+            xr_oversample: 1.0,
             supersample: 1,
             vis_distance: VIS_DISTANCE,
             geometry_lod: [GEOMETRY_LOD, SSA_LOD_A, SSA_LOD_B],
@@ -5885,5 +6282,865 @@ mod tests {
         );
         let err = create(&["default/a,lmap#1_1"]).unwrap_err();
         assert!(err.to_string().contains("Not enought textures"), "{err}");
+    }
+
+    #[test]
+    fn stereo_scene_runs_single_visibility_pass_and_carries_both_eye_views() {
+        use crate::controls::Bindings;
+        use crate::core::movement::Settings;
+        use crate::render::xr::{FovTangents, Pose, StereoEyeInput, XR_WORLD_NEAR};
+
+        let mut mono_level =
+            LevelScreen::empty(Controls::new(Bindings::default(), Settings::default()), 0);
+        let mut stereo_level =
+            LevelScreen::empty(Controls::new(Bindings::default(), Settings::default()), 0);
+
+        // Give both levels an occlusion triangle so `Occlusion::draw` consumes RNG draws
+        // once per camera pass (`random.next_k()`).
+        let hom = crate::core::occlusion::OcclusionMesh::new(&[
+            volya_engine_formats::level_hom::HomRecord {
+                vertices: [[-2.0, -1.0, 5.0], [-2.0, 4.0, 5.0], [2.0, -1.0, 5.0]],
+                two_sided: 1,
+            },
+        ]);
+        let make_vis = || {
+            LevelVisibility::new(
+                &volya_engine_formats::level::Level {
+                    header: (14, 0),
+                    shaders: Vec::new(),
+                    visuals: Vec::new(),
+                    portals: Vec::new(),
+                    lights: Vec::new(),
+                    glows: Vec::new(),
+                    sectors: Vec::new(),
+                },
+                Some(hom.clone()),
+                std::iter::empty(),
+                Vec::new(),
+            )
+            .unwrap()
+        };
+        *mono_level.visibility.get_mut() = make_vis();
+        *stereo_level.visibility.get_mut() = make_vis();
+
+        // Rolled 6DoF head pose (`roll = 0.45 rad`) in `local` space and asymmetric stereo eye inputs.
+        let s = (0.45f32 * 0.5).sin();
+        let c = (0.45f32 * 0.5).cos();
+        let head = Pose {
+            position: [0.0, 0.0, 0.0],
+            orientation: [0.0, 0.0, s, c],
+        };
+        let rh = head.right();
+        let ipd = 0.064f32;
+        let eyes = [
+            StereoEyeInput {
+                pose: Pose {
+                    position: [
+                        head.position[0] - rh[0] * ipd * 0.5,
+                        head.position[1] - rh[1] * ipd * 0.5,
+                        head.position[2] - rh[2] * ipd * 0.5,
+                    ],
+                    orientation: head.orientation,
+                },
+                fov: FovTangents {
+                    left: -1.25,
+                    right: 0.85,
+                    up: 0.95,
+                    down: -1.10,
+                },
+                viewport: [0, 0, 1680, 1760],
+            },
+            StereoEyeInput {
+                pose: Pose {
+                    position: [
+                        head.position[0] + rh[0] * ipd * 0.5,
+                        head.position[1] + rh[1] * ipd * 0.5,
+                        head.position[2] + rh[2] * ipd * 0.5,
+                    ],
+                    orientation: head.orientation,
+                },
+                fov: FovTangents {
+                    left: -0.85,
+                    right: 1.25,
+                    up: 0.95,
+                    down: -1.10,
+                },
+                viewport: [1680, 0, 1680, 1760],
+            },
+        ];
+
+        stereo_level.set_stereo_view(Some((head, eyes)));
+        mono_level.paused(16);
+        stereo_level.paused(16);
+
+        // Both levels drew from the shared RNG generator once for the single HOM
+        // triangle in view (not 2× for two eyes).
+        let mono_next = mono_level.random.with(|g| g.next_k());
+        let stereo_next = stereo_level.random.with(|g| g.next_k());
+        assert_eq!(stereo_next, mono_next, "stereo update must run 1× RNG pass");
+
+        // `stereo_views` uses `XR_WORLD_NEAR` (`0.1 m`) even while paused, and
+        // `update_view` sets `stereo_level.near` to `XR_WORLD_NEAR` in open space.
+        let paused_scene = stereo_level.scene(Resolution::new(1024, 768));
+        let want_eye0_proj = eyes[0]
+            .fov
+            .projection_matrix(XR_WORLD_NEAR, stereo_level.environment.far_plane);
+        assert_eq!(
+            paused_scene.world.unwrap().stereo.unwrap()[0].projection,
+            want_eye0_proj
+        );
+        stereo_level.update_view();
+        assert!((stereo_level.near - XR_WORLD_NEAR).abs() < 1e-6);
+        let scene = stereo_level.scene(Resolution::new(1024, 768));
+        let world = scene.world.expect("world scene");
+        let stereo_eyes = world.stereo.expect("stereo eyes present");
+        assert_eq!(stereo_eyes[0].viewport, [0, 0, 1680, 1760]);
+        assert_eq!(stereo_eyes[1].viewport, [1680, 0, 1680, 1760]);
+        assert_ne!(stereo_eyes[0].eye, stereo_eyes[1].eye);
+        assert_ne!(stereo_eyes[0].projection, stereo_eyes[1].projection);
+        let enclosing = stereo_level.stereo_views().unwrap();
+        assert_eq!(world.view, enclosing.view);
+        assert_eq!(world.projection, enclosing.projection);
+
+        // Moving and turning the player transforms the `local` WebXR poses
+        // onto Marked One's `base_eye` (`[-246, -24 + eye_height(0), -135]`, yaw `+pi/2`).
+        stereo_level
+            .player
+            .body_mut()
+            .set_position([-246.0, -24.0, -135.0]);
+        stereo_level.set_camera_angles([std::f32::consts::FRAC_PI_2, 0.0, 0.0]);
+        stereo_level.set_stereo_view(Some((head, eyes)));
+        let standing_eye_h = stereo_level.player().config.eye_height(0);
+        let moved = stereo_level.stereo_views().unwrap();
+        assert!((moved.head.position[0] - -246.0).abs() < 1e-4);
+        assert!((moved.head.position[1] - (-24.0 + standing_eye_h)).abs() < 1e-4);
+        assert!((moved.head.position[2] - -135.0).abs() < 1e-4);
+        assert!((moved.head.forward()[0] - 1.0).abs() < 1e-4);
+        assert!((stereo_level.camera().view.eye[0] - -246.0).abs() < 1e-4);
+
+        // Clearing stereo returns to mono `Scene`.
+        stereo_level.set_stereo_view(None);
+        assert!(
+            stereo_level
+                .scene(Resolution::new(1024, 768))
+                .world
+                .unwrap()
+                .stereo
+                .is_none()
+        );
+    }
+
+    fn test_stereo_eyes(head: crate::render::xr::Pose) -> [crate::render::xr::StereoEyeInput; 2] {
+        use crate::render::xr::{FovTangents, Pose, StereoEyeInput};
+        let rh = head.right();
+        let ipd = 0.064f32;
+        [(-0.5f32, [0, 0, 800, 800]), (0.5f32, [800, 0, 800, 800])].map(|(side, viewport)| {
+            StereoEyeInput {
+                pose: Pose {
+                    position: [
+                        head.position[0] + rh[0] * ipd * side,
+                        head.position[1] + rh[1] * ipd * side,
+                        head.position[2] + rh[2] * ipd * side,
+                    ],
+                    orientation: head.orientation,
+                },
+                fov: FovTangents {
+                    left: -1.0,
+                    right: 1.0,
+                    up: 1.0,
+                    down: -1.0,
+                },
+                viewport,
+            }
+        })
+    }
+
+    fn quat_axis_angle(axis: [f32; 3], rad: f32) -> [f32; 4] {
+        let (s, c) = (rad * 0.5).sin_cos();
+        [axis[0] * s, axis[1] * s, axis[2] * s, c]
+    }
+
+    fn mul_q([ax, ay, az, aw]: [f32; 4], [bx, by, bz, bw]: [f32; 4]) -> [f32; 4] {
+        [
+            aw * bx + ax * bw + ay * bz - az * by,
+            aw * by - ax * bz + ay * bw + az * bx,
+            aw * bz + ax * by - ay * bx + az * bw,
+            aw * bw - ax * bx - ay * by - az * bz,
+        ]
+    }
+
+    fn solid_floor_and_wall_world(wall_z: f32) -> Arc<CollisionWorld> {
+        use volya_engine_formats::gamemtl::GameMaterial;
+        use volya_engine_formats::level_cform::{Cform, CformTriangle};
+        let materials = vec![
+            GameMaterial {
+                id: 0,
+                name: "default".into(),
+                flags: 0,
+                friction: 1.0,
+                spring: 1.0,
+                damping: 1.0,
+                ..GameMaterial::default()
+            },
+            GameMaterial {
+                id: 1,
+                name: "materials\\concrete".into(),
+                flags: 0,
+                friction: 1.0,
+                spring: 1.0,
+                damping: 1.0,
+                ..GameMaterial::default()
+            },
+        ];
+        let mut vertices = Vec::new();
+        let mut triangles = Vec::new();
+        let mut add_quad = |q: [Vec3; 4], mat: u32| {
+            let b = vertices.len() as u32;
+            vertices.extend(q);
+            for idx in [[0, 1, 2], [0, 2, 3]] {
+                triangles.push(CformTriangle {
+                    vertices: idx.map(|i| b + i),
+                    attributes: mat,
+                });
+            }
+        };
+        // Floor at y = 0 facing +y (`(v1 - v0) × (v2 - v1)` = `+y`).
+        add_quad(
+            [
+                [-20.0, 0.0, -20.0],
+                [-20.0, 0.0, 20.0],
+                [20.0, 0.0, 20.0],
+                [20.0, 0.0, -20.0],
+            ],
+            1,
+        );
+        // Solid wall at z = `wall_z` facing -z (`(v1 - v0) × (v2 - v1)` = `-z`).
+        add_quad(
+            [
+                [-10.0, 0.0, wall_z],
+                [-10.0, 4.0, wall_z],
+                [10.0, 4.0, wall_z],
+                [10.0, 0.0, wall_z],
+            ],
+            1,
+        );
+        crate::core::collision::map_materials(&mut triangles, &materials).unwrap();
+        let cform = Cform {
+            bbox_min: [-20.0, -1.0, -20.0],
+            bbox_max: [20.0, 5.0, 20.0],
+            vertices,
+            triangles,
+        };
+        Arc::new(CollisionWorld::new(cform, materials).unwrap())
+    }
+
+    #[test]
+    fn xr_6dof_camera_bypasses_desktop_clamp_bob_and_inert_and_aims_camera() {
+        use crate::controls::Bindings;
+        use crate::core::input::{Event, GamepadAxis};
+        use crate::core::movement::Settings;
+        use crate::render::xr::Pose;
+
+        let settings = Settings {
+            cam_inert: 0.85,
+            ..Settings::default()
+        };
+        let mut level = LevelScreen::empty(Controls::new(Bindings::default(), settings), 0);
+        level.collision = solid_floor_and_wall_world(50.0);
+
+        // Pitch 89° straight up (`-89°` around `+x` in LH engine space -> `forward.y = +sin(89°)`,
+        // exceeding desktop `lim_pitch = [-1.5, 1.5]` rad = `85.94°`) combined with 40° head roll!
+        let pitch_up_89 = quat_axis_angle([1.0, 0.0, 0.0], -89f32.to_radians());
+        let roll_40 = quat_axis_angle([0.0, 0.0, 1.0], 40f32.to_radians());
+        let head = Pose {
+            position: [0.0, 0.0, 0.0],
+            orientation: mul_q(pitch_up_89, roll_40),
+        };
+        let eyes = test_stereo_eyes(head);
+        level.set_stereo_view(Some((head, eyes)));
+
+        // Step while holding left stick forward and injecting mouse/right-stick motion: in XR,
+        // mouse/continuous look is ignored, walk-bob and `cam_inert` do not perturb `head` or
+        // `camera().view`, pitch stays at 89° (unclamped), roll stays at 40°, and FoV stays `90°`!
+        let mut input = Input::new();
+        input.handle(Event::GamepadAxis {
+            axis: GamepadAxis::LeftY,
+            value: -1.0,
+        });
+        input.handle(Event::PointerMotion {
+            delta: [40.0, -30.0],
+        });
+        input.handle(Event::GamepadAxis {
+            axis: GamepadAxis::RightY,
+            value: 1.0,
+        });
+        for step in 1..=10 {
+            level.update(step * 16, &input);
+            input.end_frame();
+        }
+        let stereo = level.stereo_views().expect("stereo views");
+        let active = level.camera().view;
+        let feet = level.player().body().position();
+        let standing_eye_h = level.player().config.eye_height(0);
+        assert!((active.eye[0] - feet[0]).abs() < 1e-4);
+        assert!(
+            (active.eye[1] - (feet[1] + standing_eye_h)).abs() < 1e-4,
+            "eye y {:?} vs feet {:?} (must have zero walk-bob)",
+            active.eye,
+            feet
+        );
+        assert!((active.eye[2] - feet[2]).abs() < 1e-4);
+        assert!(
+            active.direction[1] > 89f32.to_radians().sin() - 1e-4,
+            "89° upward pitch preserved past [-1.5, 1.5] desktop clamp: {:?}",
+            active.direction
+        );
+        assert!(
+            stereo.head.up()[0].abs() > 0.01,
+            "40° roll preserved: {:?}",
+            stereo.head.up()
+        );
+        assert_eq!(active.direction, stereo.head.forward());
+        assert_eq!(active.up, stereo.head.up());
+        assert!(
+            (active.fov_y_degrees - 90.0).abs() < 1e-3,
+            "XR FoV ({}) bypasses desktop FoV ({})",
+            active.fov_y_degrees,
+            level.player().fov()
+        );
+    }
+
+    #[test]
+    fn xr_stationary_head_anchors_to_base_eye_tracks_unclamped_offset_preserves_ipd_and_keeps_body_controller_driven()
+     {
+        use crate::controls::Bindings;
+        use crate::core::input::{Event, GamepadAxis, GamepadButton};
+        use crate::core::movement::Settings;
+        use crate::render::xr::Pose;
+
+        let mut level =
+            LevelScreen::empty(Controls::new(Bindings::default(), Settings::default()), 0);
+        level.collision = solid_floor_and_wall_world(50.0);
+        level.force_player_position([2.0, 0.0, 0.2]);
+        level.set_camera_angles([std::f32::consts::FRAC_PI_2, 0.0, 0.0]);
+
+        let standing_eye_h = level.player().config.eye_height(0);
+        let crouch_eye_h = level.player().config.eye_height(1);
+
+        // 1. Seated player (`head.position = [0.4, 0.0, -0.3]` in `local` space, or `< 1.30 m`)
+        //    spawns at Marked One's standing `base_eye` (`[2.0, 1.53, 0.2]`) facing `+pi/2`,
+        //    with `box_index() == 0` (crouch NOT forced!) and full `L3` sprint speed!
+        let room_yaw = 0.4f32;
+        let head0 = Pose {
+            position: [0.4, 0.0, -0.3],
+            orientation: quat_axis_angle([0.0, 1.0, 0.0], room_yaw),
+        };
+        level.set_stereo_view(Some((head0, test_stereo_eyes(head0))));
+        let v0 = level.camera().view;
+        assert!(
+            (v0.eye[0] - 2.0).abs() < 1e-4
+                && (v0.eye[1] - standing_eye_h).abs() < 1e-4
+                && (v0.eye[2] - 0.2).abs() < 1e-4,
+            "seated head anchored to standing base_eye: {v0:?}"
+        );
+        assert!((level.camera().yaw - std::f32::consts::FRAC_PI_2).abs() < 1e-4);
+        assert_eq!(level.player().body().box_index(), 0);
+        assert!(!level.player().state().flags.crouch);
+
+        // Push left stick forward (`LeftY = -1.0`) and click `L3` (`GamepadButton::LeftStick`):
+        // sprints along `+x` (`+pi/2`) at full sprint speed (`> 7.0 m/s`, well above run `3.57 m/s`).
+        let mut input = Input::new();
+        input.handle(Event::GamepadAxis {
+            axis: GamepadAxis::LeftY,
+            value: -1.0,
+        });
+        input.handle(Event::GamepadButton {
+            button: GamepadButton::LeftStick,
+            pressed: true,
+        });
+        let mut t = 0u64;
+        for step in 0..40 {
+            t += 16;
+            level.update(t, &input);
+            input.end_frame();
+            if step == 0 {
+                input.handle(Event::GamepadButton {
+                    button: GamepadButton::LeftStick,
+                    pressed: false,
+                });
+            }
+        }
+        assert_eq!(level.player().body().box_index(), 0);
+        assert!(
+            level.player().state().flags.sprint,
+            "seated player sprints with L3"
+        );
+        let sprint_vel = level.player().body().velocity();
+        let sprint_speed = sprint_vel[0].hypot(sprint_vel[2]);
+        assert!(
+            sprint_speed > 7.0,
+            "seated L3 sprint reached full sprint speed: {sprint_speed:.2} m/s ({sprint_vel:?})"
+        );
+
+        // Release stick and settle to rest.
+        input.handle(Event::GamepadAxis {
+            axis: GamepadAxis::LeftY,
+            value: 0.0,
+        });
+        for _ in 0..60 {
+            t += 16;
+            level.update(t, &input);
+            input.end_frame();
+        }
+        let rest_feet = level.player().body().position();
+        assert_eq!(
+            [
+                level.player().body().velocity()[0],
+                level.player().body().velocity()[2]
+            ],
+            [0.0, 0.0]
+        );
+
+        // 2. Controller `B` (`GamepadButton::East`) toggles crouch (`box_index() == 1`,
+        //    `camera().view.eye[1]` drops to `crouch_eye_h`) and stands back up on a second press.
+        input.handle(Event::GamepadButton {
+            button: GamepadButton::East,
+            pressed: true,
+        });
+        t += 16;
+        level.update(t, &input);
+        input.end_frame();
+        input.handle(Event::GamepadButton {
+            button: GamepadButton::East,
+            pressed: false,
+        });
+        t += 16;
+        level.update(t, &input);
+        input.end_frame();
+        assert_eq!(level.player().body().box_index(), 1, "B engages crouch");
+        assert_eq!(level.camera().view.eye, level.player().base_eye());
+        assert!(
+            (level.camera().view.eye[1] - (level.player().body().position()[1] + crouch_eye_h))
+                .abs()
+                < 1e-3,
+            "crouch base_eye y: {:?}",
+            level.camera().view.eye
+        );
+
+        input.handle(Event::GamepadButton {
+            button: GamepadButton::East,
+            pressed: true,
+        });
+        t += 16;
+        level.update(t, &input);
+        input.end_frame();
+        input.handle(Event::GamepadButton {
+            button: GamepadButton::East,
+            pressed: false,
+        });
+        t += 16;
+        level.update(t, &input);
+        input.end_frame();
+        assert_eq!(level.player().body().box_index(), 0, "B stands back up");
+        assert_eq!(level.camera().view.eye, level.player().base_eye());
+        assert!(
+            (level.camera().view.eye[1] - (level.player().body().position()[1] + standing_eye_h))
+                .abs()
+                < 1e-3,
+            "standing base_eye y: {:?}",
+            level.camera().view.eye
+        );
+
+        // 3. Small 3D neck/head offset moves `world_head` 1:1 without moving `PlayerBody`.
+        let stage_yaw = std::f32::consts::FRAC_PI_2 - room_yaw;
+        let small_local = [0.08f32, -0.05, 0.09];
+        let head_small = Pose {
+            position: [
+                head0.position[0] + small_local[0],
+                head0.position[1] + small_local[1],
+                head0.position[2] + small_local[2],
+            ],
+            orientation: head0.orientation,
+        };
+        level.set_stereo_view(Some((head_small, test_stereo_eyes(head_small))));
+        t += 16;
+        level.update(t, &input);
+        let small_feet = level.player().body().position();
+        assert_eq!(
+            [small_feet[0], small_feet[2]],
+            [rest_feet[0], rest_feet[2]],
+            "neck parallax never moves PlayerBody"
+        );
+        let want_small = rot_y(stage_yaw, small_local);
+        let base_eye = level.player().base_eye();
+        let eye_small = level.camera().view.eye;
+        for i in 0..3 {
+            assert!(
+                (eye_small[i] - (base_eye[i] + want_small[i])).abs() < 1e-5,
+                "1:1 neck parallax axis {i}: {eye_small:?} vs {base_eye:?} + {want_small:?}"
+            );
+        }
+
+        // 4. Physical vertical drop (`head.y = -0.60`) and large room lean (`[0.45, -0.60, 0.80]`,
+        //    norm ~ 1.097 m > 0.90 m, rolled `25°`) NEVER force crouch or move `PlayerBody`,
+        //    apply `world_head = base_eye + rot_y(stage.yaw, delta)` 1:1 unclamped with zero
+        //    world swim, and preserve exact `0.064 m` stereo IPD separation!
+        let large_local = [0.45f32, -0.60, 0.80];
+        let head_large = Pose {
+            position: [
+                head0.position[0] + large_local[0],
+                head0.position[1] + large_local[1],
+                head0.position[2] + large_local[2],
+            ],
+            orientation: mul_q(
+                head0.orientation,
+                quat_axis_angle([0.0, 0.0, 1.0], 25f32.to_radians()),
+            ),
+        };
+        level.set_stereo_view(Some((head_large, test_stereo_eyes(head_large))));
+        t += 16;
+        level.update(t, &input);
+        assert_eq!(
+            level.player().body().box_index(),
+            0,
+            "physical head drop never forces crouch"
+        );
+        assert!(!level.player().state().flags.crouch);
+        let large_feet = level.player().body().position();
+        assert_eq!(
+            [large_feet[0], large_feet[2]],
+            [rest_feet[0], rest_feet[2]],
+            "physical room walk never moves PlayerBody"
+        );
+
+        let base_eye = level.player().base_eye();
+        let want_large = rot_y(stage_yaw, large_local);
+        let stereo = level.stereo_views().expect("unclamped stereo views");
+        for i in 0..3 {
+            assert!(
+                (stereo.head.position[i] - (base_eye[i] + want_large[i])).abs() < 1e-5,
+                "unclamped 1:1 large head translation axis {i}: {:?} vs {base_eye:?} + {want_large:?}",
+                stereo.head.position
+            );
+        }
+        let head_off = [
+            stereo.head.position[0] - base_eye[0],
+            stereo.head.position[1] - base_eye[1],
+            stereo.head.position[2] - base_eye[2],
+        ];
+        let head_off_len =
+            (head_off[0] * head_off[0] + head_off[1] * head_off[1] + head_off[2] * head_off[2])
+                .sqrt();
+        let large_len = (large_local[0] * large_local[0]
+            + large_local[1] * large_local[1]
+            + large_local[2] * large_local[2])
+            .sqrt();
+        assert!(
+            large_len > 0.90 && (head_off_len - large_len).abs() < 1e-5,
+            "large head offset (> 0.90 m) applied 1:1 without clamping: got {head_off_len}, want {large_len}"
+        );
+
+        let [left_eye, right_eye] = stereo.eyes;
+        let baseline = [
+            right_eye.eye[0] - left_eye.eye[0],
+            right_eye.eye[1] - left_eye.eye[1],
+            right_eye.eye[2] - left_eye.eye[2],
+        ];
+        let ipd =
+            (baseline[0] * baseline[0] + baseline[1] * baseline[1] + baseline[2] * baseline[2])
+                .sqrt();
+        assert!(
+            (ipd - 0.064).abs() < 1e-5,
+            "full 64 mm stereo IPD preserved on large head lean: {ipd}"
+        );
+
+        // Non-finite head coordinates fall back cleanly to zero offset (`base_eye`).
+        let head_nan = Pose {
+            position: [f32::NAN, head0.position[1], head0.position[2]],
+            orientation: head0.orientation,
+        };
+        level.set_stereo_view(Some((head_nan, test_stereo_eyes(head0))));
+        let nan_eye = level.camera().view.eye;
+        for i in 0..3 {
+            assert!(
+                (nan_eye[i] - base_eye[i]).abs() < 1e-5,
+                "non-finite head position falls back to base_eye: {nan_eye:?} vs {base_eye:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn xr_head_in_geometry_fades_the_view_and_flat_play_never_does() {
+        use crate::controls::Bindings;
+        use crate::core::movement::Settings;
+        use crate::render::xr::Pose;
+
+        let mut level =
+            LevelScreen::empty(Controls::new(Bindings::default(), Settings::default()), 0);
+        level.collision = solid_floor_and_wall_world(0.5);
+        let at = |z: f32| Pose {
+            position: [0.0, 0.0, z],
+            orientation: [0.0, 0.0, 0.0, 1.0],
+        };
+        let fade_at = |level: &mut LevelScreen, z: f32| {
+            level.set_stereo_view(Some((at(z), test_stereo_eyes(at(z)))));
+            level.update_view();
+            let world = level.scene(Resolution::new(1024, 768)).world.unwrap();
+            assert_eq!(world.head_fade, level.head_fade);
+            (level.camera().view.eye[2], level.head_fade)
+        };
+        assert_eq!(fade_at(&mut level, 0.0), (0.0, 0.0));
+        // The near sphere meets the wall.
+        let (z, fade) = fade_at(&mut level, 0.47);
+        assert!((z - 0.47).abs() < 1e-4, "{z}");
+        assert_eq!(fade, 1.0);
+        let (_, fade) = fade_at(&mut level, 0.425);
+        assert!((fade - 0.5).abs() < 1e-2, "{fade}");
+        // Through the wall: black though no triangle is near the eye.
+        let (z, fade) = fade_at(&mut level, 1.0);
+        assert!(z > 0.9);
+        assert_eq!(fade, 1.0);
+        // Flat play never fades, the body unmoved by the head.
+        level.set_stereo_view(None);
+        level.update_view();
+        assert_eq!(level.head_fade, 0.0);
+        assert_eq!(level.player().body().position()[2], 0.0);
+    }
+
+    #[test]
+    fn xr_snap_turn_head_relative_locomotion_and_reanchor() {
+        use crate::controls::Bindings;
+        use crate::core::input::{Event, GamepadAxis};
+        use crate::core::movement::Settings;
+        use crate::render::xr::Pose;
+
+        let mut level =
+            LevelScreen::empty(Controls::new(Bindings::default(), Settings::default()), 0);
+        level.collision = solid_floor_and_wall_world(50.0);
+
+        let head0 = Pose {
+            position: [0.7, 0.0, -0.4],
+            orientation: [0.0, 0.0, 0.0, 1.0],
+        };
+        level.set_stereo_view(Some((head0, test_stereo_eyes(head0))));
+        let eye_before = level.camera().view.eye;
+        assert!((eye_before[0]).abs() < 1e-4 && (eye_before[2]).abs() < 1e-4);
+
+        // Lean `[0.10, -0.03, 0.06]` away from `anchor_pos` and snap-turn `30°` (`pi / 6`):
+        // pivots around the current `world_head` with zero XYZ jump!
+        let head_lean = Pose {
+            position: [0.8, -0.03, -0.34],
+            orientation: [0.0, 0.0, 0.0, 1.0],
+        };
+        level.set_stereo_view(Some((head_lean, test_stereo_eyes(head_lean))));
+        let lean_eye_before = level.camera().view.eye;
+        let step_30 = std::f32::consts::PI / 6.0;
+        level.xr_snap_turn(step_30);
+        let lean_eye_after = level.camera().view.eye;
+        for axis in 0..3 {
+            assert!(
+                (lean_eye_after[axis] - lean_eye_before[axis]).abs() < 1e-5,
+                "snap turn must not jump world_head: {lean_eye_before:?} -> {lean_eye_after:?}"
+            );
+        }
+        assert!((level.camera().yaw - step_30).abs() < 1e-5);
+
+        // Turn physical head 90° right (`+pi/2` in engine LH space) so total world yaw is `120°`
+        // (`2 * pi / 3`), then push left thumbstick forward (`LeftY = -1.0`): walks along `120°`!
+        let head_turned = Pose {
+            position: head_lean.position,
+            orientation: quat_axis_angle([0.0, 1.0, 0.0], std::f32::consts::FRAC_PI_2),
+        };
+        level.set_stereo_view(Some((head_turned, test_stereo_eyes(head_turned))));
+        let target_yaw = step_30 + std::f32::consts::FRAC_PI_2;
+        assert!((level.camera().yaw - target_yaw).abs() < 1e-5);
+
+        let mut input = Input::new();
+        input.handle(Event::GamepadAxis {
+            axis: GamepadAxis::LeftY,
+            value: -1.0,
+        });
+        for frame in 1..=20 {
+            level.update(frame * 16, &input);
+            input.end_frame();
+        }
+        let walked = level.player().body().position();
+        let moved_len = walked[0].hypot(walked[2]);
+        assert!(moved_len > 0.2, "thumbstick walked: {walked:?}");
+        let walked_yaw = walked[0].atan2(walked[2]);
+        assert!(
+            (walked_yaw - target_yaw).abs() < 0.02,
+            "walked along 6DoF head yaw ({walked_yaw:.4} vs {target_yaw:.4}): {walked:?}"
+        );
+
+        // `xr_reanchor()` resets `anchor_pos` so a shifted physical `local` pose lands cleanly
+        // on Marked One's current `base_eye` while keeping world facing `target_yaw`.
+        level.xr_reanchor();
+        let head_recentered = Pose {
+            position: [-1.1, -0.25, 0.9],
+            orientation: quat_axis_angle([0.0, 1.0, 0.0], -0.3),
+        };
+        level.set_stereo_view(Some((head_recentered, test_stereo_eyes(head_recentered))));
+        let want_eye = level.player().base_eye();
+        let reanchored_eye = level.camera().view.eye;
+        for axis in 0..3 {
+            assert!(
+                (reanchored_eye[axis] - want_eye[axis]).abs() < 1e-4,
+                "{reanchored_eye:?} vs {want_eye:?}"
+            );
+        }
+        assert!((level.camera().yaw - target_yaw).abs() < 1e-4);
+    }
+
+    #[test]
+    fn xr_eye_height_scales_postures_clamps_crouch_ceilings_and_leaves_body_and_flat_view_untouched()
+     {
+        use crate::controls::Bindings;
+        use crate::core::input::{Event, Key};
+        use crate::core::movement::Settings;
+        use crate::render::xr::Pose;
+
+        let bindings = Bindings::read(&[b"bind crouch kLCONTROL\nbind accel kLSHIFT\n"]);
+        let mut level = LevelScreen::empty(Controls::new(bindings, Settings::default()), 0);
+        level.collision = solid_floor_and_wall_world(50.0);
+
+        let orig_boxes = level.player().config.body.boxes;
+        assert_eq!(
+            orig_boxes,
+            [[0.35, 0.9, 0.35], [0.35, 0.75, 0.35], [0.35, 0.6, 0.35]]
+        );
+
+        let head0 = Pose {
+            position: [0.3, -0.2, -0.5],
+            orientation: [0.0, 0.0, 0.0, 1.0],
+        };
+        level.set_stereo_view(Some((head0, test_stereo_eyes(head0))));
+
+        // 1. Default (`None` and `Some(1.53)`): standing `1.53 m`.
+        let standing_eye_h = level.player().config.eye_height(0);
+        assert_eq!(level.xr_eye_height(), None);
+        assert!((level.camera().view.eye[1] - standing_eye_h).abs() < 1e-5);
+        assert!((level.player().view().eye[1] - standing_eye_h).abs() < 1e-5);
+
+        level.set_xr_eye_height(Some(standing_eye_h));
+        assert_eq!(level.xr_eye_height(), Some(standing_eye_h));
+        assert!((level.camera().view.eye[1] - standing_eye_h).abs() < 1e-5);
+
+        // Out-of-range clamping (`[1.38, 2.00]`, covering `150 ..= 210 cm` minus `12 cm` crown-to-eye)
+        // and non-finite / non-positive clearing.
+        level.set_xr_eye_height(Some(1.10));
+        assert_eq!(level.xr_eye_height(), Some(XR_MIN_EYE_HEIGHT));
+        assert!((level.camera().view.eye[1] - 1.38).abs() < 1e-5);
+
+        level.set_xr_eye_height(Some(1.38));
+        assert_eq!(level.xr_eye_height(), Some(1.38));
+        assert!((level.camera().view.eye[1] - 1.38).abs() < 1e-5);
+
+        level.set_xr_eye_height(Some(1.98));
+        assert_eq!(level.xr_eye_height(), Some(1.98));
+        assert!((level.camera().view.eye[1] - 1.98).abs() < 1e-5);
+
+        level.set_xr_eye_height(Some(2.50));
+        assert_eq!(level.xr_eye_height(), Some(XR_MAX_EYE_HEIGHT));
+        assert!((level.camera().view.eye[1] - 2.00).abs() < 1e-5);
+
+        level.set_xr_eye_height(Some(f32::NAN));
+        assert_eq!(level.xr_eye_height(), None);
+        level.set_xr_eye_height(Some(0.0));
+        assert_eq!(level.xr_eye_height(), None);
+
+        // 2. Taller `1.75 m` standing (`box 0`) -> `1.75 m`; flat `Player::view()` stays `1.53 m`.
+        level.set_xr_eye_height(Some(1.75));
+        assert_eq!(level.player().body().box_index(), 0);
+        assert!((level.camera().view.eye[1] - 1.75).abs() < 1e-5);
+        assert!((level.stereo_views().unwrap().head.position[1] - 1.75).abs() < 1e-5);
+        assert!(
+            (level.player().view().eye[1] - 1.53).abs() < 1e-5,
+            "flat Player::view() untouched: {:?}",
+            level.player().view()
+        );
+        assert_eq!(level.player().config.body.boxes, orig_boxes);
+        let shapes_of = |idx: usize| crate::core::collision::body::Shapes::of(orig_boxes[idx]);
+        assert_eq!(level.player().body().shapes(), shapes_of(0));
+
+        // 3. Crouch (`box 1`, `1.50 m` collision box): `1.275 * (1.75 / 1.53) = 1.4583 m`
+        //    clamps to `1.50 - 0.10 = 1.40 m`, while shorter `1.42 m` scales proportionally
+        //    to `1.275 * (1.42 / 1.53) = 1.183333 m` without hitting the ceiling clamp.
+        let mut input = Input::new();
+        input.handle(Event::Key {
+            key: Key::LeftControl,
+            pressed: true,
+        });
+        let mut t = 0u64;
+        t += 16;
+        level.update(t, &input);
+        input.end_frame();
+        assert_eq!(level.player().body().box_index(), 1);
+        assert_eq!(level.player().body().shapes(), shapes_of(1));
+        let feet_y = level.player().body().position()[1];
+        let flat_crouch_view = level.player().view();
+        assert!(
+            (level.camera().view.eye[1] - (feet_y + 1.40)).abs() < 1e-4,
+            "crouch at 1.75 m clamped to 1.40 m: {}",
+            level.camera().view.eye[1] - feet_y
+        );
+        assert!((level.player().base_eye()[1] - (feet_y + 1.275)).abs() < 1e-4);
+
+        level.set_xr_eye_height(Some(1.42));
+        assert_eq!(level.player().view(), flat_crouch_view);
+        let want_short_crouch = 1.275 * (1.42 / 1.53);
+        assert!(
+            want_short_crouch < 1.40
+                && (level.camera().view.eye[1] - (feet_y + want_short_crouch)).abs() < 1e-4,
+            "shorter 1.42 m crouch scales proportionally ({want_short_crouch}): {}",
+            level.camera().view.eye[1] - feet_y
+        );
+
+        // 4. Low crouch (`box 2`, `1.20 m` collision box, `crouch + accel`):
+        //    at `1.75 m` (`1.02 * 1.75 / 1.53 = 1.1667 m`) clamps to `1.20 - 0.10 = 1.10 m`;
+        //    at `1.42 m` scales proportionally to `1.02 * (1.42 / 1.53) = 0.946667 m`.
+        level.set_xr_eye_height(Some(1.75));
+        input.handle(Event::Key {
+            key: Key::LeftShift,
+            pressed: true,
+        });
+        t += 16;
+        level.update(t, &input);
+        input.end_frame();
+        assert_eq!(level.player().body().box_index(), 2);
+        assert_eq!(level.player().body().shapes(), shapes_of(2));
+        let feet_y = level.player().body().position()[1];
+        let flat_low_crouch_view = level.player().view();
+        assert!(
+            (level.camera().view.eye[1] - (feet_y + 1.10)).abs() < 1e-4,
+            "low crouch at 1.75 m clamped to 1.10 m: {}",
+            level.camera().view.eye[1] - feet_y
+        );
+        assert!((level.player().base_eye()[1] - (feet_y + 1.02)).abs() < 1e-4);
+
+        level.set_xr_eye_height(Some(1.42));
+        assert_eq!(level.player().view(), flat_low_crouch_view);
+        assert!((level.xr_base_eye()[1] - (feet_y + 1.02 * (1.42 / 1.53))).abs() < 1e-4);
+
+        // Stand back up (`box 0`) at `1.42 m` -> `1.42 m`.
+        input.handle(Event::Key {
+            key: Key::LeftShift,
+            pressed: false,
+        });
+        input.handle(Event::Key {
+            key: Key::LeftControl,
+            pressed: false,
+        });
+        for _ in 0..30 {
+            t += 16;
+            level.update(t, &input);
+            input.end_frame();
+        }
+        assert_eq!(level.player().body().box_index(), 0);
+        assert_eq!(level.player().body().shapes(), shapes_of(0));
+        let feet_y = level.player().body().position()[1];
+        assert!((level.camera().view.eye[1] - (feet_y + 1.42)).abs() < 1e-4);
+        assert!((level.player().base_eye()[1] - (feet_y + 1.53)).abs() < 1e-4);
+        assert!((level.player().view().eye[1] - (feet_y + 1.53)).abs() < 1e-3);
     }
 }

@@ -588,8 +588,30 @@ impl Player {
         self.angles.pitch = pitch;
     }
 
+    /// Synchronises the player's movement heading and angles to a 6DoF XR head
+    /// pose (`docs/architecture/vr.md` §Camera, movement and comfort), so
+    /// thumbstick locomotion and ladder climbing follow the physical head
+    /// direction immediately without desktop heading slack.
+    pub fn sync_xr_yaw(&mut self, yaw: f32, pitch: f32) {
+        self.angles.yaw = yaw;
+        let [lo, hi] = self.config.lim_pitch;
+        self.angles.pitch = pitch.clamp(lo, hi);
+        self.heading = yaw;
+    }
+
     pub fn view(&self) -> View {
         self.view
+    }
+
+    /// The eye above the feet (section 7, with its rising-step lag) before
+    /// walk bobbing (9.1), landing (9.2) or camera inertia.
+    pub fn base_eye(&self) -> Vec3 {
+        let feet = self.body.position();
+        [
+            feet[0],
+            self.eye_feet + self.config.eye_height(self.body.box_index()),
+            feet[2],
+        ]
     }
 
     pub fn angles(&self) -> Angles {
@@ -1381,8 +1403,7 @@ impl Player {
         } else {
             self.eye_feet = (self.eye_feet + EYE_CATCH_UP * dt_f).clamp(feet[1] - EYE_LAG, feet[1]);
         }
-        let h = self.config.eye_height(self.body.box_index());
-        let mut eye = [feet[0], self.eye_feet + h, feet[2]];
+        let mut eye = self.base_eye();
         let (mut d, mut u) = self.angles.direction_up();
 
         // 9.1: bobbing.

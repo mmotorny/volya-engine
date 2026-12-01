@@ -193,6 +193,7 @@ enum Kind {
     Track {
         model: Track,
         value: f32,
+        flat_value: f32,
         backup: f32,
     },
     List(Box<ListState>),
@@ -206,6 +207,7 @@ enum Kind {
 #[derive(Clone, Debug)]
 struct ListState {
     dd: DropDown,
+    flat_line: String,
     backup: usize,
     /// The variable's value when the backup was taken, for an undo whose
     /// backed-up entry does not exist.
@@ -320,6 +322,8 @@ pub struct OptionsScreen {
     /// The page can't take the browser's full screen: "Полный экран" is
     /// disabled (our deviation, docs/architecture/web-platform.md).
     no_full_screen: bool,
+    /// Live WebXR per-eye swapchain resolution while in `immersive-vr` (#1333).
+    xr_video_mode: Option<Resolution>,
     items: Vec<Item>,
     cells: Vec<Cell>,
     views: Vec<View>,
@@ -719,6 +723,7 @@ impl OptionsScreen {
             clicks: Vec::new(),
             drawn_hover: std::cell::Cell::new(None),
             no_full_screen: false,
+            xr_video_mode: None,
         })
     }
 
@@ -761,6 +766,7 @@ impl OptionsScreen {
             }
         }
         self.dependent();
+        self.hovered = self.item_at(cursor);
     }
 
     fn refresh_group(
@@ -783,11 +789,26 @@ impl OptionsScreen {
         let Some((var, _)) = self.items[i].var.clone() else {
             return;
         };
+        let is_xr_ssample = self.xr_video_mode.is_some() && self.items[i].name == "track_ssample";
+        let xr_res = (self.items[i].name == "list_resolution")
+            .then_some(self.xr_video_mode)
+            .flatten();
         match &mut self.items[i].kind {
             Kind::Check { shown, .. } => *shown = console.on(&var),
-            Kind::Track { model, value, .. } => {
-                *value = console.number(&var).clamp(model.min, model.max);
-                self.save(console, i);
+            Kind::Track {
+                model,
+                value,
+                flat_value,
+                ..
+            } => {
+                let v = console.number(&var).clamp(model.min, model.max);
+                *flat_value = v;
+                if is_xr_ssample {
+                    *value = 1.0;
+                } else {
+                    *value = v;
+                    self.save(console, i);
+                }
             }
             Kind::List(l) => {
                 let names: Vec<String> = match Console::def(&var).map(|d| d.kind) {
@@ -806,6 +827,10 @@ impl OptionsScreen {
                     .collect();
                 let status = console.status(&var).unwrap_or_default();
                 l.dd.refresh(entries, data.strings.get(&status).to_owned());
+                l.flat_line = l.dd.line.clone();
+                if let Some(res) = xr_res {
+                    l.dd.line = format!("{}x{}", res.width, res.height);
+                }
                 let content = l.dd.entries.len() as f32 * ROW_HEIGHT;
                 let height = self.items[i].desc.list_length as f32 * ROW_HEIGHT;
                 if let Kind::List(l) = &mut self.items[i].kind {
@@ -828,25 +853,36 @@ impl OptionsScreen {
     fn back_up(&mut self, i: usize) {
         match &mut self.items[i].kind {
             Kind::Check { shown, backup } => *backup = u8::from(*shown),
-            Kind::Track { value, backup, .. } => *backup = *value,
+            Kind::Track {
+                flat_value, backup, ..
+            } => *backup = *flat_value,
             Kind::List(l) => {
                 l.backup = l.dd.stored;
                 l.backup_status =
                     l.dd.entries
                         .get(l.dd.stored)
-                        .map_or_else(|| l.dd.line.clone(), |(n, _)| n.clone());
+                        .map_or_else(|| l.flat_line.clone(), |(n, _)| n.clone());
             }
             _ => {}
         }
     }
 
-    fn changed(&self, i: usize) -> bool {
+    fn raw_changed(&self, i: usize) -> bool {
         match &self.items[i].kind {
             Kind::Check { shown, backup } => u8::from(*shown) != *backup,
-            Kind::Track { value, backup, .. } => (value - backup).abs() >= CHANGED_EPSILON,
+            Kind::Track {
+                flat_value, backup, ..
+            } => (flat_value - backup).abs() >= CHANGED_EPSILON,
             Kind::List(l) => l.dd.stored != l.backup,
             _ => false,
         }
+    }
+
+    fn changed(&self, i: usize) -> bool {
+        if self.xr_video_mode.is_some() && is_xr_locked_control(&self.items[i].name) {
+            return false;
+        }
+        self.raw_changed(i)
     }
 
     /// Saves item `i`: sets its variable from the shown value (section
@@ -857,7 +893,9 @@ impl OptionsScreen {
         };
         let value = match &self.items[i].kind {
             Kind::Check { shown, .. } => Some(if *shown { "on" } else { "off" }.to_owned()),
-            Kind::Track { model, value, .. } => Some(model.format(*value)),
+            Kind::Track {
+                model, flat_value, ..
+            } => Some(model.format(*flat_value)),
             Kind::List(l) => l.dd.entries.get(l.dd.stored).map(|(n, _)| n.clone()),
             _ => None,
         };
@@ -871,7 +909,8 @@ impl OptionsScreen {
         }
     }
 
-    /// Enables the controls that depend on the renderer (section 6.3).
+    /// Enables the controls that depend on the renderer (section 6.3) and
+    /// locks flat-only display controls while in VR (#1333).
     fn dependent(&mut self) {
         let renderer = self
             .items
@@ -881,9 +920,13 @@ impl OptionsScreen {
                 _ => None,
             })
             .flatten();
+        let in_xr = self.xr_video_mode.is_some();
         for it in &mut self.items {
             match it.name.as_str() {
-                "check_fullscreen" => it.enabled = !self.no_full_screen,
+                "check_fullscreen" => it.enabled = !self.no_full_screen && !in_xr,
+                "list_resolution" | "track_ssample" | "check_vsync" | "check_60hz" => {
+                    it.enabled = !in_xr;
+                }
                 "check_r2_sun" | "check_r2_sun_details" => it.enabled = renderer == Some(2),
                 "track_light_distance" | "track_particles_distance" => {
                     it.enabled = matches!(renderer, Some(1 | 2))
@@ -898,6 +941,111 @@ impl OptionsScreen {
     pub fn set_full_screen_supported(&mut self, supported: bool) {
         self.no_full_screen = !supported;
         self.dependent();
+    }
+
+    /// Sets or clears the live WebXR per-eye swapchain resolution (#1333).
+    /// While `Some`, the five flat-only display controls (`check_fullscreen`,
+    /// `list_resolution`, `track_ssample`, `check_vsync`, `check_60hz`) are
+    /// disabled, `list_resolution` displays `<width>x<height>` and
+    /// `track_ssample` sits at `1.0` without mutating `Console`; `None`
+    /// restores flat-mode rules and displayed values.
+    pub fn set_xr_video_mode(&mut self, eye_resolution: Option<Resolution>) {
+        self.xr_video_mode = eye_resolution;
+        if let Some(res) = eye_resolution {
+            if let Some(open) = self.open_list
+                && self.items[open].name == "list_resolution"
+            {
+                if matches!(
+                    self.grab,
+                    Some(Grab::Box(Bar::List(l), _) | Grab::Arrow(Bar::List(l), _)) if l == open
+                ) {
+                    self.grab = None;
+                }
+                self.close_list(open);
+            }
+            if let Some(sliding) = self.sliding
+                && self.items[sliding].name == "track_ssample"
+            {
+                self.sliding = None;
+            }
+            let mode = format!("{}x{}", res.width, res.height);
+            for it in &mut self.items {
+                match (it.name.as_str(), &mut it.kind) {
+                    ("list_resolution", Kind::List(l)) => l.dd.line = mode.clone(),
+                    ("track_ssample", Kind::Track { value, .. }) => *value = 1.0,
+                    _ => {}
+                }
+            }
+        } else {
+            for it in &mut self.items {
+                match (it.name.as_str(), &mut it.kind) {
+                    ("list_resolution", Kind::List(l)) => l.dd.line = l.flat_line.clone(),
+                    (
+                        "track_ssample",
+                        Kind::Track {
+                            value, flat_value, ..
+                        },
+                    ) => *value = *flat_value,
+                    _ => {}
+                }
+            }
+        }
+        self.dependent();
+        self.hovered = self.item_at(self.cursor);
+    }
+
+    /// Live WebXR per-eye swapchain resolution, if in VR.
+    pub fn xr_video_mode(&self) -> Option<Resolution> {
+        self.xr_video_mode
+    }
+
+    /// Re-reads `list_resolution` and `track_ssample` from `console` after
+    /// leaving VR without touching unrelated controls or marking restarts.
+    pub(crate) fn sync_flat_video_controls(
+        &mut self,
+        data: &GameData,
+        console: &Console,
+        native: Resolution,
+    ) {
+        if self.xr_video_mode.is_some() {
+            return;
+        }
+        let width = self.scroll.width;
+        for it in &mut self.items {
+            match (it.name.as_str(), &mut it.kind) {
+                ("list_resolution", Kind::List(l)) => {
+                    let entries = widgets::resolution_list(native)
+                        .into_iter()
+                        .map(|n| {
+                            let t = data.strings.get(&n).to_owned();
+                            (n, t)
+                        })
+                        .collect();
+                    let status = console.status("vid_mode").unwrap_or_default();
+                    l.dd.refresh(entries, data.strings.get(&status).to_owned());
+                    l.flat_line = l.dd.line.clone();
+                    let content = l.dd.entries.len() as f32 * ROW_HEIGHT;
+                    let height = it.desc.list_length as f32 * ROW_HEIGHT;
+                    let pos = l.bar.pos;
+                    l.bar = ScrollBar::new(content, height, width);
+                    l.bar.set(pos);
+                }
+                (
+                    "track_ssample",
+                    Kind::Track {
+                        model,
+                        value,
+                        flat_value,
+                        ..
+                    },
+                ) => {
+                    let v = console.number("r__supersample").clamp(model.min, model.max);
+                    *flat_value = v;
+                    *value = v;
+                }
+                _ => {}
+            }
+        }
     }
 
     /// Whether the screen closed in the latest update, and what it asks.
@@ -1056,8 +1204,16 @@ impl OptionsScreen {
 
     fn slide(&mut self, console: &mut Console, i: usize) {
         let x = self.cursor[0] - self.shown_rect(i).x;
-        if let Kind::Track { model, value, .. } = &mut self.items[i].kind {
-            *value = model.value_at(x);
+        if let Kind::Track {
+            model,
+            value,
+            flat_value,
+            ..
+        } = &mut self.items[i].kind
+        {
+            let v = model.value_at(x);
+            *value = v;
+            *flat_value = v;
         }
         self.save(console, i);
         self.sliding = Some(i);
@@ -1163,7 +1319,11 @@ impl OptionsScreen {
         };
         self.close_list(l);
         let chosen = match &mut self.items[l].kind {
-            Kind::List(s) => s.dd.choose(k),
+            Kind::List(s) => {
+                let c = s.dd.choose(k);
+                s.flat_line = s.dd.line.clone();
+                c
+            }
             _ => None,
         };
         if chosen.is_some() {
@@ -1283,13 +1443,31 @@ impl OptionsScreen {
     fn cancel(&mut self, data: &GameData, console: &mut Console, native: Resolution) {
         for g in UNDONE {
             for i in 0..self.items.len() {
-                if !matches!(&self.items[i].var, Some((_, ig)) if *ig == g) || !self.changed(i) {
+                let undo =
+                    if self.xr_video_mode.is_some() && is_xr_locked_control(&self.items[i].name) {
+                        self.items[i].name == "track_ssample" && self.raw_changed(i)
+                    } else {
+                        self.changed(i)
+                    };
+                if !matches!(&self.items[i].var, Some((_, ig)) if *ig == g) || !undo {
                     continue;
                 }
                 let mut restored = None;
+                let is_xr_ssample =
+                    self.xr_video_mode.is_some() && self.items[i].name == "track_ssample";
                 match &mut self.items[i].kind {
                     Kind::Check { shown, backup } => *shown = *backup == 1,
-                    Kind::Track { value, backup, .. } => *value = *backup,
+                    Kind::Track {
+                        value,
+                        flat_value,
+                        backup,
+                        ..
+                    } => {
+                        *flat_value = *backup;
+                        if !is_xr_ssample {
+                            *value = *backup;
+                        }
+                    }
                     Kind::List(l) => {
                         let k = l.backup;
                         if l.dd.show(k).is_none() {
@@ -2316,6 +2494,7 @@ impl Builder {
                         width: rect.width,
                     },
                     value: min,
+                    flat_value: min,
                     // Set to 0 when the bar is created (section 5.2).
                     backup: 0.0,
                 }
@@ -2329,6 +2508,7 @@ impl Builder {
                     },
                     ..DropDown::default()
                 },
+                flat_line: String::new(),
                 backup: 0,
                 backup_status: String::new(),
                 open: false,
@@ -2342,6 +2522,15 @@ impl Builder {
         it.var = var.map(|(v, g, _)| (v, g));
         Ok(())
     }
+}
+
+/// Flat-only display controls locked while a WebXR `immersive-vr` session owns
+/// presentation (#1333).
+fn is_xr_locked_control(name: &str) -> bool {
+    matches!(
+        name,
+        "check_fullscreen" | "list_resolution" | "track_ssample" | "check_vsync" | "check_60hz"
+    )
 }
 
 /// The control prefix of an advanced row (section 6.2).

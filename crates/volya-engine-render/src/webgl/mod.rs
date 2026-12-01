@@ -18,6 +18,7 @@ pub mod sky;
 pub(crate) mod texture;
 pub(crate) mod video;
 pub mod world;
+pub mod xr;
 
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
@@ -25,7 +26,7 @@ use std::future::Future;
 use std::ops::Range;
 use std::rc::Rc;
 
-use web_sys::WebGlFramebuffer;
+use web_sys::{WebGlFramebuffer, WebGlTexture};
 
 use crate::gl::{
     self, Attribute, Blend, Buffer, BufferKind, Consts as C, Filter, Framebuffer, Gl, Owner,
@@ -62,6 +63,13 @@ impl Color {
         a: 1.0,
     };
 
+    pub const TRANSPARENT: Self = Self {
+        r: 0.0,
+        g: 0.0,
+        b: 0.0,
+        a: 0.0,
+    };
+
     fn rgba(self) -> [f32; 4] {
         [self.r, self.g, self.b, self.a].map(|c| c as f32)
     }
@@ -86,6 +94,84 @@ impl Destination<'_> {
             Self::Canvas(size) | Self::Hidden(size) => size,
             Self::Framebuffer(_, [_, _, w, h]) => (w.max(0) as u32, h.max(0) as u32),
         }
+    }
+}
+
+/// The WebXR layer a frame is drawn into ([`Renderer::render_xr`],
+/// `docs/architecture/vr.md` §Stereo rendering).
+#[derive(Clone, Copy, Debug)]
+pub enum XrTarget<'a> {
+    /// `XRWebGLLayer.framebuffer`, `size` pixels: each eye at its view's
+    /// viewport.
+    Framebuffer(&'a WebGlFramebuffer, (u32, u32)),
+    /// An `XRProjectionLayer` `texture-array` swapchain image: two layers of
+    /// `size` pixels, both eyes drawn at once through multiview.
+    TextureArray(&'a WebGlTexture, (u32, u32)),
+}
+
+/// A stereo frame's layer: a framebuffer whose eyes lie within the layer's
+/// viewport, or a 2-layer array of eye size.
+#[derive(Clone, Copy)]
+enum Layer<'a> {
+    Framebuffer(&'a WebGlFramebuffer, [i32; 4]),
+    Array(&'a WebGlTexture, (u32, u32)),
+}
+
+impl<'a> From<XrTarget<'a>> for Layer<'a> {
+    fn from(target: XrTarget<'a>) -> Self {
+        match target {
+            XrTarget::Framebuffer(framebuffer, (w, h)) => Self::Framebuffer(
+                framebuffer,
+                [
+                    0,
+                    0,
+                    w.min(i32::MAX as u32) as i32,
+                    h.min(i32::MAX as u32) as i32,
+                ],
+            ),
+            XrTarget::TextureArray(texture, size) => Self::Array(texture, size),
+        }
+    }
+}
+
+impl Layer<'_> {
+    /// The pixels a pass covers: the whole framebuffer layer, or one eye.
+    fn size(self) -> (u32, u32) {
+        match self {
+            Self::Framebuffer(_, [_, _, w, h]) => (w.max(0) as u32, h.max(0) as u32),
+            Self::Array(_, size) => size,
+        }
+    }
+}
+
+/// What is composited over a WebXR frame's eyes: the UI on its quad and the
+/// controller ray.
+struct XrOverlay<'a> {
+    screen: Option<xr::XrScreen<'a>>,
+    quad: &'a xr::TheatreQuad,
+    views: &'a [xr::XrEyeView],
+    ray: Option<xr::ControllerRay>,
+}
+
+/// What [`Renderer::render_stereo_world`]'s world part left bound.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum StereoDrawn {
+    /// Nothing was drawn.
+    Nothing,
+    /// The layer holds the eyes.
+    Layer,
+    /// The array layer holds the eyes and stays bound with its transient
+    /// depth, discarded after the overlay.
+    KeepingDepth,
+}
+
+/// `px` scaled by the XR oversample `scale`, at least 1 and at most `max`
+/// (0 stays 0).
+fn scaled_dim(px: u32, scale: f32, max: u32) -> u32 {
+    if px == 0 {
+        0
+    } else {
+        ((px as f32 * scale).round() as u32).max(1).min(max)
     }
 }
 
@@ -114,9 +200,9 @@ impl Texture {
         self.texture.levels()
     }
 
-    /// Its layers: 6 for a cube map, else 1.
+    /// Its layers: 6 for a cube map, `N` for a 2D array texture, else 1.
     pub fn layers(&self) -> u32 {
-        if self.texture.is_cube() { 6 } else { 1 }
+        self.texture.layers()
     }
 
     /// Its format, by name: `bc1`, `bc2`, `bc3`, `etc2-rgb8`,
@@ -149,10 +235,19 @@ pub(crate) struct Target {
 }
 
 impl Target {
-    /// A colour target of `size`, RGBA8, counted as the video mode's.
+    /// A colour target of `size`, RGBA8, one mip level, counted as the video mode's.
     pub(crate) fn new(gl: &Gl, size: (u32, u32)) -> Self {
+        Self::with_levels(gl, size, 1)
+    }
+
+    /// A colour target of `size` with `levels` mip levels (framebuffer attached
+    /// to level 0), RGBA8, counted as the video mode's.
+    pub(crate) fn with_levels(gl: &Gl, size: (u32, u32), levels: u32) -> Self {
+        let (w, h) = (size.0.max(1), size.1.max(1));
+        let max_levels = w.max(h).ilog2() + 1;
+        let levels = levels.clamp(1, max_levels);
         let texture = gl.owning(Owner::Targets, || {
-            gl.texture(TexFormat::Rgba8, size.0.max(1), size.1.max(1), 1, false)
+            gl.texture(TexFormat::Rgba8, w, h, levels, false)
         });
         let framebuffer = gl.framebuffer(Some(&texture), None);
         Target {
@@ -204,6 +299,7 @@ pub(crate) mod points {
     pub const RAMP: u32 = 6;
     pub const BILLBOARDS: u32 = 7;
     pub const OVERLAY: u32 = 8;
+    pub const XR: u32 = 9;
 }
 
 /// Links `module`'s entry points `vs` and `fs`, its textures on units from
@@ -342,6 +438,17 @@ pub struct Renderer {
     frame: Option<Target>,
     /// The frame [`Renderer::render_scaled`] draws into.
     offscreen: Option<Target>,
+    /// Dedicated `1600 × 1200` targets for [`Renderer::render_xr`]'s world-space
+    /// UI plane (`xr_screen` carries a full mip chain for trilinear sampling;
+    /// `xr_offscreen` carries level 0 when a gamma ramp is active; kept separate
+    /// from `frame`/`offscreen` so per-eye stereo world targets never thrash sizes).
+    xr_screen: Option<Target>,
+    xr_offscreen: Option<Target>,
+    /// Cached unattached framebuffer, 2-layer transient depth array, and
+    /// 2-layer ramped intermediate array for `XRProjectionLayer` multiview.
+    xr_multiview_fb: Option<Framebuffer>,
+    xr_depth_array: Option<gl::Texture>,
+    xr_offscreen_array: Option<(gl::Texture, Framebuffer)>,
     /// Textures made ahead of their first use, by source path
     /// ([`Renderer::add_prepared`]).
     prepared: RefCell<HashMap<String, Texture>>,
@@ -372,10 +479,63 @@ pub struct Renderer {
     ramp: ramp::RampPass,
     /// Full-canvas 2D overlay pass (`overlay.wgsl`, `#1327`).
     overlay: overlay::OverlayPass,
+    /// The WebXR theatre quad and 3D controller ray (vr.md).
+    xr: xr::XrPass,
+    /// Cached translucent HUD contents currently stored in `xr_screen`, with
+    /// its precomputed tight [`xr::UvRect`]s (`None` when unset or overwritten
+    /// by `draw_xr_opaque_ui`).
+    xr_hud_cache: Option<XrHudCache>,
+    /// Stereo XR world oversample factor (`[1.0, 2.0]`, default `1.0`).
+    xr_oversample: f32,
+    /// Whether single-pass stereo multiview is enabled when `gl.multiview()` is available.
+    multiview_enabled: bool,
     /// [`Renderer::set_unblended_trees`].
     unblended_trees: bool,
     /// [`Renderer::set_texture_path`].
     texture_path: TexturePath,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct XrHudQuadKey {
+    texture_id: u32,
+    texture_gen: u64,
+    ycbcr: bool,
+    rect: [u32; 4],
+    source: [u32; 4],
+    color: [u8; 4],
+    corners: Option<[[u32; 2]; 4]>,
+    corner_colors: Option<[[u8; 4]; 4]>,
+}
+
+impl XrHudQuadKey {
+    fn from_quad(q: &Quad) -> Self {
+        let rect_bits = |r: Rect| {
+            [
+                r.x.to_bits(),
+                r.y.to_bits(),
+                r.width.to_bits(),
+                r.height.to_bits(),
+            ]
+        };
+        Self {
+            texture_id: q.texture.texture.id(),
+            texture_gen: q.texture.texture.generation(),
+            ycbcr: q.texture.ycbcr,
+            rect: rect_bits(q.rect),
+            source: rect_bits(q.source),
+            color: q.color,
+            corners: q
+                .corners
+                .map(|pts| pts.map(|p| [p[0].to_bits(), p[1].to_bits()])),
+            corner_colors: q.corner_colors,
+        }
+    }
+}
+
+struct XrHudCache {
+    quads: Vec<XrHudQuadKey>,
+    ramp: Option<[u16; 256]>,
+    uv_rects: Vec<xr::UvRect>,
 }
 
 /// The geometry a renderer keeps across worlds ([`Renderer::keep_geometry`]).
@@ -432,6 +592,11 @@ impl Renderer {
             world_framebuffer: None,
             frame: None,
             offscreen: None,
+            xr_screen: None,
+            xr_offscreen: None,
+            xr_multiview_fb: None,
+            xr_depth_array: None,
+            xr_offscreen_array: None,
             prepared: Default::default(),
             kept: Default::default(),
             kept_geometry: Default::default(),
@@ -446,6 +611,10 @@ impl Renderer {
             billboards: billboards::BillboardPrograms::new(g),
             ramp: ramp::RampPass::new(g),
             overlay: overlay::OverlayPass::new(g),
+            xr: xr::XrPass::new(g),
+            xr_hud_cache: None,
+            xr_oversample: 1.0,
+            multiview_enabled: g.multiview().is_some(),
             unblended_trees: false,
             texture_path,
             gl: gl.clone(),
@@ -467,6 +636,39 @@ impl Renderer {
     /// The largest texture side the context takes.
     pub fn max_texture_size(&self) -> u32 {
         self.gl.max_texture_size()
+    }
+
+    /// Sets the stereo XR world oversample factor (`[1.0, 2.0]`; values `< 1.0`
+    /// or non-finite clamp/fall back to `1.0`) for [`Renderer::render_xr`]
+    /// and [`Renderer::render_xr`] (`docs/architecture/vr.md`).
+    pub fn set_xr_oversample(&mut self, scale: f32) {
+        self.xr_oversample = if scale.is_finite() {
+            scale.clamp(1.0, 2.0)
+        } else {
+            1.0
+        };
+    }
+
+    /// Stereo XR world oversample factor (`[1.0, 2.0]`).
+    pub fn xr_oversample(&self) -> f32 {
+        self.xr_oversample
+    }
+
+    /// Whether the WebGL 2 context exposes `OVR_multiview2` or `OCULUS_multiview`.
+    pub fn supports_multiview(&self) -> bool {
+        self.gl.multiview().is_some()
+    }
+
+    /// Active multiview mode when enabled (`None` when unsupported or disabled).
+    pub fn multiview_mode(&self) -> Option<gl::MultiviewMode> {
+        self.multiview_enabled
+            .then(|| self.gl.multiview())
+            .flatten()
+    }
+
+    /// Enables or disables single-pass multiview when supported (for A/B testing).
+    pub fn set_multiview_enabled(&mut self, on: bool) {
+        self.multiview_enabled = on && self.gl.multiview().is_some();
     }
 
     /// A fence after everything drawn so far.
@@ -680,8 +882,95 @@ impl Renderer {
         self.offscreen.clone().expect("offscreen frame")
     }
 
+    fn xr_ui_target_size(&self) -> (u32, u32) {
+        let max = self.gl.max_texture_size();
+        (
+            xr::XR_UI_TARGET_WIDTH.clamp(1, max),
+            xr::XR_UI_TARGET_HEIGHT.clamp(1, max),
+        )
+    }
+
+    fn xr_screen_target(&mut self) -> Target {
+        let size = self.xr_ui_target_size();
+        let levels = size.0.max(size.1).ilog2() + 1;
+        if self
+            .xr_screen
+            .as_ref()
+            .is_none_or(|t| t.size() != size || t.texture.mip_levels() != levels)
+        {
+            self.xr_screen = None;
+            self.xr_hud_cache = None;
+            self.xr_screen = Some(Target::with_levels(&self.gl, size, levels));
+        }
+        self.xr_screen.clone().expect("xr screen")
+    }
+
+    fn xr_offscreen_target(&mut self) -> Target {
+        let size = self.xr_ui_target_size();
+        if self.xr_offscreen.as_ref().is_none_or(|t| t.size() != size) {
+            self.xr_offscreen = None;
+            self.xr_offscreen = Some(self.make_target(size));
+        }
+        self.xr_offscreen.clone().expect("xr offscreen")
+    }
+
+    /// The WebXR UI quad target's `(size, mip_levels)`, once allocated (tests).
+    pub fn xr_ui_target(&self) -> Option<((u32, u32), u32)> {
+        self.xr_screen
+            .as_ref()
+            .map(|t| (t.size(), t.texture.mip_levels()))
+    }
+
+    fn ensure_xr_multiview_fb(&mut self) -> Framebuffer {
+        if self.xr_multiview_fb.is_none() {
+            let fb = self
+                .gl
+                .owning(Owner::Renderer, || self.gl.external_framebuffer());
+            self.xr_multiview_fb = Some(fb);
+        }
+        self.xr_multiview_fb.clone().expect("xr multiview fb")
+    }
+
+    fn xr_depth_array(&mut self, size: (u32, u32)) -> gl::Texture {
+        let size = (size.0.max(1), size.1.max(1));
+        if self
+            .xr_depth_array
+            .as_ref()
+            .is_none_or(|d| d.size() != size)
+        {
+            self.xr_depth_array = None;
+            let tex = self.gl.owning(Owner::Targets, || {
+                self.gl
+                    .texture_array(TexFormat::Depth24, size.0, size.1, 1, 2)
+            });
+            self.xr_depth_array = Some(tex);
+        }
+        self.xr_depth_array.clone().expect("xr depth array")
+    }
+
+    fn xr_offscreen_array(&mut self, size: (u32, u32)) -> (gl::Texture, Framebuffer) {
+        let size = (size.0.max(1), size.1.max(1));
+        if self
+            .xr_offscreen_array
+            .as_ref()
+            .is_none_or(|(t, _)| t.size() != size)
+        {
+            self.xr_offscreen_array = None;
+            let tex = self.gl.owning(Owner::Targets, || {
+                self.gl
+                    .texture_array(TexFormat::Rgba8, size.0, size.1, 1, 2)
+            });
+            let fb = self.gl.framebuffer_multiview(Some(&tex), None);
+            self.xr_offscreen_array = Some((tex, fb));
+        }
+        self.xr_offscreen_array.clone().expect("xr offscreen array")
+    }
+
     /// Copies `frame` into `destination`, flipped (the frame's first row is
-    /// the picture's top; a framebuffer's is its bottom).
+    /// the picture's top; a framebuffer's is its bottom). External
+    /// [`Destination::Framebuffer`] targets draw their final presentation or
+    /// ramp pass directly instead of calling `blitFramebuffer`
+    /// (`docs/architecture/vr.md` §Stereo rendering).
     fn show(&self, frame: &Target, destination: &Destination) {
         let (w, h) = frame.size();
         match *destination {
@@ -691,8 +980,24 @@ impl Renderer {
                     .blit(&frame.framebuffer, w, h, [0, 0, w as i32, h as i32], true);
             }
             Destination::Framebuffer(fb, viewport) => {
-                self.gl.bind_draw_external(fb);
-                self.gl.blit(&frame.framebuffer, w, h, viewport, true);
+                let size = (w, h);
+                let rect = [
+                    0.0,
+                    0.0,
+                    viewport[2].max(0) as f32,
+                    viewport[3].max(0) as f32,
+                ];
+                self.ramp.draw_external(
+                    &self.gl,
+                    &self.empty,
+                    frame,
+                    size,
+                    fb,
+                    viewport,
+                    rect,
+                    None,
+                );
+                stats::submit();
             }
             Destination::Hidden(_) => {}
         }
@@ -701,10 +1006,255 @@ impl Renderer {
     /// Draws `list` into `destination` (cleared to `clear` first, or to
     /// the world's clear colour when it has a world); through the list's
     /// gamma ramp, if any.
+    ///
+    /// A [`Destination::Framebuffer`] goes through
+    /// [`Renderer::render_scaled_with_overlay`]: stereo eyes are drawn into
+    /// their viewports without `blitFramebuffer`.
     pub fn render(&mut self, destination: &Destination, list: &DrawList, clear: Color) {
+        if let Destination::Framebuffer(..) = destination {
+            self.render_scaled_with_overlay(destination, list, clear, destination.size(), None);
+            return;
+        }
         let frame = self.frame_target(destination.size());
         self.draw_ramped(&frame, list, clear);
         self.show(&frame, destination);
+    }
+
+    /// Renders one WebXR frame into `target` (`docs/architecture/vr.md`
+    /// §Stereo rendering):
+    ///
+    /// - When `list.world` is `Some` with stereo eyes, draws the 3D world into
+    ///   both eyes ([`Renderer::render_stereo_world`]) and, when
+    ///   `!list.quads.is_empty()` or `ray.is_some()`, composites the
+    ///   mipmapped `1600 × 1200` UI target (cleared to transparent
+    ///   `[0, 0, 0, 0]`, trilinearly filtered, and blended with premultiplied
+    ///   alpha) onto `quad` (plus `ray` when present) in both eyes.
+    /// - Otherwise clears the layer to solid black and draws `list`
+    ///   (`1600 × 1200` mipmapped, cleared to `clear`) onto `quad` (plus `ray`
+    ///   when present) in both eyes; a flat world in an
+    ///   [`XrTarget::Framebuffer`] is drawn across the whole layer first.
+    ///
+    /// The multiview programs are linked on the first frame with multiview.
+    pub fn render_xr(
+        &mut self,
+        target: XrTarget<'_>,
+        list: &DrawList,
+        clear: Color,
+        quad: &xr::TheatreQuad,
+        views: &[xr::XrEyeView],
+        ray: Option<xr::ControllerRay>,
+    ) {
+        let layer = Layer::from(target);
+        if let Layer::Array(_, size) = layer
+            && (size.0 == 0 || size.1 == 0 || self.multiview_mode().is_none())
+        {
+            return;
+        }
+        if self.multiview_mode().is_some() {
+            self.link_multiview();
+        }
+        let overlay = |screen| XrOverlay {
+            screen,
+            quad,
+            views,
+            ray,
+        };
+        match (&list.world, layer) {
+            (Some(frame), _) if frame.stereo.is_some() => {
+                let eyes = frame.stereo.expect("stereo");
+                let hud = (!list.quads.is_empty())
+                    .then(|| self.draw_xr_translucent_ui(&list.quads, list.ramp.as_ref()))
+                    .flatten();
+                let screen = hud
+                    .as_ref()
+                    .map(|(t, rects)| xr::XrScreen::Translucent(&t.texture.texture, rects));
+                let overlay = (hud.is_some() || ray.is_some()).then(|| overlay(screen));
+                self.render_stereo_world(layer, frame, &eyes, list.ramp.as_ref(), overlay);
+            }
+            (Some(frame), Layer::Framebuffer(framebuffer, viewport)) => {
+                self.render(
+                    &Destination::Framebuffer(framebuffer, viewport),
+                    &DrawList {
+                        world: Some(frame.clone()),
+                        ramp: list.ramp,
+                        ..Default::default()
+                    },
+                    clear,
+                );
+                let hud = (!list.quads.is_empty())
+                    .then(|| self.draw_xr_translucent_ui(&list.quads, list.ramp.as_ref()))
+                    .flatten();
+                if hud.is_some() || ray.is_some() {
+                    let screen = hud
+                        .as_ref()
+                        .map(|(t, rects)| xr::XrScreen::Translucent(&t.texture.texture, rects));
+                    self.bind_layer_pass(layer);
+                    self.draw_xr_overlay(layer, &overlay(screen));
+                }
+            }
+            _ => {
+                let screen = (!list.quads.is_empty()).then(|| self.draw_xr_opaque_ui(list, clear));
+                stats::pass();
+                self.bind_layer(layer, None);
+                let (w, h) = layer.size();
+                self.gl.viewport(0, 0, w.max(1) as i32, h.max(1) as i32);
+                self.gl.depth_range(0.0, 1.0);
+                self.gl.clear(Some(Color::BLACK.rgba()), None);
+                if screen.is_some() || ray.is_some() {
+                    let screen = screen
+                        .as_ref()
+                        .map(|t| xr::XrScreen::Opaque(&t.texture.texture));
+                    self.draw_xr_overlay(layer, &overlay(screen));
+                }
+                if let Layer::Array(..) = layer {
+                    stats::submit();
+                }
+            }
+        }
+    }
+
+    /// Links every pass's multiview programs, once: flat play never pays
+    /// for them.
+    fn link_multiview(&mut self) {
+        let gl = self.gl.clone();
+        gl.owning(Owner::Renderer, || {
+            if let Some(p) = &mut self.world_programs {
+                p.link_multiview(&gl);
+            }
+            self.particles.link_multiview(&gl);
+            self.post.link_multiview(&gl);
+            self.details.link_multiview(&gl);
+            self.billboards.link_multiview(&gl);
+            self.ramp.link_multiview(&gl);
+            self.xr.link_multiview(&gl);
+        });
+    }
+
+    /// Binds `layer` for drawing (its depth `depth_array` when an array).
+    fn bind_layer(&mut self, layer: Layer<'_>, depth_array: Option<&gl::Texture>) {
+        match layer {
+            Layer::Framebuffer(framebuffer, _) => self.gl.bind_draw_external(framebuffer),
+            Layer::Array(texture, _) => {
+                let fb = self.ensure_xr_multiview_fb();
+                self.gl.bind_external_multiview(&fb, texture, depth_array);
+            }
+        }
+    }
+
+    /// Opens the `xr` pass drawing the overlay into a framebuffer layer
+    /// after its eyes were drawn; an array layer stays bound.
+    fn bind_layer_pass(&mut self, layer: Layer<'_>) {
+        if let Layer::Framebuffer(framebuffer, _) = layer {
+            stats::pass();
+            self.gl.bind_draw_external(framebuffer);
+            self.gl.depth_range(0.0, 1.0);
+        }
+    }
+
+    /// Draws `overlay` into the bound `layer`: each eye's viewport of a
+    /// framebuffer, or both layers of an array at once.
+    fn draw_xr_overlay(&mut self, layer: Layer<'_>, overlay: &XrOverlay<'_>) {
+        match layer {
+            Layer::Framebuffer(..) => self.xr.draw(
+                &self.gl,
+                overlay.screen,
+                overlay.quad,
+                overlay.views,
+                overlay.ray,
+            ),
+            Layer::Array(..) => {
+                if let [left, right, ..] = overlay.views {
+                    self.xr.draw_multiview(
+                        &self.gl,
+                        overlay.screen,
+                        overlay.quad,
+                        &[*left, *right],
+                        overlay.ray,
+                    );
+                }
+            }
+        }
+    }
+
+    fn draw_xr_translucent_ui(
+        &mut self,
+        quads: &[Quad],
+        ramp: Option<&[u16; 256]>,
+    ) -> Option<(Target, Vec<xr::UvRect>)> {
+        let screen = self.xr_screen_target();
+        if let Some(cached) = &self.xr_hud_cache
+            && cached.ramp.as_ref() == ramp
+            && cached.quads.len() == quads.len()
+            && cached
+                .quads
+                .iter()
+                .zip(quads)
+                .all(|(k, q)| *k == XrHudQuadKey::from_quad(q))
+        {
+            return (!cached.uv_rects.is_empty()).then(|| (screen, cached.uv_rects.clone()));
+        }
+        let uv_rects = xr::hud_uv_rects(quads);
+        if uv_rects.is_empty() {
+            return None;
+        }
+        match ramp {
+            None => self.draw_quads_only(&screen, quads, Color::TRANSPARENT),
+            Some(table) => {
+                let raw = self.xr_offscreen_target();
+                self.draw_quads_only(&raw, quads, Color::TRANSPARENT);
+                let (w, h) = screen.size();
+                let rect = [0.0, 0.0, w as f32, h as f32];
+                self.ramp
+                    .draw_premultiplied(&self.gl, &self.empty, &raw, &screen, rect, table);
+                stats::submit();
+            }
+        }
+        self.gl.generate_mipmap(&screen.texture.texture);
+        self.xr_hud_cache = Some(XrHudCache {
+            quads: quads.iter().map(XrHudQuadKey::from_quad).collect(),
+            ramp: ramp.copied(),
+            uv_rects: uv_rects.clone(),
+        });
+        Some((screen, uv_rects))
+    }
+
+    fn draw_xr_opaque_ui(&mut self, list: &DrawList, clear: Color) -> Target {
+        self.xr_hud_cache = None;
+        let screen = self.xr_screen_target();
+        // Force `supersample = 1` on `1600 × 1200` XR menu surfaces so
+        // `present_menu` draws 1:1 without hitting `$user$rendertarget`'s `2048`
+        // width cap (`2048 × 1696 != 1600 × 1200`) and setting `blur = 1.0`.
+        let lens = list.lens.map(|mut l| {
+            l.presentation.supersample = 1;
+            l
+        });
+        match &list.ramp {
+            None => self.draw_with_lens(&screen, list, lens, clear),
+            Some(table) => {
+                let raw = self.xr_offscreen_target();
+                self.draw_with_lens(&raw, list, lens, clear);
+                let (w, h) = screen.size();
+                let rect = [0.0, 0.0, w as f32, h as f32];
+                self.ramp
+                    .draw(&self.gl, &self.empty, &raw, &screen, rect, table);
+                stats::submit();
+            }
+        }
+        self.gl.generate_mipmap(&screen.texture.texture);
+        screen
+    }
+
+    fn draw_quads_only(&mut self, target: &Target, quads: &[Quad], clear: Color) {
+        let batches = self.upload_quad_vertices(quads);
+        Self::begin_pass(
+            &self.gl,
+            &target.framebuffer,
+            target.size(),
+            Some(clear.rgba()),
+            None,
+        );
+        self.draw_quads(quads, &batches);
+        stats::submit();
     }
 
     /// [`Renderer::render`] into `target`.
@@ -745,14 +1295,24 @@ impl Renderer {
     /// Draws `list` into `target` as [`Renderer::render`], without the
     /// ramp.
     fn draw(&mut self, target: &Target, list: &DrawList, clear: Color) {
+        self.draw_with_lens(target, list, list.lens, clear);
+    }
+
+    fn draw_with_lens(
+        &mut self,
+        target: &Target,
+        list: &DrawList,
+        lens: Option<MenuLens>,
+        clear: Color,
+    ) {
         let mut batches = self.upload_vertices(list);
-        let drawn = match (&list.world, list.lens) {
+        let drawn = match (&list.world, lens) {
             (Some(frame), _) => self.present_frame(target, frame, &list.quads, &batches),
             (None, Some(lens)) => self.present_menu(target, lens, &list.quads, &batches, clear),
             (None, None) => false,
         };
         if !drawn {
-            if let Some(lens) = list.lens.filter(|_| list.world.is_none()) {
+            if let Some(lens) = lens.filter(|_| list.world.is_none()) {
                 // No target: the lens's map is not a picture.
                 let n = list.quads.len();
                 batches = [0..lens.drawn, lens.drawn + 1..n]
@@ -845,6 +1405,49 @@ impl Renderer {
         size: (u32, u32),
         overlay: Option<&CanvasOverlay>,
     ) {
+        if let Destination::Framebuffer(fb, viewport) = *destination {
+            if let Some(frame) = &list.world
+                && let Some(eyes) = frame.stereo
+            {
+                self.render_stereo_world(
+                    Layer::Framebuffer(fb, viewport),
+                    frame,
+                    &eyes,
+                    list.ramp.as_ref(),
+                    None,
+                );
+                return;
+            }
+            if viewport[2] <= 0 || viewport[3] <= 0 {
+                return;
+            }
+            let dst_size = destination.size();
+            let size = if size.0 == 0 || size.1 == 0 {
+                dst_size
+            } else {
+                size
+            };
+            let frame = self.offscreen_frame(size);
+            self.draw(&frame, list, clear);
+            let rect = if size == dst_size {
+                [0.0, 0.0, size.0 as f32, size.1 as f32]
+            } else {
+                volya_engine_formats::ui::Resolution::new(size.0, size.1)
+                    .letterbox((dst_size.0 as f32, dst_size.1 as f32))
+            };
+            self.ramp.draw_external(
+                &self.gl,
+                &self.empty,
+                &frame,
+                size,
+                fb,
+                viewport,
+                rect,
+                list.ramp.as_ref(),
+            );
+            stats::submit();
+            return;
+        }
         let frame = self.frame_target(destination.size());
         let lift = if matches!(destination, Destination::Canvas(_)) {
             overlay.map_or(0.0, |o| o.console_lift_px)
@@ -1046,8 +1649,10 @@ impl Renderer {
         let mut drawn = false;
         let distorted = match self.post.targets.clone().filter(|_| through) {
             Some(t) => {
-                let distortion = tracing::info_span!("render.world")
-                    .in_scope(|| self.encode_frame(&t.scene, t.size, frame, Some(&t.distortion)));
+                let cam = frame.camera_view();
+                let distortion = tracing::info_span!("render.world").in_scope(|| {
+                    self.encode_frame(&t.scene, t.size, frame, &cam, Some(&t.distortion))
+                });
                 let gl = self.gl.clone();
                 let (ui, movie) = (&self.ui, &self.movie);
                 let samplers = [&self.sampler, &self.movie_sampler];
@@ -1062,13 +1667,529 @@ impl Renderer {
             }
             None => {
                 let framebuffer = self.world_framebuffer(screen);
+                let cam = frame.camera_view();
                 tracing::info_span!("render.world")
-                    .in_scope(|| self.encode_frame(&framebuffer, size, frame, None))
+                    .in_scope(|| self.encode_frame(&framebuffer, size, frame, &cam, None))
                     .pass
             }
         };
         self.post.distorted = distorted;
         drawn
+    }
+
+    /// Draws both stereo `eyes` of `frame` into `layer`, then `overlay`
+    /// (`docs/architecture/vr.md` §Stereo rendering, #1322, #1323). One
+    /// decision picks the path: both eyes are drawn straight into the layer
+    /// when `xr_oversample == 1.0`, `ramp.is_none()`,
+    /// `!post.effects.active()` and no distortion sprite reaches either eye;
+    /// otherwise through the presentation's offscreen targets
+    /// (`xr_oversample` in `[1.0, 2.0]`), presented y-flipped into the layer
+    /// without `blitFramebuffer`.
+    ///
+    /// - Direct: a framebuffer layer is cleared once and each eye drawn into
+    ///   its scissored viewport; an array layer gets both eyes in one
+    ///   multiview pass with a transient depth array. Projections negate `y`
+    ///   with [`gl::FrontFace`] unflipped, and transient depth is discarded
+    ///   (`gl.invalidate_depth()`).
+    /// - Otherwise, with multiview (an array layer, or a framebuffer layer
+    ///   whose eyes match in size), both eyes are drawn in one multiview pass
+    ///   into 2-layer targets and each layer presented; without it, each eye
+    ///   in turn through one shared target.
+    fn render_stereo_world(
+        &mut self,
+        layer: Layer<'_>,
+        frame: &WorldFrame,
+        eyes: &[xr::EyeView; 2],
+        ramp: Option<&[u16; 256]>,
+        overlay: Option<XrOverlay<'_>>,
+    ) {
+        if self.multiview_mode().is_some() {
+            self.link_multiview();
+        }
+        let drawn = self.draw_stereo_world(layer, frame, eyes, ramp);
+        match layer {
+            Layer::Framebuffer(..) => {
+                if let Some(overlay) = &overlay {
+                    self.bind_layer_pass(layer);
+                    self.draw_xr_overlay(layer, overlay);
+                }
+            }
+            Layer::Array(..) => {
+                if drawn == StereoDrawn::Nothing {
+                    return;
+                }
+                if let Some(overlay) = &overlay {
+                    self.draw_xr_overlay(layer, overlay);
+                }
+                if drawn == StereoDrawn::KeepingDepth {
+                    self.gl.invalidate_depth();
+                }
+                stats::submit();
+            }
+        }
+    }
+
+    /// The world part of [`Renderer::render_stereo_world`].
+    fn draw_stereo_world(
+        &mut self,
+        layer: Layer<'_>,
+        frame: &WorldFrame,
+        eyes: &[xr::EyeView; 2],
+        ramp: Option<&[u16; 256]>,
+    ) -> StereoDrawn {
+        let sizes = match layer {
+            Layer::Framebuffer(..) => eyes.map(|e| e.viewport_size()),
+            Layer::Array(_, size) => [size; 2],
+        };
+        if sizes[0].0.max(sizes[1].0) == 0 || sizes[0].1.max(sizes[1].1) == 0 {
+            return StereoDrawn::Nothing;
+        }
+        let p = frame.presentation;
+        self.post.sync_resets(p.resets);
+        if let Some(e) = frame.effects {
+            self.post.effects = e;
+        }
+        let scale = self.xr_oversample.clamp(1.0, 2.0);
+        let max = self.gl.max_texture_size();
+        let scaled = |(w, h): (u32, u32)| (scaled_dim(w, scale, max), scaled_dim(h, scale, max));
+        let targets = sizes.map(scaled);
+        // The one decision: whether the eyes go straight into the layer.
+        let direct = (scale - 1.0).abs() <= f32::EPSILON
+            && ramp.is_none()
+            && !self.post.effects.active()
+            && !particles::distortion_visible_in_eyes(&frame.particles, eyes, targets);
+
+        if direct {
+            self.post.used = false;
+            self.post.distorted = false;
+            let prepared_world = self.prepare_world_frame(frame);
+            return match layer {
+                Layer::Framebuffer(framebuffer, viewport) => {
+                    self.draw_direct_eyes(framebuffer, viewport, frame, &prepared_world, eyes);
+                    StereoDrawn::Layer
+                }
+                Layer::Array(_, size) => {
+                    let depth_array = self.xr_depth_array(size);
+                    stats::pass();
+                    self.bind_layer(layer, Some(&depth_array));
+                    self.gl.set_y_flipped(false);
+                    tracing::info_span!("render.world").in_scope(|| {
+                        self.encode_direct(
+                            world::WorldTarget::ExternalMultiview { size },
+                            size,
+                            frame,
+                            &prepared_world,
+                            [&eyes[0], &eyes[1]],
+                        );
+                    });
+                    self.gl.set_y_flipped(true);
+                    StereoDrawn::KeepingDepth
+                }
+            };
+        }
+
+        let target_size = (
+            targets[0].0.max(targets[1].0),
+            targets[0].1.max(targets[1].1),
+        );
+        let multiview = match layer {
+            Layer::Array(..) => true,
+            Layer::Framebuffer(..) => {
+                self.multiview_mode().is_some()
+                    && sizes[0] == sizes[1]
+                    && sizes[0].0 > 0
+                    && sizes[0].1 > 0
+            }
+        };
+        if multiview {
+            self.draw_stereo_multiview_post(layer, frame, eyes, ramp, target_size, sizes[0])
+        } else if let Layer::Framebuffer(framebuffer, viewport) = layer {
+            self.draw_stereo_eyes_post(framebuffer, viewport, frame, eyes, ramp);
+            StereoDrawn::Layer
+        } else {
+            unreachable!("an array layer is drawn through multiview")
+        }
+    }
+
+    /// Both eyes straight into `framebuffer`: the layer at `layer_viewport`
+    /// cleared once, each eye into its scissored viewport.
+    fn draw_direct_eyes(
+        &mut self,
+        framebuffer: &WebGlFramebuffer,
+        layer_viewport: [i32; 4],
+        frame: &WorldFrame,
+        prepared_world: &world::PreparedWorldFrame,
+        eyes: &[xr::EyeView; 2],
+    ) {
+        let [lx, ly, lw, lh] = layer_viewport;
+        let [r, g, b] = frame.clear;
+        let black_clear = r == 0.0 && g == 0.0 && b == 0.0;
+        let has_layer = lw > 0 && lh > 0;
+        let tiled = eyes_tile_layer(layer_viewport, eyes);
+        stats::pass();
+        self.gl.bind_draw_external(framebuffer);
+        self.gl.depth_range(0.0, 1.0);
+        let per_eye_color = if has_layer {
+            self.gl
+                .set_scissor((lx != 0 || ly != 0).then_some(layer_viewport));
+            self.gl.viewport(lx, ly, lw, lh);
+            let layer_color = if tiled || black_clear {
+                [r, g, b, 1.0]
+            } else {
+                Color::BLACK.rgba()
+            };
+            self.gl.clear(Some(layer_color), Some(1.0));
+            (!tiled && !black_clear).then_some([r, g, b, 1.0])
+        } else {
+            Some([r, g, b, 1.0])
+        };
+        let overlap = eyes_overlap(eyes);
+        self.gl.set_y_flipped(false);
+        let mut drew_eye = false;
+        for eye_view in eyes {
+            let [_, _, vw, vh] = eye_view.viewport;
+            if vw <= 0 || vh <= 0 {
+                continue;
+            }
+            let clear_depth = (!has_layer || (drew_eye && overlap)).then_some(1.0);
+            tracing::info_span!("render.world").in_scope(|| {
+                self.encode_direct(
+                    world::WorldTarget::External {
+                        viewport: eye_view.viewport,
+                        clear_color: per_eye_color,
+                        clear_depth,
+                    },
+                    eye_view.viewport_size(),
+                    frame,
+                    prepared_world,
+                    [eye_view],
+                );
+            });
+            drew_eye = true;
+        }
+        self.gl.set_scissor(None);
+        self.gl.set_y_flipped(true);
+        self.gl.invalidate_depth();
+        stats::submit();
+    }
+
+    /// Clears what of `framebuffer`'s `layer_viewport` the eyes don't tile
+    /// to black, before the eyes are presented into it.
+    fn clear_layer_gaps(
+        &mut self,
+        framebuffer: &WebGlFramebuffer,
+        layer_viewport: [i32; 4],
+        eyes: &[xr::EyeView; 2],
+    ) {
+        let [lx, ly, lw, lh] = layer_viewport;
+        if eyes_tile_layer(layer_viewport, eyes) || lw <= 0 || lh <= 0 {
+            return;
+        }
+        stats::pass();
+        self.gl.bind_draw_external(framebuffer);
+        self.gl
+            .set_scissor((lx != 0 || ly != 0).then_some(layer_viewport));
+        self.gl.viewport(lx, ly, lw, lh);
+        self.gl.depth_range(0.0, 1.0);
+        self.gl.clear(Some(Color::BLACK.rgba()), None);
+        self.gl.set_scissor(None);
+    }
+
+    /// Both eyes in one multiview pass into the presentation's 2-layer
+    /// targets (`target_size`, LOD at `lod_size`), each layer then presented
+    /// into `layer`.
+    fn draw_stereo_multiview_post(
+        &mut self,
+        layer: Layer<'_>,
+        frame: &WorldFrame,
+        eyes: &[xr::EyeView; 2],
+        ramp: Option<&[u16; 256]>,
+        target_size: (u32, u32),
+        lod_size: (u32, u32),
+    ) -> StereoDrawn {
+        let p = frame.presentation;
+        self.post.prepare_multiview(&self.gl, target_size, p.resets);
+        self.post.used = true;
+        let Some(t) = self.post.targets.clone() else {
+            return StereoDrawn::Nothing;
+        };
+        let prepared_world = self.prepare_world_frame(frame);
+        let cams = eyes.each_ref().map(world::CameraView::from_eye);
+        let distortion = tracing::info_span!("render.world").in_scope(|| {
+            self.encode_offscreen(
+                &t.scene,
+                target_size,
+                lod_size,
+                frame,
+                &prepared_world,
+                &cams,
+                Some(&t.distortion),
+            )
+        });
+        let gl = self.gl.clone();
+        match layer {
+            Layer::Array(_, eye_size) => {
+                tracing::info_span!("render.post").in_scope(|| match ramp {
+                    Some(table) => {
+                        let (off_tex, off_fb) = self.xr_offscreen_array(target_size);
+                        self.post.draw_multiview_offscreen(
+                            &gl,
+                            &self.empty,
+                            &off_fb,
+                            target_size,
+                            &p,
+                            distortion,
+                        );
+                        stats::pass();
+                        self.bind_layer(layer, None);
+                        self.ramp.draw_multiview_array(
+                            &gl,
+                            &self.empty,
+                            &off_tex,
+                            target_size,
+                            eye_size,
+                            Some(table),
+                        );
+                    }
+                    None => {
+                        stats::pass();
+                        self.bind_layer(layer, None);
+                        self.post.draw_multiview_external(
+                            &gl,
+                            &self.empty,
+                            eye_size,
+                            target_size,
+                            &p,
+                            distortion,
+                        );
+                    }
+                });
+                self.post.distorted = distortion.pass;
+            }
+            Layer::Framebuffer(framebuffer, viewport) => {
+                self.clear_layer_gaps(framebuffer, viewport, eyes);
+                let ramp_target = ramp.map(|_| self.offscreen_frame(t.size));
+                let mut advance_noise = true;
+                for (layer_idx, eye_view) in eyes.iter().enumerate() {
+                    let [_, _, vw, vh] = eye_view.viewport;
+                    tracing::info_span!("render.post").in_scope(|| match (ramp, &ramp_target) {
+                        (Some(table), Some(offscreen)) => {
+                            self.post.draw_eye_offscreen_layer(
+                                &gl,
+                                &self.empty,
+                                offscreen,
+                                target_size,
+                                layer_idx as u32,
+                                &p,
+                                distortion,
+                                advance_noise,
+                            );
+                            let rect = [0.0, 0.0, vw as f32, vh as f32];
+                            self.ramp.draw_external(
+                                &gl,
+                                &self.empty,
+                                offscreen,
+                                target_size,
+                                framebuffer,
+                                eye_view.viewport,
+                                rect,
+                                Some(table),
+                            );
+                        }
+                        _ => {
+                            self.post.draw_external_layer(
+                                &gl,
+                                &self.empty,
+                                framebuffer,
+                                eye_view.viewport,
+                                target_size,
+                                layer_idx as u32,
+                                &p,
+                                distortion,
+                                advance_noise,
+                            );
+                        }
+                    });
+                    advance_noise = false;
+                }
+                self.post.distorted = distortion.pass;
+                stats::submit();
+            }
+        }
+        StereoDrawn::Layer
+    }
+
+    /// Each eye in turn into `framebuffer` through one shared offscreen
+    /// target.
+    fn draw_stereo_eyes_post(
+        &mut self,
+        framebuffer: &WebGlFramebuffer,
+        layer_viewport: [i32; 4],
+        frame: &WorldFrame,
+        eyes: &[xr::EyeView; 2],
+        ramp: Option<&[u16; 256]>,
+    ) {
+        let scale = self.xr_oversample.clamp(1.0, 2.0);
+        let max = self.gl.max_texture_size();
+        let [(w0, h0), (w1, h1)] = eyes.map(|e| e.viewport_size());
+        let target_size = (
+            scaled_dim(w0.max(w1), scale, max),
+            scaled_dim(h0.max(h1), scale, max),
+        );
+        let p = frame.presentation;
+        self.post.prepare_eye(&self.gl, target_size, p.resets);
+        self.post.used = true;
+        let Some(t) = self.post.targets.clone() else {
+            return;
+        };
+        let prepared_world = self.prepare_world_frame(frame);
+        self.clear_layer_gaps(framebuffer, layer_viewport, eyes);
+        let ramp_target = ramp.map(|_| self.offscreen_frame(t.size));
+        let mut any_distorted = false;
+        let mut advance_noise = true;
+        for eye_view in eyes {
+            let [_, _, vw, vh] = eye_view.viewport;
+            if vw <= 0 || vh <= 0 {
+                continue;
+            }
+            let vp_size = eye_view.viewport_size();
+            let eye_size = (
+                scaled_dim(vp_size.0, scale, max),
+                scaled_dim(vp_size.1, scale, max),
+            );
+            let cam = world::CameraView::from_eye(eye_view);
+            let distortion = tracing::info_span!("render.world").in_scope(|| {
+                self.encode_offscreen(
+                    &t.scene,
+                    eye_size,
+                    vp_size,
+                    frame,
+                    &prepared_world,
+                    &[cam],
+                    Some(&t.distortion),
+                )
+            });
+            any_distorted |= distortion.pass;
+
+            let gl = self.gl.clone();
+            tracing::info_span!("render.post").in_scope(|| match (ramp, &ramp_target) {
+                (Some(table), Some(offscreen)) => {
+                    self.post.draw_eye_offscreen(
+                        &gl,
+                        &self.empty,
+                        offscreen,
+                        eye_size,
+                        &p,
+                        distortion,
+                        advance_noise,
+                    );
+                    let rect = [0.0, 0.0, vw as f32, vh as f32];
+                    self.ramp.draw_external(
+                        &gl,
+                        &self.empty,
+                        offscreen,
+                        eye_size,
+                        framebuffer,
+                        eye_view.viewport,
+                        rect,
+                        Some(table),
+                    );
+                }
+                _ => {
+                    self.post.draw_external(
+                        &gl,
+                        &self.empty,
+                        framebuffer,
+                        eye_view.viewport,
+                        eye_size,
+                        &p,
+                        distortion,
+                        advance_noise,
+                    );
+                }
+            });
+            advance_noise = false;
+        }
+        self.post.distorted = any_distorted;
+        stats::submit();
+    }
+
+    /// Prepares `frame`'s particles for `cams` (one view, or both eyes at
+    /// once) with `projections`; `None` without particles.
+    fn prepare_particles(
+        &mut self,
+        frame: &WorldFrame,
+        cams: &[world::CameraView],
+        projections: &[world::Mat4],
+    ) -> Option<particles::PreparedFrame> {
+        if frame.particles.is_empty() {
+            return None;
+        }
+        let l = &frame.light;
+        let fog = (l.fog_color, l.fog_near, l.fog_far);
+        let mip_bias = frame.filtering.mip_bias;
+        match (cams, projections) {
+            ([cam], [projection]) => self.particles.prepare(
+                &self.gl,
+                &frame.particles,
+                &cam.view,
+                projection,
+                fog,
+                mip_bias,
+            ),
+            ([c0, c1], [p0, p1]) => self.particles.prepare_multiview(
+                &self.gl,
+                &frame.particles,
+                [&c0.view, &c1.view],
+                [p0, p1],
+                fog,
+                mip_bias,
+            ),
+            _ => unreachable!("one or two views"),
+        }
+    }
+
+    /// The world of `frame` for `eyes` (one, or both at once through
+    /// multiview) straight into the bound external `target` of `size` per
+    /// view, projections y-negated for its bottom-up rows.
+    fn encode_direct<const N: usize>(
+        &mut self,
+        target: world::WorldTarget<'_>,
+        size: (u32, u32),
+        frame: &WorldFrame,
+        prepared_world: &world::PreparedWorldFrame,
+        eyes: [&xr::EyeView; N],
+    ) {
+        let cams = eyes.map(world::CameraView::from_eye);
+        let projections = cams
+            .each_ref()
+            .map(|c| world::d3d9_pixel_centres_flipped_y(&c.projection, size));
+        let prepared = self.prepare_particles(frame, &cams, &projections);
+        self.encode_world(
+            target,
+            size,
+            frame,
+            prepared_world,
+            &cams,
+            &projections,
+            prepared.as_ref(),
+        );
+    }
+
+    /// Runs the eye-independent setup of `frame` once before encoding one
+    /// or more camera views (`encode_frame` and `render_stereo_world`):
+    /// sampler anisotropy, projected object shadow cells + receiver record
+    /// placement, and the camera pass's `kept` draw bitvec.
+    fn prepare_world_frame(&mut self, frame: &WorldFrame) -> world::PreparedWorldFrame {
+        // The maximum anisotropy in force (texture-quality-filtering.md
+        // 5); the samplers are cached by description.
+        let anisotropy = frame.filtering.anisotropy.clamp(1, 16);
+        if let Some(p) = &mut self.world_programs {
+            p.set_anisotropy(&self.gl, anisotropy);
+        }
+        self.details.set_anisotropy(&self.gl, anisotropy);
+        self.particles.set_anisotropy(&self.gl, anisotropy);
+        self.prepare_world(frame)
     }
 
     /// The world pass of `frame` with its particle effects into
@@ -1083,29 +2204,39 @@ impl Renderer {
         framebuffer: &Framebuffer,
         size: (u32, u32),
         frame: &WorldFrame,
+        cam: &world::CameraView,
         distort: Option<&Framebuffer>,
     ) -> Distortion {
-        // The maximum anisotropy in force (texture-quality-filtering.md
-        // 5); the samplers are cached by description.
-        let anisotropy = frame.filtering.anisotropy.clamp(1, 16);
-        if let Some(p) = &mut self.world_programs {
-            p.set_anisotropy(&self.gl, anisotropy);
-        }
-        self.details.set_anisotropy(&self.gl, anisotropy);
-        self.particles.set_anisotropy(&self.gl, anisotropy);
-        let prepared = if frame.particles.is_empty() {
-            None
-        } else {
-            let l = &frame.light;
-            self.particles.prepare(
-                &self.gl,
-                &frame.particles,
-                &frame.view,
-                &world::d3d9_pixel_centres(&frame.projection, size),
-                (l.fog_color, l.fog_near, l.fog_far),
-                frame.filtering.mip_bias,
-            )
-        };
+        let prepared_world = self.prepare_world_frame(frame);
+        self.encode_offscreen(
+            framebuffer,
+            size,
+            size,
+            frame,
+            &prepared_world,
+            std::array::from_ref(cam),
+            distort,
+        )
+    }
+
+    /// [`Renderer::encode_frame`] for `cams` (one view, or both eyes into
+    /// 2-layer targets through multiview) with the world prepared, LOD at
+    /// `lod_size`.
+    #[allow(clippy::too_many_arguments)]
+    fn encode_offscreen<const N: usize>(
+        &mut self,
+        framebuffer: &Framebuffer,
+        size: (u32, u32),
+        lod_size: (u32, u32),
+        frame: &WorldFrame,
+        prepared_world: &world::PreparedWorldFrame,
+        cams: &[world::CameraView; N],
+        distort: Option<&Framebuffer>,
+    ) -> Distortion {
+        let projections = cams
+            .each_ref()
+            .map(|c| world::d3d9_pixel_centres(&c.projection, size));
+        let prepared = self.prepare_particles(frame, cams, &projections);
         let distorted = prepared
             .as_ref()
             .is_some_and(|p| p.has(particles::ParticleQueue::Distortion));
@@ -1114,13 +2245,26 @@ impl Renderer {
         // the clear value instead and the pass is not drawn (#433).
         let drawn = prepared.as_ref().is_some_and(|p| p.distortion_shown);
         let shown = distort.filter(|_| distorted && drawn);
-        self.encode_world(framebuffer, size, frame, prepared.as_ref(), shown.is_some());
+        self.encode_world(
+            world::WorldTarget::Offscreen {
+                framebuffer,
+                size,
+                keep_depth: shown.is_some(),
+            },
+            lod_size,
+            frame,
+            prepared_world,
+            cams,
+            &projections,
+            prepared.as_ref(),
+        );
         if let (Some(prepared), Some(distort)) = (&prepared, shown) {
             // TODO(#329): particle-drawing.md 6.2 does not state the view
             // and projection of the distortion pass; the scene's
             // (believed).
             stats::set_part(stats::Part::Particles);
-            self.particles.distort(&self.gl, prepared, distort, size);
+            self.particles
+                .distort(&self.gl, prepared, distort, size, N == 2);
             stats::set_part(stats::Part::Screen);
         }
         Distortion {
@@ -1146,11 +2290,15 @@ impl Renderer {
     /// quads sharing a texture, as (index of a quad with that texture, vertex
     /// range).
     fn upload_vertices(&mut self, list: &DrawList) -> Vec<(usize, Range<u32>)> {
-        let (data, batches) = quad_vertices(&list.quads, Texture::same);
+        self.upload_quad_vertices(&list.quads)
+    }
+
+    fn upload_quad_vertices(&mut self, quads: &[Quad]) -> Vec<(usize, Range<u32>)> {
+        let (data, batches) = quad_vertices(quads, Texture::same);
         if data.len() as u64 > self.vertices.buffer.size() {
-            let quads =
+            let count =
                 (data.len() as u64 / (VERTEX_BYTES * VERTICES_PER_QUAD as u64)).next_power_of_two();
-            self.vertices = UiVertices::new(&self.gl, quads);
+            self.vertices = UiVertices::new(&self.gl, count);
         }
         self.gl.write_buffer(&self.vertices.buffer, 0, &data);
         batches
@@ -1249,5 +2397,116 @@ fn draw_quads(
         gl.bind_texture(units::OTHER, &texture.texture, s);
         stats::draw();
         gl.draw_arrays(C::TRIANGLES, range.start, range.len() as u32, 1);
+    }
+}
+
+/// Whether `eyes`' positive-area viewports completely cover `layer` without
+/// extending past it, so every pixel of `layer` belongs to an eye viewport.
+fn eyes_tile_layer(layer: [i32; 4], eyes: &[xr::EyeView; 2]) -> bool {
+    viewports_tile_layer(layer, [eyes[0].viewport, eyes[1].viewport])
+}
+
+fn viewports_tile_layer(layer: [i32; 4], viewports: [[i32; 4]; 2]) -> bool {
+    let [lx, ly, lw, lh] = layer;
+    if lw <= 0 || lh <= 0 {
+        return false;
+    }
+    let (lx0, ly0, lx1, ly1) = (
+        i64::from(lx),
+        i64::from(ly),
+        i64::from(lx) + i64::from(lw),
+        i64::from(ly) + i64::from(lh),
+    );
+    let rect = |[x, y, w, h]: [i32; 4]| {
+        (w > 0 && h > 0).then(|| {
+            let (x0, y0) = (i64::from(x), i64::from(y));
+            (x0, y0, x0 + i64::from(w), y0 + i64::from(h))
+        })
+    };
+    let inside =
+        |(x0, y0, x1, y1): (i64, i64, i64, i64)| x0 >= lx0 && y0 >= ly0 && x1 <= lx1 && y1 <= ly1;
+    let full = |r: (i64, i64, i64, i64)| r == (lx0, ly0, lx1, ly1);
+    match (rect(viewports[0]), rect(viewports[1])) {
+        (None, None) => false,
+        (Some(a), None) | (None, Some(a)) => full(a),
+        (Some(a), Some(b)) => {
+            if !inside(a) || !inside(b) {
+                return false;
+            }
+            if full(a) || full(b) {
+                return true;
+            }
+            let horiz = a.1 == ly0
+                && a.3 == ly1
+                && b.1 == ly0
+                && b.3 == ly1
+                && ((a.0 == lx0 && a.2 == b.0 && b.2 == lx1)
+                    || (b.0 == lx0 && b.2 == a.0 && a.2 == lx1));
+            let vert = a.0 == lx0
+                && a.2 == lx1
+                && b.0 == lx0
+                && b.2 == lx1
+                && ((a.1 == ly0 && a.3 == b.1 && b.3 == ly1)
+                    || (b.1 == ly0 && b.3 == a.1 && a.3 == ly1));
+            horiz || vert
+        }
+    }
+}
+
+/// Whether both eye viewports have positive area and overlap in framebuffer
+/// pixels.
+fn eyes_overlap(eyes: &[xr::EyeView; 2]) -> bool {
+    viewports_overlap(eyes[0].viewport, eyes[1].viewport)
+}
+
+fn viewports_overlap(a: [i32; 4], b: [i32; 4]) -> bool {
+    let ([ax, ay, aw, ah], [bx, by, bw, bh]) = (a, b);
+    if aw <= 0 || ah <= 0 || bw <= 0 || bh <= 0 {
+        return false;
+    }
+    let (ax0, ay0, ax1, ay1) = (
+        i64::from(ax),
+        i64::from(ay),
+        i64::from(ax) + i64::from(aw),
+        i64::from(ay) + i64::from(ah),
+    );
+    let (bx0, by0, bx1, by1) = (
+        i64::from(bx),
+        i64::from(by),
+        i64::from(bx) + i64::from(bw),
+        i64::from(by) + i64::from(bh),
+    );
+    ax0 < bx1 && bx0 < ax1 && ay0 < by1 && by0 < ay1
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stereo_viewport_tiling_and_overlap() {
+        assert!(viewports_tile_layer(
+            [0, 0, 1024, 512],
+            [[0, 0, 512, 512], [512, 0, 512, 512]]
+        ));
+        assert!(viewports_tile_layer(
+            [0, 0, 1024, 512],
+            [[500, 0, 524, 512], [0, 0, 500, 512]]
+        ));
+        assert!(viewports_tile_layer(
+            [0, 0, 512, 1024],
+            [[0, 0, 512, 512], [0, 512, 512, 512]]
+        ));
+        assert!(!viewports_tile_layer(
+            [0, 0, 132, 64],
+            [[0, 0, 60, 64], [66, 0, 66, 64]]
+        ));
+        assert!(!viewports_tile_layer(
+            [0, 0, 128, 64],
+            [[0, 0, 64, 64], [64, 0, 0, 0]]
+        ));
+        assert!(!viewports_overlap([0, 0, 512, 512], [512, 0, 512, 512]));
+        assert!(viewports_overlap([0, 0, 513, 512], [512, 0, 512, 512]));
+        assert!(!viewports_overlap([0, 0, 512, 512], [0, 0, 0, 512]));
     }
 }

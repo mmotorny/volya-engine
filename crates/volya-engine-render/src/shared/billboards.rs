@@ -57,7 +57,7 @@ impl BillboardVertex {
 /// Vertices of one billboard: its quad's two triangles.
 pub const QUAD_VERTICES: usize = 6;
 /// Bytes of the frame constants.
-pub(crate) const FRAME_BYTES: u64 = 160;
+pub(crate) const FRAME_BYTES: u64 = 240;
 
 /// One draw: `count` vertices from `first`, with the textures of `set`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -131,24 +131,30 @@ impl BillboardGroup {
     }
 }
 
-/// The frame constants ([`FRAME_BYTES`]): the view-projection, the
-/// weather's light, fog plane and colour, and the mip bias in force.
-pub(crate) fn frame_constants(
-    view_projection: &Mat4,
+/// The frame constants ([`FRAME_BYTES`]) for single-pass stereo multiview (or
+/// single-view when both matrices match).
+pub(crate) fn frame_constants_multiview(
+    view_projections: [&Mat4; 2],
     light: &WorldLight,
     mip_bias: f32,
 ) -> Vec<u8> {
     let mut constants = Vec::with_capacity(FRAME_BYTES as usize);
-    push_mat(&mut constants, view_projection);
+    push_mat(&mut constants, view_projections[0]);
     push_vec4(&mut constants, vec4(light.ambient, 0.0));
     push_vec4(&mut constants, vec4(light.hemi, 0.0));
     push_vec4(&mut constants, vec4(light.sun_color, 0.0));
     push_vec4(&mut constants, vec4(light.sun_dir, 0.0));
     push_vec4(
         &mut constants,
-        fog_plane(view_projection, light.fog_near, light.fog_far),
+        fog_plane(view_projections[0], light.fog_near, light.fog_far),
     );
     push_vec4(&mut constants, vec4(light.fog_color, mip_bias));
+    push_mat(&mut constants, view_projections[1]);
+    push_vec4(
+        &mut constants,
+        fog_plane(view_projections[1], light.fog_near, light.fog_far),
+    );
+    debug_assert_eq!(constants.len(), FRAME_BYTES as usize);
     constants
 }
 

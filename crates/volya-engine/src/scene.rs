@@ -202,6 +202,15 @@ pub struct WorldScene {
     /// that may show.
     #[serde(skip)]
     pub seen: Option<Arc<crate::level_visibility::Seen>>,
+    /// Per-eye cameras and viewports for stereo XR world rendering
+    /// (`docs/architecture/vr.md` §Stereo rendering); `None` in flat 2D.
+    #[serde(skip)]
+    pub stereo: Option<[crate::render::xr::EyeView; 2]>,
+    /// How far a WebXR head inside level geometry fades the world to
+    /// black, 0 … 1 (`docs/architecture/vr.md` §Camera, movement and
+    /// comfort); 0 in flat play.
+    #[serde(skip)]
+    pub head_fade: f32,
 }
 
 impl PartialEq for WorldScene {
@@ -212,6 +221,8 @@ impl PartialEq for WorldScene {
             && self.fov_y_degrees == other.fov_y_degrees
             && self.view == other.view
             && self.projection == other.projection
+            && self.stereo == other.stereo
+            && self.head_fade == other.head_fade
             && self.environment == other.environment
             && self.time == other.time
             && Arc::ptr_eq(&self.objects, &other.objects)

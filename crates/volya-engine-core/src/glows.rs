@@ -672,4 +672,41 @@ mod tests {
         );
         let _ = id;
     }
+
+    #[test]
+    fn rolled_head_view_aligns_glow_quad_to_rolled_basis() {
+        let (forward, up) = crate::camera::Angles {
+            yaw: -0.5,
+            pitch: 0.25,
+            roll: -0.7,
+        }
+        .direction_up();
+        let v = crate::camera::view_matrix([0.0, 1.65, 0.0], forward, up);
+        let right = [v[0][0], v[1][0], v[2][0]];
+        let proj = crate::camera::projection(1.5, 1.0, 0.1, 200.0);
+        let vp = crate::lights::multiply(&v, &proj);
+        let gview = GlowView {
+            eye: [0.0, 1.65, 0.0],
+            forward: [v[0][2], v[1][2], v[2][2]],
+            up: [v[0][1], v[1][1], v[2][1]],
+            right,
+            frustum: Frustum::of(&vp),
+            far: 200.0,
+            camera_in_sector: true,
+        };
+        let mut glows = Glows::default();
+        let pos = [forward[0] * 8.0, 1.65 + forward[1] * 8.0, forward[2] * 8.0];
+        glows.add_level(pos, 1.5, 0);
+        // First gather tests occlusion (`None` = clear); second frame reaches full fade.
+        let _ = glows.frame(&gview, 0.0, 16, |_| Some(0), |_, _, _| true, |_, _, _| None);
+        let s = glows.frame(&gview, 0.1, 16, |_| Some(0), |_, _, _| true, |_, _, _| None);
+        assert_eq!(s.len(), 1);
+        let [c0, c1, c2, _] = s[0].corners;
+        let vert = sub(c1, c0);
+        let horiz = sub(c2, c0);
+        assert!((dot(vert, up) - 3.0).abs() < 1e-5, "{vert:?}");
+        assert!(dot(vert, right).abs() < 1e-5, "{vert:?}");
+        assert!((dot(horiz, right) - 3.0).abs() < 1e-5, "{horiz:?}");
+        assert!(dot(horiz, up).abs() < 1e-5, "{horiz:?}");
+    }
 }

@@ -265,7 +265,7 @@ async fn touch_controls_from_game_data(cx: &Context<'_>) -> Outcome {
         }),
     });
     tc.sync_state(
-        EngineControlState::from_app(&app, true, true, false),
+        EngineControlState::from_app(&app, true, false, true, false),
         13_100.0,
     );
     tc.set_preview_strip_key_down(Some(Key::Tab));
@@ -352,7 +352,7 @@ async fn touch_controls_from_game_data(cx: &Context<'_>) -> Outcome {
         }),
     });
     tc.sync_state(
-        EngineControlState::from_app(&app, true, true, false),
+        EngineControlState::from_app(&app, true, false, true, false),
         13_100.0,
     );
     let port_draw = tc.draw(13_100.0);

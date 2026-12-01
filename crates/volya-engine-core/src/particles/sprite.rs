@@ -337,4 +337,49 @@ mod tests {
         quads(record.record(), &instance, &CAMERA, &mut out);
         assert!(close(out[0].position, [4.0, -1.0, 10.0]), "{:?}", out[0]);
     }
+
+    #[test]
+    fn rolled_head_camera_tilts_sprites_without_vertical_disparity() {
+        // Head pitched 20° and rolled 35°: camera-facing particle quads must lie
+        // along the head's rolled `(right, up)` axes so left/right stereo eyes
+        // observe zero vertical disparity along `head.up`.
+        let (_, _u0) = crate::camera::Angles {
+            yaw: 0.4,
+            pitch: -0.35,
+            roll: 0.61,
+        }
+        .direction_up();
+        let (forward, up) = crate::camera::Angles {
+            yaw: 0.4,
+            pitch: -0.35,
+            roll: 0.61,
+        }
+        .direction_up();
+        let right = cross(up, forward);
+        let cam = Camera {
+            eye: [1.0, 1.65, -2.0],
+            forward,
+            up,
+        };
+        let record = effect("e", 1, 0x1, 0.0, Vec::new());
+        let mut instance = EffectInstance::new(0, record.record());
+        let center = [3.0, 2.2, 5.0];
+        instance
+            .particles_mut()
+            .push(particle(center, [2.0, 1.0, 1.0], 0.0, [0.0; 3]));
+        let mut out = Vec::new();
+        quads(record.record(), &instance, &cam, &mut out);
+        assert_eq!(out.len(), 4);
+
+        // Horizontal edge (v0 -> v2) runs strictly along `right` (zero `up` component),
+        // and vertical edge (v0 -> v1) runs strictly along `up` (zero `right` component).
+        let horiz = sub(out[2].position, out[0].position);
+        let vert = sub(out[1].position, out[0].position);
+        assert!((dot(horiz, right) - 2.0).abs() < 1e-5, "{horiz:?}");
+        assert!(dot(horiz, up).abs() < 1e-5, "{horiz:?}");
+        assert!(dot(horiz, forward).abs() < 1e-5, "{horiz:?}");
+        assert!((dot(vert, up) - 1.0).abs() < 1e-5, "{vert:?}");
+        assert!(dot(vert, right).abs() < 1e-5, "{vert:?}");
+        assert!(dot(vert, forward).abs() < 1e-5, "{vert:?}");
+    }
 }

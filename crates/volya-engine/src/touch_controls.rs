@@ -454,6 +454,8 @@ impl View {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct EngineControlState {
     pub capture: bool,
+    /// An `immersive-vr` session owns the screen: no touch controls.
+    pub xr: bool,
     pub level: bool,
     pub crouch: bool,
     pub low: bool,
@@ -475,12 +477,14 @@ impl EngineControlState {
     pub fn from_app(
         app: &App,
         capture: bool,
+        xr: bool,
         console_focused: bool,
         over_text_field: bool,
     ) -> Self {
         let lc = app.level_controls();
         Self {
             capture,
+            xr,
             level: lc.is_some(),
             crouch: lc.is_some_and(|c| c.crouch),
             low: lc.is_some_and(|c| c.low_crouch),
@@ -1003,17 +1007,22 @@ impl TouchControls {
     pub fn menu_console_button(&self) -> bool {
         self.touched
             && self.state.capture
+            && !self.state.xr
             && !self.state.level
             && self.state.console_opens_over_menu
             && !self.state.console_open
     }
 
     pub fn console_area_shown(&self) -> bool {
-        self.touched && self.state.capture && self.state.console_open
+        self.touched && self.state.capture && !self.state.xr && self.state.console_open
     }
 
     pub fn strip_shown(&self) -> bool {
-        self.touched && self.state.capture && self.state.console_open && self.state.console_focused
+        self.touched
+            && self.state.capture
+            && !self.state.xr
+            && self.state.console_open
+            && self.state.console_focused
     }
 
     /// Picture upward shift in CSS pixels when the landscape console strip
@@ -1337,7 +1346,7 @@ impl TouchControls {
     }
 
     fn compute_main_view(&self) -> View {
-        if !self.touched || !self.state.capture {
+        if !self.touched || !self.state.capture || self.state.xr {
             return View::Hidden;
         }
         if self.state.level {
@@ -1511,7 +1520,7 @@ impl TouchControls {
             self.reconcile_views(time_ms, &mut events);
         }
 
-        if !self.touched || !self.state.capture {
+        if !self.touched || !self.state.capture || self.state.xr {
             return PointerOutcome {
                 consumed: false,
                 events,

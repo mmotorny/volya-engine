@@ -290,11 +290,14 @@ impl App {
     fn video_restart(&mut self) {
         self.video = video_mode(&self.console);
         self.supersample = supersample(&self.console);
-        self.full_screen_request = display_mode_request(&self.console, self.page_full_screen);
+        if self.xr_video_mode().is_none() {
+            self.full_screen_request = display_mode_request(&self.console, self.page_full_screen);
+        }
         self.samplers.reset(&self.console);
+        let ui_video = self.ui_video();
         match &mut self.phase {
-            Some(Phase::Menu(menu)) => menu.resized(&self.data, self.video),
-            Some(Phase::Level { menu: Some(m), .. }) => m.resized(&self.data, self.video),
+            Some(Phase::Menu(menu)) => menu.resized(&self.data, ui_video),
+            Some(Phase::Level { menu: Some(m), .. }) => m.resized(&self.data, ui_video),
             _ => {}
         }
     }

@@ -249,6 +249,7 @@ fn frame(world: World, sky: Option<SkyFrame>) -> WorldFrame {
         filtering: Default::default(),
         geometry_lod: 1.0,
         drawn: None,
+        stereo: None,
     }
 }
 
@@ -1510,4 +1511,3680 @@ pub async fn glows_add_after_the_world(make: Make<'_>) -> Outcome {
         "a flare behind the triangle",
     )?;
     Ok(String::new())
+}
+
+/// vr.md §Stereo rendering: a 3D world with two horizontally offset eyes and
+/// asymmetric off-centre projections draws sequentially through one shared
+/// single-sampled eye target into left/right viewports of an external
+/// `WebGlFramebuffer` (`Destination::Framebuffer`), right-side up, with the
+/// expected horizontal stereo parallax shift and gamma ramp.
+pub async fn stereo_world_views_draw_into_external_framebuffer(make: Make<'_>) -> Outcome {
+    use crate::gl::Consts as C;
+    use crate::xr::{FovTangents, Pose, StereoEyeInput, StereoViews, XR_WORLD_NEAR};
+    use crate::{Color, Destination};
+
+    let mut r = make();
+    let green = r.create_rgba_texture(1, 1, &[0, 255, 0, 255]);
+    let blue = r.create_rgba_texture(1, 1, &[0, 0, 255, 255]);
+
+    // Two vertical quads at `z = 2.0 m`, `x` in `[-0.25, +0.25]`:
+    // - Draw 0 (upper half, `y` in `[0.0, +0.9]`, world `+y` up): green.
+    // - Draw 1 (lower half, `y` in `[-0.9, 0.0]`, world `-y` down): blue.
+    // Front-facing triangles are wound clockwise on screen (`+x` right, `+y` up).
+    let quad_verts = |y0: f32, y1: f32| {
+        let corners = [
+            [-0.25, y0, 2.0],
+            [-0.25, y1, 2.0],
+            [0.25, y1, 2.0],
+            [0.25, y0, 2.0],
+        ];
+        corners
+            .into_iter()
+            .flat_map(|p| vertex(p, 0, 0, [0xFF, 0xFF, 0xFF, 0xFF, 0, 0, 0, 0]))
+            .collect::<Vec<u8>>()
+    };
+    let mut data = quad_verts(0.0, 0.9);
+    data.extend(quad_verts(-0.9, 0.0));
+    let g = LevelGeom {
+        header: None,
+        vertex_buffers: vec![VertexBuffer {
+            elements: Layout::VertexLit.elements(),
+            layout: Some(Layout::VertexLit),
+            stride: 32,
+            vertex_count: 8,
+            data,
+        }],
+        index_buffers: vec![vec![0, 1, 2, 0, 2, 3]],
+        progressive_meshes: Vec::new(),
+    };
+    let surfaces = [
+        surface(Program::SelfLight, Some(green)),
+        surface(Program::SelfLight, Some(blue)),
+    ];
+    let upper = WorldDraw {
+        surface: 0,
+        index_count: 6,
+        sphere: [0.0, 0.45, 2.0, 2.0],
+        ..draw(0, None)
+    };
+    let lower = WorldDraw {
+        surface: 1,
+        first_vertex: 4,
+        index_count: 6,
+        sphere: [0.0, -0.45, 2.0, 2.0],
+        ..draw(1, None)
+    };
+    let world = r
+        .create_world(&g, &surfaces, &[upper, lower], None)
+        .map_err(fail("stereo world"))?;
+
+    // External `132 × 64` `WebGlFramebuffer` (left `[0, 0, 66, 64]`, right
+    // `[66, 0, 66, 64]` — below `target_size`'s `128` minimum so we also verify
+    // `prepare_eye` sizes the shared scene target to one eye's exact viewport).
+    let (eye_w, eye_h) = (66u32, 64u32);
+    let (layer_w, layer_h) = (eye_w * 2, eye_h);
+    let raw = r.gl().context().clone();
+    let ext_tex = raw.create_texture().ok_or("no external texture")?;
+    raw.bind_texture(C::TEXTURE_2D, Some(&ext_tex));
+    raw.tex_storage_2d(C::TEXTURE_2D, 1, C::RGBA8, layer_w as i32, layer_h as i32);
+    let ext_depth = raw.create_texture().ok_or("no external depth")?;
+    raw.bind_texture(C::TEXTURE_2D, Some(&ext_depth));
+    raw.tex_storage_2d(
+        C::TEXTURE_2D,
+        1,
+        C::DEPTH_COMPONENT32F,
+        layer_w as i32,
+        layer_h as i32,
+    );
+    let ext_fb = raw.create_framebuffer().ok_or("no external framebuffer")?;
+    raw.bind_framebuffer(C::DRAW_FRAMEBUFFER, Some(&ext_fb));
+    raw.framebuffer_texture_2d(
+        C::DRAW_FRAMEBUFFER,
+        C::COLOR_ATTACHMENT0,
+        C::TEXTURE_2D,
+        Some(&ext_tex),
+        0,
+    );
+    raw.framebuffer_texture_2d(
+        C::DRAW_FRAMEBUFFER,
+        C::DEPTH_ATTACHMENT,
+        C::TEXTURE_2D,
+        Some(&ext_depth),
+        0,
+    );
+    r.gl().reset_state();
+
+    let cleanup = |r: &Renderer| {
+        let raw = r.gl().context();
+        raw.bind_framebuffer(C::DRAW_FRAMEBUFFER, None);
+        raw.bind_framebuffer(C::READ_FRAMEBUFFER, None);
+        raw.delete_framebuffer(Some(&ext_fb));
+        raw.delete_texture(Some(&ext_depth));
+        raw.delete_texture(Some(&ext_tex));
+        r.gl().reset_state();
+    };
+
+    let head = Pose {
+        position: [0.0, 0.0, 0.0],
+        orientation: [0.0, 0.0, 0.0, 1.0],
+    };
+    let ipd = 0.40f32;
+    let stereo = StereoViews::new(
+        head,
+        [
+            StereoEyeInput {
+                pose: Pose {
+                    position: [-ipd * 0.5, 0.0, 0.0],
+                    orientation: head.orientation,
+                },
+                fov: FovTangents {
+                    left: -1.20,
+                    right: 0.80,
+                    up: 1.0,
+                    down: -1.0,
+                },
+                viewport: [0, 0, eye_w as i32, eye_h as i32],
+            },
+            StereoEyeInput {
+                pose: Pose {
+                    position: [ipd * 0.5, 0.0, 0.0],
+                    orientation: head.orientation,
+                },
+                fov: FovTangents {
+                    left: -0.80,
+                    right: 1.20,
+                    up: 1.0,
+                    down: -1.0,
+                },
+                viewport: [eye_w as i32, 0, eye_w as i32, eye_h as i32],
+            },
+        ],
+        XR_WORLD_NEAR,
+        100.0,
+    )
+    .ok_or("invalid stereo rig")?;
+
+    let mut f = frame(world, None);
+    f.clear = [0.125, 0.0, 0.0];
+    f.effects = Some(ScreenEffects::identity());
+    f.stereo = Some(stereo.eyes);
+
+    let list = DrawList {
+        world: Some(f.clone()),
+        ..Default::default()
+    };
+    let dest = Destination::Framebuffer(&ext_fb, [0, 0, layer_w as i32, layer_h as i32]);
+    r.render(&dest, &list, Color::BLACK);
+
+    let read_external = |r: &Renderer| -> Result<Vec<u8>, Problem> {
+        let raw = r.gl().context();
+        let err = raw.get_error();
+        if err != C::NO_ERROR {
+            return Err(Problem::Fail(format!("WebGL error 0x{err:x}")));
+        }
+        raw.bind_framebuffer(C::READ_FRAMEBUFFER, Some(&ext_fb));
+        let mut out = vec![0u8; (layer_w * layer_h * 4) as usize];
+        raw.read_pixels_with_opt_u8_array(
+            0,
+            0,
+            layer_w as i32,
+            layer_h as i32,
+            C::RGBA,
+            C::UNSIGNED_BYTE,
+            Some(&mut out),
+        )
+        .map_err(|e| Problem::Fail(format!("readPixels: {e:?}")))?;
+        r.gl().reset_state();
+        Ok(out)
+    };
+
+    let check_result = (|| -> Result<String, Problem> {
+        ensure_eq!(
+            r.presentation_target(),
+            None,
+            "1x unramped stereo renders directly without allocating PostProcess target"
+        );
+        ensure_eq!(
+            r.gpu_live_of(crate::gl::Owner::Targets).texture_bytes,
+            0,
+            "1x direct stereo allocates zero Owner::Targets bytes"
+        );
+        let rgba = read_external(&r)?;
+
+        // Measure each eye's green (`+y` upper half, OpenGL rows `32..64`) and
+        // blue (`-y` lower half, OpenGL rows `0..31`) pixel counts and horizontal
+        // centroids within its `[0..eye_w)` local viewport (`d3d9_pixel_centres`
+        // places the shared `y = 0` seam at exact pixel centre `y_win = 31.5`,
+        // i.e. row `eye_h / 2 - 1 = 31`, where top-edge rasterization tie-breaks).
+        let measure_eye = |buf: &[u8], x_offset: u32| {
+            let mut green_top = 0u32;
+            let mut green_bottom = 0u32;
+            let mut blue_bottom = 0u32;
+            let mut blue_top = 0u32;
+            let mut sum_x = 0.0f64;
+            let mut count = 0u32;
+            let seam_y = eye_h / 2 - 1;
+            for y in 0..eye_h {
+                for lx in 0..eye_w {
+                    let p = pixel(buf, layer_w, x_offset + lx, y);
+                    let is_green = p[1] > 200 && p[0] < 20 && p[2] < 20;
+                    let is_blue = p[2] > 200 && p[0] < 20 && p[1] < 20;
+                    if is_green {
+                        if y > seam_y {
+                            green_top += 1;
+                        } else if y < seam_y {
+                            green_bottom += 1;
+                        }
+                        sum_x += f64::from(lx) + 0.5;
+                        count += 1;
+                    }
+                    if is_blue {
+                        if y < seam_y {
+                            blue_bottom += 1;
+                        } else if y > seam_y {
+                            blue_top += 1;
+                        }
+                        sum_x += f64::from(lx) + 0.5;
+                        count += 1;
+                    }
+                }
+            }
+            let mean_x = if count > 0 {
+                sum_x / f64::from(count)
+            } else {
+                0.0
+            };
+            (green_top, green_bottom, blue_bottom, blue_top, mean_x)
+        };
+
+        let (lg_top, lg_bot, lb_bot, lb_top, left_x) = measure_eye(&rgba, 0);
+        let (rg_top, rg_bot, rb_bot, rb_top, right_x) = measure_eye(&rgba, eye_w);
+
+        ensure!(
+            lg_top > 50 && lb_bot > 50 && lg_bot == 0 && lb_top == 0,
+            "left eye orientation/coverage: green_top={lg_top} green_bot={lg_bot} blue_bot={lb_bot} blue_top={lb_top}"
+        );
+        ensure!(
+            rg_top > 50 && rb_bot > 50 && rg_bot == 0 && rb_top == 0,
+            "right eye orientation/coverage: green_top={rg_top} green_bot={rg_bot} blue_bot={rb_bot} blue_top={rb_top}"
+        );
+
+        // Analytical horizontal centres at `z = 2.0 m`, `ipd = 0.40 m`:
+        // - Left eye (`eye.x = -0.20`, `l = -1.20, r = 0.80`): `ndc.x = +0.30` ->
+        //   with `d3d9_pixel_centres` (`+0.5` px): `0.65 * 66 + 0.5 = 43.4`.
+        // - Right eye (`eye.x = +0.20`, `l = -0.80, r = 1.20`): `ndc.x = -0.30` ->
+        //   with `d3d9_pixel_centres` (`+0.5` px): `0.35 * 66 + 0.5 = 23.6`.
+        ensure!(
+            (left_x - 43.4).abs() < 1.5,
+            "left eye horizontal centroid {left_x:.2} != 43.4"
+        );
+        ensure!(
+            (right_x - 23.6).abs() < 1.5,
+            "right eye horizontal centroid {right_x:.2} != 23.6"
+        );
+        let shift = left_x - right_x;
+        ensure!(
+            (shift - 19.8).abs() < 2.0,
+            "stereo horizontal parallax shift {shift:.2} != 19.8"
+        );
+
+        // Verify gamma ramp in stereo mode (`Destination::Framebuffer` + `list.ramp`):
+        // mapping channel 255 -> 32768 (~128) halves green (top) and blue (bottom)
+        // in both eyes while preserving y-flip orientation.
+        let mut ramp = [0u16; 256];
+        for (i, e) in ramp.iter_mut().enumerate() {
+            *e = ((i as u32 * 65535) / 510) as u16;
+        }
+        let ramped_list = DrawList {
+            world: Some(f.clone()),
+            ramp: Some(ramp),
+            ..Default::default()
+        };
+        r.render(
+            &crate::Destination::Framebuffer(&ext_fb, [0, 0, layer_w as i32, layer_h as i32]),
+            &ramped_list,
+            Color::BLACK,
+        );
+        let ramped_rgba = read_external(&r)?;
+        let lx = left_x.round() as u32;
+        let rx = eye_w + right_x.round() as u32;
+        expect_near(
+            pixel(&ramped_rgba, layer_w, lx, 44),
+            [0, 128, 0],
+            "left ramped upper green",
+        )?;
+        expect_near(
+            pixel(&ramped_rgba, layer_w, lx, 20),
+            [0, 0, 128],
+            "left ramped lower blue",
+        )?;
+        expect_near(
+            pixel(&ramped_rgba, layer_w, rx, 44),
+            [0, 128, 0],
+            "right ramped upper green",
+        )?;
+        expect_near(
+            pixel(&ramped_rgba, layer_w, rx, 20),
+            [0, 0, 128],
+            "right ramped lower blue",
+        )?;
+        ensure_eq!(
+            r.presentation_target(),
+            Some(((eye_w, eye_h), true)),
+            "1x ramped stereo allocates shared single-eye scene target"
+        );
+        let targets_ramped_1x = r.gpu_live_of(crate::gl::Owner::Targets).texture_bytes;
+        let offscreen_1x = u64::from(eye_w) * u64::from(eye_h) * 4;
+        let targets_1x = targets_ramped_1x - offscreen_1x;
+        ensure!(targets_1x > 0, "1x ramped stereo target bytes must be > 0");
+
+        // Verify `200%` (`2.0×`) offscreen stereo supersampling (#1310):
+        // - `PostProcess::prepare_eye` allocates `(2 * eye_w, 2 * eye_h)` = `4×`
+        //   `Owner::Targets` texture memory vs `100%`;
+        // - `PostProcess::draw_external` (`quad_flipped`) and `RampPass::draw_external`
+        //   both downsample `[0..eye_size]` cleanly across 100% of each eye's
+        //   destination viewport (including asymmetric eye viewports where
+        //   `eye_size.0 < t.size.0`) with zero cropping or quarter-screen UV bugs.
+        r.set_xr_oversample(2.0);
+        ensure_eq!(r.xr_oversample(), 2.0, "renderer xr_oversample");
+        let list_2x = DrawList {
+            world: Some(f.clone()),
+            ..Default::default()
+        };
+        r.render(&dest, &list_2x, Color::BLACK);
+        ensure_eq!(
+            r.presentation_target(),
+            Some(((eye_w * 2, eye_h * 2), true)),
+            "2x supersampled single-eye scene target size"
+        );
+        let targets_2x = r.gpu_live_of(crate::gl::Owner::Targets).texture_bytes - offscreen_1x;
+        ensure_eq!(
+            targets_2x,
+            targets_1x * 4,
+            "200% stereo oversample allocates 4x eye target texel memory"
+        );
+        let rgba_2x = read_external(&r)?;
+        let (lg2_top, lg2_bot, lb2_bot, lb2_top, left_x_2x) = measure_eye(&rgba_2x, 0);
+        let (rg2_top, rg2_bot, rb2_bot, rb2_top, right_x_2x) = measure_eye(&rgba_2x, eye_w);
+        ensure!(
+            lg2_top > 50 && lb2_bot > 50 && lg2_bot == 0 && lb2_top == 0,
+            "2x left eye orientation/coverage: green_top={lg2_top} green_bot={lg2_bot} blue_bot={lb2_bot} blue_top={lb2_top}"
+        );
+        ensure!(
+            rg2_top > 50 && rb2_bot > 50 && rg2_bot == 0 && rb2_top == 0,
+            "2x right eye orientation/coverage: green_top={rg2_top} green_bot={rg2_bot} blue_bot={rb2_bot} blue_top={rb2_top}"
+        );
+        ensure!(
+            (left_x_2x - 43.15).abs() < 1.5 && (right_x_2x - 23.35).abs() < 1.5,
+            "2x centroids left={left_x_2x:.2} right={right_x_2x:.2}"
+        );
+
+        // Asymmetric left viewport (`60 × 64`, `eye_size = (120, 128)` inside `t.size = (132, 128)`):
+        let mut asym_eyes = stereo.eyes;
+        asym_eyes[0].viewport = [0, 0, 60, eye_h as i32];
+        let mut f_asym = f;
+        f_asym.stereo = Some(asym_eyes);
+        r.render(
+            &dest,
+            &DrawList {
+                world: Some(f_asym),
+                ..Default::default()
+            },
+            Color::BLACK,
+        );
+        let rgba_asym = read_external(&r)?;
+        // Columns `60..66` stay cleared black while `[0..60)` has upper green + lower blue
+        // centred near `0.65 * 60 + 0.25 = 39.25` (not stretched from `132` texels).
+        for y in [20u32, 44u32] {
+            expect_near(
+                pixel(&rgba_asym, layer_w, 63, y),
+                [0, 0, 0],
+                "asymmetric gap column stays black",
+            )?;
+        }
+        expect_near(
+            pixel(&rgba_asym, layer_w, 39, 44),
+            [0, 255, 0],
+            "asymmetric 2x left upper green",
+        )?;
+        expect_near(
+            pixel(&rgba_asym, layer_w, 39, 20),
+            [0, 0, 255],
+            "asymmetric 2x left lower blue",
+        )?;
+
+        // Ramped 2x supersampling also allocates 4x offscreen target and downsamples cleanly:
+        r.render(
+            &crate::Destination::Framebuffer(&ext_fb, [0, 0, layer_w as i32, layer_h as i32]),
+            &ramped_list,
+            Color::BLACK,
+        );
+        ensure_eq!(
+            r.gpu_live_of(crate::gl::Owner::Targets).texture_bytes,
+            targets_ramped_1x * 4,
+            "200% ramped stereo oversample allocates 4x total target texel memory"
+        );
+        let ramped_2x = read_external(&r)?;
+        expect_near(
+            pixel(&ramped_2x, layer_w, lx, 44),
+            [0, 128, 0],
+            "2x left ramped upper green",
+        )?;
+        expect_near(
+            pixel(&ramped_2x, layer_w, rx, 20),
+            [0, 0, 128],
+            "2x right ramped lower blue",
+        )?;
+        r.set_xr_oversample(1.0);
+        r.render(&dest, &list, Color::BLACK);
+        ensure_eq!(
+            r.presentation_target(),
+            Some(((eye_w * 2, eye_h * 2), false)),
+            "returning to 1x switches back to direct stereo path"
+        );
+
+        Ok(format!(
+            "left_x={left_x:.1} right_x={right_x:.1} shift={shift:.1}px targets_2x={targets_2x}B"
+        ))
+    })();
+
+    cleanup(&r);
+    check_result
+}
+
+/// Checks [`Renderer::render_xr`] when both a stage-transformed stereo 3D
+/// [`WorldFrame`] and 2D HUD [`Quad`]s (with an elevated-brightness gamma ramp
+/// `table[0] > 0`) are active (`docs/architecture/vr.md` §World-space UI, #1265, #1320):
+/// - `xr_screen_target` allocates `1600 × 1200` with a full `11`-level mip chain;
+/// - outside the HUD quads and on `[0, 0, 0, 0]` transparent HUD texels, both
+///   eyes show the stereo-shifted 3D world untouched (no grey box from `table[0]`);
+/// - opaque and semi-transparent HUD quads composite with premultiplied alpha
+///   at `1.8 m` stereo disparity over the `4.0 m` 3D world while keeping
+///   framebuffer alpha at `255`;
+/// - close-up magnification resolves native `1600 × 1200` UI texels, while
+///   minified opaque and premultiplied-translucent `1600 × 1200` 1-texel
+///   checkerboards downsample alias-free via `gl.generate_mipmap` + trilinear
+///   `LINEAR_MIPMAP_LINEAR` filtering without bleeding zero-alpha colour fringes,
+///   and the `1 × 1` 3D controller ray draws cleanly alongside.
+pub async fn world_space_ui_quad_composites_over_stereo_world(make: Make<'_>) -> Outcome {
+    use crate::gl::Consts as C;
+    use crate::present::ScreenEffects;
+    use crate::xr::{
+        ControllerRay, FovTangents, Pose, StereoEyeInput, StereoViews, TheatreQuad,
+        XR_UI_TARGET_HEIGHT, XR_UI_TARGET_WIDTH, XR_WORLD_NEAR, XrEyeView,
+    };
+    use crate::{Color, Quad, Rect};
+
+    let mut r = make();
+    let green = r.create_rgba_texture(1, 1, &[0, 255, 0, 255]);
+    // 8×1 HUD texture: left 4 texels opaque red, right 4 texels `[0, 0, 0, 0]`.
+    let mut red_clear_bytes = [0u8; 8 * 4];
+    for px in red_clear_bytes[..16].as_chunks_mut::<4>().0 {
+        *px = [255, 0, 0, 255];
+    }
+    let red_half_clear = r.create_rgba_texture(8, 1, &red_clear_bytes);
+    // Semi-transparent yellow HUD bar (`alpha = 128`).
+    let yellow_translucent = r.create_rgba_texture(1, 1, &[255, 255, 0, 128]);
+
+    // Stage origin at non-zero level coordinates `(-246, -24, -135)` facing `+x`
+    // (`yaw = +pi/2`), so `world_head` sits at `(-246, -22.35, -135)` looking
+    // along `+x` with world right along `-z`.
+    let stage = Pose::from_feet_yaw([-246.0, -24.0, -135.0], std::f32::consts::FRAC_PI_2);
+    // Green vertical world quad 4.0 m ahead (`x = -242.0`), width 1.4 m (`z` in
+    // `[-135.7, -134.3]`), height 3.0 m (`y` in `[-23.85, -20.85]`).
+    // Viewed along `+x` (`right = -z`, `up = +y`), clockwise screen winding is
+    // bottom-left (`+z`), top-left (`+z`), top-right (`-z`), bottom-right (`-z`).
+    let world_corners = [
+        [-242.0, -23.85, -134.3],
+        [-242.0, -20.85, -134.3],
+        [-242.0, -20.85, -135.7],
+        [-242.0, -23.85, -135.7],
+    ];
+    let data: Vec<u8> = world_corners
+        .into_iter()
+        .flat_map(|p| vertex(p, 0, 0, [0xFF, 0xFF, 0xFF, 0xFF, 0, 0, 0, 0]))
+        .collect();
+    let g = LevelGeom {
+        header: None,
+        vertex_buffers: vec![VertexBuffer {
+            elements: Layout::VertexLit.elements(),
+            layout: Some(Layout::VertexLit),
+            stride: 32,
+            vertex_count: 4,
+            data,
+        }],
+        index_buffers: vec![vec![0, 1, 2, 0, 2, 3]],
+        progressive_meshes: Vec::new(),
+    };
+    let surfaces = [surface(Program::SelfLight, Some(green))];
+    let world_draw = WorldDraw {
+        surface: 0,
+        index_count: 6,
+        sphere: [-242.0, -22.35, -135.0, 3.0],
+        ..draw(0, None)
+    };
+    let world = r
+        .create_world(&g, &surfaces, &[world_draw], None)
+        .map_err(fail("xr stereo world"))?;
+
+    let (eye_w, eye_h) = (128u32, 128u32);
+    let (layer_w, layer_h) = (eye_w * 2, eye_h);
+    let raw = r.gl().context().clone();
+    let ext_tex = raw.create_texture().ok_or("no external texture")?;
+    raw.bind_texture(C::TEXTURE_2D, Some(&ext_tex));
+    raw.tex_storage_2d(C::TEXTURE_2D, 1, C::RGBA8, layer_w as i32, layer_h as i32);
+    let ext_depth = raw.create_texture().ok_or("no external depth")?;
+    raw.bind_texture(C::TEXTURE_2D, Some(&ext_depth));
+    raw.tex_storage_2d(
+        C::TEXTURE_2D,
+        1,
+        C::DEPTH_COMPONENT32F,
+        layer_w as i32,
+        layer_h as i32,
+    );
+    let ext_fb = raw.create_framebuffer().ok_or("no external framebuffer")?;
+    raw.bind_framebuffer(C::DRAW_FRAMEBUFFER, Some(&ext_fb));
+    raw.framebuffer_texture_2d(
+        C::DRAW_FRAMEBUFFER,
+        C::COLOR_ATTACHMENT0,
+        C::TEXTURE_2D,
+        Some(&ext_tex),
+        0,
+    );
+    raw.framebuffer_texture_2d(
+        C::DRAW_FRAMEBUFFER,
+        C::DEPTH_ATTACHMENT,
+        C::TEXTURE_2D,
+        Some(&ext_depth),
+        0,
+    );
+    r.gl().reset_state();
+
+    let cleanup = |r: &Renderer| {
+        let raw = r.gl().context();
+        raw.bind_framebuffer(C::DRAW_FRAMEBUFFER, None);
+        raw.bind_framebuffer(C::READ_FRAMEBUFFER, None);
+        raw.delete_framebuffer(Some(&ext_fb));
+        raw.delete_texture(Some(&ext_depth));
+        raw.delete_texture(Some(&ext_tex));
+        r.gl().reset_state();
+    };
+
+    let ref_head = Pose {
+        position: [0.0, 1.65, 0.0],
+        orientation: [0.0, 0.0, 0.0, 1.0],
+    };
+    let ipd = 0.40f32;
+    let ref_eyes = [
+        StereoEyeInput {
+            pose: Pose {
+                position: [-ipd * 0.5, 1.65, 0.0],
+                orientation: ref_head.orientation,
+            },
+            fov: FovTangents {
+                left: -1.20,
+                right: 0.80,
+                up: 1.0,
+                down: -1.0,
+            },
+            viewport: [0, 0, eye_w as i32, eye_h as i32],
+        },
+        StereoEyeInput {
+            pose: Pose {
+                position: [ipd * 0.5, 1.65, 0.0],
+                orientation: ref_head.orientation,
+            },
+            fov: FovTangents {
+                left: -0.80,
+                right: 1.20,
+                up: 1.0,
+                down: -1.0,
+            },
+            viewport: [eye_w as i32, 0, eye_w as i32, eye_h as i32],
+        },
+    ];
+    let xr_views = ref_eyes.map(XrEyeView::from_input);
+    let quad = TheatreQuad::anchor(ref_head);
+
+    let world_head = stage.transform_pose(ref_head);
+    let world_eyes = ref_eyes.map(|mut e| {
+        e.pose = stage.transform_pose(e.pose);
+        e
+    });
+    let stereo = StereoViews::new(world_head, world_eyes, XR_WORLD_NEAR, 100.0)
+        .ok_or("invalid stereo rig")?;
+
+    let mut f = frame(world, None);
+    f.eye = world_head.position;
+    f.forward = world_head.forward();
+    f.view = stereo.view;
+    f.projection = stereo.projection;
+    f.clear = [0.0, 0.0, 0.25];
+    f.effects = Some(ScreenEffects::identity());
+    f.stereo = Some(stereo.eyes);
+
+    // Elevated-brightness gamma ramp (`table[0] = 8192` -> `32/255`, `table[255] = 57344` -> `224/255`).
+    let mut ramp = [0u16; 256];
+    for (i, e) in ramp.iter_mut().enumerate() {
+        *e = (8192 + (i as u32 * 49152) / 255) as u16;
+    }
+
+    let list = DrawList {
+        world: Some(f.clone()),
+        quads: vec![
+            // Lower HUD badge: left half (`416..512`) opaque red, right half (`512..608`) `[0, 0, 0, 0]`.
+            Quad::new(
+                Rect {
+                    x: 416.0,
+                    y: 540.0,
+                    width: 192.0,
+                    height: 144.0,
+                },
+                &red_half_clear,
+            ),
+            // Upper HUD bar (`416..608`, `84..228`): 50%-alpha yellow over the green world quad.
+            Quad::new(
+                Rect {
+                    x: 416.0,
+                    y: 84.0,
+                    width: 192.0,
+                    height: 144.0,
+                },
+                &yellow_translucent,
+            ),
+        ],
+        ramp: Some(ramp),
+        ..Default::default()
+    };
+
+    r.render_xr(
+        crate::XrTarget::Framebuffer(&ext_fb, (layer_w, layer_h)),
+        &list,
+        Color::BLACK,
+        &quad,
+        &xr_views,
+        None,
+    );
+
+    let check_result = (|| -> Result<String, Problem> {
+        let raw = r.gl().context().clone();
+        let err = raw.get_error();
+        ensure_eq!(err, C::NO_ERROR, "WebGL error after render_xr");
+        raw.bind_framebuffer(C::READ_FRAMEBUFFER, Some(&ext_fb));
+        let mut rgba = vec![0u8; (layer_w * layer_h * 4) as usize];
+        raw.read_pixels_with_opt_u8_array(
+            0,
+            0,
+            layer_w as i32,
+            layer_h as i32,
+            C::RGBA,
+            C::UNSIGNED_BYTE,
+            Some(&mut rgba),
+        )
+        .map_err(|e| Problem::Fail(format!("readPixels: {e:?}")))?;
+        r.gl().reset_state();
+
+        // Every pixel in `XRWebGLLayer.framebuffer` keeps opaque alpha 255.
+        ensure!(
+            rgba.as_chunks::<4>().0.iter().all(|p| p[3] == 255),
+            "framebuffer alpha must stay 255 everywhere"
+        );
+
+        // 1. Far outer surround (outside both the 3D green quad and the 1.6 m × 1.2 m UI quad):
+        //    ramped world clear `[0, 0, 0.25]` -> `[32, 32, 80]`.
+        expect_near(pixel(&rgba, layer_w, 8, 64), [32, 32, 80], "left outer sky")?;
+        expect_near(
+            pixel(&rgba, layer_w, eye_w + 120, 64),
+            [32, 32, 80],
+            "right outer sky",
+        )?;
+
+        // 2. Inside the 1.6 m × 1.2 m UI quad at `y = 64` (no HUD quad drawn there):
+        //    both eyes show the stereo-shifted green 3D world `[32, 224, 32]` untouched
+        //    (no grey `table[0]` box!).
+        let mean_x = |x_offset: u32, y: u32, pred: &dyn Fn([u8; 4]) -> bool| -> f64 {
+            let mut sum = 0.0;
+            let mut n = 0u32;
+            for lx in 0..eye_w {
+                if pred(pixel(&rgba, layer_w, x_offset + lx, y)) {
+                    sum += f64::from(lx) + 0.5;
+                    n += 1;
+                }
+            }
+            if n > 0 { sum / f64::from(n) } else { -1.0 }
+        };
+        let is_world_green = |p: [u8; 4]| p[0] < 45 && p[1] > 205 && p[2] < 45;
+        let world_lx = mean_x(0, 64, &is_world_green);
+        let world_rx = mean_x(eye_w, 64, &is_world_green);
+        ensure!(
+            (world_lx - 80.5).abs() < 2.0 && (world_rx - 48.5).abs() < 2.0,
+            "stereo world green centroids at y=64: left={world_lx:.1} right={world_rx:.1}"
+        );
+        expect_near(
+            pixel(&rgba, layer_w, world_lx.round() as u32, 64),
+            [32, 224, 32],
+            "left eye untouched world inside UI quad",
+        )?;
+        expect_near(
+            pixel(&rgba, layer_w, eye_w + world_rx.round() as u32, 64),
+            [32, 224, 32],
+            "right eye untouched world inside UI quad",
+        )?;
+
+        // 3. Lower HUD badge (`y = 51`, midpoint of `540..684` on `1.6 m × 1.2 m` quad at `z = 1.8 m`):
+        //    left half is ramped opaque red `[224, 32, 32]` at `1.8 m` stereo disparity
+        //    (wider parallax than the `4.0 m` world), while its `[0, 0, 0, 0]` right half
+        //    (`u` in `0.5..0.594`) leaves the green world untouched!
+        let is_hud_red = |p: [u8; 4]| p[0] > 205 && p[1] < 45 && p[2] < 45;
+        let red_lx = mean_x(0, 51, &is_hud_red);
+        let red_rx = mean_x(eye_w, 51, &is_hud_red);
+        let world_shift = world_lx - world_rx;
+        let hud_shift = red_lx - red_rx;
+        ensure!(
+            red_lx > 0.0 && red_rx > 0.0 && hud_shift > world_shift + 5.0,
+            "HUD stereo shift ({hud_shift:.1}px at 1.8m) must exceed world shift ({world_shift:.1}px at 4.0m)"
+        );
+        // Right next to the red half (on the `[0, 0, 0, 0]` right half of `red_half_clear`),
+        // the green 3D world shows through untouched:
+        expect_near(
+            pixel(&rgba, layer_w, (red_lx.round() as u32) + 8, 51),
+            [32, 224, 32],
+            "left eye transparent HUD texels show world",
+        )?;
+        expect_near(
+            pixel(&rgba, layer_w, eye_w + (red_rx.round() as u32) + 8, 51),
+            [32, 224, 32],
+            "right eye transparent HUD texels show world",
+        )?;
+
+        // 4. Upper 50%-alpha yellow HUD bar (`y = 77`, centred at `x_quad = 0` -> `lx = 84` left,
+        //    `lx = 44` right) over the green 3D world:
+        //    unpremultiplied yellow `(224, 224, 32)` blended 50/50 over `(32, 224, 32)` -> `[128, 224, 32]`.
+        expect_near(
+            pixel(&rgba, layer_w, 84, 77),
+            [128, 224, 32],
+            "left eye premultiplied 50%-alpha yellow over green world",
+        )?;
+        expect_near(
+            pixel(&rgba, layer_w, eye_w + 44, 77),
+            [128, 224, 32],
+            "right eye premultiplied 50%-alpha yellow over green world",
+        )?;
+
+        // 5. Verify `xr_screen_target` allocated `1600 × 1200` with `11` mip levels (#1320).
+        ensure_eq!(
+            r.xr_ui_target(),
+            Some(((XR_UI_TARGET_WIDTH, XR_UI_TARGET_HEIGHT), 11)),
+            "xr_screen_target allocated 1600x1200 with 11 mip levels"
+        );
+
+        let read_layer = |r: &Renderer, label: &str| -> Result<Vec<u8>, Problem> {
+            let raw = r.gl().context().clone();
+            let err = raw.get_error();
+            ensure_eq!(err, C::NO_ERROR, "WebGL error after {label}");
+            raw.bind_framebuffer(C::READ_FRAMEBUFFER, Some(&ext_fb));
+            let mut buf = vec![0u8; (layer_w * layer_h * 4) as usize];
+            raw.read_pixels_with_opt_u8_array(
+                0,
+                0,
+                layer_w as i32,
+                layer_h as i32,
+                C::RGBA,
+                C::UNSIGNED_BYTE,
+                Some(&mut buf),
+            )
+            .map_err(|e| Problem::Fail(format!("readPixels ({label}): {e:?}")))?;
+            r.gl().reset_state();
+            Ok(buf)
+        };
+
+        // 6. Opaque `1600 × 1200` 1-texel vertical stripes (`x % 2 == 0` white, `x % 2 == 1` black,
+        //    `list.world = None`):
+        //    - zoomed close-up view (`16 px` per `xr_screen_target` texel) resolves 8 consecutive
+        //      alternating `1/1600`-wide white/black columns (`>= 235` vs `<= 20`, impossible on a
+        //      `1024 × 768` target where `1024 / 1600 = 0.64` aliases columns to mid-grey);
+        //    - standard `1.8 m` stereo view (`~28×` minification, LOD ~4.8) samples
+        //      trilinear mipmaps cleanly to uniform `[128, 128, 128]` grey across
+        //      both eyes with zero LOD-0 Moiré spikes, while the `1 × 1` `white`
+        //      3D controller ray draws crisply alongside.
+        let mut opaque_checker_bytes =
+            vec![0u8; (XR_UI_TARGET_WIDTH * XR_UI_TARGET_HEIGHT * 4) as usize];
+        for y in 0..XR_UI_TARGET_HEIGHT {
+            for x in 0..XR_UI_TARGET_WIDTH {
+                let c = if x % 2 == 0 { 255u8 } else { 0u8 };
+                let i = ((y * XR_UI_TARGET_WIDTH + x) * 4) as usize;
+                opaque_checker_bytes[i..i + 4].copy_from_slice(&[c, c, c, 255]);
+            }
+        }
+        let opaque_checker = r.create_rgba_texture(
+            XR_UI_TARGET_WIDTH,
+            XR_UI_TARGET_HEIGHT,
+            &opaque_checker_bytes,
+        );
+        let opaque_list = DrawList {
+            quads: vec![Quad::new(Rect::SCREEN, &opaque_checker)],
+            ..Default::default()
+        };
+
+        // Zoomed eye at `(0, 1.65, 0)` spanning the central `8 × 8` texels of the
+        // `1600 × 1200` quad (`8 * 0.001 m = 0.008 m` at `z = 1.8 m` -> `tan = ±0.004 / 1.8`),
+        // so each `xr_screen_target` texel maps to a `16 × 16` block of viewport pixels.
+        let half_span = 0.004 / 1.8;
+        let zoom_view = XrEyeView::from_input(StereoEyeInput {
+            pose: ref_head,
+            fov: FovTangents {
+                left: -half_span,
+                right: half_span,
+                down: -half_span,
+                up: half_span,
+            },
+            viewport: [0, 0, eye_w as i32, eye_h as i32],
+        });
+        r.render_xr(
+            crate::XrTarget::Framebuffer(&ext_fb, (layer_w, layer_h)),
+            &opaque_list,
+            Color::BLACK,
+            &quad,
+            &[zoom_view],
+            None,
+        );
+        let zoom_rgba = read_layer(&r, "zoomed 1600x1200 opaque UI")?;
+        let first_bright = pixel(&zoom_rgba, layer_w, 8, 64)[0] > 128;
+        for k in 0..8u32 {
+            let p = pixel(&zoom_rgba, layer_w, k * 16 + 8, 64);
+            if (k % 2 == 0) == first_bright {
+                ensure!(
+                    p[0] >= 235 && p[1] >= 235 && p[2] >= 235,
+                    "zoomed 1600x1200 bright column {k}: {p:?}"
+                );
+            } else {
+                ensure!(
+                    p[0] <= 20 && p[1] <= 20 && p[2] <= 20,
+                    "zoomed 1600x1200 dark column {k}: {p:?}"
+                );
+            }
+        }
+
+        // Minified stereo view at `1.8 m` with a 3D controller ray aimed at the lower-left
+        // quadrant (`(-0.4, 1.35, 1.8)`), leaving the upper-centre quad unobstructed.
+        let ray_origin = [0.35, 1.10, 0.10];
+        let ray_target = [-0.40, 1.35, 1.80];
+        let ray = ControllerRay {
+            origin: ray_origin,
+            direction: [
+                ray_target[0] - ray_origin[0],
+                ray_target[1] - ray_origin[1],
+                ray_target[2] - ray_origin[2],
+            ],
+        };
+        r.render_xr(
+            crate::XrTarget::Framebuffer(&ext_fb, (layer_w, layer_h)),
+            &opaque_list,
+            Color::BLACK,
+            &quad,
+            &xr_views,
+            Some(ray),
+        );
+        let mip_opaque_rgba = read_layer(&r, "minified mipmapped opaque UI + ray")?;
+        // Upper-centre `12 × 8` pixel patch on the quad in both eyes (`lx = 78..90` left,
+        // `lx = 38..50` right, `y = 70..78`): trilinear mipmaps filter the `1600 × 1200`
+        // checkerboard to uniform `[128, 128, 128]` (`±4`) with zero Moiré spikes.
+        for (eye_name, x0) in [("left", 78u32), ("right", eye_w + 38)] {
+            for y in 70..78u32 {
+                for x in x0..x0 + 12 {
+                    expect_near(
+                        pixel(&mip_opaque_rgba, layer_w, x, y),
+                        [128, 128, 128],
+                        &format!("{eye_name} trilinear mipmapped opaque UI"),
+                    )?;
+                }
+            }
+        }
+        // Verify the `1 × 1` `white` 3D controller beam (`ray_sampler`, `top_level: true`)
+        // still renders cyan pixels (`b > g > r > 100`) in the lower surround (`y < 42`).
+        for (eye_name, x_off) in [("left", 0u32), ("right", eye_w)] {
+            let mut beam_px = 0u32;
+            for y in 8..40u32 {
+                for lx in 20..115u32 {
+                    let [pr, pg, pb, _] = pixel(&mip_opaque_rgba, layer_w, x_off + lx, y);
+                    if pb > 180 && pg > 140 && pb > pr + 30 {
+                        beam_px += 1;
+                    }
+                }
+            }
+            ensure!(
+                beam_px >= 3,
+                "{eye_name} 3D controller ray missing alongside mipmapped UI ({beam_px} px)"
+            );
+        }
+
+        // 7. Translucent `1600 × 1200` premultiplied-alpha mipmap check over stereo 3D world:
+        //    even texels are opaque red `[255, 0, 0, 255]`, odd texels are zero-alpha straight
+        //    blue `[0, 0, 255, 0]`. `UI_RASTER` premultiplies odd texels to `[0, 0, 0, 0]`,
+        //    `gl.generate_mipmap` filters `2 × 2` blocks to premultiplied `[128, 0, 0, 128]`
+        //    with zero blue bleed, and `XrPass` composites `50%` red over the `[0, 255, 0]`
+        //    green 3D world to smooth `[128, 128, 0]` across both eyes.
+        let mut trans_checker_bytes =
+            vec![0u8; (XR_UI_TARGET_WIDTH * XR_UI_TARGET_HEIGHT * 4) as usize];
+        for y in 0..XR_UI_TARGET_HEIGHT {
+            for x in 0..XR_UI_TARGET_WIDTH {
+                let px = if (x + y) % 2 == 0 {
+                    [255u8, 0, 0, 255]
+                } else {
+                    [0u8, 0, 255, 0]
+                };
+                let i = ((y * XR_UI_TARGET_WIDTH + x) * 4) as usize;
+                trans_checker_bytes[i..i + 4].copy_from_slice(&px);
+            }
+        }
+        let trans_checker = r.create_rgba_texture(
+            XR_UI_TARGET_WIDTH,
+            XR_UI_TARGET_HEIGHT,
+            &trans_checker_bytes,
+        );
+        let trans_list = DrawList {
+            world: Some(f),
+            quads: vec![Quad::new(Rect::SCREEN, &trans_checker)],
+            ramp: None,
+            ..Default::default()
+        };
+        r.render_xr(
+            crate::XrTarget::Framebuffer(&ext_fb, (layer_w, layer_h)),
+            &trans_list,
+            Color::BLACK,
+            &quad,
+            &xr_views,
+            None,
+        );
+        let mip_trans_rgba =
+            read_layer(&r, "minified mipmapped translucent HUD over stereo world")?;
+        ensure_eq!(
+            r.presentation_target().map(|t| t.1),
+            Some(false),
+            "unramped 1x stereo world in render_xr used direct path"
+        );
+        for (eye_name, x0) in [("left", 76u32), ("right", eye_w + 44)] {
+            for y in 60..68u32 {
+                for x in x0..x0 + 8 {
+                    let p = pixel(&mip_trans_rgba, layer_w, x, y);
+                    ensure!(
+                        p[2] <= 2,
+                        "{eye_name} zero-alpha blue bled into translucent UI mipmaps: {p:?}"
+                    );
+                    expect_near(
+                        p,
+                        [128, 128, 0],
+                        &format!("{eye_name} premultiplied mipmapped 50% red over green world"),
+                    )?;
+                }
+            }
+        }
+
+        Ok(format!(
+            "world_shift={world_shift:.1}px hud_shift={hud_shift:.1}px ui=1600x1200x11mips"
+        ))
+    })();
+
+    cleanup(&r);
+    check_result
+}
+
+/// Checks #1321 (`docs/architecture/vr.md` §Stereo rendering):
+/// 1. `Renderer::render_stereo_world` runs eye-independent `draw_cells`,
+///    `place_receivers` and `kept` bitvec construction once per stereo frame,
+///    producing identical pixels to independent per-eye rendering while running
+///    the projector pass only once across both eyes.
+/// 2. At `xr_oversample = 2.0`, `ssa_min` and `detail_bounds` stay anchored to
+///    each eye's `1.0×` base viewport (`lod_size = vp_size`) so static draw
+///    calls and progressive mesh detail windows match `xr_oversample = 1.0`
+///    while rendering into the `2×` supersampled offscreen target.
+pub async fn stereo_world_deduplicates_projected_cells_and_keeps_oversample_lod(
+    make: Make<'_>,
+) -> Outcome {
+    use crate::gl::Consts as C;
+    use crate::present::ScreenEffects;
+    use crate::stats::Part;
+    use crate::world::{
+        DetailWindow, ProjectedCell, ProjectedFrame, ProjectedReceiver, cell_view_projection,
+    };
+    use crate::xr::{FovTangents, Pose, StereoEyeInput, StereoViews, XR_WORLD_NEAR};
+    use crate::{Color, Destination};
+
+    let mut r = make();
+    let (eye_w, eye_h) = (64u32, 64u32);
+    let (layer_w, layer_h) = (eye_w * 2, eye_h);
+    let raw = r.gl().context().clone();
+    let ext_tex = raw.create_texture().ok_or("no external texture")?;
+    raw.bind_texture(C::TEXTURE_2D, Some(&ext_tex));
+    raw.tex_storage_2d(C::TEXTURE_2D, 1, C::RGBA8, layer_w as i32, layer_h as i32);
+    let ext_depth = raw.create_texture().ok_or("no external depth")?;
+    raw.bind_texture(C::TEXTURE_2D, Some(&ext_depth));
+    raw.tex_storage_2d(
+        C::TEXTURE_2D,
+        1,
+        C::DEPTH_COMPONENT32F,
+        layer_w as i32,
+        layer_h as i32,
+    );
+    let ext_fb = raw.create_framebuffer().ok_or("no external framebuffer")?;
+    raw.bind_framebuffer(C::DRAW_FRAMEBUFFER, Some(&ext_fb));
+    raw.framebuffer_texture_2d(
+        C::DRAW_FRAMEBUFFER,
+        C::COLOR_ATTACHMENT0,
+        C::TEXTURE_2D,
+        Some(&ext_tex),
+        0,
+    );
+    raw.framebuffer_texture_2d(
+        C::DRAW_FRAMEBUFFER,
+        C::DEPTH_ATTACHMENT,
+        C::TEXTURE_2D,
+        Some(&ext_depth),
+        0,
+    );
+    r.gl().reset_state();
+
+    let cleanup = |r: &Renderer| {
+        let raw = r.gl().context();
+        raw.bind_framebuffer(C::DRAW_FRAMEBUFFER, None);
+        raw.bind_framebuffer(C::READ_FRAMEBUFFER, None);
+        raw.delete_framebuffer(Some(&ext_fb));
+        raw.delete_texture(Some(&ext_depth));
+        raw.delete_texture(Some(&ext_tex));
+        r.gl().reset_state();
+    };
+
+    let read_external = |r: &Renderer| -> Result<Vec<u8>, Problem> {
+        let raw = r.gl().context();
+        let err = raw.get_error();
+        if err != C::NO_ERROR {
+            return Err(Problem::Fail(format!("WebGL error 0x{err:x}")));
+        }
+        raw.bind_framebuffer(C::READ_FRAMEBUFFER, Some(&ext_fb));
+        let mut out = vec![0u8; (layer_w * layer_h * 4) as usize];
+        raw.read_pixels_with_opt_u8_array(
+            0,
+            0,
+            layer_w as i32,
+            layer_h as i32,
+            C::RGBA,
+            C::UNSIGNED_BYTE,
+            Some(&mut out),
+        )
+        .map_err(|e| Problem::Fail(format!("readPixels: {e:?}")))?;
+        r.gl().reset_state();
+        Ok(out)
+    };
+
+    let head = Pose {
+        position: [0.0, 0.0, 0.0],
+        orientation: [0.0, 0.0, 0.0, 1.0],
+    };
+    let ipd = 0.40f32;
+    let sym_fov = FovTangents {
+        left: -1.0,
+        right: 1.0,
+        up: 1.0,
+        down: -1.0,
+    };
+    let stereo = StereoViews::new(
+        head,
+        [
+            StereoEyeInput {
+                pose: Pose {
+                    position: [-ipd * 0.5, 0.0, 0.0],
+                    orientation: head.orientation,
+                },
+                fov: sym_fov,
+                viewport: [0, 0, eye_w as i32, eye_h as i32],
+            },
+            StereoEyeInput {
+                pose: Pose {
+                    position: [ipd * 0.5, 0.0, 0.0],
+                    orientation: head.orientation,
+                },
+                fov: sym_fov,
+                viewport: [eye_w as i32, 0, eye_w as i32, eye_h as i32],
+            },
+        ],
+        XR_WORLD_NEAR,
+        100.0,
+    )
+    .ok_or("invalid stereo rig")?;
+    let dest = Destination::Framebuffer(&ext_fb, [0, 0, layer_w as i32, layer_h as i32]);
+
+    let check_result = (|| -> Result<String, Problem> {
+        // --- Part 1: Projected shadows (`ProjectedFrame`) + `kept` bitvec deduplication ---
+        let half_green = r.create_rgba_texture(1, 1, &[0, 128, 0, 0]);
+        let white = r.create_rgba_texture(1, 1, &[255, 255, 255, 255]);
+
+        // Draw 0: horizontal caster floor at `y = -1.0` (`[-4..4] × [-2..6]`,
+        // clockwise when viewed from `+y` above by `cell_view_projection`).
+        // Hidden from the camera pass via `drawn = [false, true]` so it affects
+        // the image strictly through `draw_cells` + `place_receivers`.
+        let floor_data: Vec<u8> = [
+            [-4.0, -1.0, -2.0],
+            [-4.0, -1.0, 6.0],
+            [4.0, -1.0, 6.0],
+            [4.0, -1.0, -2.0],
+        ]
+        .into_iter()
+        .flat_map(|p| vertex(p, 0, 0, [0xFF, 0xFF, 0xFF, 0xFF, 0, 0, 0, 0]))
+        .collect();
+        let floor_geom = LevelGeom {
+            header: None,
+            vertex_buffers: vec![VertexBuffer {
+                elements: Layout::VertexLit.elements(),
+                layout: Some(Layout::VertexLit),
+                stride: 32,
+                vertex_count: 4,
+                data: floor_data,
+            }],
+            index_buffers: vec![vec![0, 1, 2, 0, 2, 3]],
+            progressive_meshes: Vec::new(),
+        };
+
+        // Draw 1: vertical object receiver at `z = 2.0` (`x` in `[-0.35, 0.35]`,
+        // `y` in `[-0.8, 0.8]`).
+        let q = |v: f32| (v * 32767.0 / 12.0).round() as i16;
+        let obj_vertices: Vec<u8> = [[-0.35, -0.8], [-0.35, 0.8], [0.35, 0.8], [0.35, -0.8]]
+            .into_iter()
+            .flat_map(|[x, y]| model_vertex([q(x), q(y), 0], TOWARDS, [0, 0]))
+            .collect();
+        let obj_geom = ObjectGeometry {
+            vertices: obj_vertices,
+            indices: vec![0, 1, 2, 0, 2, 3],
+            windows: Vec::new(),
+        };
+        let proj_surfaces = [
+            surface(Program::SelfLight, Some(half_green)),
+            surface(Program::Model, Some(white.clone())),
+        ];
+        let mut recv_transform = IDENTITY;
+        recv_transform[3] = [0.0, 0.0, 2.0, 1.0];
+        let proj_draws = [
+            WorldDraw {
+                surface: 0,
+                index_count: 6,
+                sphere: [0.0, -1.0, 2.0, 6.0],
+                ..draw(0, None)
+            },
+            WorldDraw {
+                surface: 1,
+                index_count: 6,
+                transform: recv_transform,
+                sphere: [0.0, 0.0, 2.0, 2.0],
+                object: Some([0.0; 4]),
+                ..draw(1, None)
+            },
+        ];
+
+        let make_proj_frame = |r: &mut Renderer| -> Result<WorldFrame, Problem> {
+            let world = r
+                .create_world_with(&floor_geom, &obj_geom, &proj_surfaces, &proj_draws, None)
+                .map_err(fail("projected stereo world"))?;
+            let centre = [0.0, 0.0, 2.0];
+            let h = 2.2;
+            let mut f = frame(world, None);
+            f.effects = Some(ScreenEffects::identity());
+            f.stereo = Some(stereo.eyes);
+            f.drawn = Some(Arc::new(vec![false, true]));
+            f.projected = Some(ProjectedFrame {
+                cells: vec![Arc::new(ProjectedCell {
+                    version: 1,
+                    slot: 0,
+                    view_projection: cell_view_projection(centre, h),
+                    clear: [128, 0, 0, 0],
+                    draws: vec![0],
+                })],
+                receivers: vec![ProjectedReceiver {
+                    draw: 1,
+                    slot: 0,
+                    centre,
+                    h,
+                }],
+                lerp: 0.0,
+            });
+            Ok(f)
+        };
+
+        // Reference: render left eye alone on one fresh world and right eye alone
+        // on a second fresh world, then stitch both halves.
+        let mut f_left_only = make_proj_frame(&mut r)?;
+        f_left_only.stereo.as_mut().unwrap()[1].viewport = [eye_w as i32, 0, 0, 0];
+        r.render(
+            &dest,
+            &DrawList {
+                world: Some(f_left_only),
+                ..Default::default()
+            },
+            Color::BLACK,
+        );
+        let rgba_left_only = read_external(&r)?;
+
+        let mut f_right_only = make_proj_frame(&mut r)?;
+        f_right_only.stereo.as_mut().unwrap()[0].viewport = [0, 0, 0, 0];
+        r.render(
+            &dest,
+            &DrawList {
+                world: Some(f_right_only),
+                ..Default::default()
+            },
+            Color::BLACK,
+        );
+        let rgba_right_only = read_external(&r)?;
+
+        let mut rgba_reference = vec![0u8; rgba_left_only.len()];
+        for y in 0..eye_h {
+            let row = (y * layer_w * 4) as usize;
+            let half = (eye_w * 4) as usize;
+            rgba_reference[row..row + half].copy_from_slice(&rgba_left_only[row..row + half]);
+            rgba_reference[row + half..row + 2 * half]
+                .copy_from_slice(&rgba_right_only[row + half..row + 2 * half]);
+        }
+
+        // Combined stereo frame on a fresh world: `draw_cells` runs ONCE across
+        // both eyes (`passes == 6`: 1 projector + 1 external clear + 2 * (world + post);
+        // `Screen` draws == 3: 1 cell draw + 2 eye post quads; `WorldEarly` draws == 2:
+        // 1 receiver draw per eye with draw 0 filtered out by `kept`).
+        let f_proj = make_proj_frame(&mut r)?;
+        let proj_list = DrawList {
+            world: Some(f_proj),
+            ..Default::default()
+        };
+        r.take_frame_stats();
+        r.render(&dest, &proj_list, Color::BLACK);
+        let stats_proj = r.take_frame_stats();
+        let rgba_stereo = read_external(&r)?;
+
+        ensure_eq!(
+            stats_proj.passes,
+            2,
+            "direct stereo projected frame runs 1 projector pass + 1 external stereo pass"
+        );
+        ensure_eq!(
+            stats_proj.part(Part::Screen).draws,
+            1,
+            "direct stereo projected frame draws cell geometry once with zero post quads"
+        );
+        ensure_eq!(
+            stats_proj.part(Part::WorldEarly).draws,
+            2,
+            "kept bitvec culls caster draw 0 and submits receiver draw 1 once per eye"
+        );
+        // At `z = 2.0`, `ipd = 0.40`, `fov = ±1.0`:
+        // left eye (`x = -0.20`) projects `x = 0` to `ndc.x = +0.10` -> `lx ≈ 35.7`;
+        // right eye (`x = +0.20`) projects `x = 0` to `ndc.x = -0.10` -> `rx ≈ 29.3`.
+        expect_near(
+            pixel(&rgba_stereo, layer_w, 36, 32),
+            [0, 255, 0],
+            "left eye receiver lit green by projected cell",
+        )?;
+        expect_near(
+            pixel(&rgba_stereo, layer_w, eye_w + 29, 32),
+            [0, 255, 0],
+            "right eye receiver lit green by projected cell",
+        )?;
+        ensure!(
+            rgba_stereo == rgba_reference,
+            "deduplicated stereo projected frame pixels must match independent per-eye renders"
+        );
+
+        // Second stereo frame with the same cell version skips `draw_cells` (`passes == 1`).
+        r.take_frame_stats();
+        r.render(&dest, &proj_list, Color::BLACK);
+        let stats_cached = r.take_frame_stats();
+        let rgba_cached = read_external(&r)?;
+        ensure_eq!(
+            stats_cached.passes,
+            1,
+            "cached stereo cell runs a single direct stereo pass"
+        );
+        ensure_eq!(
+            stats_cached.part(Part::Screen).draws,
+            0,
+            "cached direct stereo cell draws zero post quads"
+        );
+        ensure!(
+            rgba_cached == rgba_stereo,
+            "cached stereo projected frame pixels must match first render"
+        );
+
+        // --- Part 2: Oversample-independent `ssa_min` and `detail_bounds` (#1321) ---
+        let red = r.create_rgba_texture(1, 1, &[255, 0, 0, 255]);
+        // Progressive visual at `z = 2.0`: window 0 green (`[0, 0x7F, 0, 0xFF]`),
+        // window 1 blue (`[0x7F, 0, 0, 0xFF]`).
+        let mut lod_data = Vec::new();
+        for colour in [[0, 0x7F, 0, 0xFF], [0x7F, 0, 0, 0xFF]] {
+            let mut rest = [0u8; 8];
+            rest[..4].copy_from_slice(&colour);
+            for p in [
+                [-0.35, -0.8, 2.0],
+                [-0.35, 0.8, 2.0],
+                [0.35, 0.8, 2.0],
+                [0.35, -0.8, 2.0],
+            ] {
+                lod_data.extend(vertex(p, 0, 0, rest));
+            }
+        }
+        // Small distant triangle at `z = 10.0` (vertices `8..11`).
+        for p in [
+            [-0.05, -0.05, 10.0],
+            [-0.05, 0.05, 10.0],
+            [0.05, -0.05, 10.0],
+        ] {
+            lod_data.extend(vertex(p, 0, 0, [0xFF, 0xFF, 0xFF, 0xFF, 0, 0, 0, 0]));
+        }
+        let lod_geom = LevelGeom {
+            header: None,
+            vertex_buffers: vec![VertexBuffer {
+                elements: Layout::VertexLit.elements(),
+                layout: Some(Layout::VertexLit),
+                stride: 32,
+                vertex_count: 11,
+                data: lod_data,
+            }],
+            index_buffers: vec![vec![0, 1, 2, 0, 2, 3, 4, 5, 6, 4, 6, 7, 8, 9, 10]],
+            progressive_meshes: Vec::new(),
+        };
+        let lod_objects = ObjectGeometry {
+            windows: vec![DetailWindow::new(0, 2), DetailWindow::new(6, 2)],
+            ..ObjectGeometry::default()
+        };
+        let lod_surfaces = [
+            surface(Program::VertexLit, Some(white)),
+            surface(Program::SelfLight, Some(red)),
+        ];
+        // - Draw 0 (`z = 2.0`, `d² = 4.04`, `r = 1.212` -> `m = 0.30`):
+        //   at `lod_size = (64, 64)` (`detail_bounds = [0.1111, 1.7778]`), `q = 0.337 < 0.5`
+        //   selects coarse window 1 (blue), whereas `(128, 128)` would give `q = 0.808 > 0.5`
+        //   (green window 0).
+        // - Draw 1 (`z = 10.0`, `d² = 100.04`, `r = 0.15` -> `m = 0.00150`):
+        //   below `ssa_min(64, 64, 90°, 1.0) = 0.00299` (culled), whereas `ssa_min(128, 128)`
+        //   (`0.000748`) would submit it in both eyes.
+        let lod_draws = [
+            WorldDraw {
+                surface: 0,
+                index_count: 12,
+                sphere: [0.0, 0.0, 2.0, 1.212],
+                windows: [0, 2],
+                ..draw(0, None)
+            },
+            WorldDraw {
+                surface: 1,
+                first_index: 12,
+                index_count: 3,
+                sphere: [0.0, 0.0, 10.0, 0.15],
+                ..draw(1, None)
+            },
+        ];
+        let lod_world = r
+            .create_world_from(
+                &mut lod_geom.source(),
+                &lod_objects,
+                &lod_surfaces,
+                &lod_draws,
+                None,
+            )
+            .map_err(fail("lod stereo world"))?;
+        let mut f_lod = frame(lod_world, None);
+        f_lod.effects = Some(ScreenEffects::identity());
+        f_lod.stereo = Some(stereo.eyes);
+        let lod_list = DrawList {
+            world: Some(f_lod),
+            ..Default::default()
+        };
+
+        r.set_xr_oversample(1.0);
+        r.take_frame_stats();
+        r.render(&dest, &lod_list, Color::BLACK);
+        let stats_1x = r.take_frame_stats();
+        let rgba_1x = read_external(&r)?;
+        ensure_eq!(
+            r.presentation_target(),
+            None,
+            "1x direct stereo allocates no offscreen presentation target"
+        );
+        ensure_eq!(
+            stats_1x.part(Part::WorldEarly).draws,
+            2,
+            "1x submits only near progressive draw in each eye"
+        );
+        expect_near(
+            pixel(&rgba_1x, layer_w, 36, 32),
+            [0, 0, 0xFE],
+            "1x left eye draws coarse window 1 (blue)",
+        )?;
+        expect_near(
+            pixel(&rgba_1x, layer_w, eye_w + 29, 32),
+            [0, 0, 0xFE],
+            "1x right eye draws coarse window 1 (blue)",
+        )?;
+
+        r.set_xr_oversample(2.0);
+        r.take_frame_stats();
+        r.render(&dest, &lod_list, Color::BLACK);
+        let stats_2x = r.take_frame_stats();
+        let rgba_2x = read_external(&r)?;
+        r.set_xr_oversample(1.0);
+
+        ensure_eq!(
+            r.presentation_target(),
+            Some(((eye_w * 2, eye_h * 2), true)),
+            "2x supersampled offscreen stereo target"
+        );
+        ensure_eq!(
+            stats_2x.part(Part::WorldEarly).draws,
+            stats_1x.part(Part::WorldEarly).draws,
+            "2x oversample keeps identical stereo static draw count as 1x"
+        );
+        expect_near(
+            pixel(&rgba_2x, layer_w, 36, 32),
+            [0, 0, 0xFE],
+            "2x left eye keeps 1x coarse window 1 (blue)",
+        )?;
+        expect_near(
+            pixel(&rgba_2x, layer_w, eye_w + 29, 32),
+            [0, 0, 0xFE],
+            "2x right eye keeps 1x coarse window 1 (blue)",
+        )?;
+
+        Ok(format!(
+            "proj_passes={}/{} draws_1x={} draws_2x={}",
+            stats_proj.passes,
+            stats_cached.passes,
+            stats_1x.part(Part::WorldEarly).draws,
+            stats_2x.part(Part::WorldEarly).draws,
+        ))
+    })();
+
+    cleanup(&r);
+    check_result
+}
+
+/// Checks #1322 (`docs/architecture/vr.md` §Stereo rendering):
+/// 1. At `1.0×` (`xr_oversample == 1.0`, no active `ScreenEffects`, no
+///    distortion, no gamma ramp), `render` (`Destination::Framebuffer`) and `render_xr` render
+///    directly into `XRWebGLLayer.framebuffer` (`post.used == false`, zero
+///    offscreen `Owner::Targets` bytes, `passes == 1`) and produce
+///    pixel-for-pixel identical output to the offscreen `PostProcess` path
+///    across culled 3D triangles (`FrontFace::Cw`/`Ccw`), depth occlusion,
+///    sky, detail objects, particles, and non-tiling eye viewports with
+///    scissored black padding.
+/// 2. Enabling active `ScreenEffects`, distortion-queue particles (including
+///    the very first frame a distortion batch appears), `ramp = Some(...)`, or
+///    `xr_oversample > 1.0` automatically switches to the offscreen
+///    `PostProcess` target (`post.used == true`) and returns to direct
+///    (`post.used == false`) once cleared.
+pub async fn direct_stereo_world_matches_offscreen_and_falls_back_on_effects(
+    make: Make<'_>,
+) -> Outcome {
+    use crate::gl::Consts as C;
+    use crate::present::ScreenEffects;
+    use crate::xr::{
+        FovTangents, Pose, StereoEyeInput, StereoViews, TheatreQuad, XR_WORLD_NEAR, XrEyeView,
+    };
+    use crate::{Color, Destination};
+
+    let mut r = make();
+    let (eye_w, eye_h) = (66u32, 64u32);
+    let (layer_w, layer_h) = (eye_w * 2, eye_h);
+    let raw = r.gl().context().clone();
+    let ext_tex = raw.create_texture().ok_or("no external texture")?;
+    raw.bind_texture(C::TEXTURE_2D, Some(&ext_tex));
+    raw.tex_storage_2d(C::TEXTURE_2D, 1, C::RGBA8, layer_w as i32, layer_h as i32);
+    let ext_depth = raw.create_texture().ok_or("no external depth")?;
+    raw.bind_texture(C::TEXTURE_2D, Some(&ext_depth));
+    raw.tex_storage_2d(
+        C::TEXTURE_2D,
+        1,
+        C::DEPTH_COMPONENT32F,
+        layer_w as i32,
+        layer_h as i32,
+    );
+    let ext_fb = raw.create_framebuffer().ok_or("no external framebuffer")?;
+    raw.bind_framebuffer(C::DRAW_FRAMEBUFFER, Some(&ext_fb));
+    raw.framebuffer_texture_2d(
+        C::DRAW_FRAMEBUFFER,
+        C::COLOR_ATTACHMENT0,
+        C::TEXTURE_2D,
+        Some(&ext_tex),
+        0,
+    );
+    raw.framebuffer_texture_2d(
+        C::DRAW_FRAMEBUFFER,
+        C::DEPTH_ATTACHMENT,
+        C::TEXTURE_2D,
+        Some(&ext_depth),
+        0,
+    );
+    r.gl().reset_state();
+
+    let cleanup = |r: &Renderer| {
+        let raw = r.gl().context();
+        raw.bind_framebuffer(C::DRAW_FRAMEBUFFER, None);
+        raw.bind_framebuffer(C::READ_FRAMEBUFFER, None);
+        raw.delete_framebuffer(Some(&ext_fb));
+        raw.delete_texture(Some(&ext_depth));
+        raw.delete_texture(Some(&ext_tex));
+        r.gl().reset_state();
+    };
+
+    let read_external = |r: &Renderer, label: &str| -> Result<Vec<u8>, Problem> {
+        let raw = r.gl().context();
+        let err = raw.get_error();
+        ensure_eq!(err, C::NO_ERROR, "WebGL error after {label}");
+        raw.bind_framebuffer(C::READ_FRAMEBUFFER, Some(&ext_fb));
+        let mut out = vec![0u8; (layer_w * layer_h * 4) as usize];
+        raw.read_pixels_with_opt_u8_array(
+            0,
+            0,
+            layer_w as i32,
+            layer_h as i32,
+            C::RGBA,
+            C::UNSIGNED_BYTE,
+            Some(&mut out),
+        )
+        .map_err(|e| Problem::Fail(format!("readPixels ({label}): {e:?}")))?;
+        r.gl().reset_state();
+        Ok(out)
+    };
+
+    let check_result = (|| -> Result<String, Problem> {
+        let green = r.create_rgba_texture(1, 1, &[0, 255, 0, 255]);
+        let red = r.create_rgba_texture(1, 1, &[255, 0, 0, 255]);
+        let blue = r.create_rgba_texture(1, 1, &[0, 0, 255, 255]);
+        let white = r.create_rgba_texture(1, 1, &[255, 255, 255, 255]);
+
+        // Sky cube with BGRA `[120, 80, 0, 255]` -> RGB `(0, 80, 120)`; with
+        // `sky_frame.color = [127, 127, 127, 0]` (`2 * 127/255 ≈ 0.996`), sky
+        // pixels evaluate to `[0, 80, 120]` (`<= 127`, invariant under
+        // `postprocess`'s `256/255` identity factor).
+        let sky_cube = dds_texture(&r, true, [120, 80, 0, 255])?;
+        let sky_clouds = dds_texture(&r, false, [255; 4])?;
+        let sky_textures = SkyTextures {
+            sections: vec![SkySection {
+                cube: sky_cube,
+                clouds: sky_clouds,
+                sun: None,
+            }],
+        };
+        let sky_frame = SkyFrame {
+            section: 0,
+            sun_section: 0,
+            color: [127, 127, 127, 0],
+            rotation: 0.0,
+            clouds: None,
+            sun: None,
+        };
+
+        // Static world geometry:
+        // - Draw 0 (`surface 0`, `z = 2.0`): front-facing (`CW`) green diagonal triangle.
+        // - Draw 1 (`surface 1`, `z = 3.0`, drawn after Draw 0): front-facing (`CW`) red quad,
+        //   partially occluded by Draw 0 (`z = 2.0`) and partially exposed in upper-right.
+        // - Draw 2 (`surface 2`, `z = 1.1`): closer back-facing (`CCW`) blue quad, culled by
+        //   unflipped `FrontFace::Cw`.
+        let mut geom_bytes = Vec::new();
+        for p in [
+            [-0.45, -0.55, 2.0],
+            [-0.45, 0.75, 2.0],
+            [0.55, -0.55, 2.0],
+            [-0.35, -0.35, 3.0],
+            [-0.35, 0.55, 3.0],
+            [0.45, 0.55, 3.0],
+            [0.45, -0.35, 3.0],
+            [0.80, -0.80, 1.1],
+            [0.80, 0.80, 1.1],
+            [-0.80, 0.80, 1.1],
+            [-0.80, -0.80, 1.1],
+        ] {
+            geom_bytes.extend(vertex(p, 0, 0, [0xFF, 0xFF, 0xFF, 0xFF, 0, 0, 0, 0]));
+        }
+        let g = LevelGeom {
+            header: None,
+            vertex_buffers: vec![VertexBuffer {
+                elements: Layout::VertexLit.elements(),
+                layout: Some(Layout::VertexLit),
+                stride: 32,
+                vertex_count: 11,
+                data: geom_bytes,
+            }],
+            index_buffers: vec![vec![0, 1, 2, 3, 4, 5, 3, 5, 6, 7, 8, 9, 7, 9, 10]],
+            progressive_meshes: Vec::new(),
+        };
+        let surfaces = [
+            surface(Program::SelfLight, Some(green)),
+            surface(Program::SelfLight, Some(red)),
+            surface(Program::SelfLight, Some(blue)),
+        ];
+        let world_draws = [
+            WorldDraw {
+                surface: 0,
+                first_index: 0,
+                index_count: 3,
+                sphere: [0.0, 0.0, 2.0, 3.0],
+                ..draw(0, None)
+            },
+            WorldDraw {
+                surface: 1,
+                first_index: 3,
+                index_count: 6,
+                sphere: [0.0, 0.0, 3.0, 3.0],
+                ..draw(1, None)
+            },
+            WorldDraw {
+                surface: 2,
+                first_index: 9,
+                index_count: 6,
+                sphere: [0.0, 0.0, 1.1, 3.0],
+                ..draw(2, None)
+            },
+        ];
+        let world = r
+            .create_world(&g, &surfaces, &world_draws, Some(&sky_textures))
+            .map_err(fail("direct stereo world"))?;
+
+        // Detail model (`STILL`): unit quad on `y = 0..1`, `x = -0.5..0.5`, lit by
+        // `ambient = [50/255, 50/255, 0]` (`2 * ambient * white = [100, 100, 0]`).
+        let detail_geom = DetailGeometry::new(
+            &[
+                ([-0.5, 0.0, 0.0], [0.5, 0.5]),
+                ([0.5, 0.0, 0.0], [0.5, 0.5]),
+                ([-0.5, 1.0, 0.0], [0.5, 0.5]),
+                ([0.5, 1.0, 0.0], [0.5, 0.5]),
+            ],
+            &[0, 1, 2, 2, 1, 3],
+        );
+        r.set_details(&[detail_geom], &white, false, 4);
+        let detail_frame = DetailFrame {
+            instances: Arc::new(vec![[0.20, -0.45, 1.7, 0.35, 1.0, 0.0, 0.0, 0.0]]),
+            draws: vec![DetailDraw {
+                model: 0,
+                list: STILL,
+                first: 0,
+                count: 1,
+            }],
+            sway: [0.0, 0.0, 1.0, 1.0, 1.0],
+            time: 0.0,
+        };
+
+        // Particles:
+        // - `cw_visible` (`ParticleCull::CounterClockwise` -> `FrontFace::Cw`): white sprite at `z = 1.5`.
+        // - `wide_bottom` (`ParticleCull::CounterClockwise`): blue strip `[-4..4]` at `z = 1.5` testing per-eye scissor.
+        // - `ccw_culled` (`ParticleCull::Clockwise` -> `FrontFace::Ccw`): closer magenta sprite at `z = 1.05`, culled!
+        // - `occluded_behind` (`ParticleCull::None`): dark-green sprite at `z = 2.5` behind Draw 0 (`z = 2.0`).
+        let mut cw_visible = batch(
+            pass(ParticleProgram::Set, ParticleBlend::Off, &white),
+            ParticleQueue::Early,
+            1.0,
+            sprite(-0.22, 0.02, 0.18, 0.42, 1.5, 0xFFFF_FFFF),
+        );
+        cw_visible.cull = ParticleCull::CounterClockwise;
+        let mut wide_bottom = batch(
+            pass(ParticleProgram::Set, ParticleBlend::Off, &white),
+            ParticleQueue::Early,
+            1.0,
+            sprite(-4.0, 4.0, -1.35, -1.10, 1.5, 0xFF00_00FF),
+        );
+        wide_bottom.cull = ParticleCull::CounterClockwise;
+        let mut ccw_culled = batch(
+            pass(ParticleProgram::Set, ParticleBlend::Off, &white),
+            ParticleQueue::Early,
+            1.0,
+            sprite(-1.5, 1.5, -1.5, 1.5, 1.05, 0xFFFF_00FF),
+        );
+        ccw_culled.cull = ParticleCull::Clockwise;
+        let occluded_behind = batch(
+            pass(ParticleProgram::Set, ParticleBlend::Off, &white),
+            ParticleQueue::Early,
+            1.0,
+            sprite(-0.40, -0.22, -0.45, -0.25, 2.5, 0xFF00_6400),
+        );
+        let base_particles = vec![cw_visible, wide_bottom, ccw_culled, occluded_behind];
+
+        let head = Pose {
+            position: [0.0, 0.0, 0.0],
+            orientation: [0.0, 0.0, 0.0, 1.0],
+        };
+        let ipd = 0.40f32;
+        let eye_inputs = [
+            StereoEyeInput {
+                pose: Pose {
+                    position: [-ipd * 0.5, 0.0, 0.0],
+                    orientation: head.orientation,
+                },
+                fov: FovTangents {
+                    left: -1.20,
+                    right: 0.80,
+                    up: 1.0,
+                    down: -1.0,
+                },
+                viewport: [0, 0, eye_w as i32, eye_h as i32],
+            },
+            StereoEyeInput {
+                pose: Pose {
+                    position: [ipd * 0.5, 0.0, 0.0],
+                    orientation: head.orientation,
+                },
+                fov: FovTangents {
+                    left: -0.80,
+                    right: 1.20,
+                    up: 1.0,
+                    down: -1.0,
+                },
+                viewport: [eye_w as i32, 0, eye_w as i32, eye_h as i32],
+            },
+        ];
+        let stereo =
+            StereoViews::new(head, eye_inputs, XR_WORLD_NEAR, 100.0).ok_or("invalid stereo rig")?;
+        let xr_views = eye_inputs.map(XrEyeView::from_input);
+        let quad = TheatreQuad::anchor(head);
+
+        let mut f = frame(world, Some(sky_frame));
+        f.light.ambient = [50.0 / 255.0, 50.0 / 255.0, 0.0];
+        f.clear = [32.0 / 255.0, 0.0, 0.0];
+        f.effects = Some(ScreenEffects::identity());
+        f.details = Some(detail_frame);
+        f.particles = base_particles.clone();
+        f.stereo = Some(stereo.eyes);
+
+        let list = DrawList {
+            world: Some(f.clone()),
+            ..Default::default()
+        };
+
+        // 1. Direct `render` (`Destination::Framebuffer`) and `render_xr` at `1.0×` (`post.used == false`, 0 bytes, 1 pass):
+        r.take_frame_stats();
+        r.render(
+            &crate::Destination::Framebuffer(&ext_fb, [0, 0, layer_w as i32, layer_h as i32]),
+            &list,
+            Color::BLACK,
+        );
+        let stats_direct = r.take_frame_stats();
+        let rgba_direct = read_external(&r, "direct render (Framebuffer)")?;
+        ensure_eq!(
+            r.presentation_target(),
+            None,
+            "direct render (Framebuffer) allocates no PostProcess target"
+        );
+        ensure_eq!(
+            r.gpu_live_of(crate::gl::Owner::Targets).texture_bytes,
+            0,
+            "direct render (Framebuffer) allocates 0 Owner::Targets bytes"
+        );
+        ensure_eq!(
+            stats_direct.passes,
+            1,
+            "direct render (Framebuffer) encodes both eyes in 1 render pass"
+        );
+
+        r.take_frame_stats();
+        r.render_xr(
+            crate::XrTarget::Framebuffer(&ext_fb, (layer_w, layer_h)),
+            &list,
+            Color::BLACK,
+            &quad,
+            &xr_views,
+            None,
+        );
+        let stats_xr = r.take_frame_stats();
+        let rgba_direct_xr = read_external(&r, "direct render_xr")?;
+        ensure_eq!(
+            r.presentation_target(),
+            None,
+            "direct render_xr allocates no PostProcess target"
+        );
+        ensure_eq!(
+            stats_xr.passes,
+            1,
+            "direct render_xr without UI uses 1 pass"
+        );
+        ensure!(
+            rgba_direct_xr == rgba_direct,
+            "direct render_xr and render (Framebuffer) must match byte-for-byte"
+        );
+
+        // Sanity-check that every feature rendered in both eyes and culled/occluded draws did not:
+        for (eye_name, x0) in [("left", 0u32), ("right", eye_w)] {
+            let mut has_sky = false;
+            let mut has_green = false;
+            let mut has_red = false;
+            let mut has_detail = false;
+            let mut has_white = false;
+            for y in 0..eye_h {
+                for lx in 0..eye_w {
+                    let p = pixel(&rgba_direct, layer_w, x0 + lx, y);
+                    ensure!(
+                        !(p[0] > 200 && p[1] < 20 && p[2] > 200),
+                        "{eye_name} back-facing CCW particle was not culled at ({lx}, {y}): {p:?}"
+                    );
+                    if p[0] == 0 && p[1] == 80 && p[2] == 120 {
+                        has_sky = true;
+                    } else if p[0] == 0 && p[1] == 255 && p[2] == 0 {
+                        has_green = true;
+                    } else if p[0] == 255 && p[1] == 0 && p[2] == 0 {
+                        has_red = true;
+                    } else if p[0] == 100 && p[1] == 100 && p[2] == 0 {
+                        has_detail = true;
+                    } else if p[0] == 255 && p[1] == 255 && p[2] == 255 {
+                        has_white = true;
+                    }
+                }
+            }
+            ensure!(
+                has_sky && has_green && has_red && has_detail && has_white,
+                "{eye_name} missing scene features: sky={has_sky} green={has_green} red={has_red} detail={has_detail} white={has_white}"
+            );
+        }
+
+        // Compare pixel-for-pixel against the offscreen `PostProcess` path via an exact
+        // identity gamma ramp (`255 * 257 == 65535`):
+        let identity_ramp: [u16; 256] = std::array::from_fn(|i| (i as u16) * 257);
+        let offscreen_list = DrawList {
+            world: Some(f.clone()),
+            ramp: Some(identity_ramp),
+            ..Default::default()
+        };
+        r.render(
+            &crate::Destination::Framebuffer(&ext_fb, [0, 0, layer_w as i32, layer_h as i32]),
+            &offscreen_list,
+            Color::BLACK,
+        );
+        ensure_eq!(
+            r.presentation_target(),
+            Some(((eye_w, eye_h), true)),
+            "identity-ramped reference routes through offscreen PostProcess target"
+        );
+        let rgba_offscreen = read_external(&r, "offscreen reference")?;
+        if rgba_direct != rgba_offscreen {
+            for y in 0..layer_h {
+                for x in 0..layer_w {
+                    let pd = pixel(&rgba_direct, layer_w, x, y);
+                    let po = pixel(&rgba_offscreen, layer_w, x, y);
+                    ensure_eq!(pd, po, "direct vs offscreen mismatch at ({x}, {y})");
+                }
+            }
+        }
+
+        // 2. Non-tiling eye viewports (`[0, 0, 60, 64]` and `[66, 0, 66, 64]`, gap `60..66`)
+        //    with `sky = None` and non-black `f.clear = [32/255, 0, 0]`:
+        //    eye surround clears to `[32, 0, 0]`, gap `60..66` stays black `[0, 0, 0]`
+        //    (scissored against both `[32, 0, 0]` eye clear and `[-4..4]` wide particle),
+        //    and direct matches offscreen byte-for-byte!
+        let mut asym_eyes = stereo.eyes;
+        asym_eyes[0].viewport = [0, 0, 60, eye_h as i32];
+        let mut f_asym = f.clone();
+        f_asym.sky = None;
+        f_asym.stereo = Some(asym_eyes);
+        let asym_direct_list = DrawList {
+            world: Some(f_asym.clone()),
+            ..Default::default()
+        };
+        let asym_offscreen_list = DrawList {
+            world: Some(f_asym),
+            ramp: Some(identity_ramp),
+            ..Default::default()
+        };
+        r.render(
+            &crate::Destination::Framebuffer(&ext_fb, [0, 0, layer_w as i32, layer_h as i32]),
+            &asym_direct_list,
+            Color::BLACK,
+        );
+        ensure_eq!(
+            r.presentation_target(),
+            Some(((eye_w, eye_h), false)),
+            "non-tiling unramped 1x uses direct path (post.used == false)"
+        );
+        let rgba_asym_direct = read_external(&r, "non-tiling direct")?;
+        ensure_eq!(
+            pixel(&rgba_asym_direct, layer_w, 2, 60),
+            [32, 0, 0, 255],
+            "left eye outer clear colour",
+        );
+        for y in 0..eye_h {
+            for x in 60..66u32 {
+                ensure_eq!(
+                    pixel(&rgba_asym_direct, layer_w, x, y),
+                    [0, 0, 0, 255],
+                    "non-tiling gap ({x}, {y}) stays black without clear/particle bleed",
+                );
+            }
+        }
+        r.render(
+            &crate::Destination::Framebuffer(&ext_fb, [0, 0, layer_w as i32, layer_h as i32]),
+            &asym_offscreen_list,
+            Color::BLACK,
+        );
+        ensure_eq!(
+            r.presentation_target(),
+            Some(((eye_w, eye_h), true)),
+            "non-tiling ramped reference uses offscreen path"
+        );
+        let rgba_asym_offscreen = read_external(&r, "non-tiling offscreen")?;
+        if rgba_asym_direct != rgba_asym_offscreen {
+            for y in 0..layer_h {
+                for x in 0..layer_w {
+                    ensure_eq!(
+                        pixel(&rgba_asym_direct, layer_w, x, y),
+                        pixel(&rgba_asym_offscreen, layer_w, x, y),
+                        "non-tiling direct vs offscreen mismatch at ({x}, {y})"
+                    );
+                }
+            }
+        }
+
+        // 3a. Active `ScreenEffects` (`color_add = [64, 0, 0]` -> `+128` red after `postprocess` `* 2.0`)
+        //     switches to offscreen (`post.used == true`) and returns to direct when cleared:
+        let mut f_tinted = f.clone();
+        let mut tint = ScreenEffects::identity();
+        tint.color_add = [64, 0, 0];
+        f_tinted.effects = Some(tint);
+        r.render(
+            &crate::Destination::Framebuffer(&ext_fb, [0, 0, layer_w as i32, layer_h as i32]),
+            &DrawList {
+                world: Some(f_tinted),
+                ..Default::default()
+            },
+            Color::BLACK,
+        );
+        ensure_eq!(
+            r.presentation_target(),
+            Some(((eye_w, eye_h), true)),
+            "active ScreenEffects routes through offscreen PostProcess"
+        );
+        let rgba_tinted = read_external(&r, "tinted stereo")?;
+        expect_near(
+            pixel(&rgba_tinted, layer_w, 2, 60),
+            [128, 80, 120],
+            "active ScreenEffects red tint applied to sky",
+        )?;
+        r.render(
+            &crate::Destination::Framebuffer(&ext_fb, [0, 0, layer_w as i32, layer_h as i32]),
+            &list,
+            Color::BLACK,
+        );
+        ensure_eq!(
+            r.presentation_target(),
+            Some(((eye_w, eye_h), false)),
+            "clearing ScreenEffects switches back to direct path"
+        );
+        ensure!(
+            read_external(&r, "restored after ScreenEffects")? == rgba_direct,
+            "restored direct pixels match baseline"
+        );
+
+        // 3b. Distortion particles (`ParticleQueue::Distortion`) route through offscreen
+        //     `t.scene` + `t.distortion` immediately on the VERY FIRST frame they appear,
+        //     then return to direct once gone:
+        let distort_map = r.create_rgba_texture(1, 1, &[255, 127, 0, 255]);
+        let mut distort_pass = pass(ParticleProgram::Distort, ParticleBlend::Alpha, &white);
+        distort_pass.distort = Some(distort_map);
+        let mut f_distort = f.clone();
+        f_distort.particles.push(batch(
+            distort_pass,
+            ParticleQueue::Distortion,
+            1.0,
+            sprite(-2.0, 2.0, -2.0, 2.0, 1.2, 0xFFFF_FFFF),
+        ));
+        r.render(
+            &crate::Destination::Framebuffer(&ext_fb, [0, 0, layer_w as i32, layer_h as i32]),
+            &DrawList {
+                world: Some(f_distort),
+                ..Default::default()
+            },
+            Color::BLACK,
+        );
+        ensure_eq!(
+            r.presentation_target(),
+            Some(((eye_w, eye_h), true)),
+            "first frame with distortion particle routes through offscreen PostProcess"
+        );
+        let rgba_distorted = read_external(&r, "first-frame distortion")?;
+        ensure!(
+            rgba_distorted != rgba_direct,
+            "distortion particle shifted scene pixels on its very first frame"
+        );
+        // Next frame without visible distortion returns immediately to direct (`post.used == false`):
+        r.render(
+            &crate::Destination::Framebuffer(&ext_fb, [0, 0, layer_w as i32, layer_h as i32]),
+            &list,
+            Color::BLACK,
+        );
+        ensure_eq!(
+            r.presentation_target(),
+            Some(((eye_w, eye_h), false)),
+            "frame immediately following distortion returns straight to direct path"
+        );
+        ensure!(
+            read_external(&r, "restored after distortion")? == rgba_direct,
+            "restored direct pixels after distortion match baseline"
+        );
+
+        // 3c. `xr_oversample > 1.0` (`1.5×` -> `99 × 96`) switches to offscreen and returns
+        //     immediately to direct when reset to `1.0×`:
+        r.set_xr_oversample(1.5);
+        r.render(
+            &Destination::Framebuffer(&ext_fb, [0, 0, layer_w as i32, layer_h as i32]),
+            &list,
+            Color::BLACK,
+        );
+        ensure_eq!(
+            r.presentation_target(),
+            Some(((99, 96), true)),
+            "1.5x oversample routes through 99x96 offscreen PostProcess target"
+        );
+        r.set_xr_oversample(1.0);
+        r.render(
+            &crate::Destination::Framebuffer(&ext_fb, [0, 0, layer_w as i32, layer_h as i32]),
+            &list,
+            Color::BLACK,
+        );
+        ensure_eq!(
+            r.presentation_target(),
+            Some(((99, 96), false)),
+            "resetting oversample to 1.0x returns immediately to direct path"
+        );
+        ensure!(
+            read_external(&r, "restored after oversample")? == rgba_direct,
+            "restored direct pixels after oversample match baseline"
+        );
+
+        Ok(format!(
+            "direct_passes={} pixels={}B exact_match=true",
+            stats_direct.passes,
+            rgba_direct.len()
+        ))
+    })();
+
+    cleanup(&r);
+    check_result
+}
+
+/// Verifies single-pass WebGL 2 stereo multiview (`OCULUS_multiview` /
+/// `OVR_multiview2`) across both the direct `XRProjectionLayer` (`texture-array`)
+/// fast path (including `XrPass` world-space UI quad + controller ray) and the
+/// offscreen `PostProcess` / `Ramp` paths (`ScreenEffects`, `2.0×` oversample,
+/// distortion particles, gamma ramp, and `XRWebGLLayer` presentation), matching
+/// sequential two-pass stereo while cutting `render.world` draw calls in half
+/// (`#1323`).
+pub(super) async fn single_pass_multiview_matches_two_pass_and_halves_world_draws(
+    make: Make<'_>,
+) -> Outcome {
+    use crate::billboards::{BillboardDraw, BillboardFrame, BillboardVertex};
+    use crate::details::{DetailDraw, DetailFrame, DetailGeometry, STILL};
+    use crate::particles::{ParticleBlend, ParticleCull, ParticleProgram, ParticleQueue};
+    use crate::present::ScreenEffects;
+    use crate::stats::Part;
+    use crate::xr::{
+        ControllerRay, FovTangents, Pose, StereoEyeInput, StereoViews, TheatreQuad, XR_WORLD_NEAR,
+        XrEyeView,
+    };
+    use crate::{Color, Quad};
+    use web_sys::WebGl2RenderingContext as C;
+
+    let mut r = make();
+    let Some(mv_mode) = r.multiview_mode() else {
+        ensure!(
+            !r.supports_multiview(),
+            "supports_multiview must be false when multiview_mode is None on fresh renderer"
+        );
+        return Err(Problem::Skip(
+            "WebGL 2 context exposes neither OCULUS_multiview nor OVR_multiview2".into(),
+        ));
+    };
+
+    let (eye_w, eye_h) = (64u32, 64u32);
+    let (layer_w, layer_h) = (eye_w * 2, eye_h);
+    let raw = r.gl().context().clone();
+
+    // 1. Side-by-side 2D external framebuffer (`XRWebGLLayer` reference).
+    let ext_tex = raw.create_texture().ok_or("no external texture")?;
+    raw.bind_texture(C::TEXTURE_2D, Some(&ext_tex));
+    raw.tex_storage_2d(C::TEXTURE_2D, 1, C::RGBA8, layer_w as i32, layer_h as i32);
+    let ext_depth = raw.create_texture().ok_or("no external depth")?;
+    raw.bind_texture(C::TEXTURE_2D, Some(&ext_depth));
+    raw.tex_storage_2d(
+        C::TEXTURE_2D,
+        1,
+        C::DEPTH_COMPONENT32F,
+        layer_w as i32,
+        layer_h as i32,
+    );
+    let ext_fb = raw.create_framebuffer().ok_or("no external framebuffer")?;
+    raw.bind_framebuffer(C::DRAW_FRAMEBUFFER, Some(&ext_fb));
+    raw.framebuffer_texture_2d(
+        C::DRAW_FRAMEBUFFER,
+        C::COLOR_ATTACHMENT0,
+        C::TEXTURE_2D,
+        Some(&ext_tex),
+        0,
+    );
+    raw.framebuffer_texture_2d(
+        C::DRAW_FRAMEBUFFER,
+        C::DEPTH_ATTACHMENT,
+        C::TEXTURE_2D,
+        Some(&ext_depth),
+        0,
+    );
+
+    // 2. 2-layer `TEXTURE_2D_ARRAY` external color swapchain (`XRProjectionLayer`)
+    //    and a readback framebuffer for layers 0 and 1.
+    let mv_tex = raw.create_texture().ok_or("no multiview array texture")?;
+    raw.bind_texture(C::TEXTURE_2D_ARRAY, Some(&mv_tex));
+    raw.tex_storage_3d(
+        C::TEXTURE_2D_ARRAY,
+        1,
+        C::RGBA8,
+        eye_w as i32,
+        eye_h as i32,
+        2,
+    );
+    let read_fb = raw.create_framebuffer().ok_or("no readback framebuffer")?;
+    r.gl().reset_state();
+
+    let cleanup = |r: &Renderer| {
+        let raw = r.gl().context();
+        raw.bind_framebuffer(C::DRAW_FRAMEBUFFER, None);
+        raw.bind_framebuffer(C::READ_FRAMEBUFFER, None);
+        raw.delete_framebuffer(Some(&read_fb));
+        raw.delete_framebuffer(Some(&ext_fb));
+        raw.delete_texture(Some(&mv_tex));
+        raw.delete_texture(Some(&ext_depth));
+        raw.delete_texture(Some(&ext_tex));
+        r.gl().reset_state();
+    };
+
+    let read_external = |r: &Renderer, label: &str| -> Result<Vec<u8>, Problem> {
+        let raw = r.gl().context();
+        let err = raw.get_error();
+        ensure_eq!(err, C::NO_ERROR, "WebGL error after {label}");
+        raw.bind_framebuffer(C::READ_FRAMEBUFFER, Some(&ext_fb));
+        let mut out = vec![0u8; (layer_w * layer_h * 4) as usize];
+        raw.read_pixels_with_opt_u8_array(
+            0,
+            0,
+            layer_w as i32,
+            layer_h as i32,
+            C::RGBA,
+            C::UNSIGNED_BYTE,
+            Some(&mut out),
+        )
+        .map_err(|e| Problem::Fail(format!("readPixels ({label}): {e:?}")))?;
+        r.gl().reset_state();
+        Ok(out)
+    };
+
+    // Reads layers 0 and 1 of `mv_tex` and stitches them side-by-side (`layer 0` at
+    // `x = 0..eye_w`, `layer 1` at `x = eye_w..2*eye_w`) to match `ext_fb` layout.
+    let read_multiview = |r: &Renderer, label: &str| -> Result<Vec<u8>, Problem> {
+        let raw = r.gl().context();
+        let err = raw.get_error();
+        ensure_eq!(err, C::NO_ERROR, "WebGL error after {label}");
+        raw.bind_framebuffer(C::READ_FRAMEBUFFER, Some(&read_fb));
+        let mut stitched = vec![0u8; (layer_w * layer_h * 4) as usize];
+        let mut layer_buf = vec![0u8; (eye_w * eye_h * 4) as usize];
+        for layer in 0..2u32 {
+            raw.framebuffer_texture_layer(
+                C::READ_FRAMEBUFFER,
+                C::COLOR_ATTACHMENT0,
+                Some(&mv_tex),
+                0,
+                layer as i32,
+            );
+            raw.read_pixels_with_opt_u8_array(
+                0,
+                0,
+                eye_w as i32,
+                eye_h as i32,
+                C::RGBA,
+                C::UNSIGNED_BYTE,
+                Some(&mut layer_buf),
+            )
+            .map_err(|e| Problem::Fail(format!("readPixels layer {layer} ({label}): {e:?}")))?;
+            for y in 0..eye_h {
+                let src = (y * eye_w * 4) as usize;
+                let dst = ((y * layer_w + layer * eye_w) * 4) as usize;
+                let row_bytes = (eye_w * 4) as usize;
+                stitched[dst..dst + row_bytes].copy_from_slice(&layer_buf[src..src + row_bytes]);
+            }
+        }
+        r.gl().reset_state();
+        Ok(stitched)
+    };
+
+    // Exact byte equality on single-sampled `OVR_multiview2` / `OCULUS_multiview`.
+    let compare_frames = |mv: &[u8], ref_2pass: &[u8], label: &str| -> Result<(), Problem> {
+        if mv != ref_2pass {
+            for y in 0..layer_h {
+                for x in 0..layer_w {
+                    ensure_eq!(
+                        pixel(mv, layer_w, x, y),
+                        pixel(ref_2pass, layer_w, x, y),
+                        "{label} mismatch at ({x}, {y})"
+                    );
+                }
+            }
+        }
+        Ok(())
+    };
+
+    let check_result = (|| -> Result<String, Problem> {
+        let green = r.create_rgba_texture(1, 1, &[0, 255, 0, 255]);
+        let red = r.create_rgba_texture(1, 1, &[255, 0, 0, 255]);
+        let blue = r.create_rgba_texture(1, 1, &[0, 0, 255, 255]);
+        let cyan = r.create_rgba_texture(1, 1, &[0, 220, 220, 255]);
+        let yellow = r.create_rgba_texture(1, 1, &[220, 220, 0, 255]);
+        let white = r.create_rgba_texture(1, 1, &[255, 255, 255, 255]);
+
+        let sky_cube = dds_texture(&r, true, [120, 80, 0, 255])?;
+        let sky_clouds = dds_texture(&r, false, [255; 4])?;
+        let sky_textures = SkyTextures {
+            sections: vec![SkySection {
+                cube: sky_cube,
+                clouds: sky_clouds,
+                sun: None,
+            }],
+        };
+        let sky_frame = SkyFrame {
+            section: 0,
+            sun_section: 0,
+            color: [127, 127, 127, 0],
+            rotation: 0.0,
+            clouds: None,
+            sun: None,
+        };
+
+        // Static world geometry:
+        // - Draw 0 (`z = 2.0`): CW green quad in centre.
+        // - Draw 1 (`z = 3.0`): CW red quad partially occluded behind Draw 0.
+        // - Draw 2 (`z = 1.1`): CCW back-facing blue quad (must be culled).
+        // - Draw 3 (`x = -2.20..-1.90, z = 2.0`): CW cyan quad visible ONLY in left eye's
+        //   outward frustum (`left = -1.20` -> `x >= -2.60` at `z = 2.0`, vs right eye
+        //   `left = -0.80` -> `x >= -1.40` at `z = 2.0`, sphere radius `0.25` outside right!).
+        // - Draw 4 (`x = +1.90..+2.20, z = 2.0`): CW yellow quad visible ONLY in right eye's
+        //   outward frustum (`right = +1.20` -> `x <= +2.60`, outside left eye `x <= +1.40`!).
+        let mut geom_bytes = Vec::new();
+        for p in [
+            [-0.40, -0.40, 2.0],
+            [-0.40, 0.40, 2.0],
+            [0.30, 0.40, 2.0],
+            [0.30, -0.40, 2.0],
+            [-0.20, -0.20, 3.0],
+            [-0.20, 0.65, 3.0],
+            [0.60, 0.65, 3.0],
+            [0.60, -0.20, 3.0],
+            [0.80, -0.80, 1.1],
+            [0.80, 0.80, 1.1],
+            [-0.80, 0.80, 1.1],
+            [-0.80, -0.80, 1.1],
+            [-2.20, -0.25, 2.0],
+            [-2.20, 0.25, 2.0],
+            [-1.90, 0.25, 2.0],
+            [-1.90, -0.25, 2.0],
+            [1.90, -0.25, 2.0],
+            [1.90, 0.25, 2.0],
+            [2.20, 0.25, 2.0],
+            [2.20, -0.25, 2.0],
+        ] {
+            geom_bytes.extend(vertex(p, 0, 0, [0xFF, 0xFF, 0xFF, 0xFF, 0, 0, 0, 0]));
+        }
+        let g = LevelGeom {
+            header: None,
+            vertex_buffers: vec![VertexBuffer {
+                elements: Layout::VertexLit.elements(),
+                layout: Some(Layout::VertexLit),
+                stride: 32,
+                vertex_count: 20,
+                data: geom_bytes,
+            }],
+            index_buffers: vec![vec![
+                0, 1, 2, 0, 2, 3, 4, 5, 6, 4, 6, 7, 8, 9, 10, 8, 10, 11, 12, 13, 14, 12, 14, 15,
+                16, 17, 18, 16, 18, 19,
+            ]],
+            progressive_meshes: Vec::new(),
+        };
+        let surfaces = [
+            surface(Program::SelfLight, Some(green)),
+            surface(Program::SelfLight, Some(red)),
+            surface(Program::SelfLight, Some(blue)),
+            surface(Program::SelfLight, Some(cyan)),
+            surface(Program::SelfLight, Some(yellow)),
+        ];
+        let world_draws = [
+            WorldDraw {
+                surface: 0,
+                first_index: 0,
+                index_count: 6,
+                sphere: [-0.05, 0.0, 2.0, 0.6],
+                ..draw(0, None)
+            },
+            WorldDraw {
+                surface: 1,
+                first_index: 6,
+                index_count: 6,
+                sphere: [0.20, 0.22, 3.0, 0.7],
+                ..draw(1, None)
+            },
+            WorldDraw {
+                surface: 2,
+                first_index: 12,
+                index_count: 6,
+                sphere: [0.0, 0.0, 1.1, 1.2],
+                ..draw(2, None)
+            },
+            WorldDraw {
+                surface: 3,
+                first_index: 18,
+                index_count: 6,
+                sphere: [-2.05, 0.0, 2.0, 0.25],
+                ..draw(3, None)
+            },
+            WorldDraw {
+                surface: 4,
+                first_index: 24,
+                index_count: 6,
+                sphere: [2.05, 0.0, 2.0, 0.25],
+                ..draw(4, None)
+            },
+        ];
+        let world = r
+            .create_world(&g, &surfaces, &world_draws, Some(&sky_textures))
+            .map_err(fail("multiview stereo world"))?;
+
+        // Detail objects (`vs_detail_still_mv`).
+        let detail_geom = DetailGeometry::new(
+            &[
+                ([-0.5, 0.0, 0.0], [0.5, 0.5]),
+                ([0.5, 0.0, 0.0], [0.5, 0.5]),
+                ([-0.5, 1.0, 0.0], [0.5, 0.5]),
+                ([0.5, 1.0, 0.0], [0.5, 0.5]),
+            ],
+            &[0, 1, 2, 2, 1, 3],
+        );
+        r.set_details(&[detail_geom], &white, false, 4);
+        let detail_frame = DetailFrame {
+            instances: Arc::new(vec![[0.45, -0.65, 1.7, 0.30, 1.0, 0.0, 0.0, 0.0]]),
+            draws: vec![DetailDraw {
+                model: 0,
+                list: STILL,
+                first: 0,
+                count: 1,
+            }],
+            sway: [0.0, 0.0, 1.0, 1.0, 1.0],
+            time: 0.0,
+        };
+
+        // Billboards (`vs_billboard_mv`).
+        r.set_billboards(&[(white.clone(), white.clone())], 1);
+        let bb_quad = [
+            ([-0.65, -0.65, 1.8], [0.0, 1.0]),
+            ([-0.65, -0.40, 1.8], [0.0, 0.0]),
+            ([-0.40, -0.40, 1.8], [1.0, 0.0]),
+            ([-0.40, -0.65, 1.8], [1.0, 1.0]),
+        ];
+        let bb_vert = |(pos, uv): ([f32; 3], [f32; 2])| {
+            BillboardVertex {
+                position0: pos,
+                position1: pos,
+                normal0: [0.0, 1.0, 0.0],
+                normal1: [0.0, 1.0, 0.0],
+                colour: [0, 0, 255, 255],
+                uv0: uv,
+                uv1: uv,
+                rgbh0: [180, 80, 200, 0],
+                rgbh1: [180, 80, 200, 0],
+            }
+            .packed()
+        };
+        let billboard_frame = BillboardFrame {
+            vertices: Arc::new(vec![
+                bb_vert(bb_quad[0]),
+                bb_vert(bb_quad[1]),
+                bb_vert(bb_quad[2]),
+                bb_vert(bb_quad[0]),
+                bb_vert(bb_quad[2]),
+                bb_vert(bb_quad[3]),
+            ]),
+            draws: vec![BillboardDraw {
+                set: 0,
+                first: 0,
+                count: 6,
+            }],
+        };
+
+        // Particles (`vs_particle_mv`, `vs_distort_mv`).
+        let mut cw_visible = batch(
+            pass(ParticleProgram::Set, ParticleBlend::Off, &white),
+            ParticleQueue::Early,
+            1.0,
+            sprite(-0.20, 0.02, 0.45, 0.65, 1.5, 0xFFFF_FFFF),
+        );
+        cw_visible.cull = ParticleCull::CounterClockwise;
+        let mut ccw_culled = batch(
+            pass(ParticleProgram::Set, ParticleBlend::Off, &white),
+            ParticleQueue::Early,
+            1.0,
+            sprite(-1.5, 1.5, -1.5, 1.5, 1.05, 0xFFFF_00FF),
+        );
+        ccw_culled.cull = ParticleCull::Clockwise;
+        let base_particles = vec![cw_visible, ccw_culled];
+
+        let head = Pose {
+            position: [0.0, 0.0, 0.0],
+            orientation: [0.0, 0.0, 0.0, 1.0],
+        };
+        let ipd = 0.40f32;
+        let eye_inputs_sbs = [
+            StereoEyeInput {
+                pose: Pose {
+                    position: [-ipd * 0.5, 0.0, 0.0],
+                    orientation: head.orientation,
+                },
+                fov: FovTangents {
+                    left: -1.20,
+                    right: 0.80,
+                    up: 1.0,
+                    down: -1.0,
+                },
+                viewport: [0, 0, eye_w as i32, eye_h as i32],
+            },
+            StereoEyeInput {
+                pose: Pose {
+                    position: [ipd * 0.5, 0.0, 0.0],
+                    orientation: head.orientation,
+                },
+                fov: FovTangents {
+                    left: -0.80,
+                    right: 1.20,
+                    up: 1.0,
+                    down: -1.0,
+                },
+                viewport: [eye_w as i32, 0, eye_w as i32, eye_h as i32],
+            },
+        ];
+        let mut eye_inputs_mv = eye_inputs_sbs;
+        eye_inputs_mv[1].viewport = [0, 0, eye_w as i32, eye_h as i32];
+
+        let stereo_sbs = StereoViews::new(head, eye_inputs_sbs, XR_WORLD_NEAR, 100.0)
+            .ok_or("invalid sbs stereo rig")?;
+        let stereo_mv = StereoViews::new(head, eye_inputs_mv, XR_WORLD_NEAR, 100.0)
+            .ok_or("invalid multiview stereo rig")?;
+        let xr_views_sbs = eye_inputs_sbs.map(XrEyeView::from_input);
+        let xr_views_mv = eye_inputs_mv.map(XrEyeView::from_input);
+        let quad = TheatreQuad::anchor(head);
+
+        let mut f_sbs = frame(world, Some(sky_frame));
+        f_sbs.light.ambient = [50.0 / 255.0, 50.0 / 255.0, 0.0];
+        f_sbs.clear = [32.0 / 255.0, 0.0, 0.0];
+        f_sbs.effects = Some(ScreenEffects::identity());
+        f_sbs.details = Some(detail_frame);
+        f_sbs.billboards = Some(billboard_frame);
+        f_sbs.particles = base_particles;
+        f_sbs.stereo = Some(stereo_sbs.eyes);
+
+        let mut f_mv = f_sbs.clone();
+        f_mv.stereo = Some(stereo_mv.eyes);
+
+        let list_sbs = DrawList {
+            world: Some(f_sbs.clone()),
+            ..Default::default()
+        };
+        let list_mv = DrawList {
+            world: Some(f_mv.clone()),
+            ..Default::default()
+        };
+
+        // A. Direct `1.0×` single-pass multiview (`XRProjectionLayer`) vs two-pass (`XRWebGLLayer`):
+        r.set_multiview_enabled(false);
+        r.take_frame_stats();
+        r.render_xr(
+            crate::XrTarget::Framebuffer(&ext_fb, (layer_w, layer_h)),
+            &list_sbs,
+            Color::BLACK,
+            &quad,
+            &xr_views_sbs,
+            None,
+        );
+        let stats_2pass = r.take_frame_stats();
+        let rgba_2pass = read_external(&r, "two-pass direct stereo")?;
+
+        r.set_multiview_enabled(true);
+        r.take_frame_stats();
+        r.render_xr(
+            crate::XrTarget::TextureArray(&mv_tex, (eye_w, eye_h)),
+            &list_mv,
+            Color::BLACK,
+            &quad,
+            &xr_views_mv,
+            None,
+        );
+        let stats_mv = r.take_frame_stats();
+        let rgba_mv = read_multiview(&r, "multiview direct stereo")?;
+
+        let count_color = |buf: &[u8], x0: u32, pred: &dyn Fn([u8; 4]) -> bool| -> u32 {
+            let mut n = 0;
+            for y in 0..eye_h {
+                for lx in 0..eye_w {
+                    if pred(pixel(buf, layer_w, x0 + lx, y)) {
+                        n += 1;
+                    }
+                }
+            }
+            n
+        };
+        let is_cyan = |p: [u8; 4]| p[0] < 20 && p[1] > 200 && p[2] > 200;
+        let is_yellow = |p: [u8; 4]| p[0] > 200 && p[1] > 200 && p[2] < 20;
+        ensure!(
+            count_color(&rgba_mv, 0, &is_cyan) > 0 && count_color(&rgba_mv, eye_w, &is_cyan) == 0,
+            "left-only outer-frustum cyan draw must render in layer 0 only"
+        );
+        ensure!(
+            count_color(&rgba_mv, eye_w, &is_yellow) > 0
+                && count_color(&rgba_mv, 0, &is_yellow) == 0,
+            "right-only outer-frustum yellow draw must render in layer 1 only"
+        );
+        compare_frames(&rgba_mv, &rgba_2pass, "direct multiview vs two-pass")?;
+
+        ensure!(
+            stats_mv.total().draws * 2 <= stats_2pass.total().draws + 2
+                && stats_mv.part(Part::Sky).draws * 2 == stats_2pass.part(Part::Sky).draws
+                && stats_mv.part(Part::Details).draws * 2 == stats_2pass.part(Part::Details).draws
+                && stats_mv.part(Part::Billboards).draws * 2
+                    == stats_2pass.part(Part::Billboards).draws
+                && stats_mv.part(Part::Particles).draws * 2
+                    == stats_2pass.part(Part::Particles).draws
+                && stats_mv.part(Part::WorldEarly).draws < stats_2pass.part(Part::WorldEarly).draws,
+            "multiview must halve per-pass draws: mv={:?} vs 2pass={:?}",
+            stats_mv.total(),
+            stats_2pass.total()
+        );
+        ensure_eq!(
+            r.presentation_target(),
+            None,
+            "direct multiview allocates no offscreen PostProcess target"
+        );
+        ensure_eq!(
+            stats_mv.passes,
+            1,
+            "direct multiview encodes both eyes in 1 render pass"
+        );
+
+        // B. Direct `1.0×` multiview WITH translucent `1600 × 1200` UI quad + 3D controller ray:
+        let badge = r.create_rgba_texture(1, 1, &[240, 40, 40, 255]);
+        let hud_quad = Quad::new(
+            crate::Rect {
+                x: 420.0,
+                y: 300.0,
+                width: 184.0,
+                height: 168.0,
+            },
+            &badge,
+        );
+        let ray = ControllerRay {
+            origin: [0.35, -0.35, 0.10],
+            direction: [-0.45, 0.25, 1.70],
+        };
+        let ui_world_sbs = DrawList {
+            world: Some(f_sbs.clone()),
+            quads: vec![hud_quad.clone()],
+            ..Default::default()
+        };
+        let ui_world_mv = DrawList {
+            world: Some(f_mv.clone()),
+            quads: vec![hud_quad],
+            ..Default::default()
+        };
+        r.set_multiview_enabled(false);
+        r.render_xr(
+            crate::XrTarget::Framebuffer(&ext_fb, (layer_w, layer_h)),
+            &ui_world_sbs,
+            Color::BLACK,
+            &quad,
+            &xr_views_sbs,
+            Some(ray),
+        );
+        let rgba_ui_2pass = read_external(&r, "two-pass stereo + UI + ray")?;
+
+        r.set_multiview_enabled(true);
+        r.take_frame_stats();
+        r.render_xr(
+            crate::XrTarget::TextureArray(&mv_tex, (eye_w, eye_h)),
+            &ui_world_mv,
+            Color::BLACK,
+            &quad,
+            &xr_views_mv,
+            Some(ray),
+        );
+        let stats_ui_mv = r.take_frame_stats();
+        let rgba_ui_mv = read_multiview(&r, "multiview stereo + UI + ray")?;
+        compare_frames(
+            &rgba_ui_mv,
+            &rgba_ui_2pass,
+            "direct multiview + UI quad + controller ray",
+        )?;
+        // The two-pass reference above prepared the translucent UI texture,
+        // which the HUD cache reuses: the world pass alone, the UI quad and
+        // ray composited inside it.
+        ensure_eq!(
+            stats_ui_mv.passes,
+            1,
+            "direct multiview composites world + UI quad + ray in the same swapchain pass"
+        );
+
+        // Opaque UI-only menu (`world: None`) + ray in multiview:
+        let menu_only = DrawList {
+            quads: vec![Quad::new(crate::Rect::SCREEN, &badge)],
+            ..Default::default()
+        };
+        r.set_multiview_enabled(false);
+        r.render_xr(
+            crate::XrTarget::Framebuffer(&ext_fb, (layer_w, layer_h)),
+            &menu_only,
+            Color::BLACK,
+            &quad,
+            &xr_views_sbs,
+            Some(ray),
+        );
+        let rgba_menu_2pass = read_external(&r, "two-pass menu + ray")?;
+        r.set_multiview_enabled(true);
+        r.render_xr(
+            crate::XrTarget::TextureArray(&mv_tex, (eye_w, eye_h)),
+            &menu_only,
+            Color::BLACK,
+            &quad,
+            &xr_views_mv,
+            Some(ray),
+        );
+        let rgba_menu_mv = read_multiview(&r, "multiview menu + ray")?;
+        compare_frames(
+            &rgba_menu_mv,
+            &rgba_menu_2pass,
+            "multiview opaque menu + ray",
+        )?;
+
+        // C. Offscreen multiview paths:
+        //    1) Active `ScreenEffects` (`color_add = [64, 0, 0]`):
+        let mut tint = ScreenEffects::identity();
+        tint.color_add = [64, 0, 0];
+        let mut f_tint_sbs = f_sbs.clone();
+        f_tint_sbs.effects = Some(tint);
+        let mut f_tint_mv = f_mv.clone();
+        f_tint_mv.effects = Some(tint);
+
+        r.set_multiview_enabled(false);
+        r.render_xr(
+            crate::XrTarget::Framebuffer(&ext_fb, (layer_w, layer_h)),
+            &DrawList {
+                world: Some(f_tint_sbs.clone()),
+                ..Default::default()
+            },
+            Color::BLACK,
+            &quad,
+            &xr_views_sbs,
+            None,
+        );
+        let rgba_tint_2pass = read_external(&r, "two-pass ScreenEffects")?;
+
+        r.set_multiview_enabled(true);
+        r.render_xr(
+            crate::XrTarget::TextureArray(&mv_tex, (eye_w, eye_h)),
+            &DrawList {
+                world: Some(f_tint_mv),
+                ..Default::default()
+            },
+            Color::BLACK,
+            &quad,
+            &xr_views_mv,
+            None,
+        );
+        let rgba_tint_mv = read_multiview(&r, "multiview ScreenEffects (XRProjectionLayer)")?;
+        compare_frames(
+            &rgba_tint_mv,
+            &rgba_tint_2pass,
+            "offscreen multiview ScreenEffects (XRProjectionLayer)",
+        )?;
+
+        r.render_xr(
+            crate::XrTarget::Framebuffer(&ext_fb, (layer_w, layer_h)),
+            &DrawList {
+                world: Some(f_tint_sbs),
+                ..Default::default()
+            },
+            Color::BLACK,
+            &quad,
+            &xr_views_sbs,
+            None,
+        );
+        let rgba_tint_sbs_mv = read_external(&r, "multiview ScreenEffects (XRWebGLLayer)")?;
+        compare_frames(
+            &rgba_tint_sbs_mv,
+            &rgba_tint_2pass,
+            "offscreen multiview ScreenEffects (XRWebGLLayer)",
+        )?;
+
+        //    2) `2.0×` supersampling (`1x` single-sampled multiview -> exact byte match!):
+        r.set_xr_oversample(2.0);
+        r.set_multiview_enabled(false);
+        r.take_frame_stats();
+        r.render_xr(
+            crate::XrTarget::Framebuffer(&ext_fb, (layer_w, layer_h)),
+            &list_sbs,
+            Color::BLACK,
+            &quad,
+            &xr_views_sbs,
+            None,
+        );
+        let stats_2x_2pass = r.take_frame_stats();
+        let rgba_2x_2pass = read_external(&r, "two-pass 2.0x supersample")?;
+
+        r.set_multiview_enabled(true);
+        r.take_frame_stats();
+        r.render_xr(
+            crate::XrTarget::TextureArray(&mv_tex, (eye_w, eye_h)),
+            &list_mv,
+            Color::BLACK,
+            &quad,
+            &xr_views_mv,
+            None,
+        );
+        let stats_2x_mv = r.take_frame_stats();
+        let rgba_2x_mv = read_multiview(&r, "multiview 2.0x supersample")?;
+        ensure_eq!(
+            r.presentation_target(),
+            Some(((eye_w * 2, eye_h * 2), true)),
+            "2.0x multiview allocates 128x128 2-layer PostProcess target"
+        );
+        ensure!(
+            stats_2x_mv.part(Part::WorldEarly).draws < stats_2x_2pass.part(Part::WorldEarly).draws,
+            "2.0x multiview halves world draws"
+        );
+        compare_frames(
+            &rgba_2x_mv,
+            &rgba_2x_2pass,
+            "2.0x supersampled multiview vs two-pass",
+        )?;
+        r.set_xr_oversample(1.0);
+
+        //    3) Distortion particles + non-identity gamma ramp (`PostProcess` -> `Ramp` multiview):
+        let distort_map = r.create_rgba_texture(1, 1, &[255, 127, 0, 255]);
+        let mut distort_pass = pass(ParticleProgram::Distort, ParticleBlend::Alpha, &white);
+        distort_pass.distort = Some(distort_map);
+        let distort_batch = batch(
+            distort_pass,
+            ParticleQueue::Distortion,
+            1.0,
+            sprite(-1.5, 1.5, -1.5, 1.5, 1.2, 0xFFFF_FFFF),
+        );
+        let mut f_dr_sbs = f_sbs;
+        f_dr_sbs.particles.push(distort_batch.clone());
+        let mut f_dr_mv = f_mv;
+        f_dr_mv.particles.push(distort_batch);
+        let ramp: [u16; 256] =
+            std::array::from_fn(|i| (((i as u32 * 192 / 255) + 32) * 257).min(65535) as u16);
+
+        r.set_multiview_enabled(false);
+        r.render_xr(
+            crate::XrTarget::Framebuffer(&ext_fb, (layer_w, layer_h)),
+            &DrawList {
+                world: Some(f_dr_sbs.clone()),
+                ramp: Some(ramp),
+                ..Default::default()
+            },
+            Color::BLACK,
+            &quad,
+            &xr_views_sbs,
+            None,
+        );
+        let rgba_dr_2pass = read_external(&r, "two-pass distortion + ramp")?;
+
+        r.set_multiview_enabled(true);
+        r.render_xr(
+            crate::XrTarget::TextureArray(&mv_tex, (eye_w, eye_h)),
+            &DrawList {
+                world: Some(f_dr_mv),
+                ramp: Some(ramp),
+                ..Default::default()
+            },
+            Color::BLACK,
+            &quad,
+            &xr_views_mv,
+            None,
+        );
+        let rgba_dr_mv = read_multiview(&r, "multiview distortion + ramp (XRProjectionLayer)")?;
+        compare_frames(
+            &rgba_dr_mv,
+            &rgba_dr_2pass,
+            "multiview distortion + ramp (XRProjectionLayer)",
+        )?;
+
+        r.render_xr(
+            crate::XrTarget::Framebuffer(&ext_fb, (layer_w, layer_h)),
+            &DrawList {
+                world: Some(f_dr_sbs),
+                ramp: Some(ramp),
+                ..Default::default()
+            },
+            Color::BLACK,
+            &quad,
+            &xr_views_sbs,
+            None,
+        );
+        let rgba_dr_sbs_mv = read_external(&r, "multiview distortion + ramp (XRWebGLLayer)")?;
+        compare_frames(
+            &rgba_dr_sbs_mv,
+            &rgba_dr_2pass,
+            "multiview distortion + ramp (XRWebGLLayer)",
+        )?;
+
+        Ok(format!(
+            "mode={} draws={}->{} passes={}",
+            mv_mode.name(),
+            stats_2pass.total().draws,
+            stats_mv.total().draws,
+            stats_mv.passes
+        ))
+    })();
+
+    cleanup(&r);
+    check_result
+}
+
+/// Verifies `#1332` and `#1348`:
+/// 1. `probe_multiview` binds single-sampled `framebufferTextureMultiviewOVR`
+///    (`MultiviewMode::Ovr`) across both `OVR_multiview2` and
+///    `OCULUS_multiview` (never calling `framebufferTextureMultisampleMultiviewOVR`,
+///    so `PostProcess` `scene` and `distortion` always share populated
+///    single-sampled `Depth24`).
+/// 2. Off-frustum `ParticleQueue::Distortion` campfires (and prior `MenuLens`
+///    `post.distorted` state) take the 1-pass `direct` stereo path
+///    (`presentation_target` `used == false`), while in-frustum distortion
+///    sprites shift scene pixels faithfully and match two-pass stereo pixel for
+///    pixel under multiview (`compare_frames`).
+/// 3. `draw_xr_opaque_ui` with `MenuLens` (`supersample: 2`) forces 1:1
+///    `1600 × 1200` presentation without hitting `$user$rendertarget`'s `2048`
+///    cap or applying `blur = 1.0`.
+/// 4. Repeated `render_xr` frames with identical translucent HUD quads call
+///    `generate_mipmap` on frame 1 and zero times on frame 2, invalidate
+///    properly after an opaque menu frame or quad change, skip `XrPass` for
+///    all-transparent quads, and render tight 3D HUD sub-quads matching full
+///    `[0..1, 0..1]` quad rendering pixel for pixel.
+pub async fn xr_frustum_distortion_unblurred_lens_and_cached_hud_subquads(
+    make: Make<'_>,
+) -> Outcome {
+    use super::ensure_near;
+    use crate::gl::{Call, Consts as C, MultiviewMode};
+    use crate::particles::{ParticleBlend, ParticleProgram, ParticleQueue};
+    use crate::present::{Presentation, ScreenEffects};
+    use crate::xr::{
+        FovTangents, Pose, StereoEyeInput, StereoViews, TheatreQuad, UvRect, XR_UI_TARGET_HEIGHT,
+        XR_UI_TARGET_WIDTH, XR_WORLD_NEAR, XrEyeView, hud_uv_rects,
+    };
+    use crate::{Color, MenuLens, Quad, Rect};
+
+    let mut r = make();
+    let (eye_w, eye_h) = (256u32, 256u32);
+    let (layer_w, layer_h) = (eye_w * 2, eye_h);
+    let raw = r.gl().context().clone();
+
+    let ext_tex = raw.create_texture().ok_or("no external texture")?;
+    raw.bind_texture(C::TEXTURE_2D, Some(&ext_tex));
+    raw.tex_storage_2d(C::TEXTURE_2D, 1, C::RGBA8, layer_w as i32, layer_h as i32);
+    let ext_depth = raw.create_texture().ok_or("no external depth")?;
+    raw.bind_texture(C::TEXTURE_2D, Some(&ext_depth));
+    raw.tex_storage_2d(
+        C::TEXTURE_2D,
+        1,
+        C::DEPTH_COMPONENT24,
+        layer_w as i32,
+        layer_h as i32,
+    );
+    let ext_fb = raw.create_framebuffer().ok_or("no external framebuffer")?;
+    raw.bind_framebuffer(C::DRAW_FRAMEBUFFER, Some(&ext_fb));
+    raw.framebuffer_texture_2d(
+        C::DRAW_FRAMEBUFFER,
+        C::COLOR_ATTACHMENT0,
+        C::TEXTURE_2D,
+        Some(&ext_tex),
+        0,
+    );
+    raw.framebuffer_texture_2d(
+        C::DRAW_FRAMEBUFFER,
+        C::DEPTH_ATTACHMENT,
+        C::TEXTURE_2D,
+        Some(&ext_depth),
+        0,
+    );
+
+    let mv_tex = raw.create_texture().ok_or("no multiview array texture")?;
+    raw.bind_texture(C::TEXTURE_2D_ARRAY, Some(&mv_tex));
+    raw.tex_storage_3d(
+        C::TEXTURE_2D_ARRAY,
+        1,
+        C::RGBA8,
+        eye_w as i32,
+        eye_h as i32,
+        2,
+    );
+    let read_fb = raw.create_framebuffer().ok_or("no readback framebuffer")?;
+    r.gl().reset_state();
+
+    let cleanup = |r: &Renderer| {
+        let raw = r.gl().context();
+        raw.bind_framebuffer(C::DRAW_FRAMEBUFFER, None);
+        raw.bind_framebuffer(C::READ_FRAMEBUFFER, None);
+        raw.delete_framebuffer(Some(&read_fb));
+        raw.delete_framebuffer(Some(&ext_fb));
+        raw.delete_texture(Some(&mv_tex));
+        raw.delete_texture(Some(&ext_depth));
+        raw.delete_texture(Some(&ext_tex));
+        r.gl().reset_state();
+    };
+
+    let read_external = |r: &Renderer, label: &str| -> Result<Vec<u8>, Problem> {
+        let raw = r.gl().context();
+        let err = raw.get_error();
+        ensure_eq!(err, C::NO_ERROR, "WebGL error after {label}");
+        raw.bind_framebuffer(C::READ_FRAMEBUFFER, Some(&ext_fb));
+        let mut out = vec![0u8; (layer_w * layer_h * 4) as usize];
+        raw.read_pixels_with_opt_u8_array(
+            0,
+            0,
+            layer_w as i32,
+            layer_h as i32,
+            C::RGBA,
+            C::UNSIGNED_BYTE,
+            Some(&mut out),
+        )
+        .map_err(|e| Problem::Fail(format!("readPixels ({label}): {e:?}")))?;
+        r.gl().reset_state();
+        Ok(out)
+    };
+
+    let read_multiview = |r: &Renderer, label: &str| -> Result<Vec<u8>, Problem> {
+        let raw = r.gl().context();
+        let err = raw.get_error();
+        ensure_eq!(err, C::NO_ERROR, "WebGL error after {label}");
+        raw.bind_framebuffer(C::READ_FRAMEBUFFER, Some(&read_fb));
+        let mut stitched = vec![0u8; (layer_w * layer_h * 4) as usize];
+        let mut layer_buf = vec![0u8; (eye_w * eye_h * 4) as usize];
+        for layer in 0..2u32 {
+            raw.framebuffer_texture_layer(
+                C::READ_FRAMEBUFFER,
+                C::COLOR_ATTACHMENT0,
+                Some(&mv_tex),
+                0,
+                layer as i32,
+            );
+            raw.read_pixels_with_opt_u8_array(
+                0,
+                0,
+                eye_w as i32,
+                eye_h as i32,
+                C::RGBA,
+                C::UNSIGNED_BYTE,
+                Some(&mut layer_buf),
+            )
+            .map_err(|e| Problem::Fail(format!("readPixels layer {layer} ({label}): {e:?}")))?;
+            for y in 0..eye_h {
+                let src = (y * eye_w * 4) as usize;
+                let dst = ((y * layer_w + layer * eye_w) * 4) as usize;
+                let row_bytes = (eye_w * 4) as usize;
+                stitched[dst..dst + row_bytes].copy_from_slice(&layer_buf[src..src + row_bytes]);
+            }
+        }
+        r.gl().reset_state();
+        Ok(stitched)
+    };
+
+    let compare_frames = |mv: &[u8], ref_2pass: &[u8], label: &str| -> Result<(), Problem> {
+        if mv != ref_2pass {
+            for y in 0..layer_h {
+                for x in 0..layer_w {
+                    ensure_eq!(
+                        pixel(mv, layer_w, x, y),
+                        pixel(ref_2pass, layer_w, x, y),
+                        "{label} mismatch at ({x}, {y})"
+                    );
+                }
+            }
+        }
+        Ok(())
+    };
+
+    let check_result = (|| -> Result<String, Problem> {
+        // --- 1. Single-sampled `OVR_multiview2` / `OCULUS_multiview` dispatch (#1348) ---
+        // Exercise `probe_multiview`, `framebuffer_multiview`, and `bind_external_multiview`
+        // on isolated `OffscreenCanvas` WebGL 2 contexts exposing `OCULUS_multiview` and
+        // `OVR_multiview2` (runs even on macOS ANGLE Metal without native multiview):
+        {
+            use crate::gl::{Gl, TexFormat};
+            use js_sys::wasm_bindgen::JsCast;
+
+            for exposed_ext in ["OCULUS_multiview", "OVR_multiview2"] {
+                let script = format!(
+                    r#"(() => {{
+                        const canvas = new OffscreenCanvas(4, 4);
+                        const gl = canvas.getContext('webgl2');
+                        if (!gl) return null;
+                        const state = {{ singleCalls: 0, msaaCalls: 0 }};
+                        const origGetExt = gl.getExtension.bind(gl);
+                        const origGetParam = gl.getParameter.bind(gl);
+                        const ext = {{
+                            framebufferTextureMultiviewOVR(target, attachment, tex, level, baseView, numViews) {{
+                                state.singleCalls += 1;
+                                if (tex) gl.framebufferTextureLayer(target, attachment, tex, level, baseView);
+                            }},
+                            framebufferTextureMultisampleMultiviewOVR() {{
+                                state.msaaCalls += 1;
+                            }},
+                        }};
+                        gl.getExtension = (name) => name === '{exposed_ext}' ? ext : (name === 'OVR_multiview2' || name === 'OCULUS_multiview' ? null : origGetExt(name));
+                        gl.getParameter = (pname) => pname === 0x9631 ? 2 : origGetParam(pname);
+                        return {{ gl, state }};
+                    }})()"#,
+                );
+                let mock_obj = js_sys::eval(&script)
+                    .map_err(|e| Problem::Fail(format!("mock {exposed_ext} eval: {e:?}")))?;
+                if !mock_obj.is_null() && !mock_obj.is_undefined() {
+                    let mock_ctx: web_sys::WebGl2RenderingContext =
+                        js_sys::Reflect::get(&mock_obj, &"gl".into())
+                            .map_err(|e| Problem::Fail(format!("mock gl: {e:?}")))?
+                            .dyn_into()
+                            .map_err(|_| Problem::Fail("mock gl cast".into()))?;
+                    let mock_state = js_sys::Reflect::get(&mock_obj, &"state".into())
+                        .map_err(|e| Problem::Fail(format!("mock state: {e:?}")))?;
+                    let mock_gl = Gl::new(mock_ctx.clone());
+
+                    ensure_eq!(
+                        mock_gl.multiview(),
+                        Some(MultiviewMode::Ovr),
+                        "probe_multiview({exposed_ext}) selects single-sampled MultiviewMode::Ovr"
+                    );
+
+                    let col_arr = mock_gl.texture_array(TexFormat::Rgba8, 4, 4, 1, 2);
+                    let dep_arr = mock_gl.texture_array(TexFormat::Depth24, 4, 4, 1, 2);
+                    let _fb = mock_gl.framebuffer_multiview(Some(&col_arr), Some(&dep_arr));
+
+                    let ext_mv_fb = mock_gl.external_framebuffer();
+                    let ext_arr = mock_ctx.create_texture().ok_or("mock ext_arr")?;
+                    mock_ctx.bind_texture(C::TEXTURE_2D_ARRAY, Some(&ext_arr));
+                    mock_ctx.tex_storage_3d(C::TEXTURE_2D_ARRAY, 1, C::RGBA8, 4, 4, 2);
+                    mock_gl.reset_state();
+                    mock_gl.bind_external_multiview(&ext_mv_fb, &ext_arr, Some(&dep_arr));
+
+                    let single_calls = js_sys::Reflect::get(&mock_state, &"singleCalls".into())
+                        .ok()
+                        .and_then(|v| v.as_f64())
+                        .unwrap_or(0.0) as u32;
+                    let msaa_calls = js_sys::Reflect::get(&mock_state, &"msaaCalls".into())
+                        .ok()
+                        .and_then(|v| v.as_f64())
+                        .unwrap_or(0.0) as u32;
+                    ensure_eq!(
+                        single_calls,
+                        4,
+                        "{exposed_ext} attached colour + depth via framebufferTextureMultiviewOVR"
+                    );
+                    ensure_eq!(
+                        msaa_calls,
+                        0,
+                        "{exposed_ext} never calls framebufferTextureMultisampleMultiviewOVR"
+                    );
+                    mock_ctx.delete_texture(Some(&ext_arr));
+                }
+            }
+        }
+
+        let green = r.create_rgba_texture(1, 1, &[0, 220, 0, 255]);
+        let white = r.create_rgba_texture(1, 1, &[255, 255, 255, 255]);
+        // Vertical green quad at `z = 2.5`, `x` in `[-0.45, 0.45]`, `y` in `[-0.8, 0.8]`.
+        let mut geom_bytes = Vec::new();
+        for p in [
+            [-0.45, -0.80, 2.5],
+            [-0.45, 0.80, 2.5],
+            [0.45, 0.80, 2.5],
+            [0.45, -0.80, 2.5],
+        ] {
+            geom_bytes.extend(vertex(p, 0, 0, [0xFF, 0xFF, 0xFF, 0xFF, 0, 0, 0, 0]));
+        }
+        let g = LevelGeom {
+            header: None,
+            vertex_buffers: vec![VertexBuffer {
+                elements: Layout::VertexLit.elements(),
+                layout: Some(Layout::VertexLit),
+                stride: 32,
+                vertex_count: 4,
+                data: geom_bytes,
+            }],
+            index_buffers: vec![vec![0, 1, 2, 0, 2, 3]],
+            progressive_meshes: Vec::new(),
+        };
+        let surfaces = [surface(Program::SelfLight, Some(green))];
+        let world_draw = WorldDraw {
+            surface: 0,
+            index_count: 6,
+            sphere: [0.0, 0.0, 2.5, 1.2],
+            ..draw(0, None)
+        };
+        let world = r
+            .create_world(&g, &surfaces, &[world_draw], None)
+            .map_err(fail("1332 stereo world"))?;
+
+        let head = Pose {
+            position: [0.0, 0.0, 0.0],
+            orientation: [0.0, 0.0, 0.0, 1.0],
+        };
+        let ipd = 0.064f32;
+        let fov = FovTangents {
+            left: -0.55,
+            right: 0.55,
+            up: 0.55,
+            down: -0.55,
+        };
+        let eye_inputs_sbs = [
+            StereoEyeInput {
+                pose: Pose {
+                    position: [-ipd * 0.5, 0.0, 0.0],
+                    orientation: head.orientation,
+                },
+                fov,
+                viewport: [0, 0, eye_w as i32, eye_h as i32],
+            },
+            StereoEyeInput {
+                pose: Pose {
+                    position: [ipd * 0.5, 0.0, 0.0],
+                    orientation: head.orientation,
+                },
+                fov,
+                viewport: [eye_w as i32, 0, eye_w as i32, eye_h as i32],
+            },
+        ];
+        let mut eye_inputs_mv = eye_inputs_sbs;
+        eye_inputs_mv[1].viewport = [0, 0, eye_w as i32, eye_h as i32];
+
+        let stereo_sbs = StereoViews::new(head, eye_inputs_sbs, XR_WORLD_NEAR, 100.0)
+            .ok_or("invalid sbs stereo rig")?;
+        let stereo_mv = StereoViews::new(head, eye_inputs_mv, XR_WORLD_NEAR, 100.0)
+            .ok_or("invalid mv stereo rig")?;
+        let xr_views_sbs = eye_inputs_sbs.map(XrEyeView::from_input);
+        let xr_views_mv = eye_inputs_mv.map(XrEyeView::from_input);
+        let quad = TheatreQuad::anchor(head);
+
+        let mut base_frame = frame(world, None);
+        base_frame.clear = [0.0, 0.0, 40.0 / 255.0];
+        base_frame.effects = Some(ScreenEffects::identity());
+        base_frame.stereo = Some(stereo_sbs.eyes);
+
+        let mut base_frame_mv = base_frame.clone();
+        base_frame_mv.stereo = Some(stereo_mv.eyes);
+
+        r.render_xr(
+            crate::XrTarget::Framebuffer(&ext_fb, (layer_w, layer_h)),
+            &DrawList {
+                world: Some(base_frame.clone()),
+                ..Default::default()
+            },
+            Color::BLACK,
+            &quad,
+            &xr_views_sbs,
+            None,
+        );
+        let px_sbs = read_external(&r, "sbs stereo world")?;
+        ensure_near!(
+            pixel(&px_sbs, layer_w, eye_w / 2, eye_h / 2),
+            [0, 220, 0, 255],
+            2,
+            "left centre green"
+        );
+        ensure_near!(
+            pixel(&px_sbs, layer_w, eye_w + eye_w / 2, eye_h / 2),
+            [0, 220, 0, 255],
+            2,
+            "right centre green"
+        );
+
+        if r.supports_multiview() {
+            r.render_xr(
+                crate::XrTarget::TextureArray(&mv_tex, (eye_w, eye_h)),
+                &DrawList {
+                    world: Some(base_frame_mv.clone()),
+                    ..Default::default()
+                },
+                Color::BLACK,
+                &quad,
+                &xr_views_mv,
+                None,
+            );
+            let px_mv = read_multiview(&r, "mv direct stereo world")?;
+            compare_frames(&px_mv, &px_sbs, "mv direct stereo world vs two-pass")?;
+        }
+
+        // --- 3. `draw_xr_opaque_ui` with `MenuLens` (`supersample: 2`) stays unblurred ---
+        let mut stripe_bytes = vec![0u8; (XR_UI_TARGET_WIDTH * XR_UI_TARGET_HEIGHT * 4) as usize];
+        for y in 0..XR_UI_TARGET_HEIGHT {
+            for x in 0..XR_UI_TARGET_WIDTH {
+                let c = if x % 2 == 0 { 255u8 } else { 0u8 };
+                let i = ((y * XR_UI_TARGET_WIDTH + x) * 4) as usize;
+                stripe_bytes[i..i + 4].copy_from_slice(&[c, c, c, 255]);
+            }
+        }
+        let stripes = r.create_rgba_texture(XR_UI_TARGET_WIDTH, XR_UI_TARGET_HEIGHT, &stripe_bytes);
+        let neutral_lens = r.create_rgba_texture(1, 1, &[127, 127, 0, 255]);
+        let make_lens_list = |supersample: u32, resets: u32| DrawList {
+            world: None,
+            quads: vec![
+                Quad::new(Rect::SCREEN, &stripes),
+                Quad::new(Rect::new(256.0, 192.0, 512.0, 384.0), &neutral_lens),
+            ],
+            ramp: None,
+            lens: Some(MenuLens {
+                drawn: 1,
+                presentation: Presentation {
+                    supersample,
+                    pps: [0.0, 0.0],
+                    frame_time: 0.0,
+                    resets,
+                },
+            }),
+        };
+        // Zoomed eye: central `8 × 8` texels of `1600 × 1200` map to `32 × 32` px per texel (`256 / 8`).
+        let half_span = 0.004 / 1.8;
+        let zoom_view = XrEyeView::from_input(StereoEyeInput {
+            pose: head,
+            fov: FovTangents {
+                left: -half_span,
+                right: half_span,
+                down: -half_span,
+                up: half_span,
+            },
+            viewport: [0, 0, eye_w as i32, eye_h as i32],
+        });
+        r.render_xr(
+            crate::XrTarget::Framebuffer(&ext_fb, (layer_w, layer_h)),
+            &make_lens_list(1, 6),
+            Color::BLACK,
+            &quad,
+            &[zoom_view],
+            None,
+        );
+        let lens_ss1_rgba = read_external(&r, "XR MenuLens supersample=1")?;
+
+        r.render_xr(
+            crate::XrTarget::Framebuffer(&ext_fb, (layer_w, layer_h)),
+            &make_lens_list(2, 7),
+            Color::BLACK,
+            &quad,
+            &[zoom_view],
+            None,
+        );
+        ensure_eq!(
+            r.presentation_target(),
+            Some(((XR_UI_TARGET_WIDTH, XR_UI_TARGET_HEIGHT), true)),
+            "XR MenuLens forces supersample=1 (1600x1200 instead of 2048x1696)"
+        );
+        let lens_rgba = read_external(&r, "XR MenuLens supersample=2")?;
+        ensure!(
+            lens_rgba == lens_ss1_rgba,
+            "XR MenuLens with supersample=2 matches supersample=1 byte-for-byte (blur == 0)"
+        );
+        // Note: `postprocess_d` neutral `127/255` shifts lookup by `(127/255 - 0.5) * 0.05 * 1600 = -0.157`
+        // texels (`214` vs `40` on 1-texel stripes; `blur = 1.0` at `2048x1696` collapses stripes to mid-grey).
+        let first_bright = pixel(&lens_rgba, layer_w, 16, 128)[0] > 128;
+        for k in 0..8u32 {
+            let p = pixel(&lens_rgba, layer_w, k * 32 + 16, 128);
+            if (k % 2 == 0) == first_bright {
+                ensure!(
+                    p[0] >= 200 && p[1] >= 200 && p[2] >= 200,
+                    "XR MenuLens bright stripe {k} stayed unblurred: {p:?}"
+                );
+            } else {
+                ensure!(
+                    p[0] <= 50 && p[1] <= 50 && p[2] <= 50,
+                    "XR MenuLens dark stripe {k} stayed unblurred: {p:?}"
+                );
+            }
+        }
+
+        // --- 2. Frustum-culled distortion & no `post.distorted` / `blur` latch after `MenuLens` ---
+        let distort_map = r.create_rgba_texture(1, 1, &[255, 127, 0, 255]);
+        let mut distort_pass = pass(ParticleProgram::Distort, ParticleBlend::Alpha, &white);
+        distort_pass.distort = Some(distort_map);
+
+        // Immediately after `MenuLens` (`post.distorted == true`, `effects: None` keeping
+        // `post.effects` from `MenuLens`), render stereo world with TWO off-frustum
+        // distortion batches (one behind the viewer at `z = -3.0`, one far right at `x = 8..9`):
+        let mut f_off_frustum = base_frame.clone();
+        f_off_frustum.effects = None;
+        f_off_frustum.particles = vec![
+            batch(
+                distort_pass.clone(),
+                ParticleQueue::Distortion,
+                1.0,
+                sprite(-1.0, 1.0, -1.0, 1.0, -3.0, 0xFFFF_FFFF),
+            ),
+            batch(
+                distort_pass.clone(),
+                ParticleQueue::Distortion,
+                1.0,
+                sprite(8.0, 9.0, -0.5, 0.5, 2.0, 0xFFFF_FFFF),
+            ),
+        ];
+        r.take_frame_stats();
+        r.render_xr(
+            crate::XrTarget::Framebuffer(&ext_fb, (layer_w, layer_h)),
+            &DrawList {
+                world: Some(f_off_frustum.clone()),
+                ..Default::default()
+            },
+            Color::BLACK,
+            &quad,
+            &xr_views_sbs,
+            None,
+        );
+        let stats_off = r.take_frame_stats();
+        let rgba_off_frustum = read_external(&r, "off-frustum distortion stereo")?;
+        ensure_eq!(
+            r.presentation_target(),
+            Some(((XR_UI_TARGET_WIDTH, XR_UI_TARGET_HEIGHT), false)),
+            "off-frustum campfires + prior MenuLens stay on direct path (used == false, blur == 0)"
+        );
+        ensure_eq!(
+            stats_off.passes,
+            1,
+            "off-frustum campfires render in 1 direct stereo pass"
+        );
+
+        // Now place a distortion sprite IN-FRUSTUM (`z = 1.5` across the green quad's right edge)
+        // and capture the sequential two-pass reference (`multiview_enabled == false`):
+        let was_mv = r.supports_multiview();
+        if was_mv {
+            r.set_multiview_enabled(false);
+        }
+        let mut f_in_frustum = base_frame.clone();
+        f_in_frustum.particles = vec![batch(
+            distort_pass.clone(),
+            ParticleQueue::Distortion,
+            1.0,
+            sprite(-1.5, 1.5, -1.5, 1.5, 1.5, 0xFFFF_FFFF),
+        )];
+        r.render_xr(
+            crate::XrTarget::Framebuffer(&ext_fb, (layer_w, layer_h)),
+            &DrawList {
+                world: Some(f_in_frustum.clone()),
+                ..Default::default()
+            },
+            Color::BLACK,
+            &quad,
+            &xr_views_sbs,
+            None,
+        );
+        ensure_eq!(
+            r.presentation_target(),
+            Some(((eye_w, eye_h), true)),
+            "in-frustum distortion sprite routes through offscreen PostProcess"
+        );
+        let rgba_in_frustum = read_external(&r, "in-frustum distortion two-pass stereo")?;
+        ensure!(
+            rgba_in_frustum != rgba_off_frustum,
+            "in-frustum distortion sprite faithfully shifts scene pixels"
+        );
+        if was_mv {
+            r.set_multiview_enabled(true);
+        }
+
+        if r.supports_multiview() {
+            let mut f_off_mv = f_off_frustum.clone();
+            f_off_mv.stereo = Some(stereo_mv.eyes);
+            r.take_frame_stats();
+            r.render_xr(
+                crate::XrTarget::TextureArray(&mv_tex, (eye_w, eye_h)),
+                &DrawList {
+                    world: Some(f_off_mv),
+                    ..Default::default()
+                },
+                Color::BLACK,
+                &quad,
+                &xr_views_mv,
+                None,
+            );
+            let stats_mv_off = r.take_frame_stats();
+            ensure_eq!(
+                r.presentation_target(),
+                Some(((eye_w, eye_h), false)),
+                "multiview off-frustum campfires take direct path"
+            );
+            ensure_eq!(stats_mv_off.passes, 1, "multiview off-frustum uses 1 pass");
+            let rgba_mv_off = read_multiview(&r, "multiview off-frustum distortion")?;
+            compare_frames(
+                &rgba_mv_off,
+                &rgba_off_frustum,
+                "multiview off-frustum direct vs two-pass",
+            )?;
+
+            let mut f_in_mv = f_in_frustum.clone();
+            f_in_mv.stereo = Some(stereo_mv.eyes);
+            r.render_xr(
+                crate::XrTarget::TextureArray(&mv_tex, (eye_w, eye_h)),
+                &DrawList {
+                    world: Some(f_in_mv),
+                    ..Default::default()
+                },
+                Color::BLACK,
+                &quad,
+                &xr_views_mv,
+                None,
+            );
+            ensure_eq!(
+                r.presentation_target(),
+                Some(((eye_w, eye_h), true)),
+                "multiview in-frustum distortion uses single-sampled offscreen scene + distortion"
+            );
+            let rgba_mv_in =
+                read_multiview(&r, "multiview in-frustum distortion (XRProjectionLayer)")?;
+            ensure!(
+                rgba_mv_in != rgba_mv_off,
+                "multiview in-frustum distortion shifts scene pixels"
+            );
+            compare_frames(
+                &rgba_mv_in,
+                &rgba_in_frustum,
+                "multiview in-frustum distortion (XRProjectionLayer) vs two-pass",
+            )?;
+
+            r.render_xr(
+                crate::XrTarget::Framebuffer(&ext_fb, (layer_w, layer_h)),
+                &DrawList {
+                    world: Some(f_in_frustum),
+                    ..Default::default()
+                },
+                Color::BLACK,
+                &quad,
+                &xr_views_sbs,
+                None,
+            );
+            let rgba_sbs_mv_in =
+                read_external(&r, "multiview in-frustum distortion (XRWebGLLayer)")?;
+            compare_frames(
+                &rgba_sbs_mv_in,
+                &rgba_in_frustum,
+                "multiview in-frustum distortion (XRWebGLLayer) vs two-pass",
+            )?;
+        }
+
+        // --- 4. Cached translucent HUD `xr_screen` + tight 3D HUD sub-quads ---
+        let hud_red = r.create_rgba_texture(1, 1, &[240, 48, 32, 255]);
+        let hud_amber = r.create_rgba_texture(1, 1, &[255, 200, 40, 160]);
+        let hud_cyan = r.create_rgba_texture(1, 1, &[36, 200, 220, 220]);
+        let clear_tex = r.create_rgba_texture(1, 1, &[0, 0, 0, 0]);
+
+        let mut invisible_quad = Quad::new(Rect::new(300.0, 300.0, 200.0, 200.0), &hud_red);
+        invisible_quad.color = [255, 255, 255, 0];
+
+        // All-invisible (`alpha == 0`) quads skip `xr_screen` AND `XrPass` completely:
+        r.take_frame_stats();
+        r.render_xr(
+            crate::XrTarget::Framebuffer(&ext_fb, (layer_w, layer_h)),
+            &DrawList {
+                world: Some(base_frame.clone()),
+                quads: vec![invisible_quad.clone()],
+                ..Default::default()
+            },
+            Color::BLACK,
+            &quad,
+            &xr_views_sbs,
+            None,
+        );
+        let stats_inv = r.take_frame_stats();
+        ensure_eq!(
+            stats_inv.passes,
+            1,
+            "all-transparent HUD quads skip xr_screen and XrPass (1 direct world pass)"
+        );
+
+        // VR-PPD stereo views (`±0.13` tangent over `256 × 256` = `875 × 656` px across the
+        // `1.6 m × 1.2 m` `TheatreQuad`, matching headset ~22 px/deg trilinear LOD ~0.87):
+        let hud_fov = FovTangents {
+            left: -0.13,
+            right: 0.13,
+            up: 0.13,
+            down: -0.13,
+        };
+        let hud_views_sbs = [
+            XrEyeView::from_input(StereoEyeInput {
+                pose: eye_inputs_sbs[0].pose,
+                fov: hud_fov,
+                viewport: eye_inputs_sbs[0].viewport,
+            }),
+            XrEyeView::from_input(StereoEyeInput {
+                pose: eye_inputs_sbs[1].pose,
+                fov: hud_fov,
+                viewport: eye_inputs_sbs[1].viewport,
+            }),
+        ];
+        let hud_quads = vec![
+            Quad::new(Rect::new(388.0, 260.0, 60.0, 48.0), &hud_red),
+            Quad::new(Rect::new(496.0, 368.0, 32.0, 32.0), &hud_cyan),
+            Quad::new(Rect::new(576.0, 460.0, 60.0, 48.0), &hud_amber),
+            invisible_quad,
+        ];
+        let tight_rects = hud_uv_rects(&hud_quads);
+        ensure_eq!(tight_rects.len(), 3, "3 disjoint tight HUD UV sub-quads");
+
+        let hud_list = DrawList {
+            world: Some(base_frame.clone()),
+            quads: hud_quads.clone(),
+            ..Default::default()
+        };
+
+        // Frame 1: draws `xr_screen` + calls `generate_mipmap` (`Call::Other` = `generate_mipmap` + `invalidate_depth`).
+        r.take_gl_counts();
+        r.take_frame_stats();
+        r.render_xr(
+            crate::XrTarget::Framebuffer(&ext_fb, (layer_w, layer_h)),
+            &hud_list,
+            Color::BLACK,
+            &quad,
+            &hud_views_sbs,
+            None,
+        );
+        let stats_f1 = r.take_frame_stats();
+        let counts_f1 = r.take_gl_counts();
+        ensure_eq!(
+            stats_f1.passes,
+            3,
+            "HUD frame 1 runs xr_screen pass + world pass + XrPass"
+        );
+        ensure!(
+            counts_f1.get(Call::Other) >= 2,
+            "HUD frame 1 called generate_mipmap + invalidate_depth: {counts_f1:?}"
+        );
+        let rgba_hud_f1 = read_external(&r, "HUD frame 1 (tight sub-quads)")?;
+
+        // Frame 2 with identical translucent HUD quads: skips `xr_screen` pass and `generate_mipmap`!
+        r.take_gl_counts();
+        r.take_frame_stats();
+        r.render_xr(
+            crate::XrTarget::Framebuffer(&ext_fb, (layer_w, layer_h)),
+            &hud_list,
+            Color::BLACK,
+            &quad,
+            &hud_views_sbs,
+            None,
+        );
+        let stats_f2 = r.take_frame_stats();
+        let counts_f2 = r.take_gl_counts();
+        ensure_eq!(
+            stats_f2.passes,
+            2,
+            "cached HUD frame 2 skips xr_screen pass completely"
+        );
+        ensure_eq!(
+            counts_f2.get(Call::Other),
+            1,
+            "cached HUD frame 2 makes zero generate_mipmap calls (only 1 invalidate_depth)"
+        );
+        ensure!(
+            stats_f2.total().draws < stats_f1.total().draws,
+            "cached HUD frame 2 skips UI quad draws onto xr_screen"
+        );
+        let rgba_hud_f2 = read_external(&r, "HUD frame 2 (cached)")?;
+        ensure!(
+            rgba_hud_f2 == rgba_hud_f1,
+            "cached HUD frame 2 pixels match frame 1 byte-for-byte"
+        );
+
+        // Opaque menu frame overwrites `xr_screen` and invalidates the translucent HUD cache:
+        let magenta = r.create_rgba_texture(1, 1, &[255, 0, 255, 255]);
+        r.render_xr(
+            crate::XrTarget::Framebuffer(&ext_fb, (layer_w, layer_h)),
+            &DrawList {
+                quads: vec![Quad::new(Rect::SCREEN, &magenta)],
+                ..Default::default()
+            },
+            Color::BLACK,
+            &quad,
+            &hud_views_sbs,
+            None,
+        );
+        let _ = read_external(&r, "opaque menu overwrite")?;
+
+        // Frame 3 with same `hud_list`: cache must rebuild `xr_screen` + `generate_mipmap`!
+        r.take_gl_counts();
+        r.take_frame_stats();
+        r.render_xr(
+            crate::XrTarget::Framebuffer(&ext_fb, (layer_w, layer_h)),
+            &hud_list,
+            Color::BLACK,
+            &quad,
+            &hud_views_sbs,
+            None,
+        );
+        let stats_f3 = r.take_frame_stats();
+        let counts_f3 = r.take_gl_counts();
+        ensure_eq!(
+            stats_f3.passes,
+            3,
+            "HUD frame 3 after opaque menu rebuilds xr_screen"
+        );
+        ensure_eq!(
+            counts_f3.get(Call::Other),
+            2,
+            "HUD frame 3 after opaque menu calls generate_mipmap again"
+        );
+        let rgba_hud_f3 = read_external(&r, "HUD frame 3 (rebuilt after menu)")?;
+        ensure!(
+            rgba_hud_f3 == rgba_hud_f1,
+            "rebuilt HUD frame 3 matches frame 1 byte-for-byte without menu magenta bleed"
+        );
+
+        // Tight HUD sub-quads vs full `[0..1, 0..1]` `TheatreQuad` pixel-for-pixel equivalence:
+        // Prepending a `Rect::SCREEN` quad with a `[0, 0, 0, 0]` texture and `alpha = 1`
+        // leaves every texel & mip level of `xr_screen` bit-for-bit identical while expanding
+        // `hud_uv_rects` to `[UvRect::FULL]`!
+        let mut full_forcing_quad = Quad::new(Rect::SCREEN, &clear_tex);
+        full_forcing_quad.color = [255, 255, 255, 1];
+        let mut full_quads = vec![full_forcing_quad];
+        full_quads.extend(hud_quads);
+        ensure_eq!(
+            hud_uv_rects(&full_quads),
+            vec![UvRect::FULL],
+            "full_quads forces full [0..1, 0..1] TheatreQuad"
+        );
+        r.render_xr(
+            crate::XrTarget::Framebuffer(&ext_fb, (layer_w, layer_h)),
+            &DrawList {
+                world: Some(base_frame),
+                quads: full_quads,
+                ..Default::default()
+            },
+            Color::BLACK,
+            &quad,
+            &hud_views_sbs,
+            None,
+        );
+        let rgba_hud_full = read_external(&r, "HUD full-quad reference")?;
+        for y in 0..layer_h {
+            for x in 0..layer_w {
+                let pt = pixel(&rgba_hud_f1, layer_w, x, y);
+                let pf = pixel(&rgba_hud_full, layer_w, x, y);
+                ensure_near!(
+                    pt,
+                    pf,
+                    1,
+                    "tight HUD sub-quads vs full TheatreQuad mismatch at ({x}, {y})"
+                );
+            }
+        }
+
+        Ok(format!(
+            "multiview={} subquads={} cached_passes={}->{}",
+            r.supports_multiview(),
+            tight_rects.len(),
+            stats_f1.passes,
+            stats_f2.passes
+        ))
+    })();
+
+    cleanup(&r);
+    check_result
 }

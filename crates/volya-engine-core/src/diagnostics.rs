@@ -12,7 +12,7 @@
 //!
 //! - A span is timed each time it is entered and exited. Per name, its
 //!   mean, maximum and count over each period become series of the
-//!   period's `time ms` counter event (`"<name> mean"`, `max`, `n`). A root span (one without a parent, e.g. `frame`)
+//!   period's `time ms` counter event (`"<name> mean"`, `max`, `n`). A root span (one without a parent, e.g. `frame` or `xr_frame`)
 //!   lasting at least [`long_ms`] is written as a complete event (`X`) with
 //!   the spans that ran inside it.
 //! - [`metric`] adds a value (`tracing` fields `metric`, `value`); per name
@@ -100,10 +100,15 @@ pub fn recording() -> bool {
 }
 
 /// The duration from which a root span named `name` is written whole: 50
-/// ms for a frame (three frames at 60 Hz), 10 ms for anything else (e.g.
-/// mixing an audio block, which must keep ahead of the output).
+/// ms for a frame (`frame`, `xr_frame`; three frames at 60 Hz), 10 ms for
+/// anything else (e.g. mixing an audio block, which must keep ahead of
+/// the output).
 pub fn long_ms(name: &str) -> f64 {
-    if name == "frame" { 50.0 } else { 10.0 }
+    if matches!(name, "frame" | "xr_frame") {
+        50.0
+    } else {
+        10.0
+    }
 }
 
 /// Adds `value` to the metric `name` (units in the name, e.g.
@@ -177,12 +182,14 @@ struct State {
     /// This session's metadata events, written at the start of every
     /// rotated segment so a trimmed log still names its processes and threads.
     metadata: String,
-    /// Latest `session`, `settings` and `video mode` instant lines of this
-    /// session, written with [`Self::metadata`] at segment rotations so a
-    /// tail-wrapped log still identifies the device, GPU and graphics settings.
+    /// Latest `session`, `settings`, `video mode` and `xr video mode`
+    /// instant lines of this session, written with [`Self::metadata`] at
+    /// segment rotations so a tail-wrapped log still identifies the device,
+    /// GPU and graphics settings.
     pinned_session: Option<String>,
     pinned_settings: Option<String>,
     pinned_video_mode: Option<String>,
+    pinned_xr_video_mode: Option<String>,
     pending: String,
     spans: Vec<Stat>,
     metrics: Vec<Stat>,
@@ -333,6 +340,7 @@ impl State {
             "session" => self.pinned_session = Some(line.clone()),
             "settings" => self.pinned_settings = Some(line.clone()),
             "video mode" => self.pinned_video_mode = Some(line.clone()),
+            "xr video mode" => self.pinned_xr_video_mode = Some(line.clone()),
             _ => {
                 let s = stat(&mut self.instants, name);
                 s.count += 1;
@@ -384,6 +392,7 @@ impl Diagnostics {
             pinned_session: None,
             pinned_settings: None,
             pinned_video_mode: None,
+            pinned_xr_video_mode: None,
             pending: String::new(),
             spans: Vec::new(),
             metrics: Vec::new(),
@@ -581,6 +590,7 @@ impl Diagnostics {
             s.pinned_session = None;
             s.pinned_settings = None;
             s.pinned_video_mode = None;
+            s.pinned_xr_video_mode = None;
             s.pending.clear();
             s.spans.clear();
             s.metrics.clear();
@@ -598,7 +608,7 @@ impl Diagnostics {
     }
 
     /// This session's metadata and pinned header events (`session`, latest
-    /// `settings`, latest `video mode`), one per line.
+    /// `settings`, latest `video mode` and `xr video mode`), one per line.
     pub fn session_metadata(&self) -> String {
         let s = self.state();
         let mut out = s.metadata.clone();
@@ -606,6 +616,7 @@ impl Diagnostics {
             s.pinned_session.as_deref(),
             s.pinned_settings.as_deref(),
             s.pinned_video_mode.as_deref(),
+            s.pinned_xr_video_mode.as_deref(),
         ]
         .into_iter()
         .flatten()

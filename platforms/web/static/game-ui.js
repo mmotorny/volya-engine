@@ -19,6 +19,24 @@
 import { SHARE_ICON, canOffer, chromium, install, installed, platform } from "./install.js";
 import * as diagnostics from "./diagnostics.js";
 import { clearPendingLogs, onUploadStatus, sendLogsEnabled, setSendLogsEnabled, uploadStatus } from "./log-upload.js";
+import {
+  DEFAULT_VR_FOVEATION,
+  DEFAULT_VR_PLAYER_HEIGHT_CM,
+  DEFAULT_VR_RENDER_SCALE,
+  MAX_VR_PLAYER_HEIGHT_CM,
+  MAX_VR_RENDER_SCALE,
+  MIN_VR_PLAYER_HEIGHT_CM,
+  MIN_VR_RENDER_SCALE,
+  clearVrSettings,
+  isVrSupported,
+  requestVrSession,
+  setVrFoveation,
+  setVrPlayerHeightCm,
+  setVrRenderScale,
+  vrFoveation,
+  vrPlayerHeightCm,
+  vrRenderScale,
+} from "./xr.js";
 
 
 let call;
@@ -28,6 +46,39 @@ let shownProblem = null;
 /** Tears down any document listeners held by the current screen. */
 let cleanupScreen = null;
 let brandWired = false;
+
+export const LAUNCH_MODE_KEY = "volya-engine.launch-mode";
+
+const LAUNCH_MODE_ICONS = {
+  vr: '<svg viewBox="0 0 16 16" width="16" height="16" aria-hidden="true"><path d="M3.5 4.5h9a2 2 0 0 1 2 2v3a2 2 0 0 1-2 2h-2.25c-.75 0-1.05-2.15-2.25-2.15S6.5 11.5 5.75 11.5H3.5a2 2 0 0 1-2-2v-3a2 2 0 0 1 2-2Z" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg>',
+  screen:
+    '<svg viewBox="0 0 16 16" width="16" height="16" aria-hidden="true"><rect x="1.75" y="2.75" width="12.5" height="8.5" rx="1.5" fill="none" stroke="currentColor" stroke-width="1.5"/><path d="M8 11.25v2M5.25 13.25h5.5" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/></svg>',
+};
+
+function readLaunchMode() {
+  const override = globalThis.volyaLaunchMode;
+  if (override === "vr" || override === "screen") return override;
+  try {
+    const stored = localStorage.getItem(LAUNCH_MODE_KEY);
+    if (stored === "vr" || stored === "screen") return stored;
+  } catch {
+    // Storage refused.
+  }
+  return "vr";
+}
+
+function writeLaunchMode(mode) {
+  const normalized = mode === "screen" ? "screen" : "vr";
+  if (globalThis.volyaLaunchMode === "vr" || globalThis.volyaLaunchMode === "screen") {
+    globalThis.volyaLaunchMode = normalized;
+    return;
+  }
+  try {
+    localStorage.setItem(LAUNCH_MODE_KEY, normalized);
+  } catch {
+    // Storage refused.
+  }
+}
 
 const lastSentFormatter = new Intl.DateTimeFormat(undefined, { dateStyle: "medium", timeStyle: "short" });
 
@@ -398,6 +449,9 @@ function showImport(status, snapshot = null, { kept = false, deleted = false } =
 /** An error as the engine reported it, as a sentence (one full stop). */
 const reported = (message) => `The engine reported: ${message}${/[.!?]$/.test(message) ? "" : "."}`;
 
+/** An error as the browser reported it, as a sentence (one full stop). */
+const browserReported = (message) => `The browser reported: ${message}${/[.!?]$/.test(message) ? "" : "."}`;
+
 /** A file's name, as the steps show it. */
 const fileName = (name) => element("code", { textContent: name });
 
@@ -429,31 +483,269 @@ export function showProblem(error) {
 }
 
 async function showHome(status) {
+  const vr = await isVrSupported();
   const problem = element("div", { className: "callout problem", hidden: true });
-  const launch = element("button", { className: "primary play", textContent: "Play" });
-  launch.addEventListener("click", async () => {
-    // One start at a time (#369). Click serves the pointer, touch and the
-    // keyboard alike.
-    launch.disabled = true;
-    launch.textContent = "Starting…";
-    problem.hidden = true;
-    try {
-      await call("launch");
-    } catch (error) {
-      // Only what's known: the engine's own words.
-      problem.replaceChildren(
-        element("strong", { textContent: "The game couldn't start" }),
-        element("span", { textContent: reported(error.message) }),
-      );
-      problem.hidden = false;
-    } finally {
-      // Home shows again as it was once the game ends.
-      launch.disabled = false;
-      launch.textContent = "Play";
+  const showLaunchFailure = (error) => {
+    problem.replaceChildren(
+      element("strong", { textContent: "The game couldn't start" }),
+      element("span", { textContent: reported(error.message) }),
+    );
+    problem.hidden = false;
+  };
+
+  if (!vr) {
+    const launch = element("button", { className: "primary play", textContent: "Play" });
+    launch.addEventListener("click", async () => {
+      // One start at a time (#369). Click serves the pointer, touch and the
+      // keyboard alike.
+      launch.disabled = true;
+      launch.textContent = "Starting…";
+      problem.hidden = true;
+      try {
+        await call("launch");
+      } catch (error) {
+        // Only what's known: the engine's own words.
+        showLaunchFailure(error);
+      } finally {
+        // Home shows again as it was once the game ends.
+        launch.disabled = false;
+        launch.textContent = "Play";
+      }
+    });
+
+    show(
+      element(
+        "div",
+        { className: "panel ready" },
+        await cover(),
+        element("p", { className: "label", textContent: "Ready" }),
+        element("p", { className: "game-title", textContent: "S.T.A.L.K.E.R.: Shadow of Chernobyl" }),
+        launch,
+        problem,
+      ),
+      bottom(updateOffer(), settingsButton()),
+    );
+    return;
+  }
+
+  let mode = readLaunchMode();
+  const modeIcon = element("span", { className: "play-mode-icon" });
+  modeIcon.setAttribute("aria-hidden", "true");
+  const play = element("button", { className: "primary play" });
+  const renderPlay = (busy = false) => {
+    if (busy) {
+      play.textContent = "Starting…";
+      return;
+    }
+    modeIcon.dataset.mode = mode;
+    modeIcon.innerHTML = LAUNCH_MODE_ICONS[mode];
+    play.replaceChildren(modeIcon, "Play");
+  };
+  renderPlay(false);
+
+  const playMore = element("button", { className: "primary play-more" });
+  playMore.setAttribute("aria-label", "Launch mode");
+  playMore.setAttribute("aria-expanded", "false");
+  playMore.innerHTML =
+    '<svg viewBox="0 0 16 16" width="16" height="16" aria-hidden="true"><path d="M4 6.25 8 10.25 12 6.25" fill="none" stroke="currentColor" stroke-width="2.25" stroke-linecap="round" stroke-linejoin="round"/></svg>';
+
+  const makeOption = (value, label) => {
+    const input = element("input", {
+      type: "radio",
+      name: "launch-mode",
+      value,
+      checked: mode === value,
+    });
+    const icon = element("span", { className: "play-mode-option-icon" });
+    icon.setAttribute("aria-hidden", "true");
+    icon.innerHTML = LAUNCH_MODE_ICONS[value];
+    const row = element(
+      "label",
+      { className: "play-mode-option" },
+      input,
+      icon,
+      element("span", { textContent: label }),
+    );
+    return { row, input };
+  };
+  const screenOption = makeOption("screen", "This screen");
+  const vrOption = makeOption("vr", "VR");
+  const modeOptions = [screenOption, vrOption];
+
+  const playMenu = element(
+    "div",
+    { className: "play-menu", hidden: true },
+    screenOption.row,
+    vrOption.row,
+  );
+  playMenu.setAttribute("role", "radiogroup");
+  playMenu.setAttribute("aria-label", "Launch mode");
+  const playSplit = element("div", { className: "play-split" }, play, playMore, playMenu);
+
+  const focusCheckedRadio = () => {
+    const checked = modeOptions.find(({ input }) => input.checked)?.input ?? modeOptions[0].input;
+    checked.focus();
+  };
+
+  let menuController = null;
+  const closeMenu = ({ refocus = false } = {}) => {
+    menuController?.abort();
+    menuController = null;
+    if (playMenu.hidden) return;
+    const focusInsideMenu = playMenu.contains(document.activeElement);
+    playMenu.hidden = true;
+    playMore.setAttribute("aria-expanded", "false");
+    if ((refocus || focusInsideMenu) && playMore.isConnected && !playMore.disabled) {
+      playMore.focus();
+    }
+  };
+  const openMenu = ({ focusChecked = false } = {}) => {
+    if (playMore.disabled) return;
+    if (!playMenu.hidden) {
+      if (focusChecked) focusCheckedRadio();
+      return;
+    }
+    playMenu.hidden = false;
+    playMore.setAttribute("aria-expanded", "true");
+    menuController?.abort();
+    const controller = new AbortController();
+    menuController = controller;
+    const { signal } = controller;
+    const closeOutside = (event) => {
+      if (!playSplit.isConnected || !playSplit.contains(event.target)) closeMenu();
+    };
+    document.addEventListener("pointerdown", closeOutside, { signal });
+    document.addEventListener("click", closeOutside, { signal });
+    document.addEventListener(
+      "keydown",
+      (event) => {
+        if (!playSplit.isConnected) {
+          closeMenu();
+          return;
+        }
+        if (event.key === "Escape") {
+          event.preventDefault();
+          closeMenu({ refocus: true });
+        }
+      },
+      { signal },
+    );
+    if (focusChecked) focusCheckedRadio();
+  };
+
+  playMore.addEventListener("click", () => {
+    if (playMenu.hidden) openMenu();
+    else closeMenu();
+  });
+  playMore.addEventListener("keydown", (event) => {
+    if (event.key === "ArrowDown") {
+      event.preventDefault();
+      openMenu({ focusChecked: true });
     }
   });
 
-  // Only worth saying when it is true: the browser may delete the import.
+  const syncMode = (nextMode) => {
+    mode = nextMode === "screen" ? "screen" : "vr";
+    writeLaunchMode(mode);
+    for (const { input } of modeOptions) input.checked = input.value === mode;
+    if (!play.disabled) renderPlay(false);
+  };
+
+  let arrowNavigating = false;
+  playMenu.addEventListener(
+    "keydown",
+    (event) => {
+      if (
+        event.key === "ArrowDown" ||
+        event.key === "ArrowUp" ||
+        event.key === "ArrowLeft" ||
+        event.key === "ArrowRight"
+      ) {
+        arrowNavigating = true;
+        queueMicrotask(() => {
+          arrowNavigating = false;
+        });
+      } else if (event.key === "Enter") {
+        event.preventDefault();
+        closeMenu({ refocus: true });
+      }
+    },
+    { capture: true },
+  );
+
+  for (const { input } of modeOptions) {
+    input.addEventListener("change", () => {
+      if (input.checked) syncMode(input.value);
+      if (!arrowNavigating) closeMenu();
+    });
+    input.addEventListener("click", () => {
+      if (input.checked) syncMode(input.value);
+      if (!arrowNavigating) closeMenu();
+    });
+  }
+
+  const setStarting = (busy) => {
+    play.disabled = busy;
+    playMore.disabled = busy;
+    for (const { input } of modeOptions) input.disabled = busy;
+    renderPlay(busy);
+  };
+
+  play.addEventListener("click", async () => {
+    if (mode === "screen") {
+      closeMenu();
+      setStarting(true);
+      problem.hidden = true;
+      try {
+        await call("launch");
+      } catch (error) {
+        showLaunchFailure(error);
+      } finally {
+        setStarting(false);
+      }
+      return;
+    }
+
+    // Request the XRSession synchronously inside the click gesture while
+    // transient user activation holds (WebXR Device API §5.2).
+    let pendingSession;
+    try {
+      pendingSession = globalThis.volya?.xr?.requestSession
+        ? globalThis.volya.xr.requestSession()
+        : requestVrSession();
+    } catch (error) {
+      pendingSession = Promise.reject(error);
+    }
+    closeMenu();
+    setStarting(true);
+    problem.hidden = true;
+    let session = null;
+    try {
+      session = await pendingSession;
+      if (globalThis.volya?.xr?.enterSession) {
+        await globalThis.volya.xr.enterSession(session);
+      }
+    } catch (error) {
+      await session?.end?.().catch(() => {});
+      const detail = error?.message ? browserReported(error.message) : null;
+      problem.replaceChildren(
+        element("strong", { textContent: "VR couldn't start" }),
+        detail ? element("span", { textContent: detail }) : null,
+      );
+      problem.hidden = false;
+      setStarting(false);
+      return;
+    }
+    try {
+      await call("launch");
+    } catch (error) {
+      await session.end().catch(() => {});
+      showLaunchFailure(error);
+    } finally {
+      setStarting(false);
+    }
+  });
+
   show(
     element(
       "div",
@@ -461,11 +753,12 @@ async function showHome(status) {
       await cover(),
       element("p", { className: "label", textContent: "Ready" }),
       element("p", { className: "game-title", textContent: "S.T.A.L.K.E.R.: Shadow of Chernobyl" }),
-      launch,
+      playSplit,
       problem,
     ),
     bottom(updateOffer(), settingsButton()),
   );
+  cleanupScreen = () => closeMenu();
 }
 
 /** The imported game's splash picture (the engine decodes it), or nothing. */
@@ -582,6 +875,218 @@ function checkButton() {
   return button;
 }
 
+export const VR_FOVEATION_OPTIONS = [
+  { value: 0, label: "Off" },
+  { value: 0.25, label: "Low" },
+  { value: 0.5, label: "Medium" },
+  { value: 1.0, label: "High" },
+];
+
+function formatVrPlayerHeight(cm) {
+  return cm === DEFAULT_VR_PLAYER_HEIGHT_CM
+    ? `${DEFAULT_VR_PLAYER_HEIGHT_CM} cm (default)`
+    : `${cm} cm`;
+}
+
+function formatVrRenderScale(scale) {
+  const pct = Math.round(scale * 100);
+  return pct === Math.round(DEFAULT_VR_RENDER_SCALE * 100)
+    ? `${pct}% (default)`
+    : `${pct}%`;
+}
+
+function formatVrFoveation(level) {
+  const opt =
+    VR_FOVEATION_OPTIONS.find((o) => o.value === level) ??
+    VR_FOVEATION_OPTIONS.find((o) => o.value === DEFAULT_VR_FOVEATION);
+  return opt.value === DEFAULT_VR_FOVEATION ? `${opt.label} (default)` : opt.label;
+}
+
+function vrSliderControl({
+  label,
+  min,
+  max,
+  step,
+  readValue,
+  writeValue,
+  formatValue,
+  note,
+  onChanged,
+}) {
+  const initial = readValue();
+  const valueText = element("span", {
+    className: "vr-setting-value",
+    textContent: formatValue(initial),
+  });
+  const slider = element("input", {
+    type: "range",
+    className: "vr-setting-slider",
+    min: String(min),
+    max: String(max),
+    step: String(step),
+  });
+  slider.value = String(initial);
+  slider.setAttribute("aria-label", label);
+  const syncFill = (v) => {
+    const pct = ((v - min) / (max - min)) * 100;
+    slider.style.setProperty("--vr-pct", `${Math.min(100, Math.max(0, pct)).toFixed(2)}%`);
+  };
+  syncFill(initial);
+  const onInput = () => {
+    const next = writeValue(Number(slider.value));
+    slider.value = String(next);
+    valueText.textContent = formatValue(next);
+    syncFill(next);
+    onChanged();
+  };
+  slider.addEventListener("input", onInput);
+  slider.addEventListener("change", onInput);
+  const rootEl = element(
+    "div",
+    { className: "vr-setting" },
+    element(
+      "div",
+      { className: "vr-setting-head" },
+      element("strong", { textContent: label }),
+      valueText,
+    ),
+    slider,
+    element("p", { className: "note", textContent: note }),
+  );
+  return {
+    element: rootEl,
+    reset() {
+      const v = readValue();
+      slider.value = String(v);
+      valueText.textContent = formatValue(v);
+      syncFill(v);
+    },
+  };
+}
+
+function vrRadioControl({
+  label,
+  name,
+  options,
+  readValue,
+  writeValue,
+  formatValue,
+  note,
+  onChanged,
+}) {
+  const initial = readValue();
+  const valueText = element("span", {
+    className: "vr-setting-value",
+    textContent: formatValue(initial),
+  });
+  const group = element("div", { className: "vr-setting-options" });
+  group.setAttribute("role", "radiogroup");
+  group.setAttribute("aria-label", label);
+
+  const radios = options.map(({ value, label: optionLabel }) => {
+    const input = element("input", {
+      type: "radio",
+      name,
+      value: String(value),
+      checked: value === initial,
+    });
+    const option = element(
+      "label",
+      { className: "vr-setting-option" },
+      input,
+      element("span", { textContent: optionLabel }),
+    );
+    input.addEventListener("change", () => {
+      if (!input.checked) return;
+      const next = writeValue(value);
+      for (const r of radios) r.input.checked = r.value === next;
+      valueText.textContent = formatValue(next);
+      onChanged();
+    });
+    return { value, label: optionLabel, input, option };
+  });
+  group.append(...radios.map((r) => r.option));
+
+  const rootEl = element(
+    "div",
+    { className: "vr-setting" },
+    element(
+      "div",
+      { className: "vr-setting-head" },
+      element("strong", { textContent: label }),
+      valueText,
+    ),
+    group,
+    element("p", { className: "note", textContent: note }),
+  );
+  return {
+    element: rootEl,
+    reset() {
+      const v = readValue();
+      for (const r of radios) r.input.checked = r.value === v;
+      valueText.textContent = formatValue(v);
+    },
+  };
+}
+
+/**
+ * VR (#1308, #1310, #1319): standing player height (`150 – 210 cm`, default
+ * `165 cm` -> `1.53 m` eye height), stereo world resolution scale
+ * (`50% – 200%`, default `100%`), and foveated rendering (`Off` / `Low` /
+ * `Medium` / `High`, default `Low` `0.25`), shown only where `immersive-vr` is
+ * supported.
+ */
+function vrPanel(onChanged = () => {}) {
+  const heightControl = vrSliderControl({
+    label: "Player height",
+    min: MIN_VR_PLAYER_HEIGHT_CM,
+    max: MAX_VR_PLAYER_HEIGHT_CM,
+    step: 1,
+    readValue: () => vrPlayerHeightCm(),
+    writeValue: (cm) => setVrPlayerHeightCm(cm),
+    formatValue: (cm) => formatVrPlayerHeight(cm),
+    note: "Standing height in VR (sets eye level relative to the world).",
+    onChanged,
+  });
+  const scaleControl = vrSliderControl({
+    label: "Resolution scale",
+    min: Math.round(MIN_VR_RENDER_SCALE * 100),
+    max: Math.round(MAX_VR_RENDER_SCALE * 100),
+    step: 5,
+    readValue: () => Math.round(vrRenderScale() * 100),
+    writeValue: (pct) => Math.round(setVrRenderScale(pct / 100) * 100),
+    formatValue: (pct) => formatVrRenderScale(pct / 100),
+    note: "Stereo world render resolution relative to the headset's native display.",
+    onChanged,
+  });
+  const foveationControl = vrRadioControl({
+    label: "Foveated rendering",
+    name: "vr-foveation",
+    options: VR_FOVEATION_OPTIONS,
+    readValue: () => vrFoveation(),
+    writeValue: (level) => setVrFoveation(level),
+    formatValue: (level) => formatVrFoveation(level),
+    note: "Lowers rendering resolution toward the edges of the view.",
+    onChanged,
+  });
+  const panel = element(
+    "div",
+    { className: "panel" },
+    element("p", { className: "label", textContent: "VR" }),
+    heightControl.element,
+    scaleControl.element,
+    foveationControl.element,
+  );
+  return {
+    panel,
+    reset() {
+      heightControl.reset();
+      scaleControl.reset();
+      foveationControl.reset();
+    },
+  };
+}
+
 /**
  * Logs (#1298, #1307): opt-in automatic upload of each gameplay session's game
  * and performance logs when a game ends (always shown in Settings so the player
@@ -655,17 +1160,17 @@ function confirmation(question, detail, actionLabel) {
 /**
  * Danger zone: Delete saves and settings (#535, #1300): the engine's
  * `savedgames/` and `user.ltx` (plus any leftover raw or queued logs, #646,
- * #669, #1298; the performance log starts anew), after a confirmation; the
- * game then starts from the installer's defaults. The note names the stored
- * logs too (#1362). Settings shows only while no game runs. `deleted` runs
- * after.
+ * #669, #1298; the performance log starts anew) and the VR settings, after a
+ * confirmation; the game then starts from the installer's defaults. The note
+ * names the VR settings only where `vr`, where Settings shows them (#1362).
+ * Settings shows only while no game runs. `deleted` runs after.
  */
-function userDataSection(deleted) {
+function userDataSection(deleted, vr) {
   const title = "Delete saves and settings";
   const button = element("button", { className: "danger filled", textContent: title });
   const note = element("p", {
     className: "note",
-    textContent: "Deletes the game's saves, settings and stored logs from this app's storage. The game then starts with its default settings.",
+    textContent: `Deletes the game's saves, settings${vr ? ", stored logs and VR settings" : " and stored logs"} from this app's storage. The game then starts with its default settings.`,
   });
   const section = element("div", { className: "danger-item" }, element("p", { className: "value", textContent: title }), note, button);
   button.addEventListener("click", async () => {
@@ -681,6 +1186,7 @@ function userDataSection(deleted) {
     try {
       await call("forget_user_data");
       await clearPendingLogs();
+      clearVrSettings();
       const trace = await diagnostics.restart(call);
       if (trace.deleted === false) throw new Error("the performance log's files stayed");
       await deleted();
@@ -741,17 +1247,58 @@ function importSection(status, hasUserData) {
 }
 
 /**
- * Settings: updates, the logs and, in a danger zone, the player's saves and
- * settings and the game files.
+ * Settings: updates, VR (where supported), the logs and, in a danger zone,
+ * the player's saves and settings and the game files.
  */
 async function showSettings() {
-  const status = await call("game_status");
-  const userDataStored = async () => (await call("user_data_status").catch(() => null))?.present;
-  let userData = await userDataStored();
+  const [status, vr] = await Promise.all([call("game_status"), isVrSupported()]);
+  const diskUserDataStored = async () => Boolean((await call("user_data_status").catch(() => null))?.present);
+  let diskUserData = await diskUserDataStored();
+  const hasCustomVrSettings = () =>
+    vr &&
+    (vrPlayerHeightCm() !== DEFAULT_VR_PLAYER_HEIGHT_CM ||
+      Math.round(vrRenderScale() * 100) !== Math.round(DEFAULT_VR_RENDER_SCALE * 100) ||
+      vrFoveation() !== DEFAULT_VR_FOVEATION);
+  const hasAnyUserData = () => diskUserData || hasCustomVrSettings();
+
+  let vrSettings = null;
+  let dangerPanel = null;
+  let userSection = null;
   // What Delete saves and settings leaves, for Delete game files' confirmation.
   const deleted = async () => {
-    userData = await userDataStored();
+    vrSettings?.reset();
+    diskUserData = await diskUserDataStored();
   };
+  const syncDangerZone = () => {
+    const wantUser = hasAnyUserData();
+    const wantImport = Boolean(status.imported);
+    if (!wantUser && !wantImport && !userSection?.querySelector('[role="status"]')) {
+      dangerPanel?.remove();
+      dangerPanel = null;
+      userSection = null;
+      return;
+    }
+    if (!dangerPanel) {
+      dangerPanel = element(
+        "div",
+        { className: "panel danger-zone" },
+        element("p", { className: "label", textContent: "Danger zone" }),
+        wantImport ? importSection(status, hasAnyUserData) : null,
+      );
+      root().append(dangerPanel);
+    }
+    if (wantUser && (!userSection || userSection.querySelector('[role="status"]'))) {
+      const next = userDataSection(deleted, vr);
+      if (userSection) userSection.replaceWith(next);
+      else dangerPanel.querySelector(".label").after(next);
+      userSection = next;
+    } else if (!wantUser && userSection && !userSection.querySelector('[role="status"]')) {
+      userSection.remove();
+      userSection = null;
+    }
+  };
+  vrSettings = vr ? vrPanel(syncDangerZone) : null;
+
   const back = element("button", { className: "back", textContent: "‹ Back" });
   back.addEventListener("click", () => navigate("back", refresh));
 
@@ -774,17 +1321,10 @@ async function showSettings() {
         : null,
       check,
     ),
+    vrSettings?.panel ?? null,
     logs.panel,
-    status.imported || userData
-      ? element(
-          "div",
-          { className: "panel danger-zone" },
-          element("p", { className: "label", textContent: "Danger zone" }),
-          userData ? userDataSection(deleted) : null,
-          status.imported ? importSection(status, () => Boolean(userData)) : null,
-        )
-      : null,
   );
+  syncDangerZone();
   cleanupScreen = logs.stop;
   deeper("settings", back);
 }

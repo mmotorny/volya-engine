@@ -11,6 +11,9 @@ struct Frame {
     // rgb: the fog unit's colour; w: the mip bias in force
     // (texture-quality-filtering.md 5).
     fog_color: vec4<f32>,
+    // Right-eye constants for single-pass stereo multiview (`vs_particle_mv`).
+    view_projection_right: mat4x4<f32>,
+    fog_plane_right: vec4<f32>,
 }
 
 @group(0) @binding(0) var<uniform> frame: Frame;
@@ -33,16 +36,28 @@ struct Out {
     @location(2) fog: f32,
 }
 
+fn particle_vert(v: Vertex, vp: mat4x4<f32>, fog_plane: vec4<f32>) -> Out {
+    var out: Out;
+    out.clip = vp * vec4(v.position, 1.0);
+    out.color = v.color;
+    out.uv = v.uv;
+    out.fog = clamp(dot(vec4(v.position, 1.0), fog_plane), 0.0, 1.0);
+    return out;
+}
+
 // particle.vs: the world position by the view-projection, the colour and
 // texture coordinate unchanged, the fog factor (static-shading.md 9.3).
 @vertex
 fn vs_particle(v: Vertex) -> Out {
-    var out: Out;
-    out.clip = frame.view_projection * vec4(v.position, 1.0);
-    out.color = v.color;
-    out.uv = v.uv;
-    out.fog = clamp(dot(vec4(v.position, 1.0), frame.fog_plane), 0.0, 1.0);
-    return out;
+    return particle_vert(v, frame.view_projection, frame.fog_plane);
+}
+
+@vertex
+fn vs_particle_mv(@builtin(view_index) view_id: u32, v: Vertex) -> Out {
+    if view_id != 0u {
+        return particle_vert(v, frame.view_projection_right, frame.fog_plane_right);
+    }
+    return particle_vert(v, frame.view_projection, frame.fog_plane);
 }
 
 // particle.ps: colour = c.rgb · B.rgb, alpha = c.a · B.a.

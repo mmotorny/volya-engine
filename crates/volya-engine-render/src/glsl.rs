@@ -16,6 +16,8 @@ pub struct Stage {
     pub entry: &'static str,
     /// A vertex stage, else a fragment stage.
     pub vertex: bool,
+    /// Requires `OCULUS_multiview` / `OVR_multiview2` (`layout(num_views = 2) in;`).
+    pub multiview: bool,
     pub source: &'static str,
     /// Its samplers: each a texture, with the sampler it is read through.
     pub textures: &'static [Sampled],
@@ -81,5 +83,82 @@ mod tests {
         let ramp = stage("ramp", "fs_ramp").expect("ramp fs");
         assert_eq!(ramp.blocks.len(), 1);
         assert_eq!(ramp.blocks[0].binding, (0, 0));
+    }
+
+    #[test]
+    fn multiview_entry_points_emit_ovr_multiview2_layout_and_leave_single_view_clean() {
+        let mut mv_count = 0usize;
+        for s in STAGES {
+            if s.entry.ends_with("_mv") {
+                mv_count += 1;
+                assert!(s.multiview && s.vertex, "{} {}", s.module, s.entry);
+                assert!(
+                    s.source.contains("#extension GL_OVR_multiview2 : require"),
+                    "{} {} missing GL_OVR_multiview2:\n{}",
+                    s.module,
+                    s.entry,
+                    s.source
+                );
+                assert!(
+                    s.source.contains("layout(num_views = 2) in;"),
+                    "{} {} missing num_views = 2:\n{}",
+                    s.module,
+                    s.entry,
+                    s.source
+                );
+                assert!(
+                    s.source.contains("gl_ViewID_OVR"),
+                    "{} {} missing gl_ViewID_OVR:\n{}",
+                    s.module,
+                    s.entry,
+                    s.source
+                );
+            } else {
+                assert!(!s.multiview, "{} {}", s.module, s.entry);
+                assert!(
+                    !s.source.contains("GL_OVR_multiview2") && !s.source.contains("num_views"),
+                    "{} {} unexpectedly emitted multiview directives:\n{}",
+                    s.module,
+                    s.entry,
+                    s.source
+                );
+            }
+        }
+        for (module, entry) in [
+            ("world", "vs_lmap_mv"),
+            ("world", "vs_terrain_mv"),
+            ("world", "vs_vert_mv"),
+            ("world", "vs_tree_mv"),
+            ("world", "vs_wmark_mv"),
+            ("world", "vs_simple_mv"),
+            ("world", "vs_lplanes_mv"),
+            ("world", "vs_model_mv"),
+            ("world", "vs_model_env_mv"),
+            ("world", "vs_model_simple_mv"),
+            ("world", "vs_model_lplanes_mv"),
+            ("world", "vs_light_lmap_mv"),
+            ("world", "vs_light_vert_mv"),
+            ("world", "vs_light_wmark_mv"),
+            ("world", "vs_light_tree_mv"),
+            ("world", "vs_light_model_mv"),
+            ("sky", "vs_sky_mv"),
+            ("sky", "vs_clouds_mv"),
+            ("sky", "vs_sun_mv"),
+            ("details", "vs_still_mv"),
+            ("details", "vs_wave1_mv"),
+            ("details", "vs_wave2_mv"),
+            ("billboards", "vs_lod_mv"),
+            ("particle", "vs_particle_mv"),
+            ("xr", "vs_xr_mv"),
+            ("postprocess", "vs_quad_mv"),
+            ("postprocess", "vs_quad_flipped_mv"),
+            ("ramp", "vs_screen_mv"),
+        ] {
+            assert!(
+                stage(module, entry).is_some(),
+                "missing multiview stage {module} {entry}"
+            );
+        }
+        assert_eq!(mv_count, 28);
     }
 }

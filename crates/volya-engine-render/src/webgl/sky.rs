@@ -50,6 +50,7 @@ pub(crate) struct SkyPrograms {
     sky: gl::Program,
     clouds: gl::Program,
     sun: gl::Program,
+    mv: Option<[gl::Program; 3]>,
     /// Sky: clamp, linear, no mip (5.4); sun: clamp (7.5).
     clamp: gl::Sampler,
     /// Clouds: wrap, anisotropic, linear mip (6.3).
@@ -68,22 +69,28 @@ const CLOUDS: SamplerDesc = SamplerDesc {
     top_level: false,
 };
 
+fn pass(gl: &Gl, vs: &str, fs: &str) -> gl::Program {
+    link(gl, "sky", vs, fs, &[(1, 0), (1, 1)], points::SKY)
+}
+
 impl SkyPrograms {
+    /// Links the multiview programs once (the first stereo frame).
+    pub(crate) fn link_multiview(&mut self, gl: &Gl) {
+        if self.mv.is_none() {
+            self.mv = Some([
+                pass(gl, "vs_sky_mv", "fs_sky"),
+                pass(gl, "vs_clouds_mv", "fs_clouds"),
+                pass(gl, "vs_sun_mv", "fs_sun"),
+            ]);
+        }
+    }
+
     pub(crate) fn new(gl: &Gl) -> Self {
-        let pass = |name: &str| {
-            link(
-                gl,
-                "sky",
-                &format!("vs_{name}"),
-                &format!("fs_{name}"),
-                &[(1, 0), (1, 1)],
-                points::SKY,
-            )
-        };
         Self {
-            sky: pass("sky"),
-            clouds: pass("clouds"),
-            sun: pass("sun"),
+            sky: pass(gl, "vs_sky", "fs_sky"),
+            clouds: pass(gl, "vs_clouds", "fs_clouds"),
+            sun: pass(gl, "vs_sun", "fs_sun"),
+            mv: None,
             clamp: gl.sampler(SamplerDesc {
                 mag: Filter::Linear,
                 min: Filter::Linear,
@@ -187,16 +194,45 @@ impl SkyResources {
         );
     }
 
+    /// Writes this frame's constants for single-pass stereo multiview.
+    pub(crate) fn write_multiview(
+        &self,
+        gl: &Gl,
+        frame: &SkyFrame,
+        eyes: [[f32; 3]; 2],
+        view_projections: [&Mat4; 2],
+        time: f32,
+        mip_bias: f32,
+    ) {
+        gl.write_buffer(
+            &self.uniforms,
+            0,
+            &constants_multiview(frame, eyes, view_projections, time, mip_bias),
+        );
+    }
+
     /// Section 10's step 3: the sky box, the sun sprite, the cloud dome.
-    pub(crate) fn draw(&self, gl: &Gl, p: &SkyPrograms, frame: &SkyFrame, size: (u32, u32)) {
-        let (w, h) = (size.0 as i32, size.1 as i32);
+    pub(crate) fn draw(
+        &self,
+        gl: &Gl,
+        p: &SkyPrograms,
+        frame: &SkyFrame,
+        viewport: [i32; 4],
+        multiview: bool,
+    ) {
+        let (sky_prog, clouds_prog, sun_prog) = if multiview {
+            let [s, c, su] = p.mv.as_ref().expect("multiview sky programs");
+            (s, c, su)
+        } else {
+            (&p.sky, &p.clouds, &p.sun)
+        };
         let n = self.cubes.len();
         crate::stats::bind_group();
         gl.bind_uniforms(points::SKY, &self.uniforms, 0, SKY_BYTES);
-        gl.viewport(0, 0, w, h);
+        gl.viewport(viewport[0], viewport[1], viewport[2], viewport[3]);
         gl.depth_range(SKY_DEPTH.0, SKY_DEPTH.1);
         crate::stats::pipeline();
-        gl.use_program(&p.sky);
+        gl.use_program(sky_prog);
         gl.set_raster(&raster(None));
         let a = frame.section % n;
         crate::stats::bind_group();
@@ -210,7 +246,7 @@ impl SkyResources {
         let sun = self.sun.get(frame.sun_section).and_then(Option::as_ref);
         if let (Some(_), Some(sun)) = (frame.sun, sun) {
             crate::stats::pipeline();
-            gl.use_program(&p.sun);
+            gl.use_program(sun_prog);
             // effects\sun: source alpha / one (sky.md 7.5).
             gl.set_raster(&raster(Some(blend(C::SRC_ALPHA, C::ONE))));
             crate::stats::bind_group();
@@ -222,7 +258,7 @@ impl SkyResources {
         if frame.clouds.is_some() {
             gl.depth_range(SKY_DEPTH.0, SKY_DEPTH.1);
             crate::stats::pipeline();
-            gl.use_program(&p.clouds);
+            gl.use_program(clouds_prog);
             gl.set_raster(&raster(Some(ALPHA_BLENDING)));
             crate::stats::bind_group();
             gl.bind_texture(units::OTHER, &self.clouds[a], &p.wrap);

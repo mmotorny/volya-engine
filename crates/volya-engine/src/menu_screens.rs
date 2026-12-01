@@ -105,6 +105,12 @@ pub struct MenuScreens {
     /// The page can't take the browser's full screen
     /// ([`OptionsScreen::set_full_screen_supported`]).
     no_full_screen: bool,
+    /// Live WebXR per-eye swapchain resolution for the options screen
+    /// ([`OptionsScreen::set_xr_video_mode`], #1333).
+    xr_video_mode: Option<Resolution>,
+    /// Forces the in-engine [`crate::on_screen_keyboard::OnScreenKeyboard`] on
+    /// the save screen (`docs/architecture/vr.md` §World-space UI, #1265).
+    on_screen_keyboard: bool,
 }
 
 impl MenuScreens {
@@ -129,6 +135,40 @@ impl MenuScreens {
         }
     }
 
+    /// Sets or clears the live WebXR per-eye swapchain resolution for the
+    /// options screen ([`OptionsScreen::set_xr_video_mode`], #1333).
+    pub fn set_xr_video_mode(&mut self, eye_resolution: Option<Resolution>) {
+        self.xr_video_mode = eye_resolution;
+        if let Some(o) = &mut self.options {
+            o.set_xr_video_mode(eye_resolution);
+        }
+    }
+
+    /// Live WebXR per-eye swapchain resolution, if in VR.
+    pub fn xr_video_mode(&self) -> Option<Resolution> {
+        self.xr_video_mode
+    }
+
+    pub(crate) fn sync_flat_video_controls(
+        &mut self,
+        data: &GameData,
+        console: &Console,
+        native: Resolution,
+    ) {
+        if let Some(o) = &mut self.options {
+            o.sync_flat_video_controls(data, console, native);
+        }
+    }
+
+    /// Enables or disables automatic [`crate::on_screen_keyboard::OnScreenKeyboard`]
+    /// activation when clicking the save-name field (used during WebXR sessions).
+    pub fn set_on_screen_keyboard(&mut self, on: bool) {
+        self.on_screen_keyboard = on;
+        if let Some(s) = &mut self.save {
+            s.set_on_screen_keyboard(on);
+        }
+    }
+
     /// The menu (re)opened: its screens are made afresh when next opened
     /// (save-load-screens.md section 12).
     pub fn menu_opened(&mut self) {
@@ -137,6 +177,14 @@ impl MenuScreens {
         self.load = None;
         self.sub = None;
         self.message = None;
+    }
+
+    /// Drops cached `_16`-dependent layout data when the UI layout aspect changes
+    /// (such as entering or leaving the `4:3` WebXR UI quad).
+    pub fn clear_layout_cache(&mut self) {
+        self.options_data = None;
+        self.data = None;
+        self.menu_opened();
     }
 
     pub fn sub(&self) -> Option<Sub> {
@@ -384,8 +432,9 @@ impl MenuScreens {
             self.options = Some(OptionsScreen::new(data, opt).map_err(context)?);
         }
         let screen = self.options.as_mut().expect("made");
-        screen.open(data, console, native, now, cursor);
         screen.set_full_screen_supported(!self.no_full_screen);
+        screen.set_xr_video_mode(self.xr_video_mode);
+        screen.open(data, console, native, now, cursor);
         self.sub = Some(Sub::Options);
         Ok(())
     }
@@ -409,7 +458,9 @@ impl MenuScreens {
         let sl = self.data.as_ref().expect("loaded");
         if save {
             let saves = &self.saves;
+            let on_screen = self.on_screen_keyboard;
             let s = self.save.get_or_insert_with(|| SaveScreen::new(sl, saves));
+            s.set_on_screen_keyboard(on_screen);
             s.open(now, cursor);
             self.sub = Some(Sub::Save);
         } else {
@@ -940,5 +991,54 @@ mod tests {
         let out = r.item(4);
         assert!(r.state().options.is_none());
         assert!(out.fatal.unwrap().contains("ui_mm_opt.xml"));
+    }
+
+    #[test]
+    fn xr_on_screen_keyboard_opens_on_pointer_click_and_types_with_pointer() {
+        let mut r = Run::new(true);
+        r.screens.set_on_screen_keyboard(true);
+        r.item(3);
+        // DOM text entry is suppressed while XR `on_screen_keyboard` holds.
+        assert!(r.screens.text_field().is_none());
+
+        let click = |r: &mut Run, at: [f32; 2]| {
+            r.input.handle(Event::PointerMoved { at });
+            for pressed in [true, false] {
+                r.input.handle(Event::PointerButton {
+                    at: Some(at),
+                    button: MouseButton::Left,
+                    pressed,
+                    time: r.now as f64,
+                });
+            }
+            r.frame();
+        };
+
+        // Clicking the save-name field with a pointer (as a WebXR controller ray
+        // trigger does) focuses the field and opens the on-screen keyboard.
+        let field = r.state().save_screen.unwrap().field;
+        click(&mut r, centre(field));
+        let s = r.state().save_screen.unwrap();
+        assert!(s.focused && s.keyboard.is_some());
+
+        let mut kb = crate::on_screen_keyboard::OnScreenKeyboard::default();
+        let shift = kb.key_centre("Shift").unwrap();
+        click(&mut r, shift);
+        kb.click(shift);
+        assert!(r.state().save_screen.unwrap().keyboard.unwrap().shift);
+
+        let v = kb.key_centre("V").unwrap();
+        click(&mut r, v);
+        click(&mut r, shift);
+        kb.click(shift);
+        let rk = kb.key_centre("r").unwrap();
+        click(&mut r, rk);
+        assert_eq!(r.state().save_screen.unwrap().name, "Vr");
+
+        let done = kb.key_centre("Done").unwrap();
+        click(&mut r, done);
+        let s = r.state().save_screen.unwrap();
+        assert!(!s.focused && s.keyboard.is_none());
+        assert_eq!(s.name, "Vr");
     }
 }

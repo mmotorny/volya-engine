@@ -64,6 +64,7 @@ pub(crate) struct DetailPrograms {
     frame: Buffer,
     /// Still, sway 1, sway 2.
     programs: [gl::Program; 3],
+    programs_mv: Option<[gl::Program; 3]>,
     sampler: gl::Sampler,
     level: Option<Level>,
 }
@@ -79,18 +80,26 @@ const SAMPLER: SamplerDesc = SamplerDesc {
     top_level: false,
 };
 
+fn program(gl: &Gl, vs: &str) -> gl::Program {
+    link(gl, "details", vs, "fs_detail", &[(1, 0)], points::DETAILS)
+}
+
 impl DetailPrograms {
     pub(crate) fn new(gl: &Gl) -> Self {
-        let program = |vs| link(gl, "details", vs, "fs_detail", &[(1, 0)], points::DETAILS);
         Self {
             frame: gl.buffer(BufferKind::Uniform, FRAME_BYTES),
-            programs: [
-                program("vs_still"),
-                program("vs_wave1"),
-                program("vs_wave2"),
-            ],
+            programs: ["vs_still", "vs_wave1", "vs_wave2"].map(|vs| program(gl, vs)),
+            programs_mv: None,
             sampler: gl.sampler(SAMPLER),
             level: None,
+        }
+    }
+
+    /// Links the multiview programs once (the first stereo frame).
+    pub(crate) fn link_multiview(&mut self, gl: &Gl) {
+        if self.programs_mv.is_none() {
+            self.programs_mv =
+                Some(["vs_still_mv", "vs_wave1_mv", "vs_wave2_mv"].map(|vs| program(gl, vs)));
         }
     }
 
@@ -163,13 +172,33 @@ impl DetailPrograms {
         light: [[f32; 3]; 3],
         mip_bias: f32,
     ) -> bool {
+        self.prepare_multiview(
+            gl,
+            frame,
+            [view_projection, view_projection],
+            light,
+            mip_bias,
+        )
+    }
+
+    /// Writes the frame's multiview constants and instances; whether there is
+    /// anything to draw.
+    pub(crate) fn prepare_multiview(
+        &self,
+        gl: &Gl,
+        frame: &DetailFrame,
+        view_projections: [&Mat4; 2],
+        light: [[f32; 3]; 3],
+        mip_bias: f32,
+    ) -> bool {
         let Some(level) = &self.level else {
             return false;
         };
         if frame.draws.is_empty() {
             return false;
         }
-        let constants = frame_constants(frame, view_projection, light, level.alpha_ref, mip_bias);
+        let constants =
+            frame_constants_multiview(frame, view_projections, light, level.alpha_ref, mip_bias);
         gl.write_buffer(&self.frame, 0, &constants);
         let room = (level.instances.size() / INSTANCE_BYTES) as usize;
         let n = frame.instances.len().min(room);
@@ -182,9 +211,16 @@ impl DetailPrograms {
     }
 
     /// Draws the frame's lists (6.1) into the bound framebuffer.
-    pub(crate) fn draw(&self, gl: &Gl, frame: &DetailFrame) {
+    pub(crate) fn draw(&self, gl: &Gl, frame: &DetailFrame, multiview: bool) {
         let Some(level) = &self.level else {
             return;
+        };
+        let progs = if multiview {
+            self.programs_mv
+                .as_ref()
+                .expect("multiview detail programs")
+        } else {
+            &self.programs
         };
         let room = (level.instances.size() / INSTANCE_BYTES) as u32;
         crate::stats::bind_group();
@@ -211,7 +247,7 @@ impl DetailPrograms {
             if current != Some(program) {
                 current = Some(program);
                 crate::stats::pipeline();
-                gl.use_program(&self.programs[program]);
+                gl.use_program(&progs[program]);
             }
             crate::stats::buffer();
             gl.repoint(

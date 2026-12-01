@@ -36,6 +36,7 @@ REFERENCES = {"platform": "//tests/odeharness:platform_references"}
         ("render", [], SLOW, True),
         ("import", [], "moderate", True),
         ("input", [], "moderate", False),
+        ("vr", [], "moderate", False),
         ("audio", [], SLOW, True),
         ("game-startup", [], WHOLE_GAME, True),
         ("game-input", [], WHOLE_GAME, True),
@@ -125,6 +126,7 @@ suite_group(
         ":render_level_chrome",
         ":render_screens_chrome",
         ":smoke_chrome",
+        ":vr_chrome",
     ],
 )
 

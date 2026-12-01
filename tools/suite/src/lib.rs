@@ -42,6 +42,7 @@ const SUITES: &[&str] = &[
     "render-level",
     "draw-calls",
     "input",
+    "vr",
     "game-startup",
     "game-level",
     "game-input",

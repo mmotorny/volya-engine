@@ -71,6 +71,34 @@ globalThis.volyaImportedBefore = Boolean(state.deleted);
 Object.defineProperty(navigator.storage, "persisted", { value: async () => state.persisted ?? true });
 Object.defineProperty(navigator.storage, "persist", { value: async () => state.persisted ?? true });
 
+// WebXR (`immersive-vr`) availability, launch mode, player height,
+// resolution scale and foveated rendering as the state says (#1288, #1305,
+// #1308, #1310, #1319), so the board stays deterministic whether opened on a
+// desktop browser or a VR headset.
+globalThis.volyaVrSupported = Boolean(state.vr);
+if (state.vr?.mode) globalThis.volyaLaunchMode = state.vr.mode;
+else if (state.vr) globalThis.volyaLaunchMode = "vr";
+else delete globalThis.volyaLaunchMode;
+if (typeof state.vr?.playerHeight === "number") globalThis.volyaVrPlayerHeight = state.vr.playerHeight;
+else if (state.vr) globalThis.volyaVrPlayerHeight = 165;
+else delete globalThis.volyaVrPlayerHeight;
+if (typeof state.vr?.renderScale === "number") globalThis.volyaVrRenderScale = state.vr.renderScale;
+else if (state.vr) globalThis.volyaVrRenderScale = 1.0;
+else delete globalThis.volyaVrRenderScale;
+if (state.vr?.foveation !== undefined) globalThis.volyaVrFoveation = state.vr.foveation;
+else if (state.vr) globalThis.volyaVrFoveation = 0.25;
+else delete globalThis.volyaVrFoveation;
+Object.defineProperty(navigator, "xr", {
+  configurable: true,
+  value: state.vr
+    ? {
+        isSessionSupported: async (mode) => mode === "immersive-vr",
+        requestSession: () =>
+          state.vr?.error ? Promise.reject(new Error(state.vr.error)) : new Promise(() => {}),
+      }
+    : undefined,
+});
+
 // The engine's own message for a browser without WebGL 2 (platforms/web/src/gpu.rs).
 const gpu = state.gpu === false ? { state: "unavailable", message: "no WebGL 2 adapter" } : { state: "ready" };
 const call = async (op, args) => {
@@ -82,7 +110,7 @@ const call = async (op, args) => {
     case "launch":
       if (state.launchError) throw new Error(state.launchError);
       // Starting never settles.
-      if (state.starting) return new Promise(() => {});
+      if (state.starting || state.vr?.starting) return new Promise(() => {});
       return null;
     case "diagnostic_log_status":
       return log;
@@ -202,17 +230,23 @@ if (state.level) {
     [...document.querySelectorAll("#game button")].find((b) => b.textContent === "Check for updates").click();
     await new Promise((resolve) => setTimeout(resolve));
   }
-  // Buttons pressed in turn, by their text (a confirmation's, say), or a
-  // switch by its title.
+  // Buttons pressed in turn, by their text (a confirmation's, say) or
+  // accessible label, or a switch by its title.
   for (const label of state.press ?? []) {
-    const button = [...document.querySelectorAll("#game button")].find((b) => b.textContent === label);
+    const button = [...document.querySelectorAll("#game button")].find(
+      (b) => b.textContent === label || b.getAttribute("aria-label") === label,
+    );
     const toggle = [...document.querySelectorAll("#game .switch")].find((l) => l.querySelector("strong")?.textContent === label);
     (button ?? toggle.querySelector("input")).click();
     await new Promise((resolve) => setTimeout(resolve));
   }
+  if (state.vr?.menuOpen) {
+    document.querySelector("#game button.play-more")?.click();
+    await new Promise((resolve) => setTimeout(resolve));
+  }
   if (state.snapshot) screens.showImport(state.game, state.snapshot);
   // Play pressed: the game failed to start, or is starting.
-  if (state.launchError || state.starting) {
+  if (state.launchError || state.starting || state.vr?.starting || state.vr?.error) {
     document.querySelector("button.play").click();
     await new Promise((resolve) => setTimeout(resolve));
   }

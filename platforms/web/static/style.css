@@ -537,6 +537,179 @@ button.back {
   margin-top: 0.75rem;
 }
 
+/* VR settings sliders in Settings (#1308, #1310). */
+.vr-setting + .vr-setting {
+  margin-top: 0.9rem;
+  padding-top: 0.85rem;
+  border-top: 1px solid rgba(159, 203, 250, 0.16);
+}
+
+.vr-setting-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 0.75rem;
+  margin: 0.25rem 0 0.15rem;
+}
+
+.vr-setting-head strong {
+  color: var(--ink);
+  font-weight: 600;
+}
+
+.vr-setting-value {
+  font: 500 0.875rem/1.4 var(--mono);
+  font-variant-numeric: tabular-nums;
+  color: #f5c26b;
+}
+
+.vr-setting-slider {
+  --vr-pct: 25%;
+  -webkit-appearance: none;
+  appearance: none;
+  box-sizing: border-box;
+  display: block;
+  width: 100%;
+  height: 44px;
+  margin: 0;
+  padding: 0;
+  border: none;
+  background: transparent;
+  accent-color: #f5c26b;
+  cursor: pointer;
+  -webkit-tap-highlight-color: transparent;
+}
+
+.vr-setting-slider:focus {
+  outline: none;
+}
+
+.vr-setting-slider::-webkit-slider-runnable-track {
+  height: 6px;
+  border-radius: 999px;
+  background: linear-gradient(
+    90deg,
+    #f5c26b 0 var(--vr-pct),
+    rgba(4, 14, 34, 0.65) var(--vr-pct) 100%
+  );
+  box-shadow: inset 0 0 0 1px rgba(159, 203, 250, 0.24);
+}
+
+.vr-setting-slider::-webkit-slider-thumb {
+  -webkit-appearance: none;
+  appearance: none;
+  box-sizing: border-box;
+  width: 20px;
+  height: 20px;
+  margin-top: -7px;
+  border: 2px solid var(--navy-3);
+  border-radius: 50%;
+  background: #f5c26b;
+  box-shadow: 0 2px 6px rgba(4, 14, 34, 0.55);
+  transition: transform 0.1s, background-color 0.15s, box-shadow 0.15s;
+}
+
+.vr-setting-slider:hover::-webkit-slider-thumb {
+  background: #ffd285;
+}
+
+.vr-setting-slider:active::-webkit-slider-thumb {
+  transform: scale(1.08);
+}
+
+.vr-setting-slider:focus-visible::-webkit-slider-thumb {
+  box-shadow: 0 0 0 2px var(--navy-3), 0 0 0 4px var(--line);
+}
+
+.vr-setting-slider::-moz-range-track {
+  height: 6px;
+  border-radius: 999px;
+  background: linear-gradient(
+    90deg,
+    #f5c26b 0 var(--vr-pct),
+    rgba(4, 14, 34, 0.65) var(--vr-pct) 100%
+  );
+  box-shadow: inset 0 0 0 1px rgba(159, 203, 250, 0.24);
+}
+
+.vr-setting-slider::-moz-range-thumb {
+  box-sizing: border-box;
+  width: 20px;
+  height: 20px;
+  border: 2px solid var(--navy-3);
+  border-radius: 50%;
+  background: #f5c26b;
+  box-shadow: 0 2px 6px rgba(4, 14, 34, 0.55);
+  transition: transform 0.1s, background-color 0.15s, box-shadow 0.15s;
+}
+
+.vr-setting-slider:focus-visible::-moz-range-thumb {
+  box-shadow: 0 0 0 2px var(--navy-3), 0 0 0 4px var(--line);
+}
+
+.panel .vr-setting-slider + .note,
+.panel .vr-setting-options + .note {
+  margin-top: 0.35rem !important;
+}
+
+.vr-setting-options {
+  display: grid;
+  grid-auto-flow: column;
+  grid-auto-columns: minmax(0, 1fr);
+  gap: 4px;
+  margin: 0.45rem 0 0.1rem;
+  padding: 3px;
+  border-radius: 12px;
+  background: rgba(4, 14, 34, 0.55);
+  box-shadow: inset 0 0 0 1px rgba(159, 203, 250, 0.22);
+}
+
+.vr-setting-option {
+  position: relative;
+  box-sizing: border-box;
+  display: grid;
+  place-items: center;
+  min-height: 44px;
+  padding: 0 0.4rem;
+  border: 1px solid transparent;
+  border-radius: 9px;
+  color: var(--ink-2);
+  font-size: 0.875rem;
+  font-weight: 600;
+  white-space: nowrap;
+  cursor: pointer;
+  user-select: none;
+  -webkit-user-select: none;
+  -webkit-tap-highlight-color: transparent;
+  transition: background-color 0.15s, border-color 0.15s, color 0.15s;
+}
+
+.vr-setting-option:hover:not(:has(> input:checked)) {
+  color: var(--ink);
+  background: rgba(159, 203, 250, 0.12);
+}
+
+.vr-setting-option:has(> input:checked) {
+  color: var(--ink);
+  background: rgba(245, 194, 107, 0.14);
+  border-color: #f5c26b;
+}
+
+.vr-setting-option:has(> input:focus-visible) {
+  outline: 2px solid var(--line);
+  outline-offset: 1px;
+}
+
+.vr-setting-option > input[type="radio"] {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  margin: 0;
+  opacity: 0;
+  cursor: pointer;
+}
+
 /* Irreversible actions, set apart as on GitHub. */
 .panel.danger-zone {
   border-color: rgba(255, 155, 143, 0.55);
@@ -692,9 +865,11 @@ button.danger.filled:hover:not(:disabled) {
 }
 
 /* The player's own game's splash picture across the top of the Ready panel,
-   whole, fading into it. */
+   whole, fading into it. Relative without clipping so Play's launch-mode menu
+   opens cleanly over the panel's bottom edge (#1295, #1305). */
 .panel.ready {
-  overflow: hidden;
+  position: relative;
+  z-index: 1;
 }
 
 .panel.ready .cover {
@@ -702,6 +877,7 @@ button.danger.filled:hover:not(:disabled) {
   width: calc(100% + 2.5rem);
   height: auto;
   margin: -1.25rem -1.25rem 1rem;
+  border-radius: calc(var(--radius) - 1px) calc(var(--radius) - 1px) 0 0;
   -webkit-mask-image: linear-gradient(#000 55%, transparent);
   mask-image: linear-gradient(#000 55%, transparent);
 }
@@ -801,6 +977,209 @@ button.play {
 
 button.wide {
   width: 100%;
+}
+
+/* Split hero Play control and launch-mode radio menu (#1295, #1305). */
+.play-split {
+  position: relative;
+  display: flex;
+  border-radius: 14px;
+  box-shadow: 0 8px 28px rgba(159, 203, 250, 0.25);
+  transition: transform 0.1s, opacity 0.15s;
+}
+
+.play-split > button.play {
+  flex: 1 1 auto;
+  width: auto;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 0.55rem;
+  text-indent: 0;
+  border-right: none;
+  border-radius: 14px 0 0 14px;
+  box-shadow: none;
+}
+
+.play-split > button.play:not(:has(.play-mode-icon)) {
+  text-indent: 0.22em;
+}
+
+.play-mode-icon {
+  flex: none;
+  width: 16px;
+  height: 16px;
+  display: inline-flex;
+  opacity: 0.72;
+}
+
+.play-split > button.play-more {
+  flex: none;
+  width: 52px;
+  min-height: 64px;
+  padding: 0;
+  display: grid;
+  place-items: center;
+  border-left: 1px solid rgba(10, 33, 71, 0.22);
+  border-radius: 0 14px 14px 0;
+}
+
+.play-split > button.play-more:hover:not(:disabled) {
+  border-left-color: rgba(10, 33, 71, 0.22);
+}
+
+.play-split > button.play-more[aria-expanded="true"] {
+  background: #dcebfa;
+  border-color: #dcebfa;
+  border-left-color: rgba(10, 33, 71, 0.22);
+}
+
+.play-split > button.play-more svg {
+  transition: transform 0.15s;
+}
+
+.play-split > button.play-more[aria-expanded="true"] svg {
+  transform: rotate(180deg);
+}
+
+.play-split > button:focus-visible {
+  position: relative;
+  z-index: 1;
+}
+
+.play-split > button:active:not(:disabled) {
+  transform: none;
+}
+
+.play-split:has(> button.play:active:not(:disabled)) {
+  transform: scale(0.98);
+}
+
+.play-split:has(> button:disabled) {
+  opacity: 0.45;
+}
+
+.play-split > button:disabled {
+  opacity: 1;
+}
+
+.play-menu {
+  position: absolute;
+  top: calc(100% + 6px);
+  right: 0;
+  z-index: 3;
+  min-width: 13rem;
+  padding: 4px;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  border: 1px solid rgba(159, 203, 250, 0.35);
+  border-radius: 12px;
+  background: rgba(10, 33, 71, 0.96);
+  -webkit-backdrop-filter: blur(12px);
+  backdrop-filter: blur(12px);
+  box-shadow: 0 12px 32px rgba(4, 14, 34, 0.55);
+}
+
+.play-mode-option {
+  box-sizing: border-box;
+  display: flex;
+  align-items: center;
+  gap: 0.65rem;
+  width: 100%;
+  min-height: 44px;
+  padding: 0 0.85rem;
+  border-radius: 8px;
+  color: var(--ink-2);
+  font-weight: 600;
+  white-space: nowrap;
+  cursor: pointer;
+  user-select: none;
+  -webkit-user-select: none;
+  -webkit-tap-highlight-color: transparent;
+  transition: background-color 0.15s, color 0.15s;
+}
+
+.play-mode-option:hover:not(:has(> input:disabled)) {
+  background: rgba(159, 203, 250, 0.14);
+  color: var(--ink);
+}
+
+.play-mode-option:has(> input:checked) {
+  color: var(--ink);
+  background: rgba(245, 194, 107, 0.08);
+}
+
+.play-mode-option:has(> input:checked):hover:not(:has(> input:disabled)) {
+  background: rgba(245, 194, 107, 0.14);
+}
+
+.play-mode-option:has(> input:focus-visible) {
+  outline: 2px solid var(--line);
+  outline-offset: -2px;
+}
+
+.play-mode-option:has(> input:disabled) {
+  opacity: 0.45;
+  cursor: default;
+}
+
+.play-mode-option > input[type="radio"] {
+  -webkit-appearance: none;
+  appearance: none;
+  flex: none;
+  box-sizing: border-box;
+  width: 18px;
+  height: 18px;
+  margin: 0;
+  display: grid;
+  place-items: center;
+  border: 1.5px solid rgba(159, 203, 250, 0.5);
+  border-radius: 50%;
+  background: rgba(4, 14, 34, 0.45);
+  cursor: inherit;
+  transition: border-color 0.15s, background-color 0.15s;
+}
+
+.play-mode-option > input[type="radio"]::before {
+  content: "";
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: #f5c26b;
+  transform: scale(0);
+  transition: transform 0.12s;
+}
+
+.play-mode-option > input[type="radio"]:checked {
+  border-color: #f5c26b;
+  background: rgba(245, 194, 107, 0.14);
+}
+
+.play-mode-option > input[type="radio"]:checked::before {
+  transform: scale(1);
+}
+
+.play-mode-option > input[type="radio"]:focus {
+  outline: none;
+}
+
+.play-mode-option-icon {
+  flex: none;
+  width: 16px;
+  height: 16px;
+  display: inline-flex;
+  opacity: 0.72;
+}
+
+.play-mode-option:has(> input:checked) .play-mode-option-icon {
+  color: #f5c26b;
+  opacity: 0.92;
+}
+
+.panel.ready .callout:last-child {
+  margin-bottom: 0;
 }
 
 .panel.warning {

@@ -14,7 +14,7 @@ use naga::back::glsl;
 use naga::valid::{Capabilities, ValidationFlags, Validator};
 
 /// The programs, by module name.
-const MODULES: [&str; 11] = [
+const MODULES: [&str; 12] = [
     "ui",
     "yuv",
     "sky",
@@ -26,6 +26,7 @@ const MODULES: [&str; 11] = [
     "world",
     "probe",
     "overlay",
+    "xr",
 ];
 
 fn binding(module: &naga::Module, var: naga::Handle<naga::GlobalVariable>) -> (u32, u32) {
@@ -48,8 +49,14 @@ fn main() {
         let source = std::fs::read_to_string(&path).expect("reads the program");
         let module = naga::front::wgsl::parse_str(&source)
             .unwrap_or_else(|e| panic!("{path}: {}", e.emit_to_string(&source)));
-        // WebGL 2 offers none of naga's optional capabilities.
-        let info = Validator::new(ValidationFlags::all(), Capabilities::empty())
+        // Multiview entry points (`*_mv`) use `OVR_multiview2` (`@builtin(view_index)`);
+        // all other modules validate without optional capabilities.
+        let capabilities = if module.entry_points.iter().any(|e| e.name.ends_with("_mv")) {
+            Capabilities::MULTIVIEW
+        } else {
+            Capabilities::empty()
+        };
+        let info = Validator::new(ValidationFlags::all(), capabilities)
             .validate(&module)
             .unwrap_or_else(|e| panic!("{path}: {e:?}"));
         let options = glsl::Options {
@@ -62,6 +69,15 @@ fn main() {
             ..Default::default()
         };
         for entry in &module.entry_points {
+            let multiview = entry.name.ends_with("_mv");
+            if multiview {
+                assert_eq!(
+                    entry.stage,
+                    naga::ShaderStage::Vertex,
+                    "{path} {}: multiview entry point must be a vertex stage",
+                    entry.name
+                );
+            }
             let (module, info) = naga::back::pipeline_constants::process_overrides(
                 &module,
                 &info,
@@ -72,7 +88,7 @@ fn main() {
             let pipeline = glsl::PipelineOptions {
                 shader_stage: entry.stage,
                 entry_point: entry.name.clone(),
-                multiview: None,
+                multiview: multiview.then(|| std::num::NonZeroU32::new(2).unwrap()),
             };
             let policies = naga::proc::BoundsCheckPolicies {
                 index: naga::proc::BoundsCheckPolicy::Unchecked,
@@ -106,7 +122,7 @@ fn main() {
             let vertex = entry.stage == naga::ShaderStage::Vertex;
             write!(
                 code,
-                "    Stage {{ module: {name:?}, entry: {:?}, vertex: {vertex}, source: {glsl:?}, textures: &[",
+                "    Stage {{ module: {name:?}, entry: {:?}, vertex: {vertex}, multiview: {multiview}, source: {glsl:?}, textures: &[",
                 entry.name
             )
             .unwrap();
