@@ -27,7 +27,7 @@ rust_shared_library(
         "//crates/volya-engine-formats",
         "//crates/volya-engine-installer",
     ] + select({
-        "//build:with_test_ops": ["//tests/odeharness:odeharness"],
+        "//build:with_test_ops": ["//crates/volya-engine-odeharness"],
         "//conditions:default": [],
     }),
 )

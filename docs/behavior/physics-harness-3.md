@@ -7,7 +7,7 @@ It extends `docs/behavior/physics-harness-2.md` (cited as `round 2`), `docs/beha
 names and concepts, single precision, "h" the step length, a 3-term sum written by its grouping (`(x + y) + z`
 "source order", `(y + z) + x` the last two first, `(x + z) + y` the first and last first), each operation rounded
 to single precision and flushed (the game's environment, `library` 7.2) unless marked **x87**. Scenario names
-are the harness's (`tests/odeharness/scenarios.c`), the round-3 scenarios included (`finite`, `mass-ccylinder`,
+are the harness's (`crates/volya-engine-odeharness/csrc/scenarios.c`), the round-3 scenarios included (`finite`, `mass-ccylinder`,
 `pairs-posed`, `solve`, `held`, `held-nodaz`, `set-rotation`, `quaternion`, `rel-force`, `angular-mass`).
 
 **x87**: an operation the shipped library does on the x87 unit, at the 24-bit precision the game sets

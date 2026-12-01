@@ -2,18 +2,18 @@
 // SPDX-License-Identifier: BSD-3-Clause
 
 //! The physics library comparison (docs/testing.md, The physics library
-//! against the shipped one) on our side: every scenario of tests/odeharness
-//! against our build natively, in a process of its own (the first scenario
-//! reads the values the library loads with), repeats; and the comparison
-//! odeharness.exe makes on the PC (compare.c) finds our outputs identical to
-//! themselves and reports a changed word where it is. Native only (the
-//! scenarios' driver is linked natively).
+//! against the shipped one) on our side: every scenario of
+//! crates/volya-engine-odeharness against our build natively, in a process
+//! of its own (the first scenario reads the values the library loads with),
+//! repeats; and the comparison odeharness.exe makes on the PC (compare.c)
+//! finds our outputs identical to themselves and reports a changed word
+//! where it is. Native only (the scenarios' driver is linked natively).
 
 #![cfg(not(target_arch = "wasm32"))]
 
 use std::path::PathBuf;
 
-use odeharness::{compare, run, scenarios, write_all};
+use volya_engine_odeharness::{compare, run, scenarios, write_all};
 
 #[test]
 fn scenarios_repeat_and_the_comparison_finds_a_changed_word() {

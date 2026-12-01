@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Maksym Motorny
 // SPDX-License-Identifier: BSD-3-Clause
 
-//! The physics library comparison's scenarios (tests/odeharness,
+//! The physics library comparison's scenarios (crates/volya-engine-odeharness,
 //! docs/testing.md) against our build: their names and their output
 //! (records of 32-bit words: tag, count, words), natively and for wasm32;
 //! natively, written as the release's `ours\` (`ode_harness_ours`) and the
@@ -125,7 +125,7 @@ pub fn write_all(dir: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
-/// The comparison odeharness.exe makes (tests/odeharness/compare.c) of the
+/// The comparison odeharness.exe makes (csrc/compare.c) of the
 /// outputs in `ours` and `shipped`: its lines, and how many scenarios are
 /// not identical.
 #[cfg(not(target_arch = "wasm32"))]

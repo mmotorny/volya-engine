@@ -14,7 +14,7 @@ computations leaves the normal range). "R v" is a vector rotated by a body's rot
 "Rᵀ v" one taken into the body's frame (component i = column i · v); "rows `(y + z) + x`" means each of the three
 components is summed so.
 
-The scenario (`tests/odeharness/scenarios.c`, `joints-posed`): 2,700 cases, each a world of its own with two box
+The scenario (`crates/volya-engine-odeharness/csrc/scenarios.c`, `joints-posed`): 2,700 cases, each a world of its own with two box
 bodies at general positions and rotations and one joint; the kinds in turn (ball, hinge, slider, universal,
 hinge-2, fixed by `dJointSetFixed`, fixed by `dJointSetFixedQuaternionPos`, angular motor in user mode with
 three axes, in Euler mode), attached to two bodies, to one body with the world second, or to one body given

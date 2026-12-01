@@ -17,6 +17,7 @@ PACKAGES = [
     "//crates/volya-engine-formats",
     "//crates/volya-engine-installer",
     "//crates/volya-engine-ode",
+    "//crates/volya-engine-odeharness",
     "//crates/volya-engine-render",
     "//crates/volya-engine-script",
     "//platforms/web",

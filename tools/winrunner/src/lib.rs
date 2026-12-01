@@ -58,11 +58,18 @@ pub fn build(clang: &Path, out: &Path, sources: &[&str]) -> Result {
 }
 
 /// `build-odeharness CLANG OUT SRC...`: the physics library comparison's C
-/// sources compiled into `OUT`.
+/// sources compiled into `OUT`, each header's folder searched for includes.
 pub fn build_odeharness(clang: &Path, out: &Path, sources: &[&str]) -> Result {
     let mut command = Command::new(clang);
     command
         .args(ODEHARNESS_FLAGS)
+        .args(
+            sources
+                .iter()
+                .filter(|s| s.ends_with(".h"))
+                .filter_map(|s| Path::new(s).parent())
+                .map(|dir| format!("-I{}", dir.display())),
+        )
         .arg("-o")
         .arg(out)
         .args(sources.iter().filter(|s| s.ends_with(".c")));

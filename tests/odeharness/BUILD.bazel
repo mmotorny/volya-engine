@@ -2,63 +2,16 @@
 # SPDX-License-Identifier: BSD-3-Clause
 
 load("@bazel_lib//lib:run_binary.bzl", "run_binary")
-load("@rules_rust//cargo:defs.bzl", "cargo_build_script")
-load("@rules_rust//rust:defs.bzl", "rust_binary", "rust_library", "rust_test")
+load("@rules_rust//rust:defs.bzl", "rust_binary", "rust_test")
 
 package(default_visibility = ["//visibility:public"])
-
-# The physics library comparison (docs/testing.md): the scenarios and their
-# native driver, linked against our ODE build (volya-engine-ode).
-filegroup(
-    name = "scenarios",
-    srcs = [
-        "compare.c",
-        "harness.h",
-        "native.c",
-        "scenarios.c",
-    ],
-)
-
-cargo_build_script(
-    name = "build_script",
-    srcs = ["build.rs"],
-    build_script_env = select({
-        "@platforms//cpu:wasm32": {
-            "VOLYA_WASM_CLANG": "$(execpath @wasm_llvm//:clang)",
-        },
-        "//conditions:default": {},
-    }),
-    data = [":scenarios"] + select({
-        "@platforms//cpu:wasm32": [
-            "@wasm_llvm//:clang",
-            "@wasm_llvm//:sysroot",
-            "@wasm_llvm//:tools",
-        ],
-        "//conditions:default": [],
-    }),
-    deps = ["@crates//:cc"],
-)
-
-rust_library(
-    name = "odeharness",
-    srcs = ["harness.rs"],
-    deps = [
-        ":build_script",
-        "//crates/volya-engine-ode",
-    ],
-)
-
-rust_test(
-    name = "ode_unit",
-    crate = ":odeharness",
-)
 
 # The physics library comparison on our side (docs/testing.md), in a
 # process of its own: the scenarios repeat; compare.c's comparison works.
 rust_test(
     name = "ode_harness",
     srcs = ["ode_harness.rs"],
-    deps = [":odeharness"],
+    deps = ["//crates/volya-engine-odeharness"],
 )
 
 # Our build's outputs of the scenarios, natively (the release's ours\,
@@ -66,7 +19,7 @@ rust_test(
 rust_binary(
     name = "ode_harness_ours",
     srcs = ["ours.rs"],
-    deps = [":odeharness"],
+    deps = ["//crates/volya-engine-odeharness"],
 )
 
 # odeharness.exe, built with llvm-mingw: the scenarios against the game's
@@ -74,9 +27,9 @@ rust_binary(
 run_binary(
     name = "exe",
     srcs = [
-        "compare.c",
-        "harness.h",
-        "scenarios.c",
+        "//crates/volya-engine-odeharness:csrc/compare.c",
+        "//crates/volya-engine-odeharness:csrc/harness.h",
+        "//crates/volya-engine-odeharness:csrc/scenarios.c",
         "win32.c",
     ],
     outs = ["odeharness.exe"],
@@ -84,9 +37,9 @@ run_binary(
         "build-odeharness",
         "$(execpath @llvm_mingw//:bin/i686-w64-mingw32-clang)",
         "$@",
-        "$(execpath compare.c)",
-        "$(execpath harness.h)",
-        "$(execpath scenarios.c)",
+        "$(execpath //crates/volya-engine-odeharness:csrc/compare.c)",
+        "$(execpath //crates/volya-engine-odeharness:csrc/harness.h)",
+        "$(execpath //crates/volya-engine-odeharness:csrc/scenarios.c)",
         "$(execpath win32.c)",
     ],
     mnemonic = "WinrunnerBuild",

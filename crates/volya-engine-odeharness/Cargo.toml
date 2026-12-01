@@ -1,0 +1,21 @@
+# SPDX-FileCopyrightText: 2026 Maksym Motorny
+# SPDX-License-Identifier: BSD-3-Clause
+
+[package]
+name = "volya-engine-odeharness"
+description = "Volya Engine physics library comparison: synthetic scenarios run against our physics library build, for its tests and test builds of the web app."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[lints]
+workspace = true
+
+[dependencies]
+volya-engine-ode = { path = "../volya-engine-ode" }
+
+# The scenarios, their driver and the comparison in C (build.rs).
+[build-dependencies]
+cc.workspace = true

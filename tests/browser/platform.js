@@ -62,8 +62,9 @@ export const tests = {
   // runtime's self-test makes some): the first scenario reads the values the
   // library loads with.
   "physics comparison's scenarios compute in the engine worker as natively": async () => {
-    // Each scenario of tests/odeharness against the native arm64 build's
-    // output (//tests/odeharness:platform_references), bit for bit.
+    // Each scenario of crates/volya-engine-odeharness against the native
+    // arm64 build's output (//tests/odeharness:platform_references), bit for
+    // bit.
     const names = await volya.call("physics_scenarios");
     const base = `${location.pathname.slice(0, location.pathname.indexOf("/__test/"))}/__test/reference/platform/odeharness/`;
     const differences = [];

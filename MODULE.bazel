@@ -49,6 +49,7 @@ crate.from_cargo(
         "//crates/volya-engine-formats:Cargo.toml",
         "//crates/volya-engine-installer:Cargo.toml",
         "//crates/volya-engine-ode:Cargo.toml",
+        "//crates/volya-engine-odeharness:Cargo.toml",
         "//crates/volya-engine-render:Cargo.toml",
         "//crates/volya-engine-script:Cargo.toml",
         "//platforms/web:Cargo.toml",

@@ -1,18 +1,18 @@
 // SPDX-FileCopyrightText: 2026 Maksym Motorny
 // SPDX-License-Identifier: BSD-3-Clause
 
-//! Builds the physics library comparison's scenarios (`scenarios.c`) and
-//! driver (`native.c`) against our build, natively and for wasm32 (the engine
+//! Builds the physics library comparison's scenarios (`csrc/scenarios.c`)
+//! and driver (`native.c`) against our build, natively and for wasm32 (the engine
 //! worker's check, docs/testing.md), and its comparison (`compare.c`) natively.
 
 use std::env;
 use std::path::PathBuf;
 
 fn main() {
-    let root = PathBuf::from(env::var_os("CARGO_MANIFEST_DIR").unwrap());
+    let root = PathBuf::from(env::var_os("CARGO_MANIFEST_DIR").unwrap()).join("csrc");
     let wasm = env::var("CARGO_CFG_TARGET_ARCH").unwrap() == "wasm32";
     for file in ["compare.c", "harness.h", "native.c", "scenarios.c"] {
-        println!("cargo:rerun-if-changed={file}");
+        println!("cargo:rerun-if-changed=csrc/{file}");
     }
 
     let mut h = cc::Build::new();

@@ -1012,6 +1012,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "volya-engine-odeharness"
+version = "0.1.0"
+dependencies = [
+ "cc",
+ "volya-engine-ode",
+]
+
+[[package]]
 name = "volya-engine-parity"
 version = "0.1.0"
 dependencies = [
@@ -1124,6 +1132,7 @@ dependencies = [
  "volya-engine",
  "volya-engine-formats",
  "volya-engine-installer",
+ "volya-engine-odeharness",
  "wasm-bindgen",
  "wasm-bindgen-futures",
  "web-sys",

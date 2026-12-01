@@ -1,0 +1,68 @@
+# SPDX-FileCopyrightText: 2026 Maksym Motorny
+# SPDX-License-Identifier: BSD-3-Clause
+
+load("@crates//:defs.bzl", "all_crate_deps")
+load("@rules_rust//cargo:defs.bzl", "cargo_build_script")
+load("@rules_rust//rust:defs.bzl", "rust_library", "rust_test")
+
+package(default_visibility = ["//visibility:public"])
+
+# The Windows runner (//tests/odeharness:exe) builds the scenarios and the
+# comparison too.
+exports_files([
+    "Cargo.toml",
+    "csrc/compare.c",
+    "csrc/harness.h",
+    "csrc/scenarios.c",
+])
+
+# The physics library comparison's scenarios, their native driver and the
+# comparison (docs/testing.md), linked against our ODE build
+# (volya-engine-ode).
+filegroup(
+    name = "scenarios",
+    srcs = glob(["csrc/**"]),
+)
+
+cargo_build_script(
+    name = "build_script",
+    srcs = ["build.rs"],
+    build_script_env = select({
+        "@platforms//cpu:wasm32": {
+            "VOLYA_WASM_CLANG": "$(execpath @wasm_llvm//:clang)",
+        },
+        "//conditions:default": {},
+    }),
+    data = [":scenarios"] + select({
+        "@platforms//cpu:wasm32": [
+            "@wasm_llvm//:clang",
+            "@wasm_llvm//:sysroot",
+            "@wasm_llvm//:tools",
+        ],
+        "//conditions:default": [],
+    }),
+    deps = all_crate_deps(build = True),
+)
+
+# Test support: linked only into the comparison's tests (//tests/odeharness)
+# and `//build:with_test_ops` builds of the web app.
+rust_library(
+    name = "volya-engine-odeharness",
+    srcs = glob(["src/**/*.rs"]),
+    deps = [
+        ":build_script",
+        "//crates/volya-engine-ode",
+    ],
+)
+
+rust_test(
+    name = "volya-engine-odeharness-unit",
+    crate = ":volya-engine-odeharness",
+)
+
+# This package's files, for the checks that read the tree (//:all_files).
+filegroup(
+    name = "all_files",
+    srcs = glob(["**"]),
+    visibility = ["//:__pkg__"],
+)

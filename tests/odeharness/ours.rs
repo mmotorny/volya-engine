@@ -1,8 +1,8 @@
 // SPDX-FileCopyrightText: 2026 Maksym Motorny
 // SPDX-License-Identifier: BSD-3-Clause
 
-//! `ode_harness_ours DIR`: every scenario of tests/odeharness against our
-//! build, natively (the Mac's arm64 build), written into DIR as
+//! `ode_harness_ours DIR`: every scenario of crates/volya-engine-odeharness
+//! against our build, natively (the Mac's arm64 build), written into DIR as
 //! `<scenario>.bin`, the release's `ours\` (docs/testing.md, The physics
 //! library against the shipped one).
 
@@ -22,7 +22,7 @@ fn main() -> ExitCode {
         eprintln!("usage: ode_harness_ours DIR");
         return ExitCode::FAILURE;
     };
-    match odeharness::write_all(&PathBuf::from(dir)) {
+    match volya_engine_odeharness::write_all(&PathBuf::from(dir)) {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
             eprintln!("ode_harness_ours: {e}");
