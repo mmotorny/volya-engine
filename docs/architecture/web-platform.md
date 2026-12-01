@@ -19,6 +19,26 @@ Why the engine lives on `Window` with a parked I/O worker:
 - **WebXR requires `Window`, synchronous OPFS requires `DedicatedWorker`.** `navigator.xr`, `XRSession`, `XRFrame` and `XRWebGLLayer` are `[Exposed=Window]` only (documented, W3C WebXR Device API), whereas OPFS `FileSystemSyncAccessHandle` is `[Exposed=DedicatedWorker]` only (documented, File System Standard) and `FileReaderSync` is worker-only (documented, W3C File API). Rendering stereo into an `OffscreenCanvas` in a worker and presenting on the page thread forces a one-frame head-pose lag and mismatches hardware Asynchronous TimeWarp; splitting `volya-engine-render` onto the page thread while keeping `volya-engine` in a worker creates a second wasm heap ([memory.md](memory.md#limits)) and marshals every level upload and `WorldFrame` across threads.
 - **Direct browser integration.** User-activation APIs (`requestFullscreen`, `navigator.keyboard.lock`, `requestPointerLock`, `AudioContext.resume`, clipboard paste, and focusing an `<input>` inside a tap gesture so iOS raises the software keyboard; [input.md](input.md#text-entry-without-a-keyboard)) share the thread with the engine: no `main.js` ↔ worker RPC, no mirrored UI state messages, and no speculative focus timers. `window.requestAnimationFrame` drives at the display's native refresh rate (120 Hz included) in lockstep with DOM overlays. One live `App` and `Renderer` can switch between `<canvas id="view">` and an `XRWebGLLayer` mid-level without unmounting OPFS or re-uploading the level. Single-threaded simulation matches the original's observable update order and keeps the simulation deterministic; audio mixing stays isolated in `audio-worker.js` and the AudioWorklet, so a long loading turn on the page thread never starves audio.
 
+### Flat-path frame costs (#1352)
+
+Measured 2026-12-01: the page-thread engine (main at 22a6e7fd) against the engine worker before it (a1bb39bf), `bazel run //tools/measure -- frame-cost --target chrome|iphone [--rev a1bb39bf]`, in `l01_escape` after a New Game; MacBook Pro M3 Max (Mac15,9, 64 GB), macOS 26.6.2, headless Chrome 158.0.8127.38 (WebGL 2), iOS Simulator 27.2 (iPhone 17 Pro Max). Runs interleaved (A B B A …) on a machine shared with other agents' builds and tests, so noisy: Chrome 6 runs on the worker, 11 on the page thread; the Simulator 3 and 3; each run 3 rounds of 10 s standing and 10 s turning (about 600 frames each) and 30 keydowns. Figures are the median over rounds of each round's percentile, [the rounds' range]; ms.
+
+| | Chrome, worker | Chrome, page thread | Simulator, worker | Simulator, page thread |
+|---|---|---|---|---|
+| Frame CPU p50, standing | 2.05 [1.56–2.55] | 1.97 [1.39–3.25] | 1.58 [1.48–2.14] | 1.62 [1.42–1.90] |
+| Frame CPU p99, standing | 4.69 [2.64–5.87] | 4.81 [2.56–6.57] | 2.96 [2.72–3.44] | 2.96 [2.82–3.14] |
+| Frame CPU p99, turning | 4.50 [2.83–5.81] | 5.02 [2.72–6.55] | 3.68 [3.56–3.78] | 3.98 [3.86–4.08] |
+| Frame interval p99, turning | 16.67 [16.67–33.33] | 16.67 [16.67–16.67] | 27.48 [27.32–27.92] | 27.56 [26.38–28.72] |
+| Frame interval max, turning | 25.00 [16.67–83.33] | 16.67 [16.67–16.67] | 28.52 [27.86–29.88] | 29.16 [26.56–34.86] |
+| Keydown to view turned p50 | 11.29 [8.66–14.97] | 12.36 [10.19–15.52] | 9.54 [7.66–14.36] | 16.78 [16.18–19.74] |
+| Keydown to view turned p90 | 18.51 [17.17–20.30] | 17.23 [16.04–20.57] | 15.66 [13.50–24.74] | 18.34 [17.46–25.96] |
+| Keydown to view turned max | 20.49 [18.46–63.69] | 20.45 [17.56–22.75] | 17.18 [13.92–27.58] | 19.72 [17.74–26.78] |
+
+- Frame CPU is the same within the noise on both targets: moving the engine to `Window` costs no measurable frame time.
+- Headless Chrome paces animation frames at exactly 60 Hz; on the page thread no frame was dropped in 33 rounds, where the worker dropped up to 4 in a row in a few rounds (an 83 ms interval). The Simulator's frames are 16.7 ms standing and 17–28 ms turning (its GPU) on both.
+- Long tasks: none on the page in any Chrome round on either build (the engine's frames run 1.4–10 ms); WebKit has no `longtask` entries, so none were read there.
+- Keydown to view turned is the time from the page's `keydown` to the first `menu_state` showing the yaw changed, polled by timer, so it includes up to a poll's wait. In Chrome both builds are within a frame; in the Simulator the page thread's median is 7 ms later (why is not established: the worker's frames were not paced by the display as the page's are, `engine-worker.js` falling back to a 60 Hz timer where a worker has no `requestAnimationFrame`), its p90 and worst within the worker's range. No budget is set for any of these, so nothing is filed.
+
 ## Synchronous I/O over `SharedArrayBuffer`
 
 `Read + Seek` over OPFS sync access handles for parsing, loading screens and in-game loads alike, like the original engine (`platforms/web/src/io_ring.rs`, `static/io-worker.js`; #1261, #1263). Keep large reads out of the frame loop where practical; whether synchronous I/O hitches frames is #17. A browser shows a presented frame only once the task yields (believed), so a loading screen runs one load stage per engine frame: the frame that begins a stage draws its image, the next does that stage's work under it (`volya-engine::loading_screen`, docs/behavior/loading-screen.md).
