@@ -129,6 +129,28 @@ pub struct Extensions {
     pub color_buffer_float: bool,
     /// Single-pass stereo multiview (`OVR_multiview2` or `OCULUS_multiview`).
     pub multiview: Option<MultiviewMode>,
+    /// `WEBGL_multi_draw`: `multiDrawElementsWEBGL` batching.
+    pub multi_draw: bool,
+}
+
+struct MultiDrawExt {
+    ext: js_sys::wasm_bindgen::JsValue,
+    multi_draw_elements_fn: js_sys::Function,
+    args: js_sys::Array,
+}
+
+fn probe_multi_draw(gl: &C) -> Option<MultiDrawExt> {
+    use js_sys::wasm_bindgen::{JsCast, JsValue};
+    let ext: JsValue = gl.get_extension("WEBGL_multi_draw").ok().flatten()?.into();
+    let multi_draw_elements_fn = js_sys::Reflect::get(&ext, &"multiDrawElementsWEBGL".into())
+        .ok()
+        .and_then(|v| v.dyn_into::<js_sys::Function>().ok())?;
+    let args = js_sys::Array::new_with_length(7);
+    Some(MultiDrawExt {
+        ext,
+        multi_draw_elements_fn,
+        args,
+    })
 }
 
 struct MultiviewExt {
@@ -324,6 +346,7 @@ pub struct Gl {
     counts: Cell<Counts>,
     extensions: Extensions,
     multiview_ext: Option<MultiviewExt>,
+    multi_draw_ext: Option<MultiDrawExt>,
     timer_ext: Option<TimerExt>,
     timer: RefCell<TimerState>,
     max_texture_size: u32,
@@ -338,6 +361,7 @@ impl Gl {
     pub fn new(gl: C) -> Self {
         let has = |name: &str| gl.get_extension(name).ok().flatten().is_some();
         let (multiview, multiview_ext) = probe_multiview(&gl);
+        let multi_draw_ext = probe_multi_draw(&gl);
         let timer_ext = probe_timer_query(&gl);
         let extensions = Extensions {
             bc: has("WEBGL_compressed_texture_s3tc"),
@@ -345,6 +369,7 @@ impl Gl {
             anisotropic: has("EXT_texture_filter_anisotropic"),
             color_buffer_float: has("EXT_color_buffer_float"),
             multiview,
+            multi_draw: multi_draw_ext.is_some(),
         };
         let max_texture_size = gl
             .get_parameter(C::MAX_TEXTURE_SIZE)
@@ -371,6 +396,7 @@ impl Gl {
             counts: Cell::default(),
             extensions,
             multiview_ext,
+            multi_draw_ext,
             timer_ext,
             timer: RefCell::default(),
             max_texture_size,
@@ -1749,6 +1775,47 @@ impl Gl {
         }
     }
 
+    pub fn has_multi_draw(&self) -> bool {
+        self.multi_draw_ext.is_some()
+    }
+
+    /// Stages `counts` and `byte_offsets` (`ELEMENT_ARRAY_BUFFER` byte offsets)
+    /// once per pass for subsequent [`Gl::multi_draw_elements_prepared`] calls.
+    pub fn prepare_multi_draw(&self, counts: &[i32], byte_offsets: &[i32]) {
+        debug_assert_eq!(counts.len(), byte_offsets.len());
+        if counts.is_empty() {
+            return;
+        }
+        if let Some(md) = &self.multi_draw_ext {
+            md.args.set(1, js_sys::Int32Array::from(counts).into());
+            md.args
+                .set(4, js_sys::Int32Array::from(byte_offsets).into());
+        }
+    }
+
+    /// Executes `draw_count` indexed draws starting at `start` in the arrays
+    /// staged by [`Gl::prepare_multi_draw`] via `WEBGL_multi_draw`.
+    pub fn multi_draw_elements_prepared(&self, mode: u32, wide: bool, start: u32, draw_count: u32) {
+        let Some(md) = &self.multi_draw_ext else {
+            return;
+        };
+        use js_sys::wasm_bindgen::JsValue;
+        let ty = if wide {
+            C::UNSIGNED_INT
+        } else {
+            C::UNSIGNED_SHORT
+        };
+        md.args.set(0, JsValue::from_f64(f64::from(mode)));
+        md.args.set(2, JsValue::from_f64(f64::from(start)));
+        md.args.set(3, JsValue::from_f64(f64::from(ty)));
+        md.args.set(5, JsValue::from_f64(f64::from(start)));
+        md.args.set(6, JsValue::from_f64(f64::from(draw_count)));
+        self.count(Call::Draw);
+        if let Err(e) = md.multi_draw_elements_fn.apply(&md.ext, &md.args) {
+            tracing::error!(error = ?e, "multiDrawElementsWEBGL failed");
+        }
+    }
+
     /// Draws `count` indices of the bound vertex array's index buffer from
     /// index `first` (`wide`: 32-bit indices, else 16-bit).
     pub fn draw_elements(&self, mode: u32, first: u32, count: u32, wide: bool, instances: u32) {
@@ -1890,6 +1957,10 @@ pub struct Buffer(Rc<BufferInner>);
 impl Buffer {
     pub fn size(&self) -> u64 {
         self.0.size
+    }
+
+    pub(crate) fn id(&self) -> u32 {
+        self.0.id
     }
 }
 

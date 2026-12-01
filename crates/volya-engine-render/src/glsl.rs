@@ -65,6 +65,14 @@ mod tests {
                 s.module,
                 s.entry
             );
+            if s.module == "world" {
+                assert!(
+                    !s.source.contains("naga_vs_first_instance"),
+                    "world {} unexpectedly uses naga_vs_first_instance:\n{}",
+                    s.entry,
+                    s.source
+                );
+            }
         }
         let ui = stage("ui", "fs").expect("ui fs");
         assert!(!ui.vertex);

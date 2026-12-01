@@ -674,8 +674,6 @@ pub(crate) struct LitDraw {
     pub(crate) kept: u32,
     pub(crate) program: LightProgram,
     pub(crate) surface: u32,
-    pub(crate) vertex_buffer: u32,
-    pub(crate) index_buffer: u32,
     pub(crate) first_vertex: u32,
 }
 

@@ -4,9 +4,9 @@
 //! A level's static world on WebGL 2 (docs/behavior/static-shading.md): `level.geom`'s vertex and index
 //! buffers uploaded as stored, the level's index ranges rebased at upload
 //! (WebGL 2 has no base vertex), one vertex array per (vertex layout,
-//! vertex buffer, index buffer), the per-draw records in a texture, and a
-//! shared draw's record named by the first-instance uniform (WebGL 2 has no
-//! base instance), set only when it changes.
+//! vertex buffer, index buffer), the per-draw records in a texture, and
+//! shared or object draws batched instanced through an instance-stepped
+//! `u32` record buffer (`@location(6)`, repointed per batch).
 
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -58,6 +58,16 @@ const MODEL: [Attribute; 3] = [
     attribute(1, VertexFormat::Unorm8x4, 8),
     attribute(2, VertexFormat::Sint16x2, 12),
 ];
+/// Each instanced draw's record (`record` / `draw` in world.wgsl), stepped per
+/// instance from [`WorldPrograms::instances`].
+const INSTANCE_RECORD: gl::VertexLayout = gl::VertexLayout {
+    stride: 4,
+    instanced: true,
+    attributes: &[attribute(6, VertexFormat::Uint32, 0)],
+};
+/// Initial capacity (in `u32` draw indices) of [`WorldPrograms::instances`].
+const INITIAL_INSTANCE_RECORDS: u64 = 16_384;
+
 /// Each level vertex's draw (`id` in world.wgsl), from a buffer of its own.
 const ID: gl::VertexLayout = gl::VertexLayout {
     stride: 4,
@@ -170,6 +180,21 @@ const LINEAR_WRAPPED: SamplerDesc = SamplerDesc {
     top_level: false,
 };
 
+/// Reusable per-pass batching buffers, cleared each world pass so encoding
+/// allocates nothing on the heap in steady state.
+#[derive(Default)]
+struct WorldScratch {
+    instances: Vec<u32>,
+    multi_counts: Vec<i32>,
+    multi_offsets: Vec<i32>,
+    early: Vec<StaticBatch>,
+    late: Vec<StaticBatch>,
+    light_passes: Vec<(u32, bool, std::ops::Range<u32>)>,
+    light_batches: Vec<LightBatch>,
+    /// Temporary `(range_start, range_end, draw_index, surface)` run buffer.
+    run: Vec<(u32, u32, u32, u32)>,
+}
+
 /// Programs and samplers shared by every world.
 pub(crate) struct WorldPrograms {
     /// [`Renderer::set_unblended_trees`].
@@ -182,6 +207,9 @@ pub(crate) struct WorldPrograms {
     nearest: gl::Sampler,
     white: gl::Texture,
     white_cube: gl::Texture,
+    /// Dynamic `u32` draw-record indices for instanced static, object and light batches.
+    instances: RefCell<Buffer>,
+    scratch: RefCell<WorldScratch>,
     /// The light passes (dynamic-lights.md 6): their programs, the
     /// attenuation sampler and the constants (one slot per pass).
     light_programs: HashMap<LightProgram, gl::Program>,
@@ -271,6 +299,8 @@ impl WorldPrograms {
             nearest: gl.sampler(NEAREST),
             white,
             white_cube,
+            instances: RefCell::new(gl.buffer(BufferKind::Dynamic, INITIAL_INSTANCE_RECORDS * 4)),
+            scratch: RefCell::new(WorldScratch::default()),
             light_programs,
             light_programs_mv: None,
             // dynamic-lights.md 6.2: s_lmap and s_att clamp, linear, the
@@ -330,6 +360,25 @@ impl WorldPrograms {
             ..LINEAR_WRAPPED
         });
         self.sky.set_anisotropy(gl, anisotropy);
+    }
+
+    /// Uploads `records` (`u32` draw indices) to the dynamic instance buffer,
+    /// growing it under `Owner::Renderer` if needed, and returns the buffer.
+    fn upload_instances(&self, gl: &Gl, records: &[u32]) -> Buffer {
+        let bytes = (records.len() as u64) * 4;
+        if bytes > self.instances.borrow().size() {
+            let cap = (records.len() as u64)
+                .next_power_of_two()
+                .max(INITIAL_INSTANCE_RECORDS)
+                * 4;
+            *self.instances.borrow_mut() =
+                gl.owning(Owner::Renderer, || gl.buffer(BufferKind::Dynamic, cap));
+        }
+        let buf = self.instances.borrow().clone();
+        if !records.is_empty() {
+            gl.write_buffer(&buf, 0, bytemuck::cast_slice(records));
+        }
+        buf
     }
 
     /// Room for `passes` light passes' constants, grown as needed.
@@ -397,147 +446,641 @@ struct SurfaceTextures {
     base: [gl::Texture; 2],
 }
 
-/// Draws the draws of `step` that `shows` may show, in order: consecutive
-/// draws of one surface and buffers whose vertices are their own and whose
-/// ranges follow one another as one call (the same triangles in the same
-/// order, #387).
+const OWNED_SINGLE: u32 = u32::MAX;
+const OWNED_MULTI: u32 = u32::MAX - 1;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum BatchKind {
+    Merged,
+    SharedOwned,
+    Shared,
+    Object,
+    Strict,
+}
+
+#[derive(Clone, Copy)]
+struct StaticBatch {
+    surface: u32,
+    array: u32,
+    /// Index offset (`first_instance != OWNED_MULTI`), or start in `multi_counts`.
+    first_index: u32,
+    /// Index count (`first_instance != OWNED_MULTI`), or draw count in `multi_counts`.
+    index_count: u32,
+    /// Offset in `u32` elements into `WorldPrograms::instances`, `OWNED_SINGLE`,
+    /// or `OWNED_MULTI`.
+    first_instance: u32,
+    /// Instance count (`first_instance < OWNED_MULTI`), or draws covered (`Merged`).
+    count: u32,
+    kind: BatchKind,
+}
+
+#[derive(Clone, Copy)]
+struct LightBatch {
+    program: LightProgram,
+    surface: u32,
+    base_tex_id: u32,
+    array: u32,
+    first_index: u32,
+    index_count: u32,
+    /// Offset in `u32` elements into `WorldPrograms::instances`, `OWNED_SINGLE`,
+    /// or `OWNED_MULTI`.
+    first_instance: u32,
+    instances: u32,
+}
+
+const fn uses_second(p: Program) -> bool {
+    matches!(p, Program::LightMapped | Program::Terrain)
+}
+
+const fn uses_hemi(p: Program) -> bool {
+    matches!(p, Program::LightMapped)
+}
+
+const fn uses_env(p: Program) -> bool {
+    matches!(p, Program::ModelEnv)
+}
+
+const fn uses_detail(p: Program) -> bool {
+    matches!(
+        p,
+        Program::LightMapped
+            | Program::Terrain
+            | Program::VertexLit
+            | Program::Tree
+            | Program::Wallmark
+    )
+}
+
+/// Bound surface/pipeline/array state within a world pass step.
+#[derive(Default)]
+struct SurfaceBindState {
+    pipeline: Option<u16>,
+    second: u32,
+    hemi: u32,
+    env: u32,
+    base: u32,
+    detail: u32,
+    array: Option<u32>,
+}
+
+impl SurfaceBindState {
+    fn bind_surface(
+        &mut self,
+        gl: &Gl,
+        programs: &WorldPrograms,
+        inner: &Inner,
+        s: u32,
+        multiview: bool,
+    ) {
+        let su = s as usize;
+        let pid = inner.surface_pipeline_id[su];
+        if self.pipeline != Some(pid) {
+            self.pipeline = Some(pid);
+            let (_, raster) = &inner.surface_programs[su];
+            crate::stats::pipeline();
+            gl.use_program(&inner.surface_program(s, multiview));
+            gl.set_raster(raster);
+        }
+        let prog = inner.programs[su];
+        let t = &inner.surface_textures[su];
+        let [aniso, lmap, hemi] = &programs.samplers;
+        let want_second = uses_second(prog) && self.second != t.maps[0].id();
+        let want_hemi = uses_hemi(prog) && self.hemi != t.maps[1].id();
+        let want_env = uses_env(prog) && self.env != t.maps[2].id();
+        if want_second || want_hemi || want_env {
+            crate::stats::bind_group();
+            if want_second {
+                self.second = t.maps[0].id();
+                gl.bind_texture(units::SECOND, &t.maps[0], lmap);
+            }
+            if want_hemi {
+                self.hemi = t.maps[1].id();
+                gl.bind_texture(units::HEMI, &t.maps[1], hemi);
+            }
+            if want_env {
+                self.env = t.maps[2].id();
+                gl.bind_texture(units::ENV, &t.maps[2], hemi);
+            }
+        }
+        let want_base = self.base != t.base[0].id();
+        let want_detail = uses_detail(prog) && self.detail != t.base[1].id();
+        if want_base || want_detail {
+            crate::stats::bind_group();
+            if want_base {
+                self.base = t.base[0].id();
+                gl.bind_texture(units::BASE, &t.base[0], aniso);
+            }
+            if want_detail {
+                self.detail = t.base[1].id();
+                gl.bind_texture(units::DETAIL, &t.base[1], aniso);
+            }
+        }
+    }
+}
+
+/// Gathers the visible draws of `step`: coalescing contiguous (and, with
+/// `WEBGL_multi_draw`, non-contiguous) owned index ranges on the same state and
+/// VAO, and batching shared static meshes and object models into
+/// hardware-instanced draws (`WorldScratch::instances`).
 #[allow(clippy::too_many_arguments)]
-fn draw_static(
-    gl: &Gl,
-    programs: &WorldPrograms,
+fn gather_static_batches(
     inner: &Inner,
     step: &Step,
-    multiview: bool,
+    has_multi_draw: bool,
+    out: &mut Vec<StaticBatch>,
+    instances: &mut Vec<u32>,
+    multi_counts: &mut Vec<i32>,
+    multi_offsets: &mut Vec<i32>,
+    run_buf: &mut Vec<(u32, u32, u32, u32)>,
     shows: impl Fn(u32) -> bool,
     hidden: impl Fn(u32) -> bool,
-    drawn_range: impl Fn(u32) -> std::ops::Range<u32>,
+    mut drawn_range: impl FnMut(u32) -> std::ops::Range<u32>,
 ) {
-    use crate::stats::StaticCall;
-    /// A call being gathered: draws whose vertices are their own with
-    /// consecutive index ranges.
-    struct Pending {
-        range: std::ops::Range<u32>,
+    struct PendingOwned {
+        state_key: (u16, u16, u16),
         surface: u32,
+        array: u32,
+        elem_size: u32,
+        range: std::ops::Range<u32>,
+        multi_start: u32,
+        multi_len: u32,
         draws: u32,
-        wide: bool,
+        from_exclusive: bool,
     }
-    let flush = |pending: &mut Option<Pending>| {
-        if let Some(Pending {
-            range,
-            surface,
-            draws,
-            wide,
-        }) = pending.take()
+    let flush_owned = |pending: &mut Option<PendingOwned>, out: &mut Vec<StaticBatch>| {
+        if let Some(p) = pending.take()
+            && !p.range.is_empty()
         {
-            crate::stats::draw();
-            crate::stats::static_call(
-                inner.programs[surface as usize].name(),
-                StaticCall::Merged,
-                draws,
-            );
-            emitted(Kind::Merged);
-            gl.set_first_instance(&inner.surface_program(surface, multiview), 0);
-            gl.draw_elements(C::TRIANGLES, range.start, range.len() as u32, wide, 1);
+            if p.multi_len >= 2 {
+                out.push(StaticBatch {
+                    surface: p.surface,
+                    array: p.array,
+                    first_index: p.multi_start,
+                    index_count: p.multi_len,
+                    first_instance: OWNED_MULTI,
+                    count: p.draws,
+                    kind: BatchKind::Merged,
+                });
+            } else {
+                let merged = p.from_exclusive || p.draws > 1;
+                out.push(StaticBatch {
+                    surface: p.surface,
+                    array: p.array,
+                    first_index: p.range.start,
+                    index_count: p.range.len() as u32,
+                    first_instance: OWNED_SINGLE,
+                    count: p.draws,
+                    kind: if merged {
+                        BatchKind::Merged
+                    } else {
+                        BatchKind::SharedOwned
+                    },
+                });
+            }
         }
     };
-    inner.bind_frame(gl, programs);
-    let mut surface = None;
-    let mut array = None;
-    let mut pending: Option<Pending> = None;
+    let mut extend_owned = |pending: &mut Option<PendingOwned>,
+                            out: &mut Vec<StaticBatch>,
+                            state_key: (u16, u16, u16),
+                            surface: u32,
+                            array: u32,
+                            range: std::ops::Range<u32>,
+                            draws: u32,
+                            from_exclusive: bool| {
+        if range.is_empty() {
+            return;
+        }
+        if let Some(p) = pending.as_mut()
+            && p.state_key == state_key
+            && p.array == array
+        {
+            if p.range.end == range.start {
+                p.range.end = range.end;
+                p.draws += draws;
+                p.from_exclusive |= from_exclusive;
+                if p.multi_len > 0
+                    && let Some(last_cnt) = multi_counts.last_mut()
+                {
+                    *last_cnt = p.range.len() as i32;
+                }
+                return;
+            }
+            if has_multi_draw {
+                if p.multi_len == 0 {
+                    p.multi_start = multi_counts.len() as u32;
+                    multi_counts.push(p.range.len() as i32);
+                    multi_offsets.push((p.range.start * p.elem_size) as i32);
+                    p.multi_len = 1;
+                }
+                multi_counts.push(range.len() as i32);
+                multi_offsets.push((range.start * p.elem_size) as i32);
+                p.multi_len += 1;
+                p.range = range;
+                p.draws += draws;
+                p.from_exclusive |= from_exclusive;
+                return;
+            }
+        }
+        flush_owned(pending, out);
+        let elem_size = if inner.array_wide[array as usize] {
+            4
+        } else {
+            2
+        };
+        *pending = Some(PendingOwned {
+            state_key,
+            surface,
+            array,
+            elem_size,
+            range,
+            multi_start: 0,
+            multi_len: 0,
+            draws,
+            from_exclusive,
+        });
+    };
+
+    let mut run_key: Option<(u16, u16, u16, u32)> = None;
+    let mut run_same_range = true;
+    let flush_run = |run_key: &mut Option<(u16, u16, u16, u32)>,
+                     run_same_range: &mut bool,
+                     run_buf: &mut Vec<(u32, u32, u32, u32)>,
+                     instances: &mut Vec<u32>,
+                     out: &mut Vec<StaticBatch>| {
+        if run_buf.is_empty() {
+            *run_key = None;
+            *run_same_range = true;
+            return;
+        }
+        let array = run_key.expect("run_key").3;
+        if !*run_same_range {
+            run_buf.sort_by_key(|&(s, e, _, _)| (s, e));
+        }
+        let mut idx = 0;
+        while idx < run_buf.len() {
+            let (start, end, _, surf) = run_buf[idx];
+            let first_instance = instances.len() as u32;
+            while idx < run_buf.len() && (run_buf[idx].0, run_buf[idx].1) == (start, end) {
+                instances.push(run_buf[idx].2);
+                idx += 1;
+            }
+            let n = instances.len() as u32 - first_instance;
+            let program = inner.programs[surf as usize];
+            out.push(StaticBatch {
+                surface: surf,
+                array,
+                first_index: start,
+                index_count: end - start,
+                first_instance,
+                count: n,
+                kind: if program.is_model() {
+                    BatchKind::Object
+                } else {
+                    BatchKind::Shared
+                },
+            });
+        }
+        run_buf.clear();
+        *run_key = None;
+        *run_same_range = true;
+    };
+
+    out.clear();
+    run_buf.clear();
+    let mut pending_owned: Option<PendingOwned> = None;
+
     for group in &step.groups {
         let members = &step.order[group.start as usize..group.end as usize];
         let i = members[0];
-        // A group of draws with their own vertices is drawn whole when any
-        // of them may show (the rest yield no pixels), so its index range
-        // is the same every frame: WebKit checks each range a draw call
-        // hasn't used before on the GPU (#437).
         if !members.iter().any(|&m| shows(m)) {
             continue;
         }
-        // A member that may show but the camera pass left out
-        // (`hidden`): the group's other members are drawn in runs without
-        // it.
-        if inner.exclusive[i as usize] && members.iter().any(|&m| hidden(m)) {
-            let d = &inner.calls[i as usize];
-            if surface != Some(d.surface) {
-                flush(&mut pending);
-                surface = Some(d.surface);
-                inner.bind_surface(gl, programs, d.surface, multiview);
-            }
-            let a = inner.arrays_of[i as usize];
-            if array != Some(a) {
-                flush(&mut pending);
-                array = Some(a);
-                crate::stats::buffer();
-                gl.bind_vertex_array(&inner.arrays[a as usize]);
-            }
-            flush(&mut pending);
-            let wide = inner.index_wide[d.index_buffer as usize];
-            for run in members.split(|&m| hidden(m)) {
-                if run.iter().any(|&m| shows(m)) {
-                    let (first, last) = (
-                        &inner.calls[run[0] as usize],
-                        &inner.calls[run[run.len() - 1] as usize],
-                    );
-                    pending = Some(Pending {
-                        range: first.first_index..last.first_index + last.index_count,
-                        surface: d.surface,
-                        draws: run.len() as u32,
-                        wide,
-                    });
-                    flush(&mut pending);
-                }
-            }
-            continue;
-        }
-        let d = &inner.calls[i as usize];
-        // Rebased at upload: WebGL 2 has no base vertex.
+        let iu = i as usize;
+        let d = &inner.calls[iu];
         debug_assert_eq!(d.first_vertex, 0);
-        if surface != Some(d.surface) {
-            flush(&mut pending);
-            surface = Some(d.surface);
-            inner.bind_surface(gl, programs, d.surface, multiview);
-        }
-        let a = inner.arrays_of[i as usize];
-        if array != Some(a) {
-            flush(&mut pending);
-            array = Some(a);
-            crate::stats::buffer();
-            gl.bind_vertex_array(&inner.arrays[a as usize]);
-        }
-        let wide = inner.index_wide[d.index_buffer as usize];
-        let range = d.first_index..d.first_index + d.index_count;
-        let program = inner.programs[d.surface as usize];
-        if inner.exclusive[i as usize] {
-            flush(&mut pending);
-            let last = &inner.calls[*members.last().expect("a member") as usize];
-            pending = Some(Pending {
-                range: range.start..last.first_index + last.index_count,
-                surface: d.surface,
-                draws: members.len() as u32,
-                wide,
-            });
+        let su = d.surface as usize;
+        let state_key = (
+            inner.surface_pipeline_id[su],
+            inner.surface_maps_id[su],
+            inner.surface_base_id[su],
+        );
+        let a = inner.arrays_of[iu];
+
+        if inner.exclusive[iu] {
+            flush_run(&mut run_key, &mut run_same_range, run_buf, instances, out);
+            if members.iter().any(|&m| hidden(m)) {
+                for run in members.split(|&m| hidden(m)) {
+                    if run.iter().any(|&m| shows(m)) {
+                        let first = &inner.calls[run[0] as usize];
+                        let last = &inner.calls[run[run.len() - 1] as usize];
+                        extend_owned(
+                            &mut pending_owned,
+                            out,
+                            state_key,
+                            d.surface,
+                            a,
+                            first.first_index..last.first_index + last.index_count,
+                            run.len() as u32,
+                            true,
+                        );
+                    }
+                }
+            } else {
+                let last = &inner.calls[*members.last().expect("a member") as usize];
+                extend_owned(
+                    &mut pending_owned,
+                    out,
+                    state_key,
+                    d.surface,
+                    a,
+                    d.first_index..last.first_index + last.index_count,
+                    members.len() as u32,
+                    true,
+                );
+            }
             continue;
         }
-        // A draw alone, as its own instance (its record).
-        flush(&mut pending);
-        crate::stats::draw();
-        let kind = if program.is_model() {
-            StaticCall::Object
-        } else {
-            StaticCall::Shared
-        };
-        crate::stats::static_call(program.name(), kind, 1);
-        emitted(if program.is_model() {
-            Kind::Object
-        } else {
-            Kind::Single
-        });
-        gl.set_first_instance(&inner.surface_program(d.surface, multiview), i);
+
         let range = drawn_range(i);
-        gl.draw_elements(C::TRIANGLES, range.start, range.len() as u32, wide, 1);
+        if range.is_empty() {
+            continue;
+        }
+        if inner.owned_draw[iu] {
+            flush_run(&mut run_key, &mut run_same_range, run_buf, instances, out);
+            extend_owned(
+                &mut pending_owned,
+                out,
+                state_key,
+                d.surface,
+                a,
+                range,
+                1,
+                false,
+            );
+            continue;
+        }
+
+        flush_owned(&mut pending_owned, out);
+        let key = (state_key.0, state_key.1, state_key.2, a);
+        if run_key != Some(key) {
+            flush_run(&mut run_key, &mut run_same_range, run_buf, instances, out);
+            run_key = Some(key);
+        } else if let Some(&(ps, pe, _, _)) = run_buf.last()
+            && (ps, pe) != (range.start, range.end)
+        {
+            run_same_range = false;
+        }
+        run_buf.push((range.start, range.end, i, d.surface));
     }
-    flush(&mut pending);
+    flush_run(&mut run_key, &mut run_same_range, run_buf, instances, out);
+    flush_owned(&mut pending_owned, out);
+}
+
+fn draw_static_batches(
+    gl: &Gl,
+    programs: &WorldPrograms,
+    inner: &Inner,
+    batches: &[StaticBatch],
+    instances_buf: &Buffer,
+    vao_state: &mut [(u32, u64)],
+    multiview: bool,
+) {
+    use crate::stats::StaticCall;
+    inner.bind_frame(gl, programs);
+    let mut state = SurfaceBindState::default();
+    for b in batches {
+        state.bind_surface(gl, programs, inner, b.surface, multiview);
+        inner.bind_batch_array(
+            gl,
+            &mut state.array,
+            vao_state,
+            instances_buf,
+            b.array,
+            b.first_instance,
+        );
+        crate::stats::draw();
+        let pname = inner.programs[b.surface as usize].name();
+        match b.kind {
+            BatchKind::Merged => {
+                crate::stats::static_call(pname, StaticCall::Merged, b.count);
+                emitted(Kind::Merged);
+            }
+            BatchKind::SharedOwned | BatchKind::Shared => {
+                crate::stats::static_call(pname, StaticCall::Shared, b.count);
+                emitted(Kind::Single);
+            }
+            BatchKind::Object => {
+                crate::stats::static_call(pname, StaticCall::Object, b.count);
+                emitted(Kind::Object);
+            }
+            BatchKind::Strict => {
+                emitted(Kind::Strict);
+            }
+        }
+        let wide = inner.array_wide[b.array as usize];
+        if b.first_instance == OWNED_MULTI {
+            gl.multi_draw_elements_prepared(C::TRIANGLES, wide, b.first_index, b.index_count);
+        } else {
+            let inst = if b.first_instance == OWNED_SINGLE {
+                1
+            } else {
+                b.count
+            };
+            gl.draw_elements(C::TRIANGLES, b.first_index, b.index_count, wide, inst);
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn gather_light_batches(
+    inner: &Inner,
+    lights: &[(u32, bool, Vec<u32>)],
+    has_multi_draw: bool,
+    passes_out: &mut Vec<(u32, bool, std::ops::Range<u32>)>,
+    batches_out: &mut Vec<LightBatch>,
+    instances: &mut Vec<u32>,
+    multi_counts: &mut Vec<i32>,
+    multi_offsets: &mut Vec<i32>,
+    run_buf: &mut Vec<(u32, u32, u32, u32)>,
+    mut drawn_range: impl FnMut(u32) -> std::ops::Range<u32>,
+) {
+    struct PendingLightOwned {
+        program: LightProgram,
+        surface: u32,
+        base_tex_id: u32,
+        array: u32,
+        elem_size: u32,
+        range: std::ops::Range<u32>,
+        multi_start: u32,
+        multi_len: u32,
+    }
+    let flush_owned = |pending: &mut Option<PendingLightOwned>, out: &mut Vec<LightBatch>| {
+        if let Some(p) = pending.take()
+            && !p.range.is_empty()
+        {
+            if p.multi_len >= 2 {
+                out.push(LightBatch {
+                    program: p.program,
+                    surface: p.surface,
+                    base_tex_id: p.base_tex_id,
+                    array: p.array,
+                    first_index: p.multi_start,
+                    index_count: p.multi_len,
+                    first_instance: OWNED_MULTI,
+                    instances: 1,
+                });
+            } else {
+                out.push(LightBatch {
+                    program: p.program,
+                    surface: p.surface,
+                    base_tex_id: p.base_tex_id,
+                    array: p.array,
+                    first_index: p.range.start,
+                    index_count: p.range.len() as u32,
+                    first_instance: OWNED_SINGLE,
+                    instances: 1,
+                });
+            }
+        }
+    };
+
+    passes_out.clear();
+    batches_out.clear();
+    for (offset, spot, draws) in lights {
+        let start_batch = batches_out.len() as u32;
+        let mut pending_owned: Option<PendingLightOwned> = None;
+        let mut run_key: Option<(LightProgram, u32, u32)> = None;
+        let mut run_same_range = true;
+        run_buf.clear();
+        let flush_run = |run_key: &mut Option<(LightProgram, u32, u32)>,
+                         run_same_range: &mut bool,
+                         run_buf: &mut Vec<(u32, u32, u32, u32)>,
+                         instances: &mut Vec<u32>,
+                         out: &mut Vec<LightBatch>| {
+            if run_buf.is_empty() {
+                *run_key = None;
+                *run_same_range = true;
+                return;
+            }
+            let (prog, base_tex_id, array) = run_key.expect("light run_key");
+            if !*run_same_range {
+                run_buf.sort_by_key(|&(s, e, _, _)| (s, e));
+            }
+            let mut idx = 0;
+            while idx < run_buf.len() {
+                let (start, end, _, surf) = run_buf[idx];
+                let first_instance = instances.len() as u32;
+                while idx < run_buf.len() && (run_buf[idx].0, run_buf[idx].1) == (start, end) {
+                    instances.push(run_buf[idx].2);
+                    idx += 1;
+                }
+                let n = instances.len() as u32 - first_instance;
+                out.push(LightBatch {
+                    program: prog,
+                    surface: surf,
+                    base_tex_id,
+                    array,
+                    first_index: start,
+                    index_count: end - start,
+                    first_instance,
+                    instances: n,
+                });
+            }
+            run_buf.clear();
+            *run_key = None;
+            *run_same_range = true;
+        };
+
+        for &j in draws {
+            let d = &inner.lit[j as usize];
+            debug_assert_eq!(d.first_vertex, 0);
+            let k = d.kept;
+            let ku = k as usize;
+            let range = drawn_range(k);
+            if range.is_empty() {
+                continue;
+            }
+            let base_tex_id = inner.surface_textures[d.surface as usize].base[0].id();
+            let a = inner.arrays_of[ku];
+            if inner.owned_draw[ku] {
+                flush_run(
+                    &mut run_key,
+                    &mut run_same_range,
+                    run_buf,
+                    instances,
+                    batches_out,
+                );
+                if let Some(p) = pending_owned.as_mut()
+                    && (p.program, p.base_tex_id, p.array) == (d.program, base_tex_id, a)
+                {
+                    if p.range.end == range.start {
+                        p.range.end = range.end;
+                        if p.multi_len > 0
+                            && let Some(last_cnt) = multi_counts.last_mut()
+                        {
+                            *last_cnt = p.range.len() as i32;
+                        }
+                        continue;
+                    }
+                    if has_multi_draw {
+                        if p.multi_len == 0 {
+                            p.multi_start = multi_counts.len() as u32;
+                            multi_counts.push(p.range.len() as i32);
+                            multi_offsets.push((p.range.start * p.elem_size) as i32);
+                            p.multi_len = 1;
+                        }
+                        multi_counts.push(range.len() as i32);
+                        multi_offsets.push((range.start * p.elem_size) as i32);
+                        p.multi_len += 1;
+                        p.range = range;
+                        continue;
+                    }
+                }
+                flush_owned(&mut pending_owned, batches_out);
+                let elem_size = if inner.array_wide[a as usize] { 4 } else { 2 };
+                pending_owned = Some(PendingLightOwned {
+                    program: d.program,
+                    surface: d.surface,
+                    base_tex_id,
+                    array: a,
+                    elem_size,
+                    range,
+                    multi_start: 0,
+                    multi_len: 0,
+                });
+                continue;
+            }
+            flush_owned(&mut pending_owned, batches_out);
+            let key = (d.program, base_tex_id, a);
+            if run_key != Some(key) {
+                flush_run(
+                    &mut run_key,
+                    &mut run_same_range,
+                    run_buf,
+                    instances,
+                    batches_out,
+                );
+                run_key = Some(key);
+            } else if let Some(&(ps, pe, _, _)) = run_buf.last()
+                && (ps, pe) != (range.start, range.end)
+            {
+                run_same_range = false;
+            }
+            run_buf.push((range.start, range.end, k, d.surface));
+        }
+        flush_run(
+            &mut run_key,
+            &mut run_same_range,
+            run_buf,
+            instances,
+            batches_out,
+        );
+        flush_owned(&mut pending_owned, batches_out);
+        let end_batch = batches_out.len() as u32;
+        if end_batch > start_batch {
+            passes_out.push((*offset, *spot, start_batch..end_batch));
+        }
+    }
 }
 
 struct Inner {
@@ -545,10 +1088,10 @@ struct Inner {
     /// draws use (their layouts agree with their programs'), and each kept
     /// draw's.
     arrays: Vec<VertexArray>,
+    array_wide: Vec<bool>,
+    /// Last `(instance_buffer_id, byte_offset)` set on `@location(6)` of each VAO.
+    vao_state: RefCell<Vec<(u32, u64)>>,
     arrays_of: Vec<u32>,
-    /// Each index buffer's indices: 16-bit as stored, 32-bit where indices
-    /// rebased past 16 bits.
-    index_wide: Vec<bool>,
     /// Per-draw data, one record per kept draw, RGBA32F texels
     /// ([`DRAW_TEXELS`] a record, [`DRAWS_PER_ROW`] records a row);
     /// placements rewrite it.
@@ -558,12 +1101,15 @@ struct Inner {
     _buffers: Vec<Buffer>,
     _textures: Vec<Texture>,
     frame: Buffer,
-    /// Each surface's textures, its program and states.
+    /// Each surface's textures, its program and states, and deduplicated state keys.
     surface_textures: Vec<SurfaceTextures>,
     surface_programs: Vec<(gl::Program, RasterState)>,
     /// Each surface's multiview program, linked on its first stereo frame
     /// (empty before).
     surface_programs_mv: RefCell<Vec<gl::Program>>,
+    surface_pipeline_id: Vec<u16>,
+    surface_maps_id: Vec<u16>,
+    surface_base_id: Vec<u16>,
     /// Program of each surface.
     programs: Vec<Program>,
     /// Each surface's alpha reference as its records hold it (−1: none).
@@ -584,8 +1130,9 @@ struct Inner {
     late: Step,
     /// Every draw's call.
     calls: Vec<DrawCall>,
-    /// Whether each draw's vertices are its own ([`owned_spans`]), so its
-    /// call can merge with the next.
+    /// Whether each draw's vertices carry `id != SHARED` ([`owned_spans`]).
+    owned_draw: Vec<bool>,
+    /// Owned draws without progressive detail windows (`Step::new` groups).
     exclusive: Vec<bool>,
     /// Step 6: strict-sorted draws, ordered each frame.
     strict: RefCell<Vec<(usize, WorldDraw)>>,
@@ -611,21 +1158,6 @@ struct Inner {
 }
 
 impl Inner {
-    /// The indices kept draw `k` draws seen from `eye` with the detail
-    /// thresholds `bounds` ([`detail_bounds`]): its detail window
-    /// ([`detail_window`]), or its whole range.
-    fn drawn_range(&self, k: u32, eye: [f32; 3], bounds: [f32; 2]) -> std::ops::Range<u32> {
-        let count = self.detail_of[k as usize][1];
-        let sphere = self.spheres.borrow()[k as usize];
-        let window = (count > 0)
-            .then(|| detail_window(sphere, eye, bounds, count as usize))
-            .flatten();
-        if let Some(j) = window {
-            self.last_window.borrow_mut()[k as usize] = j as u32;
-        }
-        self.window_range(k, window)
-    }
-
     /// The indices of kept draw `k`'s detail window `window`, or its whole
     /// range (none, or without windows).
     fn window_range(&self, k: u32, window: Option<usize>) -> std::ops::Range<u32> {
@@ -664,14 +1196,16 @@ impl Inner {
         );
     }
 
-    /// Binds surface `s`'s textures, not its program.
+    /// Binds surface `s`'s textures, not its program (for cell passes).
     fn bind_textures(&self, gl: &Gl, programs: &WorldPrograms, s: u32) {
         let t = &self.surface_textures[s as usize];
-        let [_, lmap, hemi] = &programs.samplers;
+        let [aniso, lmap, hemi] = &programs.samplers;
         crate::stats::bind_group();
         gl.bind_texture(units::SECOND, &t.maps[0], lmap);
         gl.bind_texture(units::HEMI, &t.maps[1], hemi);
-        self.bind_base(gl, programs, s);
+        crate::stats::bind_group();
+        gl.bind_texture(units::BASE, &t.base[0], aniso);
+        gl.bind_texture(units::DETAIL, &t.base[1], aniso);
     }
 
     fn surface_program(&self, s: u32, multiview: bool) -> gl::Program {
@@ -682,30 +1216,34 @@ impl Inner {
         }
     }
 
-    /// Uses surface `s`'s program and states and binds its textures.
-    fn bind_surface(&self, gl: &Gl, programs: &WorldPrograms, s: u32, multiview: bool) {
-        let (_, raster) = &self.surface_programs[s as usize];
-        let program = self.surface_program(s, multiview);
-        crate::stats::pipeline();
-        gl.use_program(&program);
-        gl.set_raster(raster);
-        let t = &self.surface_textures[s as usize];
-        let [_, lmap, hemi] = &programs.samplers;
-        crate::stats::bind_group();
-        gl.bind_texture(units::SECOND, &t.maps[0], lmap);
-        gl.bind_texture(units::HEMI, &t.maps[1], hemi);
-        // The environment through s_hemi's sampler (world.wgsl's group 1,
-        // binding 4).
-        gl.bind_texture(units::ENV, &t.maps[2], hemi);
-        self.bind_base(gl, programs, s);
-    }
-
-    /// Binds surface `s`'s base and detail textures.
-    fn bind_base(&self, gl: &Gl, programs: &WorldPrograms, s: u32) {
-        let t = &self.surface_textures[s as usize];
-        crate::stats::bind_group();
-        gl.bind_texture(units::BASE, &t.base[0], &programs.samplers[0]);
-        gl.bind_texture(units::DETAIL, &t.base[1], &programs.samplers[0]);
+    fn bind_batch_array(
+        &self,
+        gl: &Gl,
+        bound_array: &mut Option<u32>,
+        vao_state: &mut [(u32, u64)],
+        instances_buf: &Buffer,
+        array: u32,
+        first_instance: u32,
+    ) {
+        let va = &self.arrays[array as usize];
+        if *bound_array != Some(array) {
+            *bound_array = Some(array);
+            crate::stats::buffer();
+            gl.bind_vertex_array(va);
+        }
+        let buf_id = instances_buf.id();
+        if first_instance < OWNED_MULTI {
+            let byte_offset = 4 * u64::from(first_instance);
+            if vao_state[array as usize] != (buf_id, byte_offset) {
+                vao_state[array as usize] = (buf_id, byte_offset);
+                crate::stats::buffer();
+                gl.repoint(va, instances_buf, byte_offset, &INSTANCE_RECORD);
+            }
+        } else if vao_state[array as usize].0 != buf_id {
+            vao_state[array as usize] = (buf_id, 0);
+            crate::stats::buffer();
+            gl.repoint(va, instances_buf, 0, &INSTANCE_RECORD);
+        }
     }
 }
 
@@ -1081,7 +1619,13 @@ impl Renderer {
             .collect();
         order.sort_by_key(|&i| {
             let d = &draws[i as usize];
-            (d.index_buffer, d.surface, d.vertex_buffer, i)
+            (
+                d.index_buffer,
+                d.surface,
+                d.vertex_buffer,
+                d.windows[1] > 0,
+                i,
+            )
         });
         for i in order {
             let d = &draws[i as usize];
@@ -1377,12 +1921,13 @@ impl Renderer {
                 d
             })
             .collect();
-        // The level draws whose vertices are their own, which draw calls
-        // can merge (their records named by the vertices).
+        // The level draws whose vertices carry `id != SHARED` (`owned_draw`),
+        // and those without detail windows (`exclusive`), which `Step::new`
+        // statically groups into fixed-range chunks.
+        let mut owned_draw = vec![false; draws.len()];
         let mut exclusive = vec![false; draws.len()];
-        // A draw with detail windows draws its window of each frame, so its
-        // call merges with no other.
         for o in owned.iter().flatten().flatten() {
+            owned_draw[o.2 as usize] = true;
             exclusive[o.2 as usize] = draws[o.2 as usize].windows[1] == 0;
         }
         let usable_count = kept_of.iter().flatten().count();
@@ -1390,25 +1935,6 @@ impl Renderer {
         let object_draws = (kept.iter().zip(&kept_of))
             .filter(|(d, k)| k.is_some() && d.object.is_some())
             .count();
-        // The draws light passes may draw again (dynamic-lights.md 5.5
-        // rule 4), grouped by program and surface.
-        let mut lit: Vec<LitDraw> = (kept.iter().enumerate())
-            .filter(|(k, _)| kept_of[*k].is_some())
-            .filter_map(|(k, d)| {
-                let s = &surfaces[d.surface as usize];
-                let light = s.light.filter(|l| l.priority <= 1)?;
-                (light.program.layout() == s.program.layout()).then_some(LitDraw {
-                    kept: k as u32,
-                    program: light.program,
-                    surface: d.surface,
-                    vertex_buffer: d.vertex_buffer,
-                    index_buffer: d.index_buffer,
-                    first_vertex: d.first_vertex,
-                })
-            })
-            .collect();
-        lit.sort_by_key(|l| (l.program as u8, l.surface, l.vertex_buffer, l.index_buffer));
-        lit.shrink_to_fit();
 
         let mut records = Vec::with_capacity(kept.len().max(1) * DRAW_BYTES);
         for (d, k) in kept.iter().zip(&kept_of) {
@@ -1493,10 +2019,69 @@ impl Renderer {
             })
             .collect();
 
+        let unblended_trees = programs.unblended_trees;
+        let mut pipe_ids: HashMap<PipelineKey, u16> = HashMap::new();
+        let mut maps_ids: HashMap<(u32, u32, u32), u16> = HashMap::new();
+        let mut base_ids: HashMap<(u32, u32), u16> = HashMap::new();
+        let mut surface_pipeline_id = Vec::with_capacity(surfaces.len());
+        let mut surface_maps_id = Vec::with_capacity(surfaces.len());
+        let mut surface_base_id = Vec::with_capacity(surfaces.len());
+        let mut surface_blended = Vec::with_capacity(surfaces.len());
+        for (s, t) in surfaces.iter().zip(&surface_textures) {
+            let eff_blend = if unblended_trees && s.program == Program::Tree {
+                Blend::Off
+            } else {
+                s.blend
+            };
+            surface_blended.push(eff_blend != Blend::Off);
+            let next_pipe = pipe_ids.len() as u16;
+            let pid = *pipe_ids
+                .entry(PipelineKey {
+                    program: s.program,
+                    blend: eff_blend,
+                    depth_write: s.depth_write,
+                })
+                .or_insert(next_pipe);
+            surface_pipeline_id.push(pid);
+
+            let mkey = (
+                if uses_second(s.program) {
+                    t.maps[0].id()
+                } else {
+                    0
+                },
+                if uses_hemi(s.program) {
+                    t.maps[1].id()
+                } else {
+                    0
+                },
+                if uses_env(s.program) {
+                    t.maps[2].id()
+                } else {
+                    0
+                },
+            );
+            let next_maps = maps_ids.len() as u16;
+            surface_maps_id.push(*maps_ids.entry(mkey).or_insert(next_maps));
+
+            let bkey = (
+                t.base[0].id(),
+                if uses_detail(s.program) {
+                    t.base[1].id()
+                } else {
+                    0
+                },
+            );
+            let next_base = base_ids.len() as u16;
+            surface_base_id.push(*base_ids.entry(bkey).or_insert(next_base));
+        }
+
         // One vertex array per (vertex buffer, index buffer) the kept draws
-        // use, with the draw ids of a level buffer.
+        // use, with the instanced record attribute and the draw ids of a level buffer.
+        let instances_init = programs.instances.borrow().clone();
         let mut array_keys: HashMap<(u32, u32), u32> = HashMap::new();
         let mut arrays = Vec::new();
+        let mut array_wide = Vec::new();
         let arrays_of: Vec<u32> = kept
             .iter()
             .zip(&kept_of)
@@ -1514,16 +2099,51 @@ impl Renderer {
                             .filter(|_| d.vertex_buffer < kept_vb)
                             .and_then(|g| object_bases.get(g as usize))
                             .map_or(0, |&b| u64::from(b) * MODEL_VERTEX_BYTES as u64);
-                        let mut buffers = vec![(vb, offset, vertex_layout(layout))];
+                        let mut buffers = vec![
+                            (vb, offset, vertex_layout(layout)),
+                            (&instances_init, 0, &INSTANCE_RECORD),
+                        ];
                         if let Some(Some(ids)) = id_buffers.get(d.vertex_buffer as usize) {
                             buffers.push((ids, 0, &ID));
                         }
                         let ib = &index_buffers[d.index_buffer as usize];
                         arrays.push(gl.vertex_array(&buffers, Some(ib)));
+                        array_wide.push(index_wide[d.index_buffer as usize]);
                         arrays.len() as u32 - 1
                     })
             })
             .collect();
+        let vao_state = RefCell::new(vec![(instances_init.id(), 0u64); arrays.len()]);
+
+        // The draws light passes may draw again (dynamic-lights.md 5.5
+        // rule 4), grouped by light program, base texture, VAO and submesh.
+        let mut lit: Vec<LitDraw> = (kept.iter().enumerate())
+            .filter(|(k, _)| kept_of[*k].is_some())
+            .filter_map(|(k, d)| {
+                let s = &surfaces[d.surface as usize];
+                let light = s.light.filter(|l| l.priority <= 1)?;
+                (light.program.layout() == s.program.layout()).then_some(LitDraw {
+                    kept: k as u32,
+                    program: light.program,
+                    surface: d.surface,
+                    first_vertex: d.first_vertex,
+                })
+            })
+            .collect();
+        lit.sort_by_key(|l| {
+            let k = l.kept as usize;
+            let d = &kept[k];
+            let base_tex_id = surface_textures[l.surface as usize].base[0].id();
+            (
+                l.program as u8,
+                base_tex_id,
+                arrays_of[k],
+                !owned_draw[k],
+                d.first_index,
+                d.index_count,
+            )
+        });
+        lit.shrink_to_fit();
 
         // Section 10.3: step 1 is priorities 0–1, step 5 priorities 2–3,
         // each grouped by state (opaque before blended); strict-sorted
@@ -1548,13 +2168,16 @@ impl Renderer {
         }
         let order_key = |i: &usize| {
             let d = &kept[*i];
-            let s = &surfaces[d.surface as usize];
+            let surf = d.surface as usize;
             (
-                s.blend != Blend::Off,
-                s.program as u8,
-                d.surface,
-                d.vertex_buffer,
-                d.index_buffer,
+                surface_blended[surf],
+                surface_pipeline_id[surf],
+                surface_maps_id[surf],
+                surface_base_id[surf],
+                arrays_of[*i],
+                !owned_draw[*i],
+                d.first_index,
+                d.index_count,
             )
         };
         early.sort_by_key(order_key);
@@ -1596,8 +2219,9 @@ impl Renderer {
         buffers.extend(id_buffers.into_iter().flatten());
         Ok(World(Rc::new(Inner {
             arrays,
+            array_wide,
+            vao_state,
             arrays_of,
-            index_wide,
             draw_texels: draws_texture,
             kept_of,
             _buffers: buffers,
@@ -1606,6 +2230,9 @@ impl Renderer {
             surface_textures,
             surface_programs,
             surface_programs_mv: RefCell::default(),
+            surface_pipeline_id,
+            surface_maps_id,
+            surface_base_id,
             programs: surfaces.iter().map(|s| s.program).collect(),
             alpha_refs: (surfaces.iter())
                 .map(|s| s.alpha_ref.map_or(-1.0, f32::from))
@@ -1617,6 +2244,7 @@ impl Renderer {
             early: Step::new(early, &calls, &exclusive),
             late: Step::new(late, &calls, &exclusive),
             calls,
+            owned_draw,
             exclusive,
             strict: RefCell::new(strict),
             lit,
@@ -1974,6 +2602,241 @@ impl Renderer {
             .world_programs
             .as_ref()
             .expect("made with the renderer");
+
+        use crate::particles::ParticleQueue;
+        use crate::stats::{Part, set_part};
+
+        enum StrictAction<'a> {
+            Static(StaticBatch),
+            Effect(&'a crate::particles::Prepared, std::ops::Range<u32>),
+        }
+
+        // Gather all world static, light and strict batches and upload their
+        // per-instance record indices once before opening the render pass.
+        let planes0 = frustum_planes(&vp0);
+        let planes1 = if multiview {
+            frustum_planes(&vp1)
+        } else {
+            planes0
+        };
+        let ssa0 = ssa_min(
+            lod_size.0,
+            lod_size.1,
+            cams[0].fov_y_degrees,
+            frame.geometry_lod,
+        );
+        let ssa1 = if multiview {
+            ssa_min(
+                lod_size.0,
+                lod_size.1,
+                cams[1].fov_y_degrees,
+                frame.geometry_lod,
+            )
+        } else {
+            ssa0
+        };
+        let bounds = detail_bounds(lod_size.0, lod_size.1, lod_fov, frame.geometry_lod);
+        let mut strict_actions: Vec<StrictAction<'_>> = Vec::with_capacity(sorted.len());
+        let instances_buf = {
+            let spheres = inner.spheres.borrow();
+            let mut last_window = inner.last_window.borrow_mut();
+            let kept = prepared_world.kept.as_deref();
+            let in_pass = |i: u32| kept.is_none_or(|k| k[i as usize]);
+            let may = |i: u32| {
+                if multiview {
+                    may_show_multiview(
+                        spheres[i as usize],
+                        &[planes0, planes1],
+                        [cams[0].eye, cams[1].eye],
+                        [ssa0, ssa1],
+                    )
+                } else {
+                    may_show(spheres[i as usize], &planes0, cams[0].eye, ssa0)
+                }
+            };
+            let shows = |i: u32| in_pass(i) && may(i);
+            let hidden = |i: u32| !in_pass(i) && may(i);
+            let mut drawn_range = |k: u32| -> std::ops::Range<u32> {
+                let ku = k as usize;
+                let [first, count] = inner.detail_of[ku];
+                if count == 0 {
+                    let d = &inner.calls[ku];
+                    return d.first_index..d.first_index + d.index_count;
+                }
+                let window = detail_window(spheres[ku], lod_eye, bounds, count as usize);
+                if let Some(j) = window {
+                    last_window[ku] = j as u32;
+                }
+                match window.filter(|&j| j < count as usize) {
+                    Some(j) => {
+                        let w = inner.detail[first as usize + j];
+                        let start = inner.calls[ku].first_index + w.offset();
+                        start..start + w.index_count()
+                    }
+                    None => {
+                        let d = &inner.calls[ku];
+                        d.first_index..d.first_index + d.index_count
+                    }
+                }
+            };
+
+            let has_multi_draw = gl.has_multi_draw();
+            let mut scratch = programs.scratch.borrow_mut();
+            let WorldScratch {
+                instances,
+                multi_counts,
+                multi_offsets,
+                early,
+                late,
+                light_passes,
+                light_batches,
+                run,
+            } = &mut *scratch;
+            instances.clear();
+            multi_counts.clear();
+            multi_offsets.clear();
+
+            gather_static_batches(
+                inner,
+                &inner.early,
+                has_multi_draw,
+                early,
+                instances,
+                multi_counts,
+                multi_offsets,
+                run,
+                shows,
+                hidden,
+                &mut drawn_range,
+            );
+            if self.light_textures.is_some() && !lights.is_empty() {
+                gather_light_batches(
+                    inner,
+                    &lights,
+                    has_multi_draw,
+                    light_passes,
+                    light_batches,
+                    instances,
+                    multi_counts,
+                    multi_offsets,
+                    run,
+                    &mut drawn_range,
+                );
+            } else {
+                light_passes.clear();
+                light_batches.clear();
+            }
+            gather_static_batches(
+                inner,
+                &inner.late,
+                has_multi_draw,
+                late,
+                instances,
+                multi_counts,
+                multi_offsets,
+                run,
+                shows,
+                hidden,
+                &mut drawn_range,
+            );
+
+            let mut pending_effect: Option<(&crate::particles::Prepared, std::ops::Range<u32>)> =
+                None;
+            for (_, item) in sorted {
+                let (i, d) = match item {
+                    Sorted::Static(i, _) if !shows(i as u32) => continue,
+                    Sorted::Static(i, d) => (i, d),
+                    Sorted::Effect(e) => {
+                        match &mut pending_effect {
+                            Some((prev, range))
+                                if crate::particles::can_coalesce_strict(
+                                    &prev.pass_key,
+                                    range,
+                                    &e.pass_key,
+                                    &e.indices,
+                                ) =>
+                            {
+                                range.end = e.indices.end;
+                            }
+                            Some((prev, range)) => {
+                                strict_actions.push(StrictAction::Effect(prev, range.clone()));
+                                *pending_effect.as_mut().expect("some") = (e, e.indices.clone());
+                            }
+                            None => {
+                                pending_effect = Some((e, e.indices.clone()));
+                            }
+                        }
+                        continue;
+                    }
+                };
+                if let Some((prev, range)) = pending_effect.take() {
+                    strict_actions.push(StrictAction::Effect(prev, range));
+                }
+                let range = drawn_range(i as u32);
+                if range.is_empty() {
+                    continue;
+                }
+                let a = inner.arrays_of[i];
+                let su = d.surface as usize;
+                let state_key = (
+                    inner.surface_pipeline_id[su],
+                    inner.surface_maps_id[su],
+                    inner.surface_base_id[su],
+                );
+                if inner.owned_draw[i] {
+                    if let Some(StrictAction::Static(prev)) = strict_actions.last_mut()
+                        && prev.first_instance == OWNED_SINGLE
+                        && prev.array == a
+                        && (
+                            inner.surface_pipeline_id[prev.surface as usize],
+                            inner.surface_maps_id[prev.surface as usize],
+                            inner.surface_base_id[prev.surface as usize],
+                        ) == state_key
+                        && prev.first_index + prev.index_count == range.start
+                    {
+                        prev.index_count += range.len() as u32;
+                        prev.count += 1;
+                    } else {
+                        strict_actions.push(StrictAction::Static(StaticBatch {
+                            surface: d.surface,
+                            array: a,
+                            first_index: range.start,
+                            index_count: range.len() as u32,
+                            first_instance: OWNED_SINGLE,
+                            count: 1,
+                            kind: BatchKind::Strict,
+                        }));
+                    }
+                } else if let Some(StrictAction::Static(prev)) = strict_actions.last_mut()
+                    && prev.first_instance < OWNED_MULTI
+                    && prev.surface == d.surface
+                    && prev.array == a
+                    && prev.first_index == range.start
+                    && prev.index_count == range.len() as u32
+                {
+                    instances.push(i as u32);
+                    prev.count += 1;
+                } else {
+                    let first_instance = instances.len() as u32;
+                    instances.push(i as u32);
+                    strict_actions.push(StrictAction::Static(StaticBatch {
+                        surface: d.surface,
+                        array: a,
+                        first_index: range.start,
+                        index_count: range.len() as u32,
+                        first_instance,
+                        count: 1,
+                        kind: BatchKind::Strict,
+                    }));
+                }
+            }
+            if let Some((prev, range)) = pending_effect.take() {
+                strict_actions.push(StrictAction::Effect(prev, range));
+            }
+            gl.prepare_multi_draw(multi_counts, multi_offsets);
+            programs.upload_instances(&gl, instances)
+        };
+
         let (viewport, depth_retain) = match target {
             WorldTarget::Offscreen {
                 framebuffer,
@@ -2017,61 +2880,18 @@ impl Renderer {
         // Section 10.3: step 1, the sky (step 3, sky.md section 10), step
         // 5, then step 6; the effects within steps 1, 5 and 6
         // (particle-drawing.md 7.4).
-        use crate::particles::ParticleQueue;
-        use crate::stats::{Part, set_part};
-        // The static draws that may show (the camera's frustum and the size
-        // test, conservatively; the shaders still drop the rest).
-        let planes0 = frustum_planes(&vp0);
-        let planes1 = if multiview {
-            frustum_planes(&vp1)
-        } else {
-            planes0
-        };
-        let ssa0 = ssa_min(
-            lod_size.0,
-            lod_size.1,
-            cams[0].fov_y_degrees,
-            frame.geometry_lod,
-        );
-        let ssa1 = if multiview {
-            ssa_min(
-                lod_size.0,
-                lod_size.1,
-                cams[1].fov_y_degrees,
-                frame.geometry_lod,
-            )
-        } else {
-            ssa0
-        };
-        let bounds = detail_bounds(lod_size.0, lod_size.1, lod_fov, frame.geometry_lod);
-        let drawn_range = |k: u32| inner.drawn_range(k, lod_eye, bounds);
-        let spheres = inner.spheres.borrow();
-        let kept = prepared_world.kept.as_deref();
-        let in_pass = |i: u32| kept.is_none_or(|k| k[i as usize]);
-        let may = |i: u32| {
-            if multiview {
-                may_show_multiview(
-                    spheres[i as usize],
-                    &[planes0, planes1],
-                    [cams[0].eye, cams[1].eye],
-                    [ssa0, ssa1],
-                )
-            } else {
-                may_show(spheres[i as usize], &planes0, cams[0].eye, ssa0)
-            }
-        };
-        let shows = |i: u32| in_pass(i) && may(i);
-        let hidden = |i: u32| !in_pass(i) && may(i);
+        let scratch = programs.scratch.borrow();
+        let mut vao_state = inner.vao_state.borrow_mut();
+
         set_part(Part::WorldEarly);
-        draw_static(
+        draw_static_batches(
             &gl,
             programs,
             inner,
-            &inner.early,
+            &scratch.early,
+            &instances_buf,
+            &mut vao_state,
             multiview,
-            shows,
-            hidden,
-            drawn_range,
         );
         if let Some(prepared) = particles {
             set_part(Part::Particles);
@@ -2099,7 +2919,11 @@ impl Renderer {
         }
         set_part(Part::Lights);
         // The light passes follow the sky (dynamic-lights.md 5.1).
-        if let Some(textures) = self.light_textures.as_ref().filter(|_| !lights.is_empty()) {
+        if let Some(textures) = self
+            .light_textures
+            .as_ref()
+            .filter(|_| !scratch.light_passes.is_empty())
+        {
             let light_map = if multiview {
                 programs
                     .light_programs_mv
@@ -2110,7 +2934,10 @@ impl Renderer {
             };
             inner.bind_frame(&gl, programs);
             gl.set_raster(&LIGHT_RASTER);
-            for (offset, spot, draws) in &lights {
+            let mut program = None;
+            let mut base_tex = 0u32;
+            let mut array = None;
+            for (offset, spot, batch_range) in &scratch.light_passes {
                 // Point: s_lmap and s_att the round falloff; spot: s_lmap
                 // the projected pattern, s_att the depth falloff (6.2).
                 let (lmap, att) = if *spot {
@@ -2127,49 +2954,60 @@ impl Renderer {
                 );
                 gl.bind_texture(units::LIGHT_MAP, &lmap.texture, &programs.light_sampler);
                 gl.bind_texture(units::LIGHT_ATT, &att.texture, &programs.light_sampler);
-                let mut program = None;
-                let mut surface = None;
-                let mut array = None;
-                for &j in draws {
-                    let d = &inner.lit[j as usize];
-                    debug_assert_eq!(d.first_vertex, 0);
-                    let p = &light_map[&d.program];
-                    if program != Some(d.program) {
-                        program = Some(d.program);
+                for b in
+                    &scratch.light_batches[batch_range.start as usize..batch_range.end as usize]
+                {
+                    let p = &light_map[&b.program];
+                    if program != Some(b.program) {
+                        program = Some(b.program);
                         crate::stats::pipeline();
                         gl.use_program(p);
                     }
-                    if surface != Some(d.surface) {
-                        surface = Some(d.surface);
-                        inner.bind_base(&gl, programs, d.surface);
+                    if base_tex != b.base_tex_id {
+                        base_tex = b.base_tex_id;
+                        crate::stats::bind_group();
+                        let t = &inner.surface_textures[b.surface as usize];
+                        gl.bind_texture(units::BASE, &t.base[0], &programs.samplers[0]);
                     }
-                    let a = inner.arrays_of[d.kept as usize];
-                    if array != Some(a) {
-                        array = Some(a);
-                        crate::stats::buffer();
-                        gl.bind_vertex_array(&inner.arrays[a as usize]);
-                    }
+                    inner.bind_batch_array(
+                        &gl,
+                        &mut array,
+                        &mut vao_state,
+                        &instances_buf,
+                        b.array,
+                        b.first_instance,
+                    );
                     crate::stats::draw();
                     emitted(Kind::Light);
-                    gl.set_first_instance(p, d.kept);
-                    let wide = inner.index_wide[d.index_buffer as usize];
-                    // The camera's window (object-detail-level.md 4; for a
-                    // static visual our choice, #621).
-                    let range = drawn_range(d.kept);
-                    gl.draw_elements(C::TRIANGLES, range.start, range.len() as u32, wide, 1);
+                    let wide = inner.array_wide[b.array as usize];
+                    if b.first_instance == OWNED_MULTI {
+                        gl.multi_draw_elements_prepared(
+                            C::TRIANGLES,
+                            wide,
+                            b.first_index,
+                            b.index_count,
+                        );
+                    } else {
+                        gl.draw_elements(
+                            C::TRIANGLES,
+                            b.first_index,
+                            b.index_count,
+                            wide,
+                            b.instances,
+                        );
+                    }
                 }
             }
         }
         set_part(Part::WorldLate);
-        draw_static(
+        draw_static_batches(
             &gl,
             programs,
             inner,
-            &inner.late,
+            &scratch.late,
+            &instances_buf,
+            &mut vao_state,
             multiview,
-            shows,
-            hidden,
-            drawn_range,
         );
         let mut particle_state = crate::particles::ParticleDrawState::default();
         if let Some(prepared) = particles {
@@ -2190,78 +3028,52 @@ impl Renderer {
                 &mut particle_state,
             );
         }
-        let mut pending_effect: Option<(&crate::particles::Prepared, std::ops::Range<u32>)> = None;
-        for (_, item) in sorted {
-            let (i, d) = match item {
-                Sorted::Static(i, _) if !shows(i as u32) => continue,
-                Sorted::Static(i, d) => (i, d),
-                Sorted::Effect(e) => {
-                    match &mut pending_effect {
-                        Some((prev, range))
-                            if crate::particles::can_coalesce_strict(
-                                &prev.pass_key,
-                                range,
-                                &e.pass_key,
-                                &e.indices,
-                            ) =>
-                        {
-                            range.end = e.indices.end;
-                        }
-                        Some((prev, range)) => {
-                            if let Some(prepared) = particles {
-                                set_part(Part::Particles);
-                                prepared.draw_range(
-                                    &gl,
-                                    &self.particles,
-                                    prev,
-                                    range.clone(),
-                                    multiview,
-                                    &mut particle_state,
-                                );
-                            }
-                            *pending_effect.as_mut().expect("some") = (e, e.indices.clone());
-                        }
-                        None => {
-                            pending_effect = Some((e, e.indices.clone()));
-                        }
+        let mut strict_frame_bound = false;
+        let mut strict_state = SurfaceBindState::default();
+        for action in strict_actions {
+            match action {
+                StrictAction::Effect(prev, range) => {
+                    strict_frame_bound = false;
+                    strict_state = SurfaceBindState::default();
+                    if let Some(prepared) = particles {
+                        set_part(Part::Particles);
+                        prepared.draw_range(
+                            &gl,
+                            &self.particles,
+                            prev,
+                            range,
+                            multiview,
+                            &mut particle_state,
+                        );
                     }
-                    continue;
                 }
-            };
-            if let (Some((prev, range)), Some(prepared)) = (pending_effect.take(), particles) {
-                set_part(Part::Particles);
-                prepared.draw_range(
-                    &gl,
-                    &self.particles,
-                    prev,
-                    range,
-                    multiview,
-                    &mut particle_state,
-                );
+                StrictAction::Static(b) => {
+                    particle_state = crate::particles::ParticleDrawState::default();
+                    set_part(Part::Strict);
+                    if !strict_frame_bound {
+                        strict_frame_bound = true;
+                        inner.bind_frame(&gl, programs);
+                    }
+                    strict_state.bind_surface(&gl, programs, inner, b.surface, multiview);
+                    inner.bind_batch_array(
+                        &gl,
+                        &mut strict_state.array,
+                        &mut vao_state,
+                        &instances_buf,
+                        b.array,
+                        b.first_instance,
+                    );
+                    crate::stats::draw();
+                    emitted(Kind::Strict);
+                    let wide = inner.array_wide[b.array as usize];
+                    let inst = if b.first_instance == OWNED_SINGLE {
+                        1
+                    } else {
+                        b.count
+                    };
+                    gl.draw_elements(C::TRIANGLES, b.first_index, b.index_count, wide, inst);
+                }
             }
-            particle_state = crate::particles::ParticleDrawState::default();
-            set_part(Part::Strict);
-            inner.bind_frame(&gl, programs);
-            inner.bind_surface(&gl, programs, d.surface, multiview);
-            crate::stats::buffer();
-            gl.bind_vertex_array(&inner.arrays[inner.arrays_of[i] as usize]);
-            crate::stats::draw();
-            emitted(Kind::Strict);
-            gl.set_first_instance(&inner.surface_program(d.surface, multiview), i as u32);
-            let wide = inner.index_wide[d.index_buffer as usize];
-            let range = drawn_range(i as u32);
-            gl.draw_elements(C::TRIANGLES, range.start, range.len() as u32, wide, 1);
-        }
-        if let (Some((prev, range)), Some(prepared)) = (pending_effect.take(), particles) {
-            set_part(Part::Particles);
-            prepared.draw_range(
-                &gl,
-                &self.particles,
-                prev,
-                range,
-                multiview,
-                &mut particle_state,
-            );
         }
         // Step 7: the glows (glows.md section 4).
         if let Some(prepared) = particles {
@@ -2337,6 +3149,8 @@ impl Renderer {
         gl.bind_texture(units::RECORDS, &inner.draw_texels, &programs.nearest);
         gl.bind_texture(units::BONES, &inner.bones.borrow().0, &programs.nearest);
         let cell_cam = frame.camera_view();
+        let instances_buf = programs.instances.borrow().clone();
+        let mut vao_state = inner.vao_state.borrow_mut();
         for (n, cell) in cells.iter().enumerate() {
             let offset = n as u64 * CELL_SLOT;
             let constants = frame_constants(frame, &cell_cam, &cell.view_projection, size);
@@ -2352,7 +3166,9 @@ impl Renderer {
             let [r, g, b, a] = cell.clear.map(|c| f32::from(c) / 255.0);
             gl.clear_rect([x, y, side, side], [r, g, b, a]);
             gl.set_raster(&CELL_RASTER);
+            let mut active_program = None;
             let mut surface = None;
+            let mut active_array = None;
             for &d in &cell.draws {
                 let Some(Some(k)) = inner.kept_of.get(d as usize).copied() else {
                     continue;
@@ -2362,16 +3178,26 @@ impl Renderer {
                 let Some(Some(gp)) = cell_programs.get(&program) else {
                     continue;
                 };
-                crate::stats::pipeline();
-                gl.use_program(gp);
+                if active_program != Some(program) {
+                    active_program = Some(program);
+                    crate::stats::pipeline();
+                    gl.use_program(gp);
+                }
                 if surface != Some(call.surface) {
                     surface = Some(call.surface);
                     inner.bind_textures(&gl, programs, call.surface);
                 }
-                crate::stats::buffer();
-                gl.bind_vertex_array(&inner.arrays[inner.arrays_of[k as usize] as usize]);
+                let a = inner.arrays_of[k as usize];
+                inner.bind_batch_array(
+                    &gl,
+                    &mut active_array,
+                    &mut vao_state,
+                    &instances_buf,
+                    a,
+                    OWNED_SINGLE,
+                );
                 crate::stats::draw();
-                let wide = inner.index_wide[call.index_buffer as usize];
+                let wide = inner.array_wide[a as usize];
                 let range = inner.cell_range(k);
                 gl.draw_elements(C::TRIANGLES, range.start, range.len() as u32, wide, 1);
             }

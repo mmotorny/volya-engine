@@ -191,6 +191,10 @@ const CHECKS: &[(&str, Run)] = &[
         "particles batch by pass, coalesce strict and distortion runs, and upload 96-byte indexed quads",
         |m| Box::pin(world::particles_batch_by_pass_coalesce_runs_and_upload_indexed_quads(m)),
     ),
+    (
+        "world batches instanced trees and models and multi-draws non-contiguous owned geometry",
+        |m| Box::pin(world::world_batches_instanced_trees_models_and_multidraw_owned(m)),
+    ),
 ];
 
 /// Every check's name, in order.

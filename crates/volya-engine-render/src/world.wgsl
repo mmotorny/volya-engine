@@ -142,8 +142,8 @@ struct Out {
 }
 
 struct LightMapped {
-    // The record of a draw whose vertices are shared: the instance.
-    @builtin(instance_index) record: u32,
+    // The record of a draw whose vertices are shared: per instance.
+    @location(6) record: u32,
     // The draw this vertex belongs to, or SHARED (see `level_record`).
     @location(7) id: u32,
     @location(0) position: vec3<f32>,
@@ -155,8 +155,8 @@ struct LightMapped {
 }
 
 struct VertexLit {
-    // The record of a draw whose vertices are shared: the instance.
-    @builtin(instance_index) record: u32,
+    // The record of a draw whose vertices are shared: per instance.
+    @location(6) record: u32,
     // The draw this vertex belongs to, or SHARED (see `level_record`).
     @location(7) id: u32,
     @location(0) position: vec3<f32>,
@@ -168,8 +168,8 @@ struct VertexLit {
 }
 
 struct TreeVertex {
-    // The record of a draw whose vertices are shared: the instance.
-    @builtin(instance_index) record: u32,
+    // The record of a draw whose vertices are shared: per instance.
+    @location(6) record: u32,
     // The draw this vertex belongs to, or SHARED (see `level_record`).
     @location(7) id: u32,
     @location(0) position: vec3<f32>,
@@ -530,7 +530,7 @@ fn fs_lplanes(in: Out) -> @location(0) vec4<f32> {
 // (model-shading.md 3, object-detail-level.md 3).
 
 struct ModelVertex {
-    @builtin(instance_index) draw: u32,
+    @location(6) draw: u32,
     @location(0) position: vec4<i32>,
     @location(1) normal: vec4<f32>,
     @location(2) uv: vec2<i32>,

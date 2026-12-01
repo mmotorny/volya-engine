@@ -6239,3 +6239,227 @@ pub async fn particles_batch_by_pass_coalesce_runs_and_upload_indexed_quads(
     );
     Ok(String::new())
 }
+
+/// Shared tree visuals and repeated object models sharing `(surface, array, range)`
+/// collapse into 1 instanced draw call each while preserving per-instance
+/// transforms and lighting records, and non-contiguous owned static draws
+/// (including `drawn`-culled gaps and progressive detail windows) coalesce via
+/// `WEBGL_multi_draw` (#1296).
+pub async fn world_batches_instanced_trees_models_and_multidraw_owned(make: Make<'_>) -> Outcome {
+    use crate::stats::{Part, StaticCall};
+
+    let mut r = make();
+    let white = r.create_rgba_texture(1, 1, &[255; 4]);
+
+    // 1. Three shared `Program::Tree` instances + three `Program::Model` instances
+    // placed in horizontal bands (`y` in `[-0.9..-0.4]`, `[-0.2..0.2]`, `[0.4..0.9]`):
+    let tree_tri = [[-2.0f32, -0.18, 0.0], [-2.0, 0.18, 0.0], [4.0, -0.18, 0.0]];
+    let mut tree_vb = Vec::new();
+    for p in tree_tri {
+        tree_vb.extend(vertex(p, 0, 0, i16s(&[0, 0, 0, 0])));
+    }
+    let tree_geom = LevelGeom {
+        header: None,
+        vertex_buffers: vec![VertexBuffer {
+            elements: Layout::Tree.elements(),
+            layout: Some(Layout::Tree),
+            stride: 32,
+            vertex_count: 3,
+            data: tree_vb,
+        }],
+        index_buffers: vec![vec![0, 1, 2]],
+        progressive_meshes: Vec::new(),
+    };
+
+    let q = |v: f32| (v * 32767.0 / 12.0).round() as i16;
+    let model_tri = [[0.05f32, -0.18], [0.05, 0.18], [4.0, -0.18]];
+    let model_objs = ObjectGeometry {
+        vertices: model_tri
+            .iter()
+            .flat_map(|&[x, y]| model_vertex([q(x), q(y), 0], UP, [0, 0]))
+            .collect(),
+        indices: vec![0, 1, 2],
+        windows: Vec::new(),
+    };
+
+    let surfaces = [
+        surface(Program::Tree, Some(white.clone())),
+        surface(Program::Model, Some(white.clone())),
+    ];
+    let tree_at = |y: f32, bias_rgb: [f32; 3]| {
+        let mut transform = IDENTITY;
+        transform[3] = [-0.5, y, 1.0, 1.0];
+        // TREE_FACTOR = 0.75, fs_vert multiplies by 2 -> 1.5 * bias_rgb.
+        WorldDraw {
+            surface: 0,
+            transform,
+            sphere: [0.0, y, 1.0, 10.0],
+            tree: Some(TreeLight {
+                scale: [0.0; 5],
+                bias: [bias_rgb[0], bias_rgb[1], bias_rgb[2], 0.0, 0.0],
+            }),
+            ..draw(0, None)
+        }
+    };
+    let model_at = |y: f32, hemi_w: f32| {
+        let mut transform = IDENTITY;
+        transform[3] = [0.0, y, 1.0, 1.0];
+        WorldDraw {
+            surface: 1,
+            transform,
+            sphere: [0.5, y, 1.0, 10.0],
+            object: Some([0.0, 0.0, 0.0, hemi_w]),
+            ..object_draw(1, [0.0; 4])
+        }
+    };
+
+    let inst_draws = [
+        tree_at(0.6, [0.5, 0.0, 0.0]),
+        tree_at(0.0, [0.0, 0.5, 0.0]),
+        tree_at(-0.6, [0.0, 0.0, 0.5]),
+        model_at(0.6, 0.25),
+        model_at(0.0, 0.5),
+        model_at(-0.6, 0.75),
+    ];
+    let inst_world = r
+        .create_world_with(&tree_geom, &model_objs, &surfaces, &inst_draws, None)
+        .map_err(fail("instanced world"))?;
+    let mut f = frame(inst_world, None);
+    f.light.hemi = [1.0, 0.5, 0.0];
+    r.take_frame_stats();
+    r.take_static_calls();
+    let img = pixels(&mut r, f, 64).await?;
+    let early_stats = r.take_frame_stats().part(Part::WorldEarly);
+    let static_calls = r.take_static_calls();
+    ensure_eq!(
+        early_stats.draws,
+        2,
+        "3 trees + 3 models collapse into 2 instanced draws: {static_calls:?}"
+    );
+    ensure_eq!(
+        r.world_calls_emitted(),
+        [0, 1, 1, 0, 0],
+        "1 Shared tree batch + 1 Object model batch"
+    );
+    ensure!(
+        static_calls
+            .rows
+            .contains(&("vs_tree", StaticCall::Shared, 1, 3)),
+        "vs_tree batched 3 draws into 1 call: {static_calls:?}"
+    );
+    ensure!(
+        static_calls
+            .rows
+            .contains(&("vs_model", StaticCall::Object, 1, 3)),
+        "vs_model batched 3 draws into 1 call: {static_calls:?}"
+    );
+    // Left half (`x = 12`) shows the 3 trees (`y = 0.6` -> top row ~13, `0.0` -> 32, `-0.6` -> 51):
+    // 2 * 0.75 * 0.5 * 255 = 191.
+    expect_near(pixel(&img, 64, 12, 13), [191, 0, 0], "top tree (red)")?;
+    expect_near(pixel(&img, 64, 12, 32), [0, 191, 0], "mid tree (green)")?;
+    expect_near(pixel(&img, 64, 12, 51), [0, 0, 191], "bottom tree (blue)")?;
+    // Right half (`x = 48`) shows the 3 models (`n = UP => (n.y*0.5+0.5)=1.0`, `2 * hemi_w * [1, 0.5, 0]`):
+    expect_near(pixel(&img, 64, 48, 13), [128, 64, 0], "top model")?;
+    expect_near(pixel(&img, 64, 48, 32), [255, 128, 0], "mid model")?;
+    expect_near(pixel(&img, 64, 48, 51), [255, 191, 0], "bottom model")?;
+
+    // 2. Non-contiguous owned level draws (draw 1 hidden between draws 0 and 2,
+    // plus progressive owned draw 3 with `windows: [0, 2]`):
+    let mut owned_vb = Vec::new();
+    let band = |y0: f32, y1: f32, col: [u8; 4]| {
+        let mut rest = [0u8; 8];
+        rest[..4].copy_from_slice(&col);
+        [[-1.0f32, y0, 1.0], [-1.0, y1, 1.0], [3.0, y0, 1.0]]
+            .into_iter()
+            .flat_map(move |p| vertex(p, 0, 0, rest))
+    };
+    owned_vb.extend(band(0.45, 0.95, [0, 0, 0x7F, 0xFF])); // draw 0 (top, red)
+    owned_vb.extend(band(-0.15, 0.35, [0, 0x7F, 0, 0xFF])); // draw 1 (mid, green — hidden!)
+    owned_vb.extend(band(-0.75, -0.25, [0x7F, 0, 0, 0xFF])); // draw 2 (low, blue)
+    // Draw 3: progressive owned draw at bottom (`y` in `[-1.0..-0.8]`), 2 windows (cyan near, yellow far)
+    owned_vb.extend(band(-1.0, -0.8, [0x7F, 0x7F, 0, 0xFF])); // window 0 (cyan)
+    owned_vb.extend(band(-1.0, -0.8, [0, 0x7F, 0x7F, 0xFF])); // window 1 (yellow)
+
+    let owned_geom = LevelGeom {
+        header: None,
+        vertex_buffers: vec![VertexBuffer {
+            elements: Layout::VertexLit.elements(),
+            layout: Some(Layout::VertexLit),
+            stride: 32,
+            vertex_count: 15,
+            data: owned_vb,
+        }],
+        index_buffers: vec![(0..15u16).collect()],
+        progressive_meshes: Vec::new(),
+    };
+    let prog_objs = ObjectGeometry {
+        windows: vec![
+            crate::world::DetailWindow::new(0, 1),
+            crate::world::DetailWindow::new(3, 1),
+        ],
+        ..ObjectGeometry::default()
+    };
+    let v_surfaces = [surface(Program::VertexLit, Some(white))];
+    let owned_draws = [
+        WorldDraw {
+            first_index: 0,
+            index_count: 3,
+            ..draw(0, None)
+        },
+        WorldDraw {
+            first_index: 3,
+            index_count: 3,
+            ..draw(0, None)
+        },
+        WorldDraw {
+            first_index: 6,
+            index_count: 3,
+            ..draw(0, None)
+        },
+        WorldDraw {
+            first_index: 9,
+            index_count: 6,
+            sphere: [0.0, -0.9, 1.0, 100.0],
+            windows: [0, 2],
+            ..draw(0, None)
+        },
+    ];
+    let owned_world = r
+        .create_world_from(
+            &mut owned_geom.source(),
+            &prog_objs,
+            &v_surfaces,
+            &owned_draws,
+            None,
+        )
+        .map_err(fail("owned world"))?;
+    let mut of = frame(owned_world, None);
+    of.drawn = Some(Arc::new(vec![true, false, true, true]));
+    r.take_frame_stats();
+    let o_img = pixels(&mut r, of, 64).await?;
+    let o_stats = r.take_frame_stats().part(Part::WorldEarly);
+    if r.gl().has_multi_draw() {
+        ensure_eq!(
+            o_stats.draws,
+            1,
+            "WEBGL_multi_draw coalesces split exclusive runs + progressive owned draw into 1 call"
+        );
+    }
+    expect_near(pixel(&o_img, 64, 8, 8), [0xFE, 0, 0], "owned draw 0 shown")?;
+    expect_near(
+        pixel(&o_img, 64, 8, 28),
+        [0, 0, 0],
+        "owned draw 1 hidden by camera pass",
+    )?;
+    expect_near(
+        pixel(&o_img, 64, 8, 46),
+        [0, 0, 0xFE],
+        "owned draw 2 shown after gap",
+    )?;
+    expect_near(
+        pixel(&o_img, 64, 8, 62),
+        [0, 0xFE, 0xFE],
+        "progressive owned draw 3 window 0 shown",
+    )?;
+    Ok(String::new())
+}
