@@ -352,8 +352,9 @@ impl PostProcess {
         } else {
             &self.cleared
         };
-        Renderer::begin_pass(
+        Renderer::begin_pass_named(
             gl,
+            "presentation",
             &screen.framebuffer,
             screen.size(),
             Some([0.0, 0.0, 0.0, 1.0]),
@@ -420,8 +421,9 @@ impl PostProcess {
         } else {
             &self.cleared
         };
-        Renderer::begin_pass(
+        Renderer::begin_pass_named(
             gl,
+            "presentation",
             &screen.framebuffer,
             eye_size,
             Some([0.0, 0.0, 0.0, 1.0]),
@@ -488,6 +490,7 @@ impl PostProcess {
         };
         crate::stats::pass();
         gl.bind_draw_external(framebuffer);
+        gl.begin_timed_pass("presentation");
         gl.viewport(vx, vy, vw, vh);
         gl.depth_range(0.0, 1.0);
         crate::stats::pipeline();
@@ -553,8 +556,9 @@ impl PostProcess {
         } else {
             &arr.cleared
         };
-        Renderer::begin_pass(
+        Renderer::begin_pass_named(
             gl,
+            "presentation",
             &screen.framebuffer,
             eye_size,
             Some([0.0, 0.0, 0.0, 1.0]),
@@ -621,6 +625,7 @@ impl PostProcess {
         };
         crate::stats::pass();
         gl.bind_draw_external(framebuffer);
+        gl.begin_timed_pass("presentation");
         gl.viewport(vx, vy, vw, vh);
         gl.depth_range(0.0, 1.0);
         crate::stats::pipeline();
@@ -682,7 +687,14 @@ impl PostProcess {
         } else {
             &arr.cleared
         };
-        Renderer::begin_pass(gl, screen, eye_size, Some([0.0, 0.0, 0.0, 1.0]), None);
+        Renderer::begin_pass_named(
+            gl,
+            "presentation",
+            screen,
+            eye_size,
+            Some([0.0, 0.0, 0.0, 1.0]),
+            None,
+        );
         crate::stats::pipeline();
         gl.use_program(if distortion.pass {
             &arr.postprocess_d_mv

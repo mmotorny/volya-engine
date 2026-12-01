@@ -26,6 +26,7 @@ pub use crate::render::selftest::{
 
 mod artefacts;
 mod audio_fidelity;
+mod campfire;
 mod console;
 mod details;
 mod draw_calls;
@@ -270,6 +271,7 @@ const SUITES: &[(&str, &[Checks])] = &[
         ],
     ),
     ("draw-calls", &[draw_calls::CHECKS]),
+    ("campfire", &[campfire::CHECKS]),
     ("fidelity", &[fidelity::CHECKS]),
     ("audio-fidelity", &[audio_fidelity::CHECKS]),
 ];

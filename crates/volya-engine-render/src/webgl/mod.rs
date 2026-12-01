@@ -489,6 +489,8 @@ pub struct Renderer {
     xr_oversample: f32,
     /// Whether single-pass stereo multiview is enabled when `gl.multiview()` is available.
     multiview_enabled: bool,
+    /// Whether this renderer turned GPU pass timing on in `gl`.
+    gpu_timing: bool,
     /// [`Renderer::set_unblended_trees`].
     unblended_trees: bool,
     /// [`Renderer::set_texture_path`].
@@ -615,6 +617,7 @@ impl Renderer {
             xr_hud_cache: None,
             xr_oversample: 1.0,
             multiview_enabled: g.multiview().is_some(),
+            gpu_timing: false,
             unblended_trees: false,
             texture_path,
             gl: gl.clone(),
@@ -674,6 +677,23 @@ impl Renderer {
     /// A fence after everything drawn so far.
     pub fn fence(&self) -> gl::Fence {
         self.gl.fence()
+    }
+
+    /// Resolves once the GPU has finished everything issued so far
+    /// (`fenceSync`, without `readPixels`).
+    pub fn sync_gpu(&self) -> impl Future<Output = ()> + use<> {
+        self.gl.sync_gpu()
+    }
+
+    /// Resizes the context's canvas (`HtmlCanvasElement` or
+    /// `OffscreenCanvas`), returning its previous `(width, height)`.
+    pub fn set_canvas_size(&self, width: u32, height: u32) -> Option<(u32, u32)> {
+        self.gl.set_canvas_size(width, height)
+    }
+
+    /// The particle sprites and vertex bytes the last frame uploaded.
+    pub fn last_particle_upload(&self) -> (usize, u64) {
+        self.particles.last_upload()
     }
 
     /// Grows the particles' vertex buffer to hold `particles` sprites at
@@ -1018,6 +1038,7 @@ impl Renderer {
         let frame = self.frame_target(destination.size());
         self.draw_ramped(&frame, list, clear);
         self.show(&frame, destination);
+        self.gl.end_timed_frame();
     }
 
     /// Renders one WebXR frame into `target` (`docs/architecture/vr.md`
@@ -1059,6 +1080,9 @@ impl Renderer {
             views,
             ray,
         };
+        if list.world.is_none() {
+            self.particles.clear_last_upload();
+        }
         match (&list.world, layer) {
             (Some(frame), _) if frame.stereo.is_some() => {
                 let eyes = frame.stereo.expect("stereo");
@@ -1096,6 +1120,7 @@ impl Renderer {
                 let screen = (!list.quads.is_empty()).then(|| self.draw_xr_opaque_ui(list, clear));
                 stats::pass();
                 self.bind_layer(layer, None);
+                self.gl.begin_timed_pass("xr");
                 let (w, h) = layer.size();
                 self.gl.viewport(0, 0, w.max(1) as i32, h.max(1) as i32);
                 self.gl.depth_range(0.0, 1.0);
@@ -1111,6 +1136,7 @@ impl Renderer {
                 }
             }
         }
+        self.gl.end_timed_frame();
     }
 
     /// Links every pass's multiview programs, once: flat play never pays
@@ -1147,6 +1173,7 @@ impl Renderer {
         if let Layer::Framebuffer(framebuffer, _) = layer {
             stats::pass();
             self.gl.bind_draw_external(framebuffer);
+            self.gl.begin_timed_pass("xr");
             self.gl.depth_range(0.0, 1.0);
         }
     }
@@ -1246,8 +1273,9 @@ impl Renderer {
 
     fn draw_quads_only(&mut self, target: &Target, quads: &[Quad], clear: Color) {
         let batches = self.upload_quad_vertices(quads);
-        Self::begin_pass(
+        Self::begin_pass_named(
             &self.gl,
+            "xr_ui",
             &target.framebuffer,
             target.size(),
             Some(clear.rgba()),
@@ -1283,8 +1311,21 @@ impl Renderer {
         clear: Option<[f32; 4]>,
         depth: Option<f32>,
     ) {
+        Self::begin_pass_named(gl, "ui", framebuffer, size, clear, depth);
+    }
+
+    /// [`Renderer::begin_pass`], its GPU time counted as `name`'s.
+    pub(crate) fn begin_pass_named(
+        gl: &Gl,
+        name: &'static str,
+        framebuffer: &Framebuffer,
+        size: (u32, u32),
+        clear: Option<[f32; 4]>,
+        depth: Option<f32>,
+    ) {
         stats::pass();
         gl.bind_draw_framebuffer(Some(framebuffer));
+        gl.begin_timed_pass(name);
         gl.viewport(0, 0, size.0 as i32, size.1 as i32);
         gl.depth_range(0.0, 1.0);
         if clear.is_some() || depth.is_some() {
@@ -1306,6 +1347,9 @@ impl Renderer {
         clear: Color,
     ) {
         let mut batches = self.upload_vertices(list);
+        if list.world.is_none() {
+            self.particles.clear_last_upload();
+        }
         let drawn = match (&list.world, lens) {
             (Some(frame), _) => self.present_frame(target, frame, &list.quads, &batches),
             (None, Some(lens)) => self.present_menu(target, lens, &list.quads, &batches, clear),
@@ -1358,7 +1402,14 @@ impl Renderer {
         Self::begin_pass(&self.gl, &t.scene, t.size, Some(clear.rgba()), None);
         self.draw_quads(quads, &menu);
         let neutral = 127.0 / 255.0;
-        Self::begin_pass(&self.gl, &t.distortion, t.size, Some([neutral; 4]), None);
+        Self::begin_pass_named(
+            &self.gl,
+            "distortion",
+            &t.distortion,
+            t.size,
+            Some([neutral; 4]),
+            None,
+        );
         self.draw_quads(quads, &map);
         let gl = self.gl.clone();
         let (ui, movie) = (&self.ui, &self.movie);
@@ -1416,6 +1467,7 @@ impl Renderer {
                     list.ramp.as_ref(),
                     None,
                 );
+                self.gl.end_timed_frame();
                 return;
             }
             if viewport[2] <= 0 || viewport[3] <= 0 {
@@ -1446,6 +1498,7 @@ impl Renderer {
                 list.ramp.as_ref(),
             );
             stats::submit();
+            self.gl.end_timed_frame();
             return;
         }
         let frame = self.frame_target(destination.size());
@@ -1461,6 +1514,7 @@ impl Renderer {
             self.overlay.draw(&self.gl, &frame, overlay);
         }
         self.show(&frame, destination);
+        self.gl.end_timed_frame();
     }
 
     /// The draw calls and state changes made since the last call (#387).
@@ -1474,24 +1528,27 @@ impl Renderer {
         stats::take_static()
     }
 
-    /// Whether frames can be timed on the GPU: not yet with WebGL 2
-    /// (`EXT_disjoint_timer_query_webgl2`, #493).
+    /// Whether frames can be timed on the GPU
+    /// (`EXT_disjoint_timer_query_webgl2`).
     pub fn can_time_gpu(&self) -> bool {
-        false
+        self.gl.can_time_gpu()
     }
 
-    /// Turns timing frames on the GPU on or off: nothing, as
-    /// [`Renderer::can_time_gpu`].
-    pub fn set_gpu_timing(&mut self, _on: bool) {}
+    /// Turns timing frames on the GPU on or off.
+    pub fn set_gpu_timing(&mut self, on: bool) {
+        self.gpu_timing = on && self.gl.can_time_gpu();
+        self.gl.set_gpu_timing(self.gpu_timing);
+    }
 
-    /// The GPU times of frames drawn: none ([`Renderer::can_time_gpu`]).
+    /// The GPU times of the frames finished since the last call, in
+    /// milliseconds.
     pub fn take_gpu_times(&mut self) -> Vec<f64> {
-        Vec::new()
+        self.gl.take_gpu_times()
     }
 
-    /// The GPU times of frames' passes: none ([`Renderer::can_time_gpu`]).
+    /// The GPU times of those frames' passes, by name, in milliseconds.
     pub fn take_gpu_pass_times(&mut self) -> Vec<(&'static str, f64)> {
-        Vec::new()
+        self.gl.take_gpu_pass_times()
     }
 
     /// [`Renderer::render_scaled`] into `target`.
@@ -1529,8 +1586,9 @@ impl Renderer {
             ..Default::default()
         };
         let batches = self.upload_vertices(&blit);
-        Self::begin_pass(
+        Self::begin_pass_named(
             &self.gl,
+            "fit",
             &target.framebuffer,
             target_size,
             Some(Color::BLACK.rgba()),
@@ -1772,6 +1830,7 @@ impl Renderer {
                     let depth_array = self.xr_depth_array(size);
                     stats::pass();
                     self.bind_layer(layer, Some(&depth_array));
+                    self.gl.begin_timed_pass("world");
                     self.gl.set_y_flipped(false);
                     tracing::info_span!("render.world").in_scope(|| {
                         self.encode_direct(
@@ -1828,6 +1887,7 @@ impl Renderer {
         let tiled = eyes_tile_layer(layer_viewport, eyes);
         stats::pass();
         self.gl.bind_draw_external(framebuffer);
+        self.gl.begin_timed_pass("world");
         self.gl.depth_range(0.0, 1.0);
         let per_eye_color = if has_layer {
             self.gl
@@ -1942,6 +2002,7 @@ impl Renderer {
                         );
                         stats::pass();
                         self.bind_layer(layer, None);
+                        gl.begin_timed_pass("ramp");
                         self.ramp.draw_multiview_array(
                             &gl,
                             &self.empty,
@@ -1954,6 +2015,7 @@ impl Renderer {
                     None => {
                         stats::pass();
                         self.bind_layer(layer, None);
+                        gl.begin_timed_pass("presentation");
                         self.post.draw_multiview_external(
                             &gl,
                             &self.empty,
@@ -2123,6 +2185,7 @@ impl Renderer {
         projections: &[world::Mat4],
     ) -> Option<particles::PreparedFrame> {
         if frame.particles.is_empty() {
+            self.particles.clear_last_upload();
             return None;
         }
         let l = &frame.light;
@@ -2306,7 +2369,8 @@ impl Renderer {
 
     /// Renders `list` into a `width` × `height` frame, cleared to `clear`,
     /// and returns its pixels as RGBA, 8 bits per channel, rows top to
-    /// bottom. Read at once (tests only); the future is ready.
+    /// bottom. Read at once (tests only); with GPU timing on, the future
+    /// waits for the GPU, so the frame's timer queries can be read.
     pub fn capture(
         &mut self,
         list: &DrawList,
@@ -2316,7 +2380,7 @@ impl Renderer {
     ) -> impl Future<Output = Result<Vec<u8>, String>> + use<> {
         let target = self.make_target((width, height));
         self.draw_ramped(&target, list, clear);
-        std::future::ready(Ok(self.gl.read_pixels(&target.framebuffer, width, height)))
+        self.read_capture(&target, width, height)
     }
 
     /// As [`Renderer::capture`], with `list` drawn at `size` and shown
@@ -2349,7 +2413,34 @@ impl Renderer {
         if let Some(overlay) = overlay {
             self.overlay.draw(&self.gl, &target, overlay);
         }
-        std::future::ready(Ok(self.gl.read_pixels(&target.framebuffer, width, height)))
+        self.read_capture(&target, width, height)
+    }
+
+    /// Ends the frame drawn into `target` and reads its pixels; the future
+    /// waits for the GPU when timing is on.
+    fn read_capture(
+        &mut self,
+        target: &Target,
+        width: u32,
+        height: u32,
+    ) -> impl Future<Output = Result<Vec<u8>, String>> + use<> {
+        self.gl.end_timed_frame();
+        let pixels = self.gl.read_pixels(&target.framebuffer, width, height);
+        let sync = self.gpu_timing.then(|| self.gl.sync_gpu());
+        async move {
+            if let Some(sync) = sync {
+                sync.await;
+            }
+            Ok(pixels)
+        }
+    }
+}
+
+impl Drop for Renderer {
+    fn drop(&mut self) {
+        if self.gpu_timing {
+            self.gl.set_gpu_timing(false);
+        }
     }
 }
 

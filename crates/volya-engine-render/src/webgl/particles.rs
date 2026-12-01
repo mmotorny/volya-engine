@@ -8,6 +8,7 @@
 //! each frame into one buffer kept and grown, six a sprite, and drawn
 //! without indices.
 
+use std::cell::Cell;
 use std::collections::HashMap;
 
 use crate::Renderer;
@@ -89,6 +90,8 @@ pub(crate) struct ParticlePrograms {
     black: gl::Texture,
     frame: Buffer,
     vertices: Vertices,
+    last_sprites: Cell<usize>,
+    last_upload_bytes: Cell<u64>,
 }
 
 /// A batch ready to draw.
@@ -244,7 +247,18 @@ impl ParticlePrograms {
             // renderer: nothing of this is allocated while a level's data
             // fills the heap.
             vertices: vertices(gl, INITIAL_BYTES),
+            last_sprites: Cell::new(0),
+            last_upload_bytes: Cell::new(0),
         }
+    }
+
+    pub(crate) fn clear_last_upload(&self) {
+        self.last_sprites.set(0);
+        self.last_upload_bytes.set(0);
+    }
+
+    pub(crate) fn last_upload(&self) -> (usize, u64) {
+        (self.last_sprites.get(), self.last_upload_bytes.get())
     }
 
     /// Grows the vertex buffer to hold `particles` sprites.
@@ -300,6 +314,7 @@ impl ParticlePrograms {
     ) -> Option<PreparedFrame> {
         let batches = drawn(batches);
         if batches.is_empty() {
+            self.clear_last_upload();
             return None;
         }
         let vp0 = multiply(views[0], projections[0]);
@@ -345,7 +360,11 @@ impl ParticlePrograms {
                 vertices: range,
             });
         }
-        self.grow(gl, vertex_bytes.len() as u64);
+        let bytes = vertex_bytes.len() as u64;
+        self.last_sprites
+            .set((bytes / (SPRITE_VERTICES.len() as u64 * VERTEX_BYTES)) as usize);
+        self.last_upload_bytes.set(bytes);
+        self.grow(gl, bytes);
         gl.write_buffer(&self.vertices.buffer, 0, &vertex_bytes);
         Some(PreparedFrame {
             draws,
@@ -365,7 +384,7 @@ impl ParticlePrograms {
         multiview: bool,
     ) {
         let grey = 127.0 / 255.0;
-        Renderer::begin_pass(gl, distortion, size, Some([grey; 4]), None);
+        Renderer::begin_pass_named(gl, "distortion", distortion, size, Some([grey; 4]), None);
         for d in sorted(frame, ParticleQueue::Distortion) {
             frame.draw(gl, self, d, multiview);
         }

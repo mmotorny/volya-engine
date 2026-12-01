@@ -121,7 +121,14 @@ impl RampPass {
         } else {
             [0.0, 0.0, 0.0, 1.0]
         };
-        Renderer::begin_pass(gl, &target.framebuffer, target.size(), Some(clear), None);
+        Renderer::begin_pass_named(
+            gl,
+            "ramp",
+            &target.framebuffer,
+            target.size(),
+            Some(clear),
+            None,
+        );
         crate::stats::pipeline();
         gl.use_program(if premultiplied {
             &self.premultiplied_program
@@ -179,6 +186,7 @@ impl RampPass {
         gl.write_buffer(&self.constants, 0, &bytes);
         crate::stats::pass();
         gl.bind_draw_external(framebuffer);
+        gl.begin_timed_pass("ramp");
         gl.viewport(vx, vy, vw, vh);
         gl.depth_range(0.0, 1.0);
         crate::stats::pipeline();

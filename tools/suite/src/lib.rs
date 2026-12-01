@@ -35,6 +35,7 @@ const SUITES: &[&str] = &[
     "audio",
     // Measurements (`tools/measure`), not test targets.
     "audio-load",
+    "campfire",
     "io-ring",
     "frame-cost",
     "render",
@@ -76,6 +77,7 @@ const KEPT_PROFILE: &[&str] = &[
     "game-memory",
     "fidelity",
     "audio-fidelity",
+    "campfire",
     "io-ring",
     "frame-cost",
 ];
@@ -115,6 +117,7 @@ const SLOW_SUITES: &[(&str, Duration)] = &[
     ("audio", Duration::from_secs(240)),
     // A level session of 12 minutes after the game suites' setup.
     ("audio-load", Duration::from_secs(2400)),
+    ("campfire", Duration::from_secs(1500)),
     ("io-ring", Duration::from_secs(600)),
     // A level loaded (its textures transcoded in the iOS Simulator), then
     // three rounds of about a minute.
@@ -559,6 +562,9 @@ pub fn chrome(
             "--headless=new",
             "--no-first-run",
             "--no-default-browser-check",
+            // Exposes EXT_disjoint_timer_query_webgl2 on ANGLE Metal so GPU
+            // frame and pass timer queries work in headless Chrome.
+            "--enable-webgl-developer-extensions",
             // The page's AudioContext runs without a gesture (synthesized
             // input is not one), so suites see it suspended and resumed.
             "--autoplay-policy=no-user-gesture-required",
@@ -965,5 +971,12 @@ mod tests {
             latest_ios_runtime(runtimes).as_deref(),
             Some("com.apple.CoreSimulator.SimRuntime.iOS-27-2")
         );
+    }
+
+    #[test]
+    fn campfire_suite_uses_kept_profile_and_whole_game_timeout() {
+        assert!(SUITES.contains(&"campfire"));
+        assert!(KEPT_PROFILE.contains(&"campfire"));
+        assert_eq!(report_timeout("campfire"), Duration::from_secs(1500));
     }
 }

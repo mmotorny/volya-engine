@@ -1966,7 +1966,14 @@ impl Renderer {
                 keep_depth,
             } => {
                 let [r, g, b] = frame.clear;
-                Self::begin_pass(&gl, framebuffer, size, Some([r, g, b, 1.0]), Some(1.0));
+                Self::begin_pass_named(
+                    &gl,
+                    "world",
+                    framebuffer,
+                    size,
+                    Some([r, g, b, 1.0]),
+                    Some(1.0),
+                );
                 ([0, 0, size.0 as i32, size.1 as i32], !keep_depth)
             }
             WorldTarget::External {
@@ -2239,7 +2246,7 @@ impl Renderer {
         let programs = &*programs;
         let projector = &programs.projector;
         let size = (PROJECTOR_SIZE, PROJECTOR_SIZE);
-        Renderer::begin_pass(&gl, &projector.framebuffer, size, None, Some(1.0));
+        Renderer::begin_pass_named(&gl, "shadow", &projector.framebuffer, size, None, Some(1.0));
         gl.bind_texture(units::RECORDS, &inner.draw_texels, &programs.nearest);
         gl.bind_texture(units::BONES, &inner.bones.borrow().0, &programs.nearest);
         let cell_cam = frame.camera_view();

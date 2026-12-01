@@ -16,18 +16,20 @@ use volya_engine_common::{Result, cmd, output, root, step};
 use volya_engine_site::copy_dir;
 
 /// The measurements, each a page in `tests/browser/`.
-const MEASUREMENTS: &[&str] = &["audio-load", "io-ring", "frame-cost"];
+const MEASUREMENTS: &[&str] = &["audio-load", "campfire", "io-ring", "frame-cost"];
 const TARGETS: &[&str] = &["chrome", "iphone"];
 
 const USAGE: &str = "\
 Usage: bazel run //tools/measure -- MEASUREMENT --target TARGET [--rev REV]
 
 A measurement on demand (its figures a report, never a pass or fail):
-audio-load (12 minutes of a level's sounds), io-ring (page-thread OPFS
-ring read counts, spin time and load time on l01_escape) or frame-cost
-(a level's frame intervals and CPU times, the page's long tasks, keydown
-to the view turned) on chrome or iphone, on the test site, or with REV on
-the test site built at that git revision (in target/measure/).";
+audio-load (12 minutes of a level's sounds), campfire (GPU and CPU frame
+cost around l01_escape's Rookie Village campfire, flat and VR stereo),
+io-ring (page-thread OPFS ring read counts, spin time and load time on
+l01_escape) or frame-cost (a level's frame intervals and CPU times, the
+page's long tasks, keydown to the view turned) on chrome or iphone, on the
+test site, or with REV on the test site built at that git revision (in
+target/measure/).";
 
 fn main() -> ExitCode {
     volya_engine_suite::main(USAGE, |args| Some(run(args)))
@@ -158,6 +160,14 @@ mod tests {
         assert_eq!(
             parse(&["--target", "iphone", "audio-load"]),
             Ok(args("audio-load", "iphone", None))
+        );
+        assert_eq!(
+            parse(&["campfire", "--target", "chrome"]),
+            Ok(args("campfire", "chrome", None))
+        );
+        assert_eq!(
+            parse(&["--target", "iphone", "campfire"]),
+            Ok(args("campfire", "iphone", None))
         );
         assert_eq!(
             parse(&["io-ring", "--target", "chrome"]),

@@ -20,7 +20,7 @@
 #![allow(dead_code)]
 
 use std::cell::{Cell, RefCell};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::rc::{Rc, Weak};
 
 use web_sys::WebGl2RenderingContext as C;
@@ -136,6 +136,85 @@ struct MultiviewExt {
     multiview_fn: js_sys::Function,
 }
 
+struct TimerExt {
+    _ext: js_sys::wasm_bindgen::JsValue,
+    time_elapsed_ext: u32,
+    gpu_disjoint_ext: u32,
+    create_query: js_sys::Function,
+    delete_query: js_sys::Function,
+    begin_query: js_sys::Function,
+    end_query: js_sys::Function,
+    get_query_parameter: js_sys::Function,
+}
+
+struct TimedFrame {
+    passes: Vec<(&'static str, js_sys::wasm_bindgen::JsValue)>,
+}
+
+#[derive(Default)]
+struct TimerState {
+    enabled: bool,
+    active: bool,
+    current_passes: Vec<(&'static str, js_sys::wasm_bindgen::JsValue)>,
+    pending_frames: VecDeque<TimedFrame>,
+    free_queries: Vec<js_sys::wasm_bindgen::JsValue>,
+    ready_frame_ms: Vec<f64>,
+    ready_pass_ms: Vec<(&'static str, f64)>,
+}
+
+fn probe_timer_query(gl: &C) -> Option<TimerExt> {
+    use js_sys::wasm_bindgen::{JsCast, JsValue};
+    let ext: JsValue = gl
+        .get_extension("EXT_disjoint_timer_query_webgl2")
+        .ok()
+        .flatten()?
+        .into();
+    let get_const = |name: &str| -> Option<u32> {
+        js_sys::Reflect::get(&ext, &name.into())
+            .ok()
+            .and_then(|v| v.as_f64())
+            .map(|v| v as u32)
+    };
+    let query_counter_bits_ext = get_const("QUERY_COUNTER_BITS_EXT")?;
+    let time_elapsed_ext = get_const("TIME_ELAPSED_EXT")?;
+    let gpu_disjoint_ext = get_const("GPU_DISJOINT_EXT")?;
+    let gl_val: &JsValue = gl.as_ref();
+    let get_fn = |name: &str| -> Option<js_sys::Function> {
+        js_sys::Reflect::get(gl_val, &name.into())
+            .ok()
+            .and_then(|v| v.dyn_into::<js_sys::Function>().ok())
+    };
+    let create_query = get_fn("createQuery")?;
+    let delete_query = get_fn("deleteQuery")?;
+    let begin_query = get_fn("beginQuery")?;
+    let end_query = get_fn("endQuery")?;
+    let get_query = get_fn("getQuery")?;
+    let get_query_parameter = get_fn("getQueryParameter")?;
+    let _ = gl.get_error();
+    let bits = get_query
+        .call2(
+            gl_val,
+            &time_elapsed_ext.into(),
+            &query_counter_bits_ext.into(),
+        )
+        .ok()
+        .and_then(|v| v.as_f64())
+        .unwrap_or(0.0);
+    if gl.get_error() != C::NO_ERROR || bits <= 0.0 {
+        return None;
+    }
+    Some(TimerExt {
+        _ext: ext,
+        time_elapsed_ext,
+        gpu_disjoint_ext,
+        create_query,
+        delete_query,
+        begin_query,
+        end_query,
+        get_query_parameter,
+    })
+}
+
 fn probe_multiview(gl: &C) -> (Option<MultiviewMode>, Option<MultiviewExt>) {
     use js_sys::wasm_bindgen::{JsCast, JsValue};
     // MAX_VIEWS_OVR (`OVR_multiview2` / `OCULUS_multiview`).
@@ -245,6 +324,8 @@ pub struct Gl {
     counts: Cell<Counts>,
     extensions: Extensions,
     multiview_ext: Option<MultiviewExt>,
+    timer_ext: Option<TimerExt>,
+    timer: RefCell<TimerState>,
     max_texture_size: u32,
     max_anisotropy: f32,
     /// Samplers by description, made once each.
@@ -257,6 +338,7 @@ impl Gl {
     pub fn new(gl: C) -> Self {
         let has = |name: &str| gl.get_extension(name).ok().flatten().is_some();
         let (multiview, multiview_ext) = probe_multiview(&gl);
+        let timer_ext = probe_timer_query(&gl);
         let extensions = Extensions {
             bc: has("WEBGL_compressed_texture_s3tc"),
             etc2: has("WEBGL_compressed_texture_etc"),
@@ -289,6 +371,8 @@ impl Gl {
             counts: Cell::default(),
             extensions,
             multiview_ext,
+            timer_ext,
+            timer: RefCell::default(),
             max_texture_size,
             max_anisotropy,
             samplers: RefCell::default(),
@@ -396,6 +480,199 @@ impl Gl {
         &self.gl
     }
 
+    /// Resizes the backing canvas (`HtmlCanvasElement` or `OffscreenCanvas`)
+    /// to `(width, height)`, returning its previous `(width, height)` if
+    /// backed by a canvas.
+    pub fn set_canvas_size(&self, width: u32, height: u32) -> Option<(u32, u32)> {
+        let canvas = self.gl.canvas()?;
+        let cv: &js_sys::wasm_bindgen::JsValue = canvas.as_ref();
+        let old_w = js_sys::Reflect::get(cv, &"width".into())
+            .ok()
+            .and_then(|v| v.as_f64())? as u32;
+        let old_h = js_sys::Reflect::get(cv, &"height".into())
+            .ok()
+            .and_then(|v| v.as_f64())? as u32;
+        if old_w != width {
+            let _ = js_sys::Reflect::set(cv, &"width".into(), &width.into());
+        }
+        if old_h != height {
+            let _ = js_sys::Reflect::set(cv, &"height".into(), &height.into());
+        }
+        Some((old_w, old_h))
+    }
+
+    /// Whether hardware GPU pass timing (`EXT_disjoint_timer_query_webgl2`
+    /// `TIME_ELAPSED_EXT`) is available on this context.
+    pub fn can_time_gpu(&self) -> bool {
+        self.timer_ext.is_some()
+    }
+
+    /// Whether GPU pass timing is enabled on this context.
+    pub fn is_gpu_timing(&self) -> bool {
+        self.timer.borrow().enabled
+    }
+
+    /// Enables or disables GPU pass timing; turning it off discards any
+    /// in-flight or unread timer queries.
+    pub fn set_gpu_timing(&self, on: bool) {
+        let Some(ext) = &self.timer_ext else {
+            return;
+        };
+        let gl_val: &js_sys::wasm_bindgen::JsValue = self.gl.as_ref();
+        self.end_active_pass_query();
+        let mut t = self.timer.borrow_mut();
+        if on {
+            t.enabled = true;
+            // Clear any prior disjoint flag before recording new queries.
+            let _ = self.gl.get_parameter(ext.gpu_disjoint_ext);
+            return;
+        }
+        t.enabled = false;
+        for (_, q) in t.current_passes.drain(..) {
+            let _ = ext.delete_query.call1(gl_val, &q);
+        }
+        for f in t.pending_frames.drain(..) {
+            for (_, q) in f.passes {
+                let _ = ext.delete_query.call1(gl_val, &q);
+            }
+        }
+        for q in t.free_queries.drain(..) {
+            let _ = ext.delete_query.call1(gl_val, &q);
+        }
+        t.ready_frame_ms.clear();
+        t.ready_pass_ms.clear();
+    }
+
+    /// Ends any currently active `TIME_ELAPSED_EXT` pass query.
+    pub fn end_active_pass_query(&self) {
+        let Some(ext) = &self.timer_ext else {
+            return;
+        };
+        let mut t = self.timer.borrow_mut();
+        if t.active {
+            t.active = false;
+            let gl_val: &js_sys::wasm_bindgen::JsValue = self.gl.as_ref();
+            let _ = ext.end_query.call1(gl_val, &ext.time_elapsed_ext.into());
+        }
+    }
+
+    /// Begins timing render pass `name` when GPU timing is enabled, ending any
+    /// previous pass query first.
+    pub fn begin_timed_pass(&self, name: &'static str) {
+        let Some(ext) = &self.timer_ext else {
+            return;
+        };
+        if !self.timer.borrow().enabled {
+            return;
+        }
+        self.end_active_pass_query();
+        let gl_val: &js_sys::wasm_bindgen::JsValue = self.gl.as_ref();
+        let mut t = self.timer.borrow_mut();
+        let query = t.free_queries.pop().or_else(|| {
+            ext.create_query
+                .call0(gl_val)
+                .ok()
+                .filter(|q| !q.is_null() && !q.is_undefined())
+        });
+        if let Some(q) = query {
+            if ext
+                .begin_query
+                .call2(gl_val, &ext.time_elapsed_ext.into(), &q)
+                .is_ok()
+            {
+                t.active = true;
+                t.current_passes.push((name, q));
+            } else {
+                let _ = ext.delete_query.call1(gl_val, &q);
+            }
+        }
+    }
+
+    /// Ends the current frame's active pass query and queues its passes for
+    /// readback once `QUERY_RESULT_AVAILABLE` signals.
+    pub fn end_timed_frame(&self) {
+        if self.timer_ext.is_none() {
+            return;
+        }
+        self.end_active_pass_query();
+        let mut t = self.timer.borrow_mut();
+        if !t.current_passes.is_empty() {
+            let passes = std::mem::take(&mut t.current_passes);
+            t.pending_frames.push_back(TimedFrame { passes });
+        }
+    }
+
+    fn harvest_timed_frames(&self) {
+        let Some(ext) = &self.timer_ext else {
+            return;
+        };
+        let mut t = self.timer.borrow_mut();
+        if t.pending_frames.is_empty() {
+            return;
+        }
+        let gl_val: &js_sys::wasm_bindgen::JsValue = self.gl.as_ref();
+        let disjoint = self
+            .gl
+            .get_parameter(ext.gpu_disjoint_ext)
+            .ok()
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        if disjoint || self.gl.is_context_lost() {
+            while let Some(frame) = t.pending_frames.pop_front() {
+                for (_, q) in frame.passes {
+                    t.free_queries.push(q);
+                }
+            }
+            return;
+        }
+        while let Some(front) = t.pending_frames.front() {
+            let all_ready = front.passes.iter().all(|(_, q)| {
+                ext.get_query_parameter
+                    .call2(gl_val, q, &C::QUERY_RESULT_AVAILABLE.into())
+                    .ok()
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false)
+            });
+            if !all_ready {
+                break;
+            }
+            let frame = t.pending_frames.pop_front().expect("checked front");
+            let mut total_ms = 0.0;
+            let mut pass_list = Vec::with_capacity(frame.passes.len());
+            for (name, q) in frame.passes {
+                let ns = ext
+                    .get_query_parameter
+                    .call2(gl_val, &q, &C::QUERY_RESULT.into())
+                    .ok()
+                    .and_then(|v| v.as_f64())
+                    .unwrap_or(0.0);
+                t.free_queries.push(q);
+                if ns > 0.0 {
+                    let ms = ns / 1_000_000.0;
+                    pass_list.push((name, ms));
+                    total_ms += ms;
+                }
+            }
+            if total_ms > 0.0 {
+                t.ready_frame_ms.push(total_ms);
+                t.ready_pass_ms.extend(pass_list);
+            }
+        }
+    }
+
+    /// Completed frames' GPU times (milliseconds) since the last call.
+    pub fn take_gpu_times(&self) -> Vec<f64> {
+        self.harvest_timed_frames();
+        std::mem::take(&mut self.timer.borrow_mut().ready_frame_ms)
+    }
+
+    /// Completed passes' GPU times (milliseconds, by pass name) since the last
+    /// call.
+    pub fn take_gpu_pass_times(&self) -> Vec<(&'static str, f64)> {
+        self.harvest_timed_frames();
+        std::mem::take(&mut self.timer.borrow_mut().ready_pass_ms)
+    }
+
     fn count(&self, call: Call) {
         let mut c = self.counts.get();
         c.0[call as usize] += 1;
@@ -409,6 +686,7 @@ impl Gl {
 
     /// Forgets the cached state, after code outside the layer changed it.
     pub fn reset_state(&self) {
+        self.end_active_pass_query();
         *self.state.borrow_mut() = State::fresh();
     }
 
@@ -759,6 +1037,7 @@ impl Gl {
         if texture.0.levels <= 1 {
             return;
         }
+        self.end_active_pass_query();
         self.bind_upload(texture);
         self.count(Call::Other);
         self.gl.generate_mipmap(texture.0.target);
@@ -1216,6 +1495,7 @@ impl Gl {
     /// Draws into `framebuffer`, the canvas's default framebuffer with
     /// `None`.
     pub fn bind_draw_framebuffer(&self, framebuffer: Option<&Framebuffer>) {
+        self.end_active_pass_query();
         let id = framebuffer.map_or(0, |f| f.0.id);
         let mut s = self.state.borrow_mut();
         if s.draw_framebuffer != id {
@@ -1228,6 +1508,7 @@ impl Gl {
 
     /// Draws into a framebuffer made outside the layer (an XR layer's).
     pub fn bind_draw_external(&self, framebuffer: &WebGlFramebuffer) {
+        self.end_active_pass_query();
         self.state.borrow_mut().draw_framebuffer = u32::MAX;
         self.count(Call::Framebuffer);
         self.gl
@@ -1485,6 +1766,7 @@ impl Gl {
     /// Reads `width` × `height` RGBA pixels of `source`'s colour from its
     /// first row (the picture's top, in the layer's coordinate space).
     pub fn read_pixels(&self, source: &Framebuffer, width: u32, height: u32) -> Vec<u8> {
+        self.end_active_pass_query();
         self.bind_read_framebuffer(source);
         let mut out = vec![0; width as usize * height as usize * 4];
         self.count(Call::Other);
@@ -1510,12 +1792,23 @@ impl Gl {
 
     /// A fence after everything issued so far.
     pub fn fence(&self) -> Fence {
+        self.end_active_pass_query();
         self.count(Call::Other);
         let raw = self.gl.fence_sync(C::SYNC_GPU_COMMANDS_COMPLETE, 0);
         self.flush();
         Fence {
             gl: self.gl.clone(),
             raw,
+        }
+    }
+
+    /// Flushes and resolves once the GPU has completed all commands issued so
+    /// far (`fenceSync` without `readPixels`).
+    pub fn sync_gpu(&self) -> impl std::future::Future<Output = ()> + use<> {
+        GpuSync {
+            fence: self.fence(),
+            waiting: Rc::new(Cell::new(false)),
+            waker: Rc::new(RefCell::new(None)),
         }
     }
 }
@@ -1952,6 +2245,11 @@ impl Texture {
     pub fn bytes(&self) -> u64 {
         texture_bytes(&self.0)
     }
+
+    /// Underlying WebGL texture handle (for external multiview swapchains).
+    pub fn raw(&self) -> &WebGlTexture {
+        &self.0.raw
+    }
 }
 
 impl std::fmt::Debug for Texture {
@@ -2243,10 +2541,12 @@ impl Fence {
     /// specification).
     pub fn done(&self) -> bool {
         self.raw.as_ref().is_none_or(|raw| {
-            self.gl
-                .get_sync_parameter(raw, C::SYNC_STATUS)
-                .as_f64()
-                .is_some_and(|s| s as u32 == C::SIGNALED)
+            self.gl.is_context_lost()
+                || self
+                    .gl
+                    .get_sync_parameter(raw, C::SYNC_STATUS)
+                    .as_f64()
+                    .is_some_and(|s| s as u32 == C::SIGNALED)
         })
     }
 }
@@ -2254,6 +2554,46 @@ impl Fence {
 impl Drop for Fence {
     fn drop(&mut self) {
         self.gl.delete_sync(self.raw.as_ref());
+    }
+}
+
+struct GpuSync {
+    fence: Fence,
+    waiting: Rc<Cell<bool>>,
+    waker: Rc<RefCell<Option<std::task::Waker>>>,
+}
+
+impl std::future::Future for GpuSync {
+    type Output = ();
+
+    fn poll(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<()> {
+        use js_sys::wasm_bindgen::JsCast;
+        if self.fence.done() {
+            return std::task::Poll::Ready(());
+        }
+        *self.waker.borrow_mut() = Some(cx.waker().clone());
+        if !self.waiting.replace(true) {
+            let waiting = self.waiting.clone();
+            let waker = self.waker.clone();
+            let cb = js_sys::wasm_bindgen::closure::Closure::once_into_js(move || {
+                waiting.set(false);
+                if let Some(w) = waker.borrow_mut().take() {
+                    w.wake();
+                }
+            });
+            if let Ok(set_timeout) = js_sys::Reflect::get(&js_sys::global(), &"setTimeout".into())
+                && let Ok(func) = set_timeout.dyn_into::<js_sys::Function>()
+            {
+                let _ = func.call2(&js_sys::wasm_bindgen::JsValue::UNDEFINED, &cb, &0.into());
+            } else {
+                self.waiting.set(false);
+                return std::task::Poll::Ready(());
+            }
+        }
+        std::task::Poll::Pending
     }
 }
 
