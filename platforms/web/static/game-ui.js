@@ -597,7 +597,7 @@ function logsPanel() {
     "div",
     { className: "panel" },
     element("p", { className: "label", textContent: "Logs" }),
-    element("label", { className: "switch" }, toggleInput, element("span", {}, element("strong", { textContent: "Send logs automatically" }))),
+    element("label", { className: "switch" }, toggleInput, element("span", {}, element("strong", { textContent: "Send anonymous logs" }))),
     element("p", { className: "note", textContent: "Sends each session's game and performance logs when a game ends." }),
     statusLine,
   );
@@ -655,16 +655,17 @@ function confirmation(question, detail, actionLabel) {
 /**
  * Danger zone: Delete saves and settings (#535, #1300): the engine's
  * `savedgames/` and `user.ltx` (plus any leftover raw or queued logs, #646,
- * #669, #1298; the performance log starts anew), after a confirmation; the game
- * then starts from the installer's defaults. Settings shows only while no game
- * runs. `deleted` runs after.
+ * #669, #1298; the performance log starts anew), after a confirmation; the
+ * game then starts from the installer's defaults. The note names the stored
+ * logs too (#1362). Settings shows only while no game runs. `deleted` runs
+ * after.
  */
 function userDataSection(deleted) {
   const title = "Delete saves and settings";
   const button = element("button", { className: "danger filled", textContent: title });
   const note = element("p", {
     className: "note",
-    textContent: "Deletes the game's saves and settings from this app's storage. The game then starts with its default settings.",
+    textContent: "Deletes the game's saves, settings and stored logs from this app's storage. The game then starts with its default settings.",
   });
   const section = element("div", { className: "danger-item" }, element("p", { className: "value", textContent: title }), note, button);
   button.addEventListener("click", async () => {

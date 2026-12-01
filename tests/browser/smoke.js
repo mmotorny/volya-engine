@@ -19,10 +19,10 @@ async function until(ok, what, ms = 5000) {
   }
 }
 
-/** The "Send logs automatically" checkbox in Settings' Logs panel. */
+/** The "Send anonymous logs" checkbox in Settings' Logs panel. */
 const sendLogsToggle = (panel) => {
   const row = [...panel.querySelectorAll(".switch")].find(
-    (s) => s.querySelector("strong")?.textContent === "Send logs automatically",
+    (s) => s.querySelector("strong")?.textContent === "Send anonymous logs",
   );
   return row?.querySelector('input[type="checkbox"]') ?? null;
 };
@@ -734,7 +734,7 @@ export const tests = {
     assert(remove?.closest(".danger-zone"), "no Delete saves and settings in the danger zone");
     assertEqual(
       remove.closest(".danger-item").querySelector(".note").textContent,
-      "Deletes the game's saves and settings from this app's storage. The game then starts with its default settings.",
+      "Deletes the game's saves, settings and stored logs from this app's storage. The game then starts with its default settings.",
       "the note",
     );
     // Asked first; Escape (the keyboard) cancels.
@@ -979,11 +979,11 @@ export const tests = {
     assert(!root.hasAttribute("data-zoomed"), "marked zoomed at scale 1");
   },
 
-  "diagnostic log: on from the start, Settings offers Send logs automatically (off by default); off (tests), nothing runs for it per frame": async () => {
+  "diagnostic log: on from the start, Settings offers Send anonymous logs (off by default); off (tests), nothing runs for it per frame": async () => {
     assert(volya.diagnostics.enabled() && (await volya.call("diagnostic_log_status")).on, "off at the start");
     assertEqual(localStorage.getItem("volya-engine.diagnostic-log"), null, "the old setting is kept");
     localStorage.removeItem("volya-engine.send-logs");
-    assertEqual(volya.logUpload.sendLogsEnabled(), false, "Send logs automatically should default to off");
+    assertEqual(volya.logUpload.sendLogsEnabled(), false, "Send anonymous logs should default to off");
     const panel = await openSettingsLogs();
     assert(!panel.hidden, "the Logs panel is hidden");
     const controls = [...panel.querySelectorAll("button, input")].filter((c) => !c.hidden);
@@ -1182,8 +1182,8 @@ export const tests = {
       let s = await session();
       assert(s.version, "no Volya Engine version");
       assertEqual(
-        [s.game, s.game_version, s.game_language, s.installer_exe, s.installer_bin, s.installer_name, s.installer_version].join("|"),
-        "imported|ver. 1.0006|ru-RU|setup_test.exe|setup_test-1.bin|Test Game|2.0 test",
+        [s.game, s.game_version, s.game_language, "installer_exe" in s, "installer_bin" in s, s.installer_name, s.installer_version].join("|"),
+        "imported|ver. 1.0006|ru-RU|false|false|Test Game|2.0 test",
         "imported game",
       );
       await write({ language: "", complete: false, files: [], installer });
@@ -1192,7 +1192,7 @@ export const tests = {
       // Recorded before the installer was.
       await write({ language: "en-US", complete: true, files: [] });
       s = await session();
-      assertEqual([s.game, s.game_version, "installer_exe" in s].join("|"), "imported|ver. 1.0006|false", "older record");
+      assertEqual([s.game, s.game_version, "installer_name" in s].join("|"), "imported|ver. 1.0006|false", "older record");
       await dir.removeEntry("import.json");
       s = await session();
       assertEqual([s.game, "game_version" in s].join("|"), "not imported|false", "no game");
@@ -1410,7 +1410,7 @@ export const tests = {
       const panel = await openSettingsLogs();
       const toggle = sendLogsToggle(panel);
       if (!toggle.checked) toggle.click();
-      assert(volya.logUpload.sendLogsEnabled(), "Send logs automatically enabled");
+      assert(volya.logUpload.sendLogsEnabled(), "Send anonymous logs enabled");
 
       // 1. Online <= 63 KiB upload: posts immediately with keepalive: true without creating OPFS pending-logs/.
       const directStatus = await volya.call("debug_begin_game_session");
@@ -1754,7 +1754,7 @@ export const tests = {
 
       const panel = await openSettingsLogs();
       assertEqual(pill(), null, "no header log-status-pill in Settings");
-      assert(statusLine() && statusLine().hidden, "Settings status line hidden when Send logs automatically is off");
+      assert(statusLine() && statusLine().hidden, "Settings status line hidden when Send anonymous logs is off");
       const toggle = sendLogsToggle(panel);
       if (!toggle.checked) toggle.click();
       assert(!statusLine().hidden && statusLine().dataset.state === "idle", "Settings status line visible immediately when turned on");

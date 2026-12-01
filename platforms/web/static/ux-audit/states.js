@@ -101,14 +101,14 @@ export const SECTIONS = [
       // Automatic log uploads (#1298, #1307): off by default in the states above.
       {
         id: "settings-logs-empty",
-        name: "Send logs automatically on: before first upload",
+        name: "Send anonymous logs on: before first upload",
         game: imported,
         screen: "settings",
         sendLogs: true,
       },
       {
         id: "settings-logs-idle-sent",
-        name: "Send logs automatically on: idle after upload",
+        name: "Send anonymous logs on: idle after upload",
         game: imported,
         screen: "settings",
         sendLogs: true,
@@ -135,7 +135,7 @@ export const SECTIONS = [
         screen: "settings",
         logUpload: { state: "waiting", count: 2 },
       },
-      // Danger zone: the game's saves and settings (#535, #1300).
+      // Danger zone: the game's saves and settings (#535, #1300); its note names the stored logs too (#1362).
       {
         id: "settings-delete-user-data",
         name: "Delete saves and settings pressed: confirming",

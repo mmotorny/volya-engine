@@ -4,7 +4,7 @@
 // Opt-in automatic per-session E2EE log uploads and live upload status (#1298,
 // #1300, #1302, #1303, #1307, #1311, #1315, #1317; docs/architecture/diagnostics.md).
 //
-// When "Send logs automatically" is enabled (`localStorage` key
+// When "Send anonymous logs" is enabled (`localStorage` key
 // `volya-engine.send-logs` === `"1"`), each finished or crash-recovered
 // gameplay session's `<= 62 KiB` (`MAX_KEEPALIVE_BUNDLE_BYTES`) structural
 // columnar Protobuf + DEFLATE-9 `log_bundle` (`chunks[0]` + rolling tail chunks

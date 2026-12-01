@@ -307,8 +307,9 @@ pub fn play_music(track: &str) -> Result<[u32; 2], JsValue> {
 /// (docs/architecture/diagnostics.md): `game` (`imported`, `partly
 /// imported`, `not imported`, or `unreadable` with `game_problem`) and, from
 /// the import's record, `game_version` (the title menu's caption),
-/// `game_language` and, where recorded, the installer's `installer_exe`,
-/// `installer_bin`, `installer_name` and `installer_version`.
+/// `game_language` and, where recorded, the installer's `installer_name` and
+/// `installer_version`. Not the picked files' names: the player may have
+/// renamed them, so they can carry personal text (#1362).
 pub async fn identity() -> serde_json::Map<String, serde_json::Value> {
     let mounted = GAME.with(|g| {
         let g = g.borrow();
@@ -349,8 +350,6 @@ pub async fn identity() -> serde_json::Map<String, serde_json::Value> {
             );
             text("game_language", &m.language);
             if let Some(i) = &m.installer {
-                text("installer_exe", &i.exe);
-                text("installer_bin", &i.bin);
                 if let Some(name) = &i.app_name {
                     text("installer_name", name);
                 }
