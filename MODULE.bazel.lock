@@ -521,7 +521,7 @@
           "REPO_MAPPING:rules_rust+,bazel_tools bazel_tools",
           "REPO_MAPPING:rules_rust+,rules_cc rules_cc+",
           "REPO_MAPPING:rules_rust+,rules_rust rules_rust+",
-          "FILE:@@//Cargo.lock 29014a13560aed2e73861661b7306274258733ff4dc8a7f7b1b9611fcb9386b8",
+          "FILE:@@//Cargo.lock 2bebcf1600fb37e658be245aaa50102d40904fad86048483e93ce23d11cb2431",
           "FILE:@@//Cargo.toml 9a78c1d343d5510154bbeb96036b505c773f803cce9b6314d721bd5b0ce08d6a",
           "FILE:@@//crates/volya-engine/Cargo.toml 7efa7fd81f5fb9f066a37158f82c9036f054047e32d9658ac4f17ed901ad264a",
           "FILE:@@//crates/volya-engine-core/Cargo.toml 1106ebe315bd6a4978a56d348a053f6a4b69289eb05bed3edec0acccb8fbcbf0",
@@ -541,7 +541,7 @@
           "FILE:@@//tools/gog-extract/Cargo.toml c5d0d5d879ce4793fcda6cac704d28bc29ff457d8ca99b3e2092034688bdd29e",
           "FILE:@@//tools/log-worker/Cargo.toml 08beda90acb58791bbfbd24168e8d37c4b1793910cb412550480f028dfe2ade7",
           "FILE:@@//tools/logs/Cargo.toml f4142509e1897e5838dee6dfc1a2d000386e005f3a44fa324f90291ef6b8faca",
-          "FILE:@@//tools/measure/Cargo.toml 7b5ff2d52965f00217e99d94abd106d1057755002fbb040b5348d7b1aa24e7c7",
+          "FILE:@@//tools/measure/Cargo.toml b62c87c2b53cd4757d5003957cfbd805f6e9a8f0d515a0d8dc6307c09ddc166a",
           "FILE:@@//tools/parity/Cargo.toml beb734f821bd26d80a07d0b1f90d966d3089544db68c87be2082462c12d72850",
           "FILE:@@//tools/premerge/Cargo.toml b5da706758dc5f2571d218b8672ba761cfcf71238d920503bd4b0f95f8a0531f",
           "FILE:@@//tools/sim/Cargo.toml 8f55dc16dc53d4e21cb62a75b2dfdb825193dce2cff9daf30f987bbbceaec2ef",
@@ -5257,7 +5257,7 @@
     },
     "@@rules_rust+//crate_universe/private:internal_extensions.bzl%cu_nr": {
       "general": {
-        "bzlTransitiveDigest": "JK0oYigBIOdTphiMy335HN4cO6OIDeKLyLurWL7/QkI=",
+        "bzlTransitiveDigest": "qjmeX5xZscwGR95CqNG3wm4lfRH1McY6jm2jIbqwA2E=",
         "usagesDigest": "/bGmDj4Nr856OGWTjcSOPnxG0gSTFtYse380wG1a98A=",
         "recordedInputs": [
           "REPO_MAPPING:bazel_features+,bazel_features_globals bazel_features++version_extension+bazel_features_globals",

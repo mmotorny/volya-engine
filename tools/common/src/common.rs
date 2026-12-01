@@ -86,3 +86,35 @@ pub fn output(command: &mut Command) -> Result<String> {
     }
     Ok(String::from_utf8_lossy(&out.stdout).into_owned())
 }
+
+/// `rev` (a full commit name) checked out, detached, at `src`: a worktree
+/// of this repository made there on first use, its own Bazel workspace
+/// sharing the caches.
+pub fn checkout(src: &Path, rev: &str) -> Result {
+    let src_arg = src.to_string_lossy();
+    if src.exists() {
+        run(&mut cmd(
+            "git",
+            &[
+                "-C", &src_arg, "checkout", "--quiet", "--force", "--detach", rev,
+            ],
+        ))
+    } else {
+        run(&mut cmd(
+            "git",
+            &["worktree", "add", "--force", "--detach", &src_arg, rev],
+        ))
+    }
+}
+
+/// Builds `target` in the workspace `workspace` (with the shared caches,
+/// mostly hits); the path of its one output. Another revision's build, so
+/// not a data dependency of the task.
+pub fn build_output(workspace: &Path, target: &str) -> Result<PathBuf> {
+    run(cmd("bazel", &["build", target]).current_dir(workspace))?;
+    let files = output(cmd("bazel", &["cquery", "--output=files", target]).current_dir(workspace))?;
+    let file = files.lines().last().ok_or(format!("{target}: no output"))?;
+    // Relative to the execroot, which the workspace's `bazel-out` link
+    // reaches.
+    Ok(workspace.join(file.trim()))
+}

@@ -11,7 +11,7 @@ pub mod machine;
 
 use std::process::ExitCode;
 
-pub use common::{Result, cmd, output, root, run, runfile, start, step};
+pub use common::{Result, build_output, checkout, cmd, output, root, run, runfile, start, step};
 
 /// A tool's `main`: under `bazel run`, paths given are the caller's
 /// (commands still run in the workspace, [`cmd`]). `task` gets the

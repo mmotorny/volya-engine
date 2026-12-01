@@ -36,6 +36,7 @@ const SUITES: &[&str] = &[
     // Measurements (`measure.rs`), not test targets.
     "audio-load",
     "io-ring",
+    "frame-cost",
     "render",
     "render-screens",
     "render-level",
@@ -74,6 +75,7 @@ const KEPT_PROFILE: &[&str] = &[
     "fidelity",
     "audio-fidelity",
     "io-ring",
+    "frame-cost",
 ];
 const REPORT_TIMEOUT: Duration = Duration::from_secs(60);
 /// Suites importing gigabytes from the installer get longer (the audio
@@ -98,6 +100,9 @@ const SLOW_SUITES: &[(&str, Duration)] = &[
     // A level session of 12 minutes after the game suites' setup.
     ("audio-load", Duration::from_secs(2400)),
     ("io-ring", Duration::from_secs(600)),
+    // A level loaded (its textures transcoded in the iOS Simulator), then
+    // three rounds of about a minute.
+    ("frame-cost", Duration::from_secs(1500)),
 ];
 
 fn report_timeout(suite: &str) -> Duration {

@@ -12,7 +12,7 @@
 //! (docs/architecture/rendering.md, The parity test).
 
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::ExitCode;
 use std::sync::Arc;
 use std::sync::mpsc;
@@ -58,20 +58,7 @@ fn run(args: &[&str]) -> Result {
     let first = dir.join("build-base");
     let second = dir.join("build-tree");
     step(&format!("Parity: the build at {rev}"));
-    let src_arg = src.to_string_lossy();
-    if src.exists() {
-        volya_engine_common::run(&mut cmd(
-            "git",
-            &[
-                "-C", &src_arg, "checkout", "--quiet", "--force", "--detach", rev,
-            ],
-        ))?;
-    } else {
-        volya_engine_common::run(&mut cmd(
-            "git",
-            &["worktree", "add", "--force", "--detach", &src_arg, rev],
-        ))?;
-    }
+    volya_engine_common::checkout(&src, rev)?;
     copy_site(&src, &first)?;
     step("Parity: the working tree's build");
     copy_site(&root(), &second)?;
@@ -140,21 +127,9 @@ fn run(args: &[&str]) -> Result {
 
 /// The test site built in the workspace `workspace`, copied to `to`.
 fn copy_site(workspace: &Path, to: &Path) -> Result {
-    let built = build_output(workspace, "//platforms/web:site_test")?;
+    let built = volya_engine_common::build_output(workspace, "//platforms/web:site_test")?;
     if to.exists() {
         fs::remove_dir_all(to).map_err(|e| format!("{}: {e}", to.display()))?;
     }
     copy_dir(&built, to).map_err(|e| format!("{}: {e}", built.display()))
-}
-
-/// Builds `target` in the workspace `workspace` (with the shared caches,
-/// mostly hits); the path of its one output. Another revision's build, so
-/// not a data dependency of this task.
-fn build_output(workspace: &Path, target: &str) -> Result<PathBuf> {
-    volya_engine_common::run(cmd("bazel", &["build", target]).current_dir(workspace))?;
-    let files = output(cmd("bazel", &["cquery", "--output=files", target]).current_dir(workspace))?;
-    let file = files.lines().last().ok_or(format!("{target}: no output"))?;
-    // Relative to the execroot, which the workspace's `bazel-out` link
-    // reaches.
-    Ok(workspace.join(file.trim()))
 }

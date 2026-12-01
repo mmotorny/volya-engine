@@ -24,6 +24,7 @@ rust_binary(
     },
     deps = [
         "//tools/common:volya-engine-common",
+        "//tools/site:volya-engine-site",
         "//tools/suite:volya-engine-suite",
     ],
 )
