@@ -1,9 +1,9 @@
 # SPDX-FileCopyrightText: 2026 Maksym Motorny
 # SPDX-License-Identifier: BSD-3-Clause
 
-load("//build:rust.bzl", "volya_binary", "volya_library")
 load("@bazel_lib//lib:run_binary.bzl", "run_binary")
 load("@rules_cc//cc:defs.bzl", "cc_test")
+load("@rules_rust//rust:defs.bzl", "rust_binary", "rust_library", "rust_test")
 
 package(default_visibility = ["//visibility:public"])
 
@@ -269,8 +269,12 @@ run_binary(
 )
 
 # The capture's builds, its plan and its release (src/lib.rs).
-volya_library(
+rust_library(
     name = "volya-engine-wincapture",
+    srcs = glob(
+        ["src/**/*.rs"],
+        exclude = ["src/bin/**"],
+    ),
     # The fidelity suites' views and walks.
     compile_data = [
         "//tests/fidelity:views.rs",
@@ -282,8 +286,13 @@ volya_library(
     ],
 )
 
+rust_test(
+    name = "volya-engine-wincapture-unit",
+    crate = ":volya-engine-wincapture",
+)
+
 # The actions' tool (the `run_binary` targets above).
-volya_binary(
+rust_binary(
     name = "action",
     srcs = ["src/bin/action.rs"],
     deps = [
@@ -293,7 +302,7 @@ volya_binary(
 )
 
 # `bazel run //tools/wincapture:print-plan` prints what `:plan` writes.
-volya_binary(
+rust_binary(
     name = "print-plan",
     srcs = ["src/bin/print-plan.rs"],
     deps = [
@@ -304,7 +313,7 @@ volya_binary(
 
 # The runner's release: its zip, built by `bazel run` before the tool
 # starts.
-volya_binary(
+rust_binary(
     name = "release",
     srcs = ["src/bin/release.rs"],
     data = [":runner"],

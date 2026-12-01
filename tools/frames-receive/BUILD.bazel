@@ -1,25 +1,32 @@
 # SPDX-FileCopyrightText: 2026 Maksym Motorny
 # SPDX-License-Identifier: BSD-3-Clause
 
-load("//build:rust.bzl", "LINTS", "volya_binary")
-load("@rules_rust//rust:defs.bzl", "rust_test")
+load("@crates//:defs.bzl", "aliases", "all_crate_deps")
+load("@rules_rust//rust:defs.bzl", "rust_binary", "rust_test")
 
 package(default_visibility = ["//visibility:public"])
 
 exports_files(["Cargo.toml"])
 
-volya_binary(
+rust_binary(
     name = "frames-receive",
     srcs = ["src/main.rs"],
-    deps = [
+    aliases = aliases(),
+    proc_macro_deps = all_crate_deps(proc_macro = True),
+    deps = all_crate_deps(normal = True) + [
         "//tools/common:volya-engine-common",
     ],
 )
 
 rust_test(
     name = "frames-receive-unit",
+    aliases = aliases(
+        normal_dev = True,
+        proc_macro_dev = True,
+    ),
     crate = ":frames-receive",
-    rustc_flags = LINTS,
+    proc_macro_deps = all_crate_deps(proc_macro_dev = True),
+    deps = all_crate_deps(normal_dev = True),
 )
 
 # This package's files, for the checks that read the tree (//:all_files).

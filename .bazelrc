@@ -19,6 +19,10 @@ build --local_resources=memory=HOST_RAM*.5
 # One browser suite at a time per invocation (tests tagged resources:browser:1).
 build --local_resources=browser=1
 
+# The workspace's [workspace.lints.rust] (Cargo.toml) on our crates (`//`),
+# never external ones (`@crates//*`), in rustc and clippy.
+build --@rules_rust//rust/settings:per_crate_rustc_flag=//@-Dunsafe_code
+
 # Test tiers (docs/architecture/build.md, Test tiers): `bazel test //...`
 # runs the fast tier, every test not `manual`, building only what its tests
 # need.

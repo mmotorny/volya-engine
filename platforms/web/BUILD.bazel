@@ -2,7 +2,6 @@
 # SPDX-License-Identifier: BSD-3-Clause
 
 load("//build:notices.bzl", "third_party_notices")
-load("//build:rust.bzl", "LINTS")
 load("//build:web.bzl", "web_site")
 load("@bazel_lib//lib:run_binary.bzl", "run_binary")
 load("@crates//:defs.bzl", "aliases", "all_crate_deps")
@@ -22,9 +21,7 @@ rust_shared_library(
         "//build:with_test_ops": ["test-ops"],
         "//conditions:default": [],
     }),
-    crate_name = "volya_engine_web",
     proc_macro_deps = all_crate_deps(proc_macro = True),
-    rustc_flags = LINTS,
     deps = all_crate_deps(normal = True) + [
         "//crates/volya-engine",
         "//crates/volya-engine-formats",

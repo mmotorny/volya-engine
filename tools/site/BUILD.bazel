@@ -1,18 +1,41 @@
 # SPDX-FileCopyrightText: 2026 Maksym Motorny
 # SPDX-License-Identifier: BSD-3-Clause
 
-load("//build:rust.bzl", "volya_binary", "volya_library")
+load("@crates//:defs.bzl", "aliases", "all_crate_deps")
+load("@rules_rust//rust:defs.bzl", "rust_binary", "rust_library", "rust_test")
 
 package(default_visibility = ["//visibility:public"])
 
 exports_files(["Cargo.toml"])
 
-volya_library(name = "volya-engine-site")
+rust_library(
+    name = "volya-engine-site",
+    srcs = glob(
+        ["src/**/*.rs"],
+        exclude = ["src/main.rs"],
+    ),
+    aliases = aliases(),
+    proc_macro_deps = all_crate_deps(proc_macro = True),
+    deps = all_crate_deps(normal = True),
+)
 
-volya_binary(
+rust_test(
+    name = "volya-engine-site-unit",
+    aliases = aliases(
+        normal_dev = True,
+        proc_macro_dev = True,
+    ),
+    crate = ":volya-engine-site",
+    proc_macro_deps = all_crate_deps(proc_macro_dev = True),
+    deps = all_crate_deps(normal_dev = True),
+)
+
+rust_binary(
     name = "site",
     srcs = ["src/main.rs"],
-    deps = [":volya-engine-site"],
+    aliases = aliases(),
+    proc_macro_deps = all_crate_deps(proc_macro = True),
+    deps = [":volya-engine-site"] + all_crate_deps(normal = True),
 )
 
 # This package's files, for the checks that read the tree (//:all_files).

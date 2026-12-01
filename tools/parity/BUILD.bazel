@@ -2,13 +2,13 @@
 # SPDX-License-Identifier: BSD-3-Clause
 
 load("@gog_installer//:defs.bzl", "GOG_INSTALLER")
-load("//build:rust.bzl", "volya_binary")
+load("@rules_rust//rust:defs.bzl", "rust_binary")
 
 package(default_visibility = ["//visibility:public"])
 
 exports_files(["Cargo.toml"])
 
-volya_binary(
+rust_binary(
     name = "parity",
     srcs = ["src/main.rs"],
     # Served to the suite's page.

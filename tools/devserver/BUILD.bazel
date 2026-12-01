@@ -1,15 +1,26 @@
 # SPDX-FileCopyrightText: 2026 Maksym Motorny
 # SPDX-License-Identifier: BSD-3-Clause
 
-load("//build:rust.bzl", "volya_binary", "volya_library")
+load("@rules_rust//rust:defs.bzl", "rust_binary", "rust_library", "rust_test")
 
 package(default_visibility = ["//visibility:public"])
 
 exports_files(["Cargo.toml"])
 
-volya_library(name = "volya-engine-devserver")
+rust_library(
+    name = "volya-engine-devserver",
+    srcs = glob(
+        ["src/**/*.rs"],
+        exclude = ["src/main.rs"],
+    ),
+)
 
-volya_binary(
+rust_test(
+    name = "volya-engine-devserver-unit",
+    crate = ":volya-engine-devserver",
+)
+
+rust_binary(
     name = "devserver",
     srcs = ["src/main.rs"],
     # `bazel run //tools/devserver` serves the dev site.

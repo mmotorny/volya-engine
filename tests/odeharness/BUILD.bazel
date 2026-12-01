@@ -1,7 +1,6 @@
 # SPDX-FileCopyrightText: 2026 Maksym Motorny
 # SPDX-License-Identifier: BSD-3-Clause
 
-load("//build:rust.bzl", "LINTS")
 load("@bazel_lib//lib:run_binary.bzl", "run_binary")
 load("@rules_rust//cargo:defs.bzl", "cargo_build_script")
 load("@rules_rust//rust:defs.bzl", "rust_binary", "rust_library", "rust_test")
@@ -43,7 +42,6 @@ cargo_build_script(
 rust_library(
     name = "odeharness",
     srcs = ["harness.rs"],
-    rustc_flags = LINTS,
     deps = [
         ":build_script",
         "//crates/volya-engine-ode",
@@ -53,7 +51,6 @@ rust_library(
 rust_test(
     name = "ode_unit",
     crate = ":odeharness",
-    rustc_flags = LINTS,
 )
 
 # The physics library comparison on our side (docs/testing.md), in a
@@ -61,7 +58,6 @@ rust_test(
 rust_test(
     name = "ode_harness",
     srcs = ["ode_harness.rs"],
-    rustc_flags = LINTS,
     deps = [":odeharness"],
 )
 
@@ -70,7 +66,6 @@ rust_test(
 rust_binary(
     name = "ode_harness_ours",
     srcs = ["ours.rs"],
-    rustc_flags = LINTS,
     deps = [":odeharness"],
 )
 

@@ -1,13 +1,13 @@
 # SPDX-FileCopyrightText: 2026 Maksym Motorny
 # SPDX-License-Identifier: BSD-3-Clause
 
-load("//build:rust.bzl", "volya_binary")
+load("@rules_rust//rust:defs.bzl", "rust_binary")
 
 package(default_visibility = ["//visibility:public"])
 
 exports_files(["Cargo.toml"])
 
-volya_binary(
+rust_binary(
     name = "deploy",
     srcs = ["src/main.rs"],
     # The release site, built by `bazel run` before the tool starts.

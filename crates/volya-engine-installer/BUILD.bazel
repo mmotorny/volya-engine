@@ -1,17 +1,56 @@
 # SPDX-FileCopyrightText: 2026 Maksym Motorny
 # SPDX-License-Identifier: BSD-3-Clause
 
-load("//build:rust.bzl", "volya_integration_tests", "volya_library")
+load("@crates//:defs.bzl", "aliases", "all_crate_deps")
+load("@gog_installer//:defs.bzl", "GAMEDATA_DATA", "GAMEDATA_ENV")
+load("@rules_rust//rust:defs.bzl", "rust_library", "rust_test", "rust_test_suite")
 
 package(default_visibility = ["//visibility:public"])
 
 exports_files(["Cargo.toml"])
 
-volya_library(name = "volya-engine-installer")
+rust_library(
+    name = "volya-engine-installer",
+    srcs = glob(["src/**/*.rs"]),
+    aliases = aliases(),
+    proc_macro_deps = all_crate_deps(proc_macro = True),
+    deps = all_crate_deps(normal = True),
+)
 
-volya_integration_tests(
-    common_tags = ["gamedata"],
+rust_test(
+    name = "volya-engine-installer-unit",
+    aliases = aliases(
+        normal_dev = True,
+        proc_macro_dev = True,
+    ),
     crate = ":volya-engine-installer",
+    proc_macro_deps = all_crate_deps(proc_macro_dev = True),
+    deps = all_crate_deps(normal_dev = True),
+)
+
+rust_test_suite(
+    name = "gamedata",
+    srcs = glob(["tests/*.rs"]),
+    aliases = aliases(
+        normal = True,
+        normal_dev = True,
+        proc_macro = True,
+        proc_macro_dev = True,
+    ),
+    data = GAMEDATA_DATA,
+    env = GAMEDATA_ENV,
+    proc_macro_deps = all_crate_deps(
+        proc_macro = True,
+        proc_macro_dev = True,
+    ),
+    tags = [
+        "gamedata",
+        "manual",
+    ],
+    deps = [":volya-engine-installer"] + all_crate_deps(
+        normal = True,
+        normal_dev = True,
+    ),
 )
 
 # This package's files, for the checks that read the tree (//:all_files).

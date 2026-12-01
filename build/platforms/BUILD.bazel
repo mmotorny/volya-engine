@@ -48,7 +48,7 @@ platform(
 )
 
 # The host in the release profile: the game-data tests whose figures or run
-# time need it (build/rust.bzl's `opt`), through aspect's
+# time need it (docs/architecture/build.md, Tier mechanism), through aspect's
 # `platform_transition_test`, which sets it as the test's target platform.
 platform(
     name = "host_opt",

@@ -1,9 +1,9 @@
 # SPDX-FileCopyrightText: 2026 Maksym Motorny
 # SPDX-License-Identifier: BSD-3-Clause
 
-load("//build:rust.bzl", "volya_library")
-load("@crates//:defs.bzl", "all_crate_deps")
+load("@crates//:defs.bzl", "aliases", "all_crate_deps")
 load("@rules_rust//cargo:defs.bzl", "cargo_build_script")
+load("@rules_rust//rust:defs.bzl", "rust_library", "rust_test")
 
 package(default_visibility = ["//visibility:public"])
 
@@ -18,17 +18,31 @@ cargo_build_script(
     deps = all_crate_deps(build = True),
 )
 
-volya_library(
+rust_library(
     name = "volya-engine-render",
+    srcs = glob(["src/**/*.rs"]),
+    aliases = aliases(),
     # The render self-test, in the test app (//build:test_ops).
     crate_features = select({
         "//build:with_test_ops": ["selftest"],
         "//conditions:default": [],
     }),
-    deps = [
+    proc_macro_deps = all_crate_deps(proc_macro = True),
+    deps = all_crate_deps(normal = True) + [
         ":build_script",
         "//crates/volya-engine-formats",
     ],
+)
+
+rust_test(
+    name = "volya-engine-render-unit",
+    aliases = aliases(
+        normal_dev = True,
+        proc_macro_dev = True,
+    ),
+    crate = ":volya-engine-render",
+    proc_macro_deps = all_crate_deps(proc_macro_dev = True),
+    deps = all_crate_deps(normal_dev = True),
 )
 
 # This package's files, for the checks that read the tree (//:all_files).

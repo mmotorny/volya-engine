@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: 2026 Maksym Motorny
 # SPDX-License-Identifier: BSD-3-Clause
 
-load("//build:rust.bzl", "volya_library")
+load("@rules_rust//rust:defs.bzl", "rust_library", "rust_test")
 
 package(default_visibility = ["//visibility:public"])
 
@@ -9,7 +9,15 @@ exports_files(["Cargo.toml"])
 
 # What the tools share (docs/architecture/build.md, Commands): commands, the
 # source tree and runfiles, and the memory gate and the Simulator lock.
-volya_library(name = "volya-engine-common")
+rust_library(
+    name = "volya-engine-common",
+    srcs = glob(["src/**/*.rs"]),
+)
+
+rust_test(
+    name = "volya-engine-common-unit",
+    crate = ":volya-engine-common",
+)
 
 # This package's files, for the checks that read the tree (//:all_files).
 filegroup(

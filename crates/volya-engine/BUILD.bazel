@@ -1,7 +1,10 @@
 # SPDX-FileCopyrightText: 2026 Maksym Motorny
 # SPDX-License-Identifier: BSD-3-Clause
 
-load("//build:rust.bzl", "volya_integration_tests", "volya_library")
+load("@bazel_lib//lib:transitions.bzl", "platform_transition_test")
+load("@crates//:defs.bzl", "aliases", "all_crate_deps")
+load("@gog_installer//:defs.bzl", "GAMEDATA_DATA", "GAMEDATA_ENV")
+load("@rules_rust//rust:defs.bzl", "rust_library", "rust_test", "rust_test_suite")
 
 package(default_visibility = ["//visibility:public"])
 
@@ -20,8 +23,10 @@ DEPS = [
     "//crates/volya-engine-script",
 ]
 
-volya_library(
+rust_library(
     name = "volya-engine",
+    srcs = glob(["src/**/*.rs"]),
+    aliases = aliases(),
     # The fidelity suites' views and walks (src/selftest/fidelity.rs,
     # src/selftest/audio_fidelity.rs).
     compile_data = select({
@@ -36,23 +41,105 @@ volya_library(
         "//build:with_test_ops": ["render-selftest"],
         "//conditions:default": [],
     }),
-    dev_deps = ["//crates/volya-engine-installer"],
+    proc_macro_deps = all_crate_deps(proc_macro = True),
     rustc_flags = OPT,
-    deps = DEPS,
+    deps = all_crate_deps(normal = True) + DEPS,
 )
 
-volya_integration_tests(
-    common_tags = ["gamedata"],
+rust_test(
+    name = "volya-engine-unit",
+    aliases = aliases(
+        normal_dev = True,
+        proc_macro_dev = True,
+    ),
     crate = ":volya-engine",
-    # Their figures and times are the release profile's (docs/testing.md).
-    opt = [
-        "level_memory",
-        "loading_memory",
-        "transcode",
-    ],
-    compile_data = ["//crates/volya-engine-formats:tests/support/gog_archives.rs"],
+    proc_macro_deps = all_crate_deps(proc_macro_dev = True),
     rustc_flags = OPT,
-    deps = DEPS + ["//crates/volya-engine-installer"],
+    deps = all_crate_deps(normal_dev = True) + ["//crates/volya-engine-installer"],
+)
+
+TEST_ALIASES = aliases(
+    normal = True,
+    normal_dev = True,
+    proc_macro = True,
+    proc_macro_dev = True,
+)
+
+TEST_DEPS = [":volya-engine"] + DEPS + [
+    "//crates/volya-engine-installer",
+] + all_crate_deps(
+    normal = True,
+    normal_dev = True,
+)
+
+TEST_PROC_MACRO_DEPS = all_crate_deps(
+    proc_macro = True,
+    proc_macro_dev = True,
+)
+
+# Tests whose figures and times are the release profile's (docs/testing.md).
+OPT_TESTS = [
+    "level_memory",
+    "loading_memory",
+    "transcode",
+]
+
+rust_test_suite(
+    name = "gamedata_fastbuild",
+    srcs = glob(
+        ["tests/*.rs"],
+        exclude = ["tests/" + stem + ".rs" for stem in OPT_TESTS],
+    ),
+    aliases = TEST_ALIASES,
+    compile_data = ["//crates/volya-engine-formats:tests/support/gog_archives.rs"],
+    data = GAMEDATA_DATA,
+    env = GAMEDATA_ENV,
+    proc_macro_deps = TEST_PROC_MACRO_DEPS,
+    rustc_flags = OPT,
+    tags = [
+        "gamedata",
+        "manual",
+    ],
+    deps = TEST_DEPS,
+)
+
+[
+    (
+        rust_test(
+            name = stem + "_rust",
+            srcs = ["tests/" + stem + ".rs"],
+            aliases = TEST_ALIASES,
+            compile_data = ["//crates/volya-engine-formats:tests/support/gog_archives.rs"],
+            crate_name = stem,
+            data = GAMEDATA_DATA,
+            env = GAMEDATA_ENV,
+            proc_macro_deps = TEST_PROC_MACRO_DEPS,
+            rustc_flags = OPT,
+            # The transitioned test runs it; on its own it would run in the
+            # command line's mode.
+            tags = [
+                "gamedata",
+                "manual",
+            ],
+            deps = TEST_DEPS,
+        ),
+        platform_transition_test(
+            name = stem,
+            binary = ":" + stem + "_rust",
+            tags = [
+                "gamedata",
+                "manual",
+            ],
+            target_platform = "//build/platforms:host_opt",
+        ),
+    )
+    for stem in OPT_TESTS
+]
+
+test_suite(
+    name = "gamedata",
+    tags = ["manual"],
+    tests = [":gamedata_fastbuild"] + [":" + stem for stem in OPT_TESTS],
 )
 
 # This package's files, for the checks that read the tree (//:all_files).

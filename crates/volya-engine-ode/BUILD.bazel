@@ -1,10 +1,9 @@
 # SPDX-FileCopyrightText: 2026 Maksym Motorny
 # SPDX-License-Identifier: BSD-3-Clause
 
-load("//build:rust.bzl", "LINTS", "volya_library")
 load("@crates//:defs.bzl", "all_crate_deps")
 load("@rules_rust//cargo:defs.bzl", "cargo_build_script")
-load("@rules_rust//rust:defs.bzl", "rust_test")
+load("@rules_rust//rust:defs.bzl", "rust_library", "rust_test")
 
 package(default_visibility = ["//visibility:public"])
 
@@ -44,9 +43,15 @@ cargo_build_script(
     deps = all_crate_deps(build = True),
 )
 
-volya_library(
+rust_library(
     name = "volya-engine-ode",
+    srcs = glob(["src/**/*.rs"]),
     deps = [":build_script"],
+)
+
+rust_test(
+    name = "volya-engine-ode-unit",
+    crate = ":volya-engine-ode",
 )
 
 # The library's load-time state (physics-harness.md 2), in a process of its
@@ -54,8 +59,6 @@ volya_library(
 rust_test(
     name = "ode_load_time",
     srcs = ["comparison/ode_load_time.rs"],
-    crate_name = "ode_load_time",
-    rustc_flags = LINTS,
     deps = [":volya-engine-ode"],
 )
 

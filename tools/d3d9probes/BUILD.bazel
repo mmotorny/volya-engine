@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: 2026 Maksym Motorny
 # SPDX-License-Identifier: BSD-3-Clause
 
-load("//build:rust.bzl", "volya_binary")
+load("@rules_rust//rust:defs.bzl", "rust_binary")
 
 package(default_visibility = ["//visibility:public"])
 
@@ -9,7 +9,7 @@ exports_files(["Cargo.toml"])
 
 # The runners' releases: their zips, built by `bazel run` before the tools
 # start.
-volya_binary(
+rust_binary(
     name = "release",
     srcs = ["src/bin/release.rs"],
     data = ["//tests/d3d9probes:runner"],
@@ -20,7 +20,7 @@ volya_binary(
     ],
 )
 
-volya_binary(
+rust_binary(
     name = "odeharness-release",
     srcs = ["src/bin/odeharness-release.rs"],
     data = ["//tests/odeharness:runner"],

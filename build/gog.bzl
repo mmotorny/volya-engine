@@ -12,7 +12,7 @@ step of its own, and the 3.7 GB `.bin` is never hashed. As repositories:
 - `@gog_installer` (the repository rule `gog_installer`): `fingerprint.txt`
   (the parts' names and sizes and the `.exe`'s SHA-256, checked against the
   wrapper's; empty without the variable), `exe.txt` (its path) and
-  `defs.bzl`'s `GOG_INSTALLER`.
+  `defs.bzl`'s `GOG_INSTALLER`, `GAMEDATA_DATA` and `GAMEDATA_ENV`.
 - `@gog_extractor` (build/gog_extractor.bzl): `tools/gog-extract`, built
   with the Rust toolchain's cargo.
 - `@gog_game` and `@gog_original` (build/gog_game.bzl): the game files and
@@ -67,7 +67,19 @@ def _gog_installer_impl(rctx):
         exe = str(exe_path)
     rctx.file("fingerprint.txt", fingerprint)
     rctx.file("exe.txt", exe)
-    rctx.file("defs.bzl", "GOG_INSTALLER = {}\n".format(repr(dir)))
+    rctx.file("defs.bzl", """\
+GOG_INSTALLER = {dir}
+GAMEDATA_DATA = [
+    "@gog_game//:manifest.tsv",
+    "@gog_installer//:fingerprint.txt",
+]
+GAMEDATA_ENV = {{
+    "VOLYA_GOG_GAME": "$(rootpath @gog_game//:manifest.tsv)",
+{installer_env}}}
+""".format(
+        dir = repr(dir),
+        installer_env = '    "VOLYA_GOG_INSTALLER": GOG_INSTALLER,\n' if dir else "",
+    ))
     rctx.file("BUILD.bazel", """\
 exports_files(
     ["exe.txt", "fingerprint.txt"],

@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: 2026 Maksym Motorny
 # SPDX-License-Identifier: BSD-3-Clause
 
-load("//build:rust.bzl", "volya_binary", "volya_library")
+load("@rules_rust//rust:defs.bzl", "rust_binary", "rust_library", "rust_test")
 
 package(default_visibility = ["//visibility:public"])
 
@@ -9,15 +9,24 @@ exports_files(["Cargo.toml"])
 
 # Driverless browser suites and iOS Simulator helpers (docs/architecture/build.md,
 # Browser suites), shared by suite, measure, parity, sim, simrec and simshot.
-volya_library(
+rust_library(
     name = "volya-engine-suite",
+    srcs = glob(
+        ["src/**/*.rs"],
+        exclude = ["src/bin/**"],
+    ),
     deps = [
         "//tools/common:volya-engine-common",
         "//tools/devserver:volya-engine-devserver",
     ],
 )
 
-volya_binary(
+rust_test(
+    name = "volya-engine-suite-unit",
+    crate = ":volya-engine-suite",
+)
+
+rust_binary(
     name = "suite",
     srcs = ["src/bin/suite.rs"],
     deps = [

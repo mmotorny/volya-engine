@@ -2,14 +2,13 @@
 # SPDX-License-Identifier: BSD-3-Clause
 
 load("@gog_installer//:defs.bzl", "GOG_INSTALLER")
-load("//build:rust.bzl", "LINTS", "volya_binary")
-load("@rules_rust//rust:defs.bzl", "rust_test")
+load("@rules_rust//rust:defs.bzl", "rust_binary", "rust_test")
 
 package(default_visibility = ["//visibility:public"])
 
 exports_files(["Cargo.toml"])
 
-volya_binary(
+rust_binary(
     name = "measure",
     srcs = ["src/main.rs"],
     # The test sites, built by `bazel run` before the tool starts.
@@ -32,7 +31,6 @@ volya_binary(
 rust_test(
     name = "measure-unit",
     crate = ":measure",
-    rustc_flags = LINTS,
 )
 
 # This package's files, for the checks that read the tree (//:all_files).

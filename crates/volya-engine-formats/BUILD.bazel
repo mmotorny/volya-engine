@@ -1,7 +1,9 @@
 # SPDX-FileCopyrightText: 2026 Maksym Motorny
 # SPDX-License-Identifier: BSD-3-Clause
 
-load("//build:rust.bzl", "volya_binary", "volya_integration_tests", "volya_library")
+load("@crates//:defs.bzl", "aliases", "all_crate_deps")
+load("@gog_installer//:defs.bzl", "GAMEDATA_DATA", "GAMEDATA_ENV")
+load("@rules_rust//rust:defs.bzl", "rust_binary", "rust_library", "rust_test", "rust_test_suite")
 
 package(default_visibility = ["//visibility:public"])
 
@@ -18,30 +20,72 @@ OPT = select({
     "//conditions:default": ["-Copt-level=1"],
 })
 
-volya_library(
+rust_library(
     name = "volya-engine-formats",
+    srcs = glob(
+        ["src/**/*.rs"],
+        exclude = ["src/bin/**"],
+    ),
+    aliases = aliases(),
     # The ETC2 decoder written apart from the encoder, for other crates'
     # tests: in every native build (only tests and tools), never in the app.
     crate_features = select({
         "@platforms//cpu:wasm32": [],
         "//conditions:default": ["etc2-decode"],
     }),
-    dev_deps = ["//crates/volya-engine-installer"],
+    proc_macro_deps = all_crate_deps(proc_macro = True),
     rustc_flags = OPT,
+    deps = all_crate_deps(normal = True),
 )
 
-volya_binary(
+rust_test(
+    name = "volya-engine-formats-unit",
+    aliases = aliases(
+        normal_dev = True,
+        proc_macro_dev = True,
+    ),
+    crate = ":volya-engine-formats",
+    proc_macro_deps = all_crate_deps(proc_macro_dev = True),
+    rustc_flags = OPT,
+    deps = all_crate_deps(normal_dev = True) + ["//crates/volya-engine-installer"],
+)
+
+rust_binary(
     name = "volya-engine-db",
     srcs = ["src/bin/db.rs"],
-    deps = [":volya-engine-formats"],
+    aliases = aliases(),
+    proc_macro_deps = all_crate_deps(proc_macro = True),
+    deps = [":volya-engine-formats"] + all_crate_deps(normal = True),
 )
 
-volya_integration_tests(
-    crate = ":volya-engine-formats",
-    compile_data = ["tests/support/gog_archives.rs"],
-    common_tags = ["gamedata"],
+rust_test_suite(
+    name = "gamedata",
+    srcs = glob(["tests/*.rs"]),
+    shared_srcs = ["tests/support/gog_archives.rs"],
+    aliases = aliases(
+        normal = True,
+        normal_dev = True,
+        proc_macro = True,
+        proc_macro_dev = True,
+    ),
+    data = GAMEDATA_DATA,
+    env = GAMEDATA_ENV,
+    proc_macro_deps = all_crate_deps(
+        proc_macro = True,
+        proc_macro_dev = True,
+    ),
     rustc_flags = OPT,
-    deps = ["//crates/volya-engine-installer"],
+    tags = [
+        "gamedata",
+        "manual",
+    ],
+    deps = [
+        ":volya-engine-formats",
+        "//crates/volya-engine-installer",
+    ] + all_crate_deps(
+        normal = True,
+        normal_dev = True,
+    ),
 )
 
 # This package's files, for the checks that read the tree (//:all_files).

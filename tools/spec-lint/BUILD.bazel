@@ -1,14 +1,13 @@
 # SPDX-FileCopyrightText: 2026 Maksym Motorny
 # SPDX-License-Identifier: BSD-3-Clause
 
-load("//build:rust.bzl", "LINTS", "volya_binary")
-load("@rules_rust//rust:defs.bzl", "rust_test")
+load("@rules_rust//rust:defs.bzl", "rust_binary", "rust_test")
 
 package(default_visibility = ["//visibility:public"])
 
 exports_files(["Cargo.toml"])
 
-volya_binary(
+rust_binary(
     name = "spec-lint",
     srcs = ["src/main.rs"],
     deps = [
@@ -19,7 +18,6 @@ volya_binary(
 rust_test(
     name = "spec-lint-unit",
     crate = ":spec-lint",
-    rustc_flags = LINTS,
 )
 
 # This package's files, for the checks that read the tree (//:all_files).

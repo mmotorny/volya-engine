@@ -1,10 +1,11 @@
 # SPDX-FileCopyrightText: 2026 Maksym Motorny
 # SPDX-License-Identifier: BSD-3-Clause
 
-load("//build:rust.bzl", "volya_integration_tests", "volya_library")
-load("@crates//:defs.bzl", "all_crate_deps")
-load("@rules_rust//cargo:defs.bzl", "cargo_build_script")
 load("//build:notices.bzl", "third_party")
+load("@crates//:defs.bzl", "aliases", "all_crate_deps")
+load("@gog_installer//:defs.bzl", "GAMEDATA_DATA", "GAMEDATA_ENV")
+load("@rules_rust//cargo:defs.bzl", "cargo_build_script")
+load("@rules_rust//rust:defs.bzl", "rust_library", "rust_test", "rust_test_suite")
 
 package(default_visibility = ["//visibility:public"])
 
@@ -47,30 +48,60 @@ cargo_build_script(
     deps = all_crate_deps(build = True),
 )
 
-volya_library(
+rust_library(
     name = "volya-engine-script",
+    srcs = glob(["src/**/*.rs"]),
+    aliases = aliases(),
     compile_data = glob(["src/**/*.lua"]),
-    dev_deps = ["//crates/volya-engine-installer"],
-    deps = [
+    proc_macro_deps = all_crate_deps(proc_macro = True),
+    deps = all_crate_deps(normal = True) + [
         ":build_script",
         "//crates/volya-engine-core",
         "//crates/volya-engine-formats",
     ],
 )
 
-volya_integration_tests(
-    common_tags = ["gamedata"],
+rust_test(
+    name = "volya-engine-script-unit",
+    aliases = aliases(
+        normal_dev = True,
+        proc_macro_dev = True,
+    ),
     crate = ":volya-engine-script",
-    compile_data = [
-        "tests/support/campfire.rs",
-        "tests/support/shipped_scripts.rs",
-        "//crates/volya-engine-formats:tests/support/gog_archives.rs",
+    proc_macro_deps = all_crate_deps(proc_macro_dev = True),
+    deps = all_crate_deps(normal_dev = True) + ["//crates/volya-engine-installer"],
+)
+
+rust_test_suite(
+    name = "gamedata",
+    srcs = glob(["tests/*.rs"]),
+    shared_srcs = glob(["tests/support/*.rs"]),
+    aliases = aliases(
+        normal = True,
+        normal_dev = True,
+        proc_macro = True,
+        proc_macro_dev = True,
+    ),
+    compile_data = ["//crates/volya-engine-formats:tests/support/gog_archives.rs"],
+    data = GAMEDATA_DATA,
+    env = GAMEDATA_ENV,
+    proc_macro_deps = all_crate_deps(
+        proc_macro = True,
+        proc_macro_dev = True,
+    ),
+    tags = [
+        "gamedata",
+        "manual",
     ],
     deps = [
+        ":volya-engine-script",
         "//crates/volya-engine-core",
         "//crates/volya-engine-formats",
         "//crates/volya-engine-installer",
-    ],
+    ] + all_crate_deps(
+        normal = True,
+        normal_dev = True,
+    ),
 )
 
 # This package's files, for the checks that read the tree (//:all_files).
