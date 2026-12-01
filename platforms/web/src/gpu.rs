@@ -109,7 +109,12 @@ fn watch_context_loss(canvas: &HtmlCanvasElement) {
 
 fn webgl_context_options() -> js_sys::Object {
     let options = js_sys::Object::new();
-    for (key, value) in [("antialias", false), ("depth", false), ("stencil", false)] {
+    for (key, value) in [
+        ("alpha", false),
+        ("antialias", false),
+        ("depth", false),
+        ("stencil", false),
+    ] {
         let _ = js_sys::Reflect::set(&options, &key.into(), &value.into());
     }
     options
@@ -158,8 +163,11 @@ fn configure_webgl_context(
     gl.dyn_into().ok()
 }
 
-/// Makes the canvas's WebGL 2 context without antialiasing or a depth or
-/// stencil buffer: the renderer draws into textures of its own and
+/// Makes the canvas's WebGL 2 context opaque (`alpha: false`: WebGL's
+/// default `alpha: true` makes the browser composite the canvas as a
+/// translucent layer over the page backdrop, #1292; `XRWebGLLayer` sets its
+/// own `alpha` independently, WebXR §9.2) and without antialiasing or a
+/// depth or stencil buffer: the renderer draws into textures of its own and
 /// blits its frame into the default framebuffer, whose depth buffer (a
 /// canvas-size renderbuffer by default, Depth32Float on Metal: 15 MB at
 /// 2868 × 1320) nothing reads (#443).

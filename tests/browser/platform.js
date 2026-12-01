@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Maksym Motorny
 // SPDX-License-Identifier: BSD-3-Clause
 
-// Platform capabilities the web architecture relies on (#11, #1263).
+// Platform capabilities the web architecture relies on (#11, #1263, #1292).
 
 import { assert, assertEqual } from "./harness.js";
 
@@ -57,6 +57,19 @@ export const tests = {
       `pixel ${rgba} != ${expected}`,
     );
     return renderer;
+  },
+
+  "engine canvas WebGL 2 context is opaque without antialias, depth or stencil": async () => {
+    const status = await volya.status();
+    assertEqual(status.gpu.state, "ready", "gpu.state");
+    const gl = document.getElementById("view").getContext("webgl2");
+    assert(Boolean(gl), "no webgl2 context on #view");
+    const attrs = gl.getContextAttributes();
+    assert(Boolean(attrs), "no context attributes on #view");
+    assertEqual(attrs.alpha, false, "alpha");
+    assertEqual(attrs.antialias, false, "antialias");
+    assertEqual(attrs.depth, false, "depth");
+    assertEqual(attrs.stencil, false, "stencil");
   },
 
   "engine OPFS VFS passes conformance and round-trip checks": async () => {
