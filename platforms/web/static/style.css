@@ -63,10 +63,17 @@ html[data-zoomed] * {
 }
 
 /* The engine owns the screen and its input (input.js): no page gestures,
-   on every element (each sets its own, as above). */
+   on every element (each sets its own, as above), and no scroll container or
+   iOS rubber-band overscroll. */
 html[data-engine-input],
 html[data-engine-input] * {
   touch-action: none;
+}
+
+html[data-engine-input],
+html[data-engine-input] body {
+  overflow: hidden;
+  overscroll-behavior: none;
 }
 
 html[data-engine-input] {

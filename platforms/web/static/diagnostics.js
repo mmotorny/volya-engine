@@ -36,6 +36,11 @@ let current = null;
 let post = null;
 let timer = null;
 const metrics = new Map();
+const counts = new Map();
+let capturing = false;
+let inInput = false;
+let inputMsThisFrame = 0;
+let inputEventsThisFrame = 0;
 
 /** Whether the log is on in this page (`setEnabled`). */
 let on = true;
@@ -99,6 +104,8 @@ export function restoredReload() {
 function flush() {
   for (const [name, m] of metrics) post?.({ type: "diag", kind: "metrics", name, ...m });
   metrics.clear();
+  for (const [name, n] of counts) post?.({ type: "diag", kind: "count", name, n });
+  counts.clear();
 }
 
 function follow() {
@@ -107,6 +114,9 @@ function follow() {
     clearInterval(timer);
     timer = null;
     metrics.clear();
+    counts.clear();
+    inputMsThisFrame = 0;
+    inputEventsThisFrame = 0;
   }
 }
 
@@ -201,7 +211,48 @@ export function metric(name, value) {
 }
 
 export function count(name, n = 1) {
-  if (post && enabled()) post({ type: "diag", kind: "count", name, n });
+  if (!post || !enabled() || !Number.isFinite(n) || n < 0) return;
+  counts.set(name, (counts.get(name) ?? 0) + n);
+}
+
+/** Follows whether the engine owns page input (`main.js`). */
+export function setInputCapture(value) {
+  capturing = Boolean(value);
+  if (!capturing) {
+    inputMsThisFrame = 0;
+    inputEventsThisFrame = 0;
+  }
+}
+
+/**
+ * Runs an active page-thread input handler `fn`, accumulating its wall time
+ * toward this frame's `page.input_ms` and counting one `page.input_events`
+ * while the engine owns input and the log is on.
+ */
+export function timeInput(fn) {
+  if (!capturing || !post || !enabled() || inInput) return fn();
+  inInput = true;
+  const start = performance.now();
+  try {
+    return fn();
+  } finally {
+    inputMsThisFrame += performance.now() - start;
+    inputEventsThisFrame += 1;
+    inInput = false;
+  }
+}
+
+/**
+ * Records this animation frame's accumulated input handler time (`page.input_ms`,
+ * 0 on frames without input) and count (`page.input_events`) while capture is on.
+ */
+export function flushFrameInput() {
+  if (capturing && post && enabled()) {
+    metric("page.input_ms", inputMsThisFrame);
+    count("page.input_events", inputEventsThisFrame);
+  }
+  inputMsThisFrame = 0;
+  inputEventsThisFrame = 0;
 }
 
 /** How the engine ended, seen from the page: recorded and stored at once. */

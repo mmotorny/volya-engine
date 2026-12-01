@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: BSD-3-Clause
 
 // Page input for the engine: pointer events (mouse and touch), keyboard and
-// gamepads (polled), forwarded to the engine worker as compact messages
+// gamepads (polled), passed to the engine as compact messages
 // (format in src/input.rs) while the engine owns the screen. Otherwise the
 // page's DOM UI keeps all input. Positions are CSS pixels relative to the
 // canvas; the engine knows the canvas's CSS size from "resize".
@@ -31,6 +31,7 @@
 // mouse events and the click, so no synthetic mousedown blurs the input
 // just focused.
 
+import { timeInput } from "./diagnostics.js";
 import { createTouchWheel } from "./touch-wheel.js";
 import { createDirectTouch, zoomTransform } from "./direct-touch.js";
 
@@ -181,6 +182,9 @@ const PAD_BUTTONS = {
 const PAD_AXES = { 0: "left_x", 1: "left_y", 2: "right_x", 3: "right_y" };
 // Analog triggers are buttons with a value in the standard mapping.
 const PAD_TRIGGERS = { 6: "left_trigger", 7: "right_trigger" };
+const PAD_BUTTON_ENTRIES = Object.entries(PAD_BUTTONS).map(([index, name]) => [Number(index), name]);
+const PAD_AXIS_ENTRIES = Object.entries(PAD_AXES).map(([index, name]) => [Number(index), `a${index}`, name]);
+const PAD_TRIGGER_ENTRIES = Object.entries(PAD_TRIGGERS).map(([index, name]) => [Number(index), `t${index}`, name]);
 // CSS pixels of wheel scrolling per wheel step.
 const WHEEL_PIXELS = 50;
 // Axis changes smaller than this are not sent.
@@ -188,7 +192,10 @@ const AXIS_EPSILON = 0.02;
 
 /**
  * Starts listening; `view()` is the canvas (replaced when the engine starts
- * anew, main.js), `send(event)` posts one message to the engine worker.
+ * anew, main.js), `send(event)` posts one message to the engine.
+ * When `pollExternally` is true (`main.js`), the caller drives `poll()` once
+ * per animation frame right before `engine.frame(time)` instead of running a
+ * second `requestAnimationFrame` loop.
  * `onClick(at)` runs in the event handler of a direct click's lift (at
  * `at`, canvas CSS pixels; the page may focus its text entry there: a
  * device's keyboard rises only in a user gesture). `screen` is the element holding the canvas, which a
@@ -199,11 +206,11 @@ const AXIS_EPSILON = 0.02;
  * `setCursor(shown)`, called when the game's cursor shows or hides,
  * `setConsole(open)`, called when the console opens or closes,
  * `setTouchMode(mode)`, the touch controls' mode ("standard" or
- * "experimental"), and `consoleKeys`, the keys of the console's text entry
+ * "experimental"), `poll()`, and `consoleKeys`, the keys of the console's text entry
  * for touch screens: `press(name, pressed)`, `type(text)` and
  * `paste(text)`.
  */
-export function startInput(view, send, { onClick = () => {}, screen = null } = {}) {
+export function startInput(view, send, { onClick = () => {}, screen = null, pollExternally = false } = {}) {
   let capture = false;
   // The page's text entries, for the save screen's name field
   // (text-entry.js) and the console (console-touch.js): characters typed
@@ -286,20 +293,70 @@ export function startInput(view, send, { onClick = () => {}, screen = null } = {
   const root = document.documentElement;
   const locked = () => document.pointerLockElement === root;
 
+  // Cached geometry of `view()`, so `pointermove` never forces style/layout
+  // recalculation by reading `getBoundingClientRect` or `clientWidth` (#1291).
+  let observedCanvas = null;
+  let box = null;
+  const invalidateBox = () => {
+    box = null;
+  };
+  const canvasSizes = new ResizeObserver(() => {
+    if (!observedCanvas?.isConnected) {
+      box = null;
+      return;
+    }
+    measureBox(observedCanvas);
+  });
+  function measureBox(canvas) {
+    if (canvas !== observedCanvas) {
+      if (observedCanvas) canvasSizes.unobserve(observedCanvas);
+      observedCanvas = canvas;
+      if (canvas) canvasSizes.observe(canvas);
+    }
+    if (!canvas) return null;
+    const rect = canvas.getBoundingClientRect();
+    const w = canvas.clientWidth;
+    const h = canvas.clientHeight;
+    // Turned 90° clockwise on upright phones (style.css): the on-screen box
+    // is then portrait while the canvas's own size is landscape.
+    const turned = rect.width < rect.height !== w < h;
+    const across = turned ? rect.height : rect.width;
+    const down = turned ? rect.width : rect.height;
+    const sx = across > 0 ? w / across : 1;
+    const sy = down > 0 ? h / down : 1;
+    // The screen's zoom (direct-touch.js), a transform on `screen` that
+    // moves the canvas's box without resizing or relaying it out.
+    const zoom = screen?.style.transform ?? "";
+    box = { canvas, zoom, left: rect.left, right: rect.right, top: rect.top, width: w, height: h, turned, sx, sy };
+    return box;
+  }
+  const initialCanvas = view();
+  if (initialCanvas) {
+    observedCanvas = initialCanvas;
+    canvasSizes.observe(initialCanvas);
+  }
+  addEventListener("resize", invalidateBox);
+  globalThis.visualViewport?.addEventListener("resize", invalidateBox);
+  globalThis.visualViewport?.addEventListener("scroll", invalidateBox);
+  new MutationObserver(invalidateBox).observe(root, {
+    attributes: true,
+    attributeFilter: ["style", "data-console-lift"],
+  });
+  const ensureBox = () => {
+    const canvas = view();
+    const zoom = screen?.style.transform ?? "";
+    if (box && box.canvas === canvas && box.zoom === zoom && box.width > 0 && box.height > 0) return box;
+    return measureBox(canvas);
+  };
+
   const at = (event) => toCanvas(event.clientX, event.clientY);
   // Page position → the canvas's own CSS pixels, through whatever scales
   // its box on the screen (the screen's zoom, direct-touch.js).
   const toCanvas = (x, y) => {
-    const canvas = view();
-    const rect = canvas.getBoundingClientRect();
-    const [w, h] = [canvas.clientWidth, canvas.clientHeight];
-    // Turned 90° clockwise on upright phones (style.css): the on-screen box
-    // is then portrait while the canvas's own size is landscape.
-    const turned = rect.width < rect.height !== w < h;
-    const [across, down] = turned ? [rect.height, rect.width] : [rect.width, rect.height];
-    const [sx, sy] = [across > 0 ? w / across : 1, down > 0 ? h / down : 1];
-    if (turned) return [(y - rect.top) * sx, (rect.right - x) * sy];
-    return [(x - rect.left) * sx, (y - rect.top) * sy];
+    const b = ensureBox();
+    if (!b) return [x, y];
+    if (b.turned) return [(y - b.top) * b.sx, (b.right - x) * b.sy];
+    return [(x - b.left) * b.sx, (y - b.top) * b.sy];
   };
 
   const pointer = (event) => {
@@ -348,23 +405,29 @@ export function startInput(view, send, { onClick = () => {}, screen = null } = {
       send(["move", ...at(event)]);
     }
   };
+  const onInput = (handler) => (event) => {
+    if (capture) timeInput(() => handler(event));
+  };
   for (const type of ["pointermove", "pointerdown", "pointerup", "pointercancel"]) {
-    addEventListener(type, pointer, { passive: false });
+    addEventListener(type, onInput(pointer), { passive: false });
   }
   addEventListener("contextmenu", (event) => capture && event.preventDefault());
   // The back and forward buttons navigate on their mouseup, which Chrome
   // lets the page cancel (believed, not measured).
   addEventListener("mouseup", (event) => capture && event.button >= 3 && event.preventDefault());
-  addEventListener("touchend", (event) => capture && cursor && event.cancelable && event.preventDefault(), {
-    passive: false,
-  });
+  addEventListener(
+    "touchend",
+    (event) => {
+      if (capture && cursor) timeInput(() => event.cancelable && event.preventDefault());
+    },
+    { passive: false },
+  );
   // Wheel steps (our choice): one per line or page, one per WHEEL_PIXELS of
   // pixel scrolling (trackpads send many small deltas); negative is up.
   let wheel = 0;
   addEventListener(
     "wheel",
-    (event) => {
-      if (!capture) return;
+    onInput((event) => {
       event.preventDefault();
       if (event.deltaMode !== 0) {
         send(["wheel", Math.sign(event.deltaY)]);
@@ -376,7 +439,7 @@ export function startInput(view, send, { onClick = () => {}, screen = null } = {
         wheel -= steps * WHEEL_PIXELS;
         send(["wheel", steps]);
       }
-    },
+    }),
     { passive: false },
   );
 
@@ -433,8 +496,8 @@ export function startInput(view, send, { onClick = () => {}, screen = null } = {
         send(["key", "insert", true, ...clipboard]);
       });
   };
-  addEventListener("keydown", key);
-  addEventListener("keyup", key);
+  addEventListener("keydown", onInput(key));
+  addEventListener("keyup", onInput(key));
   // Gamepads have no events for buttons and axes: poll each frame.
   const pads = new Map(); // index → { buttons, axes } last sent
   // The engine releases everything. Our choice: a button still held counts
@@ -467,33 +530,53 @@ export function startInput(view, send, { onClick = () => {}, screen = null } = {
   });
   let polling = false;
   const poll = () => {
+    if (!capture) return;
+    const list = navigator.getGamepads?.();
+    if (!list) return;
+    let hasStandard = false;
+    for (let i = 0; i < list.length; i++) {
+      if (list[i]?.mapping === "standard") {
+        hasStandard = true;
+        break;
+      }
+    }
+    if (!hasStandard) return;
+    timeInput(() => {
+      for (const pad of list) {
+        if (!pad || pad.mapping !== "standard") continue;
+        const last = pads.get(pad.index) ?? { buttons: {}, axes: {} };
+        pads.set(pad.index, last);
+        for (const [index, name] of PAD_BUTTON_ENTRIES) {
+          const pressed = pad.buttons[index]?.pressed ?? false;
+          if (pressed !== (last.buttons[index] ?? false)) {
+            last.buttons[index] = pressed;
+            send(["pad", name, pressed]);
+          }
+        }
+        for (const [index, key, name] of PAD_AXIS_ENTRIES) {
+          const value = pad.axes[index] ?? 0;
+          if (Math.abs(value - (last.axes[key] ?? 0)) >= AXIS_EPSILON) {
+            last.axes[key] = value;
+            send(["axis", name, value]);
+          }
+        }
+        for (const [index, key, name] of PAD_TRIGGER_ENTRIES) {
+          const value = pad.buttons[index]?.value ?? 0;
+          if (Math.abs(value - (last.axes[key] ?? 0)) >= AXIS_EPSILON) {
+            last.axes[key] = value;
+            send(["axis", name, value]);
+          }
+        }
+      }
+    });
+  };
+  const pollFrame = () => {
     if (!capture) {
       polling = false;
       return;
     }
-    for (const pad of navigator.getGamepads?.() ?? []) {
-      if (!pad || pad.mapping !== "standard") continue;
-      const last = pads.get(pad.index) ?? { buttons: {}, axes: {} };
-      pads.set(pad.index, last);
-      for (const [index, name] of Object.entries(PAD_BUTTONS)) {
-        const pressed = pad.buttons[index]?.pressed ?? false;
-        if (pressed !== (last.buttons[index] ?? false)) {
-          last.buttons[index] = pressed;
-          send(["pad", name, pressed]);
-        }
-      }
-      const values = [
-        ...Object.entries(PAD_AXES).map(([index, name]) => [`a${index}`, name, pad.axes[index] ?? 0]),
-        ...Object.entries(PAD_TRIGGERS).map(([index, name]) => [`t${index}`, name, pad.buttons[index]?.value ?? 0]),
-      ];
-      for (const [index, name, value] of values) {
-        if (Math.abs(value - (last.axes[index] ?? 0)) >= AXIS_EPSILON) {
-          last.axes[index] = value;
-          send(["axis", name, value]);
-        }
-      }
-    }
-    requestAnimationFrame(poll);
+    poll();
+    requestAnimationFrame(pollFrame);
   };
 
   // Wheel and direct-click touches down when the cursor hides are
@@ -532,9 +615,9 @@ export function startInput(view, send, { onClick = () => {}, screen = null } = {
     // The engine takes touch gestures (no scrolling or zooming).
     document.documentElement.toggleAttribute("data-engine-input", on);
     pads.clear();
-    if (on && !polling) {
+    if (!pollExternally && on && !polling) {
       polling = true;
-      requestAnimationFrame(poll);
+      requestAnimationFrame(pollFrame);
     }
   };
   const setConsole = (open) => {
@@ -557,5 +640,5 @@ export function startInput(view, send, { onClick = () => {}, screen = null } = {
     type: (text) => capture && keySend(["typed", text]),
     paste: (text) => capture && consoleOpen && pasted(text),
   };
-  return { setCapture, setLevel, setCursor, setConsole, setTouchMode, consoleKeys };
+  return { setCapture, setLevel, setCursor, setConsole, setTouchMode, poll, consoleKeys };
 }

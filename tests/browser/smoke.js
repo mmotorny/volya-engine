@@ -949,26 +949,38 @@ export const tests = {
     for (const el of [root, document.body, document.querySelector("main"), document.getElementById("status")]) {
       assertEqual(touchAction(el), "pan-x pan-y", `touch-action of ${el.tagName.toLowerCase()}`);
     }
-    // The engine's layers take every touch.
+    // The engine's layers take every touch, lock out document scrolling and
+    // overscroll, and cancel single-finger touchmove too while the engine owns
+    // input; outside the game, one-finger shell scrolling stays untouched.
     const controls = document.getElementById("touch-controls");
     assert(controls, "the touch controls' layer");
     assert(!root.hasAttribute("data-engine-input"), "the engine owns the screen");
-    root.toggleAttribute("data-engine-input", true);
-    try {
-      for (const el of [root, document.body, document.getElementById("view"), controls]) {
-        assertEqual(touchAction(el), "none", `touch-action of ${el.id || el.tagName.toLowerCase()} while the engine takes input`);
-      }
-    } finally {
-      root.toggleAttribute("data-engine-input", false);
-    }
-    // WebKit's gesture events and two-finger moves are cancelled; one-finger
-    // moves (scrolling) are not.
     const cancelled = (type, touches) => {
       const event = new Event(type, { bubbles: true, cancelable: true });
       if (touches !== undefined) Object.defineProperty(event, "touches", { value: { length: touches } });
       controls.dispatchEvent(event);
       return event.defaultPrevented;
     };
+    root.toggleAttribute("data-engine-input", true);
+    try {
+      for (const el of [root, document.body, document.getElementById("view"), controls]) {
+        assertEqual(touchAction(el), "none", `touch-action of ${el.id || el.tagName.toLowerCase()} while the engine takes input`);
+      }
+      for (const el of [root, document.body]) {
+        const style = getComputedStyle(el);
+        const name = el.tagName.toLowerCase();
+        assertEqual(style.overflowX, "hidden", `overflow-x of ${name} while the engine takes input`);
+        assertEqual(style.overflowY, "hidden", `overflow-y of ${name} while the engine takes input`);
+        assertEqual(style.overscrollBehaviorX, "none", `overscroll-behavior-x of ${name} while the engine takes input`);
+        assertEqual(style.overscrollBehaviorY, "none", `overscroll-behavior-y of ${name} while the engine takes input`);
+      }
+      assert(cancelled("touchmove", 1), "a one-finger touchmove not cancelled while the engine takes input");
+    } finally {
+      root.toggleAttribute("data-engine-input", false);
+    }
+    assertEqual(getComputedStyle(root).overscrollBehaviorY, "auto", "overscroll-behavior-y outside the game");
+    // WebKit's gesture events and two-finger moves are cancelled; one-finger
+    // moves (scrolling) are not outside the game.
     for (const type of ["gesturestart", "gesturechange", "gestureend"]) assert(cancelled(type), `${type} not cancelled`);
     assert(cancelled("touchmove", 2), "a two-finger touchmove not cancelled");
     assert(!cancelled("touchmove", 1), "a one-finger touchmove cancelled");
@@ -1017,6 +1029,15 @@ export const tests = {
     volya.diagnostics.metric("test.page_ms", 2);
     volya.diagnostics.metric("test.page_ms", 4);
     await volya.call("stop_sounds");
+    await volya.call("input_capture", { on: true });
+    try {
+      document.body.dispatchEvent(new PointerEvent("pointermove", { clientX: 20, clientY: 20, pointerId: 1, pointerType: "mouse", bubbles: true, cancelable: true }));
+      document.body.dispatchEvent(new KeyboardEvent("keydown", { code: "ArrowDown", bubbles: true, cancelable: true }));
+      document.body.dispatchEvent(new KeyboardEvent("keyup", { code: "ArrowDown", bubbles: true, cancelable: true }));
+      await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+    } finally {
+      await volya.call("input_capture", { on: false });
+    }
     await sleep(1300);
     const { name, files, trace } = await downloadLog();
     assert(/^volya-engine-logs-\d{4}-\d\d-\d\d-version-[0-9A-Za-z+-]+\.zip$/.test(name), `file name ${name}`);
@@ -1046,6 +1067,15 @@ export const tests = {
     const series = (key) => mine.filter((e) => e.ph === "C" && key in e.args).length;
     const page = mine.find((e) => e.ph === "C" && "test.page_ms mean" in e.args)?.args;
     assertEqual([page?.["test.page_ms min"], page?.["test.page_ms mean"], page?.["test.page_ms max"]].join(), "2,3,4", "page metric");
+    const input = mine.find((e) => e.ph === "C" && "page.input_ms mean" in e.args)?.args;
+    assert(
+      input &&
+        input["page.input_ms min"] >= 0 &&
+        input["page.input_ms mean"] >= 0 &&
+        input["page.input_ms max"] >= input["page.input_ms mean"] &&
+        input["page.input_events"] >= 3,
+      `page input metrics: ${JSON.stringify(input)}`,
+    );
     for (const key of ["frame mean", "frame max", "frame n", "engine max", "render max", "sound max", "frame.interval_ms max", "frame.late", "MiB"]) {
       assert(series(key) > 0, `no ${key} series`);
     }

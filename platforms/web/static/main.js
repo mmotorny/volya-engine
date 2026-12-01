@@ -235,6 +235,7 @@ function syncCapture(afterFrame = false) {
   const on = e().input_capture();
   if (on !== capture) {
     capture = on;
+    diagnostics.setInputCapture(on);
     setCapture(on);
   }
   const bits = e().level_controls();
@@ -304,6 +305,10 @@ function loop(time) {
   scheduled = false;
   if (hidden || !engine) return;
   try {
+    if (capture) {
+      forward.poll();
+      diagnostics.flushFrameInput();
+    }
     engine.frame(time);
     flushAudio();
     syncCapture(true);
@@ -444,7 +449,7 @@ const send = (event) => {
 // (#94), raised in the lift of the touch controls' Click with the cursor on
 // it (#856) or a direct click's lift there (#807).
 entry = createTextEntry(send);
-const forward = startInput(() => view, send, { onClick: (at) => entry.click(at), screen: document.getElementById("screen") });
+const forward = startInput(() => view, send, { onClick: (at) => entry.click(at), screen: document.getElementById("screen"), pollExternally: true });
 setCursor = (shown) => {
   forward.setCursor(shown);
   touch.setCursor({ shown });

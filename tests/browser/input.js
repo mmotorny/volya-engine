@@ -129,7 +129,22 @@ export const tests = {
     const s = await state();
     assertNear(s.cursor, [-0.5, -0.5], "normalized");
     assertNear(s.ui, [256, 192], "ui");
-    pointer("pointermove", w + 50, -50);
+    const [cx, cy] = client(w + 50, -50);
+    let canvasRectReads = 0;
+    const canvas = view();
+    const origGetRect = canvas.getBoundingClientRect.bind(canvas);
+    canvas.getBoundingClientRect = () => {
+      canvasRectReads++;
+      return origGetRect();
+    };
+    try {
+      document.body.dispatchEvent(
+        new PointerEvent("pointermove", { clientX: cx, clientY: cy, pointerId: 1, pointerType: "mouse", isPrimary: true, button: -1, buttons: 0, bubbles: true, cancelable: true }),
+      );
+      assertEqual(canvasRectReads, 0, "canvas geometry cached during pointermove");
+    } finally {
+      canvas.getBoundingClientRect = origGetRect;
+    }
     assertNear((await state()).cursor, [1, -1], "clamped to the corner");
   },
 
@@ -305,6 +320,45 @@ export const tests = {
       touch.update({ level: true });
       assertEqual(root.dataset.view, "level", "the level's controls");
       assertEqual(sent.splice(0), [["cursor_button", "click", true], ["cursor_stick", 0, 0], ["cursor_stick", 0, 0], ["cursor_button", "click", false]], "let go");
+      // Two-thumb `pointermove` (#1291): `pointerdown` positions ring/target
+      // synchronously, while `pointermove` uses cached geometry (zero
+      // `getBoundingClientRect`), coalesces `translate3d` knob updates to
+      // `requestAnimationFrame`, and cancels pending `rAF` on `pointerup`.
+      const look = root.querySelector(".touch-look");
+      const knob = root.querySelector(".touch-knob");
+      const lockTarget = root.querySelector(".touch-lock");
+      const movePts = [0, 14, 28, 56].map((dx) => page([origin[0] + dx, origin[1]]));
+      const lookPts = [0, 20, 40].map((dx) => page([root.clientWidth - 140 + dx, origin[1]]));
+      tap(move, "pointerdown", movePts[0], 11);
+      assert(lockTarget.style.left !== "", "target placed synchronously on pointerdown");
+      assertEqual(knob.style.transform, "translate3d(0px, 0px, 0px)", "knob starts at origin");
+      let rectReads = 0;
+      const origGetRect = root.getBoundingClientRect.bind(root);
+      root.getBoundingClientRect = () => {
+        rectReads++;
+        return origGetRect();
+      };
+      try {
+        tap(look, "pointerdown", lookPts[0], 12);
+        tap(move, "pointermove", movePts[1], 11);
+        tap(look, "pointermove", lookPts[1], 12);
+        tap(move, "pointermove", movePts[2], 11);
+        tap(look, "pointermove", lookPts[2], 12);
+        assertEqual(rectReads, 0, "cached geometry during two-thumb pointermove");
+        assertEqual(knob.style.transform, "translate3d(0px, 0px, 0px)", "knob transform coalesced until rAF");
+        root.getBoundingClientRect = origGetRect;
+        await new Promise((r) => requestAnimationFrame(r));
+        assertEqual(knob.style.transform, "translate3d(28px, 0px, 0px)", "knob updated on rAF");
+        tap(move, "pointermove", movePts[3], 11);
+        tap(move, "pointerup", movePts[3], 11);
+        tap(look, "pointerup", lookPts[2], 12);
+        assertEqual(knob.style.transform, "", "knob reset immediately on pointerup");
+        await new Promise((r) => requestAnimationFrame(r));
+        assertEqual(knob.style.transform, "", "cancelled rAF does not overwrite restStick");
+      } finally {
+        root.getBoundingClientRect = origGetRect;
+        sent.splice(0);
+      }
       // The PDA open over the level: the cursor's controls and PDA.
       touch.update({ level: false, pda: true });
       assertEqual(root.dataset.view, "cursor", "over the PDA");

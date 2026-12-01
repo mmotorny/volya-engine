@@ -59,6 +59,7 @@
 // the canvas on upright phones (style.css).
 
 import { raiseOnTap } from "./console-touch.js";
+import { timeInput } from "./diagnostics.js";
 import { approximateArt, gameArt, paintDisc, paintGlyph, paintPicture, vectorGlyph } from "./touch-art.js";
 
 /** The touch controls' modes (the app's setting, #802). */
@@ -129,15 +130,6 @@ function artCanvas(className) {
   c.className = className;
   c.setAttribute("aria-hidden", "true");
   return c;
-}
-
-/** The position of `event` in `box`'s own frame, turned like the canvas. */
-function local(box, event) {
-  const rect = box.getBoundingClientRect();
-  if (rect.width < rect.height !== box.clientWidth < box.clientHeight) {
-    return [event.clientY - rect.top, rect.right - event.clientX];
-  }
-  return [event.clientX - rect.left, event.clientY - rect.top];
 }
 
 function element(tag, className) {
@@ -260,9 +252,11 @@ export function createTouchControls(send, { call = null, touch = false, fade = t
         type,
         (event) => {
           if (event.pointerType === "mouse") return;
-          event.stopPropagation();
-          event.preventDefault();
-          handler(event);
+          timeInput(() => {
+            event.stopPropagation();
+            event.preventDefault();
+            handler(event);
+          });
         },
         { passive: false },
       );
@@ -279,11 +273,62 @@ export function createTouchControls(send, { call = null, touch = false, fade = t
   };
   root.addEventListener("contextmenu", (event) => event.preventDefault());
 
+  // Cached geometry of `root` and the safe-area bounds read by `aim`, so
+  // 120-240 Hz `pointermove` streams never query `getBoundingClientRect` or
+  // `offset*` on dirty DOM (#1291).
+  let layout = null;
+  const invalidateLayout = () => {
+    layout = null;
+  };
+  const measureLayout = () => {
+    const rect = root.getBoundingClientRect();
+    const width = root.clientWidth;
+    const height = root.clientHeight;
+    const turned = rect.width < rect.height !== width < height;
+    layout = {
+      left: rect.left,
+      right: rect.right,
+      top: rect.top,
+      width,
+      height,
+      turned,
+      safeTop: menu.offsetTop,
+      safeRight: actions.offsetLeft + actions.offsetWidth,
+      safeBottom: actions.offsetTop + actions.offsetHeight,
+    };
+    return layout;
+  };
+  const ensureLayout = () => {
+    if (layout && layout.width > 0 && layout.height > 0) return layout;
+    return measureLayout();
+  };
+  /** The position of `event` in `root`'s own frame, turned like the canvas. */
+  const local = (event) => {
+    const b = ensureLayout();
+    if (b.turned) return [event.clientY - b.top, b.right - event.clientX];
+    return [event.clientX - b.left, event.clientY - b.top];
+  };
+  const rootSizes = new ResizeObserver(() => {
+    if (!root.isConnected || root.hidden) {
+      layout = null;
+      return;
+    }
+    measureLayout();
+  });
+  rootSizes.observe(root);
+  addEventListener("resize", invalidateLayout);
+  globalThis.visualViewport?.addEventListener("resize", invalidateLayout);
+  globalThis.visualViewport?.addEventListener("scroll", invalidateLayout);
+  new MutationObserver(invalidateLayout).observe(document.documentElement, {
+    attributes: true,
+    attributeFilter: ["style", "data-console-lift", "data-ux-turned"],
+  });
+
   // Idle: the controls fade after a while untouched (our choice), and come
   // back with any touch on them.
   let idleTimer = 0;
   const wake = () => {
-    root.classList.remove("idle");
+    if (root.classList.contains("idle")) root.classList.remove("idle");
     clearTimeout(idleTimer);
     if (fade) idleTimer = setTimeout(() => root.classList.add("idle"), IDLE_MS);
   };
@@ -291,7 +336,7 @@ export function createTouchControls(send, { call = null, touch = false, fade = t
 
   // The move stick; on the screens with the cursor it moves the cursor
   // (`cursor`), reaching to its rim, with no sprint.
-  let stick = null; // { id, origin, centre, value, past, cursor }
+  let stick = null; // { id, origin, centre, centerReach, value, past, onTarget, cursor }
   let sprinting = false;
   let letGo = null; // { origin, centre } of the latest let-go, for the lock
   /**
@@ -305,9 +350,7 @@ export function createTouchControls(send, { call = null, touch = false, fade = t
    */
   const aim = ([x0, y0]) => {
     const hit = LOCK_RADIUS * RADIUS;
-    const top = menu.offsetTop;
-    const right = actions.offsetLeft + actions.offsetWidth;
-    const bottom = actions.offsetTop + actions.offsetHeight;
+    const { safeTop: top, safeRight: right, safeBottom: bottom } = ensureLayout();
     const fits = ([x, y]) => y - hit >= top && y + hit <= bottom && x + hit <= right;
     for (let degrees = 0; degrees <= 135; degrees += 15) {
       const turn = (degrees * Math.PI) / 180;
@@ -340,15 +383,43 @@ export function createTouchControls(send, { call = null, touch = false, fade = t
     ring.style.left = origin ? `${origin[0]}px` : "";
     ring.style.top = origin ? `${origin[1]}px` : "";
   };
-  /** The knob at `[x, y]` stick radii: on the rim at most, except past it
-   * toward the target, where it follows the thumb up to the target. */
-  const knobAt = ([x, y], most) => {
+  let knobFrame = 0;
+  let pendingKnob = null;
+  const cancelKnobFrame = () => {
+    if (knobFrame) {
+      cancelAnimationFrame(knobFrame);
+      knobFrame = 0;
+    }
+    pendingKnob = null;
+  };
+  const clampKnob = ([x, y], most) => {
     const length = Math.hypot(x, y);
     if (length > most) [x, y] = [(x / length) * most, (y / length) * most];
-    knob.style.transform = `translate(${x * RADIUS}px, ${y * RADIUS}px)`;
+    return [x * RADIUS, y * RADIUS];
   };
-  const showHeld = (origin, centre, value, past) => {
-    drawTarget(centre);
+  const applyKnob = ([kx, ky]) => {
+    knob.style.transform = `translate3d(${kx}px, ${ky}px, 0px)`;
+  };
+  /** The knob at `[x, y]` stick radii: on the rim at most, except past it
+   * toward the target, where it follows the thumb up to the target. */
+  const knobAt = (value, most) => {
+    cancelKnobFrame();
+    applyKnob(clampKnob(value, most));
+  };
+  /** Coalesces `pointermove` knob transforms to once per animation frame. */
+  const scheduleKnobAt = (value, most) => {
+    pendingKnob = clampKnob(value, most);
+    if (knobFrame) return;
+    knobFrame = requestAnimationFrame(() => {
+      knobFrame = 0;
+      if (!pendingKnob) return;
+      const next = pendingKnob;
+      pendingKnob = null;
+      applyKnob(next);
+    });
+  };
+  const showHeld = (origin, centre, value, past, { target: withTarget = true } = {}) => {
+    if (withTarget) drawTarget(centre);
     place(origin);
     ring.classList.add("held");
     ring.classList.toggle("past", past);
@@ -357,6 +428,7 @@ export function createTouchControls(send, { call = null, touch = false, fade = t
     knobAt(value, past ? Math.hypot(...centre) : 1);
   };
   const drawLocked = ({ origin, centre }) => {
+    cancelKnobFrame();
     drawTarget(centre);
     place(origin);
     ring.classList.remove("held", "past", "on-target");
@@ -364,18 +436,20 @@ export function createTouchControls(send, { call = null, touch = false, fade = t
     knobAt(centre, Infinity);
   };
   const restStick = () => {
+    cancelKnobFrame();
     place(null);
     ring.classList.remove("held", "past", "on-target", "locked");
     knob.style.transform = "";
   };
   const reachOf = (event) => {
-    const [px, py] = local(root, event);
+    const [px, py] = local(event);
     const clamp = (v) => Math.max(-REACH, Math.min(REACH, v));
     return [clamp((px - stick.origin[0]) / RADIUS), clamp((py - stick.origin[1]) / RADIUS)];
   };
   /** The stick's touch ends: let go where it is, or, `cancelled` (by the
    * system or the controls hiding), without acting there, so no lock. */
   const endStick = (cancelled, value) => {
+    cancelKnobFrame();
     const { origin, centre, past, cursor } = stick;
     stick = null;
     if (cursor) {
@@ -402,11 +476,20 @@ export function createTouchControls(send, { call = null, touch = false, fade = t
     pointerdown: (event) => {
       if (stick) return;
       capture(event);
-      const origin = local(root, event);
+      const origin = local(event);
       const cursor = view === "cursor";
-      const centre = aim(origin);
-      stick = { id: event.pointerId, origin, centre, value: [0, 0], past: false, cursor };
-      showHeld(origin, centre, [0, 0], false);
+      const centre = cursor ? [0, -LOCK_REACH] : aim(origin);
+      stick = {
+        id: event.pointerId,
+        origin,
+        centre,
+        centerReach: Math.hypot(...centre),
+        value: [0, 0],
+        past: false,
+        onTarget: false,
+        cursor,
+      };
+      showHeld(origin, centre, [0, 0], false, { target: !cursor });
       if (cursor) {
         send(["cursor_stick", 0, 0]);
         return;
@@ -422,13 +505,22 @@ export function createTouchControls(send, { call = null, touch = false, fade = t
         const length = Math.hypot(...value);
         if (length > 1) value = [value[0] / length, value[1] / length];
         stick.value = value;
-        showHeld(stick.origin, stick.centre, value, false);
+        scheduleKnobAt(value, 1);
         send(["cursor_stick", ...value]);
         return;
       }
+      const past = pastRim(value, stick.centre, stick.past);
+      const hit = past && onTarget(value, stick.centre);
       stick.value = value;
-      stick.past = pastRim(value, stick.centre, stick.past);
-      showHeld(stick.origin, stick.centre, value, stick.past);
+      if (past !== stick.past) {
+        stick.past = past;
+        ring.classList.toggle("past", past);
+      }
+      if (hit !== stick.onTarget) {
+        stick.onTarget = hit;
+        ring.classList.toggle("on-target", hit);
+      }
+      scheduleKnobAt(value, past ? stick.centerReach : 1);
       send(["stick", ...value]);
     },
     pointerup: (event) => {
@@ -448,9 +540,10 @@ export function createTouchControls(send, { call = null, touch = false, fade = t
   // is in the picture (from its centre, in half its height) at its event's
   // time, with half the picture's height in CSS pixels.
   const looking = new Map(); // pointerId → standard: { at, time, speed, pending }
-  const sendLook = (event, phase, at = local(root, event)) => {
-    const half = root.clientHeight / 2;
-    const x = (at[0] - root.clientWidth / 2) / half;
+  const sendLook = (event, phase, at = local(event)) => {
+    const b = ensureLayout();
+    const half = b.height / 2;
+    const x = (at[0] - b.width / 2) / half;
     const y = (at[1] - half) / half;
     send(["look", x, y, phase, event.timeStamp, event.pointerId, half]);
   };
@@ -468,7 +561,8 @@ export function createTouchControls(send, { call = null, touch = false, fade = t
     if (!looking.has(event.pointerId)) return;
     if (mode !== "standard") return sendLook(event, "move");
     const drag = looking.get(event.pointerId);
-    const at = local(root, event);
+    if (!drag) return;
+    const at = local(event);
     const [dx, dy] = [at[0] - drag.at[0], at[1] - drag.at[1]];
     drag.at = at;
     drag.pending += Math.hypot(dx, dy);
@@ -497,7 +591,7 @@ export function createTouchControls(send, { call = null, touch = false, fade = t
   own(look, {
     pointerdown: (event) => {
       capture(event);
-      startLook(event, local(root, event));
+      startLook(event, local(event));
     },
     pointermove: lookTo,
     pointerup: (event) => endLook(event, false),
@@ -556,7 +650,7 @@ export function createTouchControls(send, { call = null, touch = false, fade = t
       pointerdown: (event) => {
         capture(event);
         const waiting = b === crouch && crouched;
-        held.set(event.pointerId, { start: local(root, event), waiting });
+        held.set(event.pointerId, { start: drags ? local(event) : null, waiting });
         b.classList.add("down");
         if (!waiting) press();
       },
@@ -565,7 +659,7 @@ export function createTouchControls(send, { call = null, touch = false, fade = t
         if (looking.has(event.pointerId)) return lookTo(event);
         const touch = held.get(event.pointerId);
         if (!touch) return;
-        const at = local(root, event);
+        const at = local(event);
         const [dx, dy] = [at[0] - touch.start[0], at[1] - touch.start[1]];
         const length = Math.hypot(dx, dy);
         if (length < DRAG) return;
@@ -739,13 +833,14 @@ export function createTouchControls(send, { call = null, touch = false, fade = t
     root.hidden = view === "hidden";
     root.classList.toggle("pda-open", pdaShown);
     root.classList.toggle("cursor", view === "cursor");
+    invalidateLayout();
     // For tests: what the controls show.
     root.dataset.view = view;
     if (view === "level" || view === "cursor") {
       wake();
     } else {
       clearTimeout(idleTimer);
-      root.classList.remove("idle");
+      if (root.classList.contains("idle")) root.classList.remove("idle");
     }
   };
   // input.js releases everything on blur and on losing pointer lock (its
