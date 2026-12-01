@@ -13,7 +13,7 @@
 
 use std::path::PathBuf;
 
-use volya_engine_core::physics::ode::harness::{compare, run, scenarios, write_all};
+use odeharness::{compare, run, scenarios, write_all};
 
 #[test]
 fn scenarios_repeat_and_the_comparison_finds_a_changed_word() {

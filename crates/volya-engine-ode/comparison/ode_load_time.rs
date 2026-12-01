@@ -11,8 +11,8 @@
 
 use std::ffi::c_void;
 
-// The library's functions, linked through volya-engine-core.
-use volya_engine_core as _;
+// The library's functions, linked through volya-engine-ode.
+use volya_engine_ode as _;
 
 unsafe extern "C" {
     fn dWorldCreate() -> *mut c_void;

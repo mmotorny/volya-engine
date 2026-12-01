@@ -924,7 +924,6 @@ dependencies = [
 name = "volya-engine-core"
 version = "0.1.0"
 dependencies = [
- "cc",
  "crc32fast",
  "md-5",
  "serde_json",
@@ -933,6 +932,7 @@ dependencies = [
  "tracing-subscriber",
  "volya-engine-formats",
  "volya-engine-installer",
+ "volya-engine-ode",
 ]
 
 [[package]]
@@ -1004,6 +1004,13 @@ name = "volya-engine-measure"
 version = "0.1.0"
 dependencies = [
  "volya-engine-common",
+]
+
+[[package]]
+name = "volya-engine-ode"
+version = "0.1.0"
+dependencies = [
+ "cc",
 ]
 
 [[package]]

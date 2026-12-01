@@ -29,7 +29,10 @@ rust_shared_library(
         "//crates/volya-engine",
         "//crates/volya-engine-formats",
         "//crates/volya-engine-installer",
-    ],
+    ] + select({
+        "//build:with_test_ops": ["//tests/odeharness:odeharness"],
+        "//conditions:default": [],
+    }),
 )
 
 STATIC = glob(["static/**"])

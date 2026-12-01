@@ -22,7 +22,7 @@ fn main() -> ExitCode {
         eprintln!("usage: ode_harness_ours DIR");
         return ExitCode::FAILURE;
     };
-    match volya_engine_core::physics::ode::harness::write_all(&PathBuf::from(dir)) {
+    match odeharness::write_all(&PathBuf::from(dir)) {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
             eprintln!("ode_harness_ours: {e}");

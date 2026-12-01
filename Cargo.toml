@@ -57,7 +57,8 @@ bytemuck = "1"
 # by our layer (volya-engine-core::diagnostics) on the registry.
 tracing = { version = "0.1", default-features = false, features = ["std"] }
 tracing-subscriber = { version = "0.3", default-features = false, features = ["registry", "std"] }
-# Builds the vendored LuaJIT (crates/volya-engine-script).
+# Builds ODE (crates/volya-engine-ode) and the vendored LuaJIT
+# (crates/volya-engine-script).
 cc = "1"
 
 [workspace.lints.rust]

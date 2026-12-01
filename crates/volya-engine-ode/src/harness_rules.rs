@@ -27,6 +27,18 @@ pub(super) struct ContactGeom {
     pub(super) g2: *mut DxGeom,
 }
 
+impl Default for ContactGeom {
+    fn default() -> Self {
+        Self {
+            pos: [0.0; 4],
+            normal: [0.0; 4],
+            depth: 0.0,
+            g1: std::ptr::null_mut(),
+            g2: std::ptr::null_mut(),
+        }
+    }
+}
+
 unsafe extern "C" {
     fn dWorldCreate() -> *mut DxWorld;
     fn dWorldDestroy(w: *mut DxWorld);

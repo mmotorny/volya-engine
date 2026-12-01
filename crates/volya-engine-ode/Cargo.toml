@@ -1,0 +1,20 @@
+# SPDX-FileCopyrightText: 2026 Maksym Motorny
+# SPDX-License-Identifier: BSD-3-Clause
+
+[package]
+name = "volya-engine-ode"
+description = "Volya Engine physics library build and runtime hooks: patched Open Dynamics Engine 0.5.0 under its BSD option."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+links = "volya_ode"
+
+[lints]
+workspace = true
+
+# Builds the Open Dynamics Engine's core from its 0.5.0 release, under its
+# BSD option (build.rs).
+[build-dependencies]
+cc.workspace = true

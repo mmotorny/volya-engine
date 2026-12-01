@@ -5,7 +5,7 @@
 //! its string-to-number conversion on every target, floating-point digits
 //! for our `printf` (csrc/volya_printf.c). On wasm32 the rest of our C
 //! library (csrc/wasm/libc.c) takes `malloc` and friends from
-//! `volya_engine_core::c_heap`.
+//! `volya_engine_core::c_heap` (`volya-engine-ode`).
 
 use std::alloc::{Layout, handle_alloc_error};
 use std::ffi::{CStr, c_char, c_int, c_void};

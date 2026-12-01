@@ -6,7 +6,7 @@
 ** against the shipped one): scenarios.c drives a library through ODE 0.5.0's
 ** public API (ODE's published names and types, declared here without its
 ** headers) and writes what it computes. win32.c runs them against the game's
-** bin\ode.dll, crates/volya-engine-core's build against ours.
+** bin\ode.dll, native.c against our build (crates/volya-engine-ode).
 **
 ** Output: per scenario, records of little-endian 32-bit words: the record's
 ** tag, its word count n, then n words (floats as their bits). The tag's low

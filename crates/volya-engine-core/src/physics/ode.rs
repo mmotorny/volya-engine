@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: BSD-3-Clause
 
 //! The solver behind [`Solver`]: the Open Dynamics Engine 0.5.0, the shipped
-//! library's base, its core built in single precision by build.rs
+//! library's base, its core built in single precision by `volya-engine-ode`
 //! (docs/architecture/simulation.md), through the few of its functions the
 //! world uses.
 //!
@@ -26,25 +26,12 @@
 
 pub mod character;
 pub mod collide;
-pub mod harness;
-#[cfg(test)]
-mod harness_rules;
-#[cfg(test)]
-mod harness_rules_2;
-#[cfg(test)]
-mod harness_rules_3;
-#[cfg(test)]
-mod harness_rules_4;
-pub mod msvc_rand;
 pub mod shell;
-pub mod x87;
+
+pub use volya_engine_ode::{Real, STEPPING, msvc_rand, x87};
 
 use std::collections::HashMap;
 use std::ffi::c_int;
-use std::sync::Mutex;
-
-/// Held by each world's parameters and step (above).
-static STEPPING: Mutex<()> = Mutex::new(());
 
 use super::contacts::level::LevelState;
 use super::contacts::{Bounds, Class};
@@ -56,9 +43,6 @@ use crate::collision::CollisionWorld;
 use crate::collision::geometry::Vec3;
 use collide::{Draft, Geom, Liquid, Probes};
 use volya_engine_formats::gamemtl::GameMaterial;
-
-/// ODE's `dReal`: single precision (`dSINGLE`, csrc/ode/include/ode/config.h).
-pub type Real = f32;
 
 #[repr(C)]
 struct DxWorld {

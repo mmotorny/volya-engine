@@ -52,8 +52,8 @@ typedef uintptr_t intP;
 #undef M_SQRT1_2
 
 /* The shipped library's floating-point environment and run time
-** (docs/behavior/physics-library.md 7, 8), from volya-engine-core
-** (src/physics/ode/x87.rs, msvc_rand.rs): its sines, cosines and arc tangents
+** (docs/behavior/physics-library.md 7, 8), from Rust (src/x87.rs,
+** src/msvc_rand.rs): its sines, cosines and arc tangents
 ** as the x87 instructions give them, and the C run time's per-thread rand.
 ** Square roots are sqrtf's: the same as fsqrt at 24-bit precision. */
 float volya_x87_sinf (float x);

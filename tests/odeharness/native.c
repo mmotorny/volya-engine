@@ -2,11 +2,11 @@
 ** SPDX-FileCopyrightText: 2026 Maksym Motorny
 ** SPDX-License-Identifier: BSD-3-Clause
 **
-** The scenarios (scenarios.c) against our build, linked into
-** volya-engine-core (its build.rs), natively and for wasm32, the
+** The scenarios (scenarios.c) against our build (crates/volya-engine-ode),
+** built by build.rs natively and for wasm32, the
 ** comparison (compare.c) natively only: the library's functions
-** directly, the run time's rand ours (physics::ode::msvc_rand), the x87
-** instructions our emulation (physics::ode::x87) and sqrtf. The environment
+** directly, the run time's rand ours (volya_engine_ode::msvc_rand), the x87
+** instructions our emulation (volya_engine_ode::x87) and sqrtf. The environment
 ** is not set: our build computes as the shipped library's does in it.
 */
 

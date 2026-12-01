@@ -1,0 +1,67 @@
+# SPDX-FileCopyrightText: 2026 Maksym Motorny
+# SPDX-License-Identifier: BSD-3-Clause
+
+load("//build:rust.bzl", "LINTS", "volya_library")
+load("@crates//:defs.bzl", "all_crate_deps")
+load("@rules_rust//cargo:defs.bzl", "cargo_build_script")
+load("@rules_rust//rust:defs.bzl", "rust_test")
+
+package(default_visibility = ["//visibility:public"])
+
+exports_files(["Cargo.toml"])
+
+# Builds the Open Dynamics Engine's core from its release (build.rs;
+# docs/architecture/build.md, Build scripts): natively with the C++
+# toolchain, for wasm32 with the pinned LLVM and its SDK's headers.
+cargo_build_script(
+    name = "build_script",
+    srcs = ["build.rs"],
+    build_script_env = select({
+        "@platforms//cpu:wasm32": {
+            "VOLYA_ODE_FAST": "$(execpath @ode_fast//:ode/src/fastdot.c)",
+            "VOLYA_ODE_LICENSE": "$(execpath @ode//:LICENSE-BSD.TXT)",
+            "VOLYA_WASM_CLANG": "$(execpath @wasm_llvm//:clang)",
+        },
+        "//conditions:default": {
+            "VOLYA_ODE_FAST": "$(execpath @ode_fast//:ode/src/fastdot.c)",
+            "VOLYA_ODE_LICENSE": "$(execpath @ode//:LICENSE-BSD.TXT)",
+        },
+    }),
+    data = glob(["csrc/**"]) + [
+        "@ode//:LICENSE-BSD.TXT",
+        "@ode//:sources",
+        "@ode_fast//:fast",
+        "@ode_fast//:ode/src/fastdot.c",
+    ] + select({
+        "@platforms//cpu:wasm32": [
+            "@wasm_llvm//:clang",
+            "@wasm_llvm//:sysroot",
+            "@wasm_llvm//:tools",
+        ],
+        "//conditions:default": [],
+    }),
+    links = "volya_ode",
+    deps = all_crate_deps(build = True),
+)
+
+volya_library(
+    name = "volya-engine-ode",
+    deps = [":build_script"],
+)
+
+# The library's load-time state (physics-harness.md 2), in a process of its
+# own: before any world is made.
+rust_test(
+    name = "ode_load_time",
+    srcs = ["comparison/ode_load_time.rs"],
+    crate_name = "ode_load_time",
+    rustc_flags = LINTS,
+    deps = [":volya-engine-ode"],
+)
+
+# This package's files, for the checks that read the tree (//:all_files).
+filegroup(
+    name = "all_files",
+    srcs = glob(["**"]),
+    visibility = ["//:__pkg__"],
+)

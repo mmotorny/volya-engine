@@ -21,7 +21,7 @@ build_tool(
 )
 
 # wasi-sdk's C and C++ headers (wasi-libc's and libc++'s), which ODE's
-# wasm32 build compiles against (crates/volya-engine-core/build.rs); none of
+# wasm32 build compiles against (crates/volya-engine-ode/build.rs); none of
 # its libraries are linked. Under the LLVM exception a binary built from
 # them needs no notice, and the archive ships none (wasi-libc's
 # musl-derived headers: #833).

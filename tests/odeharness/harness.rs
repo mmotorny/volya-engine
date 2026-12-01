@@ -9,6 +9,8 @@
 //! worker's check (the `physics_scenario` op) holds wasm32's output to the
 //! native one with.
 
+#![allow(unsafe_code)]
+
 use std::ffi::{CStr, c_char, c_int, c_void};
 #[cfg(not(target_arch = "wasm32"))]
 use std::{ffi::CString, path::Path};
@@ -57,7 +59,9 @@ pub fn scenarios() -> Vec<String> {
 /// the solver's lock is held; the first scenario reads the values the
 /// library loads with, so it is meaningful only before any world is made.
 pub fn run(i: usize) -> Vec<u32> {
-    let _turn = super::STEPPING.lock().unwrap_or_else(|e| e.into_inner());
+    let _turn = volya_engine_ode::STEPPING
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     let mut out = Vec::new();
     // SAFETY: the driver calls `append` with `out` and returns.
     unsafe { volya_ode_harness(i as c_int, append, (&raw mut out).cast()) };
