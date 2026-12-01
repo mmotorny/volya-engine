@@ -12,7 +12,11 @@
 // (`longtask` entries, where the browser has them); then LATENCY presses of
 // the right arrow, each timed from its keydown on the page to the first
 // `menu_state` showing the view turned (polled as fast as a timer allows,
-// so the figure includes up to a poll's wait).
+// so the figure includes up to a poll's wait); and LATENCY more, seen frame
+// by frame (#1379): from keydown to the page's next animation frame, the
+// number of the page's frames until the view shows turned (the state read in
+// each, after the engine's own callback on the page thread), and to the
+// page's first task after that frame.
 
 import { assert } from "./harness.js";
 import { keptSetup, keptTeardown, needsGame, sleep, state } from "./game.js";
@@ -37,6 +41,16 @@ const summary = (values) => ({
 
 const press = (code, down) =>
   document.body.dispatchEvent(new KeyboardEvent(down ? "keydown" : "keyup", { code, bubbles: true, cancelable: true }));
+
+// The page's next task, without a timer's clamping.
+const channel = new MessageChannel();
+const waiting = [];
+channel.port1.onmessage = () => waiting.shift()?.();
+const nextTask = () =>
+  new Promise((resolve) => {
+    waiting.push(resolve);
+    channel.port2.postMessage(null);
+  });
 
 const longTasks = PerformanceObserver.supportedEntryTypes?.includes("longtask");
 
@@ -93,6 +107,47 @@ async function latency() {
   }
 }
 
+/**
+ * The same press seen frame by frame: from keydown to the page's first
+ * animation frame after it, and the number of the page's frames, the state
+ * read in each (after the engine's own callback on the page thread), until
+ * the view shows turned.
+ */
+async function framesToTurn() {
+  const before = (await state()).level.yaw;
+  await sleep(50 + Math.random() * 100);
+  const start = performance.now();
+  press("ArrowRight", true);
+  try {
+    return await new Promise((resolve, reject) => {
+      let frames = 0;
+      let first = null;
+      let done = false;
+      const tick = () => {
+        if (done) return;
+        const at = performance.now();
+        const frame = ++frames;
+        first ??= at - start;
+        if (at - start > 5000) {
+          done = true;
+          reject(new Error("the view did not turn in 5 s"));
+          return;
+        }
+        requestAnimationFrame(tick);
+        state().then((s) => {
+          if (done || s.level.yaw === before) return;
+          done = true;
+          const turned = performance.now() - start;
+          nextTask().then(() => resolve({ first, frames: frame, turned, task: performance.now() - start }));
+        }, reject);
+      };
+      requestAnimationFrame(tick);
+    });
+  } finally {
+    press("ArrowRight", false);
+  }
+}
+
 export const tests = {
   ...keptSetup({ level: true }),
 
@@ -112,7 +167,17 @@ export const tests = {
       });
       const latencies = [];
       for (let i = 0; i < LATENCY; i++) latencies.push(await latency());
-      rounds.push({ still, turning, input_to_frame: summary(latencies) });
+      const framed = [];
+      for (let i = 0; i < LATENCY; i++) framed.push(await framesToTurn());
+      rounds.push({
+        still,
+        turning,
+        input_to_frame: summary(latencies),
+        to_next_frame: summary(framed.map((f) => f.first)),
+        frames_to_turn: summary(framed.map((f) => f.frames)),
+        framed_to_turn: summary(framed.map((f) => f.turned)),
+        framed_to_task: summary(framed.map((f) => f.task)),
+      });
     }
     const report = { long_tasks_observed: longTasks, rounds };
     console.log(`frame-cost ${JSON.stringify(report)}`);
@@ -124,7 +189,10 @@ export const tests = {
         .map(
           (r, i) =>
             `round ${i + 1}: still ${line(r.still)}; turning ${line(r.turning)}; ` +
-            `keydown to turned p50 ${r.input_to_frame.p50}/p90 ${r.input_to_frame.p90}/max ${r.input_to_frame.max} ms`,
+            `keydown to turned p50 ${r.input_to_frame.p50}/p90 ${r.input_to_frame.p90}/max ${r.input_to_frame.max} ms, ` +
+            `to the next frame p50 ${r.to_next_frame.p50}/p90 ${r.to_next_frame.p90} ms, ` +
+            `frames to turned p50 ${r.frames_to_turn.p50}/p90 ${r.frames_to_turn.p90}/max ${r.frames_to_turn.max}, ` +
+            `to the next task after it p50 ${r.framed_to_task.p50}/p90 ${r.framed_to_task.p90} ms`,
         )
         .join("; ") + `; ${JSON.stringify(report)}`
     );
