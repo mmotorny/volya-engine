@@ -58,6 +58,16 @@ export const tests = {
     await volya.call("vfs_selftest");
   },
 
+  "page-thread shared-memory OPFS VFS passes conformance and round-trip checks (#1261)": async () => {
+    const base = location.pathname.slice(0, location.pathname.indexOf("/__test/") + 1);
+    const { default: init, io_ring_selftest } = await import(`${base}pkg/volya_engine_web.js`);
+    await init();
+    const result = JSON.parse(await io_ring_selftest());
+    assertEqual(result.thread, "main", "thread");
+    assert(result.reads > 0 && result.hits > 0 && result.wakes > 0, JSON.stringify(result));
+    return `${result.reads} reads, ${result.hits} hits, ${result.wakes} wakes, ${result.spin_ms.toFixed(2)} ms spin`;
+  },
+
   // Before any other world is made in the engine worker (the script
   // runtime's self-test makes some): the first scenario reads the values the
   // library loads with.

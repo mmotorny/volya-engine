@@ -12,15 +12,16 @@ use std::process::ExitCode;
 use volya_engine_common::{Result, root, step};
 
 /// The measurements, each a page in `tests/browser/`.
-const MEASUREMENTS: &[&str] = &["audio-load"];
+const MEASUREMENTS: &[&str] = &["audio-load", "io-ring"];
 const TARGETS: &[&str] = &["chrome", "iphone"];
 
 const USAGE: &str = "\
 Usage: bazel run //tools/measure -- MEASUREMENT --target TARGET
 
 A measurement on demand (its figures a report, never a pass or fail):
-audio-load (12 minutes of a level's sounds) on chrome or iphone, on the test
-site.";
+audio-load (12 minutes of a level's sounds) or io-ring (page-thread OPFS
+ring read counts, spin time and load time on l01_escape) on chrome or
+iphone, on the test site.";
 
 fn main() -> ExitCode {
     volya_engine_suite::main(USAGE, |args| Some(run(args)))
@@ -76,6 +77,10 @@ mod tests {
         assert_eq!(
             parse(&["--target", "iphone", "audio-load"]),
             Ok(("audio-load", "iphone"))
+        );
+        assert_eq!(
+            parse(&["io-ring", "--target", "chrome"]),
+            Ok(("io-ring", "chrome"))
         );
     }
 

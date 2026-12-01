@@ -21,14 +21,16 @@ workspace = true
 # never in the deployed one.
 test-ops = ["volya-engine/render-selftest", "dep:volya-engine-odeharness"]
 
-[target.'cfg(target_arch = "wasm32")'.dependencies]
+[dependencies]
 volya-engine = { path = "../../crates/volya-engine" }
+serde.workspace = true
+serde_json.workspace = true
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
 volya-engine-formats = { path = "../../crates/volya-engine-formats" }
 volya-engine-installer = { path = "../../crates/volya-engine-installer" }
 volya-engine-odeharness = { path = "../../crates/volya-engine-odeharness", optional = true }
 js-sys.workspace = true
-serde.workspace = true
-serde_json.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
 wasm-bindgen.workspace = true
@@ -36,6 +38,7 @@ wasm-bindgen-futures.workspace = true
 web-sys = { workspace = true, features = [
   "Blob",
   "console",
+  "ErrorEvent",
   "EventTarget",
   "File",
   "FileReaderSync",
@@ -50,10 +53,15 @@ web-sys = { workspace = true, features = [
   "FileSystemSyncAccessHandle",
   "FileSystemSyncAccessHandleMode",
   "FileSystemSyncAccessHandleOptions",
+  "MessageEvent",
   "OffscreenCanvas",
   "Performance",
   "StorageManager",
   "WebGl2RenderingContext",
+  "Window",
+  "Worker",
   "WorkerGlobalScope",
   "WorkerNavigator",
+  "WorkerOptions",
+  "WorkerType",
 ] }

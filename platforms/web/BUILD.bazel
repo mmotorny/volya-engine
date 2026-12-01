@@ -5,7 +5,7 @@ load("//build:notices.bzl", "third_party_notices")
 load("//build:web.bzl", "web_site")
 load("@bazel_lib//lib:run_binary.bzl", "run_binary")
 load("@crates//:defs.bzl", "aliases", "all_crate_deps")
-load("@rules_rust//rust:defs.bzl", "rust_shared_library")
+load("@rules_rust//rust:defs.bzl", "rust_shared_library", "rust_test")
 
 package(default_visibility = ["//visibility:public"])
 
@@ -30,6 +30,17 @@ rust_shared_library(
         "//build:with_test_ops": ["//crates/volya-engine-odeharness"],
         "//conditions:default": [],
     }),
+)
+
+rust_test(
+    name = "volya-engine-web-unit",
+    aliases = aliases(
+        normal_dev = True,
+        proc_macro_dev = True,
+    ),
+    crate = ":volya-engine-web",
+    proc_macro_deps = all_crate_deps(proc_macro_dev = True),
+    deps = all_crate_deps(normal_dev = True),
 )
 
 STATIC = glob(["static/**"])
