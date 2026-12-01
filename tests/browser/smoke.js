@@ -753,7 +753,19 @@ export const tests = {
     const status = await volya.call("diagnostic_log_status");
     assert(status.on, "the performance log is off");
     const { text } = await volya.call("diagnostic_log");
-    assert(!JSON.parse(text).traceEvents.some((e) => e.name === "test before deleting"), "the performance log is left");
+    const restartedEvents = JSON.parse(text).traceEvents;
+    assert(!restartedEvents.some((e) => e.name === "test before deleting"), "the performance log is left");
+    const restartedAudio = restartedEvents.find(
+      (e) => e.ph === "i" && e.name === "AudioContext state" && e.pid === status.session.pid,
+    );
+    assert(
+      restartedAudio &&
+        typeof restartedAudio.args.state === "string" &&
+        restartedAudio.args.sample_rate > 0 &&
+        typeof restartedAudio.args.base_latency_ms === "number" &&
+        Number.isFinite(restartedAudio.args.base_latency_ms),
+      `restarted session AudioContext state: ${JSON.stringify(restartedAudio)}`,
+    );
     assertEqual((await names()).filter((n) => n !== "diagnostic-log"), others, "what's left in storage");
     assertEqual(await storedGameLog(), null, "the game's log is left");
     assertEqual(await volya.call("user_config"), null, "a user configuration is still read");
@@ -1405,6 +1417,7 @@ export const tests = {
       const directPid = directStatus.session.pid;
       assertEqual(JSON.parse(localStorage.getItem("volya-engine.active-game-session") ?? "null")?.pid, directPid, "active session marker recorded");
       volya.diagnostics.event("direct keepalive", { seq: 0, mixed: 12.5 });
+      await volya.call("status");
       await putGameLog("* direct keepalive\r\n");
       volya.diagnostics.end("quit", "left the game");
       await until(
@@ -1423,6 +1436,15 @@ export const tests = {
       const directTrace = JSON.parse(new TextDecoder().decode(directEntries.get("performance-log.json").bytes));
       checkTraceFormat(directTrace);
       assert(directTrace.traceEvents.every((e) => e.pid === directPid) && directTrace.traceEvents.some((e) => e.name === "direct keepalive"), "direct trace");
+      const directAudio = directTrace.traceEvents.filter((e) => e.ph === "i" && e.name === "AudioContext state");
+      assertEqual(directAudio.length, 1, "gameplay session trace records AudioContext state once on session start");
+      assert(
+        typeof directAudio[0].args.state === "string" &&
+          directAudio[0].args.sample_rate > 0 &&
+          typeof directAudio[0].args.base_latency_ms === "number" &&
+          Number.isFinite(directAudio[0].args.base_latency_ms),
+        `gameplay session AudioContext state: ${JSON.stringify(directAudio[0])}`,
+      );
 
       // 2. Offline <= 63 KiB sessions: fall back to OPFS pending-logs/, clear raw logs once persisted, cap to latest 3.
       failNetwork = true;
@@ -1556,6 +1578,10 @@ export const tests = {
       assert(wrappedEvs.some((e) => e.name === "session" && e.args.version), "chunk[0] session device/version preserved");
       assertEqual(wrappedEvs.find((e) => e.name === "settings")?.args.vid_mode, "2560x1440", "chunk[0] settings preserved");
       assertEqual(wrappedEvs.find((e) => e.name === "video mode")?.args.width, 2560, "chunk[0] video mode preserved");
+      assert(
+        wrappedEvs.some((e) => e.name === "AudioContext state" && e.args.sample_rate > 0),
+        "chunk[0] AudioContext state preserved",
+      );
       assertEqual(wrappedEvs.at(-1)?.name, "engine.end", "wrapped trace ends with engine.end");
       assert(wrappedLog.startsWith("* Detected CPU: WebAssembly\r\nInitializing File System...\r\n* period=0000 step=00 "), "chunk[0] game log preserved");
 

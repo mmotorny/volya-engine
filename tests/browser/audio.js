@@ -255,6 +255,20 @@ export const tests = {
     // (`bazel run //tools/sim`); otherwise the continuity test skips.
     for (const event of ["pointerdown", "touchend"]) addEventListener(event, () => live.resume());
     await volya.call("launch");
+    const launchSession = await volya.call("diagnostic_log_status");
+    const launchEvents = JSON.parse((await volya.call("diagnostic_log")).text).traceEvents;
+    const launchAudio = launchEvents.find(
+      (e) => e.ph === "i" && e.name === "AudioContext state" && e.pid === launchSession.session.pid,
+    );
+    assert(
+      launchAudio &&
+        typeof launchAudio.args.state === "string" &&
+        launchAudio.args.sample_rate > 0 &&
+        typeof launchAudio.args.base_latency_ms === "number" &&
+        Number.isFinite(launchAudio.args.base_latency_ms) &&
+        launchAudio.args.base_latency_ms >= 0,
+      `launch AudioContext state: ${JSON.stringify(launchAudio)}`,
+    );
     // The logos, then the title menu's New Game with its first difficulty.
     await until((s) => s.phase === "startup", "the logo sequence");
     for (let i = 0; i < 40; i++) {

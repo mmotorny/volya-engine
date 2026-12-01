@@ -76,12 +76,19 @@ function flushDirty() {
   return flushing;
 }
 
+let lastDiagPid = null;
 /** Syncs `diagnostics.js` and crash-recovery tracking with the live wasm session. */
 function syncDiagnosticsSession() {
   if (!engine) return;
   try {
     const raw = engine.diagnostics_current_session();
-    diagnostics.setStatus(raw ? { on: true, session: JSON.parse(raw) } : { on: false, session: null });
+    const session = raw ? JSON.parse(raw) : null;
+    diagnostics.setStatus(session ? { on: true, session } : { on: false, session: null });
+    const nextPid = session?.pid ?? null;
+    if (nextPid !== lastDiagPid) {
+      lastDiagPid = nextPid;
+      if (nextPid !== null && audio) logAudioState(audio);
+    }
     const activePid = engine.diagnostics_active_game_session();
     if (Number.isInteger(activePid)) logUpload.noteActiveGameSession(activePid);
   } catch {
@@ -545,6 +552,7 @@ async function startEngine() {
   engine.set_coarse_pointer(matchMedia("(pointer: coarse)").matches);
   engine.set_console_focused(consoleEntry.isFocused());
   logging = Boolean(diagStatus?.on);
+  lastDiagPid = diagStatus?.on ? (diagStatus.session?.pid ?? null) : null;
   diagnostics.setStatus(diagStatus);
   for (const item of earlyDiag.splice(0)) handleDiag(item);
   reportFullScreen();
