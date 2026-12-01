@@ -1,28 +1,33 @@
 // SPDX-FileCopyrightText: 2026 Maksym Motorny
 // SPDX-License-Identifier: BSD-3-Clause
 
-// Parked OPFS I/O worker (docs/architecture/web-platform.md, #1259, #1261):
-// plain JavaScript, no wasm. Owns the session's `FileSystemSyncAccessHandle`s
-// and saved-game `File` snapshots.
+// Parked OPFS I/O worker (docs/architecture/web-platform.md, #1259, #1261,
+// #1289): plain JavaScript, no wasm. Owns the session's
+// `FileSystemSyncAccessHandle`s and saved-game `File` snapshots.
 //
-// Two channels share one worker:
-// 1. Synchronous hot path (`serviceLoop`, parked in `Atomics.wait`):
-//    `OP_READ` (mounted game files via `handle.read`), `OP_READ_SNAPSHOT`
-//    (`.sav` byte snapshots captured during async listing), `OP_WRITE` /
-//    `OP_APPEND` / `OP_READ_WRITABLE` (`user.ltx` and `logs/xray_player.log`
-//    mirrored in worker memory), and `OP_DIAG_*` (`diagnostic-log/0` … `7`
-//    mirrored in worker memory). In WebKit (measured on the iOS Simulator),
-//    async OPFS Promises, `FileReaderSync` on OPFS `File` blobs, and
-//    `FileSystemSyncAccessHandle` quota/lifetime IPC (`write` growing
-//    capacity, `truncate`, `close`) all route through the WebContent
+// Three channels share one worker:
+// 1. Synchronous hot path (`serviceLoop`, parked in `Atomics.wait` on
+//    `WAKE_SEQ`): `OP_READ` (mounted game files via `handle.read`),
+//    `OP_READ_SNAPSHOT` (`.sav` byte snapshots captured during async listing),
+//    and `OP_WRITE` / `OP_APPEND` / `OP_READ_WRITABLE` (`user.ltx` and
+//    `logs/xray_player.log` mirrored in worker memory). In WebKit (measured on
+//    the iOS Simulator), async OPFS Promises, `FileReaderSync` on OPFS `File`
+//    blobs, and `FileSystemSyncAccessHandle` quota/lifetime IPC (`write`
+//    growing capacity, `truncate`, `close`) all route through the WebContent
 //    main-thread RunLoop and deadlock if `Window` is spinning in
-//    `Atomics.load`; `handle.read` operates directly on the worker's fd.
-// 2. Asynchronous OPFS setup, flush and directory requests (`postMessage` +
-//    `OP_YIELD`, serialized on `msgQueue`): `Window` posts a request, wakes
-//    `serviceLoop` with `OP_YIELD`, and `await`s the reply Promise while
-//    keeping `Window`'s RunLoop free. Dirty writable and diagnostic buffers
-//    flush to their held `FileSystemSyncAccessHandle`s on `flush` and before
-//    any close or directory read.
+//    `Atomics.load`; `handle.read` and `handle.write` within pre-allocated
+//    capacity operate directly on the worker's fd.
+// 2. Fire-and-forget diagnostic write-behind (`diag_batch` on `onmessage`,
+//    woken via `DIAG_PENDING` + `WAKE_SEQ` without `ASYNC_PENDING`): the 8
+//    `diagnostic-log/0` … `7` handles are pre-sized once to 256 KiB at open
+//    with a `0x00` sentinel byte after the logical end, so steady-state appends
+//    and segment wraps write within capacity and flush synchronously on the
+//    worker fd with zero `truncate()` calls and zero RunLoop IPC.
+// 3. Asynchronous OPFS setup, flush and directory requests (`postMessage` +
+//    `ASYNC_PENDING` + `WAKE_SEQ`, serialized on `msgQueue`): `Window` posts a
+//    request and `await`s the reply Promise while keeping `Window`'s RunLoop
+//    free. Dirty writable buffers flush to OPFS on `flush` and before any
+//    close or directory read.
 
 const CONTROL_WORDS = 16;
 const CONTROL_BYTES = CONTROL_WORDS * 4;
@@ -42,6 +47,9 @@ const RESULT_LO = 9;
 const RESULT_HI = 10;
 const WORKER_STAGE = 11;
 const DIRTY = 12;
+const ASYNC_PENDING = 13;
+const DIAG_PENDING = 14;
+const WAKE_SEQ = 15;
 
 // STATE values.
 const STATE_IDLE = 0;
@@ -62,12 +70,6 @@ const OP_WRITE = 3;
 const OP_APPEND = 4;
 const OP_READ_WRITABLE = 5;
 const OP_CLOSE_SAVES = 9;
-const OP_DIAG_LEN = 12;
-const OP_DIAG_READ = 13;
-const OP_DIAG_WRITE = 14;
-const OP_DIAG_TRUNCATE = 15;
-const OP_DIAG_FLUSH = 16;
-const OP_YIELD = 21;
 
 // OP_WRITE / OP_APPEND flags.
 const WRITE_TRUNCATE = 1;
@@ -80,6 +82,8 @@ const USER_CONFIG = "user.ltx";
 const LOGS = "logs";
 const DIAG_DIR = "diagnostic-log";
 const DIAG_SEGMENTS = 8;
+const DIAG_SEGMENT_BYTES = 256 * 1024;
+const ZERO_BYTE = new Uint8Array([0]);
 const CONFIG_ATTEMPTS = 20;
 const CONFIG_RETRY_MS = 25;
 const CLOSED_WAIT_MS = 5000;
@@ -97,7 +101,7 @@ let parkTimer = 0;
 
 /** Read-only `FileSystemSyncAccessHandle`s indexed by `fileId`. */
 const vfsHandles = [];
-/** Pre-opened read-write slots (`{ path, handle, buf, len, existed, written, dirty }`). */
+/** Pre-opened read-write mirror slots (`{ path, buf, len, existed, written, dirty }`). */
 const writableHandles = [];
 let configuredWritables = [];
 /** Saved-game `File` (`Blob`) snapshots keyed by `snapshotId`. */
@@ -105,7 +109,7 @@ const snapshots = new Map();
 /** Map from saved-game path (`foo.sav`) to `snapshotId`, for deletion cleanup. */
 const snapshotIdsByPath = new Map();
 let nextSnapshotId = 1;
-/** Open diagnostic segments (`{ handle, buf, len, dirty }`) for `diagnostic-log/0` … `7`. */
+/** Pre-sized 256 KiB `FileSystemSyncAccessHandle`s for `diagnostic-log/0` … `7`. */
 let diagSegments = null;
 
 let sharedReadWorks = true;
@@ -196,36 +200,46 @@ function markDirty(entry) {
 function updateDirtyFlag() {
   if (!ctrl) return;
   const anyWritable = writableHandles.some((e) => e?.dirty);
-  const anyDiag = diagSegments ? diagSegments.some((s) => s?.dirty) : false;
-  Atomics.store(ctrl, DIRTY, anyWritable || anyDiag ? 1 : 0);
+  Atomics.store(ctrl, DIRTY, anyWritable ? 1 : 0);
 }
 
-function flushWritableEntry(entry) {
-  if (!entry?.handle || !entry.dirty) return;
-  if (entry.len > 0) {
-    entry.handle.write(entry.buf.subarray(0, entry.len), { at: 0 });
-  }
-  entry.handle.truncate(entry.len);
-  entry.handle.flush();
-  entry.dirty = false;
-}
-
-function flushDiagSegments() {
-  if (!diagSegments) return;
-  for (const seg of diagSegments) {
-    if (!seg?.handle || !seg.dirty) continue;
-    if (seg.len > 0) {
-      seg.handle.write(seg.buf.subarray(0, seg.len), { at: 0 });
+async function flushWritableEntry(entry) {
+  if (!entry || !entry.dirty) return;
+  await withConfigRetry(async () => {
+    const handle = await openReadWrite(namespaceDir, entry.path);
+    try {
+      if (entry.len > 0) {
+        handle.write(entry.buf.subarray(0, entry.len), { at: 0 });
+      }
+      handle.truncate(entry.len);
+      handle.flush();
+    } finally {
+      handle.close();
     }
-    seg.handle.truncate(seg.len);
-    seg.handle.flush();
-    seg.dirty = false;
+  });
+  entry.dirty = false;
+  entry.existed = true;
+}
+
+function applyDiagBatch(ops) {
+  if (!diagSegments || !Array.isArray(ops)) return;
+  const touched = new Set();
+  for (const op of ops) {
+    const handle = diagSegments[op.segment];
+    if (!handle) continue;
+    const bytes = op.bytes instanceof Uint8Array ? op.bytes : new Uint8Array(op.bytes);
+    if (bytes.byteLength > 0) {
+      handle.write(bytes, { at: op.at });
+      touched.add(handle);
+    }
+  }
+  for (const handle of touched) {
+    handle.flush();
   }
 }
 
-function flushAllDirty() {
-  for (const entry of writableHandles) flushWritableEntry(entry);
-  flushDiagSegments();
+async function flushAllDirty() {
+  for (const entry of writableHandles) await flushWritableEntry(entry);
   updateDirtyFlag();
 }
 
@@ -252,23 +266,6 @@ async function existingSubdir(dir, path) {
     return await openSubdir(dir, path, false);
   } catch (error) {
     if (isNotFoundError(error)) return null;
-    throw error;
-  }
-}
-
-async function fileExists(root, path) {
-  const parts = normalizeParts(path);
-  const name = parts.pop();
-  if (!name) return false;
-  try {
-    let dir = root;
-    for (const part of parts) {
-      dir = await dir.getDirectoryHandle(part, { create: false });
-    }
-    await dir.getFileHandle(name, { create: false });
-    return true;
-  } catch (error) {
-    if (isNotFoundError(error)) return false;
     throw error;
   }
 }
@@ -348,81 +345,81 @@ function closeVfsHandles() {
   vfsHandles.length = 0;
 }
 
-async function closeAndCleanWritableHandles(flushFirst = true) {
-  const untouched = [];
-  for (const entry of writableHandles) {
-    if (flushFirst) {
+async function readExistingBytes(root, path) {
+  const parts = normalizeParts(path);
+  const name = parts.pop();
+  if (!name) return null;
+  try {
+    let dir = root;
+    for (const part of parts) {
+      dir = await dir.getDirectoryHandle(part, { create: false });
+    }
+    const fileHandle = await dir.getFileHandle(name, { create: false });
+    return await withConfigRetry(async () => {
+      const handle = await openReadOnly(fileHandle);
       try {
-        flushWritableEntry(entry);
+        const out = new Uint8Array(handle.getSize());
+        if (out.byteLength > 0) handle.read(out, { at: 0 });
+        return out;
+      } finally {
+        handle.close();
+      }
+    });
+  } catch (error) {
+    if (isNotFoundError(error)) return null;
+    throw error;
+  }
+}
+
+async function closeAndCleanWritableHandles(flushFirst = true) {
+  if (flushFirst) {
+    for (const entry of writableHandles) {
+      try {
+        await flushWritableEntry(entry);
       } catch {
         // Best-effort flush on teardown.
       }
     }
-    try {
-      entry?.handle?.close();
-    } catch {
-      // Already closed.
-    }
-    if (entry && !entry.existed && !entry.written) {
-      untouched.push(entry.path);
-    }
   }
   writableHandles.length = 0;
   updateDirtyFlag();
-  for (const path of untouched) {
-    await removePath(namespaceDir, path, false, false, true);
-  }
 }
 
 async function openWritableSlots(paths) {
   await closeAndCleanWritableHandles(true);
   const opened = [];
-  try {
-    for (const raw of paths) {
-      const path = normalizeParts(raw).join("/");
-      const existed = await fileExists(namespaceDir, path);
-      const handle = await withConfigRetry(() => openReadWrite(namespaceDir, path));
-      const slot = writableHandles.length;
-      const size = existed ? handle.getSize() : 0;
-      const buf = new Uint8Array(Math.max(size, 4096));
-      if (size > 0) handle.read(buf.subarray(0, size), { at: 0 });
-      writableHandles.push({
-        path,
-        handle,
-        buf,
-        len: size,
-        existed,
-        written: existed,
-        dirty: false,
-      });
-      opened.push({ slot, path, existed, size });
-    }
-    updateDirtyFlag();
-    return opened;
-  } catch (error) {
-    await closeAndCleanWritableHandles(false);
-    throw error;
+  for (const raw of paths) {
+    const path = normalizeParts(raw).join("/");
+    const existing = await readExistingBytes(namespaceDir, path);
+    const existed = existing !== null;
+    const size = existing ? existing.byteLength : 0;
+    const buf = new Uint8Array(Math.max(size, 4096));
+    if (existing && size > 0) buf.set(existing, 0);
+    const slot = writableHandles.length;
+    writableHandles.push({
+      path,
+      buf,
+      len: size,
+      existed,
+      written: existed,
+      dirty: false,
+    });
+    opened.push({ slot, path, existed, size });
   }
+  updateDirtyFlag();
+  return opened;
 }
 
-function closeDiagHandles(flushFirst = true) {
+function closeDiagHandles() {
   if (!diagSegments) return;
-  if (flushFirst) {
+  for (const handle of diagSegments) {
     try {
-      flushDiagSegments();
-    } catch {
-      // Best-effort flush on teardown.
-    }
-  }
-  for (const seg of diagSegments) {
-    try {
-      seg?.handle?.close();
+      handle?.close();
     } catch {
       // Already closed.
     }
   }
   diagSegments = null;
-  updateDirtyFlag();
 }
 
 function clearSnapshots() {
@@ -517,10 +514,10 @@ async function collectSavedGames() {
 }
 
 async function openDiagnosticsStore(create, waitClosed) {
-  closeDiagHandles(true);
+  closeDiagHandles();
   if (!create) {
     const existing = await existingSubdir(namespaceDir, DIAG_DIR);
-    if (!existing) return { sizes: null, waitedMs: 0, notFound: true };
+    if (!existing) return { segments: null, waitedMs: 0, notFound: true };
   }
   const start = performance.now();
   let waited = false;
@@ -532,17 +529,31 @@ async function openDiagnosticsStore(create, waitClosed) {
         const file = await dir.getFileHandle(String(i), { create: true });
         opened.push(await file.createSyncAccessHandle());
       }
-      const sizes = [];
-      diagSegments = opened.map((handle) => {
-        const size = handle.getSize();
-        sizes.push(size);
-        const buf = new Uint8Array(Math.max(size, DATA_BYTES));
-        if (size > 0) handle.read(buf.subarray(0, size), { at: 0 });
-        return { handle, buf, len: size, dirty: false };
+      const scratch = new Uint8Array(DIAG_SEGMENT_BYTES);
+      const segments = opened.map((handle) => {
+        const diskSize = handle.getSize();
+        let len = 0;
+        if (diskSize > 0 && diskSize <= DIAG_SEGMENT_BYTES) {
+          const n = handle.read(scratch.subarray(0, diskSize), { at: 0 });
+          const nul = scratch.subarray(0, n).indexOf(0);
+          len = nul >= 0 ? nul : n;
+        }
+        const logical = len > 0 ? scratch.slice(0, len) : new Uint8Array(0);
+        let changed = false;
+        if (diskSize !== DIAG_SEGMENT_BYTES) {
+          handle.truncate(DIAG_SEGMENT_BYTES);
+          changed = true;
+        }
+        if (diskSize > DIAG_SEGMENT_BYTES || (changed && len < DIAG_SEGMENT_BYTES)) {
+          handle.write(ZERO_BYTE, { at: len });
+          changed = true;
+        }
+        if (changed) handle.flush();
+        return logical;
       });
-      updateDirtyFlag();
+      diagSegments = opened;
       const waitedMs = waited ? Math.round(performance.now() - start) : 0;
-      return { sizes, waitedMs, notFound: false };
+      return { segments, waitedMs, notFound: false };
     } catch (error) {
       for (const h of opened) {
         try {
@@ -553,7 +564,7 @@ async function openDiagnosticsStore(create, waitClosed) {
       }
       if (
         waitClosed &&
-        error?.name === "NoModificationAllowedError" &&
+        isLockError(error) &&
         performance.now() - start < CLOSED_WAIT_MS
       ) {
         waited = true;
@@ -565,11 +576,9 @@ async function openDiagnosticsStore(create, waitClosed) {
   }
 }
 
-/** Runs a purely synchronous ring operation; returns `"yield"` on `OP_YIELD`, or `"ok"`. */
+/** Runs a purely synchronous ring operation. */
 function runSyncOp(op) {
   switch (op) {
-    case OP_YIELD:
-      return "yield";
     case OP_READ: {
       const fileId = Atomics.load(ctrl, ARG0);
       const len = Atomics.load(ctrl, ARG1);
@@ -577,15 +586,15 @@ function runSyncOp(op) {
       const handle = vfsHandles[fileId];
       if (!handle) {
         finishError(STATUS_NOT_FOUND, `invalid file id ${fileId}`);
-        return "ok";
+        return;
       }
       if (len < 0 || len > DATA_BYTES) {
         finishError(STATUS_INVALID, `invalid read length ${len}`);
-        return "ok";
+        return;
       }
       const n = readFromHandle(handle, len, offset);
       finishOk(n);
-      return "ok";
+      return;
     }
     case OP_READ_SNAPSHOT: {
       const snapshotId = Atomics.load(ctrl, ARG0);
@@ -594,16 +603,16 @@ function runSyncOp(op) {
       const bytes = snapshots.get(snapshotId);
       if (!bytes) {
         finishError(STATUS_NOT_FOUND, `no snapshot ${snapshotId}`);
-        return "ok";
+        return;
       }
       if (len < 0 || len > DATA_BYTES) {
         finishError(STATUS_INVALID, `invalid snapshot read length ${len}`);
-        return "ok";
+        return;
       }
       const avail = offset >= bytes.byteLength ? 0 : Math.min(len, bytes.byteLength - offset);
       if (avail > 0) dataView.set(bytes.subarray(offset, offset + avail), 0);
       finishOk(avail, bytes.byteLength);
-      return "ok";
+      return;
     }
     case OP_WRITE: {
       const slot = Atomics.load(ctrl, ARG0);
@@ -613,7 +622,7 @@ function runSyncOp(op) {
       const entry = writableHandles[slot];
       if (!entry || dataLen < 0 || dataLen > DATA_BYTES) {
         finishError(STATUS_INVALID, `invalid writable slot (${slot}, ${dataLen})`);
-        return "ok";
+        return;
       }
       const end = offset + dataLen;
       ensureBufCapacity(entry, end);
@@ -623,7 +632,7 @@ function runSyncOp(op) {
       entry.written = true;
       markDirty(entry);
       finishOk(dataLen, entry.len);
-      return "ok";
+      return;
     }
     case OP_APPEND: {
       const slot = Atomics.load(ctrl, ARG0);
@@ -631,7 +640,7 @@ function runSyncOp(op) {
       const entry = writableHandles[slot];
       if (!entry || dataLen < 0 || dataLen > DATA_BYTES) {
         finishError(STATUS_INVALID, `invalid writable append (${slot}, ${dataLen})`);
-        return "ok";
+        return;
       }
       const end = entry.len + dataLen;
       ensureBufCapacity(entry, end);
@@ -640,7 +649,7 @@ function runSyncOp(op) {
       entry.written = true;
       markDirty(entry);
       finishOk(dataLen, entry.len);
-      return "ok";
+      return;
     }
     case OP_READ_WRITABLE: {
       const slot = Atomics.load(ctrl, ARG0);
@@ -649,121 +658,57 @@ function runSyncOp(op) {
       const entry = writableHandles[slot];
       if (!entry || maxLen < 0 || maxLen > DATA_BYTES) {
         finishError(STATUS_INVALID, `invalid writable read (${slot}, ${maxLen})`);
-        return "ok";
+        return;
       }
       if (!entry.written) {
         finishError(STATUS_NOT_FOUND, "writable file has not been written");
-        return "ok";
+        return;
       }
       const size = entry.len;
       const avail = offset >= size ? 0 : Math.min(maxLen, size - offset);
       if (avail > 0) dataView.set(entry.buf.subarray(offset, offset + avail), 0);
       finishOk(avail, size);
-      return "ok";
+      return;
     }
     case OP_CLOSE_SAVES: {
       clearSnapshots();
       finishOk(0);
-      return "ok";
-    }
-    case OP_DIAG_LEN: {
-      const segment = Atomics.load(ctrl, ARG0);
-      const seg = diagSegments?.[segment];
-      if (!seg) {
-        finishError(STATUS_INVALID, `diagnostic segment ${segment} is not open`);
-        return "ok";
-      }
-      finishOk(0, seg.len);
-      return "ok";
-    }
-    case OP_DIAG_READ: {
-      const segment = Atomics.load(ctrl, ARG0);
-      const len = Atomics.load(ctrl, ARG1);
-      const offset = readU64(OFFSET_LO, OFFSET_HI);
-      const seg = diagSegments?.[segment];
-      if (!seg || len < 0 || len > DATA_BYTES) {
-        finishError(STATUS_INVALID, `invalid diagnostic read (${segment}, ${len})`);
-        return "ok";
-      }
-      const avail = offset >= seg.len ? 0 : Math.min(len, seg.len - offset);
-      if (avail > 0) dataView.set(seg.buf.subarray(offset, offset + avail), 0);
-      finishOk(avail);
-      return "ok";
-    }
-    case OP_DIAG_WRITE: {
-      const segment = Atomics.load(ctrl, ARG0);
-      const len = Atomics.load(ctrl, ARG1);
-      const offset = readU64(OFFSET_LO, OFFSET_HI);
-      const seg = diagSegments?.[segment];
-      if (!seg || len < 0 || len > DATA_BYTES) {
-        finishError(STATUS_INVALID, `invalid diagnostic write (${segment}, ${len})`);
-        return "ok";
-      }
-      const end = offset + len;
-      ensureBufCapacity(seg, end);
-      if (offset > seg.len) seg.buf.fill(0, seg.len, offset);
-      if (len > 0) seg.buf.set(dataView.subarray(0, len), offset);
-      if (end > seg.len) seg.len = end;
-      markDirty(seg);
-      finishOk(len);
-      return "ok";
-    }
-    case OP_DIAG_TRUNCATE: {
-      const segment = Atomics.load(ctrl, ARG0);
-      const len = readU64(OFFSET_LO, OFFSET_HI);
-      const seg = diagSegments?.[segment];
-      if (!seg) {
-        finishError(STATUS_INVALID, `diagnostic segment ${segment} is not open`);
-        return "ok";
-      }
-      ensureBufCapacity(seg, len);
-      if (len > seg.len) seg.buf.fill(0, seg.len, len);
-      seg.len = len;
-      markDirty(seg);
-      finishOk(0);
-      return "ok";
-    }
-    case OP_DIAG_FLUSH: {
-      if (!diagSegments) {
-        finishError(STATUS_INVALID, "diagnostic store is not open");
-        return "ok";
-      }
-      finishOk(0);
-      return "ok";
+      return;
     }
     default: {
       finishError(STATUS_INVALID, `unknown sync op ${op}`);
-      return "ok";
+      return;
     }
   }
 }
 
 /** Purely synchronous `Atomics.wait` loop: zero Promises while `Window` spins. */
 function serviceLoop() {
-  while (!closed) {
+  while (!closed && !handlingAsync && Atomics.load(ctrl, ASYNC_PENDING) === 0) {
     Atomics.store(ctrl, WORKER_STAGE, 1);
     while (Atomics.load(ctrl, STATE) !== STATE_BUSY) {
-      const cur = Atomics.load(ctrl, STATE);
-      if (cur === STATE_BUSY) break;
-      Atomics.wait(ctrl, STATE, cur);
+      const seq = Atomics.load(ctrl, WAKE_SEQ);
+      if (Atomics.load(ctrl, STATE) === STATE_BUSY) break;
+      if (Atomics.load(ctrl, ASYNC_PENDING) !== 0) {
+        Atomics.store(ctrl, WORKER_STAGE, 3);
+        return;
+      }
+      if (Atomics.load(ctrl, DIAG_PENDING) !== 0) {
+        Atomics.store(ctrl, WORKER_STAGE, 3);
+        schedulePark();
+        return;
+      }
+      Atomics.wait(ctrl, WAKE_SEQ, seq);
     }
     const op = Atomics.load(ctrl, OP);
     Atomics.store(ctrl, WORKER_STAGE, 2);
-    let outcome = "ok";
     try {
-      outcome = runSyncOp(op);
+      runSyncOp(op);
     } catch (error) {
       finishError(statusOf(error), error);
     }
-    if (outcome === "yield") {
-      // Return to the worker's event loop so `onmessage` runs its async OPFS
-      // request while `Window` is awaiting (not spinning).
-      Atomics.store(ctrl, WORKER_STAGE, 3);
-      return;
-    }
     Atomics.store(ctrl, STATE, STATE_DONE);
     Atomics.notify(ctrl, STATE, 1);
-    if (outcome === "close") return;
   }
 }
 
@@ -774,10 +719,10 @@ function serviceLoop() {
  * preceding `postMessage` from flushing to `Window`.
  */
 function schedulePark() {
-  if (closed || handlingAsync || parkTimer !== 0) return;
+  if (closed || handlingAsync || Atomics.load(ctrl, ASYNC_PENDING) !== 0 || parkTimer !== 0) return;
   parkTimer = setTimeout(() => {
     parkTimer = 0;
-    if (!closed && !handlingAsync) serviceLoop();
+    if (!closed && !handlingAsync && Atomics.load(ctrl, ASYNC_PENDING) === 0) serviceLoop();
   }, 0);
 }
 
@@ -793,20 +738,23 @@ async function handleAsyncRequest(req) {
       return {};
     }
     case "flush": {
-      flushAllDirty();
+      await flushAllDirty();
+      return {};
+    }
+    case "diag_sync": {
       return {};
     }
     case "write_file": {
       const path = normalizeParts(req.path).join("/");
       const bytes = req.bytes instanceof Uint8Array ? req.bytes : new Uint8Array(req.bytes);
       const slotEntry = writableHandles.find((e) => e?.path === path);
-      if (slotEntry?.handle) {
+      if (slotEntry) {
         ensureBufCapacity(slotEntry, bytes.byteLength);
         if (bytes.byteLength > 0) slotEntry.buf.set(bytes, 0);
         slotEntry.len = bytes.byteLength;
         slotEntry.written = true;
         slotEntry.dirty = true;
-        flushWritableEntry(slotEntry);
+        await flushWritableEntry(slotEntry);
         updateDirtyFlag();
         return {};
       }
@@ -825,33 +773,51 @@ async function handleAsyncRequest(req) {
     case "read_file": {
       const path = normalizeParts(req.path).join("/");
       const slotEntry = writableHandles.find((e) => e?.path === path);
-      if (slotEntry?.handle) {
-        if (!slotEntry.written) return { present: false };
-        flushWritableEntry(slotEntry);
+      if (slotEntry?.dirty) {
+        await flushWritableEntry(slotEntry);
         updateDirtyFlag();
-        const out = slotEntry.buf.slice(0, slotEntry.len);
-        return { present: true, bytes: out };
       }
+      const bytes = await readExistingBytes(namespaceDir, path);
+      if (slotEntry) {
+        if (bytes) {
+          ensureBufCapacity(slotEntry, bytes.byteLength);
+          if (bytes.byteLength > 0) slotEntry.buf.set(bytes, 0);
+          slotEntry.len = bytes.byteLength;
+          slotEntry.written = true;
+          slotEntry.existed = true;
+        } else {
+          slotEntry.len = 0;
+          slotEntry.written = false;
+          slotEntry.existed = false;
+        }
+      }
+      return bytes ? { present: true, bytes } : { present: false };
+    }
+    case "exists": {
+      const path = normalizeParts(req.path).join("/");
+      for (const entry of writableHandles) {
+        if (entry?.dirty && (entry.path === path || entry.path.startsWith(`${path}/`))) {
+          await flushWritableEntry(entry);
+        }
+      }
+      updateDirtyFlag();
       const parts = normalizeParts(path);
       const name = parts.pop();
-      if (!name) throw new Error("empty file path");
+      if (!name) return { present: true };
       try {
         let dir = namespaceDir;
         for (const part of parts) {
           dir = await dir.getDirectoryHandle(part, { create: false });
         }
-        const fileHandle = await dir.getFileHandle(name, { create: false });
-        const bytes = await withConfigRetry(async () => {
-          const handle = await openReadOnly(fileHandle);
-          try {
-            const out = new Uint8Array(handle.getSize());
-            if (out.byteLength > 0) handle.read(out, { at: 0 });
-            return out;
-          } finally {
-            handle.close();
-          }
-        });
-        return { present: true, bytes };
+        try {
+          await dir.getFileHandle(name, { create: false });
+          return { present: true };
+        } catch (fileErr) {
+          if (fileErr?.name === "TypeMismatchError") return { present: true };
+          if (!isNotFoundError(fileErr)) throw fileErr;
+          await dir.getDirectoryHandle(name, { create: false });
+          return { present: true };
+        }
       } catch (error) {
         if (isNotFoundError(error)) return { present: false };
         throw error;
@@ -859,6 +825,16 @@ async function handleAsyncRequest(req) {
     }
     case "delete": {
       const parts = normalizeParts(req.path);
+      const normPath = parts.join("/");
+      for (const entry of writableHandles) {
+        if (entry && (entry.path === normPath || entry.path.startsWith(`${normPath}/`))) {
+          entry.len = 0;
+          entry.written = false;
+          entry.existed = false;
+          entry.dirty = false;
+        }
+      }
+      updateDirtyFlag();
       if (parts[0] === SAVED_GAMES && parts.length > 1) {
         const rel = parts.slice(1).join("\\");
         const snapId = snapshotIdsByPath.get(rel);
@@ -892,15 +868,15 @@ async function handleAsyncRequest(req) {
       return { json: JSON.stringify(saves) };
     }
     case "open_diagnostics": {
-      const { sizes, waitedMs, notFound } = await openDiagnosticsStore(
+      const { segments, waitedMs, notFound } = await openDiagnosticsStore(
         Boolean(req.create),
         Boolean(req.waitClosed),
       );
-      if (notFound) return { json: "null" };
-      return { json: JSON.stringify({ sizes, waited_ms: waitedMs }) };
+      if (notFound) return { found: false };
+      return { found: true, waited_ms: waitedMs, segments };
     }
     case "close_diagnostics": {
-      closeDiagHandles(!req.deleteDir);
+      closeDiagHandles();
       let deleted = true;
       if (req.deleteDir) {
         try {
@@ -915,7 +891,7 @@ async function handleAsyncRequest(req) {
       closed = true;
       await closeAndCleanWritableHandles(true);
       closeVfsHandles();
-      closeDiagHandles(true);
+      closeDiagHandles();
       clearSnapshots();
       return {};
     }
@@ -973,6 +949,7 @@ async function dispatchMessage(data) {
       }
 
       let diagnosticsOpen = null;
+      let diagnosticsSegments = null;
       let diagnosticsError = null;
       if (diagnostics) {
         try {
@@ -981,7 +958,8 @@ async function dispatchMessage(data) {
             Boolean(diagnostics.waitClosed),
           );
           if (!opened.notFound) {
-            diagnosticsOpen = { sizes: opened.sizes, waited_ms: opened.waitedMs };
+            diagnosticsOpen = { waited_ms: opened.waitedMs };
+            diagnosticsSegments = opened.segments;
           }
         } catch (error) {
           diagnosticsError = errorText(error);
@@ -991,24 +969,29 @@ async function dispatchMessage(data) {
       mounted = true;
       Atomics.store(ctrl, STATE, STATE_IDLE);
       Atomics.store(ctrl, WORKER_STAGE, 10);
-      postMessage({
-        type: "mounted",
-        json: JSON.stringify({
-          vfs: vfs && !vfs.error ? { files: vfs.files, dirs: vfs.dirs } : null,
-          vfs_error: vfs?.error ?? null,
-          writables,
-          namespace_entries: namespaceEntries,
-          saves,
-          saves_error: savesError,
-          diagnostics: diagnosticsOpen,
-          diagnostics_error: diagnosticsError,
-        }),
-      });
+      const transfer = diagnosticsSegments ? diagnosticsSegments.map((s) => s.buffer) : [];
+      postMessage(
+        {
+          type: "mounted",
+          json: JSON.stringify({
+            vfs: vfs && !vfs.error ? { files: vfs.files, dirs: vfs.dirs } : null,
+            vfs_error: vfs?.error ?? null,
+            writables,
+            namespace_entries: namespaceEntries,
+            saves,
+            saves_error: savesError,
+            diagnostics: diagnosticsOpen,
+            diagnostics_error: diagnosticsError,
+          }),
+          diagSegments: diagnosticsSegments,
+        },
+        transfer,
+      );
       schedulePark();
     } catch (error) {
       await closeAndCleanWritableHandles(false).catch(() => {});
       closeVfsHandles();
-      closeDiagHandles(false);
+      closeDiagHandles();
       clearSnapshots();
       postMessage({ type: "error", message: errorText(error) });
     }
@@ -1022,19 +1005,32 @@ async function dispatchMessage(data) {
     parkTimer = 0;
   }
 
+  if (data?.type === "diag_batch") {
+    try {
+      applyDiagBatch(data.ops);
+    } catch (error) {
+      console.warn(`diagnostic log: ${errorText(error)}`);
+    } finally {
+      Atomics.sub(ctrl, DIAG_PENDING, 1);
+    }
+    schedulePark();
+    return;
+  }
+
   if (data?.type === "diag_close") {
-    closeDiagHandles(true);
-    Atomics.store(ctrl, STATE, STATE_IDLE);
+    Atomics.sub(ctrl, ASYNC_PENDING, 1);
+    closeDiagHandles();
     schedulePark();
     return;
   }
 
   if (data?.type === "shutdown") {
     closed = true;
-    await closeAndCleanWritableHandles(true).catch(() => {});
+    Atomics.sub(ctrl, ASYNC_PENDING, 1);
     closeVfsHandles();
-    closeDiagHandles(true);
+    closeDiagHandles();
     clearSnapshots();
+    await closeAndCleanWritableHandles(true).catch(() => {});
     Atomics.store(ctrl, STATE, STATE_IDLE);
     self.close();
     return;
@@ -1048,13 +1044,14 @@ async function dispatchMessage(data) {
     try {
       const ok = await handleAsyncRequest(data);
       if (ok?.bytes instanceof Uint8Array) transfer = [ok.bytes.buffer];
+      else if (Array.isArray(ok?.segments)) transfer = ok.segments.map((s) => s.buffer);
       reply = { type: "reply", id: data.id, ok };
     } catch (error) {
       reply = { type: "reply", id: data.id, error: errorText(error) };
     } finally {
       handlingAsync = false;
+      Atomics.sub(ctrl, ASYNC_PENDING, 1);
     }
-    Atomics.store(ctrl, STATE, STATE_IDLE);
     Atomics.store(ctrl, WORKER_STAGE, 21);
     postMessage(reply, transfer);
     schedulePark();
@@ -1062,6 +1059,27 @@ async function dispatchMessage(data) {
 }
 
 let msgQueue = Promise.resolve();
+let queuedMsgs = 0;
 onmessage = ({ data }) => {
-  msgQueue = msgQueue.then(() => dispatchMessage(data));
+  if (parkTimer !== 0) {
+    clearTimeout(parkTimer);
+    parkTimer = 0;
+  }
+  if (mounted && queuedMsgs === 0 && data?.type === "diag_batch") {
+    try {
+      applyDiagBatch(data.ops);
+    } catch (error) {
+      console.warn(`diagnostic log: ${errorText(error)}`);
+    } finally {
+      Atomics.sub(ctrl, DIAG_PENDING, 1);
+    }
+    schedulePark();
+    return;
+  }
+  queuedMsgs++;
+  msgQueue = msgQueue
+    .then(() => dispatchMessage(data))
+    .finally(() => {
+      queuedMsgs--;
+    });
 };

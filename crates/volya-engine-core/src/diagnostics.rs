@@ -741,8 +741,8 @@ impl SegmentStore for MemoryStore {
 }
 
 /// An [`END`] event the page kept in its own storage as its session's
-/// context went (a closed page, whose engine worker may be ended before it
-/// stores its own), for the next session to add ([`Log::add_recorded_end`]).
+/// context went (a closed page, whose engine may not get to store its
+/// own), for the next session to add ([`Log::add_recorded_end`]).
 #[derive(Clone, Debug, PartialEq)]
 pub struct RecordedEnd {
     pub pid: u32,
@@ -783,6 +783,7 @@ impl<S: SegmentStore> Log<S> {
     pub fn open(mut store: S) -> io::Result<Self> {
         let mut sequence = [0; SEGMENTS];
         let mut len = [0; SEGMENTS];
+        let mut repaired = false;
         for s in 0..SEGMENTS {
             let mut head = [0u8; 64];
             let n = store.read_at(s, 0, &mut head)?;
@@ -798,7 +799,10 @@ impl<S: SegmentStore> Log<S> {
                     sequence[s] = seq;
                     len[s] = size;
                 }
-                _ if size > 0 => store.truncate(s, 0)?,
+                _ if size > 0 => {
+                    store.truncate(s, 0)?;
+                    repaired = true;
+                }
                 _ => {}
             }
         }
@@ -820,7 +824,11 @@ impl<S: SegmentStore> Log<S> {
             if (whole as u64) < log.len[newest] {
                 log.store.truncate(newest, whole as u64)?;
                 log.len[newest] = whole as u64;
+                repaired = true;
             }
+        }
+        if repaired {
+            log.store.flush()?;
         }
         Ok(log)
     }

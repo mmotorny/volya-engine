@@ -1,11 +1,11 @@
 // SPDX-FileCopyrightText: 2026 Maksym Motorny
 // SPDX-License-Identifier: BSD-3-Clause
 
-//! Rendering in the engine worker on the `OffscreenCanvas` the page
-//! transferred (docs/architecture/rendering.md), through WebGL 2. The page
-//! reports the canvas's CSS size and devicePixelRatio ([`resize`]); `engine-worker.js` calls
-//! [`frame`] once per animation frame. Without either the engine runs on
-//! without graphics and [`status`] says why.
+//! Rendering on the page's `<canvas>` (docs/architecture/rendering.md),
+//! through WebGL 2. `main.js` reports the canvas's CSS size and
+//! `devicePixelRatio` ([`resize`]) and calls [`frame`] once per animation
+//! frame. Without WebGL 2 the engine runs on without graphics and [`status`]
+//! says why.
 
 mod device;
 
@@ -24,7 +24,7 @@ use volya_engine::render::{Color, DrawList, Quad, Rect, Renderer, VideoTexture};
 use volya_engine_formats::dds::{Dds, Format};
 use volya_engine_formats::video::TheoraVideo;
 use wasm_bindgen::JsValue;
-use web_sys::OffscreenCanvas;
+use web_sys::HtmlCanvasElement;
 
 /// What shows where nothing is drawn.
 const CLEAR: Color = Color::BLACK;
@@ -93,9 +93,8 @@ fn error(e: impl std::fmt::Display) -> JsValue {
 }
 
 /// Records a lost WebGL context as the engine's end: the WebGL
-/// specification fires `webglcontextlost` at the canvas, an
-/// `OffscreenCanvas` too (documented, not measured).
-fn watch_context_loss(canvas: &OffscreenCanvas) {
+/// specification fires `webglcontextlost` at the canvas (documented).
+fn watch_context_loss(canvas: &HtmlCanvasElement) {
     use wasm_bindgen::JsCast;
     use wasm_bindgen::closure::Closure;
     let lost = Closure::<dyn FnMut()>::new(|| {
@@ -108,20 +107,23 @@ fn watch_context_loss(canvas: &OffscreenCanvas) {
     lost.forget();
 }
 
-/// Makes the canvas's WebGL 2 context without antialiasing or a depth or
-/// stencil buffer: the renderer draws into textures of its own and
-/// blits its frame into the default framebuffer, whose depth buffer (a
-/// canvas-size renderbuffer by default, Depth32Float on Metal: 15 MB at
-/// 2868 × 1320) nothing reads (#443).
-fn make_webgl_context(canvas: &OffscreenCanvas) -> Option<web_sys::WebGl2RenderingContext> {
-    use wasm_bindgen::JsCast;
+fn webgl_context_options() -> js_sys::Object {
     let options = js_sys::Object::new();
     for (key, value) in [("antialias", false), ("depth", false), ("stencil", false)] {
         let _ = js_sys::Reflect::set(&options, &key.into(), &value.into());
     }
-    let Ok(Some(gl)) = canvas.get_context_with_context_options("webgl2", &options) else {
+    options
+}
+
+fn configure_webgl_context(
+    raw: Result<Option<js_sys::Object>, JsValue>,
+    record_provoking: bool,
+) -> Option<web_sys::WebGl2RenderingContext> {
+    use wasm_bindgen::JsCast;
+    let Ok(Some(gl)) = raw else {
         return None;
     };
+    let gl: JsValue = gl.into();
     // The first vertex provoking (WebGL's default is the last): otherwise ANGLE's Metal backend rewrites the
     // indices of every draw whose program has a flat varying, world.wgsl's
     // among them, into a buffer of each draw's own (`requiresIndexRewrite`,
@@ -150,20 +152,46 @@ fn make_webgl_context(canvas: &OffscreenCanvas) -> Option<web_sys::WebGl2Renderi
         )
     })
     .is_some();
-    PROVOKING_FIRST.set(first);
+    if record_provoking {
+        PROVOKING_FIRST.set(first);
+    }
     gl.dyn_into().ok()
+}
+
+/// Makes the canvas's WebGL 2 context without antialiasing or a depth or
+/// stencil buffer: the renderer draws into textures of its own and
+/// blits its frame into the default framebuffer, whose depth buffer (a
+/// canvas-size renderbuffer by default, Depth32Float on Metal: 15 MB at
+/// 2868 × 1320) nothing reads (#443).
+fn make_webgl_context(canvas: &HtmlCanvasElement) -> Option<web_sys::WebGl2RenderingContext> {
+    let options = webgl_context_options();
+    configure_webgl_context(
+        canvas.get_context_with_context_options("webgl2", &options),
+        true,
+    )
+}
+
+#[cfg(feature = "test-ops")]
+fn make_offscreen_webgl_context(
+    canvas: &web_sys::OffscreenCanvas,
+) -> Option<web_sys::WebGl2RenderingContext> {
+    let options = webgl_context_options();
+    configure_webgl_context(
+        canvas.get_context_with_context_options("webgl2", &options),
+        false,
+    )
 }
 
 /// Sets up WebGL 2 on `canvas`; on failure records why and returns
 /// normally.
-pub async fn init(canvas: OffscreenCanvas) {
+pub async fn init(canvas: HtmlCanvasElement) {
     match connect(canvas).await {
         Ok(gpu) => GPU.with(|g| *g.borrow_mut() = Some(gpu)),
         Err(reason) => UNAVAILABLE.with(|u| *u.borrow_mut() = Some(reason)),
     }
 }
 
-async fn connect(canvas: OffscreenCanvas) -> Result<Gpu, String> {
+async fn connect(canvas: HtmlCanvasElement) -> Result<Gpu, String> {
     watch_context_loss(&canvas);
     let context = make_webgl_context(&canvas);
     let (device, renderer, renderer_name) = device::Device::connect(canvas, context).await?;
@@ -963,7 +991,7 @@ pub struct Capture {
     width: u32,
     height: u32,
     /// RGBA, 8 bits per channel, rows top to bottom, as base64, which the
-    /// engine worker turns back into a `Uint8Array` named `rgba`: written
+    /// page turns back into a `Uint8Array` named `rgba`: written
     /// as a JSON array of numbers, a 1024 × 768 frame took about 35 MiB of
     /// the wasm heap to send, which never shrinks (#432).
     #[serde(rename = "rgba_base64", serialize_with = "base64")]
@@ -1107,7 +1135,7 @@ pub async fn render_game_selftest(
     let kept = context.take_frames();
     let files = context.take_files();
     drop(context);
-    drop(tree);
+    tree.close().await;
     let mut result = outcome_json(outcome)?;
     let kept: Vec<_> = kept
         .iter()

@@ -2,8 +2,9 @@
 // SPDX-License-Identifier: BSD-3-Clause
 
 // The page's side of the diagnostic log (#346;
-// docs/architecture/diagnostics.md). The log lives in the engine worker,
-// always on (#669); the page sends its own events there while it is on:
+// docs/architecture/diagnostics.md). The log runs in wasm on the page thread,
+// always on (#669), persisted through `io-worker.js`; page modules record
+// events here while it is on:
 //
 //   event(name, args)    an instant event (args: a flat object)
 //   metric(name, value)  a value; its minimum, mean and maximum per second
@@ -15,10 +16,11 @@
 // (`restart`) and in tests (`setEnabled`); the UX audit page sets
 // `volyaDiagnostics` per frame.
 //
-// As the page is hidden or closed, its engine worker may be ended before it
-// stores its own `engine.end`: the page keeps one in localStorage too
-// (`keepEnd`, written synchronously in the event), which the next session
-// adds to the log unless the worker stored its own (`takeKeptEnd`).
+// As the page is hidden or closed, `io-worker.js` may be terminated by the
+// browser before flushing `engine.end`: the page keeps a backup in
+// localStorage (`keepEnd`, written synchronously in the event), which the next
+// session adds to the log unless the segment store already recorded its own
+// (`takeKeptEnd`).
 
 import { versionText } from "./update.js";
 
@@ -84,7 +86,7 @@ export function session() {
 
 /**
  * Notes, for the next page's session, that this page was restored from the
- * back-forward cache and reloads (its engine worker ended as it was hidden).
+ * back-forward cache and reloads (`io-worker.js` closed as it was hidden).
  */
 export function restoredReload() {
   try {
@@ -116,7 +118,7 @@ export function setStatus(status) {
 /** Microseconds since the Unix epoch, as the engine's events. */
 const now = () => (performance.timeOrigin + performance.now()) * 1000;
 
-/** Keeps how this session ended, should its engine worker be ended before storing it. */
+/** Keeps how this session ended, should `io-worker.js` stop before flushing it. */
 export function keepEnd(reason, message) {
   if (!current || !enabled()) return;
   try {
@@ -127,7 +129,7 @@ export function keepEnd(reason, message) {
     if (kept?.pid === current.pid && kept.reason === "page_closed") return;
     localStorage.setItem(END_KEY, JSON.stringify({ ...current, ts: now(), reason, message }));
   } catch {
-    // Storage refused: only the worker's record remains.
+    // Storage refused: only the segment store's record remains.
   }
 }
 
@@ -151,9 +153,9 @@ export function takeKeptEnd() {
   }
 }
 
-/** Sends the page's events with `postMessage` (main.js: to the engine worker). */
-export function connect(postMessage) {
-  post = postMessage;
+/** Forwards the page's diagnostic events to `handler` (main.js). */
+export function connect(handler) {
+  post = handler;
   follow();
 }
 

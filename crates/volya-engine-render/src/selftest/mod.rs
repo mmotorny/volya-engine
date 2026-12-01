@@ -3,7 +3,7 @@
 
 //! The render self-test (docs/testing.md, Rendering): scenes drawn from
 //! synthetic data, read back and checked pixel by pixel. It runs where the
-//! renderer draws, in the engine worker through the web platform's
+//! renderer draws, on the page thread through the web platform's
 //! `render_selftest` op (headless Chrome's WebGL 2, the iOS Simulator's),
 //! as the script runtime's self-test does; nothing draws natively.
 //!

@@ -105,9 +105,9 @@ fn short_hash(bytes: &[u8]) -> String {
 }
 
 /// Stamps the engine's wasm and its wasm-bindgen glue with one id (a hash of
-/// the wasm), so the engine worker can tell when they come from different
-/// builds (engine-worker.js): a custom section `volya-engine-build` in the
-/// wasm, `export const BUILD_ID` in the glue.
+/// the wasm), so the page can tell when they come from different builds
+/// (main.js): a custom section `volya-engine-build` in the wasm,
+/// `export const BUILD_ID` in the glue.
 pub fn stamp_engine(dist: &Path) -> Result {
     let wasm_path = dist.join("pkg/volya_engine_web_bg.wasm");
     let mut wasm = fs::read(&wasm_path).map_err(|e| format!("{}: {e}", wasm_path.display()))?;

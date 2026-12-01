@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Maksym Motorny
 // SPDX-License-Identifier: BSD-3-Clause
 
-// Platform capabilities the engine-worker architecture relies on (#11).
+// Platform capabilities the web architecture relies on (#11, #1263).
 
 import { assert, assertEqual } from "./harness.js";
 
@@ -40,38 +40,36 @@ export const tests = {
 
   // The renderer's name says whether WebGL runs on the GPU (ANGLE over
   // Metal on the Mac) or in software (SwiftShader).
-  "WebGL 2 renders from a worker to an OffscreenCanvas": async () => {
+  "WebGL 2 renders on a page canvas": async () => {
     const el = document.createElement("canvas");
     el.width = el.height = 16;
-    document.body.append(el);
-    const canvas = el.transferControlToOffscreen();
-    const { renderer, rgba } = await inWorker("webgl2", { canvas }, [canvas]);
+    const gl = el.getContext("webgl2");
+    assert(Boolean(gl), "no webgl2 context on canvas");
+    gl.clearColor(1, 128 / 255, 0, 1);
+    gl.clear(gl.COLOR_BUFFER_BIT);
+    const rgba = new Uint8Array(4);
+    gl.readPixels(0, 0, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, rgba);
+    const info = gl.getExtension("WEBGL_debug_renderer_info");
+    const renderer = gl.getParameter(info ? info.UNMASKED_RENDERER_WEBGL : gl.RENDERER);
     const expected = [255, 128, 0, 255];
     assert(
-      rgba.every((v, i) => Math.abs(v - expected[i]) <= 2),
+      Array.from(rgba).every((v, i) => Math.abs(v - expected[i]) <= 2),
       `pixel ${rgba} != ${expected}`,
     );
     return renderer;
   },
 
-  "engine OPFS VFS passes the VFS conformance check": async () => {
-    await volya.call("vfs_selftest");
-  },
-
-  "page-thread shared-memory OPFS VFS passes conformance and round-trip checks (#1261)": async () => {
-    const base = location.pathname.slice(0, location.pathname.indexOf("/__test/") + 1);
-    const { default: init, io_ring_selftest } = await import(`${base}pkg/volya_engine_web.js`);
-    await init();
-    const result = JSON.parse(await io_ring_selftest());
+  "engine OPFS VFS passes conformance and round-trip checks": async () => {
+    const result = await volya.call("vfs_selftest");
     assertEqual(result.thread, "main", "thread");
     assert(result.reads > 0 && result.hits > 0 && result.wakes > 0, JSON.stringify(result));
     return `${result.reads} reads, ${result.hits} hits, ${result.wakes} wakes, ${result.spin_ms.toFixed(2)} ms spin`;
   },
 
-  // Before any other world is made in the engine worker (the script
-  // runtime's self-test makes some): the first scenario reads the values the
-  // library loads with.
-  "physics comparison's scenarios compute in the engine worker as natively": async () => {
+  // Before any other world is made in the engine (the script runtime's
+  // self-test makes some): the first scenario reads the values the library
+  // loads with.
+  "physics comparison's scenarios compute on the page thread as natively": async () => {
     // Each scenario of crates/volya-engine-odeharness against the native
     // arm64 build's output (//tests/odeharness:platform_references), bit for
     // bit.
@@ -91,7 +89,7 @@ export const tests = {
     return `${names.length} scenarios, ${words} words identical`;
   },
 
-  "physics solver steps a falling body as natively in the engine worker": async () => {
+  "physics solver steps a falling body as natively on the page thread": async () => {
     // physics::ode::fall_check: within 0.1 mm of the closed form at each
     // step; 10 - 19.62 * 0.01^2 * 100 * 101 / 2 at the last, and that
     // single-precision value (sent as its shortest decimal) the same as
@@ -103,7 +101,7 @@ export const tests = {
 
   // After the physics comparison: its physics checks make worlds, which set
   // the library-wide values.
-  "script runtime passes its self-test in the engine worker": async () => {
+  "script runtime passes its self-test on the page thread": async () => {
     assertEqual(await volya.call("script_selftest"), "Lua 5.1 (alpha) + LuaJIT 1.0.3");
   },
 

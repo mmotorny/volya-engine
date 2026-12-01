@@ -53,9 +53,9 @@ Native figures: `loading_memory.rs` and `level_memory.rs`, release, requested by
 | The UI's data | 0.2 MB | |
 | The renderer and its programs; the menus' textures and video frames | about 6 MiB (believed) | |
 | The audio worker's wasm instance (its decoders and voices, no sound cache, [Deviations](#deviations)) | 3.7–4.1 MiB over 12 minutes of a level's sounds (measured, `audio-load`) | |
-| JavaScript: the audio worker 2.9, the page 1.4–1.8 (and its canvas 0.9), the engine worker 1.6, shared 0.7 MiB | 8 MiB | |
+| JavaScript: the audio worker 2.9, the page 1.4–1.8 (and its canvas 0.9), the engine worker 1.6 (before the engine moved to the page, #1263), shared 0.7 MiB | 8 MiB | |
 
-All measured natively but the last three (`level_stats`, JS memory). The program's data holds 4,087 of the heap's blocks before a game (452 with the archive tree alone). The compressed sound files are in JavaScript, not a wasm heap: the engine worker reads each into a JavaScript array a piece at a time (256 KiB) and the audio worker keeps it (#491). Before the first New Game the engine's heap is 22 MiB with 11 live (measured, `game-level`; 26 MiB with the archive tree's map, #790).
+All measured natively but the last three (`level_stats`, JS memory). The program's data holds 4,087 of the heap's blocks before a game (452 with the archive tree alone). The compressed sound files are in JavaScript, not a wasm heap: the engine reads each into a JavaScript array a piece at a time (256 KiB) and the audio worker keeps it (#491). Before the first New Game the engine's heap is 22 MiB with 11 live (measured, `game-level`; 26 MiB with the archive tree's map, #790).
 
 ### Game type: from its first New Game to the next change of game type
 

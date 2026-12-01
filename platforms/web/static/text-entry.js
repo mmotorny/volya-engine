@@ -7,27 +7,24 @@
 // which a touch screen has none of.
 //
 // An unseen text input lies where the field is while the save screen shows
-// it (the engine reports where: {type: "text_field"}), on touch devices
-// only. Touch drives the cursor there with the touch controls' stick and
-// Click (#856), so the field is clicked with the cursor like everything
-// else, and the input never takes taps itself. A device's keyboard rises
-// only for an input focused within a user gesture (iOS; that a pointerup
-// handler counts is believed, not measured): so the engine reports whether
-// the cursor is over the field, and when Click is lifted with the cursor
-// over it, touch-controls.js calls `click()` in that very event handler,
-// which focuses the input; Click's press reached the engine and focused
-// its field as a mouse click does. What is typed into the input is
-// sent as text (["text", s]) and the input emptied at once; the engine
-// keeps the field's own rules (the characters a key types, its width
-// limit). Backspace, Enter and the arrows arrive as keys: from input.js
-// when the keyboard reports a key code, otherwise from here. Enter (or
-// Esc) ending the field's focus closes the keyboard.
+// it (the engine reports where: `text_field()`), on touch devices only. Touch
+// drives the cursor there with the touch controls' stick and Click (#856), so
+// the field is clicked with the cursor like everything else, and the input
+// never takes taps itself. A device's keyboard rises only for an input
+// focused within a user gesture (iOS; that a pointerup handler counts is
+// believed, not measured): so the engine reports whether the cursor is over
+// the field, and when Click is lifted with the cursor over it,
+// touch-controls.js calls `click()` in that very event handler, which focuses
+// the input while the click awaits the next animation frame (`pendingFocus`);
+// right after that frame runs on `Window`, `afterFrame(focused)` blurs the
+// input at once if the engine did not focus its field. What is typed into the
+// input is sent as text (["text", s]) and the input emptied at once; the
+// engine keeps the field's own rules (the characters a key types, its width
+// limit). Backspace, Enter and the arrows arrive as keys: from input.js when
+// the keyboard reports a key code, otherwise from here. Enter (or Esc) ending
+// the field's focus closes the keyboard.
 
 import { KEYS } from "./input.js";
-
-/** A click the engine doesn't answer by focusing its field within this
- * long, milliseconds, closes the keyboard it raised (our choice). */
-const FOCUS_WAIT_MS = 500;
 
 /** Editing keys a device keyboard may report without a key code. */
 const EDITING = { Backspace: "backspace", Delete: "delete", Enter: "enter", ArrowLeft: "left", ArrowRight: "right" };
@@ -92,18 +89,20 @@ export function createTextEntry(send) {
   }, { capture: true });
 
   let field = { rect: null, focused: false, over: false };
-  let wait = null;
+  let pendingFocus = false;
   const update = ({ rect, focused, over = false }) => {
     field = { rect, focused, over };
     const shown = Boolean(rect) && touched;
     root.hidden = !shown;
     if (!shown) {
+      pendingFocus = false;
       input.blur();
       return;
     }
+    if (focused) pendingFocus = false;
     const [x, y, width, height] = rect;
     Object.assign(input.style, { left: `${x}px`, top: `${y}px`, width: `${width}px`, height: `${height}px` });
-    if (!focused && document.activeElement === input) input.blur();
+    if (!focused && !pendingFocus && document.activeElement === input) input.blur();
   };
   return {
     element: root,
@@ -115,12 +114,14 @@ export function createTextEntry(send) {
       if (!over) return;
       // A touch click is a touch device's.
       touched = true;
+      pendingFocus = !field.focused;
       update(field);
       input.focus({ preventScroll: true });
-      clearTimeout(wait);
-      wait = setTimeout(() => {
-        if (!field.focused && document.activeElement === input) input.blur();
-      }, FOCUS_WAIT_MS);
+    },
+    afterFrame(focused) {
+      if (!pendingFocus) return;
+      pendingFocus = false;
+      if (!focused && document.activeElement === input) input.blur();
     },
   };
 }

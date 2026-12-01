@@ -7,7 +7,7 @@
 use std::io::{Read, Seek, SeekFrom};
 
 use serde_json::json;
-use volya_engine::core::diagnostics::Log;
+use volya_engine::core::diagnostics::{Log, SEGMENT_BYTES, SegmentStore};
 use volya_engine::core::vfs::{self, Vfs, conformance};
 use wasm_bindgen::{JsCast, JsValue};
 
@@ -223,21 +223,97 @@ async fn run_selftest(ring: &IoRing) -> Result<serde_json::Value, String> {
     }
     ring.close_saved_games().map_err(|e| e.to_string())?;
 
-    // Diagnostic log 8-segment store (all SegmentStore ops run synchronously).
-    let (store, _) = ring
-        .open_diagnostics(true, false)
-        .await
-        .map_err(|e| js_err("open_diagnostics", e))?
-        .ok_or("diagnostics store not created")?;
-    let mut log = Log::open(store).map_err(|e| e.to_string())?;
+    // Write-behind 8-segment diagnostic log (#1289):
+    // 1) Legacy un-padded segment upgrades cleanly to 256 KiB on open, and
+    //    valid segment 7 is preserved.
     let meta = "{\"ph\":\"M\",\"name\":\"process_name\",\"pid\":1,\"tid\":0,\"args\":{\"name\":\"selftest\"}}\n";
-    let event = "{\"ph\":\"i\",\"name\":\"engine.end\",\"cat\":\"volya\",\"ts\":42,\"pid\":1,\"tid\":1,\"s\":\"t\",\"args\":{\"reason\":\"page_closed\"}}\n";
+    let legacy_ev = "{\"ph\":\"i\",\"name\":\"legacy\",\"cat\":\"volya\",\"ts\":1,\"pid\":1,\"tid\":1,\"s\":\"t\"}\n";
+    let legacy_seg = format!("volya-engine diagnostic log segment 1\n{meta}{legacy_ev}");
+    let seg7 = b"session-open\n";
+    ring.write_namespace_file("diagnostic-log/0", legacy_seg.as_bytes())
+        .await
+        .map_err(|e| js_err("write legacy diag segment", e))?;
+    ring.write_namespace_file("diagnostic-log/7", seg7)
+        .await
+        .map_err(|e| js_err("write diag segment 7", e))?;
+
+    let (mut store, _) = ring
+        .open_diagnostics(false, false)
+        .await
+        .map_err(|e| js_err("open_diagnostics legacy", e))?
+        .ok_or("legacy diagnostics store not opened")?;
+    if !ring
+        .exists_in_namespace("diagnostic-log/7")
+        .await
+        .map_err(|e| js_err("exists diag segment 7", e))?
+    {
+        return Err("valid diagnostic-log/7 was removed on open".into());
+    }
+    let mut seg7_read = vec![0u8; seg7.len()];
+    if store.len(7).map_err(|e| e.to_string())? != seg7.len() as u64
+        || store
+            .read_at(7, 0, &mut seg7_read)
+            .map_err(|e| e.to_string())?
+            != seg7.len()
+        || seg7_read != seg7
+    {
+        return Err("diagnostic-log/7 contents not preserved on open".into());
+    }
+    let mut log = Log::open(store).map_err(|e| e.to_string())?;
+    let initial_trace = log.trace("", "{}").map_err(|e| e.to_string())?;
+    if !initial_trace.contains("\"legacy\"") {
+        return Err(format!("legacy diagnostic segment lost: {initial_trace}"));
+    }
+
+    // 2) Appending past 2 MiB wraps segments with zero synchronous ring wakes
+    //    and without marking writable `DIRTY`.
+    let wakes_before = ring.stats().wakes;
+    let pad = "x".repeat(80);
+    for batch in 0..10 {
+        let mut chunk = String::with_capacity(1500 * 160);
+        for j in 0..1500 {
+            let id = batch * 1500 + j;
+            chunk.push_str(&format!(
+                "{{\"ph\":\"i\",\"name\":\"wrap {id:06}\",\"cat\":\"volya\",\"ts\":{},\"pid\":1,\"tid\":1,\"s\":\"t\",\"args\":{{\"pad\":\"{pad}\"}}}}\n",
+                id + 10
+            ));
+        }
+        log.append(&chunk, meta).map_err(|e| e.to_string())?;
+    }
+    let event = "{\"ph\":\"i\",\"name\":\"engine.end\",\"cat\":\"volya\",\"ts\":99999,\"pid\":1,\"tid\":1,\"s\":\"t\",\"args\":{\"reason\":\"page_closed\"}}\n";
     log.append(event, meta).map_err(|e| e.to_string())?;
+    if ring.stats().wakes != wakes_before {
+        return Err(format!(
+            "diagnostic appends woke sync ring ({} -> {})",
+            wakes_before,
+            ring.stats().wakes
+        ));
+    }
+    if ring.has_dirty() {
+        return Err("diagnostic appends must not set writable dirty flag".into());
+    }
+    ring.sync_diagnostics()
+        .await
+        .map_err(|e| js_err("sync_diagnostics", e))?;
+    let expected_trace = log.trace("", "{}").map_err(|e| e.to_string())?;
     drop(log);
-    // Close without deleting so `open_diagnostics(false, false)` re-reads from OPFS disk.
+
+    // 3) Close without deleting, verify pre-allocated 256 KiB size on OPFS disk,
+    //    and reopen to verify NUL sentinel hides stale tail bytes after wrap.
     ring.close_diagnostics(false)
         .await
         .map_err(|e| js_err("close_diagnostics keep", e))?;
+    let raw_seg0 = ring
+        .read_namespace_file("diagnostic-log/0")
+        .await
+        .map_err(|e| js_err("read raw diag 0", e))?
+        .ok_or("diagnostic-log/0 missing on disk")?;
+    if raw_seg0.len() as u64 != SEGMENT_BYTES {
+        return Err(format!(
+            "expected pre-sized {SEGMENT_BYTES}-byte segment, got {}",
+            raw_seg0.len()
+        ));
+    }
     let (reopened, _) = ring
         .open_diagnostics(false, false)
         .await
@@ -245,8 +321,8 @@ async fn run_selftest(ring: &IoRing) -> Result<serde_json::Value, String> {
         .ok_or("persisted diagnostics store not found")?;
     let mut reopened_log = Log::open(reopened).map_err(|e| e.to_string())?;
     let trace = reopened_log.trace("", "{}").map_err(|e| e.to_string())?;
-    if !trace.contains("page_closed") {
-        return Err(format!("persisted diagnostic trace missing event: {trace}"));
+    if !trace.contains("page_closed") || trace != expected_trace {
+        return Err("reopened diagnostic trace mismatch after wrap".into());
     }
     drop(reopened_log);
     if !ring
@@ -314,7 +390,9 @@ pub async fn selftest() -> Result<serde_json::Value, JsValue> {
     ring.close_clean().await;
 
     // Remove the isolated scratch directory under `volya-engine/`.
-    if let Ok(cleaner) = IoRing::mount(MountOptions {
+    if let Some(live) = crate::io_ring() {
+        let _ = live.delete_entry(&scratch_name, true, true).await;
+    } else if let Ok(cleaner) = IoRing::mount(MountOptions {
         namespace: opfs::NAMESPACE.to_owned(),
         require_vfs: false,
         ..MountOptions::default()
@@ -570,6 +648,7 @@ pub mod bench {
     pub async fn bench_window() -> Result<serde_json::Value, JsValue> {
         ensure_window()?;
         volya_engine::core::perf_counter::install(now);
+        game::unmount().await;
 
         let t_mount = now();
         let ring = IoRing::mount(MountOptions {
@@ -615,55 +694,6 @@ pub mod bench {
             "startup": format_stats(startup_s, timing.startup_ms),
             "l01_escape": format_stats(level_stats, timing.l01_escape_ms),
             "total": format_stats(total_s, timing.total_ms),
-        }))
-    }
-
-    /// Runs the identical startup + `l01_escape` load inside `engine-worker.js`
-    /// over `OpfsVfs`, for direct baseline comparison against [`bench_window`].
-    pub async fn bench_worker_opfs() -> Result<serde_json::Value, JsValue> {
-        game::unmount();
-        let t_mount = now();
-        let namespace = crate::opfs::namespace().await?;
-        let dir = crate::opfs::create_dir(&namespace, GAME_DIR).await?;
-        let opened = crate::opfs::OpfsVfs::mount(&dir).await?;
-        let mount_ms = now() - t_mount;
-
-        let leaked: &'static crate::opfs::OpfsVfs = Box::leak(Box::new(opened));
-        struct LeakedRef(&'static crate::opfs::OpfsVfs);
-        impl Vfs for LeakedRef {
-            fn open(
-                &self,
-                path: &str,
-            ) -> std::io::Result<Box<dyn volya_engine::core::vfs::VfsFile + '_>> {
-                self.0.open(path)
-            }
-            fn read_dir(
-                &self,
-                path: &str,
-            ) -> std::io::Result<Vec<volya_engine::core::vfs::DirEntry>> {
-                self.0.read_dir(path)
-            }
-            fn exists(&self, path: &str) -> bool {
-                self.0.exists(path)
-            }
-        }
-
-        let result = run_load(leaked, Rc::new(LeakedRef(leaked)), || {});
-        leaked.close();
-        let timing = result.map_err(err)?;
-
-        Ok(json!({
-            "backend": "opfs_vfs_worker",
-            "thread": "worker",
-            "mount_ms": mount_ms,
-            "startup_ms": timing.startup_ms,
-            "l01_escape_ms": timing.l01_escape_ms,
-            "stages_ms": timing.stages_ms,
-            "texture_read_ms": timing.texture_read_ms,
-            "total_ms": timing.total_ms,
-            "textures_read": timing.textures_read,
-            "texture_bytes": timing.texture_bytes,
-            "level_draws": timing.level_draws,
         }))
     }
 }

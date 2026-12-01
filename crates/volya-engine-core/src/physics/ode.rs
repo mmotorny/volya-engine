@@ -734,7 +734,7 @@ impl<O: Grouped + Object> Solver<O> for OdeSolver {
     }
 }
 
-/// The smoke check, the same natively and in the engine worker (the
+/// The smoke check, the same natively and on the web page (the
 /// `physics_selftest` op): a sphere falls under the world's gravity for
 /// [`FALL_STEPS`] steps of [`super::INITIAL_STEP`], from (0, 10, 0). Each
 /// step, ODE's integration gives v += g·h, then y += v·h, so after k steps
@@ -794,8 +794,8 @@ pub fn fall_check() -> Result<f32, String> {
 }
 
 pub const FALL_STEPS: u32 = 100;
-/// [`fall_check`]'s last y, natively and in the engine worker alike (the
-/// platform suite's check holds the worker to it).
+/// [`fall_check`]'s last y, natively and on the web page alike (the
+/// platform suite's check holds the page to it).
 pub const FALL_LAST_Y: f32 = 0.091_897_085;
 /// Metres.
 pub const FALL_TOLERANCE: f64 = 1e-4;

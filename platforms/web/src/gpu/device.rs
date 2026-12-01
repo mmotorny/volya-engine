@@ -27,6 +27,8 @@ mod gl_device {
 
     use volya_engine::render::gl::{Fence, Gl};
     use volya_engine::render::{Color, Destination, DrawList, Renderer};
+    use web_sys::HtmlCanvasElement;
+    #[cfg(feature = "test-ops")]
     use web_sys::OffscreenCanvas;
 
     /// What a frame is drawn into: the canvas, at its size then.
@@ -37,7 +39,7 @@ mod gl_device {
 
     /// The canvas's WebGL 2 context and the work waited on.
     pub(in crate::gpu) struct Device {
-        canvas: OffscreenCanvas,
+        canvas: HtmlCanvasElement,
         gl: Rc<Gl>,
         /// Callbacks for when the GPU is done with the work before their
         /// fences, oldest first.
@@ -50,7 +52,7 @@ mod gl_device {
         /// The device on `canvas`'s context `context` (made by the platform),
         /// its renderer and the context's renderer name.
         pub(in crate::gpu) async fn connect(
-            canvas: OffscreenCanvas,
+            canvas: HtmlCanvasElement,
             context: Option<web_sys::WebGl2RenderingContext>,
         ) -> Result<(Self, Renderer, String), String> {
             let context = context.ok_or("no WebGL 2 canvas")?;
@@ -194,7 +196,8 @@ mod gl_device {
     impl SelftestDevice {
         pub(in crate::gpu) async fn new() -> Result<Self, String> {
             let canvas = OffscreenCanvas::new(4, 4).map_err(|e| format!("{e:?}"))?;
-            let context = crate::gpu::make_webgl_context(&canvas).ok_or("no WebGL 2 canvas")?;
+            let context =
+                crate::gpu::make_offscreen_webgl_context(&canvas).ok_or("no WebGL 2 canvas")?;
             Ok(Self {
                 gl: Rc::new(Gl::new(context)),
             })

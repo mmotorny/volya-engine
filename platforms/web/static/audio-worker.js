@@ -6,11 +6,11 @@
 // frames. It runs the engine's wasm build in an instance of its own
 // (src/audio_host.rs) over the output's shared memory (audio-ring.js): it
 // sleeps until woken (WAKE: the AudioWorklet when its ring of frames runs
-// low, the engine worker after writing commands to the ring of commands),
+// low, the engine on the page after writing commands to the ring of commands),
 // then applies the commands and fills the ring of frames, however long
 // the engine's frames take. Messages from the page:
 //   { type: "connect", id, sampleRate, target, memory, engine, running }:
-//   a new output; `engine` is a port to the engine worker, which sends it
+//   a new output; `engine` is a port to the engine on the page, which sends it
 //   the files the commands play as `[number, Uint8Array]`, and to which it
 //   posts its reports (audio_host_report). An earlier output gets nothing
 //   more.

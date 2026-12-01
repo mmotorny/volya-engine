@@ -2,8 +2,8 @@
 // SPDX-License-Identifier: BSD-3-Clause
 
 //! Builds the physics library comparison's scenarios (`csrc/scenarios.c`)
-//! and driver (`native.c`) against our build, natively and for wasm32 (the engine
-//! worker's check, docs/testing.md), and its comparison (`compare.c`) natively.
+//! and driver (`native.c`) against our build, natively and for wasm32 (the
+//! page's check, docs/testing.md), and its comparison (`compare.c`) natively.
 
 use std::env;
 use std::path::PathBuf;

@@ -136,8 +136,8 @@ export const tests = {
     assert(/^\d+\.\d+\.\d+$/.test(status.version), `version ${status.version}`);
   },
 
-  "engine runs in a worker": async () => {
-    assertEqual((await volya.status()).thread, "worker");
+  "engine runs on the page thread": async () => {
+    assertEqual((await volya.status()).thread, "main");
   },
 
   "status is shown": async () => {
@@ -913,7 +913,7 @@ export const tests = {
   },
 
   "two copies can open the game's files at once where read-only handles exist": async () => {
-    // As the engine opens them (static/../src/opfs.rs: mode "read-only"), twice.
+    // As io-worker.js opens them (static/io-worker.js: mode "read-only"), twice.
     const code = `onmessage = async () => {
       const root = await navigator.storage.getDirectory();
       const dir = await root.getDirectoryHandle("volya-engine-test-shared", { create: true });
@@ -1041,7 +1041,7 @@ export const tests = {
       assert(session.gpu_textures, "no texture path");
       assert(session.gpu_renderer, "no WebGL 2 renderer");
     }
-    assert(find("i", "test marker")[0]?.tid === 2, "no page event");
+    assert(find("i", "test marker")[0]?.tid === 1, "no page event");
     // A period's series: the spans' times, the metrics and counts.
     const series = (key) => mine.filter((e) => e.ph === "C" && key in e.args).length;
     const page = mine.find((e) => e.ph === "C" && "test.page_ms mean" in e.args)?.args;
@@ -1312,7 +1312,7 @@ export const tests = {
         const last = (await stored(next.call, session.pid)).at(-1);
         assertEqual(last?.name, "engine.end", `reload ${i}: the session's last event`);
         assert(["page_closed", "page_hidden"].includes(last.args.reason), `reason ${last.args.reason}`);
-        const key = `${last.args.reason} by the ${last.args.recorded_by ?? "engine worker"}`;
+        const key = `${last.args.reason} by the ${last.args.recorded_by ?? "engine"}`;
         by[key] = (by[key] ?? 0) + 1;
         session = next;
       }

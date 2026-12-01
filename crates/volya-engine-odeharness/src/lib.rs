@@ -5,9 +5,9 @@
 //! docs/testing.md) against our build: their names and their output
 //! (records of 32-bit words: tag, count, words), natively and for wasm32;
 //! natively, written as the release's `ours\` (`ode_harness_ours`) and the
-//! comparison odeharness.exe makes; and [`difference`], which the engine
-//! worker's check (the `physics_scenario` op) holds wasm32's output to the
-//! native one with.
+//! comparison odeharness.exe makes; and [`difference`], which the page's
+//! check (the `physics_scenario` op) holds wasm32's output to the native one
+//! with.
 
 #![allow(unsafe_code)]
 

@@ -127,7 +127,7 @@ pub fn audio_host_running(on: bool) {
     });
 }
 
-/// File `number` arrived from the engine worker (`audio_flush`). It
+/// File `number` arrived from the engine on the page (`audio_flush`). It
 /// stays in JavaScript memory, read a piece at a time ([`JsFile`]), so the
 /// wasm heap, which never shrinks, holds none of it.
 #[wasm_bindgen]

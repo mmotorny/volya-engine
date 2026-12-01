@@ -232,7 +232,7 @@ pub async fn run_import(bin: JsValue, only: JsValue, progress: Function) -> Resu
     let namespace = opfs::namespace().await?;
     let dir = opfs::create_dir(&namespace, GAME_DIR).await?;
     // An unreadable record can't vouch for any file: start afresh.
-    let mut manifest = crate::game::read_manifest()
+    let mut manifest = read_manifest(&namespace)
         .await
         .unwrap_or_default()
         .filter(|m| m.language == language)
@@ -286,6 +286,15 @@ pub async fn run_import(bin: JsValue, only: JsValue, progress: Function) -> Resu
     }
     manifest.complete = true;
     write_manifest(&namespace, &manifest).await
+}
+
+async fn read_manifest(
+    namespace: &web_sys::FileSystemDirectoryHandle,
+) -> Result<Option<Manifest>, JsValue> {
+    match opfs::read_file(namespace, MANIFEST).await? {
+        Some(bytes) => serde_json::from_slice(&bytes).map(Some).map_err(error),
+        None => Ok(None),
+    }
 }
 
 async fn write_manifest(

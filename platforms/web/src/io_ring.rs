@@ -2,8 +2,9 @@
 // SPDX-License-Identifier: BSD-3-Clause
 
 //! Shared-memory [`Vfs`], saved-game snapshot reader, synchronous user-data
-//! writer and diagnostic-log [`SegmentStore`] backed by the parked OPFS worker
-//! (`static/io-worker.js`; docs/architecture/web-platform.md, #1259, #1261).
+//! writer and write-behind diagnostic-log [`SegmentStore`] backed by the parked
+//! OPFS worker (`static/io-worker.js`; docs/architecture/web-platform.md,
+//! #1259, #1261, #1289).
 //!
 //! Designed to run on `Window`, where `FileSystemSyncAccessHandle`,
 //! `FileReaderSync` and `Atomics.wait` are unavailable, and where WebKit
@@ -11,13 +12,14 @@
 //! `FileSystemSyncAccessHandle` quota/lifetime IPC (`write` growing capacity,
 //! `truncate`, `close`) through the WebContent main-thread RunLoop (measured
 //! on the iOS Simulator: spinning `Window` while the worker executes any of
-//! those deadlocks, whereas `handle.read` runs directly on the worker's fd):
+//! those deadlocks, whereas `handle.read` and `handle.write` within capacity
+//! run directly on the worker's fd):
 //!
 //! - [`IoRing::mount`] asynchronously allocates one `SharedArrayBuffer` (16
 //!   `Int32` control words + 256 KiB data window), starts `io-worker.js`,
 //!   pre-opens read-only game handles, optional read-write handles (`user.ltx`,
-//!   `logs/xray_player.log`) and diagnostic-log segments, and awaits its
-//!   `"mounted"` message before any synchronous engine code runs.
+//!   `logs/xray_player.log`) and pre-sized 256 KiB diagnostic-log segments, and
+//!   awaits its `"mounted"` message before any synchronous engine code runs.
 //! - [`Vfs::read_dir`], [`Vfs::exists`], [`Vfs::open`], [`VfsFile::size`] and
 //!   [`Seek`] are pure in-memory operations on the caller thread (zero wakes).
 //! - Each open [`VfsFile`] keeps a lazy [`READ_AHEAD_BYTES`] (64 KiB) buffer in
@@ -25,14 +27,19 @@
 //!   cross-thread wake; reads of at least [`READ_AHEAD_BYTES`] transfer in
 //!   [`DATA_BYTES`] (256 KiB) slices directly into the caller's buffer.
 //! - Synchronous ring calls (`OP_READ`, `OP_READ_SNAPSHOT`, `OP_WRITE`,
-//!   `OP_APPEND`, `OP_READ_WRITABLE`, `OP_DIAG_*`, `OP_CLOSE_SAVES`) execute on
+//!   `OP_APPEND`, `OP_READ_WRITABLE`, `OP_CLOSE_SAVES`) execute on
 //!   already-open file descriptors or JS memory in `io-worker.js` with zero
 //!   RunLoop IPC.
+//! - Diagnostic-log [`IoDiagStore`] keeps its 8 segments in wasm memory
+//!   ([`MemoryStore`]) and streams append/wrap deltas via fire-and-forget
+//!   `postMessage` (`diag_batch`) to the pre-sized 256 KiB handles in
+//!   `io-worker.js`, using a trailing `0x00` sentinel byte so steady-state
+//!   appends and wraps never call `truncate()` or spin `Window`.
 //! - Directory-level mutations, re-mounts and handle closes (`mount_vfs`,
 //!   `unmount_files`, `saved_games`, `delete_saved_file`, `clear_user_data`,
-//!   `open_diagnostics`, `close_diagnostics`, `close_clean`) wake the worker
-//!   out of `Atomics.wait` with `OP_YIELD` and run on its `postMessage` queue
-//!   while yielding `Window`.
+//!   `open_diagnostics`, `close_diagnostics`, `sync_diagnostics`,
+//!   `close_clean`) wake the worker out of `Atomics.wait` on `WAKE_SEQ` and run
+//!   on its `postMessage` queue while yielding `Window`.
 
 #![cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
 
@@ -42,7 +49,7 @@ use std::io::{self, Read, Seek, SeekFrom};
 use std::rc::Rc;
 
 use serde::{Deserialize, Serialize};
-use volya_engine::core::diagnostics::{SEGMENTS, SegmentStore};
+use volya_engine::core::diagnostics::{MemoryStore, SEGMENT_BYTES, SEGMENTS, SegmentStore};
 use volya_engine::core::vfs::{DirEntry, EntryKind, Vfs, VfsFile, normalize};
 use volya_engine::saved_games::{LocalTime, SaveFiles, SavedFile, SavedGames};
 
@@ -73,6 +80,10 @@ const RESULT_LO: usize = 9;
 const RESULT_HI: usize = 10;
 const WORKER_STAGE: usize = 11;
 const DIRTY: usize = 12;
+#[cfg(target_arch = "wasm32")]
+const ASYNC_PENDING: usize = 13;
+const DIAG_PENDING: usize = 14;
+const WAKE_SEQ: usize = 15;
 
 // STATE values.
 const STATE_IDLE: i32 = 0;
@@ -93,14 +104,7 @@ const OP_WRITE: i32 = 3;
 const OP_APPEND: i32 = 4;
 const OP_READ_WRITABLE: i32 = 5;
 const OP_CLOSE_SAVES: i32 = 9;
-const OP_DIAG_CLOSE: i32 = 11;
-const OP_DIAG_LEN: i32 = 12;
-const OP_DIAG_READ: i32 = 13;
-const OP_DIAG_WRITE: i32 = 14;
-const OP_DIAG_TRUNCATE: i32 = 15;
-const OP_DIAG_FLUSH: i32 = 16;
 const OP_CLOSE: i32 = 18;
-const OP_YIELD: i32 = 21;
 
 // Flags.
 const WRITE_TRUNCATE: i32 = 1;
@@ -136,6 +140,16 @@ impl IoStats {
     }
 }
 
+/// Write-behind delta for one pre-sized diagnostic segment in `io-worker.js`.
+pub struct DiagWrite<'a> {
+    pub segment: usize,
+    pub at: u64,
+    pub bytes: &'a [u8],
+    /// Whether `io-worker.js` writes a trailing `0x00` sentinel byte immediately
+    /// after `bytes` (true whenever logical segment length `< SEGMENT_BYTES`).
+    pub append_nul: bool,
+}
+
 /// Underlying shared-memory and wake primitive (`SharedArrayBuffer` + `Worker`
 /// on `wasm32`, atomic buffers + `std::thread` in native unit tests).
 pub trait Transport: 'static {
@@ -145,6 +159,8 @@ pub trait Transport: 'static {
     fn write_data(&self, offset: usize, src: &[u8]);
     fn read_data(&self, offset: usize, dst: &mut [u8]);
     fn now_ms(&self) -> f64;
+    /// Sends a fire-and-forget write-behind diagnostic batch to `io-worker.js`.
+    fn send_diag_batch(&self, writes: &[DiagWrite<'_>]) -> io::Result<()>;
     /// Non-blocking diagnostic-handle close hook for `Drop` (used on `wasm32`
     /// so `Window` never spins on `FileSystemSyncAccessHandle.close()`).
     fn notify_diag_close(&self) -> bool {
@@ -199,7 +215,6 @@ struct WireSavedFile {
 
 #[derive(Deserialize, Serialize)]
 struct WireDiagOpen {
-    sizes: [u64; SEGMENTS],
     waited_ms: u32,
 }
 
@@ -242,6 +257,7 @@ fn join_u64(lo: i32, hi: i32) -> u64 {
 struct Inner<T: Transport> {
     transport: RefCell<Option<T>>,
     closed: Cell<bool>,
+    async_ops: Cell<u32>,
     measure_spin: Cell<bool>,
     reads: Cell<u64>,
     hits: Cell<u64>,
@@ -255,7 +271,7 @@ struct Inner<T: Transport> {
     writable_slots: RefCell<HashMap<String, u32>>,
     snapshots: RefCell<HashMap<String, SnapshotMeta>>,
     initial_saves: RefCell<Option<Vec<SavedFile>>>,
-    initial_diag: Cell<Option<([u64; SEGMENTS], u32)>>,
+    initial_diag: RefCell<Option<([Vec<u8>; SEGMENTS], u32)>>,
     diag_open: Cell<bool>,
     namespace_entries: RefCell<Vec<String>>,
 }
@@ -265,6 +281,7 @@ impl<T: Transport> Inner<T> {
         Self {
             transport: RefCell::new(Some(transport)),
             closed: Cell::new(false),
+            async_ops: Cell::new(0),
             measure_spin: Cell::new(false),
             reads: Cell::new(0),
             hits: Cell::new(0),
@@ -278,7 +295,7 @@ impl<T: Transport> Inner<T> {
             writable_slots: RefCell::new(HashMap::new()),
             snapshots: RefCell::new(HashMap::new()),
             initial_saves: RefCell::new(None),
-            initial_diag: Cell::new(None),
+            initial_diag: RefCell::new(None),
             diag_open: Cell::new(false),
             namespace_entries: RefCell::new(Vec::new()),
         }
@@ -313,7 +330,7 @@ impl<T: Transport> Inner<T> {
         t.store(OFFSET_LO, lo);
         t.store(OFFSET_HI, hi);
         t.store(STATE, STATE_BUSY);
-        t.notify(STATE);
+        t.notify(WAKE_SEQ);
 
         let timing = self.measure_spin.get();
         let start = if timing { t.now_ms() } else { 0.0 };
@@ -324,7 +341,7 @@ impl<T: Transport> Inner<T> {
             core::hint::spin_loop();
             spins = spins.wrapping_add(1);
             if spins.is_multiple_of(NOTIFY_RETRY_SPINS) {
-                t.notify(STATE);
+                t.notify(WAKE_SEQ);
                 retries += 1;
                 if deadline_start == 0.0 {
                     deadline_start = t.now_ms();
@@ -460,14 +477,14 @@ impl<T: Transport> Inner<T> {
                 t.store(ARG1, 0);
                 t.store(ARG2, 0);
                 t.store(STATE, STATE_BUSY);
-                t.notify(STATE);
+                t.notify(WAKE_SEQ);
                 let start = t.now_ms();
                 let mut spins: u32 = 0;
                 while t.load(STATE) != STATE_DONE {
                     core::hint::spin_loop();
                     spins = spins.wrapping_add(1);
                     if spins.is_multiple_of(NOTIFY_RETRY_SPINS) {
-                        t.notify(STATE);
+                        t.notify(WAKE_SEQ);
                         if t.now_ms() - start > 2_000.0 {
                             break;
                         }
@@ -553,14 +570,31 @@ impl<T: Transport> IoRingCore<T> {
         self.inner.files.borrow().get(&key).map(|f| f.size)
     }
 
-    /// Whether `io-worker.js` holds synchronous `write_writable`,
-    /// `append_writable` or diagnostic-log bytes not yet flushed to OPFS.
+    /// Whether an asynchronous `postMessage` OPFS request is currently queued
+    /// or running on `io-worker.js` (during which `Window` must yield rather
+    /// than spin in `Atomics.load`).
+    pub fn is_async_busy(&self) -> bool {
+        self.inner.async_ops.get() > 0
+    }
+
+    /// Whether `io-worker.js` holds synchronous `write_writable` or
+    /// `append_writable` bytes not yet flushed to OPFS.
     pub fn has_dirty(&self) -> bool {
         self.inner
             .transport
             .borrow()
             .as_ref()
             .is_some_and(|t| t.load(DIRTY) != 0)
+    }
+
+    /// Whether fire-and-forget diagnostic segment writes are still queued for
+    /// `io-worker.js`.
+    pub fn has_pending_diagnostics(&self) -> bool {
+        self.inner
+            .transport
+            .borrow()
+            .as_ref()
+            .is_some_and(|t| t.load(DIAG_PENDING) != 0)
     }
 
     /// Synchronously overwrites and flushes a pre-opened writable file (such as
@@ -718,13 +752,10 @@ impl<T: Transport> IoRingCore<T> {
     /// Takes the diagnostic-log [`SegmentStore`] opened during
     /// [`IoRing::mount`] (with its wait time in ms), if requested on mount.
     pub fn take_initial_diagnostics(&self) -> Option<(IoDiagStore<T>, u32)> {
-        let (sizes, waited_ms) = self.inner.initial_diag.take()?;
+        let (segments, waited_ms) = self.inner.initial_diag.borrow_mut().take()?;
         self.inner.diag_open.set(true);
         Some((
-            IoDiagStore {
-                inner: Rc::clone(&self.inner),
-                sizes,
-            },
+            IoDiagStore::new(Rc::clone(&self.inner), segments),
             waited_ms,
         ))
     }
@@ -920,89 +951,63 @@ impl<T: Transport> SaveFiles for SaveReader<T> {
     }
 }
 
-/// [`SegmentStore`] over the 8 `diagnostic-log/0` … `7` sync access handles
-/// held in `io-worker.js`. Every method runs synchronously on already-open
-/// handles without Promises, so `App::fatal`, panic hooks and `pagehide`
-/// flush to OPFS in the same turn.
+/// Write-behind [`SegmentStore`] keeping the 8 diagnostic segments in wasm
+/// memory ([`MemoryStore`]) and streaming append/wrap deltas asynchronously via
+/// `postMessage` to pre-sized 256 KiB handles in `io-worker.js`.
+///
+/// Every `len`, `read_at`, `write_at` and `truncate` operates on wasm memory
+/// with zero `Atomics` wakes; `flush` posts one coalesced batch per touched
+/// segment with a trailing `0x00` sentinel byte when logical length is below
+/// [`SEGMENT_BYTES`], so `io-worker.js` never calls `truncate()` after open.
 pub struct IoDiagStore<T: Transport> {
     inner: Rc<Inner<T>>,
-    sizes: [u64; SEGMENTS],
+    memory: MemoryStore,
+    dirty: [bool; SEGMENTS],
+    dirty_start: [usize; SEGMENTS],
 }
 
 impl<T: Transport> IoDiagStore<T> {
-    /// Queries segment `segment`'s size directly from its handle in `io-worker.js`.
-    pub fn query_len(&self, segment: usize) -> io::Result<u64> {
-        self.inner.call(
-            Request {
-                op: OP_DIAG_LEN,
-                arg0: segment as i32,
-                ..Request::default()
-            },
-            &[],
-            |_, reply| reply.value,
-        )
+    fn new(inner: Rc<Inner<T>>, segments: [Vec<u8>; SEGMENTS]) -> Self {
+        Self {
+            inner,
+            memory: MemoryStore(Vec::from(segments)),
+            dirty: [false; SEGMENTS],
+            dirty_start: [usize::MAX; SEGMENTS],
+        }
     }
 }
 
 impl<T: Transport> Drop for IoDiagStore<T> {
     fn drop(&mut self) {
-        if !self.inner.closed.get() && self.inner.diag_open.replace(false) {
-            let notified = self
-                .inner
-                .transport
-                .borrow()
-                .as_ref()
-                .is_some_and(Transport::notify_diag_close);
-            if !notified {
-                let _ = self.inner.call(
-                    Request {
-                        op: OP_DIAG_CLOSE,
-                        ..Request::default()
-                    },
-                    &[],
-                    |_, _| (),
-                );
-            }
+        if self.inner.closed.get() || !self.inner.diag_open.replace(false) {
+            return;
+        }
+        let _ = self.flush();
+        if let Some(t) = self.inner.transport.borrow().as_ref() {
+            t.notify_diag_close();
         }
     }
 }
 
 impl<T: Transport> SegmentStore for IoDiagStore<T> {
     fn len(&mut self, segment: usize) -> io::Result<u64> {
-        self.sizes
-            .get(segment)
-            .copied()
-            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "segment out of range"))
+        if segment >= SEGMENTS {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "segment out of range",
+            ));
+        }
+        self.memory.len(segment)
     }
 
     fn read_at(&mut self, segment: usize, offset: u64, buf: &mut [u8]) -> io::Result<usize> {
-        let mut total = 0usize;
-        while total < buf.len() {
-            let ask = (buf.len() - total).min(DATA_BYTES);
-            let dst = &mut buf[total..total + ask];
-            let n = self.inner.call(
-                Request {
-                    op: OP_DIAG_READ,
-                    arg0: segment as i32,
-                    arg1: ask as i32,
-                    offset: offset + total as u64,
-                    ..Request::default()
-                },
-                &[],
-                |t, reply| {
-                    let n = reply.len.min(dst.len());
-                    if n > 0 {
-                        t.read_data(0, &mut dst[..n]);
-                    }
-                    n
-                },
-            )?;
-            total += n;
-            if n < ask {
-                break;
-            }
+        if segment >= SEGMENTS {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "segment out of range",
+            ));
         }
-        Ok(total)
+        self.memory.read_at(segment, offset, buf)
     }
 
     fn write_at(&mut self, segment: usize, offset: u64, bytes: &[u8]) -> io::Result<()> {
@@ -1015,57 +1020,64 @@ impl<T: Transport> SegmentStore for IoDiagStore<T> {
         if bytes.is_empty() {
             return Ok(());
         }
-        let mut at = 0usize;
-        while at < bytes.len() {
-            let chunk = &bytes[at..(at + DATA_BYTES).min(bytes.len())];
-            self.inner.call(
-                Request {
-                    op: OP_DIAG_WRITE,
-                    arg0: segment as i32,
-                    arg1: chunk.len() as i32,
-                    offset: offset + at as u64,
-                    ..Request::default()
-                },
-                &[(0, chunk)],
-                |_, _| (),
-            )?;
-            at += chunk.len();
+        let end = offset.saturating_add(bytes.len() as u64);
+        if end > SEGMENT_BYTES {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "diagnostic write exceeds segment cap",
+            ));
         }
-        let end = offset + bytes.len() as u64;
-        self.sizes[segment] = self.sizes[segment].max(end);
+        let old_len = self.memory.len(segment)? as usize;
+        let touched_from = (offset as usize).min(old_len);
+        self.memory.write_at(segment, offset, bytes)?;
+        self.dirty[segment] = true;
+        self.dirty_start[segment] = self.dirty_start[segment].min(touched_from);
         Ok(())
     }
 
     fn truncate(&mut self, segment: usize, len: u64) -> io::Result<()> {
-        if segment >= SEGMENTS {
+        if segment >= SEGMENTS || len > SEGMENT_BYTES {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "segment out of range",
             ));
         }
-        self.inner.call(
-            Request {
-                op: OP_DIAG_TRUNCATE,
-                arg0: segment as i32,
-                offset: len,
-                ..Request::default()
-            },
-            &[],
-            |_, _| (),
-        )?;
-        self.sizes[segment] = len;
+        self.memory.truncate(segment, len)?;
+        self.dirty[segment] = true;
+        self.dirty_start[segment] = self.dirty_start[segment].min(len as usize);
         Ok(())
     }
 
     fn flush(&mut self) -> io::Result<()> {
-        self.inner.call(
-            Request {
-                op: OP_DIAG_FLUSH,
-                ..Request::default()
-            },
-            &[],
-            |_, _| (),
-        )
+        if self.inner.closed.get() {
+            return Err(io::Error::other("I/O ring is closed"));
+        }
+        if !self.dirty.iter().any(|&d| d) {
+            return Ok(());
+        }
+        let guard = self.inner.transport.borrow();
+        let Some(t) = guard.as_ref() else {
+            return Err(io::Error::other("I/O ring is closed"));
+        };
+        let mut writes = Vec::new();
+        for s in 0..SEGMENTS {
+            if !self.dirty[s] {
+                continue;
+            }
+            let data = self.memory.0.get(s).map_or(&[][..], Vec::as_slice);
+            let len = data.len();
+            let start = self.dirty_start[s].min(len);
+            writes.push(DiagWrite {
+                segment: s,
+                at: start as u64,
+                bytes: &data[start..len],
+                append_nul: (len as u64) < SEGMENT_BYTES,
+            });
+        }
+        t.send_diag_batch(&writes)?;
+        self.dirty = [false; SEGMENTS];
+        self.dirty_start = [usize::MAX; SEGMENTS];
+        Ok(())
     }
 }
 
@@ -1156,6 +1168,19 @@ mod wasm {
         performance: Option<Performance>,
         worker: Option<Worker>,
         next_req_id: Cell<u32>,
+        async_queue: RefCell<Option<Promise>>,
+    }
+
+    impl JsTransport {
+        fn wake_for_message(&self) {
+            let _ = Atomics::add(&self.control, ASYNC_PENDING as u32, 1);
+            self.notify(WAKE_SEQ);
+        }
+
+        fn wake_for_diag(&self) {
+            let _ = Atomics::add(&self.control, DIAG_PENDING as u32, 1);
+            self.notify(WAKE_SEQ);
+        }
     }
 
     impl Transport for JsTransport {
@@ -1168,6 +1193,7 @@ mod wasm {
         }
 
         fn notify(&self, word: usize) {
+            let _ = Atomics::add(&self.control, word as u32, 1);
             let _ = Atomics::notify_with_count(&self.control, word as u32, 1);
         }
 
@@ -1189,14 +1215,46 @@ mod wasm {
                 .map_or_else(js_sys::Date::now, Performance::now)
         }
 
+        fn send_diag_batch(&self, writes: &[DiagWrite<'_>]) -> io::Result<()> {
+            if writes.is_empty() {
+                return Ok(());
+            }
+            let Some(worker) = &self.worker else {
+                return Err(io::Error::other("I/O worker is terminated"));
+            };
+            let ops = Array::new();
+            let transfer = Array::new();
+            for w in writes {
+                let extra = usize::from(w.append_nul);
+                let arr = Uint8Array::new_with_length((w.bytes.len() + extra) as u32);
+                if !w.bytes.is_empty() {
+                    arr.subarray(0, w.bytes.len() as u32).copy_from(w.bytes);
+                }
+                let buf = arr.buffer();
+                let op = Object::new();
+                let _ = Reflect::set(&op, &"segment".into(), &(w.segment as u32).into());
+                let _ = Reflect::set(&op, &"at".into(), &(w.at as f64).into());
+                let _ = Reflect::set(&op, &"bytes".into(), &arr);
+                ops.push(&op);
+                transfer.push(&buf);
+            }
+            let msg = Object::new();
+            let _ = Reflect::set(&msg, &"type".into(), &"diag_batch".into());
+            let _ = Reflect::set(&msg, &"ops".into(), &ops);
+            worker
+                .post_message_with_transfer(&msg, &transfer)
+                .map_err(|e| io::Error::other(format!("{e:?}")))?;
+            self.wake_for_diag();
+            Ok(())
+        }
+
         fn notify_diag_close(&self) -> bool {
             if let Some(worker) = &self.worker {
                 let msg = Object::new();
                 let _ = Reflect::set(&msg, &"type".into(), &"diag_close".into());
-                let _ = worker.post_message(&msg);
-                self.store(OP, OP_YIELD);
-                self.store(STATE, STATE_BUSY);
-                self.notify(STATE);
+                if worker.post_message(&msg).is_ok() {
+                    self.wake_for_message();
+                }
             }
             true
         }
@@ -1207,10 +1265,9 @@ mod wasm {
                 worker.set_onerror(None);
                 let msg = Object::new();
                 let _ = Reflect::set(&msg, &"type".into(), &"shutdown".into());
-                let _ = worker.post_message(&msg);
-                self.store(OP, OP_YIELD);
-                self.store(STATE, STATE_BUSY);
-                self.notify(STATE);
+                if worker.post_message(&msg).is_ok() {
+                    self.wake_for_message();
+                }
             }
             true
         }
@@ -1309,6 +1366,25 @@ mod wasm {
         }
     }
 
+    fn extract_diag_segments(val: &JsValue) -> Result<[Vec<u8>; SEGMENTS], JsValue> {
+        let arr: Array = val
+            .clone()
+            .dyn_into()
+            .map_err(|_| JsValue::from_str("expected diagnostic segment array"))?;
+        if arr.length() as usize != SEGMENTS {
+            return Err(JsValue::from_str("unexpected diagnostic segment count"));
+        }
+        let mut out: [Vec<u8>; SEGMENTS] = Default::default();
+        for (i, slot) in out.iter_mut().enumerate() {
+            let bytes: Uint8Array = arr
+                .get(i as u32)
+                .dyn_into()
+                .map_err(|_| JsValue::from_str("expected Uint8Array diagnostic segment"))?;
+            *slot = bytes.to_vec();
+        }
+        Ok(out)
+    }
+
     impl IoRing {
         /// Allocates the shared ring, spawns `static/io-worker.js`, and awaits
         /// its `"mounted"` reply before returning.
@@ -1370,9 +1446,7 @@ mod wasm {
                         .and_then(|v| v.as_string())
                         .unwrap_or_default();
                     if kind == "mounted" {
-                        let json =
-                            Reflect::get(&payload, &"json".into()).unwrap_or(JsValue::UNDEFINED);
-                        let _ = resolve_msg.call1(&JsValue::UNDEFINED, &json);
+                        let _ = resolve_msg.call1(&JsValue::UNDEFINED, &payload);
                     } else {
                         let msg = Reflect::get(&payload, &"message".into())
                             .ok()
@@ -1411,13 +1485,19 @@ mod wasm {
                 return Err(e);
             }
 
-            let mounted_json = match JsFuture::from(promise).await {
-                Ok(val) => {
+            let (mounted_json, mounted_diag_segments) = match JsFuture::from(promise).await {
+                Ok(payload) => {
                     clear_timeout(timer_id);
                     worker.set_onmessage(None);
                     worker.set_onerror(None);
                     drop((on_message_slot, on_error_slot, on_timeout_slot));
-                    val.as_string().unwrap_or_default()
+                    let json = Reflect::get(&payload, &"json".into())
+                        .ok()
+                        .and_then(|v| v.as_string())
+                        .unwrap_or_default();
+                    let diag_segs =
+                        Reflect::get(&payload, &"diagSegments".into()).unwrap_or(JsValue::NULL);
+                    (json, diag_segs)
                 }
                 Err(e) => {
                     clear_timeout(timer_id);
@@ -1435,6 +1515,7 @@ mod wasm {
                 performance: global_performance(),
                 worker: Some(worker),
                 next_req_id: Cell::new(1),
+                async_queue: RefCell::new(None),
             });
 
             let mounted: MountedPayload = serde_json::from_str(&mounted_json).map_err(|e| {
@@ -1470,10 +1551,10 @@ mod wasm {
                 *ring.inner.initial_saves.borrow_mut() = Some(files);
             }
 
-            if let Some(diag) = mounted.diagnostics {
-                ring.inner
-                    .initial_diag
-                    .set(Some((diag.sizes, diag.waited_ms)));
+            if let Some(diag) = mounted.diagnostics
+                && let Ok(segments) = extract_diag_segments(&mounted_diag_segments)
+            {
+                *ring.inner.initial_diag.borrow_mut() = Some((segments, diag.waited_ms));
                 ring.inner.diag_open.set(true);
             }
 
@@ -1490,6 +1571,39 @@ mod wasm {
             build: impl FnOnce(&Object),
             transfer: Option<&Array>,
         ) -> Result<JsValue, JsValue> {
+            struct BusyGuard<'a, T: Transport> {
+                inner: &'a Inner<T>,
+                done: Option<js_sys::Function>,
+            }
+            impl<T: Transport> Drop for BusyGuard<'_, T> {
+                fn drop(&mut self) {
+                    self.inner.async_ops.set(self.inner.async_ops.get() - 1);
+                    if let Some(done) = self.done.take() {
+                        let _ = done.call0(&JsValue::UNDEFINED);
+                    }
+                }
+            }
+
+            if self.inner.closed.get() {
+                return Err(JsValue::from_str("I/O ring is closed"));
+            }
+            let mut release = None;
+            let gate = Promise::new(&mut |resolve, _| release = Some(resolve));
+            let prev = {
+                let guard = self.inner.transport.borrow();
+                let t = guard
+                    .as_ref()
+                    .ok_or_else(|| JsValue::from_str("I/O ring is closed"))?;
+                t.async_queue.borrow_mut().replace(gate)
+            };
+            self.inner.async_ops.set(self.inner.async_ops.get() + 1);
+            let _busy_guard = BusyGuard {
+                inner: &self.inner,
+                done: release,
+            };
+            if let Some(prev) = prev {
+                let _ = JsFuture::from(prev).await;
+            }
             if self.inner.closed.get() {
                 return Err(JsValue::from_str("I/O ring is closed"));
             }
@@ -1581,9 +1695,7 @@ mod wasm {
             {
                 let guard = self.inner.transport.borrow();
                 if let Some(t) = guard.as_ref() {
-                    t.store(OP, OP_YIELD);
-                    t.store(STATE, STATE_BUSY);
-                    t.notify(STATE);
+                    t.wake_for_message();
                 }
             }
 
@@ -1629,14 +1741,22 @@ mod wasm {
                 .map(drop)
         }
 
-        /// Flushes any dirty writable-slot or diagnostic-log buffers held in
-        /// `io-worker.js` to their OPFS `FileSystemSyncAccessHandle`s while
-        /// `Window`'s RunLoop is unblocked.
+        /// Flushes any dirty writable-slot buffers held in `io-worker.js` to
+        /// OPFS while `Window`'s RunLoop is unblocked.
         pub async fn flush_dirty(&self) -> Result<(), JsValue> {
             if !self.has_dirty() {
                 return Ok(());
             }
             self.call_async("flush", |_| {}, None).await.map(drop)
+        }
+
+        /// Awaits OPFS durability of any fire-and-forget diagnostic segment
+        /// writes posted so far.
+        pub async fn sync_diagnostics(&self) -> Result<(), JsValue> {
+            if !self.has_pending_diagnostics() {
+                return Ok(());
+            }
+            self.call_async("diag_sync", |_| {}, None).await.map(drop)
         }
 
         /// Writes an arbitrary file under the OPFS namespace asynchronously.
@@ -1678,6 +1798,24 @@ mod wasm {
             }
             let arr: Uint8Array = Reflect::get(&ok, &"bytes".into())?.dyn_into()?;
             Ok(Some(arr.to_vec()))
+        }
+
+        /// Checks asynchronously whether file or directory `path` exists under
+        /// the OPFS namespace (flushing any dirty writable slot at or under it).
+        pub async fn exists_in_namespace(&self, path: &str) -> Result<bool, JsValue> {
+            let normalized = normalize(path).map_err(|e| JsValue::from_str(&e.to_string()))?;
+            let ok = self
+                .call_async(
+                    "exists",
+                    |m| {
+                        let _ = Reflect::set(m, &"path".into(), &normalized.into());
+                    },
+                    None,
+                )
+                .await?;
+            Ok(Reflect::get(&ok, &"present".into())?
+                .as_bool()
+                .unwrap_or(false))
         }
 
         /// Deletes `path` under the OPFS namespace asynchronously.
@@ -1754,9 +1892,10 @@ mod wasm {
             Ok(SavedGames::new(files, Some(reader)))
         }
 
-        /// Opens `diagnostic-log/0` … `7` in `io-worker.js` as a synchronous
-        /// [`SegmentStore`]. Returns `Ok(None)` when `!create` and the
-        /// directory does not exist.
+        /// Opens `diagnostic-log/0` … `7` in `io-worker.js` (pre-sizing each
+        /// segment to 256 KiB) and returns a write-behind [`WebDiagStore`]
+        /// seeded with their logical contents. Returns `Ok(None)` when
+        /// `!create` and the directory does not exist.
         pub async fn open_diagnostics(
             &self,
             create: bool,
@@ -1772,21 +1911,21 @@ mod wasm {
                     None,
                 )
                 .await?;
-            let json = Reflect::get(&ok, &"json".into())?
-                .as_string()
-                .unwrap_or_default();
-            let opened: Option<WireDiagOpen> =
-                serde_json::from_str(&json).map_err(|e| JsValue::from_str(&e.to_string()))?;
-            let Some(opened) = opened else {
+            let found = Reflect::get(&ok, &"found".into())?
+                .as_bool()
+                .unwrap_or(false);
+            if !found {
                 return Ok(None);
-            };
+            }
+            let waited_ms = Reflect::get(&ok, &"waited_ms".into())?
+                .as_f64()
+                .unwrap_or(0.0) as u32;
+            let seg_val = Reflect::get(&ok, &"segments".into())?;
+            let segments = extract_diag_segments(&seg_val)?;
             self.inner.diag_open.set(true);
             Ok(Some((
-                IoDiagStore {
-                    inner: Rc::clone(&self.inner),
-                    sizes: opened.sizes,
-                },
-                opened.waited_ms,
+                IoDiagStore::new(Rc::clone(&self.inner), segments),
+                waited_ms,
             )))
         }
 
@@ -1847,19 +1986,46 @@ mod tests {
     struct SharedRing {
         control: [AtomicI32; CONTROL_WORDS],
         data: Vec<AtomicU8>,
+        diag_disk: Mutex<[Vec<u8>; SEGMENTS]>,
         wake_lock: Mutex<u64>,
         wake_cv: Condvar,
         parked: AtomicBool,
         drop_next_notify: AtomicBool,
     }
 
+    /// Mirrors `openDiagnosticsStore` in `static/io-worker.js`: determines
+    /// logical length at the first `0x00` byte, pre-allocates each segment on
+    /// disk to `SEGMENT_BYTES`, and writes a `0x00` sentinel at `len` when
+    /// `len < SEGMENT_BYTES`.
+    fn open_mock_diag_disk(disk: &mut [Vec<u8>; SEGMENTS]) -> [Vec<u8>; SEGMENTS] {
+        std::array::from_fn(|i| {
+            let file = &mut disk[i];
+            let disk_size = file.len() as u64;
+            let len = if disk_size > 0 && disk_size <= SEGMENT_BYTES {
+                file.iter().position(|&b| b == 0).unwrap_or(file.len())
+            } else {
+                0
+            };
+            let logical = file[..len].to_vec();
+            let resized = disk_size != SEGMENT_BYTES;
+            if resized {
+                file.resize(SEGMENT_BYTES as usize, 0);
+            }
+            if disk_size > SEGMENT_BYTES || (resized && (len as u64) < SEGMENT_BYTES) {
+                file[len] = 0;
+            }
+            logical
+        })
+    }
+
     impl SharedRing {
-        fn new() -> Arc<Self> {
+        fn new(diag: [Vec<u8>; SEGMENTS]) -> Arc<Self> {
             let mut data = Vec::with_capacity(DATA_BYTES);
             data.resize_with(DATA_BYTES, || AtomicU8::new(0));
             Arc::new(Self {
                 control: std::array::from_fn(|_| AtomicI32::new(0)),
                 data,
+                diag_disk: Mutex::new(diag),
                 wake_lock: Mutex::new(0),
                 wake_cv: Condvar::new(),
                 parked: AtomicBool::new(false),
@@ -1904,7 +2070,8 @@ mod tests {
             self.ring.store(word, value);
         }
 
-        fn notify(&self, _word: usize) {
+        fn notify(&self, word: usize) {
+            self.ring.control[word].fetch_add(1, Ordering::SeqCst);
             if self.ring.drop_next_notify.swap(false, Ordering::SeqCst) {
                 return;
             }
@@ -1923,6 +2090,34 @@ mod tests {
 
         fn now_ms(&self) -> f64 {
             self.epoch.elapsed().as_secs_f64() * 1000.0
+        }
+
+        fn send_diag_batch(&self, writes: &[DiagWrite<'_>]) -> io::Result<()> {
+            let mut disk = self.ring.diag_disk.lock().unwrap();
+            for w in writes {
+                let seg = &mut disk[w.segment];
+                assert_eq!(
+                    seg.len() as u64,
+                    SEGMENT_BYTES,
+                    "segment must stay pre-sized"
+                );
+                let start = w.at as usize;
+                let end = start + w.bytes.len();
+                let sentinel = usize::from(w.append_nul);
+                assert!(
+                    end + sentinel <= SEGMENT_BYTES as usize,
+                    "write-behind batch must never grow past pre-allocated 256 KiB"
+                );
+                seg[start..end].copy_from_slice(w.bytes);
+                if w.append_nul {
+                    seg[end] = 0;
+                }
+            }
+            Ok(())
+        }
+
+        fn notify_diag_close(&self) -> bool {
+            true
         }
 
         fn terminate(&mut self) {
@@ -2032,9 +2227,10 @@ mod tests {
                 size,
             });
         }
-        let diag_sizes: [u64; SEGMENTS] = std::array::from_fn(|i| opfs.diag[i].len() as u64);
+        let mut diag_disk = std::mem::take(&mut opfs.diag);
+        let initial_diag = open_diag.then(|| open_mock_diag_disk(&mut diag_disk));
 
-        let ring = SharedRing::new();
+        let ring = SharedRing::new(diag_disk);
         let worker_ring = Arc::clone(&ring);
         let worker = thread::spawn(move || {
             loop {
@@ -2146,41 +2342,6 @@ mod tests {
                         opfs.snapshots.clear();
                         ok(0, 0);
                     }
-                    OP_DIAG_CLOSE => {
-                        ok(0, 1);
-                    }
-                    OP_DIAG_LEN => {
-                        let seg = &opfs.diag[arg0 as usize];
-                        ok(0, seg.len() as u64);
-                    }
-                    OP_DIAG_READ => {
-                        let seg = &opfs.diag[arg0 as usize];
-                        let len = arg1 as usize;
-                        let start = (offset as usize).min(seg.len());
-                        let end = (start + len).min(seg.len());
-                        worker_ring.write_bytes(0, &seg[start..end]);
-                        ok(end - start, 0);
-                    }
-                    OP_DIAG_WRITE => {
-                        let seg = &mut opfs.diag[arg0 as usize];
-                        let len = arg1 as usize;
-                        let mut src = vec![0u8; len];
-                        worker_ring.read_bytes(0, &mut src);
-                        let pos = offset as usize;
-                        if seg.len() < pos + len {
-                            seg.resize(pos + len, 0);
-                        }
-                        seg[pos..pos + len].copy_from_slice(&src);
-                        ok(len, 0);
-                    }
-                    OP_DIAG_TRUNCATE => {
-                        let seg = &mut opfs.diag[arg0 as usize];
-                        seg.resize(offset as usize, 0);
-                        ok(0, 0);
-                    }
-                    OP_DIAG_FLUSH => {
-                        ok(0, 0);
-                    }
                     OP_CLOSE => {
                         opfs.vfs_handles.clear();
                         opfs.snapshots.clear();
@@ -2209,8 +2370,8 @@ mod tests {
             let files = client.inner.install_saves(saves);
             *client.inner.initial_saves.borrow_mut() = Some(files);
         }
-        if open_diag {
-            client.inner.initial_diag.set(Some((diag_sizes, 0)));
+        if let Some(segments) = initial_diag {
+            *client.inner.initial_diag.borrow_mut() = Some((segments, 0));
             client.inner.diag_open.set(true);
         }
         client
@@ -2411,15 +2572,69 @@ mod tests {
         assert!(saves.read("quicksave.sav").unwrap().is_err());
         ring.close_saved_games().unwrap();
 
-        // Diagnostic log 8-segment store (`volya_engine::core::diagnostics::Log`).
+        // Write-behind diagnostic log (`IoDiagStore`): zero synchronous ring wakes,
+        // pre-sized 256 KiB disk segments with NUL sentinel across rotation and reopen,
+        // and backward compatibility with legacy un-padded segments.
+        ring.reset_stats();
         let (store, _) = ring.take_initial_diagnostics().unwrap();
         let mut log = Log::open(store).unwrap();
         let meta = "{\"ph\":\"M\",\"name\":\"process_name\",\"pid\":1,\"tid\":0,\"args\":{\"name\":\"test\"}}\n";
-        let event = "{\"ph\":\"i\",\"name\":\"engine.end\",\"cat\":\"volya\",\"ts\":100,\"pid\":1,\"tid\":1,\"s\":\"t\",\"args\":{\"reason\":\"page_closed\"}}\n";
-        log.append(event, meta).unwrap();
-        let trace = log.trace("", "{}").unwrap();
-        assert!(trace.contains("page_closed"), "{trace}");
+        for i in 0..15_000 {
+            let line = format!(
+                "{{\"ph\":\"i\",\"name\":\"ev {i:06}\",\"cat\":\"volya\",\"ts\":{i},\"pid\":1,\"tid\":1,\"s\":\"t\",\"args\":{{\"pad\":\"{}\"}}}}\n",
+                "x".repeat(80)
+            );
+            log.append(&line, meta).unwrap();
+        }
+        let end_event = "{\"ph\":\"i\",\"name\":\"engine.end\",\"cat\":\"volya\",\"ts\":99999,\"pid\":1,\"tid\":1,\"s\":\"t\",\"args\":{\"reason\":\"page_closed\"}}\n";
+        log.append(end_event, meta).unwrap();
+        assert_eq!(ring.stats().wakes, 0, "diagnostics must not wake sync ring");
+        assert_eq!(ring.stats().spins, 0, "diagnostics must not spin caller");
+        let expected_trace = log.trace("", "{}").unwrap();
+        assert!(expected_trace.contains("page_closed"), "{expected_trace}");
         drop(log);
+
+        // Simulate reload: re-open from the pre-sized 256 KiB disk segments (which
+        // retain stale tail bytes past each segment's NUL sentinel after rotation).
+        let persisted_disk = ring
+            .inner
+            .transport
+            .borrow()
+            .as_ref()
+            .unwrap()
+            .ring
+            .diag_disk
+            .lock()
+            .unwrap()
+            .clone();
         ring.close();
+
+        let reopened_ring = spawn_mock_worker(
+            MockOpfs {
+                diag: persisted_disk,
+                ..MockOpfs::default()
+            },
+            None,
+            &[],
+            Vec::new(),
+            true,
+        );
+        let (reopened_store, _) = reopened_ring.take_initial_diagnostics().unwrap();
+        let mut reopened_log = Log::open(reopened_store).unwrap();
+        assert_eq!(reopened_log.trace("", "{}").unwrap(), expected_trace);
+        drop(reopened_log);
+        reopened_ring.close();
+
+        // Legacy un-padded segment (< 256 KiB without a NUL byte) upgrades cleanly on open.
+        let mut legacy = MockOpfs::default();
+        legacy.diag[0] =
+            format!("volya-engine diagnostic log segment 1\n{meta}{end_event}").into_bytes();
+        let legacy_ring = spawn_mock_worker(legacy, None, &[], Vec::new(), true);
+        let (legacy_store, _) = legacy_ring.take_initial_diagnostics().unwrap();
+        let mut legacy_log = Log::open(legacy_store).unwrap();
+        let legacy_trace = legacy_log.trace("", "{}").unwrap();
+        assert!(legacy_trace.contains("page_closed"), "{legacy_trace}");
+        drop(legacy_log);
+        legacy_ring.close();
     }
 }

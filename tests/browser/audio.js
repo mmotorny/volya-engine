@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: BSD-3-Clause
 
 // Audio path: a game sound (from the real installer, as in the import suite)
-// sent by the engine worker to the audio worker, decoded and mixed there,
+// sent by the engine on the page to the audio worker, decoded and mixed there,
 // pulled by the AudioWorklet and rendered by an OfflineAudioContext (no user
 // gesture needed).
 

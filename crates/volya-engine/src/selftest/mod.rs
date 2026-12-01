@@ -2,8 +2,8 @@
 // SPDX-License-Identifier: BSD-3-Clause
 
 //! Render checks on game data (docs/testing.md, Rendering): the game's
-//! screens and levels drawn from the imported game and read back, run in
-//! the engine worker through the web platform's `render_game_selftest`
+//! screens and levels drawn from the imported game and read back, run on
+//! the page thread through the web platform's `render_game_selftest`
 //! op, as the render crate's self-test is (`volya_engine_render::selftest`);
 //! nothing draws natively. The checks that need no drawing stay native
 //! tests (`tests/*.rs`).

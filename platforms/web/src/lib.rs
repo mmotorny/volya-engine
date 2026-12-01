@@ -1,10 +1,9 @@
 // SPDX-FileCopyrightText: 2026 Maksym Motorny
 // SPDX-License-Identifier: BSD-3-Clause
 
-//! Volya Engine for web browsers. Runs inside the engine worker
-//! (`static/engine-worker.js`), with the shared-memory OPFS VFS client
-//! ([`io_ring`]) beside it for the page-thread architecture
-//! (docs/architecture/web-platform.md, #1259, #1261).
+//! Volya Engine for web browsers. Runs on the page thread (`Window`,
+//! `static/main.js`), with OPFS storage behind [`io_ring`] and
+//! `static/io-worker.js` (docs/architecture/web-platform.md).
 
 pub mod io_ring;
 
@@ -42,10 +41,9 @@ mod runtime {
     use serde::Serialize;
     use volya_engine::core::audio::{Category, Playback};
     use volya_engine::core::file_cache;
-    use volya_engine::core::vfs::conformance;
     use volya_engine::formats::ui::Resolution;
     use wasm_bindgen::prelude::*;
-    use web_sys::{OffscreenCanvas, WorkerGlobalScope};
+    use web_sys::{HtmlCanvasElement, WorkerGlobalScope};
 
     /// The global allocator is the memory manager
     /// (`volya_engine::core::memory_manager`), whose bytes in use are the
@@ -348,20 +346,138 @@ mod runtime {
         }
     }
 
-    /// Starts the engine on the canvas transferred from the page. Without
-    /// graphics the engine still starts; `status` reports why they are
-    /// unavailable.
+    thread_local! {
+        static IO_RING: std::cell::RefCell<Option<(io_ring::IoRing, &'static io_ring::IoRing)>> =
+            const { std::cell::RefCell::new(None) };
+        static IO_FLUSHING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
+
+    /// The page's shared-memory OPFS ring (`static/io-worker.js`), `None` when
+    /// the page is not cross-origin isolated.
+    pub(crate) fn io_ring() -> Option<io_ring::IoRing> {
+        IO_RING.with(|r| r.borrow().as_ref().map(|(ring, _)| ring.clone()))
+    }
+
+    /// `'static` reference to [`io_ring`] for [`volya_engine::core::vfs::db::DbVfs`].
+    pub(crate) fn io_ring_static() -> Option<&'static io_ring::IoRing> {
+        IO_RING.with(|r| r.borrow().as_ref().map(|(_, leaked)| *leaked))
+    }
+
+    /// Whether `io-worker.js` is servicing an asynchronous `postMessage`
+    /// request (`Window` must not spin in `Atomics.load` on mounted game files
+    /// while true, as WebKit routes OPFS handle operations through
+    /// `RunLoop::main()`).
+    pub(crate) fn io_busy() -> bool {
+        IO_RING.with(|r| {
+            r.borrow()
+                .as_ref()
+                .is_some_and(|(ring, _)| ring.is_async_busy())
+        })
+    }
+
+    /// Whether `io-worker.js` holds synchronous writes (`user.ltx` or
+    /// `logs/xray_player.log`) not yet flushed to OPFS.
     #[wasm_bindgen]
-    pub async fn start(canvas: OffscreenCanvas) {
-        // The statistics overlay's timers read the worker's performance.now().
+    pub fn io_has_dirty() -> bool {
+        IO_RING.with(|r| {
+            r.borrow()
+                .as_ref()
+                .is_some_and(|(ring, _)| ring.has_dirty())
+        })
+    }
+
+    /// Flushes dirty `io-worker.js` writable buffers (`user.ltx` and
+    /// `logs/xray_player.log`) to OPFS asynchronously.
+    #[wasm_bindgen]
+    pub async fn io_flush() {
+        let Some(ring) = io_ring() else {
+            return;
+        };
+        if !ring.has_dirty() {
+            return;
+        }
+        if let Err(e) = ring.flush_dirty().await {
+            engine::note_io_flush_error(&e);
+            web_sys::console::warn_1(&format!("OPFS flush failed: {e:?}").into());
+        }
+    }
+
+    /// Closes `io-worker.js` (`pagehide`), flushing diagnostic segments and
+    /// releasing all OPFS handles before the page enters the back-forward cache
+    /// or unloads.
+    #[wasm_bindgen]
+    pub fn io_close() {
+        let taken = IO_RING.with(|r| r.borrow_mut().take());
+        if let Some((ring, _)) = taken {
+            ring.close();
+        }
+    }
+
+    /// Schedules an asynchronous [`io_flush`] if one is not already running.
+    pub(crate) fn schedule_io_flush() {
+        if IO_FLUSHING.with(|f| f.replace(true)) {
+            return;
+        }
+        wasm_bindgen_futures::spawn_local(async {
+            loop {
+                io_flush().await;
+                if !io_has_dirty() {
+                    break;
+                }
+            }
+            IO_FLUSHING.with(|f| f.set(false));
+        });
+    }
+
+    /// Starts the engine on the page's `<canvas id="view">` (`Window`),
+    /// mounting [`io_ring::IoRing`] (`static/io-worker.js`) first when
+    /// cross-origin isolated. Without graphics or isolation the engine still
+    /// starts; `status` and `game-ui.js` report why it cannot run.
+    #[wasm_bindgen]
+    pub async fn start(canvas: HtmlCanvasElement, diagnostics: String) -> Result<String, JsValue> {
+        // The statistics overlay's timers read Window's performance.now().
         volya_engine::core::perf_counter::install(now);
         volya_engine::core::console::set_meters(volya_engine::core::console::Meters {
             memory: memory_statistics,
             resources: gpu::resource_counts,
             remaining: gpu::remaining_resources,
         });
+        let diag: serde_json::Value = serde_json::from_str(&diagnostics).unwrap_or_default();
+        let on = diag.get("on").and_then(|v| v.as_bool()).unwrap_or(false);
+        let session = diag.get("session").cloned().unwrap_or_default();
+        let previous_end = diag.get("previous_end").cloned().unwrap_or_default();
+        let closed = previous_end.get("reason").and_then(|r| r.as_str()) == Some("page_closed");
+
+        if js_sys::Reflect::get(&js_sys::global(), &"crossOriginIsolated".into())
+            == Ok(JsValue::TRUE)
+        {
+            let ring = io_ring::IoRing::mount(io_ring::MountOptions {
+                namespace: opfs::NAMESPACE.to_owned(),
+                vfs_root: None,
+                create_vfs_root: false,
+                require_vfs: false,
+                writable_files: vec![game::USER_CONFIG.to_owned(), game::LOG_REL_PATH.to_owned()],
+                list_saves: false,
+                open_diagnostics: on.then_some(closed),
+                worker_url: None,
+            })
+            .await?;
+            let leaked: &'static io_ring::IoRing = Box::leak(Box::new(ring.clone()));
+            IO_RING.with(|r| *r.borrow_mut() = Some((ring, leaked)));
+        }
+
+        if on {
+            diagnostics::set(true, &session, &previous_end).await;
+        }
         gpu::init(canvas).await;
         diagnostics::started().await;
+        io_flush().await;
+        let status = if on {
+            diagnostics::status().await
+        } else {
+            serde_json::Value::Null
+        };
+        to_json(&status)
     }
 
     /// The canvas's size in CSS pixels and the page's devicePixelRatio, on start
@@ -467,6 +583,9 @@ mod runtime {
     /// Runs one animation frame; `time` in milliseconds.
     #[wasm_bindgen]
     pub fn frame(time: f64) {
+        if io_busy() && game::is_mounted() {
+            return;
+        }
         // The diagnostic log's spans (#346): the frame and what runs in it.
         let span = tracing::info_span!("frame").entered();
         let start = now();
@@ -544,8 +663,8 @@ mod runtime {
     }
 
     /// The page was hidden (`hidden`) or shown again (our design, #93): the
-    /// engine stops while hidden; the worker's frame loop idles meanwhile and
-    /// the page suspends audio output.
+    /// engine stops while hidden; the frame loop idles meanwhile and the page
+    /// suspends audio output.
     #[wasm_bindgen]
     pub fn visibility(hidden: bool) {
         engine::set_hidden(hidden);
@@ -556,7 +675,7 @@ mod runtime {
         if hidden {
             // Hidden pages may be ended without notice (iOS): recorded as an
             // end and stored now. Shown again, the session goes on.
-            diagnostics::end(2, "page_hidden", "the page was hidden", &[]);
+            diagnostics::end(1, "page_hidden", "the page was hidden", &[]);
         }
     }
 
@@ -772,7 +891,7 @@ mod runtime {
         let text = |key: &str| args.get(key).and_then(|v| v.as_str()).unwrap_or_default();
         match op.as_str() {
             "status" => to_json(&status()),
-            "vfs_selftest" => vfs_selftest().await.map(|()| "null".into()),
+            "vfs_selftest" => to_json(&io_ring_test::selftest().await?),
             "script_selftest" => script_selftest(),
             "physics_selftest" => to_json(
                 &volya_engine::core::physics::ode::fall_check()
@@ -793,7 +912,7 @@ mod runtime {
             )?),
             "game_status" => to_json(&game::status().await?),
             "unmount_game" => {
-                game::unmount();
+                game::unmount().await;
                 Ok("null".into())
             }
             "forget_game" => game::forget().await.map(|()| "null".into()),
@@ -1145,7 +1264,7 @@ mod runtime {
                 Ok("null".into())
             }
             #[cfg(feature = "test-ops")]
-            "opfs_vfs_bench" => to_json(&io_ring_test::bench::bench_worker_opfs().await?),
+            "io_ring_bench" => to_json(&io_ring_test::bench::bench_window().await?),
             _ => Err(JsValue::from_str(&format!("unknown op {op:?}"))),
         }
     }
@@ -1174,14 +1293,15 @@ mod runtime {
         /// The size the game draws at while it runs (#49).
         #[serde(skip_serializing_if = "Option::is_none")]
         render: Option<[u32; 2]>,
-        /// `worker` when running in a worker, as the architecture requires.
+        /// `main` when running on the page thread (`Window`), as the
+        /// architecture requires.
         thread: &'static str,
-        /// Frames the worker's loop has run.
+        /// Frames the engine's loop has run.
         frames: u64,
         gpu: gpu::Status,
     }
 
-    /// Frames the worker's loop has run.
+    /// Frames the engine's loop has run.
     pub fn frames() -> u64 {
         FRAME_STATS.with(|s| s.borrow().frames)
     }
@@ -1309,40 +1429,5 @@ mod runtime {
             .exec("=version", b"return _VERSION")
             .map_err(error)?;
         to_json(&version.first().and_then(|v| v.as_str()))
-    }
-
-    /// Runs the shared VFS conformance check against [`opfs::OpfsVfs`] on a
-    /// scratch directory inside the engine's OPFS namespace.
-    async fn vfs_selftest() -> Result<(), JsValue> {
-        let namespace = opfs::namespace().await?;
-        let name = format!("selftest-{}", js_sys::Date::now() as u64);
-        let result = async {
-            let dir = opfs::create_dir(&namespace, &name).await?;
-            for (path, contents) in conformance::FILES {
-                opfs::write_file(&dir, path, contents).await?;
-            }
-            opfs::write_file(&dir, conformance::BIG_PATH, &conformance::big_contents()).await?;
-            let vfs = opfs::OpfsVfs::mount(&dir).await?;
-            conformance::check(&vfs).map_err(|e| JsValue::from_str(&e))
-            // `vfs` drops here, releasing its file locks before cleanup.
-        }
-        .await;
-        opfs::remove(&namespace, &name).await?;
-        result
-    }
-
-    /// Runs the shared-memory OPFS self-test (`io_ring` + `static/io-worker.js`)
-    /// from the `Window` main thread (#1261).
-    #[wasm_bindgen]
-    pub async fn io_ring_selftest() -> Result<String, JsValue> {
-        to_json(&io_ring_test::selftest().await?)
-    }
-
-    /// Measures `l01_escape` New Game loading on `Window` over [`io_ring::IoRing`]
-    /// and `static/io-worker.js` (#1261).
-    #[cfg(feature = "test-ops")]
-    #[wasm_bindgen]
-    pub async fn io_ring_bench() -> Result<String, JsValue> {
-        to_json(&io_ring_test::bench::bench_window().await?)
     }
 }

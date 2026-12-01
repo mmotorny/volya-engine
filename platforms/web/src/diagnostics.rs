@@ -1,16 +1,18 @@
 // SPDX-FileCopyrightText: 2026 Maksym Motorny
 // SPDX-License-Identifier: BSD-3-Clause
 
-//! The diagnostic log on the web (#346; `volya_engine::core::diagnostics`,
+//! The diagnostic log on the web (#346, #1289; `volya_engine::core::diagnostics`,
 //! docs/architecture/diagnostics.md). The page turns it on as the engine
 //! starts (always, #669). While on, the session's recorder is the global
 //! `tracing` subscriber and its events are appended once per period to the
-//! log kept in OPFS (`volya-engine/diagnostic-log/0` … `7`, one sync access
-//! handle each, held while on). Where those files can't be opened (another
-//! copy of the app holds them), the log is kept in memory for the session.
-//! While off (a moment, as Delete saves, settings, and logs deletes it, and in
-//! tests), recording's callsites are disabled and nothing runs per frame
-//! beyond `tracing`'s check of them. Turning it off deletes the log (#536).
+//! log kept in wasm memory and mirrored write-behind to OPFS
+//! (`volya-engine/diagnostic-log/0` … `7`, held by `static/io-worker.js`
+//! behind [`crate::io_ring::WebDiagStore`]). Where those files can't be opened
+//! (another copy of the app holds them, or shared memory is unavailable), the
+//! log is kept in memory alone for the session. While off (a moment, as Delete
+//! saves, settings, and logs deletes it, and in tests), recording's callsites
+//! are disabled and nothing runs per frame beyond `tracing`'s check of them.
+//! Turning it off deletes the log (#536).
 //!
 //! Every way the engine or a game ends records an `engine.end` event and
 //! stores the period at once ([`end`], and after a frame whose engine
@@ -19,86 +21,54 @@
 use std::cell::{Cell, RefCell};
 
 use volya_engine::core::diagnostics::{
-    self, Diagnostics, Log, MemoryStore, RecordedEnd, SEGMENTS, SegmentStore, Value,
+    self, Diagnostics, Log, MemoryStore, RecordedEnd, SegmentStore, Value,
 };
 use wasm_bindgen::prelude::*;
-use web_sys::{FileSystemReadWriteOptions, FileSystemSyncAccessHandle, WorkerGlobalScope};
 
-/// The log's OPFS directory, in the engine's namespace.
-const DIRECTORY: &str = "diagnostic-log";
+use crate::io_ring::WebDiagStore;
+
 /// The period while the game runs, ms.
 const PERIOD_MS: f64 = 1000.0;
 /// The period otherwise (the app's own screens), ms.
 const IDLE_PERIOD_MS: f64 = 10_000.0;
-/// How long a copy of the app waits for the one closed before it (a
-/// reload) to let go of the log's files, and the pause between attempts,
-/// ms (#633).
-const CLOSED_WAIT_MS: f64 = 5000.0;
-const CLOSED_RETRY_MS: i32 = 25;
 
 enum Store {
-    Opfs(Vec<FileSystemSyncAccessHandle>),
+    WriteBehind(WebDiagStore),
     Memory(MemoryStore),
-}
-
-impl Drop for Store {
-    fn drop(&mut self) {
-        if let Store::Opfs(handles) = self {
-            for h in handles {
-                h.close();
-            }
-        }
-    }
-}
-
-fn io(e: JsValue) -> std::io::Error {
-    std::io::Error::other(format!("OPFS: {e:?}"))
-}
-
-fn at(offset: u64) -> FileSystemReadWriteOptions {
-    let options = FileSystemReadWriteOptions::new();
-    options.set_at(offset as f64);
-    options
 }
 
 impl SegmentStore for Store {
     fn len(&mut self, segment: usize) -> std::io::Result<u64> {
         match self {
-            Store::Opfs(h) => h[segment].get_size().map(|n| n as u64).map_err(io),
+            Store::WriteBehind(s) => s.len(segment),
             Store::Memory(m) => m.len(segment),
         }
     }
 
     fn read_at(&mut self, segment: usize, offset: u64, buf: &mut [u8]) -> std::io::Result<usize> {
         match self {
-            Store::Opfs(h) => h[segment]
-                .read_with_u8_array_and_options(buf, &at(offset))
-                .map(|n| n as usize)
-                .map_err(io),
+            Store::WriteBehind(s) => s.read_at(segment, offset, buf),
             Store::Memory(m) => m.read_at(segment, offset, buf),
         }
     }
 
     fn write_at(&mut self, segment: usize, offset: u64, bytes: &[u8]) -> std::io::Result<()> {
         match self {
-            Store::Opfs(h) => h[segment]
-                .write_with_u8_array_and_options(bytes, &at(offset))
-                .map(drop)
-                .map_err(io),
+            Store::WriteBehind(s) => s.write_at(segment, offset, bytes),
             Store::Memory(m) => m.write_at(segment, offset, bytes),
         }
     }
 
     fn truncate(&mut self, segment: usize, len: u64) -> std::io::Result<()> {
         match self {
-            Store::Opfs(h) => h[segment].truncate_with_f64(len as f64).map_err(io),
+            Store::WriteBehind(s) => s.truncate(segment, len),
             Store::Memory(m) => m.truncate(segment, len),
         }
     }
 
     fn flush(&mut self) -> std::io::Result<()> {
         match self {
-            Store::Opfs(h) => h.iter().try_for_each(|h| h.flush()).map_err(io),
+            Store::WriteBehind(s) => s.flush(),
             Store::Memory(m) => m.flush(),
         }
     }
@@ -146,14 +116,9 @@ async fn exclusive<T>(f: impl Future<Output = T>) -> T {
 }
 
 /// Microseconds since the Unix epoch, at `performance.now()`'s resolution:
-/// the time origin plus the worker's clock.
+/// the time origin plus the page's clock.
 fn clock() -> f64 {
-    js_sys::global()
-        .dyn_into::<WorkerGlobalScope>()
-        .ok()
-        .and_then(|g| g.performance())
-        .map_or_else(js_sys::Date::now, |p| p.time_origin() + p.now())
-        * 1000.0
+    crate::epoch_now() * 1000.0
 }
 
 /// Whether logging is on.
@@ -162,24 +127,28 @@ pub fn on() -> bool {
 }
 
 /// The `diagnostics_set` op: turns logging on or off (on as the engine
-/// starts; off and on again to delete it, and in tests). On, the session's recorder starts (the first time in this run:
-/// `page` is what the page tells of it, a JSON object: `version`,
-/// `user_agent`, `screen`, `dpr`, `cores`, `navigation`, `restored_reload`,
-/// `display_mode`) and the log's store opens, and
-/// `previous_end` (the `engine.end` an earlier session's page kept as it
-/// closed: `{pid, cat, ts, reason, message}`) is added to the log unless
-/// that session stored its own. Off, recording stops, the events waiting
-/// are dropped, the store closes and the log is deleted (#536; also a log
-/// left from before while already off). Answers the log's status after
-/// ([`status`]), off with `deleted`: whether no log is left.
+/// starts; off and on again to delete it, and in tests). On, the session's
+/// recorder starts (the first time in this run: `page` is what the page tells
+/// of it, a JSON object: `version`, `user_agent`, `screen`, `dpr`, `cores`,
+/// `navigation`, `restored_reload`, `display_mode`) and the log's store opens,
+/// and `previous_end` (the `engine.end` an earlier session's page kept as it
+/// closed: `{pid, cat, ts, reason, message}`) is added to the log unless that
+/// session stored its own. Off, recording stops, the events waiting are
+/// dropped, the store closes and the log is deleted (#536; also a log left
+/// from before while already off). Answers the log's status after ([`status`]),
+/// off with `deleted`: whether no log is left.
 pub async fn set(
     on: bool,
     page: &serde_json::Value,
     previous_end: &serde_json::Value,
 ) -> serde_json::Value {
     exclusive(async {
-        switch(on, page, previous_end).await;
-        let deleted = if on { None } else { Some(delete().await) };
+        let deleted = if on {
+            switch_on(page, previous_end).await;
+            None
+        } else {
+            Some(switch_off_and_delete().await)
+        };
         let mut status = status_now().await;
         if let Some(deleted) = deleted {
             status["deleted"] = deleted.into();
@@ -189,44 +158,41 @@ pub async fn set(
     .await
 }
 
-/// Deletes the log's files; whether none are left. Fails while another copy
-/// of the app holds them (its log is on).
-async fn delete() -> bool {
-    let Ok(namespace) = crate::opfs::namespace().await else {
-        return false;
-    };
-    match crate::opfs::existing_dir(&namespace, DIRECTORY).await {
-        Ok(None) => true,
-        Ok(Some(_)) => match crate::opfs::remove(&namespace, DIRECTORY).await {
-            Ok(()) => true,
-            Err(e) => {
-                web_sys::console::warn_2(&"diagnostic log: not deleted".into(), &e);
-                false
-            }
-        },
-        Err(_) => false,
-    }
-}
-
-async fn switch(on: bool, page: &serde_json::Value, previous_end: &serde_json::Value) {
-    if on == self::on() {
-        return;
-    }
-    ON.with(|o| o.set(on));
-    if !on {
+async fn switch_off_and_delete() -> bool {
+    let mut old_log = None;
+    if self::on() {
+        ON.with(|o| o.set(false));
         SESSION.with(|s| {
             if let Some(s) = s.borrow_mut().as_mut() {
                 // Dropped, not stored: the log is deleted next.
                 s.diagnostics.take_ended();
                 s.diagnostics.summarize();
                 s.diagnostics.take_pending();
-                s.log = None;
+                old_log = s.log.take();
                 s.stored = false;
             }
         });
         diagnostics::set_recording(false);
+    }
+    let deleted = match crate::io_ring() {
+        Some(ring) => match ring.close_diagnostics(true).await {
+            Ok(deleted) => deleted,
+            Err(e) => {
+                web_sys::console::warn_2(&"diagnostic log: not deleted".into(), &e);
+                false
+            }
+        },
+        None => true,
+    };
+    drop(old_log);
+    deleted
+}
+
+async fn switch_on(page: &serde_json::Value, previous_end: &serde_json::Value) {
+    if self::on() {
         return;
     }
+    ON.with(|o| o.set(true));
     diagnostics::set_recording(true);
     let first = SESSION.with(|s| s.borrow().is_none());
     if first {
@@ -262,6 +228,9 @@ async fn switch(on: bool, page: &serde_json::Value, previous_end: &serde_json::V
     {
         tracing::error!(error = %e, "diagnostic log write failed");
     }
+    if stored && let Some(ring) = crate::io_ring() {
+        let _ = ring.sync_diagnostics().await;
+    }
     SESSION.with(|s| {
         if let Some(s) = s.borrow_mut().as_mut()
             && self::on()
@@ -279,7 +248,7 @@ fn recorded_end(value: &serde_json::Value) -> Option<RecordedEnd> {
         pid: u32::try_from(value.get("pid")?.as_u64()?).ok()?,
         cat: text("cat")?,
         ts: value.get("ts")?.as_f64()?,
-        tid: 2,
+        tid: 1,
         reason: text("reason")?,
         message: text("message").unwrap_or_default(),
     })
@@ -294,7 +263,7 @@ fn begin(page: &serde_json::Value) {
     // Sessions show as processes: one number each (its start, in seconds).
     let pid = (js_sys::Date::now() / 1000.0) as u32;
     let d = Diagnostics::new(clock, version, pid, &format!("Volya Engine {version}"));
-    for (tid, name) in [(1, "engine worker"), (2, "page"), (3, "audio worklet")] {
+    for (tid, name) in [(1, "page"), (2, "audio worklet")] {
         d.metadata("thread_name", tid, &[("name", Value::Text(name.into()))]);
     }
     use tracing_subscriber::layer::SubscriberExt;
@@ -326,74 +295,31 @@ fn begin(page: &serde_json::Value) {
     });
 }
 
-/// The log's segments, opened for synchronous access (readwrite: one copy
-/// of the app at a time).
-async fn open_store() -> Result<Store, JsValue> {
-    let namespace = crate::opfs::namespace().await?;
-    let dir = crate::opfs::create_dir(&namespace, DIRECTORY).await?;
-    // Closed by the store's drop should a later one fail.
-    let mut store = Store::Opfs(Vec::with_capacity(SEGMENTS));
-    for i in 0..SEGMENTS {
-        let handle = crate::opfs::open_sync(&dir, &i.to_string()).await?;
-        if let Store::Opfs(handles) = &mut store {
-            handles.push(handle);
-        }
-    }
-    Ok(store)
-}
-
-/// The log's segments if logging was ever on here (nothing is created);
-/// `None` too while another copy of the app holds them.
-async fn existing() -> Option<Store> {
-    let namespace = crate::opfs::namespace().await.ok()?;
-    crate::opfs::existing_dir(&namespace, DIRECTORY)
-        .await
-        .ok()??;
-    open_store().await.ok()
-}
-
-/// Whether `e` is the browser's refusal of a file another access handle
-/// holds.
-fn held(e: &JsValue) -> bool {
-    js_sys::Reflect::get(e, &"name".into())
-        .ok()
-        .and_then(|n| n.as_string())
-        .is_some_and(|n| n == "NoModificationAllowedError")
-}
-
-/// The log's segments; while another access handle holds them and
-/// `closed` (the copy of the app that held them was closed), retried until
-/// they're let go of, for at most [`CLOSED_WAIT_MS`].
-async fn open_store_after(closed: bool) -> Result<Store, JsValue> {
-    let start = crate::now();
-    let mut waited = false;
-    loop {
-        match open_store().await {
-            Err(e) if closed && held(&e) && crate::now() - start < CLOSED_WAIT_MS => {
-                waited = true;
-                crate::opfs::sleep(CLOSED_RETRY_MS).await?;
-            }
-            result => {
-                if waited && result.is_ok() {
-                    let waited_ms = crate::now() - start;
-                    tracing::info!(waited_ms, "diagnostic log's files waited for");
-                }
-                return result;
-            }
-        }
-    }
-}
-
 /// The log, from OPFS where its files can be opened, else in memory; and
 /// whether it is in OPFS. `closed`: the copy of the app before this one
 /// was closed, so the files it held are waited for.
 async fn open_log(closed: bool) -> (Log<Store>, bool) {
-    let problem = match open_store_after(closed).await {
-        Ok(store) => match Log::open(store) {
-            Ok(log) => return (log, true),
-            Err(e) => e.to_string(),
-        },
-        Err(e) => format!("{e:?}"),
+    let problem = match crate::io_ring() {
+        Some(ring) => {
+            let opened = match ring.take_initial_diagnostics() {
+                Some(pair) => Ok(Some(pair)),
+                None => ring.open_diagnostics(true, closed).await,
+            };
+            match opened {
+                Ok(Some((store, waited_ms))) => {
+                    if waited_ms > 0 {
+                        tracing::info!(waited_ms, "diagnostic log's files waited for");
+                    }
+                    match Log::open(Store::WriteBehind(store)) {
+                        Ok(log) => return (log, true),
+                        Err(e) => e.to_string(),
+                    }
+                }
+                Ok(None) => "diagnostic store not opened".to_owned(),
+                Err(e) => format!("{e:?}"),
+            }
+        }
+        None => "shared memory unavailable".to_owned(),
     };
     tracing::warn!(error = %problem, "diagnostic log kept in memory");
     match Log::open(Store::Memory(MemoryStore::default())) {
@@ -455,7 +381,7 @@ fn args_of(value: &serde_json::Value) -> Vec<(String, Value)> {
 }
 
 /// Records how the engine or a game ended (an `engine.end` event on
-/// thread `tid`, 1: the engine, 2: the page, 3: the audio worklet) and
+/// thread `tid`, 1: the page and engine, 2: the audio worklet) and
 /// stores the period at once, while logging is on. Safe in a panic hook
 /// (skipped where the session is in use: the panic came from inside it).
 pub fn end(tid: u32, reason: &str, message: &str, more: &[(&str, Value)]) {
@@ -486,8 +412,8 @@ pub fn store_if_ended() {
 }
 
 /// The JS bridge: how the engine or a game ended (`engine.end`, on thread
-/// `tid`), stored at once: an uncaught error or rejection in the page, the
-/// engine worker or the audio worklet, the page hidden or closed.
+/// `tid`), stored at once: an uncaught error or rejection in the page or the
+/// audio worklet, the page hidden or closed.
 #[wasm_bindgen]
 pub fn diagnostics_end(reason: &str, message: &str, tid: u32) {
     end(tid, reason, message, &[]);
@@ -556,7 +482,7 @@ fn append_pending(s: &mut Session) {
     }
 }
 
-/// The JS bridge: an instant event `name` on thread `tid` (2: the page, 3:
+/// The JS bridge: an instant event `name` on thread `tid` (1: the page, 2:
 /// the audio worklet) with `args`, a JSON object.
 #[wasm_bindgen]
 pub fn diagnostics_event(name: &str, tid: u32, args: &str) {
@@ -691,14 +617,17 @@ pub async fn trace(stored_only: bool) -> Result<serde_json::Value, JsValue> {
 }
 
 async fn trace_now(stored_only: bool) -> Result<serde_json::Value, JsValue> {
+    let mut should_sync = false;
     let open = SESSION.with(|s| {
         let mut s = s.borrow_mut();
         let s = s.as_mut()?;
         s.log.as_ref()?;
         let pending = if stored_only {
+            should_sync = s.stored;
             String::new()
         } else {
             store(s);
+            should_sync = s.stored;
             s.diagnostics.take_pending()
         };
         let stored = s.stored;
@@ -708,15 +637,24 @@ async fn trace_now(stored_only: bool) -> Result<serde_json::Value, JsValue> {
                 .map(|t| (t, log.bytes())),
         )
     });
+    if should_sync && let Some(ring) = crate::io_ring() {
+        let _ = ring.sync_diagnostics().await;
+    }
     let (text, bytes) = match open {
         Some(result) => result.map_err(io_error)?,
         None => {
-            let store = existing()
+            let ring =
+                crate::io_ring().ok_or_else(|| JsValue::from_str("no diagnostic log here"))?;
+            let (store, _) = ring
+                .open_diagnostics(false, false)
                 .await
+                .ok()
+                .flatten()
                 .ok_or_else(|| JsValue::from_str("no diagnostic log here"))?;
-            let mut log = Log::open(store).map_err(io_error)?;
-            let text = log.trace("", &other_data(true)).map_err(io_error)?;
-            (text, log.bytes())
+            let read = Log::open(Store::WriteBehind(store))
+                .and_then(|mut log| log.trace("", &other_data(true)).map(|t| (t, log.bytes())));
+            let _ = ring.close_diagnostics(false).await;
+            read.map_err(io_error)?
         }
     };
     Ok(serde_json::json!({ "text": text, "bytes": bytes }))
@@ -735,8 +673,15 @@ async fn status_now() -> serde_json::Value {
     let open = SESSION.with(|s| Some(s.borrow().as_ref()?.log.as_ref()?.bytes()));
     let bytes = match open {
         Some(bytes) => bytes,
-        None => match existing().await {
-            Some(store) => Log::open(store).map_or(0, |l| l.bytes()),
+        None => match crate::io_ring() {
+            Some(ring) => match ring.open_diagnostics(false, false).await {
+                Ok(Some((store, _))) => {
+                    let b = Log::open(Store::WriteBehind(store)).map_or(0, |l| l.bytes());
+                    let _ = ring.close_diagnostics(false).await;
+                    b
+                }
+                _ => 0,
+            },
             None => 0,
         },
     };

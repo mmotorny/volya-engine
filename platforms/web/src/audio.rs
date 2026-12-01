@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Maksym Motorny
 // SPDX-License-Identifier: BSD-3-Clause
 
-//! Audio output from the engine worker: the engine drives a [`Remote`]
+//! Audio output from the engine on the page thread: the engine drives a [`Remote`]
 //! mixer here, whose commands (with the compressed files they play) go to
 //! the audio worker (`static/audio-worker.js`) after every frame; that
 //! worker mixes them on the output's own schedule (`crate::audio_host`) for

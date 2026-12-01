@@ -1,8 +1,9 @@
 // SPDX-FileCopyrightText: 2026 Maksym Motorny
 // SPDX-License-Identifier: BSD-3-Clause
 
-//! The imported game in OPFS, from the engine worker's side: mounting it as
-//! one file tree and the operations the page uses to browse it.
+//! The imported game in OPFS, from the page-thread engine's side: mounting it
+//! over [`crate::io_ring::IoRing`] (`static/io-worker.js`) as one file tree and
+//! the operations the page uses to browse and manage it.
 //!
 //! Layout under the `volya-engine` namespace: `game/` holds the extracted
 //! files, `import.json` the [`Manifest`] written by the importer, `user.ltx`
@@ -10,20 +11,16 @@
 //! the game's log file.
 
 use std::cell::RefCell;
-use std::collections::HashMap;
 use std::io::Read;
-use std::rc::Rc;
 
 use serde::{Deserialize, Serialize};
 use volya_engine::core::audio::Playback;
 use volya_engine::core::vfs::db::DbVfs;
 use volya_engine::core::vfs::{EntryKind, Vfs, VfsFile};
-use volya_engine::saved_games::{HEAD, LocalTime, SaveFiles, SavedFile, SavedGames};
-use wasm_bindgen::{JsCast, JsValue};
-use wasm_bindgen_futures::JsFuture;
-use web_sys::{FileSystemFileHandle, FileSystemHandleKind};
+use volya_engine::saved_games::SavedGames;
+use wasm_bindgen::JsValue;
 
-use crate::opfs;
+use crate::io_ring::IoRing;
 
 pub const GAME_DIR: &str = "game";
 pub const MANIFEST: &str = "import.json";
@@ -69,7 +66,7 @@ pub struct ManifestFile {
 }
 
 struct Game {
-    opfs: &'static opfs::OpfsVfs,
+    opfs: &'static IoRing,
     tree: DbVfs<Box<dyn VfsFile + 'static>>,
     manifest: Manifest,
 }
@@ -83,8 +80,10 @@ fn error(e: impl std::fmt::Display) -> JsValue {
 }
 
 pub async fn read_manifest() -> Result<Option<Manifest>, JsValue> {
-    let namespace = opfs::namespace().await?;
-    match opfs::read_file(&namespace, MANIFEST).await? {
+    let Some(ring) = crate::io_ring() else {
+        return Ok(None);
+    };
+    match ring.read_namespace_file(MANIFEST).await? {
         Some(bytes) => serde_json::from_slice(&bytes)
             .map(Some)
             .map_err(|e| error(format!("{MANIFEST}: {e}"))),
@@ -161,10 +160,15 @@ pub async fn status() -> Result<Status, JsValue> {
     }
 }
 
+/// Whether the imported game is currently mounted on [`IoRing`].
+pub fn is_mounted() -> bool {
+    GAME.with(|g| g.borrow().is_some())
+}
+
 /// Mounts the imported game if it isn't: the browser's error otherwise (e.g.
 /// its lock error when another copy of the app holds the files).
 pub async fn ensure_mounted() -> Result<(), JsValue> {
-    if GAME.with(|g| g.borrow().is_some()) {
+    if is_mounted() {
         return Ok(());
     }
     let manifest = read_manifest()
@@ -185,15 +189,15 @@ async fn mount(manifest: Manifest) -> Result<Status, (JsValue, Manifest)> {
 
 /// The imported game opened for a test of its own (render checks reading
 /// game data, #472): the app's mount is released first, as the files open
-/// once. Closed when dropped; the app mounts the game again when it needs
-/// it.
+/// once. Closed with [`OwnTree::close`]; the app mounts the game again when it
+/// needs it.
 #[cfg(feature = "test-ops")]
 pub struct OwnTree(Option<Game>);
 
 #[cfg(feature = "test-ops")]
 impl OwnTree {
     pub async fn open() -> Result<Self, JsValue> {
-        unmount();
+        unmount().await;
         let manifest = read_manifest()
             .await?
             .filter(|m| m.complete)
@@ -206,12 +210,20 @@ impl OwnTree {
 
     /// The combined archive tree.
     pub fn tree(&self) -> &dyn Vfs {
-        &self.0.as_ref().expect("open until dropped").tree
+        &self.0.as_ref().expect("open until closed").tree
     }
 
     /// The game's root folder.
     pub fn root(&self) -> &dyn Vfs {
-        self.0.as_ref().expect("open until dropped").opfs
+        self.0.as_ref().expect("open until closed").opfs
+    }
+
+    pub async fn close(mut self) {
+        if let Some(game) = self.0.take() {
+            let opfs = game.opfs;
+            drop(game.tree);
+            let _ = opfs.unmount_files().await;
+        }
     }
 }
 
@@ -219,32 +231,26 @@ impl OwnTree {
 impl Drop for OwnTree {
     fn drop(&mut self) {
         if let Some(game) = self.0.take() {
+            let opfs = game.opfs.clone();
             drop(game.tree);
-            game.opfs.close();
+            wasm_bindgen_futures::spawn_local(async move {
+                let _ = opfs.unmount_files().await;
+            });
         }
     }
 }
 
 /// [`mount`]'s opening, without keeping the game.
 async fn open(manifest: Manifest) -> Result<Game, (JsValue, Manifest)> {
-    let namespace = match opfs::namespace().await {
-        Ok(n) => n,
-        Err(e) => return Err((e, manifest)),
+    let Some(vfs) = crate::io_ring_static() else {
+        return Err((error("shared memory unavailable"), manifest));
     };
-    let dir = match opfs::create_dir(&namespace, GAME_DIR).await {
-        Ok(d) => d,
-        Err(e) => return Err((e, manifest)),
-    };
-    let opened = match opfs::OpfsVfs::mount(&dir).await {
-        Ok(v) => v,
-        Err(e) => return Err((e, manifest)),
-    };
-    // Leaked so the tree can borrow it for 'static; `unmount` closes it.
-    let vfs: &'static opfs::OpfsVfs = Box::leak(Box::new(opened));
+    if let Err(e) = vfs.mount_vfs(GAME_DIR, true).await {
+        return Err((e, manifest));
+    }
     for file in &manifest.files {
-        let size = vfs.open(&file.path).map(|f| f.size()).ok();
-        if size != Some(file.size) {
-            vfs.close();
+        if vfs.file_len(&file.path) != Some(file.size) {
+            let _ = vfs.unmount_files().await;
             let message = format!(
                 "game files are damaged ({} missing or wrong size); import them again",
                 file.path
@@ -256,7 +262,7 @@ async fn open(manifest: Manifest) -> Result<Game, (JsValue, Manifest)> {
     let tree = match DbVfs::open_game(vfs, mods) {
         Ok(t) => t,
         Err(e) => {
-            vfs.close();
+            let _ = vfs.unmount_files().await;
             return Err((error(e), manifest));
         }
     };
@@ -434,50 +440,37 @@ pub mod hidden {
 }
 
 /// Releases the imported files so they can be rewritten or removed.
-pub fn unmount() {
+pub async fn unmount() {
     crate::engine::stop("unmounted", "the game's files were released");
     crate::audio::stop_all();
-    if let Some(game) = GAME.with(|g| g.borrow_mut().take()) {
-        drop(game.tree);
-        game.opfs.close();
+    let had_game = GAME.with(|g| g.borrow_mut().take()).is_some();
+    if let Some(ring) = crate::io_ring() {
+        let _ = ring.flush_dirty().await;
+        if had_game {
+            let _ = ring.unmount_files().await;
+        }
     }
 }
 
-/// Attempts at opening the user configuration file, and the pause between.
-const CONFIG_ATTEMPTS: u32 = 20;
-const CONFIG_RETRY_MS: i32 = 25;
-
-/// The stored user configuration file, `None` before the first store
-/// (retried while a write holds it, as [`write_user_config`]).
+/// The stored user configuration file, `None` before the first store.
 pub async fn read_user_config() -> Result<Option<Vec<u8>>, JsValue> {
-    let namespace = opfs::namespace().await?;
-    let mut attempt = 0;
-    loop {
-        match opfs::read_file(&namespace, USER_CONFIG).await {
-            Err(_) if attempt < CONFIG_ATTEMPTS => {
-                attempt += 1;
-                opfs::sleep(CONFIG_RETRY_MS).await?;
-            }
-            result => return result,
-        }
+    match crate::io_ring() {
+        Some(ring) => ring.read_namespace_file(USER_CONFIG).await,
+        None => Ok(None),
     }
 }
 
-/// Stores the user configuration file. A file's sync access handle is
-/// exclusive, so a read of it at the same moment (or an earlier write still
-/// open) makes the attempt fail: it is retried a few times (our choice).
-pub async fn write_user_config(bytes: Vec<u8>) -> Result<(), JsValue> {
-    let namespace = opfs::namespace().await?;
-    let mut attempt = 0;
-    loop {
-        match opfs::write_file(&namespace, USER_CONFIG, &bytes).await {
-            Err(_) if attempt < CONFIG_ATTEMPTS => {
-                attempt += 1;
-                opfs::sleep(CONFIG_RETRY_MS).await?;
-            }
-            result => return result,
-        }
+/// Synchronously updates the user configuration file in `io-worker.js` and
+/// schedules an asynchronous flush to OPFS.
+pub fn write_user_config_sync(bytes: &[u8]) {
+    let Some(ring) = crate::io_ring() else {
+        return;
+    };
+    if let Err(e) = ring.write_writable(USER_CONFIG, bytes) {
+        web_sys::console::error_1(&error(e));
+        return;
     }
+    crate::schedule_io_flush();
 }
 
 /// The saved-games folder (`$game_saves$`, docs/formats/sav.md section
@@ -485,251 +478,108 @@ pub async fn write_user_config(bytes: Vec<u8>) -> Result<(), JsValue> {
 /// creates it yet: saves are not written (#75).
 pub const SAVED_GAMES: &str = "savedgames";
 
-thread_local! {
-    /// The `.sav` files directly in the saved-games folder, as the `File`
-    /// snapshots the listing took (no access handle is held).
-    static SAVES: RefCell<HashMap<String, web_sys::File>> = RefCell::new(HashMap::new());
-}
-
-/// The bytes of `blob`, read synchronously (`FileReaderSync`, which
-/// dedicated workers have; documented).
-fn read_blob(blob: &web_sys::Blob) -> Result<Vec<u8>, JsValue> {
-    let buffer = web_sys::FileReaderSync::new()?.read_as_array_buffer(blob)?;
-    Ok(js_sys::Uint8Array::new(&buffer).to_vec())
-}
-
-/// Reads the `.sav` files of [`SAVES`] when the load screen asks.
-struct SaveReader;
-
-impl SaveFiles for SaveReader {
-    fn read(&self, path: &str) -> std::io::Result<Vec<u8>> {
-        let file = SAVES.with(|s| s.borrow().get(path).cloned());
-        let file =
-            file.ok_or_else(|| std::io::Error::new(std::io::ErrorKind::NotFound, path.to_owned()))?;
-        // A file changed since the listing fails to read (the snapshot is
-        // stale); the screen then treats it as not valid.
-        read_blob(&file).map_err(|e| std::io::Error::other(format!("{path}: {e:?}")))
-    }
-}
-
-/// The saved-games folder's files with their modification times, and the
-/// first bytes of the `.sav` files directly in it (what the validity test
-/// reads); those files' contents are read when the load screen asks. No
-/// file stays open, so another copy of the app can delete saves meanwhile.
-/// Empty without the folder.
+/// Lists `savedgames/`, capturing `.sav` snapshots in `io-worker.js` so the
+/// load screen reads them synchronously over [`IoRing`] without holding OPFS
+/// file locks. Empty without the folder.
 pub async fn saved_games() -> Result<SavedGames, JsValue> {
-    close_saved_games();
-    let namespace = opfs::namespace().await?;
-    let Some(root) = opfs::existing_dir(&namespace, SAVED_GAMES).await? else {
+    let Some(ring) = crate::io_ring() else {
         return Ok(SavedGames::default());
     };
-    let mut files = Vec::new();
-    let mut snapshots = HashMap::new();
-    let mut pending = vec![(String::new(), root)];
-    while let Some((path, dir)) = pending.pop() {
-        for handle in opfs::entries(&dir).await? {
-            let name = handle.name();
-            let child = if path.is_empty() {
-                name.clone()
-            } else {
-                format!("{path}\\{name}")
-            };
-            if handle.kind() == FileSystemHandleKind::Directory {
-                pending.push((child, handle.dyn_into()?));
-                continue;
-            }
-            let file: FileSystemFileHandle = handle.dyn_into()?;
-            let blob: web_sys::File = JsFuture::from(file.get_file()).await?.dyn_into()?;
-            let ms = blob.last_modified();
-            // The browser's local time zone.
-            let date = js_sys::Date::new(&JsValue::from_f64(ms));
-            let modified = LocalTime {
-                year: date.get_full_year(),
-                month: date.get_month() + 1,
-                day: date.get_date(),
-                hour: date.get_hours(),
-                minute: date.get_minutes(),
-            };
-            let mut head = Vec::new();
-            if path.is_empty() && name.to_lowercase().ends_with(".sav") {
-                let first = blob.slice_with_i32_and_i32(0, HEAD as i32)?;
-                head = read_blob(&first).unwrap_or_default();
-                snapshots.insert(child.clone(), blob);
-            }
-            files.push(SavedFile {
-                path: child,
-                modified_ms: ms,
-                modified,
-                head,
-            });
-        }
-    }
-    SAVES.with(|s| *s.borrow_mut() = snapshots);
-    Ok(SavedGames::new(files, Some(Rc::new(SaveReader))))
+    ring.saved_games().await
 }
 
-/// Forgets the saved games' snapshots.
+/// Forgets the saved games' snapshots in `io-worker.js`.
 pub fn close_saved_games() {
-    SAVES.with(|s| s.borrow_mut().clear());
+    if let Some(ring) = crate::io_ring()
+        && !crate::io_busy()
+    {
+        let _ = ring.close_saved_games();
+    }
 }
 
 /// Deletes file `path` (relative to the saved-games folder, `\` between
 /// folders) from it; only that file goes.
 pub async fn delete_saved_file(path: &str) -> Result<(), JsValue> {
-    SAVES.with(|s| s.borrow_mut().remove(path));
-    let namespace = opfs::namespace().await?;
-    let Some(mut dir) = opfs::existing_dir(&namespace, SAVED_GAMES).await? else {
+    let Some(ring) = crate::io_ring() else {
         return Ok(());
     };
-    let mut parts: Vec<&str> = path.split('\\').collect();
-    let name = parts.pop().unwrap_or_default();
-    for part in parts {
-        let Some(d) = opfs::existing_dir(&dir, part).await? else {
-            return Ok(());
-        };
-        dir = d;
-    }
-    opfs::remove_file(&dir, name).await
+    ring.delete_saved_file(path).await
 }
 
 /// Deletes the stored user configuration file (tests); the installer's copy
 /// applies again.
 pub async fn forget_user_config() -> Result<(), JsValue> {
-    let namespace = opfs::namespace().await?;
-    // An absent file is fine.
-    let _ = opfs::remove(&namespace, USER_CONFIG).await;
+    if let Some(ring) = crate::io_ring() {
+        ring.delete_entry(USER_CONFIG, false, true).await?;
+    }
     Ok(())
 }
 
-/// The game's log folder (`$logs$`, `$app_data_root$\logs\`,
-/// docs/behavior/console-log.md 3.1), beside `user.ltx`.
-pub const LOGS: &str = "logs";
-/// The game's log file in [`LOGS`]: `xray_<user>.log`, with a fixed user
+/// The game's log file in `logs/` (`$logs$`, `$app_data_root$\logs\`,
+/// docs/behavior/console-log.md 3.1): `xray_<user>.log`, with a fixed user
 /// name, as a browser has no Windows account (decided by the user, #646).
 pub const LOG_FILE: &str = "xray_player.log";
+/// The game's log file path under the OPFS namespace.
+pub const LOG_REL_PATH: &str = "logs/xray_player.log";
 /// The log file's full path in lower case, as a write that cannot open it
 /// names it in the log (console-log.md 3.9): the namespace is
 /// `$app_data_root$`.
 pub const LOG_FILE_PATH: &str = "volya-engine\\logs\\xray_player.log";
 
-/// Writes the game's log file (console-log.md 3.2), creating `logs/` when
-/// missing (3.9's gap). Its own sync access handle, opened and closed
-/// here, apart from the diagnostic log's. A read of it at the same moment
-/// makes an attempt fail: retried as [`write_user_config`].
-pub async fn write_log_file(bytes: &[u8]) -> Result<(), JsValue> {
-    let namespace = opfs::namespace().await?;
-    let path = format!("{LOGS}/{LOG_FILE}");
-    let mut attempt = 0;
-    loop {
-        match opfs::write_file(&namespace, &path, bytes).await {
-            Err(_) if attempt < CONFIG_ATTEMPTS => {
-                attempt += 1;
-                opfs::sleep(CONFIG_RETRY_MS).await?;
-            }
-            result => return result,
-        }
-    }
+/// Synchronously updates the game's log file (console-log.md 3.2) in
+/// `io-worker.js` and schedules an asynchronous flush to OPFS.
+pub fn write_log_file_sync(bytes: &[u8]) -> Result<(), String> {
+    let ring = crate::io_ring().ok_or_else(|| "shared memory unavailable".to_owned())?;
+    ring.write_writable(LOG_REL_PATH, bytes)
+        .map_err(|e| e.to_string())?;
+    crate::schedule_io_flush();
+    Ok(())
 }
 
-/// The stored game's log file, `None` when there is none (retried while a
-/// write holds it).
+/// The stored game's log file, `None` when there is none.
 pub async fn read_log_file() -> Result<Option<Vec<u8>>, JsValue> {
-    let namespace = opfs::namespace().await?;
-    let Some(dir) = opfs::existing_dir(&namespace, LOGS).await? else {
-        return Ok(None);
-    };
-    let mut attempt = 0;
-    loop {
-        match opfs::read_file(&dir, LOG_FILE).await {
-            Err(_) if attempt < CONFIG_ATTEMPTS => {
-                attempt += 1;
-                opfs::sleep(CONFIG_RETRY_MS).await?;
-            }
-            result => return result,
-        }
+    match crate::io_ring() {
+        Some(ring) => ring.read_namespace_file(LOG_REL_PATH).await,
+        None => Ok(None),
     }
 }
 
 /// Whether the game's log file is stored.
 pub async fn has_log_file() -> Result<bool, JsValue> {
-    let namespace = opfs::namespace().await?;
-    let Some(dir) = opfs::existing_dir(&namespace, LOGS).await? else {
-        return Ok(false);
-    };
-    Ok(JsFuture::from(dir.get_file_handle(LOG_FILE)).await.is_ok())
-}
-
-/// Deletes the game's log folder (retried while a write holds the file);
-/// an absent one is fine.
-async fn forget_logs() -> Result<(), JsValue> {
-    let namespace = opfs::namespace().await?;
-    let mut attempt = 0;
-    while opfs::existing_dir(&namespace, LOGS).await?.is_some() {
-        match opfs::remove(&namespace, LOGS).await {
-            Err(_) if attempt < CONFIG_ATTEMPTS => {
-                attempt += 1;
-                opfs::sleep(CONFIG_RETRY_MS).await?;
-            }
-            result => return result,
-        }
+    match crate::io_ring() {
+        Some(ring) => ring.exists_in_namespace(LOG_REL_PATH).await,
+        None => Ok(false),
     }
-    Ok(())
-}
-
-/// What the player's own data is: the user configuration file and the
-/// saved-games folder, beside the game in the namespace.
-const USER_DATA: [&str; 2] = [USER_CONFIG, SAVED_GAMES];
-
-/// The entries of [`USER_DATA`] that exist.
-async fn user_data_present(
-    namespace: &web_sys::FileSystemDirectoryHandle,
-) -> Result<Vec<String>, JsValue> {
-    Ok(opfs::entries(namespace)
-        .await?
-        .into_iter()
-        .map(|h| h.name())
-        .filter(|name| USER_DATA.contains(&name.as_str()))
-        .collect())
 }
 
 /// Whether the player has settings or saved games stored (Settings offers
 /// to delete them).
 pub async fn has_user_data() -> Result<bool, JsValue> {
-    let namespace = opfs::namespace().await?;
-    Ok(!user_data_present(&namespace).await?.is_empty())
+    let Some(ring) = crate::io_ring() else {
+        return Ok(false);
+    };
+    Ok(ring.exists_in_namespace(USER_CONFIG).await?
+        || ring.exists_in_namespace(SAVED_GAMES).await?)
 }
 
 /// Deletes the user configuration file, the saved-games folder and the
 /// game's log folder (Settings, while no game runs; the log alone isn't
 /// player's data to offer this for, #646; the page deletes the diagnostic
-/// log too, #669): the next game starts from the installer's copy. A
-/// write of the configuration still holding its file makes an attempt fail:
-/// retried as [`write_user_config`].
+/// log too, #669): the next game starts from the installer's copy.
 pub async fn forget_user_data() -> Result<(), JsValue> {
-    close_saved_games();
-    let namespace = opfs::namespace().await?;
-    for name in user_data_present(&namespace).await? {
-        let mut attempt = 0;
-        loop {
-            match opfs::remove(&namespace, &name).await {
-                Err(_) if attempt < CONFIG_ATTEMPTS => {
-                    attempt += 1;
-                    opfs::sleep(CONFIG_RETRY_MS).await?;
-                }
-                result => break result?,
-            }
-        }
+    if let Some(ring) = crate::io_ring() {
+        ring.clear_user_data().await?;
     }
-    forget_logs().await
+    Ok(())
 }
 
 /// Deletes the imported game.
 pub async fn forget() -> Result<(), JsValue> {
-    unmount();
-    let namespace = opfs::namespace().await?;
-    // Absent entries are fine.
-    let _ = opfs::remove(&namespace, GAME_DIR).await;
-    let _ = opfs::remove(&namespace, MANIFEST).await;
+    unmount().await;
+    if let Some(ring) = crate::io_ring() {
+        ring.delete_entry(GAME_DIR, true, true).await?;
+        ring.delete_entry(MANIFEST, false, true).await?;
+    }
     Ok(())
 }
 

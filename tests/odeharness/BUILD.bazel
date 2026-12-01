@@ -63,7 +63,7 @@ run_binary(
 )
 
 # The same, as the platform browser suite's references
-# (`platform/odeharness/<scenario>.bin`): the engine worker's wasm32 outputs
+# (`platform/odeharness/<scenario>.bin`): the page's wasm32 outputs
 # are held to them.
 run_binary(
     name = "platform_references",

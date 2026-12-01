@@ -88,11 +88,6 @@ thread_local! {
     static RUNNING: RefCell<Option<Running>> = const { RefCell::new(None) };
     /// The splash picture's size while it shows (loading).
     static SPLASH: RefCell<Option<(u32, u32)>> = const { RefCell::new(None) };
-    /// The user configuration file waiting to be written, and whether a
-    /// write is under way.
-    static USER_CONFIG: Queue = const { RefCell::new((None, false)) };
-    /// The game's log file the same way.
-    static LOG_FILE: Queue = const { RefCell::new((None, false)) };
     /// Why writes of the game's log file failed, for the log to say
     /// (console-log.md 3.9) at the next frame.
     static LOG_FILE_FAILED: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
@@ -273,64 +268,35 @@ pub fn stop(reason: &str, message: &str) {
     }
 }
 
-/// A file's writes, one at a time: the content waiting to be written, and
-/// whether a write is under way.
-type Queue = RefCell<(Option<Vec<u8>>, bool)>;
-
-/// Writes a file's content.
-type WriteFile = fn(Vec<u8>) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()>>>;
-
-/// Stores `bytes` through `queue` with `write`. Writes go one at a time; a
-/// file asked for while one is written replaces any still waiting, so the
-/// latest content is written last and an older write never lands after a
-/// newer one.
-fn store_latest(queue: &'static std::thread::LocalKey<Queue>, bytes: Vec<u8>, write: WriteFile) {
-    let start = queue.with(|q| {
-        let mut q = q.borrow_mut();
-        q.0 = Some(bytes);
-        !std::mem::replace(&mut q.1, true)
-    });
-    if !start {
-        return;
-    }
-    wasm_bindgen_futures::spawn_local(async move {
-        while let Some(bytes) = queue.with(|q| q.borrow_mut().0.take()) {
-            write(bytes).await;
-        }
-        queue.with(|q| q.borrow_mut().1 = false);
-    });
-}
-
-/// Stores the user configuration file.
+/// Stores the user configuration file synchronously into `io-worker.js` and
+/// schedules an async OPFS flush.
 fn store_user_config(bytes: Vec<u8>) {
-    store_latest(&USER_CONFIG, bytes, |bytes| {
-        Box::pin(async move {
-            if let Err(e) = crate::game::write_user_config(bytes).await {
-                web_sys::console::error_1(&e);
-            }
-        })
-    });
+    crate::game::write_user_config_sync(&bytes);
 }
 
 /// Stores the game's log file (console-log.md 3.3). A write that fails
 /// leaves its line in the log while the game runs (3.9).
 /// TODO(#650): a write that fails once the file is open is fatal (3.9).
 fn store_log_file(bytes: Vec<u8>) {
-    store_latest(&LOG_FILE, bytes, |bytes| {
-        Box::pin(async move {
-            if let Err(e) = crate::game::write_log_file(&bytes).await {
-                web_sys::console::error_1(&e);
-                let text = js_sys::Reflect::get(&e, &"message".into())
-                    .ok()
-                    .and_then(|m| m.as_string())
-                    .or_else(|| e.as_string())
-                    .unwrap_or_default();
-                if active() {
-                    LOG_FILE_FAILED.with(|f| f.borrow_mut().push(text));
-                }
-            }
-        })
-    });
+    if let Err(text) = crate::game::write_log_file_sync(&bytes) {
+        web_sys::console::error_1(&text.as_str().into());
+        if active() {
+            LOG_FILE_FAILED.with(|f| f.borrow_mut().push(text));
+        }
+    }
+}
+
+/// Records an asynchronous OPFS flush failure for the game's log file.
+pub(crate) fn note_io_flush_error(e: &JsValue) {
+    if !active() {
+        return;
+    }
+    let text = js_sys::Reflect::get(e, &"message".into())
+        .ok()
+        .and_then(|m| m.as_string())
+        .or_else(|| e.as_string())
+        .unwrap_or_default();
+    LOG_FILE_FAILED.with(|f| f.borrow_mut().push(text));
 }
 
 /// The size the game draws at while it runs (its video mode, #49), `None`
@@ -515,6 +481,9 @@ pub fn frame(time: f64) {
             store_log_file(bytes);
         }
         for path in app.take_deleted_saves() {
+            if let Some(ring) = crate::io_ring() {
+                ring.forget_saved_snapshot(&path);
+            }
             wasm_bindgen_futures::spawn_local(async move {
                 if let Err(e) = crate::game::delete_saved_file(&path).await {
                     web_sys::console::error_1(&e);

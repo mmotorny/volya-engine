@@ -1,8 +1,8 @@
 // SPDX-FileCopyrightText: 2026 Maksym Motorny
 // SPDX-License-Identifier: BSD-3-Clause
 
-// Rendering in the engine worker: startup with WebGL 2, else without
-// graphics; the frame loop on the transferred canvas; the render
+// Rendering on the page thread: startup with WebGL 2, else without
+// graphics; the frame loop on the page's canvas; the render
 // self-test's scenes (`render_selftest`); and the path from an imported
 // archive through DDS (or Theora) to the screen, read back through the
 // renderer (`debug_capture`), not the DOM. In Chrome the profile is kept
@@ -84,7 +84,7 @@ export const tests = {
     return gpu.message;
   },
 
-  "renderer runs in the engine worker": async () => {
+  "renderer runs on the page thread": async () => {
     needsGpu();
     // The canvas covers the viewport in device pixels.
     // The page reports its size after startup; read the status anew until

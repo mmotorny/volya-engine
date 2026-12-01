@@ -23,7 +23,7 @@
 //! with what was submitted (#355): the browser's GPU process copies the
 //! uploads after the engine has handed them over, so without the wait a
 //! level's uploads all reach it with the level's first frame, and the
-//! engine worker waits at that frame's presentation for all of them
+//! engine waits at that frame's presentation for all of them
 //! (believed from the iPhone's diagnostic log: a 6.2 s gap after the
 //! level's first frame, outside every span of the frame, with no audio
 //! mixed meanwhile).
@@ -61,7 +61,7 @@ pub struct Stats {
     /// all (included in the totals above).
     pub gpu_wait_ms: f64,
     /// Milliseconds drawing the start view unseen (GPU waits included),
-    /// and the longest interval between the engine worker's frames
+    /// and the longest interval between the engine's frames
     /// meanwhile.
     pub warm_up_ms: f64,
     pub warm_up_frame_max_ms: f64,

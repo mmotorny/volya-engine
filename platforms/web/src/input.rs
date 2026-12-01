@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Maksym Motorny
 // SPDX-License-Identifier: BSD-3-Clause
 
-//! Page input in the engine worker: decodes the page's input messages into
+//! Page input in the engine: decodes the page's input messages into
 //! [`volya_engine::core::input`] events and keeps the engine's input state.
 //!
 //! The page forwards input only while the engine owns the screen

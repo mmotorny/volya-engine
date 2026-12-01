@@ -3,7 +3,7 @@
 
 //! The audio output's shared memory (#354), one `SharedArrayBuffer` per
 //! output made by the page (`static/audio-ring.js`, which holds the same
-//! layout): control words, a ring of mixer commands from the engine worker
+//! layout): control words, a ring of mixer commands from the engine (the page)
 //! to the audio worker, and a ring of mixed stereo frames from the audio
 //! worker to the AudioWorklet. Each ring has one writer and one reader;
 //! its positions only grow (wrapping at 2^32, a multiple of the ring's
@@ -19,7 +19,7 @@ pub const OUT_READ: u32 = 1;
 /// Frames the AudioWorklet played as silence for want of mixed ones, ever.
 pub const UNDERRUN: u32 = 2;
 /// Bumped and notified to wake the audio worker: by the AudioWorklet when
-/// the ring of frames runs low, by the engine worker after commands.
+/// the ring of frames runs low, by the engine (the page) after commands.
 pub const WAKE: u32 = 3;
 pub const CMD_WRITE: u32 = 4;
 pub const CMD_READ: u32 = 5;

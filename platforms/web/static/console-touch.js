@@ -10,16 +10,16 @@
 // - A Console button (`>_`, a disc as the level's touch controls draw
 //   them): in a level right of Menu (touch-controls.js), over the main
 //   menu here, at the same top-left place, while a key bound to `console`
-//   would open the console there (the engine says: {type: "console",
-//   menu}). It presses the engine's Console touch button, which opens the
-//   console as that key does, and in the same tap focuses an unseen text
-//   input, so the device's keyboard rises: in the touch's touchend
-//   handler, first thing, before the engine has answered (raiseOnTap; iOS
-//   raises it only for a focus in a tap's own touchend or click handler,
-//   believed: the iOS Simulator raises it for a focus at any time,
-//   measured, so tests can't tell). If the console doesn't open within
-//   FOCUS_WAIT_MS the keyboard is closed again. The console opened another
-//   way (a hardware keyboard's key) raises no keyboard.
+//   would open the console there (`console_opens_over_menu()`). It presses
+//   the engine's Console touch button, which opens the console as that key
+//   does, and in the same tap focuses an unseen text input, so the device's
+//   keyboard rises: in the touch's touchend handler, first thing, while the
+//   button press awaits the next animation frame (raiseOnTap; iOS raises it
+//   only for a focus in a tap's own touchend or click handler, believed:
+//   the iOS Simulator raises it for a focus at any time, measured, so tests
+//   can't tell). Right after that frame runs on `Window`, `afterFrame(open)`
+//   blurs the input at once if the console did not open. The console opened
+//   another way (a hardware keyboard's key) raises no keyboard.
 // - What is typed goes to the engine as characters (["typed", s]), which
 //   become the presses of the keys that type them on the console's table;
 //   characters no key types do nothing there. The keyboard's Backspace and
@@ -41,9 +41,6 @@
 import { KEYS } from "./input.js";
 import { approximateArt, gameArt, paintDisc, paintGlyph, vectorGlyph } from "./touch-art.js";
 
-/** A tap the engine doesn't answer by opening the console within this
- * long, milliseconds, closes the keyboard it raised (our choice). */
-const FOCUS_WAIT_MS = 1000;
 /** The Console button's size, CSS pixels (as the level's, style.css). */
 const SIZE = 44;
 
@@ -171,22 +168,19 @@ export function createConsoleTouch(send, keys, { call = null, touch = false } = 
   let open = false;
   let menu = false;
   let focused = false;
-  let wait = null;
+  let pendingFocus = false;
   /** The keyboard's height (CSS pixels) on the UX audit page, which has
    * none; null to follow the visual viewport. */
   let keyboardHeight = null;
 
   const raise = () => {
     touched = true;
+    pendingFocus = !open;
     // Focused without a keyboard (one that didn't rise, or was hidden
     // without a blur): focused anew, so it rises.
     const v = globalThis.visualViewport;
     if (document.activeElement === input && !(v && v.height < innerHeight - 1)) input.blur();
     input.focus({ preventScroll: true });
-    clearTimeout(wait);
-    wait = setTimeout(() => {
-      if (!open && document.activeElement === input) input.blur();
-    }, FOCUS_WAIT_MS);
   };
   // Held strip keys, released when the strip goes.
   const held = new Map(); // key element → its name
@@ -400,14 +394,23 @@ export function createConsoleTouch(send, keys, { call = null, touch = false } = 
     update({ open: isOpen, menu: overMenu }) {
       open = Boolean(isOpen);
       menu = Boolean(overMenu);
+      if (open) pendingFocus = false;
       if (menu) askArt();
-      if (!open && document.activeElement === input) input.blur();
+      if (!open && !pendingFocus && document.activeElement === input) input.blur();
       render();
     },
     setCapture(on) {
       capture = on;
-      if (!on && document.activeElement === input) input.blur();
+      if (!on) {
+        pendingFocus = false;
+        if (document.activeElement === input) input.blur();
+      }
       render();
+    },
+    afterFrame(isOpen) {
+      if (!pendingFocus) return;
+      pendingFocus = false;
+      if (!isOpen && document.activeElement === input) input.blur();
     },
     /** A keyboard `height` CSS pixels high and the strip on it, `down` a
      * strip key held (UX audit page). */

@@ -16,7 +16,7 @@ Split only where a split buys compile-time isolation, a compiler-enforced bounda
 | `crates/volya-engine-formats` | Parsers and decoders over `Read + Seek` or bytes, no I/O: the game's own formats (from clean specs) and the public ones it uses (DDS, Ogg Vorbis, Ogg Theora), the ETC2 encoder; the `volya-engine-db` tool. | Reused by tools; one home for clean-room provenance and game-data tests. |
 | `crates/volya-engine-script` | The script runtime: vendored LuaJIT 1.0.3, our C library for wasm32, a thin safe Rust API, the loader of the game's scripts over core's VFS. | Keeps the C build and all `unsafe` FFI in one place; one home for the third-party source and its provenance. |
 | `crates/volya-engine-installer` | GOG offline installer reader and extractor (Inno Setup headers, GOG parts). | Unrelated to the game; runs in the import worker; has its own CLI. |
-| `platforms/web` | Crate `volya-engine-web` (wasm `cdylib`: entry point, OPFS, workers, `OffscreenCanvas`) plus `static/` (HTML, JS, CSS, icons). The only package using `web-sys` but the render crate's GL layer (WebGL 2). | Platform packaging and APIs; compiles to nothing elsewhere. |
+| `platforms/web` | Crate `volya-engine-web` (wasm `cdylib`: page-thread runtime, shared-memory OPFS VFS client, workers, `<canvas>`) plus `static/` (HTML, JS, CSS, icons). The only package using `web-sys` but the render crate's GL layer (WebGL 2). | Platform packaging and APIs; compiles to nothing elsewhere. |
 
 Dependencies point one way: `volya-engine-web` → `volya-engine` (and `formats`, `installer`; in test builds `odeharness`); `odeharness` → `ode`; `volya-engine` → `core`, `render`, `script`, `formats`; `script` → `core`; `core` → `ode`, `formats`; `render` → `formats`; `ode` has no crate dependencies. `core` and `render` never see each other; the installer is otherwise only a dev-dependency (game-data tests). Everything in `crates/` builds and tests natively. Tools live in `tools/`, each its own package run as `bazel run //tools/<tool>` (docs/architecture/build.md, Commands), over the dependency-free shared library `tools/common` (`volya-engine-common`): among them `devserver` (serves the app and the browser suites), `suite` (`volya-engine-suite`, the browser suites' and Simulator's runner over `devserver`), `winrunner` (`volya-engine-winrunner`, the Windows runners' builds, zips and releases), and `simdriver` (an XCUITest project outside the workspace, run by `//tools/sim`).
 
@@ -24,8 +24,8 @@ Dependencies point one way: `volya-engine-web` → `volya-engine` (and `formats`
 
 | Where | Runs |
 |---|---|
-| Page (`static/main.js`) | The app's own interface, input, the AudioContext; forwards input to the engine worker. |
-| Engine worker (`static/engine-worker.js`, the wasm build) | The whole engine on one thread: VFS over OPFS sync handles, loading, simulation, scripts, the sound system, rendering on the transferred `OffscreenCanvas` through WebGL 2. |
+| Page (`static/main.js`, the wasm build) | The app's own interface, input, the AudioContext, and the whole engine on one thread: VFS client (`io_ring`), loading, simulation, scripts, the sound system, rendering on `<canvas id="view">` through WebGL 2. |
+| OPFS I/O worker (`static/io-worker.js`, plain JavaScript) | Holds the OPFS `FileSystemSyncAccessHandle`s, `.sav` snapshots and writable mirrors; serves synchronous I/O over `SharedArrayBuffer`, sleeping in `Atomics.wait`. |
 | Audio worker (`static/audio-worker.js`, the same wasm build in its own instance) | Applies the sound system's mixer commands, decodes and mixes. |
 | AudioWorklet (`static/audio-worklet.js`) | Plays the mixed frames. |
 | Import worker (`static/import-worker.js`) | Unpacks the GOG installer into OPFS. |
@@ -33,13 +33,13 @@ Dependencies point one way: `volya-engine-web` → `volya-engine` (and `formats`
 ## Main data flow
 
 1. **Import, once**: the player picks the GOG installer; the import worker inflates every game file into OPFS as stored ([game-data.md](game-data.md)).
-2. **Start**: the page starts the engine worker with the canvas; the engine mounts the imported files read-only, reads the configuration and the user's `user.ltx`, and the page connects audio ([web-platform.md](web-platform.md)).
-3. **Each frame** in the engine worker: input from the page → the app's update (screens, the level: [simulation.md](simulation.md), [scripts.md](scripts.md)) → the sound system → mixer commands into a shared ring for the audio worker ([audio.md](audio.md)) → a scene → draw lists → the renderer → the canvas ([rendering.md](rendering.md)).
-4. **Loading a level**: one loading stage per frame, reading the game's original formats synchronously from OPFS, then the level's textures and geometry prepared on the GPU before the level shows ([rendering.md](rendering.md#level-preparation)).
+2. **Start**: `main.js` loads the wasm engine on `Window`, mounts `io-worker.js` and WebGL 2 on `<canvas id="view">`, connects audio, and when a game launches mounts the imported files read-only and reads the configuration and `user.ltx` ([web-platform.md](web-platform.md)).
+3. **Each frame** on the page thread (`window.requestAnimationFrame`): queued input → the app's update (screens, the level: [simulation.md](simulation.md), [scripts.md](scripts.md)) → the sound system → mixer commands into a shared ring for the audio worker ([audio.md](audio.md)) → a scene → draw lists → the renderer → the canvas ([rendering.md](rendering.md)).
+4. **Loading a level**: one loading stage per frame, reading the game's original formats synchronously from OPFS over `io_ring`, then the level's textures and geometry prepared on the GPU before the level shows ([rendering.md](rendering.md#level-preparation)).
 
 ## Documents
 
-- [web-platform.md](web-platform.md): threads and workers, synchronous I/O, the page, the hidden page, browser zoom, hosting, isolation, the service worker and updates, the UX audit page.
+- [web-platform.md](web-platform.md): threads and workers, synchronous I/O over `SharedArrayBuffer`, the page, the hidden page, browser zoom, hosting, isolation, the service worker and updates, the UX audit page.
 - [game-data.md](game-data.md): bringing the installer, import, original formats, storage.
 - [rendering.md](rendering.md): WebGL 2, textures and ETC2, level preparation, the video mode, the world, objects, colour and video.
 - [audio.md](audio.md): the workers' split, the shared-memory transport, decoding, positional playback, the level's sounds, footsteps.

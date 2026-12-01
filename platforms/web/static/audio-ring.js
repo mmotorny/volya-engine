@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: BSD-3-Clause
 
 // The audio output's shared memory (#354), as src/audio_ring.rs lays it
-// out: control words, the ring of mixer commands (engine worker → audio
+// out: control words, the ring of mixer commands (the engine on the page → audio
 // worker) and the ring of mixed stereo frames (audio worker → AudioWorklet).
 
 export const OUT_WRITE = 0;

@@ -7,7 +7,7 @@
 // or a garbage collector. A quantum the ring can't fill plays the rest as
 // silence and counts it (UNDERRUN). When the ring holds under the audio
 // worker's target after a read, the processor wakes it. An error here is
-// sent as `{ error }` over the port (to the engine worker) before it ends
+// sent as `{ error }` over the port (to the engine on the page) before it ends
 // the processor, for the diagnostic log's `engine.end`.
 
 import { OUT_FRAMES, OUT_READ, OUT_WRITE, UNDERRUN, WAKE, ringViews } from "./audio-ring.js";
@@ -22,7 +22,7 @@ class VolyaOutput extends AudioWorkletProcessor {
     this.low = processorOptions.target;
   }
 
-  /** Tells the engine worker of an error (its diagnostic log). */
+  /** Tells the engine of an error (its diagnostic log). */
   report(error) {
     try {
       this.port.postMessage({ error: String(error?.stack ?? error) });
