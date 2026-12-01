@@ -92,7 +92,7 @@ impl PickShape {
 }
 
 /// The distance at which the ray meets the sphere, 0 from inside.
-fn ray_sphere(origin: Vec3, dir: Vec3, centre: Vec3, radius: f32) -> Option<f32> {
+pub fn ray_sphere(origin: Vec3, dir: Vec3, centre: Vec3, radius: f32) -> Option<f32> {
     let d = sub(origin, centre);
     let c = dot(d, d) - radius * radius;
     if c <= 0.0 {
@@ -104,6 +104,47 @@ fn ray_sphere(origin: Vec3, dir: Vec3, centre: Vec3, radius: f32) -> Option<f32>
         return None;
     }
     Some(-b - disc.sqrt())
+}
+
+/// Whether the segment from `origin` along `dir` (`inv_dir = 1 / dir`) for
+/// `0 ..= max_t` meets the axis-aligned box `lo ..= hi` widened by `margin`.
+pub fn ray_aabb(
+    origin: Vec3,
+    dir: Vec3,
+    inv_dir: Vec3,
+    (lo, hi): (Vec3, Vec3),
+    max_t: f32,
+    margin: f32,
+) -> bool {
+    let (mut t0, mut t1) = (0.0f32, max_t);
+    for k in 0..3 {
+        let (a, b) = (lo[k] - margin, hi[k] + margin);
+        let o = origin[k];
+        if dir[k] == 0.0 {
+            if !(o >= a && o <= b) {
+                return false;
+            }
+        } else {
+            let (ta, tb) = ((a - o) * inv_dir[k], (b - o) * inv_dir[k]);
+            t0 = t0.max(ta.min(tb));
+            t1 = t1.min(ta.max(tb));
+        }
+    }
+    t0 <= t1
+}
+
+/// The level-mesh part of [`pick`]: the nearest solid triangle hit along `dir`
+/// from `eye` within `length`, else `length`.
+pub fn pick_mesh_distance(level: &CollisionWorld, eye: Vec3, dir: Vec3, length: f32) -> f32 {
+    level
+        .ray_nearest(eye, dir, length, |t| {
+            if level.material(t).has(PASS_THROUGH) {
+                return None;
+            }
+            geometry::ray_triangle_distance(eye, dir, &level.corners(t))
+                .filter(|d| (0.0..=length).contains(d))
+        })
+        .map_or(length, |(d, _)| d)
 }
 
 /// The distance at which the ray meets the cylinder with flat ends, 0

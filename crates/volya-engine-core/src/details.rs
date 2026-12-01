@@ -171,8 +171,9 @@ impl Aabb {
         max: [f32::NEG_INFINITY; 3],
     };
 
+    #[inline]
     fn is_empty(&self) -> bool {
-        (0..3).any(|k| self.min[k] > self.max[k])
+        self.min[0] > self.max[0] || self.min[1] > self.max[1] || self.min[2] > self.max[2]
     }
 
     fn add(&mut self, other: &Aabb) {
@@ -203,6 +204,7 @@ struct Entry {
     empty: bool,
     pending: bool,
     slot: Slot,
+    ids: [u8; 4],
     /// The parts' instances, part after part, each in placement order.
     instances: Vec<Instance>,
     /// Where each part's instances end in `instances`.
@@ -229,6 +231,7 @@ impl Default for Entry {
             empty: true,
             pending: false,
             slot: Slot::NONE,
+            ids: [NO_MODEL; 4],
             instances: Vec::new(),
             part_ends: [0; 4],
             due: 0,
@@ -248,13 +251,6 @@ impl Entry {
             self.part_ends[part - 1]
         };
         usize::from(start)..usize::from(self.part_ends[part])
-    }
-
-    /// The range of `lists` of part `part`'s list `list`.
-    fn list(&self, part: usize, list: usize) -> std::ops::Range<usize> {
-        let k = 3 * part + list;
-        let start = if k == 0 { 0 } else { self.list_ends[k - 1] };
-        usize::from(start)..usize::from(self.list_ends[k])
     }
 }
 
@@ -305,13 +301,17 @@ pub struct Details {
     last_pass: Option<u64>,
     selected: Option<(u64, std::sync::Arc<DetailFrame>)>,
     scratch: Vec<u32>,
-    /// Drawing lists per list and model, reused from frame to frame.
-    collect: Vec<Vec<DrawnInstance>>,
+    /// Per-(list, model) bucket counts / write offsets, reused across frames.
+    bucket_offsets: Vec<u32>,
+    /// Scratch buffers for `refresh` sway-2 and still partitioning.
+    refresh_sway2: Vec<DrawnInstance>,
+    refresh_still: Vec<DrawnInstance>,
     /// The entries a selection chose, reused from frame to frame.
     chosen: Vec<usize>,
 }
 
 /// Physical index of a cache position.
+#[inline]
 fn index(column: usize, row: usize) -> usize {
     row * CACHE + column
 }
@@ -336,7 +336,7 @@ impl Details {
                 }
             })
             .collect::<Vec<_>>();
-        let collect = vec![Vec::new(); 3 * models.len()];
+        let bucket_offsets = vec![0u32; 3 * models.len()];
         let mut details = Self {
             grid,
             models,
@@ -357,7 +357,9 @@ impl Details {
             last_pass: None,
             selected: None,
             scratch: Vec::new(),
-            collect,
+            bucket_offsets,
+            refresh_sway2: Vec::new(),
+            refresh_still: Vec::new(),
             chosen: Vec::new(),
         };
         for m in 0..CACHE {
@@ -384,8 +386,13 @@ impl Details {
         ]
     }
 
+    #[inline]
     fn physical(&self, k: usize, m: usize) -> usize {
-        index((k + self.column0) % CACHE, (m + self.row0) % CACHE)
+        let c = k + self.column0;
+        let r = m + self.row0;
+        let col = if c >= CACHE { c - CACHE } else { c };
+        let row = if r >= CACHE { r - CACHE } else { r };
+        index(col, row)
     }
 
     /// Initialises the entry at logical (`k`, `m`) for its cell (2.3).
@@ -396,6 +403,7 @@ impl Details {
         let e = &mut self.entries[i];
         e.cell = cell;
         e.slot = slot;
+        e.ids = slot.ids();
         e.bounds = cell_box(cell, &slot);
         e.sphere = e.bounds.sphere();
         e.empty = slot.is_empty();
@@ -642,13 +650,14 @@ impl Details {
             out.instances = Default::default();
         }
         let instances = std::sync::Arc::get_mut(&mut out.instances).expect("held once");
-        instances.clear();
         out.draws.clear();
         if previous {
             tracing::trace_span!(target: "bench", "details.update")
                 .in_scope(|| self.update(pass.eye, pass.density, collision, random));
             tracing::trace_span!(target: "bench", "details.select")
                 .in_scope(|| self.select(pass, random, &mut visible, instances, &mut out.draws));
+        } else {
+            instances.clear();
         }
         self.selected = Some((pass.frame, frame.clone()));
         frame
@@ -701,13 +710,16 @@ impl Details {
             }
         }
         let models = self.models.len();
-        for list in &mut self.collect {
-            list.clear();
-        }
-        for &i in &chosen {
+        self.bucket_offsets.fill(0);
+        let mut drawable = 0usize;
+        for idx in 0..chosen.len() {
+            let i = chosen[idx];
             if pass.frame > self.entries[i].due {
                 let c = self.entries[i].sphere;
-                let d2: f32 = (0..3).map(|k| (pass.eye[k] - c[k]).powi(2)).sum();
+                let dx = pass.eye[0] - c[0];
+                let dy = pass.eye[1] - c[1];
+                let dz = pass.eye[2] - c[2];
+                let d2 = (dx * dx + dy * dy) + dz * dz;
                 if d2 > FAR_SQUARED {
                     continue;
                 }
@@ -716,32 +728,91 @@ impl Details {
                 self.entries[i].due = pass.frame + delay;
             }
             let e = &self.entries[i];
-            for (part, &id) in e.slot.ids().iter().enumerate() {
-                if id == NO_MODEL || usize::from(id) >= models {
-                    continue;
+            if e.lists.is_empty() {
+                continue;
+            }
+            chosen[drawable] = i;
+            drawable += 1;
+            let ends = &e.list_ends;
+            let mut prev = 0u16;
+            for (part, &id) in e.ids.iter().enumerate() {
+                let e0 = ends[3 * part];
+                let e1 = ends[3 * part + 1];
+                let e2 = ends[3 * part + 2];
+                let id_usize = usize::from(id);
+                if id != NO_MODEL && id_usize < models {
+                    self.bucket_offsets[SWAY_1 * models + id_usize] += u32::from(e0 - prev);
+                    self.bucket_offsets[SWAY_2 * models + id_usize] += u32::from(e1 - e0);
+                    self.bucket_offsets[STILL * models + id_usize] += u32::from(e2 - e1);
                 }
-                for list in 0..3 {
-                    self.collect[list * models + usize::from(id)]
-                        .extend_from_slice(&e.lists[e.list(part, list)]);
+                prev = e2;
+            }
+        }
+        chosen.truncate(drawable);
+        let mut total = 0u32;
+        for list in [SWAY_1, SWAY_2, STILL] {
+            for model in 0..models {
+                let idx = list * models + model;
+                let count = self.bucket_offsets[idx];
+                self.bucket_offsets[idx] = total;
+                if count > 0 {
+                    draws.push(DetailDraw {
+                        model: model as u8,
+                        list: list as u8,
+                        first: total,
+                        count,
+                    });
+                    total += count;
+                }
+            }
+        }
+        let total_usize = total as usize;
+        if instances.len() > total_usize {
+            instances.truncate(total_usize);
+        } else if instances.len() < total_usize {
+            instances.resize(total_usize, [0.0; 8]);
+        }
+        if total_usize > 0 {
+            let out = instances.as_mut_slice();
+            let offsets = self.bucket_offsets.as_mut_slice();
+            for &i in &chosen {
+                let e = &self.entries[i];
+                let src = e.lists.as_slice();
+                let ends = &e.list_ends;
+                let mut prev = 0usize;
+                for (part, &id) in e.ids.iter().enumerate() {
+                    let e0 = usize::from(ends[3 * part]);
+                    let e1 = usize::from(ends[3 * part + 1]);
+                    let e2 = usize::from(ends[3 * part + 2]);
+                    let id_usize = usize::from(id);
+                    if id != NO_MODEL && id_usize < models {
+                        let n0 = e0 - prev;
+                        if n0 > 0 {
+                            let b = SWAY_1 * models + id_usize;
+                            let pos = offsets[b] as usize;
+                            out[pos..pos + n0].copy_from_slice(&src[prev..e0]);
+                            offsets[b] = (pos + n0) as u32;
+                        }
+                        let n1 = e1 - e0;
+                        if n1 > 0 {
+                            let b = SWAY_2 * models + id_usize;
+                            let pos = offsets[b] as usize;
+                            out[pos..pos + n1].copy_from_slice(&src[e0..e1]);
+                            offsets[b] = (pos + n1) as u32;
+                        }
+                        let n2 = e2 - e1;
+                        if n2 > 0 {
+                            let b = STILL * models + id_usize;
+                            let pos = offsets[b] as usize;
+                            out[pos..pos + n2].copy_from_slice(&src[e1..e2]);
+                            offsets[b] = (pos + n2) as u32;
+                        }
+                    }
+                    prev = e2;
                 }
             }
         }
         self.chosen = chosen;
-        for list in [SWAY_1, SWAY_2, STILL] {
-            for model in 0..models {
-                let drawn = &self.collect[list * models + model];
-                if drawn.is_empty() {
-                    continue;
-                }
-                draws.push(DetailDraw {
-                    model: model as u8,
-                    list: list as u8,
-                    first: instances.len() as u32,
-                    count: drawn.len() as u32,
-                });
-                instances.extend_from_slice(drawn);
-            }
-        }
     }
 
     /// A refresh of entry `i` at squared distance `d2` (5.3 steps 2, 4).
@@ -751,49 +822,48 @@ impl Details {
         } else {
             1.0
         };
+        let sway_limit = 16.0 * ssa_min;
         let e = &mut self.entries[i];
-        let ids = e.slot.ids();
+        let ids = e.ids;
         e.lists.clear();
         for part in 0..4 {
-            let model = self.models.get(usize::from(ids[part]));
-            // Each list in turn, its instances in placement order.
-            for list in [SWAY_1, SWAY_2, STILL] {
-                if let Some(model) = model {
-                    let r2 = model.radius * model.radius;
-                    for k in e.part(part) {
-                        let inst = &e.instances[k];
-                        let scale = inst.scale * fade;
-                        let q = scale * scale * r2 / d2;
-                        if q < ssa_min {
-                            continue;
+            self.refresh_sway2.clear();
+            self.refresh_still.clear();
+            if let Some(model) = self.models.get(usize::from(ids[part])) {
+                let r2 = model.radius * model.radius;
+                for inst in &e.instances[e.part(part)] {
+                    let scale = inst.scale * fade;
+                    let q = scale * scale * r2 / d2;
+                    if q < ssa_min {
+                        continue;
+                    }
+                    let [x, y, z] = inst.position;
+                    let item = [
+                        x,
+                        y,
+                        z,
+                        scale,
+                        inst.rotation[0],
+                        inst.rotation[1],
+                        inst.sun,
+                        inst.hemi,
+                    ];
+                    if q <= sway_limit {
+                        self.refresh_still.push(item);
+                    } else {
+                        match inst.variant {
+                            1 => e.lists.push(item),
+                            2 => self.refresh_sway2.push(item),
+                            _ => self.refresh_still.push(item),
                         }
-                        let drawn = if q <= 16.0 * ssa_min {
-                            STILL
-                        } else {
-                            match inst.variant {
-                                1 => SWAY_1,
-                                2 => SWAY_2,
-                                _ => STILL,
-                            }
-                        };
-                        if drawn != list {
-                            continue;
-                        }
-                        let [x, y, z] = inst.position;
-                        e.lists.push([
-                            x,
-                            y,
-                            z,
-                            scale,
-                            inst.rotation[0],
-                            inst.rotation[1],
-                            inst.sun,
-                            inst.hemi,
-                        ]);
                     }
                 }
-                e.list_ends[3 * part + list] = at(e.lists.len());
             }
+            e.list_ends[3 * part + SWAY_1] = at(e.lists.len());
+            e.lists.extend_from_slice(&self.refresh_sway2);
+            e.list_ends[3 * part + SWAY_2] = at(e.lists.len());
+            e.lists.extend_from_slice(&self.refresh_still);
+            e.list_ends[3 * part + STILL] = at(e.lists.len());
         }
     }
 
@@ -822,11 +892,9 @@ impl Details {
         self.grid.memory_bytes()
             + entries
             + self.entries.capacity() * size_of::<Entry>()
-            + self
-                .collect
-                .iter()
-                .map(|v| v.capacity() * 32)
-                .sum::<usize>()
+            + self.bucket_offsets.capacity() * size_of::<u32>()
+            + (self.refresh_sway2.capacity() + self.refresh_still.capacity())
+                * size_of::<DrawnInstance>()
     }
 }
 
@@ -1045,11 +1113,17 @@ fn test_sphere(planes: &[[f32; 4]; 5], s: [f32; 4]) -> Side {
 }
 
 /// Whether a box is not outside any plane.
+#[inline]
 fn box_in(planes: &[[f32; 4]; 5], b: &Aabb) -> bool {
-    planes.iter().all(|p| {
-        let v: Vec3 = std::array::from_fn(|k| if p[k] >= 0.0 { b.max[k] } else { b.min[k] });
-        p[0] * v[0] + p[1] * v[1] + p[2] * v[2] + p[3] >= 0.0
-    })
+    for p in planes {
+        let vx = if p[0] >= 0.0 { b.max[0] } else { b.min[0] };
+        let vy = if p[1] >= 0.0 { b.max[1] } else { b.min[1] };
+        let vz = if p[2] >= 0.0 { b.max[2] } else { b.min[2] };
+        if (p[0] * vx + p[1] * vy) + p[2] * vz + p[3] < 0.0 {
+            return false;
+        }
+    }
+    true
 }
 
 #[cfg(test)]

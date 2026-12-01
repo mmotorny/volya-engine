@@ -319,7 +319,24 @@ impl AttachedItems {
         placement: &dyn Fn(usize) -> Option<Mat4>,
         pose: &dyn Fn(usize, usize) -> Mat4,
     ) -> Vec<(usize, Option<Mat4>)> {
-        let mut shown: HashMap<usize, Mat4> = HashMap::new();
+        let mut out = Vec::with_capacity(self.items.len());
+        self.placements_into(placement, pose, &mut out);
+        out
+    }
+
+    /// [`AttachedItems::placements`] into `out`, retaining its capacity.
+    pub fn placements_into(
+        &self,
+        placement: &dyn Fn(usize) -> Option<Mat4>,
+        pose: &dyn Fn(usize, usize) -> Mat4,
+        out: &mut Vec<(usize, Option<Mat4>)>,
+    ) {
+        out.clear();
+        if self.items.is_empty() {
+            return;
+        }
+        out.extend(self.items.values().map(|i| (i.instance, None)));
+        out.sort_unstable_by_key(|(k, _)| *k);
         for (holder, list) in &self.attached {
             let h = &self.holders[holder];
             let Some(x) = placement(h.instance) else {
@@ -330,17 +347,11 @@ impl AttachedItems {
                     continue;
                 };
                 let b = pose(h.instance, bone);
-                shown.insert(
-                    i.instance,
-                    multiply(&multiply(&i.attachment.offset, &b), &x),
-                );
+                if let Ok(idx) = out.binary_search_by_key(&i.instance, |(k, _)| *k) {
+                    out[idx].1 = Some(multiply(&multiply(&i.attachment.offset, &b), &x));
+                }
             }
         }
-        let mut all: Vec<(usize, Option<Mat4>)> = (self.items.values())
-            .map(|i| (i.instance, shown.get(&i.instance).copied()))
-            .collect();
-        all.sort_unstable_by_key(|(k, _)| *k);
-        all
     }
 }
 

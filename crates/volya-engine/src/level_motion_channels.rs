@@ -65,9 +65,9 @@ impl LevelMotionChannels {
 
     /// The frame's tracks updates ran: their notifications reach the
     /// traders' records (2.2), and a check is due.
-    pub fn tracks_updated(&mut self, notified: Vec<(usize, Notified)>) {
+    pub fn tracks_updated(&mut self, notified: &[(usize, Notified)]) {
         for (k, n) in notified {
-            if let Some(r) = self.records.get_mut(&k) {
+            if let Some(r) = self.records.get_mut(k) {
                 r.notified(n.value);
             }
         }

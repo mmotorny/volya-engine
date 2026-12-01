@@ -307,6 +307,12 @@ pub struct OdeSolver {
     scratch_a: Vec<Geom>,
     scratch_b: Vec<Geom>,
     scratch_raw: Vec<super::contacts::RawContact>,
+    scratch_solved: Vec<u32>,
+    scratch_members: Vec<u32>,
+    scratch_groups: Vec<GroupId>,
+    scratch_passed: Vec<super::ObjectId>,
+    scratch_others: Vec<super::ObjectId>,
+    scratch_level: Vec<super::contacts::level::LevelContact>,
 }
 
 impl OdeSolver {
@@ -329,6 +335,12 @@ impl OdeSolver {
             scratch_a: Vec::new(),
             scratch_b: Vec::new(),
             scratch_raw: Vec::new(),
+            scratch_solved: Vec::new(),
+            scratch_members: Vec::new(),
+            scratch_groups: Vec::new(),
+            scratch_passed: Vec::new(),
+            scratch_others: Vec::new(),
+            scratch_level: Vec::new(),
         }
     }
 
@@ -607,7 +619,8 @@ impl OdeSolver {
     fn solve_groups(&mut self, params: &Params, groups: impl Iterator<Item = GroupId>) {
         let _turn = STEPPING.lock().unwrap_or_else(|e| e.into_inner());
         Self::apply(params);
-        let mut solved = Vec::new();
+        let mut solved = std::mem::take(&mut self.scratch_solved);
+        solved.clear();
         for id in groups {
             if self.group(id).is_none() {
                 continue;
@@ -629,11 +642,13 @@ impl OdeSolver {
                 }
             }
         }
+        self.scratch_solved = solved;
         self.reset();
     }
 
     /// Every group lists its own bodies again and no contact (4.2).
     fn reset(&mut self) {
+        let mut members = std::mem::take(&mut self.scratch_members);
         for index in 0..self.groups.len() as u32 {
             let Some(g) = self.groups[index as usize].as_mut() else {
                 continue;
@@ -641,15 +656,30 @@ impl OdeSolver {
             if g.parent != index {
                 continue;
             }
+            if g.contacts.is_empty() && g.members.len() <= 1 {
+                g.bodies = g.own.len();
+                g.joints = g.own_joints.len();
+                g.marks = g.requests;
+                continue;
+            }
             let world = g.world;
-            for j in std::mem::take(&mut g.contacts) {
+            for j in g.contacts.drain(..) {
                 // SAFETY: the contact is listed in `world`.
                 unsafe { dWorldRemoveJoint(world, j) };
             }
-            for m in std::mem::take(&mut g.members) {
+            if g.members.len() <= 1 {
+                g.bodies = g.own.len();
+                g.joints = g.own_joints.len();
+                g.marks = g.requests;
+                continue;
+            }
+            members.clear();
+            members.extend_from_slice(&g.members);
+            for &m in &members {
                 let member = self.group_mut(m);
                 member.parent = m;
-                member.members = vec![m];
+                member.members.clear();
+                member.members.push(m);
                 member.bodies = member.own.len();
                 member.joints = member.own_joints.len();
                 member.marks = member.requests;
@@ -673,6 +703,7 @@ impl OdeSolver {
                 }
             }
         }
+        self.scratch_members = members;
     }
 }
 
@@ -719,11 +750,14 @@ impl<O: Grouped + Object> Solver<O> for OdeSolver {
         // physics-contacts.md 2.4: the liquid's force, as the objects'
         // pre-step pushes their bodies (our place: before their solving).
         self.liquid_forces(params.step);
+        let mut groups = std::mem::take(&mut self.scratch_groups);
+        groups.clear();
         for (_, o) in objects.iter_mut() {
             o.before_solve(self, params);
+            groups.push(o.group());
         }
-        let groups: Vec<GroupId> = objects.iter_mut().map(|(_, o)| o.group()).collect();
-        self.solve_groups(params, groups.into_iter());
+        self.solve_groups(params, groups.iter().copied());
+        self.scratch_groups = groups;
         for (_, o) in objects.iter_mut() {
             o.after_solve(self);
         }

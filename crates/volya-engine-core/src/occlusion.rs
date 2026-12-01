@@ -73,6 +73,17 @@ pub struct Occluder {
     pub neighbours: [Option<u32>; 3],
 }
 
+impl Occluder {
+    #[inline]
+    fn raw_neighbours(&self) -> [u32; 3] {
+        [
+            self.neighbours[0].unwrap_or(NONE),
+            self.neighbours[1].unwrap_or(NONE),
+            self.neighbours[2].unwrap_or(NONE),
+        ]
+    }
+}
+
 /// A level's occlusion mesh (level-hom.md 3).
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct OcclusionMesh {
@@ -205,11 +216,11 @@ pub struct Occlusion {
     tests_matrix: Mat4,
     buffers: Buffers,
     grid: Vec<i32>,
-    /// The 32, 16 and 8-cell grids (OG 7.3); nothing reads them.
+    /// The 32, 16 and 8-cell grids (OG 7.3), accelerating `scan`.
     coarse: [Vec<i32>; 3],
     /// The static visuals' cached results, by visual.
     visuals: Vec<Cached>,
-    candidates: Vec<u32>,
+    candidates: Vec<(f32, u32)>,
     clipped: Vec<Vec3>,
 }
 
@@ -317,34 +328,45 @@ impl Occlusion {
         // one of the frustum's planes (the original's search structure,
         // whose extra candidates are unestablished, is not reproduced).
         let frustum = Frustum::view(vp);
+        let planes = frustum.planes();
+        let e = view.eye;
         candidates.clear();
+        let mut any_in_frustum = false;
         for (i, t) in mesh.triangles.iter().enumerate() {
-            let v = t.vertices.map(|k| mesh.vertices[k as usize]);
-            let outside = frustum.planes().iter().any(|p| {
-                v.iter()
-                    .all(|v| p[0] * v[0] + p[1] * v[1] + p[2] * v[2] + p[3] < 0.0)
-            });
+            if any_in_frustum && skip[i] > frame {
+                continue;
+            }
+            let [v0, v1, v2] = t.vertices.map(|k| mesh.vertices[k as usize]);
+            let mut outside = false;
+            for p in planes {
+                if (p[0] * v0[0] + p[1] * v0[1]) + p[2] * v0[2] + p[3] < 0.0
+                    && (p[0] * v1[0] + p[1] * v1[1]) + p[2] * v1[2] + p[3] < 0.0
+                    && (p[0] * v2[0] + p[1] * v2[1]) + p[2] * v2[2] + p[3] < 0.0
+                {
+                    outside = true;
+                    break;
+                }
+            }
             if !outside {
-                candidates.push(i as u32);
+                any_in_frustum = true;
+                if skip[i] <= frame {
+                    let c = t.centre;
+                    let d = sub(e, c);
+                    let d2 = (d[0] * d[0] + d[1] * d[1]) + d[2] * d[2];
+                    candidates.push((d2, i as u32));
+                }
             }
         }
-        if !candidates.is_empty() {
+        if any_in_frustum {
             *tests_matrix = tests_matrix_of(vp);
         }
-        candidates.retain(|&i| skip[i as usize] <= frame);
         // Nearest first; equal keys in mesh order (unestablished).
-        let e = view.eye;
-        let key = |i: &u32| {
-            let c = mesh.triangles[*i as usize].centre;
-            let d = sub(e, c);
-            (d[0] * d[0] + d[1] * d[1]) + d[2] * d[2]
-        };
-        candidates.sort_by(|a, b| key(a).total_cmp(&key(b)));
+        candidates.sort_unstable_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
 
         // Section 4.
         let near = near_plane(vp);
         let screen = screen_matrix(vp);
-        for &i in candidates.iter() {
+        for &(_, i) in candidates.iter() {
             let t = &mesh.triangles[i as usize];
             let k = random.next_k();
             let skip_frame = frame.wrapping_add(3 + k % 7);
@@ -359,7 +381,7 @@ impl Occlusion {
                         *p = project(&screen, *p);
                     }
                     let p = &clipped[..];
-                    let neighbours = t.neighbours.map(|n| n.unwrap_or(NONE));
+                    let neighbours = t.raw_neighbours();
                     for k in 1..p.len() - 1 {
                         count += buffers.triangle(i, neighbours, [p[0], p[k], p[k + 1]]);
                     }
@@ -401,8 +423,8 @@ impl Occlusion {
     fn scan(&mut self, rect: [f32; 4], d: f32, view: &View, random: &mut Generator) -> bool {
         let last = GRID as i32 - 1;
         let range = |a: f32, b: f32| {
-            let a = cell_index(a).clamp(0, last);
-            (a, cell_index(b).clamp(a, last))
+            let a = cell_index(a).clamp(0, last) as usize;
+            (a, cell_index(b).clamp(a as i32, last) as usize)
         };
         let (j0, j1) = range(rect[0], rect[2]);
         let (i0, i1) = range(rect[1], rect[3]);
@@ -410,10 +432,57 @@ impl Occlusion {
         if self.drawn != Some(view.frame) && !view.menu_shown {
             self.draw(view, random);
         }
-        (i0..=i1).any(|i| {
-            let row = &self.grid[i as usize * GRID..][..GRID];
-            (j0..=j1).any(|j| row[j as usize] > t)
-        })
+        if i1 - i0 <= 3 && j1 - j0 <= 3 {
+            for i in i0..=i1 {
+                let base = i * GRID;
+                if self.grid[base + j0..=base + j1].iter().any(|&v| v > t) {
+                    return true;
+                }
+            }
+            return false;
+        }
+        // Each cell of `coarse[2]` (8 × 8) holds the exact max of its 8 × 8
+        // block in `grid`: any wholly-covered interior block > `t` proves
+        // visibility immediately, and any block ≤ `t` cannot contain a cell
+        // > `t`.
+        let (bi0, bi1) = (i0 >> 3, i1 >> 3);
+        let (bj0, bj1) = (j0 >> 3, j1 >> 3);
+        let coarse8 = &self.coarse[2];
+        let mut any_block = false;
+        for bi in bi0..=bi1 {
+            let row8 = &coarse8[bi * 8..bi * 8 + 8];
+            let full_i = bi * 8 >= i0 && bi * 8 + 7 <= i1;
+            for (bj, &m) in row8.iter().enumerate().take(bj1 + 1).skip(bj0) {
+                if m > t {
+                    if full_i && bj * 8 >= j0 && bj * 8 + 7 <= j1 {
+                        return true;
+                    }
+                    any_block = true;
+                }
+            }
+        }
+        if !any_block {
+            return false;
+        }
+        for bi in bi0..=bi1 {
+            let row8 = &coarse8[bi * 8..bi * 8 + 8];
+            let ri0 = i0.max(bi * 8);
+            let ri1 = i1.min(bi * 8 + 7);
+            for (bj, &m) in row8.iter().enumerate().take(bj1 + 1).skip(bj0) {
+                if m <= t {
+                    continue;
+                }
+                let rj0 = j0.max(bj * 8);
+                let rj1 = j1.min(bj * 8 + 7);
+                for i in ri0..=ri1 {
+                    let base = i * GRID;
+                    if self.grid[base + rj0..=base + rj1].iter().any(|&v| v > t) {
+                        return true;
+                    }
+                }
+            }
+        }
+        false
     }
 
     /// The screen-rectangle test (OT 2.1).
@@ -474,12 +543,83 @@ impl Occlusion {
         view: &View,
         random: &mut Generator,
     ) -> bool {
-        let a = self.tests_matrix;
-        let corners = (0..8).map(move |c| {
-            let p = std::array::from_fn(|k| if c >> k & 1 == 0 { min[k] } else { max[k] });
-            project_ordered(&a, p, BOX_ORDER)
-        });
-        self.shape_visible(corners, view, random)
+        let a = &self.tests_matrix;
+        // Precompute axis terms while preserving BOX_ORDER (`[0, 2, 1]` for
+        // u′, `[2, 1, 0]` for v′, z, w) bit-for-bit across all 8 corners.
+        let x = [
+            [
+                a[0][0] * min[0],
+                a[0][1] * min[0],
+                a[0][2] * min[0],
+                a[0][3] * min[0],
+            ],
+            [
+                a[0][0] * max[0],
+                a[0][1] * max[0],
+                a[0][2] * max[0],
+                a[0][3] * max[0],
+            ],
+        ];
+        let y = [
+            [
+                a[1][0] * min[1],
+                a[1][1] * min[1],
+                a[1][2] * min[1],
+                a[1][3] * min[1],
+            ],
+            [
+                a[1][0] * max[1],
+                a[1][1] * max[1],
+                a[1][2] * max[1],
+                a[1][3] * max[1],
+            ],
+        ];
+        let z = [
+            [
+                a[2][0] * min[2],
+                a[2][1] * min[2],
+                a[2][2] * min[2],
+                a[2][3] * min[2],
+            ],
+            [
+                a[2][0] * max[2],
+                a[2][1] * max[2],
+                a[2][2] * max[2],
+                a[2][3] * max[2],
+            ],
+        ];
+        let a3 = a[3];
+        let mut rect = [0.0f32; 5];
+        for c in 0..8usize {
+            let (ix, iy, iz) = (c & 1, (c >> 1) & 1, (c >> 2) & 1);
+            let pz = ((z[iz][2] + y[iy][2]) + x[ix][2]) + a3[2];
+            if pz < NEAR_LIMIT {
+                return true;
+            }
+            let pu = ((x[ix][0] + z[iz][0]) + y[iy][0]) + a3[0];
+            let pv = ((z[iz][1] + y[iy][1]) + x[ix][1]) + a3[1];
+            let pw = ((z[iz][3] + y[iy][3]) + x[ix][3]) + a3[3];
+            let q = 1.0 / pw;
+            let (u, v, d) = (pu * q, pv * q, pz * q);
+            if c == 0 {
+                rect = [u, v, u, v, d];
+            } else {
+                if u < rect[0] {
+                    rect[0] = u;
+                } else if u > rect[2] {
+                    rect[2] = u;
+                }
+                if v < rect[1] {
+                    rect[1] = v;
+                } else if v > rect[3] {
+                    rect[3] = v;
+                }
+                if d < rect[4] {
+                    rect[4] = d;
+                }
+            }
+        }
+        self.scan([rect[0], rect[1], rect[2], rect[3]], rect[4], view, random)
     }
 
     /// The box test with a camera check (OT 2.5).
@@ -608,9 +748,8 @@ fn tests_matrix_of(vp: &Mat4) -> Mat4 {
     vp.map(|r| [0.5 * r[0] + 0.5 * r[3], 0.5 * r[3] - 0.5 * r[1], r[2], r[3]])
 }
 
-/// The order of axes in each of *u*′, *v*′, *z*, *w* (OT 2.4).
+/// The order of axes in each of *u*′, *v*′, *z*, *w* for polygons (OT 2.4).
 type Order = [[usize; 3]; 4];
-const BOX_ORDER: Order = [[0, 2, 1], [2, 1, 0], [2, 1, 0], [2, 1, 0]];
 const FIRST_ORDER: Order = [[1, 2, 0], [0, 1, 2], [0, 1, 2], [0, 1, 2]];
 const LATER_ORDER: Order = [[2, 1, 0], [0, 2, 1], [2, 1, 0], [0, 2, 1]];
 
@@ -705,9 +844,10 @@ impl Edge {
 }
 
 impl Buffers {
+    #[inline]
     fn is_own(&self, cell: usize, t: u32, neighbours: [u32; 3]) -> bool {
         let o = self.owner[cell];
-        o != NONE && (o == t || neighbours.contains(&o))
+        o != NONE && (o == t || o == neighbours[0] || o == neighbours[1] || o == neighbours[2])
     }
 
     /// One triangle of a fan (OG 5, 6) of occluder `t`; its cell writes.
@@ -834,9 +974,7 @@ impl Buffers {
                 if owner == NONE {
                     continue;
                 }
-                let n = mesh.triangles[owner as usize]
-                    .neighbours
-                    .map(|n| n.unwrap_or(NONE));
+                let n = mesh.triangles[owner as usize].raw_neighbours();
                 let candidate = if self.is_own(d1, owner, n) {
                     (self.depth[u] + self.depth[d1]) * 0.5
                 } else if self.is_own(d2, owner, n) {

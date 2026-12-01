@@ -15,7 +15,6 @@
 //! Motion rays (1.4) are not cast: only thrown missiles get the ray mark,
 //! and none is in the world.
 
-use std::collections::HashSet;
 use std::ffi::c_int;
 
 use volya_engine_formats::gamemtl::{GameMaterial, LIQUID, PASS_THROUGH};
@@ -25,7 +24,7 @@ use super::{
 };
 use crate::collision::geometry::{Vec3, dot, length, scale, sub};
 use crate::physics::contacts::cylinder::{self, Cylinder};
-use crate::physics::contacts::level::{self, LevelContact};
+use crate::physics::contacts::level;
 use crate::physics::contacts::{self, Bounds, Properties, RawContact, overlap, properties};
 use crate::physics::shell::Shape;
 use crate::physics::{
@@ -413,7 +412,7 @@ impl OdeSolver {
         let mut geoms = std::mem::take(&mut self.scratch_a);
         geoms.clear();
         objects.at(i).geometries(self, &mut geoms);
-        let mut found: Vec<LevelContact> = Vec::new();
+        let mut found = std::mem::take(&mut self.scratch_level);
         let o = objects.at_mut(i);
         for (k, g) in geoms.iter().enumerate() {
             if !g.meets_level {
@@ -479,6 +478,7 @@ impl OdeSolver {
             }
         }
         self.scratch_a = geoms;
+        self.scratch_level = found;
     }
 
     /// Item 3 (1.1): every active object's collision pass, in their order.
@@ -487,7 +487,9 @@ impl OdeSolver {
         params: &Params,
         objects: &mut Active<'_, O>,
     ) {
-        let mut passed = HashSet::new();
+        let mut passed = std::mem::take(&mut self.scratch_passed);
+        passed.clear();
+        let mut others = std::mem::take(&mut self.scratch_others);
         let mut i = 0;
         while i < objects.len() {
             if !objects.is_active(i) {
@@ -497,16 +499,18 @@ impl OdeSolver {
             let id = objects.id(i);
             let class = objects.at(i).class();
             if let Some(bounds) = objects.at(i).bounds() {
-                let others: Vec<_> = (0..objects.len())
-                    .filter(|&j| j != i && objects.indexed(j) && !passed.contains(&objects.id(j)))
-                    .filter(|&j| {
+                others.clear();
+                for j in 0..objects.len() {
+                    if j != i && objects.indexed(j) && !passed.contains(&objects.id(j)) {
                         let o = objects.at(j);
-                        o.bounds().is_some_and(|b| overlap(&bounds, &b))
+                        if o.bounds().is_some_and(|b| overlap(&bounds, &b))
                             && !class.excludes(o.class())
-                    })
-                    .map(|j| objects.id(j))
-                    .collect();
-                for other in others {
+                        {
+                            others.push(objects.id(j));
+                        }
+                    }
+                }
+                for &other in &others {
                     let Some(j) = objects.position(other) else {
                         continue;
                     };
@@ -521,9 +525,11 @@ impl OdeSolver {
                     self.level_pass(params, objects, i);
                 }
             }
-            passed.insert(id);
+            passed.push(id);
             i += 1;
         }
+        self.scratch_passed = passed;
+        self.scratch_others = others;
     }
 
     /// 2.4: the liquid's force on the bodies its contacts recorded, at step

@@ -13,7 +13,7 @@
 
 use std::ffi::c_int;
 
-use super::collide::{Geom, bounds_of};
+use super::collide::Geom;
 use super::{
     DMass, DxBody, DxJoint, DxWorld, GroupId, Grouped, JointId, OdeSolver, Real, STEPPING,
     dBodyCreate, dBodyGetPosition, dBodySetGravityMode, dBodySetMass, dBodySetPosition,
@@ -22,7 +22,7 @@ use super::{
 use crate::collision::body::{WORLD_DAMPING, WORLD_SPRING};
 use crate::collision::geometry::Vec3;
 use crate::physics::contacts::level::LevelState;
-use crate::physics::contacts::{Bounds, Class};
+use crate::physics::contacts::{self, Bounds, Class};
 use crate::physics::shell::{IDENTITY, JointKind, MassPiece, Motion, Shape, Shell, turn};
 use crate::physics::{Kind, Object, Params};
 use volya_engine_formats::model::{Mat4, multiply, transform_point};
@@ -145,6 +145,8 @@ pub struct OdeShell {
     level: Vec<LevelState>,
     class: Class,
     bounds: Option<Bounds>,
+    /// Whether an element's pose changed since the last settled draw read.
+    dirty_draw: bool,
 }
 
 impl OdeSolver {
@@ -283,6 +285,7 @@ impl OdeSolver {
             geoms,
             class: Class::shell(shell),
             bounds: None,
+            dirty_draw: true,
         };
         s.read(self);
         s
@@ -462,9 +465,37 @@ impl OdeShell {
                 .map_or(0.0, |e| vec(dBodyGetPosition(e.body))[1]);
             self.resting = self.elements.iter().all(|e| dBodyIsEnabled(e.body) == 0);
         }
-        let mut geoms = Vec::new();
-        self.place(solver, &mut geoms);
-        self.bounds = bounds_of(&geoms);
+        let mut acc: Option<Bounds> = None;
+        for &(e, shape, _) in &self.geoms {
+            let Some(frame) = self.frame(solver, e) else {
+                continue;
+            };
+            let b = contacts::bounds(&shape.moved(&frame));
+            acc = Some(match acc {
+                None => b,
+                Some(prev) => contacts::union(&prev, &b),
+            });
+        }
+        self.bounds = acc;
+    }
+
+    /// Whether any element's drawn frame may have changed since the last
+    /// settled full draw update.
+    pub fn dirty_draw(&self) -> bool {
+        self.dirty_draw
+    }
+
+    /// Marks the shell's drawn pose settled when none of its elements stepped
+    /// in the read just finished.
+    pub fn settle_dirty_draw(&mut self) {
+        if !self.elements.iter().any(|e| e.stepped) {
+            self.dirty_draw = false;
+        }
+    }
+
+    /// Its world bounds, if any.
+    pub fn world_bounds(&self) -> Option<Bounds> {
+        self.bounds
     }
 
     /// Its geometries where its bodies hold them.
@@ -516,17 +547,27 @@ impl OdeShell {
     /// An element's world frame (2.1): its body's pose moved back by the
     /// rotated mass centre.
     pub fn frame(&self, solver: &OdeSolver, element: usize) -> Option<Mat4> {
-        let b = self.body(solver, element)?;
-        let c = self.elements[element].centre;
+        if !solver.live(self.serial, self.group) {
+            return None;
+        }
+        let e = self.elements.get(element)?;
+        // SAFETY: the body lives while its group does.
+        let (position, r) = unsafe {
+            (
+                vec(dBodyGetPosition(e.body)),
+                std::slice::from_raw_parts(dBodyGetRotation(e.body), 12),
+            )
+        };
+        let c = e.centre;
         let mut m = IDENTITY;
         for i in 0..3 {
             for j in 0..3 {
-                m[i][j] = b.rotation[j][i];
+                m[i][j] = r[j * 4 + i];
             }
         }
         let off = turn(&m, c);
         for k in 0..3 {
-            m[3][k] = b.position[k] - off[k];
+            m[3][k] = position[k] - off[k];
         }
         Some(m)
     }
@@ -547,6 +588,7 @@ impl OdeShell {
         if !std::mem::take(&mut e.stepped) {
             return Some(body);
         }
+        self.dirty_draw = true;
         Some(blend(&e.steps[0], &e.steps[1], fraction))
     }
 
@@ -568,6 +610,7 @@ impl OdeShell {
             dBodySetRotation(e.body, r.as_ptr());
         }
         e.steps = [*frame; 2];
+        self.dirty_draw = true;
         self.read(solver);
     }
 
@@ -582,6 +625,7 @@ impl OdeShell {
             unsafe { dBodyEnable(e.body) };
         }
         self.resting = false;
+        self.dirty_draw = true;
     }
 
     /// `script` 4.1: a force on an element's body, only when it is not
@@ -608,6 +652,7 @@ impl OdeShell {
             }
             dBodyAddForce(e.body, force[0], force[1], force[2]);
         }
+        self.dirty_draw = true;
     }
 
     /// `script` 3.1: a force shared over the elements in proportion to
@@ -636,6 +681,7 @@ impl OdeShell {
             unsafe { dBodyEnable(e.body) };
         }
         self.resting = false;
+        self.dirty_draw = true;
     }
 
     /// `script` 4.3: fixes an element as 5.1 does.
@@ -829,6 +875,7 @@ impl Grouped for OdeShell {
                 el.stepped = true;
             }
         }
+        self.dirty_draw = true;
     }
 
     fn class(&self) -> Class {

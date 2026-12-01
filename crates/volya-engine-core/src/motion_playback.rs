@@ -445,6 +445,12 @@ impl AnimatedModel {
         std::mem::take(&mut self.notified)
     }
 
+    /// Drains the notifications reached so far while retaining the buffer's
+    /// capacity across frames.
+    pub fn drain_notifications(&mut self) -> std::vec::Drain<'_, Notified> {
+        self.notified.drain(..)
+    }
+
     /// Starts the cycle `motion` (3.1, 3.2): on its definition's partition
     /// or the one `start` names; on every partition for 0xFFFF, when no
     /// playback is handed back.
@@ -790,9 +796,9 @@ impl AnimatedModel {
     /// 7.2).
     fn bone_value(&self, bone: usize) -> Value {
         let mut result = ([0.0; 4], [0.0; 3]);
-        let mut values: Vec<(Value, f32)> = Vec::with_capacity(MAX_BONE_PLAYBACKS);
+        let mut values = [(([0.0; 4], [0.0; 3]), 0.0f32); MAX_BONE_PLAYBACKS];
         for channel in 0..CHANNELS as u8 {
-            values.clear();
+            let mut len = 0;
             for &s in &self.by_bone[bone] {
                 let Some(p) = self.slots[usize::from(s)].as_ref() else {
                     continue;
@@ -814,12 +820,15 @@ impl AnimatedModel {
                         std::array::from_fn(|i| v.1[i] - key0.1[i]),
                     )
                 };
-                values.push((v, p.weight));
+                if len < MAX_BONE_PLAYBACKS {
+                    values[len] = (v, p.weight);
+                    len += 1;
+                }
             }
             if channel == 0 {
-                result = combine(&mut values);
-            } else if !values.is_empty() {
-                let (r, d) = combine(&mut values);
+                result = combine(&mut values[..len]);
+            } else if len > 0 {
+                let (r, d) = combine(&mut values[..len]);
                 let f = self.factors[usize::from(channel)];
                 result.0 = multiply(scale(r, f), result.0);
                 result.1 = std::array::from_fn(|i| result.1[i] + f * d[i]);

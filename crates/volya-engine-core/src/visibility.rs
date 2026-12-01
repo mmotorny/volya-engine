@@ -104,14 +104,22 @@ impl Frustum {
 
     /// Whether the sphere is not outside: for no plane does its centre lie
     /// outside by more than its radius.
+    #[inline]
     pub fn meets(&self, centre: Vec3, radius: f32) -> bool {
-        self.planes().iter().all(|p| distance(p, centre) >= -radius)
+        let neg_r = -radius;
+        for p in self.planes() {
+            if (p[0] * centre[0] + p[1] * centre[1]) + p[2] * centre[2] + p[3] < neg_r {
+                return false;
+            }
+        }
+        true
     }
 
     /// The sphere-and-box test (occlusion-tests.md 7) of the sphere
     /// `centre`, `radius` and the box `min` … `max` against the planes in
     /// `planes` (a bit per plane): none when outside, else the planes that
     /// remain (none when wholly inside). Exact, no margin.
+    #[inline]
     pub fn sphere_box(
         &self,
         planes: u32,
@@ -120,38 +128,45 @@ impl Frustum {
         min: Vec3,
         max: Vec3,
     ) -> Option<u32> {
-        let mut remain = planes;
-        for (i, p) in self.planes().iter().enumerate() {
-            if planes >> i & 1 == 0 {
-                continue;
-            }
+        let mut bits = planes & self.all();
+        let mut remain = bits;
+        while bits != 0 {
+            let i = bits.trailing_zeros() as usize;
+            let bit = 1u32 << i;
+            bits &= !bit;
+            let p = &self.planes[i];
             // The spec's plane, positive outside: these are negated.
-            let n = [-p[0], -p[1], -p[2]];
-            let s = -distance(p, centre);
+            let s = -((p[0] * centre[0] + p[1] * centre[1]) + p[2] * centre[2] + p[3]);
             if s > radius {
                 return None;
             }
             if s.abs() < radius {
-                let value = |v: Vec3| n[0] * v[0] + n[1] * v[1] + n[2] * v[2] - p[3];
-                // The corner of smallest (`lowest`) or largest value, by
+                let n = [-p[0], -p[1], -p[2]];
+                // The corners of smallest (`l*`) and largest (`h*`) value, by
                 // the normal's sign bits.
-                let corner = |lowest: bool| -> Vec3 {
-                    std::array::from_fn(|k| {
-                        if n[k].is_sign_negative() == lowest {
-                            max[k]
-                        } else {
-                            min[k]
-                        }
-                    })
+                let (lx, hx) = if n[0].is_sign_negative() {
+                    (max[0], min[0])
+                } else {
+                    (min[0], max[0])
                 };
-                if value(corner(true)) > 0.0 {
+                let (ly, hy) = if n[1].is_sign_negative() {
+                    (max[1], min[1])
+                } else {
+                    (min[1], max[1])
+                };
+                let (lz, hz) = if n[2].is_sign_negative() {
+                    (max[2], min[2])
+                } else {
+                    (min[2], max[2])
+                };
+                if (n[0] * lx + n[1] * ly) + n[2] * lz - p[3] > 0.0 {
                     return None;
                 }
-                if value(corner(false)) > 0.0 {
+                if (n[0] * hx + n[1] * hy) + n[2] * hz - p[3] > 0.0 {
                     continue;
                 }
             }
-            remain &= !(1 << i);
+            remain &= !bit;
         }
         Some(remain)
     }
@@ -649,8 +664,12 @@ impl Sectors {
         buffers: &mut PassBuffers,
     ) {
         let PassBuffers { drawn, stack, .. } = buffers;
-        drawn.clear();
-        drawn.resize(self.nodes.len(), false);
+        if drawn.len() == self.nodes.len() {
+            drawn.fill(false);
+        } else {
+            drawn.clear();
+            drawn.resize(self.nodes.len(), false);
+        }
         stack.clear();
         out.resize_with(traversal.visited.len(), Vec::new);
         out.truncate(traversal.visited.len());
@@ -670,30 +689,36 @@ impl Sectors {
                     if hidden(i, n.box_min, n.box_max) {
                         continue;
                     }
-                    let children = self.children(n).iter().rev().map(|&c| (c, planes));
-                    let d = sub(n.centre, eye);
-                    let sigma = n.radius / (dot(d, d) + 1e-5) * n.coverage;
-                    let mut draw = |out: &mut Vec<u32>| {
-                        if !std::mem::replace(&mut drawn[i as usize], true) {
-                            out.push(i);
-                        }
-                    };
                     match n.kind {
-                        VisualType::Group => stack.extend(children),
+                        VisualType::Group => {
+                            for &c in self.children(n).iter().rev() {
+                                stack.push((c, planes));
+                            }
+                        }
                         VisualType::BillboardGroup => {
+                            let d = sub(n.centre, eye);
+                            let sigma = n.radius / (dot(d, d) + 1e-5) * n.coverage;
                             if sigma < thresholds.t_min {
                                 continue;
                             }
-                            if sigma < thresholds.t_a {
-                                draw(out);
+                            if sigma < thresholds.t_a
+                                && !std::mem::replace(&mut drawn[i as usize], true)
+                            {
+                                out.push(i);
                             }
                             if sigma > thresholds.t_b {
-                                stack.extend(children);
+                                for &c in self.children(n).iter().rev() {
+                                    stack.push((c, planes));
+                                }
                             }
                         }
                         _ => {
-                            if sigma > thresholds.t_min {
-                                draw(out);
+                            let d = sub(n.centre, eye);
+                            let sigma = n.radius / (dot(d, d) + 1e-5) * n.coverage;
+                            if sigma > thresholds.t_min
+                                && !std::mem::replace(&mut drawn[i as usize], true)
+                            {
+                                out.push(i);
                             }
                         }
                     }

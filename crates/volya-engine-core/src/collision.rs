@@ -413,6 +413,10 @@ impl Candidate {
 thread_local! {
     /// The rays' list of candidates, kept between rays.
     static CANDIDATES: RefCell<Vec<Candidate>> = RefCell::default();
+    /// Cached `hit(triangle)` results from a short-prefix `ray_nearest` probe,
+    /// replayed if the ray falls back to full length so `hit` is never called
+    /// twice on the same triangle.
+    static TESTED_NEAREST: RefCell<Vec<(u32, Option<f32>)>> = RefCell::default();
 }
 
 /// Offers `test`, in order, each of `pending` whose box overlaps `cell`,
@@ -693,13 +697,41 @@ impl CollisionWorld {
     /// Whether the segment from `origin` along the unit direction `dir` for
     /// `length` metres meets any triangle (either side, any material: our
     /// choice, the spec does not say which sides or materials block the
-    /// objects' light rays). The
-    /// segment's cells are walked in order from the origin, so a hit near it
-    /// ends the walk early.
+    /// objects' light rays). Traverses the BVH near-child-first and returns
+    /// immediately on the first hit without building or sorting a candidate
+    /// list.
     pub fn ray_hits(&self, origin: Vec3, dir: Vec3, length: f32) -> bool {
-        self.ray_any(origin, dir, length, |t| {
-            geometry::segment_hits_triangle(origin, dir, length, t)
+        if origin.iter().chain(&dir).any(|v| v.is_nan()) || length.is_nan() || length < 0.0 {
+            return false;
+        }
+        let segment = Segment::new(origin, dir, length);
+        self.tree.any_along(&segment, RAY_MARGIN, |first, count| {
+            for t in first..first + count {
+                let c = self.corners(t);
+                let (lo, hi) = bvh::triangle_box(&c);
+                if segment.meets(lo, hi, RAY_MARGIN)
+                    && geometry::segment_hits_triangle(origin, dir, length, &c)
+                {
+                    let ((x0, x1), (z0, z1)) = self.grid.cells(&c);
+                    let mut reached = false;
+                    self.walk(origin, dir, length, |cell, _| {
+                        reached = cell[0] >= x0 && cell[0] <= x1 && cell[1] >= z0 && cell[1] <= z1;
+                        !reached
+                    });
+                    if reached {
+                        return true;
+                    }
+                }
+            }
+            false
         })
+    }
+
+    fn in_grid_xz(&self, p: Vec3) -> bool {
+        let g = &self.grid;
+        let hi0 = g.origin[0] + g.cell * g.size[0] as f32;
+        let hi1 = g.origin[1] + g.cell * g.size[1] as f32;
+        p[0] >= g.origin[0] && p[0] <= hi0 && p[2] >= g.origin[1] && p[2] <= hi1
     }
 
     /// Whether `hit` holds for any triangle (its corners) in the grid cells
@@ -745,6 +777,57 @@ impl CollisionWorld {
         length: f32,
         mut hit: impl FnMut(u32) -> Option<f32>,
     ) -> Option<(f32, u32)> {
+        const PREFIX: f32 = 12.0;
+        const SAFE_HIT: f32 = PREFIX - 2.0 * RAY_MARGIN - 1e-4;
+        if length > 16.0 && self.in_grid_xz(origin) {
+            let mut tested = TESTED_NEAREST.with(|c| std::mem::take(&mut *c.borrow_mut()));
+            tested.clear();
+            let mut pending = self.candidates(origin, dir, PREFIX);
+            let mut best: Option<(f32, u32)> = None;
+            if !pending.is_empty() {
+                self.walk(origin, dir, PREFIX, |cell, exit| {
+                    offer(&mut pending, cell, |t| {
+                        let d = hit(t);
+                        tested.push((t, d));
+                        if let Some(d) = d
+                            && best.is_none_or(|(b, _)| d < b)
+                        {
+                            best = Some((d, t));
+                        }
+                        false
+                    });
+                    !pending.is_empty() && best.is_none_or(|(b, _)| b >= exit - 1e-4)
+                });
+            }
+            Self::recycle(pending);
+            if best.is_some_and(|(b, _)| b <= SAFE_HIT) {
+                TESTED_NEAREST.with(|c| *c.borrow_mut() = tested);
+                return best;
+            }
+            tested.sort_unstable_by_key(|&(t, _)| t);
+            let mut pending = self.candidates(origin, dir, length);
+            let mut full_best: Option<(f32, u32)> = None;
+            if !pending.is_empty() {
+                self.walk(origin, dir, length, |cell, exit| {
+                    offer(&mut pending, cell, |t| {
+                        let d = match tested.binary_search_by_key(&t, |&(id, _)| id) {
+                            Ok(idx) => tested[idx].1,
+                            Err(_) => hit(t),
+                        };
+                        if let Some(d) = d
+                            && full_best.is_none_or(|(b, _)| d < b)
+                        {
+                            full_best = Some((d, t));
+                        }
+                        false
+                    });
+                    !pending.is_empty() && full_best.is_none_or(|(b, _)| b >= exit - 1e-4)
+                });
+            }
+            Self::recycle(pending);
+            TESTED_NEAREST.with(|c| *c.borrow_mut() = tested);
+            return full_best;
+        }
         let mut pending = self.candidates(origin, dir, length);
         let mut best: Option<(f32, u32)> = None;
         if !pending.is_empty() {

@@ -72,7 +72,7 @@ use crate::core::vfs::{self, Vfs};
 use crate::core::visibility::{Frustum, Sectors};
 use crate::core::weather::{Environment, Weather, texture_name as weather_texture_name};
 use crate::core::zones::{Behaviour, SoundEvent, Target, ZoneRecord, ZoneSection, Zones};
-use crate::crosshair::{self, CrosshairRecord, PickObject, PickShape};
+use crate::crosshair::{self, CrosshairRecord, PickShape};
 use crate::data::GameData;
 use crate::detector::{DetectorReport, DetectorSound, PlayerDetectors};
 use crate::footsteps::{self, MaterialPairs, PlayerFootsteps};
@@ -338,11 +338,11 @@ impl LevelWorld {
 #[derive(Debug)]
 enum DynamicItem {
     Light(LightId),
-    Object(usize, Mat4, [f32; 4]),
+    Object(usize, [f32; 4]),
     Effect(usize, [f32; 4]),
     /// A glow: only counted for the turn of full updates
     /// (object-projected-light.md 5.3); glows are handled with the lights.
-    Glow([f32; 4]),
+    Glow,
 }
 
 /// The camera pass's working lists beside [`Seen`]
@@ -357,6 +357,10 @@ struct PassLists {
     new: Vec<(usize, u32)>,
     /// The portal fade's entries.
     fade: Vec<(f32, u32, u16, f32)>,
+    /// Scratch list of near-clearance collision triangles (`update_view`).
+    near_triangles: Vec<u32>,
+    /// Scratch list of attached-item placements (`place_attached_items`).
+    attached_placements: Vec<(usize, Option<volya_engine_formats::model::Mat4>)>,
 }
 
 /// The lists a frame's scene shares ([`WorldScene`]), kept between frames:
@@ -3350,7 +3354,8 @@ impl LevelScreen {
         let (a, b, t) = self.weather.bracket(self.clock.time_of_day());
         self.environment = Environment::blend(a, b, t, &self.modifiers, eye, self.vis_distance);
         let c = camera::NEAR_CLEARANCE;
-        let mut found = Vec::new();
+        let mut found = std::mem::take(&mut self.pass_lists.near_triangles);
+        found.clear();
         self.collision.query(
             [eye[0] - c, eye[1] - c, eye[2] - c],
             [eye[0] + c, eye[1] + c, eye[2] + c],
@@ -3367,6 +3372,7 @@ impl LevelScreen {
         } else {
             0.0
         };
+        self.pass_lists.near_triangles = found;
     }
 
     /// A frame at `now` with game time paused (a movie item's
@@ -3564,7 +3570,7 @@ impl LevelScreen {
             // The stalkers' are their next motion update's
             // (stalker-motions.md 3.5).
             let notified = self.motions.take_notifications();
-            self.stalker_motions.tracks_updated(&notified);
+            self.stalker_motions.tracks_updated(notified);
             (self.motion_channels).tracks_updated(notified);
             // character-items.md 8.5: the attached items placed as their
             // holders' bones were computed.
@@ -3940,26 +3946,21 @@ impl LevelScreen {
     fn update_crosshair(&mut self, now: u64) {
         let view = self.camera().view;
         let length = crosshair::RAY_LENGTH * self.environment.far_plane;
+        let mesh_dist =
+            crosshair::pick_mesh_distance(&self.collision, view.eye, view.direction, length);
+        let mut pick = crosshair::Pick {
+            object: None,
+            distance: mesh_dist,
+        };
         let shared = self.simulation.borrow();
         let sim = shared.simulation.as_ref();
         let online = |id: u16| {
             id != crate::core::simulation::ACTOR_ID
                 && sim.and_then(|s| s.object(id)).is_none_or(|o| o.online)
         };
-        let mut objects: Vec<PickObject> = Vec::new();
-        self.physics.borrow().each_box(|id, b| {
-            if !online(id) {
-                return;
-            }
-            match objects.last_mut() {
-                Some(o) if o.id == id => o.shapes.push(PickShape::Box(b)),
-                _ => objects.push(PickObject {
-                    id,
-                    sphere: None,
-                    shapes: vec![PickShape::Box(b)],
-                }),
-            }
-        });
+        self.physics
+            .borrow()
+            .pick_ray(view.eye, view.direction, online, &mut pick);
         let world = &self.world.objects;
         for (k, i) in world.instances.iter().enumerate() {
             if !is_character(i.kind) || !online(i.id) {
@@ -3969,31 +3970,35 @@ impl LevelScreen {
                 continue;
             };
             let model = &world.models[i.model];
-            let poses = self.motions.bone_poses(k);
-            let shapes = (0..model.bone_count())
-                .filter_map(|b| {
-                    let shape = model.bone_shape(b)?;
-                    let bone = poses.and_then(|p| p.get(b).copied());
-                    let bone = bone.unwrap_or_else(|| model.bind(b));
-                    Some(PickShape::of_bone(shape, &bone, &placement))
-                })
-                .collect();
             let h = &model.header;
             let c = model_math::transform_point(&placement, h.sphere_centre);
-            objects.push(PickObject {
-                id: i.id,
-                sphere: Some([c[0], c[1], c[2], h.sphere_radius]),
-                shapes,
-            });
+            if crosshair::ray_sphere(view.eye, view.direction, c, h.sphere_radius).is_none() {
+                continue;
+            }
+            let poses = self.motions.bone_poses(k);
+            let mut min_d: Option<f32> = None;
+            for b in 0..model.bone_count() {
+                let Some(shape) = model.bone_shape(b) else {
+                    continue;
+                };
+                let bone = poses.and_then(|p| p.get(b).copied());
+                let bone = bone.unwrap_or_else(|| model.bind(b));
+                if let Some(d) =
+                    PickShape::of_bone(shape, &bone, &placement).ray(view.eye, view.direction)
+                    && min_d.is_none_or(|m| d < m)
+                {
+                    min_d = Some(d);
+                }
+            }
+            if let Some(d) = min_d.filter(|&d| d < pick.distance) {
+                pick = crosshair::Pick {
+                    object: Some(i.id),
+                    distance: d,
+                };
+            }
         }
         drop(shared);
-        let pick = crosshair::pick(
-            Some(&self.collision),
-            view.eye,
-            view.direction,
-            length,
-            objects,
-        );
+        pick.distance = pick.distance.max(crosshair::NEAREST);
         let instances = &self.instances;
         let character =
             |id: u16| (instances.get(&id)).is_some_and(|&k| is_character(world.instances[k].kind));
@@ -4775,16 +4780,15 @@ impl LevelScreen {
     /// (physics-shells.md 8): at the object's transform, their bones with
     /// a callback at their poses. A hidden instance stays hidden.
     fn sync_drawn_shells(&mut self) {
-        let physics = self.physics.borrow();
-        for d in physics.drawn() {
+        self.physics.borrow_mut().drain_changed_drawn(|d| {
             let Some(&k) = self.instances.get(&d.object) else {
-                continue;
+                return;
             };
             if self.placements[k].is_some_and(|p| p != d.transform) {
                 Arc::make_mut(&mut self.placements)[k] = Some(d.transform);
             }
             self.motions.set_shell_poses(k, d.poses);
-        }
+        });
     }
 
     /// head-bone-turning.md 2: every object of the trader class attaches
@@ -4842,15 +4846,19 @@ impl LevelScreen {
     fn place_attached_items(&mut self) {
         let objects = &self.world.objects;
         let placements = &self.placements;
-        let placement = |k: usize| placements.get(k).copied().flatten();
-        let pose = |k: usize, b: usize| {
-            let posed = self.motions.bone_poses(k).and_then(|p| p.get(b).copied());
-            posed.unwrap_or_else(|| objects.models[objects.instances[k].model].bind(b))
-        };
-        let placed = self.attached_items.placements(&placement, &pose);
+        let placed = &mut self.pass_lists.attached_placements;
+        {
+            let placement = |k: usize| placements.get(k).copied().flatten();
+            let pose = |k: usize, b: usize| {
+                let posed = self.motions.bone_poses(k).and_then(|p| p.get(b).copied());
+                posed.unwrap_or_else(|| objects.models[objects.instances[k].model].bind(b))
+            };
+            self.attached_items
+                .placements_into(&placement, &pose, placed);
+        }
         if placed.iter().any(|&(k, p)| self.placements[k] != p) {
             let all = Arc::make_mut(&mut self.placements);
-            for (k, p) in placed {
+            for &(k, p) in placed.iter() {
                 all[k] = p;
             }
         }
@@ -5214,10 +5222,16 @@ impl LevelScreen {
             new,
             ..
         } = &mut self.pass_lists;
-        visibility.static_draws_into(self.world.draw_items.len(), &mut seen.items);
-        visibility.billboards_into(&mut seen.billboards);
-        seen.objects.clear();
-        seen.objects.resize(objects.instances.len(), false);
+        tracing::trace_span!(target: "bench", "dynamic.static_draws").in_scope(|| {
+            visibility.static_draws_into(self.world.draw_items.len(), &mut seen.items);
+            visibility.billboards_into(&mut seen.billboards);
+        });
+        if seen.objects.len() == objects.instances.len() {
+            seen.objects.fill(false);
+        } else {
+            seen.objects.clear();
+            seen.objects.resize(objects.instances.len(), false);
+        }
         seen.effects.clear();
         seen.fade.clear();
         seen.cells.clear();
@@ -5227,63 +5241,77 @@ impl LevelScreen {
         listed.clear();
         if visibility.camera_sector().is_some() {
             let mut items = std::mem::take(&mut self.dynamic);
-            items.clear();
-            for (id, c) in self.lights.lights.candidates() {
-                items.push((d2(c), items.len() as u32, Kind::Light(id)));
-            }
-            for (k, t) in self.placements.iter().enumerate() {
-                let (Some(t), Some(i)) = (t, objects.instances.get(k)) else {
-                    continue;
-                };
-                let h = &objects.models[i.model].header;
-                let c = volya_engine_formats::model::transform_point(t, h.sphere_centre);
-                items.push((
-                    d2(c),
-                    items.len() as u32,
-                    Kind::Object(k, *t, [c[0], c[1], c[2], h.sphere_radius]),
-                ));
-            }
-            if let Some(effects) = &self.effects {
-                for (i, p) in effects.indexed() {
-                    if let Some(s) = p.registered() {
-                        let [x, y, z] = s.centre;
+            // Spatial index query (object-visibility.md 2.3, 2.4): returns
+            // entries whose sphere is not outside `frustum`, except root-held
+            // entries outside ±1024 when the ±2048 root box is outside
+            // `frustum`. Off-query entries are neither sorted nor refreshed
+            // (section 4: an entry that moved but is not returned keeps its
+            // mark).
+            let root_in_view =
+                (eye[0].abs() <= 2048.0 && eye[1].abs() <= 2048.0 && eye[2].abs() <= 2048.0)
+                    || frustum
+                        .sphere_box(
+                            frustum.all(),
+                            [0.0; 3],
+                            3547.2412,
+                            [-2048.0; 3],
+                            [2048.0; 3],
+                        )
+                        .is_some();
+            let in_query = |c: Vec3, r: f32| -> bool {
+                if !root_in_view {
+                    let limit = 1024.0 - r;
+                    if !(c[0].abs() <= limit && c[1].abs() <= limit && c[2].abs() <= limit) {
+                        return false;
+                    }
+                }
+                frustum.meets(c, r)
+            };
+            tracing::trace_span!(target: "bench", "dynamic.gather_sort").in_scope(|| {
+                items.clear();
+                for (id, r) in self.lights.lights.iter() {
+                    if r.active && in_query(r.centre, r.radius) {
+                        items.push((d2(r.centre), items.len() as u32, Kind::Light(id)));
+                    }
+                }
+                for (k, t) in self.placements.iter().enumerate() {
+                    let (Some(t), Some(i)) = (t, objects.instances.get(k)) else {
+                        continue;
+                    };
+                    let h = &objects.models[i.model].header;
+                    let c = volya_engine_formats::model::transform_point(t, h.sphere_centre);
+                    if in_query(c, h.sphere_radius) {
                         items.push((
-                            d2(s.centre),
+                            d2(c),
                             items.len() as u32,
-                            Kind::Effect(i, [x, y, z, s.radius]),
+                            Kind::Object(k, [c[0], c[1], c[2], h.sphere_radius]),
                         ));
                     }
                 }
-            }
-            for g in self.lights.glows.iter() {
-                let [x, y, z] = g.position;
-                items.push((
-                    d2(g.position),
-                    items.len() as u32,
-                    Kind::Glow([x, y, z, g.radius]),
-                ));
-            }
-            // Equal distances in push order, as a stable sort keeps them,
-            // without the stable sort's buffer.
-            items.sort_unstable_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
-            // The query's results, and the position in `items` of the
-            // turn's.
-            let records = &self.lights.lights;
-            let in_view = |kind: &Kind| match *kind {
-                Kind::Light(id) => records
-                    .get(id)
-                    .is_some_and(|r| frustum.meets(r.centre, r.radius)),
-                Kind::Object(_, _, s) | Kind::Effect(_, s) | Kind::Glow(s) => {
-                    frustum.meets([s[0], s[1], s[2]], s[3])
+                if let Some(effects) = &self.effects {
+                    for (i, p) in effects.indexed() {
+                        if let Some(s) = p.registered()
+                            && in_query(s.centre, s.radius)
+                        {
+                            let [x, y, z] = s.centre;
+                            items.push((
+                                d2(s.centre),
+                                items.len() as u32,
+                                Kind::Effect(i, [x, y, z, s.radius]),
+                            ));
+                        }
+                    }
                 }
-            };
-            let results = items.iter().filter(|i| in_view(&i.2)).count();
-            let turn = (self.projected.estimates.turn(results)).and_then(|n| {
-                (items.iter().enumerate())
-                    .filter(|(_, i)| in_view(&i.2))
-                    .nth(n)
-                    .map(|(j, _)| j)
+                for g in self.lights.glows.iter() {
+                    if in_query(g.position, g.radius) {
+                        items.push((d2(g.position), items.len() as u32, Kind::Glow));
+                    }
+                }
+                // Equal distances in push order, as a stable sort keeps them,
+                // without the stable sort's buffer.
+                items.sort_unstable_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
             });
+            let turn = self.projected.estimates.turn(items.len());
             let e = &self.environment;
             let env = crate::projected_light::LightEnvironment {
                 ambient: e.ambient,
@@ -5292,130 +5320,167 @@ impl LevelScreen {
             };
             let (collision, random) = (&self.collision, &self.random);
             let settings = self.lights.settings;
-            for (j, (_, _, kind)) in items.drain(..).enumerate() {
-                match kind {
-                    Kind::Light(id) => {
-                        let shown = self.lights.lights.handle(id, &settings, |t| {
-                            visibility.reached(t.sector, t.centre, t.radius).is_some()
-                                && random
-                                    .with(|g| visibility.cached_visible(t.cache, t.min, t.max, g))
-                        });
-                        if shown {
-                            listed.push(id);
+            let placements = &self.placements;
+            tracing::trace_span!(target: "bench", "dynamic.items_loop").in_scope(|| {
+                for (j, (_, _, kind)) in items.drain(..).enumerate() {
+                    match kind {
+                        Kind::Light(id) => {
+                            let shown = self.lights.lights.handle(id, &settings, |t| {
+                                visibility.reached(t.sector, t.centre, t.radius).is_some()
+                                    && random.with(|g| {
+                                        visibility.cached_visible(t.cache, t.min, t.max, g)
+                                    })
+                            });
+                            if shown {
+                                listed.push(id);
+                            }
                         }
-                    }
-                    Kind::Object(k, t, sphere) => {
-                        let h = &objects.models[objects.instances[k].model].header;
-                        let (lo, hi) = object_box(&t, h.box_min, h.box_max);
-                        let mut item = visibility.objects[k];
-                        seen.objects[k] = random.with(|g| {
-                            visibility.item_seen(&mut item, sphere, lo, hi, collision, g)
-                        });
-                        visibility.objects[k] = item;
-                        let centre = [sphere[0], sphere[1], sphere[2]];
-                        if seen.objects[k] && turn == Some(j) {
-                            // L_dynamic_props = (0.5 s, 0.5 s, 0.5 s, 0.5 h).
-                            let props = (objects.draws.iter())
-                                .find(|d| d.instance == k)
-                                .map_or([0.0; 4], |d| d.dynamic_props);
-                            let inputs = crate::projected_light::UpdateInputs {
-                                frame: self.frames,
-                                dt,
-                                env: &env,
-                                lights: &self.lights.lights,
-                                collision,
+                        Kind::Object(k, sphere) => {
+                            let Some(t) = placements[k].as_ref() else {
+                                continue;
                             };
-                            self.projected.estimates.full_update(
-                                k,
-                                (centre, sphere[3]),
-                                (2.0 * props[3], 2.0 * props[0]),
-                                crate::projected_light::receives_shadows(
+                            let h = &objects.models[objects.instances[k].model].header;
+                            let mut item = visibility.objects[k];
+                            let shown_box = random.with(|g| {
+                                visibility.item_seen_box(
+                                    &mut item,
+                                    sphere,
+                                    || object_box(t, h.box_min, h.box_max),
+                                    collision,
+                                    g,
+                                )
+                            });
+                            visibility.objects[k] = item;
+                            let Some((lo, hi)) = shown_box else {
+                                continue;
+                            };
+                            seen.objects[k] = true;
+                            let centre = [sphere[0], sphere[1], sphere[2]];
+                            if turn == Some(j) {
+                                // L_dynamic_props = (0.5 s, 0.5 s, 0.5 s, 0.5 h).
+                                let props = (objects.draws.iter())
+                                    .find(|d| d.instance == k)
+                                    .map_or([0.0; 4], |d| d.dynamic_props);
+                                let inputs = crate::projected_light::UpdateInputs {
+                                    frame: self.frames,
+                                    dt,
+                                    env: &env,
+                                    lights: &self.lights.lights,
+                                    collision,
+                                };
+                                self.projected.estimates.full_update(
+                                    k,
+                                    (centre, sphere[3]),
+                                    (2.0 * props[3], 2.0 * props[0]),
+                                    crate::projected_light::receives_shadows(
+                                        &objects.instances[k].class_id,
+                                    ),
+                                    &inputs,
+                                );
+                            }
+                            // A receiver of the frame (object-projected-light.md
+                            // 3.1), in the order the objects are taken.
+                            if let Some(sector) = item.sector
+                                && receivers.len() < crate::projected_light::SLOTS
+                                && crate::projected_light::receives_shadows(
                                     &objects.instances[k].class_id,
-                                ),
-                                &inputs,
-                            );
+                                )
+                                && crate::projected_light::close_enough(eye, centre, sphere[3])
+                            {
+                                receivers.push((
+                                    crate::projected_light::Receiver {
+                                        instance: k,
+                                        centre,
+                                        radius: sphere[3],
+                                        min: lo,
+                                        max: hi,
+                                    },
+                                    sector,
+                                ));
+                            }
                         }
-                        // A receiver of the frame (object-projected-light.md
-                        // 3.1), in the order the objects are taken.
-                        if let (true, Some(sector)) = (seen.objects[k], item.sector)
-                            && receivers.len() < crate::projected_light::SLOTS
-                            && crate::projected_light::receives_shadows(
-                                &objects.instances[k].class_id,
-                            )
-                            && crate::projected_light::close_enough(eye, centre, sphere[3])
-                        {
-                            receivers.push((
-                                crate::projected_light::Receiver {
-                                    instance: k,
-                                    centre,
-                                    radius: sphere[3],
-                                    min: lo,
-                                    max: hi,
-                                },
-                                sector,
-                            ));
+                        Kind::Effect(i, sphere) => {
+                            let Some(effects) = &mut self.effects else {
+                                continue;
+                            };
+                            let Some(p) = effects.get(i) else { continue };
+                            // The object's box (occlusion-tests.md 6) of the
+                            // instance's box (P2 5.1), the object's transform
+                            // the identity (level-placed-effects.md 3). An
+                            // empty box (particle-lifecycle.md 8.1) gives NaN
+                            // and infinite values, tested as occlusion-tests.md
+                            // 6 "An empty box" says.
+                            if visibility.effects.len() <= i {
+                                visibility.effects.resize(i + 1, Item::default());
+                            }
+                            let mut item = visibility.effects[i];
+                            let shown = random
+                                .with(|g| {
+                                    visibility.item_seen_box(
+                                        &mut item,
+                                        sphere,
+                                        || {
+                                            let b = p.instance.bounds();
+                                            object_box(
+                                                &crate::core::particles::IDENTITY,
+                                                b.min,
+                                                b.max,
+                                            )
+                                        },
+                                        collision,
+                                        g,
+                                    )
+                                })
+                                .is_some();
+                            visibility.effects[i] = item;
+                            // Drawn: advanced, then queued with the frame.
+                            if shown {
+                                effects.draw_update(i);
+                                seen.effects.push(i);
+                            }
                         }
+                        Kind::Glow => {}
                     }
-                    Kind::Effect(i, sphere) => {
-                        let Some(effects) = &mut self.effects else {
-                            continue;
-                        };
-                        let Some(p) = effects.get(i) else { continue };
-                        // The object's box (occlusion-tests.md 6) of the
-                        // instance's box (P2 5.1), the object's transform
-                        // the identity (level-placed-effects.md 3). An
-                        // empty box (particle-lifecycle.md 8.1) gives NaN
-                        // and infinite values, tested as occlusion-tests.md
-                        // 6 "An empty box" says.
-                        let b = p.instance.bounds();
-                        let (lo, hi) = object_box(&crate::core::particles::IDENTITY, b.min, b.max);
-                        if visibility.effects.len() <= i {
-                            visibility.effects.resize(i + 1, Item::default());
-                        }
-                        let mut item = visibility.effects[i];
-                        let shown = random.with(|g| {
-                            visibility.item_seen(&mut item, sphere, lo, hi, collision, g)
-                        });
-                        visibility.effects[i] = item;
-                        // Drawn: advanced, then queued with the frame.
-                        if shown {
-                            effects.draw_update(i);
-                            seen.effects.push(i);
-                        }
-                    }
-                    Kind::Glow(_) => {}
                 }
-            }
+            });
             self.dynamic = items;
             // The slots and the cells drawn (object-projected-light.md 3.2,
             // 3.3, 4, 5).
-            taken.clear();
-            taken.extend(receivers.iter().map(|r| r.0));
-            (self.projected).frame(self.frames, self.global_ms, taken, &mut seen.receivers, new);
-            for &(k, slot) in new.iter() {
-                let (r, sector) = receivers[k];
-                let Some(d) = seen.receivers.iter().find(|d| d.slot == slot) else {
-                    continue;
-                };
-                let (c, h) = (d.centre, d.h);
-                let mut draws = Vec::new();
-                visibility.cell_draws(
-                    sector,
-                    [c[0] - h, c[1] - h - 7.0, c[2] - h],
-                    [c[0] + h, c[1], c[2] + h],
-                    &mut draws,
+            tracing::trace_span!(target: "bench", "dynamic.projected").in_scope(|| {
+                taken.clear();
+                taken.extend(receivers.iter().map(|r| r.0));
+                (self.projected).frame(
+                    self.frames,
+                    self.global_ms,
+                    taken,
+                    &mut seen.receivers,
+                    new,
                 );
-                // As of the receiver's last full update (4.2).
-                let a = self.projected.estimates.colour(r.instance);
-                self.projected.set_cell(crate::projected_light::CellDraw {
-                    version: 0,
-                    slot,
-                    centre: c,
-                    h,
-                    clear: crate::projected_light::clear_bytes(a),
-                    draws,
-                });
-            }
+                for &(k, slot) in new.iter() {
+                    let (r, sector) = receivers[k];
+                    let Some(d) = seen.receivers.iter().find(|d| d.slot == slot) else {
+                        continue;
+                    };
+                    let (c, h) = (d.centre, d.h);
+                    let mut draws = Vec::new();
+                    visibility.cell_draws(
+                        sector,
+                        [c[0] - h, c[1] - h - 7.0, c[2] - h],
+                        [c[0] + h, c[1], c[2] + h],
+                        &mut draws,
+                    );
+                    // As of the receiver's last full update (4.2).
+                    let a = self.projected.estimates.colour(r.instance);
+                    self.projected.set_cell(crate::projected_light::CellDraw {
+                        version: 0,
+                        slot,
+                        centre: c,
+                        h,
+                        clear: crate::projected_light::clear_bytes(a),
+                        draws,
+                    });
+                }
+            });
         }
         seen.cells.extend(self.projected.cells().cloned());
         self.listed_lights = listed;

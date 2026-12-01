@@ -139,6 +139,8 @@ struct ShellCallbacks {
     binds: Arc<[Mat4]>,
     parents: Arc<[Option<usize>]>,
     inverse_binds: Vec<Mat4>,
+    cached_matrices: Vec<BoneMatrix>,
+    dirty: bool,
 }
 
 /// The playbacks of the level's object instances.
@@ -151,6 +153,7 @@ pub struct LevelMotions {
     /// By instance: its shell's bone callbacks, and whether their poses
     /// changed since the matrices were last computed.
     shell_callbacks: HashMap<usize, ShellCallbacks>,
+    shell_order: Vec<usize>,
     shells_changed: bool,
     /// The level's controlled object's position (head-bone-turning.md
     /// 3.1), set before each update.
@@ -224,8 +227,13 @@ impl LevelMotions {
                 inverse_binds: binds.iter().map(inverse_rigid).collect(),
                 binds,
                 parents,
+                cached_matrices: Vec::new(),
+                dirty: true,
             },
         );
+        if let Err(pos) = self.shell_order.binary_search(&instance) {
+            self.shell_order.insert(pos, instance);
+        }
         self.shells_changed = true;
     }
 
@@ -237,6 +245,7 @@ impl LevelMotions {
         {
             c.poses.clear();
             c.poses.extend_from_slice(poses);
+            c.dirty = true;
             self.shells_changed = true;
         }
     }
@@ -259,15 +268,22 @@ impl LevelMotions {
             return;
         }
         self.shells_changed = false;
-        let mut poses = BonePoses {
-            matrices: Vec::new(),
-            first: vec![None; self.animated.len()],
-        };
+        let len = self.animated.len();
+        if Arc::get_mut(&mut self.poses).is_none() {
+            self.poses = Arc::new(BonePoses {
+                matrices: Vec::with_capacity(self.poses.matrices.len()),
+                first: vec![None; len],
+            });
+        }
+        let poses = Arc::get_mut(&mut self.poses).expect("unique BonePoses");
+        poses.matrices.clear();
+        poses.first.clear();
+        poses.first.resize(len, None);
         self.notified.clear();
         for (i, a) in self.animated.iter_mut().enumerate() {
             let Some(a) = a else { continue };
             a.update_tracks(clock);
-            (self.notified).extend(a.take_notifications().into_iter().map(|n| (i, n)));
+            (self.notified).extend(a.drain_notifications().map(|n| (i, n)));
             // head-bone-turning.md 4, 5: the head bone turned by A each
             // time its matrix is computed, under script control too. The
             // level's player is its controlled object from its spawn on
@@ -298,19 +314,27 @@ impl LevelMotions {
         }
         // physics-shells.md 8.1: the shells' bones of models playing no
         // motion, the others computed from their bind poses (believed, 7).
-        let mut shells: Vec<_> = (self.shell_callbacks.iter())
-            .filter(|(i, _)| self.animated.get(**i).is_some_and(Option::is_none))
-            .collect();
-        shells.sort_by_key(|(i, _)| **i);
-        for (&i, c) in shells {
-            let follow = |bone| c.poses.iter().find(|(b, _)| *b == bone).map(|&(_, p)| p);
-            rigid_pose(&c.binds, &c.parents, follow, &mut self.pose);
+        for &i in &self.shell_order {
+            if !self.animated.get(i).is_some_and(Option::is_none) {
+                continue;
+            }
+            let Some(c) = self.shell_callbacks.get_mut(&i) else {
+                continue;
+            };
+            if c.dirty {
+                let poses_ref = &c.poses;
+                let follow = |bone| poses_ref.iter().find(|(b, _)| *b == bone).map(|&(_, p)| p);
+                rigid_pose(&c.binds, &c.parents, follow, &mut self.pose);
+                c.cached_matrices.clear();
+                c.cached_matrices.extend(
+                    (c.inverse_binds.iter().zip(&self.pose))
+                        .map(|(b, t)| bone_matrix(&multiply(b, t))),
+                );
+                c.dirty = false;
+            }
             poses.first[i] = Some(poses.matrices.len() as u32);
-            (poses.matrices).extend(
-                (c.inverse_binds.iter().zip(&self.pose)).map(|(b, t)| bone_matrix(&multiply(b, t))),
-            );
+            poses.matrices.extend_from_slice(&c.cached_matrices);
         }
-        self.poses = Arc::new(poses);
     }
 
     /// Instance `instance`'s playbacks to start cycles on, if it has played
@@ -322,8 +346,8 @@ impl LevelMotions {
     /// The notifications of the latest frame's tracks updates, by
     /// instance, in their order (5.2); those not taken are dropped at the
     /// next frame.
-    pub fn take_notifications(&mut self) -> Vec<(usize, Notified)> {
-        std::mem::take(&mut self.notified)
+    pub fn take_notifications(&mut self) -> &[(usize, Notified)] {
+        &self.notified
     }
 
     /// Instance `instance`'s bones' model-space matrices of the latest

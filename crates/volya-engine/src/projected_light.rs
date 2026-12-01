@@ -120,7 +120,8 @@ impl ProjectedLight {
     ) {
         drawn.clear();
         new.clear();
-        let mut queue = Vec::new();
+        let mut queue = [0usize; SLOTS];
+        let mut qlen = 0usize;
         for (k, r) in receivers.iter().enumerate() {
             if self.slot_of.len() <= r.instance {
                 self.slot_of.resize(r.instance + 1, None);
@@ -142,7 +143,12 @@ impl ProjectedLight {
                         h: slot.h,
                     });
                 }
-                None => queue.push(k),
+                None => {
+                    if qlen < SLOTS {
+                        queue[qlen] = k;
+                        qlen += 1;
+                    }
+                }
             }
         }
         for s in 0..SLOTS {
@@ -150,7 +156,11 @@ impl ProjectedLight {
                 continue;
             }
             // The last queued first.
-            let Some(k) = queue.pop() else { break };
+            if qlen == 0 {
+                break;
+            }
+            qlen -= 1;
+            let k = queue[qlen];
             let r = &receivers[k];
             let grow = |i: usize| 0.1 * (r.max[i] - r.min[i]);
             let n = (self.random.next_k() << 15) | self.random.next_k();

@@ -10,8 +10,6 @@
 //! Every contact's normal points from the shape towards the surface: the
 //! level is its first geometry (3.1).
 
-use std::collections::HashSet;
-
 use crate::collision::CollisionWorld;
 use crate::collision::geometry::{self, Vec3, add, cross, dot, length, scale, sub};
 use crate::physics::shell::Shape;
@@ -49,6 +47,11 @@ pub struct LevelState {
     triangles: Vec<u32>,
     /// The first and second record.
     pub records: Vec<Record>,
+    /// Scratch lists kept empty outside [`collide`] so `PartialEq` sees only
+    /// persistent state while avoiding per-step heap allocations.
+    candidates: Vec<(f32, u32, Vec3)>,
+    marked_edges: Vec<(u32, u32)>,
+    marked_vertices: Vec<u32>,
 }
 
 impl LevelState {
@@ -117,8 +120,14 @@ pub fn collide(
         geometry::front_normal(&t).is_some_and(|f| dot(sub(centre, t[0]), f) < 0.0)
     });
     let start = out.len();
-    let mut candidates: Vec<(f32, u32, Vec3)> = Vec::new();
-    let mut marks = Marks::default();
+    let mut candidates = std::mem::take(&mut state.candidates);
+    candidates.clear();
+    let mut marks = Marks {
+        edges: std::mem::take(&mut state.marked_edges),
+        vertices: std::mem::take(&mut state.marked_vertices),
+    };
+    marks.edges.clear();
+    marks.vertices.clear();
     for &t in &state.triangles {
         let c = world.corners(t);
         // The overlap test with the query box (believed a box–triangle
@@ -138,11 +147,7 @@ pub fn collide(
             if inside || crossing || out.len() - start + ORDINARY_ROOM > room {
                 continue;
             }
-            let found = ordinary(shape, &c, f, d, world.triangle(t), &mut marks);
-            out.extend(found.into_iter().map(|contact| LevelContact {
-                contact,
-                triangle: t,
-            }));
+            ordinary(shape, &c, f, d, world.triangle(t), t, &mut marks, out);
             continue;
         }
         if let Some(p) = state.previous
@@ -172,22 +177,28 @@ pub fn collide(
             state.records.push(Record { triangle: t });
         }
     }
-    for r in state.records.clone() {
-        let c = world.corners(r.triangle);
+    for rec in &state.records {
+        let tri = rec.triangle;
+        let c = world.corners(tri);
         let Some(f) = geometry::front_normal(&c) else {
             continue;
         };
         let d = dot(sub(centre, c[0]), f);
-        for contact in push_out(shape, f, d) {
-            if out.len() - start >= room {
-                break;
-            }
-            out.push(LevelContact {
-                contact,
-                triangle: r.triangle,
-            });
-        }
+        push_out(
+            shape,
+            f,
+            d,
+            tri,
+            room.saturating_sub(out.len() - start),
+            out,
+        );
     }
+    candidates.clear();
+    marks.edges.clear();
+    marks.vertices.clear();
+    state.candidates = candidates;
+    state.marked_edges = marks.edges;
+    state.marked_vertices = marks.vertices;
     state.previous = Some(centre);
 }
 
@@ -214,34 +225,49 @@ fn overlaps(shape: &Shape, t: &[Vec3; 3]) -> bool {
 /// 3.3: the push-out contacts of a record with front normal `f`, the
 /// centre at `d` from its plane: normal −f, depth s(f) − d when not
 /// negative.
-fn push_out(shape: &Shape, f: Vec3, d: f32) -> Vec<RawContact> {
+fn push_out(
+    shape: &Shape,
+    f: Vec3,
+    d: f32,
+    triangle: u32,
+    limit: usize,
+    out: &mut Vec<LevelContact>,
+) {
+    if limit == 0 {
+        return;
+    }
     let depth = support(shape, f) - d;
     if depth < 0.0 {
-        return Vec::new();
+        return;
     }
     let normal = scale(f, -1.0);
-    let at = |position| RawContact {
-        position,
-        normal,
-        depth,
+    let mut emit = |position| {
+        out.push(LevelContact {
+            contact: RawContact {
+                position,
+                normal,
+                depth,
+            },
+            triangle,
+        });
     };
     match *shape {
-        Shape::Sphere { centre, radius } => vec![at(sub(centre, scale(f, radius)))],
+        Shape::Sphere { centre, radius } => emit(sub(centre, scale(f, radius))),
         Shape::Box {
             axes,
             centre,
             half_size,
         } => {
-            let mut vertices: Vec<Vec3> = (0..8)
-                .map(|i| {
-                    (0..3).fold(centre, |p, k| {
-                        let s = if i >> k & 1 == 0 { -1.0 } else { 1.0 };
-                        add(p, scale(axes[k], s * half_size[k]))
-                    })
+            let mut vertices: [Vec3; 8] = std::array::from_fn(|i| {
+                (0..3).fold(centre, |p, k| {
+                    let s = if i >> k & 1 == 0 { -1.0 } else { 1.0 };
+                    add(p, scale(axes[k], s * half_size[k]))
                 })
-                .collect();
+            });
             vertices.sort_by(|a, b| dot(*b, normal).total_cmp(&dot(*a, normal)));
-            vertices.into_iter().take(3).map(at).collect()
+            for &v in vertices.iter().take(3.min(limit)) {
+                emit(v);
+            }
         }
         // Up to 3 on its rim: the point furthest along the normal (4.3's
         // rim point, our reading) and, when `|c| ≤ 0.70710677`, the two
@@ -249,42 +275,51 @@ fn push_out(shape: &Shape, f: Vec3, d: f32) -> Vec<RawContact> {
         Shape::Cylinder { .. } => {
             let c = super::cylinder_of(shape).expect("a cylinder");
             let (k, cap, h0, h2) = c.rim(normal);
-            let mut out = vec![at(k)];
+            emit(k);
             if cylinder::dot(c.a, normal).abs() <= RIM_LIMIT {
-                out.extend(c.turned(cap, h0, h2).map(|(p, _, _)| at(p)));
+                for (p, _, _) in c
+                    .turned(cap, h0, h2)
+                    .into_iter()
+                    .take(limit.saturating_sub(1))
+                {
+                    emit(p);
+                }
             }
-            out
         }
     }
 }
 
 /// The edges and vertices a sphere's contacts have used (3.4).
-#[derive(Default)]
 struct Marks {
-    edges: HashSet<(u32, u32)>,
-    vertices: HashSet<u32>,
+    edges: Vec<(u32, u32)>,
+    vertices: Vec<u32>,
 }
 
 /// 3.4: a shape's ordinary contacts with a triangle `t` (vertex indices
 /// `v`) with front normal `f`, its centre at `d ≥ 0` in front.
+#[allow(clippy::too_many_arguments)]
 fn ordinary(
     shape: &Shape,
     t: &[Vec3; 3],
     f: Vec3,
     d: f32,
     v: [u32; 3],
+    triangle: u32,
     marks: &mut Marks,
-) -> Vec<RawContact> {
+    out: &mut Vec<LevelContact>,
+) {
     match *shape {
-        Shape::Sphere { centre, radius } => sphere(centre, radius, t, f, d, v, marks)
-            .into_iter()
-            .collect(),
+        Shape::Sphere { centre, radius } => {
+            if let Some(contact) = sphere(centre, radius, t, f, d, v, marks) {
+                out.push(LevelContact { contact, triangle });
+            }
+        }
         Shape::Box {
             axes,
             centre,
             half_size,
-        } => cuboid(centre, axes, half_size, t, f, d),
-        Shape::Cylinder { .. } => cylinder_on(shape, t, f, d),
+        } => cuboid(centre, axes, half_size, t, f, d, triangle, out),
+        Shape::Cylinder { .. } => cylinder_on(shape, t, f, d, triangle, out),
     }
 }
 
@@ -293,30 +328,41 @@ fn ordinary(
 /// the plane and, when the axis lies within 45° of the normal, the two
 /// turned ±120° from it, each where it lies behind the plane over the
 /// triangle, at its own depth, the normal into the mesh.
-fn cylinder_on(shape: &Shape, t: &[Vec3; 3], f: Vec3, d: f32) -> Vec<RawContact> {
+fn cylinder_on(
+    shape: &Shape,
+    t: &[Vec3; 3],
+    f: Vec3,
+    d: f32,
+    triangle: u32,
+    out: &mut Vec<LevelContact>,
+) {
     if support(shape, f) - d < 0.0 {
-        return Vec::new();
+        return;
     }
     let c = super::cylinder_of(shape).expect("a cylinder");
     let normal = scale(f, -1.0);
     let (k, cap, h0, h2) = c.rim(normal);
-    let mut points = vec![k];
+    let mut test_point = |p: Vec3| {
+        let depth = dot(sub(t[0], p), f);
+        let on = sub(p, scale(f, -depth));
+        if depth >= 0.0 && inside_triangle(on, t, f) {
+            out.push(LevelContact {
+                contact: RawContact {
+                    position: p,
+                    normal,
+                    depth,
+                },
+                triangle,
+            });
+        }
+    };
+    test_point(k);
     let along = cylinder::dot(c.a, normal);
     if (1.0 - along * along).max(0.0).sqrt() < RIM_LIMIT {
-        points.extend(c.turned(cap, h0, h2).map(|(p, _, _)| p));
+        for (p, _, _) in c.turned(cap, h0, h2) {
+            test_point(p);
+        }
     }
-    points
-        .into_iter()
-        .filter_map(|p| {
-            let depth = dot(sub(t[0], p), f);
-            let on = sub(p, scale(f, -depth));
-            (depth >= 0.0 && inside_triangle(on, t, f)).then_some(RawContact {
-                position: p,
-                normal,
-                depth,
-            })
-        })
-        .collect()
 }
 
 fn sphere(
@@ -362,7 +408,9 @@ fn sphere(
         let q = closest_on_segment(centre, t[a], t[b]);
         let (u, depth) = towards(q);
         if depth >= 0.0 {
-            marks.edges.insert((v[a], v[b]));
+            if !marks.edges.contains(&(v[a], v[b])) {
+                marks.edges.push((v[a], v[b]));
+            }
             return Some(contact(u, depth));
         }
     }
@@ -372,7 +420,9 @@ fn sphere(
     for k in 0..3 {
         let (u, depth) = towards(t[k]);
         if depth >= 0.0 {
-            marks.vertices.insert(v[k]);
+            if !marks.vertices.contains(&v[k]) {
+                marks.vertices.push(v[k]);
+            }
             return Some(contact(u, depth));
         }
     }
@@ -395,6 +445,7 @@ fn closest_on_segment(p: Vec3, a: Vec3, b: Vec3) -> Vec3 {
 }
 
 /// 3.4: a box's separating-axis test against a triangle and its contacts.
+#[allow(clippy::too_many_arguments)]
 fn cuboid(
     centre: Vec3,
     axes: [Vec3; 3],
@@ -402,14 +453,16 @@ fn cuboid(
     t: &[Vec3; 3],
     f: Vec3,
     d: f32,
-) -> Vec<RawContact> {
+    triangle: u32,
+    out: &mut Vec<LevelContact>,
+) {
     // Code 0: the front normal.
     let mut best = (h[0] * dot(axes[0], f).abs()
         + h[1] * dot(axes[1], f).abs()
         + h[2] * dot(axes[2], f).abs())
         - d;
     if best < 0.0 {
-        return Vec::new();
+        return;
     }
     let mut normal = scale(f, -1.0);
     let mut code = 0;
@@ -427,7 +480,7 @@ fn cuboid(
             .unwrap_or(0);
         let depth = h[k] - p[j].abs();
         if depth < 0.0 {
-            return Vec::new();
+            return;
         }
         if depth < best {
             best = depth;
@@ -447,7 +500,7 @@ fn cuboid(
             let radius: f32 = (0..3).map(|i| h[i] * dot(axes[i], a).abs()).sum();
             let (lo, hi) = (p[0].min(p[1]).min(p[2]), p[0].max(p[1]).max(p[2]));
             if lo > radius || hi < -radius {
-                return Vec::new();
+                return;
             }
             // The deeper side's overlap, the axis pointing from the box
             // towards the triangle.
@@ -467,15 +520,21 @@ fn cuboid(
         }
     }
     if dot(normal, f) > 0.0 {
-        return Vec::new();
+        return;
     }
-    let contact = |position| RawContact {
-        position,
-        normal,
-        depth: best,
+    let contact = |position| LevelContact {
+        contact: RawContact {
+            position,
+            normal,
+            depth: best,
+        },
+        triangle,
     };
     if code > 0 {
-        return point.map(contact).into_iter().collect();
+        if let Some(p) = point {
+            out.push(contact(p));
+        }
+        return;
     }
     // Code 0: the vertex deepest along the normal and those along its
     // edges, each behind the plane (their own depths are open, TODO(#957):
@@ -488,18 +547,16 @@ fn cuboid(
         }
     });
     let vertex = |s: [f32; 3]| (0..3).fold(centre, |p, k| add(p, scale(axes[k], s[k] * h[k])));
-    let mut out = Vec::new();
-    let mut signs = vec![deepest];
-    for k in 0..3 {
-        let mut s = deepest;
-        s[k] = -s[k];
-        signs.push(s);
-    }
+    let signs = [
+        deepest,
+        [-deepest[0], deepest[1], deepest[2]],
+        [deepest[0], -deepest[1], deepest[2]],
+        [deepest[0], deepest[1], -deepest[2]],
+    ];
     for s in signs {
         let p = vertex(s);
         if dot(sub(p, t[0]), f) <= 0.0 {
             out.push(contact(p));
         }
     }
-    out
 }

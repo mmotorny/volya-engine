@@ -233,6 +233,10 @@ pub struct LevelPhysics {
     pending: u32,
     next: u32,
     frame_ms: u64,
+    /// Scratch buffer for element frames during `update_shell`, and indices
+    /// of shells whose drawn pose updated since the last `take_changed_drawn`.
+    scratch_frames: Vec<Option<Mat4>>,
+    changed_shells: Vec<usize>,
 }
 
 impl LevelPhysics {
@@ -254,6 +258,8 @@ impl LevelPhysics {
             pending: 0,
             next: 0,
             frame_ms: 0,
+            scratch_frames: Vec::new(),
+            changed_shells: Vec::new(),
         }
     }
 
@@ -530,7 +536,14 @@ impl LevelPhysics {
     /// callback from their elements (8.1).
     pub fn frame_update(&mut self) {
         for k in 0..self.shells.len() {
-            self.update_shell(k, true);
+            let id = self.shells[k].id;
+            let dirty = match self.world.get(id) {
+                Some(LevelBody::Shell(body)) => body.dirty_draw(),
+                _ => false,
+            };
+            if dirty || self.world.is_active(id) {
+                self.update_shell(k, true);
+            }
         }
     }
 
@@ -540,14 +553,23 @@ impl LevelPhysics {
     fn update_shell(&mut self, k: usize, transform: bool) {
         let params = *self.world.params();
         let fraction = self.world.accumulator() / params.step;
+        let mut frames = std::mem::take(&mut self.scratch_frames);
+        frames.clear();
         let s = &mut self.shells[k];
         let (Some(LevelBody::Shell(body)), solver) = self.world.with_solver(s.id) else {
+            self.scratch_frames = frames;
             return;
         };
-        let frames: Vec<Option<Mat4>> = (0..body.elements())
-            .map(|e| body.drawn_frame(solver, e, fraction))
-            .collect();
+        let n = body.elements();
+        frames.reserve(n);
+        for e in 0..n {
+            frames.push(body.drawn_frame(solver, e, fraction));
+        }
+        if transform {
+            body.settle_dirty_draw();
+        }
         let Some(Some(root)) = frames.first() else {
+            self.scratch_frames = frames;
             return;
         };
         if transform {
@@ -559,6 +581,26 @@ impl LevelPhysics {
                 s.poses.push((*bone, bone_pose(frame, &s.transform)));
             }
         }
+        if !self.changed_shells.contains(&k) {
+            self.changed_shells.push(k);
+        }
+        self.scratch_frames = frames;
+    }
+
+    /// Visits and clears the shells whose drawn transform or bone poses
+    /// updated since the previous call.
+    pub fn drain_changed_drawn(&mut self, mut visit: impl FnMut(DrawnShell<'_>)) {
+        let mut changed = std::mem::take(&mut self.changed_shells);
+        for &k in &changed {
+            let s = &self.shells[k];
+            visit(DrawnShell {
+                object: s.object,
+                transform: s.transform,
+                poses: &s.poses,
+            });
+        }
+        changed.clear();
+        self.changed_shells = changed;
     }
 
     /// What is drawn of each shell (`shells` 8), as last updated.
@@ -670,6 +712,46 @@ impl LevelPhysics {
     pub fn each_box(&self, mut visit: impl FnMut(u16, BodyBox)) {
         for s in &self.shells {
             self.shell_boxes(s, |b| visit(s.object, b));
+        }
+    }
+
+    /// Tests the crosshair ray (`origin`, `dir`) against the boxes of online
+    /// shells (`online(id)`), skipping shells whose world bounds do not meet
+    /// the ray within `best.distance`, and updating `best` on any closer hit.
+    pub fn pick_ray(
+        &self,
+        origin: Vec3,
+        dir: Vec3,
+        mut online: impl FnMut(u16) -> bool,
+        best: &mut crate::crosshair::Pick,
+    ) {
+        let inv_dir = dir.map(|d| 1.0 / d);
+        for s in &self.shells {
+            if s.boxes.is_empty() || !online(s.object) {
+                continue;
+            }
+            let Some(LevelBody::Shell(body)) = self.world.get(s.id) else {
+                continue;
+            };
+            if let Some(bounds) = body.world_bounds()
+                && !crate::crosshair::ray_aabb(origin, dir, inv_dir, bounds, best.distance, 1e-4)
+            {
+                continue;
+            }
+            let mut min_d: Option<f32> = None;
+            self.shell_boxes(s, |b| {
+                if let Some(d) = b.ray(origin, dir)
+                    && min_d.is_none_or(|m| d < m)
+                {
+                    min_d = Some(d);
+                }
+            });
+            if let Some(d) = min_d.filter(|&d| d < best.distance) {
+                *best = crate::crosshair::Pick {
+                    object: Some(s.object),
+                    distance: d,
+                };
+            }
         }
     }
 

@@ -70,9 +70,18 @@ impl Node {
 }
 
 /// The box of the corners `c`.
+#[inline]
 pub fn triangle_box(c: &[Vec3; 3]) -> (Vec3, Vec3) {
-    let lo = std::array::from_fn(|k| c[0][k].min(c[1][k]).min(c[2][k]));
-    let hi = std::array::from_fn(|k| c[0][k].max(c[1][k]).max(c[2][k]));
+    let lo = [
+        c[0][0].min(c[1][0]).min(c[2][0]),
+        c[0][1].min(c[1][1]).min(c[2][1]),
+        c[0][2].min(c[1][2]).min(c[2][2]),
+    ];
+    let hi = [
+        c[0][0].max(c[1][0]).max(c[2][0]),
+        c[0][1].max(c[1][1]).max(c[2][1]),
+        c[0][2].max(c[1][2]).max(c[2][2]),
+    ];
     (lo, hi)
 }
 
@@ -114,20 +123,22 @@ impl Segment {
 
     /// Whether the segment meets the box `lo`…`hi` widened by `margin` on
     /// every side (false for NaN).
+    #[inline]
     pub fn meets(&self, lo: Vec3, hi: Vec3, margin: f32) -> bool {
-        self.line_meets(lo, hi, margin, 0.0, self.length)
+        self.entry(lo, hi, margin).is_some()
     }
 
-    /// Whether the line through the segment meets the box `lo`…`hi`
-    /// widened by `margin` between the parameters `t0` and `t1`.
-    fn line_meets(&self, lo: Vec3, hi: Vec3, margin: f32, t0: f32, t1: f32) -> bool {
-        let (mut t0, mut t1) = (t0, t1);
+    /// Entry parameter `t0` (`0.0 <= t0 <= self.length`) if the segment meets
+    /// the box `lo`…`hi` widened by `margin` on every side (`None` for NaN).
+    #[inline]
+    pub fn entry(&self, lo: Vec3, hi: Vec3, margin: f32) -> Option<f32> {
+        let (mut t0, mut t1) = (0.0f32, self.length);
         for k in 0..3 {
             let (a, b) = (lo[k] - margin, hi[k] + margin);
             let o = self.origin[k];
             if self.dir[k] == 0.0 {
                 if !(o >= a && o <= b) {
-                    return false;
+                    return None;
                 }
             } else {
                 let (ta, tb) = ((a - o) * self.inv[k], (b - o) * self.inv[k]);
@@ -135,7 +146,7 @@ impl Segment {
                 t1 = t1.min(ta.max(tb));
             }
         }
-        t0 <= t1
+        (t0 <= t1).then_some(t0)
     }
 }
 
@@ -205,10 +216,19 @@ impl Bvh {
         )
     }
 
+    #[inline]
     fn bounds(&self, n: &Node) -> (Vec3, Vec3) {
         (
-            std::array::from_fn(|k| self.origin[k] + f32::from(n.lo[k]) * self.unit[k]),
-            std::array::from_fn(|k| self.origin[k] + f32::from(n.hi[k]) * self.unit[k]),
+            [
+                self.origin[0] + f32::from(n.lo[0]) * self.unit[0],
+                self.origin[1] + f32::from(n.lo[1]) * self.unit[1],
+                self.origin[2] + f32::from(n.lo[2]) * self.unit[2],
+            ],
+            [
+                self.origin[0] + f32::from(n.hi[0]) * self.unit[0],
+                self.origin[1] + f32::from(n.hi[1]) * self.unit[1],
+                self.origin[2] + f32::from(n.hi[2]) * self.unit[2],
+            ],
         )
     }
 
@@ -247,10 +267,73 @@ impl Bvh {
         self.visit(|lo, hi| segment.meets(lo, hi, margin), leaf);
     }
 
+    /// Visits leaves met by `segment` (widened by `margin`) in near-child-first
+    /// order, stopping immediately once `hit_leaf(start, count)` returns `true`.
+    pub fn any_along(
+        &self,
+        segment: &Segment,
+        margin: f32,
+        mut hit_leaf: impl FnMut(u32, u32) -> bool,
+    ) -> bool {
+        let Some(root) = self.nodes.first() else {
+            return false;
+        };
+        let (lo, hi) = self.bounds(root);
+        if segment.entry(lo, hi, margin).is_none() {
+            return false;
+        }
+        let mut stack = [0u32; STACK];
+        let mut depth = 1usize;
+        while depth > 0 {
+            depth -= 1;
+            let mut i = stack[depth] as usize;
+            loop {
+                let n = &self.nodes[i];
+                if let Some((start, count)) = n.run() {
+                    if hit_leaf(start, count) {
+                        return true;
+                    }
+                    break;
+                }
+                let left = i + 1;
+                let right = n.link as usize;
+                let (lo_l, hi_l) = self.bounds(&self.nodes[left]);
+                let (lo_r, hi_r) = self.bounds(&self.nodes[right]);
+                match (
+                    segment.entry(lo_l, hi_l, margin),
+                    segment.entry(lo_r, hi_r, margin),
+                ) {
+                    (Some(tl), Some(tr)) => {
+                        if tl <= tr {
+                            stack[depth] = right as u32;
+                            depth += 1;
+                            i = left;
+                        } else {
+                            stack[depth] = left as u32;
+                            depth += 1;
+                            i = right;
+                        }
+                    }
+                    (Some(_), None) => i = left,
+                    (None, Some(_)) => i = right,
+                    (None, None) => break,
+                }
+            }
+        }
+        false
+    }
+
     /// The runs of the leaves whose boxes overlap the box `min`…`max`.
     pub fn overlapping(&self, min: Vec3, max: Vec3, leaf: impl FnMut(u32, u32)) {
         self.visit(
-            |lo, hi| (0..3).all(|k| lo[k] <= max[k] && hi[k] >= min[k]),
+            |lo, hi| {
+                lo[0] <= max[0]
+                    && hi[0] >= min[0]
+                    && lo[1] <= max[1]
+                    && hi[1] >= min[1]
+                    && lo[2] <= max[2]
+                    && hi[2] >= min[2]
+            },
             leaf,
         );
     }
