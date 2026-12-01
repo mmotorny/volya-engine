@@ -1033,6 +1033,9 @@ mod runtime {
         /// The audio worker's own (its heap, mixing time, underruns).
         #[serde(flatten)]
         audio: audio::HostStats,
+        /// The output's ring of frames, read now.
+        #[serde(flatten)]
+        output: audio::OutputStats,
         /// The file cache (docs/architecture/memory.md, File-backed data).
         file_cache: FileCacheStats,
     }
@@ -1062,6 +1065,7 @@ mod runtime {
                 sound_update_ms: average(&s.sound),
                 sound_update_max_ms: s.sound.iter().copied().fold(0.0, f64::max),
                 audio: audio::host_stats(),
+                output: audio::output_stats(),
                 file_cache: FileCacheStats {
                     bytes: file_cache::bytes(),
                     files: file_cache::held(),

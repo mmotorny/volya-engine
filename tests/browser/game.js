@@ -619,7 +619,10 @@ export async function quitToTitle() {
 /**
  * Where the AudioContext runs: over 1.5 s the audio worker mixes about as
  * much as plays, and the AudioWorklet plays nothing as silence for want of
- * it (#452: an iPhone's title menu went silent for 15 s after a quit).
+ * it (#452: an iPhone's title menu went silent for 15 s after a quit). The
+ * counts are the output ring's, read as they are: the audio worker reports
+ * its own once a second of output, so over 1.5 s they moved by whole
+ * seconds or by less, as other news came (measured, #1380).
  */
 export async function audioFlows(where) {
   if (volya.audioState() !== "running") return;
@@ -628,8 +631,10 @@ export async function audioFlows(where) {
   await sleep(1500);
   const after = await volya.call("level_stats");
   const seconds = (performance.now() - started) / 1000;
-  const mixed = (after.audio_mixed_frames - before.audio_mixed_frames) / 48000;
-  const silent = after.audio_underrun_frames - before.audio_underrun_frames;
+  // The ring's counts wrap at 2^32.
+  const since = (k) => (after[k] - before[k]) >>> 0;
+  const mixed = since("audio_written_frames") / after.audio_rate;
+  const silent = since("audio_silent_frames");
   assert(mixed > seconds * 0.5, `audio ${where}: ${mixed.toFixed(2)} s mixed in ${seconds.toFixed(2)} s`);
   assertEqual(silent, 0, `audio ${where}: frames played as silence`);
 }

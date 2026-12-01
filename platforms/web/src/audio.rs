@@ -18,7 +18,7 @@ use volya_engine::core::audio::{self as mix, Category, MixerControl, Playback, V
 use volya_engine::core::vfs::Vfs;
 use wasm_bindgen::prelude::*;
 
-use crate::audio_ring::{CMD_BYTES, Ring};
+use crate::audio_ring::{CMD_BYTES, OUT_WRITE, Ring, UNDERRUN};
 
 thread_local! {
     static OUTPUT: RefCell<Option<WebMixer>> = const { RefCell::new(None) };
@@ -162,6 +162,31 @@ pub struct HostStats {
 
 pub fn host_stats() -> HostStats {
     HOST_STATS.with(|s| *s.borrow())
+}
+
+/// The output's ring of frames as it is now, read from its shared memory
+/// (the audio worker's reports lag up to a second of output behind). Its
+/// counts are of the current output, wrapping at 2^32.
+#[derive(Clone, Copy, Default, serde::Serialize)]
+pub struct OutputStats {
+    /// The output's sample rate, Hz; 0 without an output.
+    pub audio_rate: u32,
+    /// Frames the audio worker has mixed into the ring.
+    pub audio_written_frames: u32,
+    /// Frames the AudioWorklet played as silence for want of mixed ones.
+    pub audio_silent_frames: u32,
+}
+
+pub fn output_stats() -> OutputStats {
+    RING.with(|r| {
+        r.borrow()
+            .as_ref()
+            .map_or_else(OutputStats::default, |(ring, rate, _)| OutputStats {
+                audio_rate: *rate,
+                audio_written_frames: ring.load(OUT_WRITE),
+                audio_silent_frames: ring.load(UNDERRUN),
+            })
+    })
 }
 
 /// Runs `f` on the sound system (made on first use).
