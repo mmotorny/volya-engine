@@ -50,4 +50,5 @@ Dependencies point one way: `volya-engine-web` → `volya-engine` (and `formats`
 - [diagnostics.md](diagnostics.md): the diagnostic log.
 - [memory.md](memory.md): memory by lifetime and owner, the one-heap design, GPU ownership and release, the migration.
 - [build.md](build.md): Bazel: sharing across worktrees, Rust and crates, build scripts, the web app, checks, tests and their tags, commands, Cargo and editors, measurements.
+- [vr.md](vr.md): WebXR (`immersive-vr`) over the page-thread engine: targets, session lifecycle, stereo rendering, 6DoF camera and locomotion, world-space UI and audio.
 - Testing: [docs/testing.md](../testing.md).
