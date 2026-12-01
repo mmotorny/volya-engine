@@ -14,6 +14,7 @@
 - Never add URL query parameters (`?…`) without the user's explicit approval.
 - Follow docs/architecture/; update the document a decision belongs to when it changes.
 - Verify how browsers and platforms behave (storage, caching, APIs) before relying on it, and say whether it's measured, documented, or believed. Before inventing a mechanism or a design, check how it's commonly done.
+- For our own binary serialization formats (never the original game's saves, logs or other formats, which stay faithful to the original), prefer Protobuf over hand-rolled formats unless Protobuf's runtime performance is measured to be inadequate.
 - Bazel builds and tests everything (docs/architecture/build.md): tasks are Bazel targets, operational commands `bazel run //tools/<tool>`. Cargo doesn't build the workspace; its manifests are crate_universe's input, and editors use `rust-project.json` (`bazel run @rules_rust//tools/rust_analyzer:gen_rust_project`).
 - Prefer standard Bazel rules (native, bazel_skylib, aspect bazel-lib, rules_pkg); write a custom rule, aspect or macro only when none fits, with the reason in its `.bzl` docstring. Repository rules and module extensions for outside data are such a case.
 - No shell scripts: project tasks are Rust tools in `tools/`. One exception: `tools/bazel`, Bazelisk's bootstrap wrapper, which only computes the installer's fingerprint and runs Bazel.
