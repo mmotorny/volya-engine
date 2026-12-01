@@ -237,6 +237,8 @@ pub fn audio_flush() -> JsValue {
         if !backlog.is_empty() && ring.write_commands(backlog) {
             backlog.clear();
             ring.wake();
+            #[cfg(feature = "test-ops")]
+            capture::flushed();
         } else if backlog.len() > CMD_BYTES as usize {
             // More than the ring holds: they would never fit, and would
             // grow without end. Dropped; the mixer starts afresh below.
@@ -319,6 +321,7 @@ pub fn audio_report(report: &str) -> Result<(), JsValue> {
             mix: [v(5), v(6), v(7), v(8)],
             missed: v(9),
             gap: [v(10), v(11), v(12), v(13)],
+            pending: [v(14), v(15), v(16), v(17)],
             rate: number("rate"),
         });
     }
@@ -481,6 +484,8 @@ pub mod capture {
         start: f64,
         /// The mixer voice the audio worker watches.
         watched: Option<VoiceId>,
+        /// When this capture's first `Some(voice)` watch reached the command ring.
+        watch_flushed_at: Option<f64>,
         blocks: Vec<serde_json::Value>,
         frames: Vec<serde_json::Value>,
     }
@@ -505,11 +510,25 @@ pub mod capture {
                 name: name.to_owned(),
                 start: crate::epoch_now(),
                 watched: None,
+                watch_flushed_at: None,
                 blocks: Vec::new(),
                 frames: Vec::new(),
             });
         });
         watch(Some(None));
+    }
+
+    /// Notes when a `Some(voice)` watch for the active capture was written to
+    /// the command ring, so blocks mixed earlier under a previous capture's
+    /// watch do not masquerade as this capture's voice.
+    pub fn flushed() {
+        CAPTURE.with(|c| {
+            if let Some(c) = c.borrow_mut().as_mut()
+                && c.watched.is_some()
+            {
+                c.watch_flushed_at.get_or_insert_with(crate::epoch_now);
+            }
+        });
     }
 
     /// Stops capturing; returns `{blocks, frames}` (null when none ran):
@@ -530,9 +549,19 @@ pub mod capture {
         CAPTURE.with(|c| {
             if let Some(c) = c.borrow_mut().as_mut() {
                 for block in blocks {
+                    let Some(t) = block.get(0).and_then(serde_json::Value::as_f64) else {
+                        continue;
+                    };
+                    if t < c.start {
+                        continue;
+                    }
                     let mut block = block.clone();
-                    if let Some(t) = block.get(0).and_then(serde_json::Value::as_f64) {
-                        block[0] = (t - c.start).into();
+                    block[0] = (t - c.start).into();
+                    if c.watch_flushed_at.is_none_or(|flushed| t < flushed) {
+                        block[5] = (-1).into();
+                        for i in 6..=10 {
+                            block[i] = (0.0).into();
+                        }
                     }
                     c.blocks.push(block);
                 }

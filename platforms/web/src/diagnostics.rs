@@ -582,8 +582,8 @@ pub fn diagnostics_count(name: &str, n: f64) {
 /// The audio worker's numbers since its last report (#354), in frames at
 /// `rate`: the frames the AudioWorklet played as silence for want of mixed
 /// ones; the ring of mixed frames' fill each time the audio worker woke
-/// (least, sum, greatest, count); and its mixing time per block, ms (the
-/// same).
+/// (least, sum, greatest, count); its mixing time per block, ms (the same);
+/// and how long command batches waited for their files, ms (#1335).
 pub struct AudioRing {
     pub underrun: f64,
     pub fill: [f64; 4],
@@ -592,6 +592,7 @@ pub struct AudioRing {
     /// under half its target (#452), and the time between services (ms).
     pub missed: f64,
     pub gap: [f64; 4],
+    pub pending: [f64; 4],
     pub rate: f64,
 }
 
@@ -613,6 +614,10 @@ pub fn audio_ring(a: &AudioRing) {
         if a.gap[3] > 0.0 {
             let [min, sum, max, count] = a.gap;
             d.metrics("audio.service_gap_ms", n(count), min, sum, max);
+        }
+        if a.pending[3] > 0.0 {
+            let [min, sum, max, count] = a.pending;
+            d.metrics("audio.pending_cmd_ms", n(count), min, sum, max);
         }
     });
 }

@@ -149,6 +149,22 @@ export const tests = {
     assert(/^\d{4}-\d\d-\d\d \d\d:\d\d · [0-9a-f]{7,}\+?$/.test(versionText()), `version ${versionText()}`);
     // One version: the build's time and commit (missing graphics is said in the page).
     assertEqual(el.textContent, `Volya Engine · ${versionText()}`, "text");
+    const startupEvents = JSON.parse((await volya.call("diagnostic_log")).text).traceEvents;
+    const audioStates = startupEvents.filter((e) => e.ph === "i" && e.name === "AudioContext state");
+    assert(audioStates.length >= 1, "no startup AudioContext state event");
+    for (const e of audioStates) {
+      assert(typeof e.args.state === "string" && e.args.sample_rate > 0, `AudioContext state args: ${JSON.stringify(e.args)}`);
+      assert(
+        typeof e.args.base_latency_ms === "number" && Number.isFinite(e.args.base_latency_ms) && e.args.base_latency_ms >= 0,
+        `AudioContext state base_latency_ms: ${JSON.stringify(e.args)}`,
+      );
+      if ("output_latency_ms" in e.args) {
+        assert(
+          typeof e.args.output_latency_ms === "number" && Number.isFinite(e.args.output_latency_ms) && e.args.output_latency_ms >= 0,
+          `AudioContext state output_latency_ms: ${JSON.stringify(e.args)}`,
+        );
+      }
+    }
   },
 
   "updates: never restart by themselves; opted out, nothing downloads unasked": async () => {
@@ -1000,6 +1016,7 @@ export const tests = {
     volya.diagnostics.event("test marker", { run: "smoke" });
     volya.diagnostics.metric("test.page_ms", 2);
     volya.diagnostics.metric("test.page_ms", 4);
+    await volya.call("stop_sounds");
     await sleep(1300);
     const { name, files, trace } = await downloadLog();
     assert(/^volya-engine-logs-\d{4}-\d\d-\d\d-version-[0-9A-Za-z+-]+\.zip$/.test(name), `file name ${name}`);
@@ -1039,12 +1056,80 @@ export const tests = {
       "a long frame without what ran in it",
     );
     if (volya.audioState() === "running") {
-      for (const key of ["audio.fill_ms min", "audio.underrun_frames", "audio.mix_ms max", "audio.service_gap_ms max"]) {
+      for (const key of [
+        "audio.fill_ms min",
+        "audio.underrun_frames",
+        "audio.mix_ms max",
+        "audio.service_gap_ms max",
+        "audio.pending_cmd_ms min",
+        "audio.pending_cmd_ms mean",
+        "audio.pending_cmd_ms max",
+      ]) {
         assert(series(key) > 0, `no ${key} series`);
       }
     }
     assertEqual(trace.otherData.cap_bytes, 2 * 2 ** 20, "cap");
     return `recording a frame's spans while on: ${on.us_per_frame.toFixed(2)} µs; ${events.length} events; audio ${volya.audioState()}`;
+  },
+
+  "audio host telemetry: pending_cmd_ms records immediate batches, ongoing file waits, unblocking, and resets": async () => {
+    const wasm = await import(`${base}pkg/volya_engine_web.js`);
+    await wasm.default();
+    const { OUT_READ, OUT_WRITE, createRing } = await import(`${base}audio-ring.js`);
+    const memory = createRing();
+    const control = new Int32Array(memory, 0, 16);
+    const commands = new Uint8Array(memory, 64, 1 << 18);
+    let writeAt = 0;
+    const pushCmd = (bytes) => {
+      commands.set(bytes, writeAt);
+      writeAt += bytes.length;
+      Atomics.store(control, 4, writeAt);
+    };
+    const stepSecond = () => {
+      Atomics.store(control, OUT_READ, Atomics.load(control, OUT_WRITE));
+      wasm.audio_host_service(false);
+      return JSON.parse(wasm.audio_host_report());
+    };
+    const play = (id, file) => [
+      1, id, 0, 0, 0, file, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x80, 0x3f, 0, 0, 0, 0, 0,
+    ];
+
+    wasm.audio_host_connect(256, 256, memory, false);
+    // Immediate command batch (`INIT` at 256 Hz): 0 ms wait, count 1.
+    pushCmd([0, 0, 1, 0, 0]);
+    wasm.audio_host_service(false);
+    const r1 = JSON.parse(wasm.audio_host_report());
+    assertEqual(r1.diagnostics.slice(14, 18), [0, 0, 0, 1], "immediate command batch");
+
+    // Command batch waiting for a file over MessagePort: sampled into the 1 s
+    // report while still blocked, without clearing `pending_since`.
+    pushCmd(play(0, 7));
+    wasm.audio_host_service(false);
+    await sleep(20);
+    const [midMin, midSum, midMax, midCount] = stepSecond().diagnostics.slice(14, 18);
+    assert(
+      midCount === 1 && midMin >= 10 && midMin === midSum && midMin === midMax,
+      `ongoing file wait sample: ${[midMin, midSum, midMax, midCount]}`,
+    );
+
+    // File arrives: unblocks and records the full wait since `pending_since`, then clears it.
+    await sleep(20);
+    wasm.audio_host_file(7, new Uint8Array(0));
+    const [doneMin, doneSum, doneMax, doneCount] = stepSecond().diagnostics.slice(14, 18);
+    assert(
+      doneCount === 1 && doneMin >= midMin && doneMin === doneSum && doneMin === doneMax,
+      `unblocked file wait: ${[doneMin, doneSum, doneMax, doneCount]} vs ${midMin}`,
+    );
+    assertEqual(stepSecond().diagnostics.slice(14, 18), [0, 0, 0, 0], "idle second after unblock");
+
+    // Reconnecting clears `pending_since`.
+    pushCmd(play(1, 8));
+    wasm.audio_host_service(false);
+    await sleep(10);
+    wasm.audio_host_connect(256, 256, createRing(), false);
+    wasm.audio_host_service(false);
+    assertEqual(JSON.parse(wasm.audio_host_report()).diagnostics.slice(14, 18), [0, 0, 0, 0], "cleared on connect");
+    return `ongoing sample ${midMin.toFixed(1)} ms, unblocked at ${doneMin.toFixed(1)} ms`;
   },
 
   "diagnostic log: the session records the imported game's version and installer": async () => {

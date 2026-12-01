@@ -238,6 +238,15 @@ export const tests = {
 
   "a New Game's level plays its sounds": async () => {
     if (!installer) skip("no installer");
+    const startupEvents = JSON.parse((await volya.call("diagnostic_log")).text).traceEvents;
+    const startupAudio = startupEvents.find((e) => e.ph === "i" && e.name === "AudioContext state");
+    assert(
+      startupAudio &&
+        typeof startupAudio.args.base_latency_ms === "number" &&
+        Number.isFinite(startupAudio.args.base_latency_ms) &&
+        startupAudio.args.base_latency_ms >= 0,
+      `startup AudioContext state: ${JSON.stringify(startupAudio)}`,
+    );
     await volya.call("forget_user_config");
     // A live output, as the app's: the level's sounds are mixed as heard.
     live = new AudioContext();
@@ -401,7 +410,8 @@ export const tests = {
     const down = (code) => document.body.dispatchEvent(new KeyboardEvent("keydown", { code, bubbles: true, cancelable: true }));
     const up = (code) => document.body.dispatchEvent(new KeyboardEvent("keyup", { code, bubbles: true, cancelable: true }));
     // Collision stops a run along the start view after about 0.8 m
-    // (measured natively): run backwards, where the way is clear.
+    // (measured natively): run backwards, where the way to the closed bunker
+    // door is clear for more than a metre.
     const steps = new Map();
     const start = (await state()).level.player.position;
     // #837: the first step's emitter and voice, from the key (the capture
@@ -432,7 +442,7 @@ export const tests = {
       const queued = (mixed[4] / live.sampleRate) * 1000;
       first += `, its voice mixed from ${mixed[0].toFixed(0)} ms with ${queued.toFixed(0)} ms queued ahead`;
     }
-    assert(moved > 2, `ran ${moved.toFixed(2)} m`);
+    assert(moved > 1, `ran ${moved.toFixed(2)} m`);
     assert(steps.size >= 2, `steps heard: ${JSON.stringify([...steps.values()])}`);
     for (const e of steps.values()) {
       assert(e.name.startsWith("material\\actor\\step\\"), `not a step sound: ${e.name}`);
@@ -463,10 +473,21 @@ export const tests = {
     ];
     const before = (await volya.call("sound_state")).emitters.filter((e) => e.phase === "playing").length;
     await volya.call("debug_play_sound", { names: [...names, ...names, ...names], two_d: true, looped: true });
-    await sleep(500);
+    await sleep(live.state === "running" ? 1100 : 500);
     const sounds = await volya.call("sound_state");
     const playing = sounds.emitters.filter((e) => e.phase === "playing").length;
     assert(playing > before, `playing ${before}, then ${playing}`);
+    if (live.state === "running") {
+      const events = JSON.parse((await volya.call("diagnostic_log")).text).traceEvents;
+      const pending = events.filter((e) => e.ph === "C" && "audio.pending_cmd_ms max" in e.args);
+      assert(pending.length > 0, "no audio.pending_cmd_ms series");
+      for (const e of pending) {
+        const min = e.args["audio.pending_cmd_ms min"];
+        const mean = e.args["audio.pending_cmd_ms mean"];
+        const max = e.args["audio.pending_cmd_ms max"];
+        assert(min >= 0 && min <= mean && mean <= max, `audio.pending_cmd_ms: ${JSON.stringify(e.args)}`);
+      }
+    }
     const stats = await volya.call("level_stats");
     return (
       `${playing} playing, ${before} before; sound update ${stats.sound_update_max_ms.toFixed(1)} ms worst; ` +

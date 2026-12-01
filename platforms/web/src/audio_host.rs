@@ -53,6 +53,8 @@ struct State {
     ring: Option<Ring>,
     /// Commands read from the ring and not yet applied (waiting for a file).
     pending: Vec<u8>,
+    /// When `pending` first blocked waiting for a file (ms since the epoch).
+    pending_since: Option<f64>,
     sample_rate: f64,
     /// The fill kept, frames.
     target: u32,
@@ -66,10 +68,11 @@ struct State {
     unreported: f64,
     /// The heap size the last report gave.
     reported_heap: f64,
-    /// Since the last report, for the diagnostic log: the fill when woken
-    /// and the mixing time per block.
+    /// Since the last report, for the diagnostic log: the fill when woken,
+    /// the mixing time per block, and how long commands waited for files.
     fill: Series,
     mix: Series,
+    pending_wait: Series,
     /// Since the last report: services woken by the worker's own timeout
     /// with the ring under half its target (the wake that was due never
     /// came, #452), and the time between services (ms).
@@ -102,6 +105,7 @@ pub fn audio_host_connect(sample_rate: f64, target: u32, memory: JsValue, runnin
         s.ring = Some(ring);
         s.host = Host::default();
         s.pending.clear();
+        s.pending_since = None;
         s.blocks.clear();
         s.sample_rate = sample_rate;
         s.target = target.clamp(BLOCK, OUT_FRAMES - BLOCK);
@@ -194,10 +198,22 @@ pub fn audio_host_service(polled: bool) {
         ring.read_commands(&mut s.pending);
         if !s.pending.is_empty() {
             match s.host.apply(&s.pending) {
-                Ok(applied) => drop(s.pending.drain(..applied)),
+                Ok(applied) => {
+                    s.pending.drain(..applied);
+                    if s.pending.is_empty() {
+                        let waited = s
+                            .pending_since
+                            .take()
+                            .map_or(0.0, |since| (crate::epoch_now() - since).max(0.0));
+                        s.pending_wait.add(waited);
+                    } else {
+                        s.pending_since.get_or_insert_with(crate::epoch_now);
+                    }
+                }
                 Err(e) => {
                     web_sys::console::error_1(&format!("audio: {e}").into());
                     s.pending.clear();
+                    s.pending_since = None;
                 }
             }
         }
@@ -287,11 +303,19 @@ pub fn audio_host_report() -> Option<String> {
             s.unreported = 0.0;
             let underrun = s.underrun - s.underrun_reported;
             s.underrun_reported = s.underrun;
-            let [f, m, g] = [s.fill.take(), s.mix.take(), s.gap.take()];
+            if let Some(since) = s.pending_since {
+                s.pending_wait.add((crate::epoch_now() - since).max(0.0));
+            }
+            let [f, m, g, p] = [
+                s.fill.take(),
+                s.mix.take(),
+                s.gap.take(),
+                s.pending_wait.take(),
+            ];
             let missed = std::mem::take(&mut s.missed);
             report["diagnostics"] = serde_json::json!([
                 underrun, f[0], f[1], f[2], f[3], m[0], m[1], m[2], m[3], missed, g[0], g[1], g[2],
-                g[3]
+                g[3], p[0], p[1], p[2], p[3]
             ]);
         }
         Some(report.to_string())

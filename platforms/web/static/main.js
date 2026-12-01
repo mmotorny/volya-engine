@@ -80,6 +80,18 @@ let audioWorker = null;
 /** Outputs connected so far, naming each to the audio worker. */
 let outputs = 0;
 
+/** Records the live AudioContext's state and latencies in the diagnostic log. */
+function logAudioState(context) {
+  const args = { state: context.state, sample_rate: context.sampleRate };
+  if (Number.isFinite(context.baseLatency)) {
+    args.base_latency_ms = Math.round(context.baseLatency * 1000 * 1000) / 1000;
+  }
+  if (Number.isFinite(context.outputLatency)) {
+    args.output_latency_ms = Math.round(context.outputLatency * 1000 * 1000) / 1000;
+  }
+  diagnostics.event("AudioContext state", args);
+}
+
 /**
  * Connects an audio context (live or offline) to the engine's mixer: an
  * AudioWorklet playing what the audio worker mixes, which the engine worker
@@ -329,9 +341,9 @@ try {
   status.dataset.text = status.textContent;
   status.dataset.state = "ready";
   // Browsers start audio suspended until a user gesture (iOS especially).
-  audio = new AudioContext();
-  diagnostics.event("AudioContext state", { state: audio.state, sample_rate: audio.sampleRate });
-  audio.addEventListener("statechange", () => diagnostics.event("AudioContext state", { state: audio.state }));
+  audio = new AudioContext({ latencyHint: "interactive" });
+  logAudioState(audio);
+  audio.addEventListener("statechange", () => logAudioState(audio));
   // Made while hidden: suspended until shown.
   if (document.visibilityState === "hidden") audio.suspend().catch(() => {});
   // Not isolated, nothing plays: the interface says so before anything else.
