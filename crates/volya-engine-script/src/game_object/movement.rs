@@ -306,6 +306,24 @@ fn none() -> Result<Vec<Value>, String> {
     Ok(Vec::new())
 }
 
+/// `movement_enabled(on)` on fighter `o` (4.2): disabling records its
+/// position; enabling again marks the path to be rebuilt when it has
+/// moved by 0.001 or more on any axis since. Nothing for another object.
+pub(crate) fn set_movement_enabled(o: &mut GameObject, on: bool) {
+    let p = position(o);
+    if let Some(f) = &mut o.movement.fighter {
+        if on {
+            let moved = (0..3).any(|i| (p[i] - f.disabled_at[i]).abs() >= 0.001);
+            if f.movement_enabled == Some(false) && moved {
+                f.path_outdated = true;
+            }
+        } else {
+            f.disabled_at = p;
+        }
+        f.movement_enabled = Some(on);
+    }
+}
+
 fn position(o: &GameObject) -> [f32; 3] {
     let p = o.placement[3];
     [p[0], p[1], p[2]]
@@ -574,19 +592,7 @@ fn paths(class: EngineClass, ctx: &Context) -> EngineClass {
             };
         }
         let on = c.boolean(0)?;
-        let o = c.object()?;
-        let p = position(o);
-        if let Some(f) = &mut o.movement.fighter {
-            if on {
-                let moved = (0..3).any(|i| (p[i] - f.disabled_at[i]).abs() >= 0.001);
-                if f.movement_enabled == Some(false) && moved {
-                    f.path_outdated = true;
-                }
-            } else {
-                f.disabled_at = p;
-            }
-            f.movement_enabled = Some(on);
-        }
+        set_movement_enabled(c.object()?, on);
         none()
     });
     member(class, ctx, "vertex_in_direction", |c| {

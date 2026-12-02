@@ -25,6 +25,7 @@ pub const SECTIONS: &[(&str, Check)] = &[
     ("1.3 combat and danger", combat_and_danger),
     ("2.1 death", death),
     ("2.2 life without a fight", life),
+    ("2.3 anomalies", anomalies),
     ("3.3 gather items", gather_items),
     ("5.2 the think step", think_step),
     ("6 saving", saving),
@@ -226,11 +227,14 @@ fn root() -> Result<(), String> {
 
 /// 1.2: the root's evaluators.
 fn evaluators() -> Result<(), String> {
-    let mut t = at(1_000)?;
-    let got = evaluate(&mut t, ROOT, ENEMY)?;
-    ensure(matches!(&got, Err(e) if e.contains("#1205")), || {
-        format!("enemy below 3 s with no record: {got:?}")
-    })?;
+    // Recorded 0 until the choice first has an enemy: true below 3 s.
+    for (ms, want) in [(2_999, true), (3_000, false)] {
+        let mut t = at(ms)?;
+        let got = evaluate(&mut t, ROOT, ENEMY)?;
+        ensure(got == Ok(want), || {
+            format!("enemy at {ms} ms with no record: {got:?}")
+        })?;
+    }
     let mut t = at(10_000)?;
     for (id, want) in [
         (0, true),
@@ -246,7 +250,7 @@ fn evaluators() -> Result<(), String> {
     }
     with_stalker(&t, |o| {
         let c = &mut o.stalker.as_mut().unwrap().choices;
-        c.enemy_chosen_at = Some(7_500);
+        c.enemy_chosen_at = 7_500;
         c.danger = true;
         c.item = Some(20);
     })?;
@@ -257,7 +261,7 @@ fn evaluators() -> Result<(), String> {
         })?;
     }
     with_stalker(&t, |o| {
-        o.stalker.as_mut().unwrap().choices.enemy_chosen_at = Some(7_000);
+        o.stalker.as_mut().unwrap().choices.enemy_chosen_at = 7_000;
         o.entity.as_mut().unwrap().health = 0.0;
     })?;
     for (id, want) in [(7, false), (0, false)] {
@@ -324,7 +328,26 @@ fn death() -> Result<(), String> {
     let d = seen(&t, death)?;
     ensure(d.current == Some(ACTION_DEAD), || {
         format!("then {:?}", d.current)
-    })
+    })?;
+    // Each run of `action_dying` disables the movement.
+    let enabled = {
+        let (objects, _) = t.s.planner_shared().map_err(|e| e.message)?;
+        let o = objects.borrow();
+        let o = o.get(STALKER).ok_or("no stalker")?;
+        o.movement.fighter.as_ref().and_then(|f| f.movement_enabled)
+    };
+    ensure(enabled == Some(false), || format!("movement {enabled:?}"))?;
+    // With the dying-fire flag set, the firing condition is #1507's.
+    let mut t = at(10_000)?;
+    with_stalker(&t, |o| {
+        o.entity.as_mut().unwrap().health = 0.0;
+        o.stalker.as_mut().unwrap().dying_fire = true;
+    })?;
+    let got = t.s.update_motivation_manager(STALKER);
+    ensure(
+        matches!(&got, Err(e) if e.message.contains("#1507")),
+        || format!("firing: {got:?}"),
+    )
 }
 
 /// 2.2, 3.4: no simulation, so `action_no_alife` runs.
@@ -364,6 +387,47 @@ fn life() -> Result<(), String> {
     ensure(death.current == Some(NONE), || {
         format!("death {:?}", death.current)
     })
+}
+
+/// 2.3, 3.6: anomaly = true stored in both sets (as `get_out_of_anomaly`
+/// leaves them) leads the plan with the anomaly planner, whose `anomaly`
+/// reads the root's set; `detect_anomaly` runs for 15,000 ms plus a
+/// random part (3.4.1: the first draw from 0 gives 0), then stores
+/// anomaly = false, which the planner copies into the root's set.
+fn anomalies() -> Result<(), String> {
+    let mut t = at(10_000)?;
+    let root = root_of(&t)?;
+    let storage = (t.s.with_planner(root, |p| p.storage.clone())).ok_or("root")?;
+    storage.set(ANOMALY, true);
+    let planner = inner(&t, ACTION_ANOMALY_PLANNER)?;
+    let own = (t.s.with_planner(planner, |p| p.storage.clone())).ok_or("anomaly planner")?;
+    own.set(ANOMALY, true);
+    for ms in [10_000, 24_999] {
+        t.services.borrow_mut().device.frame(ms, 0.0, false);
+        t.s.update_motivation_manager(STALKER)
+            .map_err(|e| e.message)?;
+        let r = seen(&t, root)?;
+        let a = seen(&t, planner)?;
+        ensure(
+            r.current == Some(59) && a.current == Some(DETECT_ANOMALY),
+            || format!("at {ms}: {:?} {:?}", r.current, a.current),
+        )?;
+        ensure(storage.get(ANOMALY) == Some(true), || {
+            format!("at {ms}: the root's anomaly")
+        })?;
+    }
+    let drawn = t.services.borrow().random_parts;
+    ensure(drawn.0 == 1, || format!("the sequence {drawn:?}"))?;
+    t.services.borrow_mut().device.frame(25_000, 0.0, false);
+    t.s.update_motivation_manager(STALKER)
+        .map_err(|e| e.message)?;
+    ensure(storage.get(ANOMALY) == Some(false), || {
+        "the root's anomaly at 25,000 ms".into()
+    })?;
+    t.s.update_motivation_manager(STALKER)
+        .map_err(|e| e.message)?;
+    let r = seen(&t, root)?;
+    ensure(r.current == Some(57), || format!("then {:?}", r.current))
 }
 
 /// 3.3: a chosen item leads the plan with gather items.

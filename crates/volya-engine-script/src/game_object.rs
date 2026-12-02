@@ -438,6 +438,11 @@ pub struct Stalker {
     /// The objects its touch sense touches (stalker-planner.md 1.2, 5.1
     /// step 4): nothing touches yet (TODO(#1131)).
     pub touching: Vec<u16>,
+    /// The dying-fire flag (stalker-planner.md 3.2): its death sets it
+    /// when its combat planner is running, its weapon isn't strapped and a
+    /// random number is even, and clears it otherwise. The combat planner
+    /// never runs yet, so it stays clear (TODO(#1227)).
+    pub dying_fire: bool,
 }
 
 /// A stalker's memory choices (CH-15; script API X 8, 9).
@@ -446,8 +451,9 @@ pub struct Choices {
     /// The chosen enemy (`best_enemy`).
     pub enemy: Option<u16>,
     /// The clock (`time_global()`) at the last update of the enemy choice
-    /// that had an enemy; `None` before any.
-    pub enemy_chosen_at: Option<u32>,
+    /// that had an enemy; 0 when the memory is made and each time the
+    /// stalker's reload reads its section (stalker-planner.md 1.2).
+    pub enemy_chosen_at: u32,
     /// Whether the danger choice (`best_danger`) has a danger.
     pub danger: bool,
     /// The chosen item.

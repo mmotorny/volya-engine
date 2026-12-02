@@ -239,6 +239,20 @@ impl GameType {
     }
 }
 
+/// The random parts' sequence of docs/behavior/stalker-planner.md 3.4.1:
+/// a 32-bit value, 0 at the start, never saved or seeded.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct RandomParts(pub u32);
+
+impl RandomParts {
+    /// A draw in [0, `n`): the value advanced (× 134,775,813 + 1, mod
+    /// 2³²), scaled by `n` / 2³².
+    pub fn draw(&mut self, n: u32) -> u32 {
+        self.0 = self.0.wrapping_mul(134_775_813).wrapping_add(1);
+        ((u64::from(self.0) * u64::from(n)) >> 32) as u32
+    }
+}
+
 /// The engine state the services read and change.
 pub struct EngineServices {
     /// The engine's single console (2).
@@ -258,6 +272,9 @@ pub struct EngineServices {
     /// the options' renderer list has its dynamic entries disabled
     /// (TODO(#385)).
     pub r2_hardware: bool,
+    /// The sequence the stalker planner's random parts come from
+    /// (docs/behavior/stalker-planner.md 3.4.1): one for the whole run.
+    pub random_parts: RandomParts,
     /// The settings, `config\system.ltx` (4.7).
     system: Config,
     /// `script_server_object_version()` once read (4.7).
@@ -284,6 +301,7 @@ impl EngineServices {
             benchmark: false,
             pause_caption: false,
             r2_hardware: false,
+            random_parts: RandomParts::default(),
             system,
             server_object_version: None,
             loading_phases: 0,

@@ -14,10 +14,10 @@
 //! them as inner planners whose start raises a script error naming their
 //! issue. What the engine's actions ask of systems Volya Engine doesn't run
 //! yet (sounds, the item handler, sight, motions) has no receiver, named by
-//! TODOs; what the spec leaves open raises a script error naming its
-//! issue. See docs/architecture/scripts.md, The stalker planner.
+//! TODOs; what they would have to carry out raises a script error naming
+//! its issue. See docs/architecture/scripts.md, The stalker planner.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
 use crate::action_planner::{
@@ -27,7 +27,7 @@ use crate::action_planner::{
 use crate::classes::EnginePart;
 use crate::game_object::movement::MovementRequest;
 use crate::game_object::{GameObject, GameObjects};
-use crate::inventory::Inventories;
+use crate::inventory::{self, Inventories};
 use crate::loader::Scripts;
 use crate::object_factory::class_id;
 use crate::services::EngineServices;
@@ -38,12 +38,10 @@ use crate::{Error, ErrorKind};
 const COMBAT: &str = "#1227";
 /// The danger planner (CH-19).
 const DANGER: &str = "#1228";
-/// The spec's open outcomes.
-const OPEN: &str = "#1229";
 /// The drop of a dying stalker's slot items (CH-6, CH-21).
 const DROPS: &str = "#1230";
-/// The review's marks, which leave their statements unestablished.
-const REVIEW: &str = "#1205";
+/// A stalker dying while firing (3.2).
+const FIRING: &str = "#1507";
 /// Smart-terrain jobs (CH-28): the task of 2.2.
 const TASKS: &str = "#1215";
 /// Paths and restrictions (CH-9): the position clear of the zones.
@@ -81,6 +79,16 @@ pub const ACTION_DANGER_PLANNER: u32 = 60;
 /// that had an enemy, ms (1.2).
 pub const ENEMY_KEPT_MS: u32 = 3_000;
 
+/// The strap time's delay before its random part, and the random part's
+/// range, ms (3.4).
+const STRAP_DELAY_MS: u32 = 30_000;
+const STRAP_RANDOM_MS: u32 = 30_000;
+
+/// `detect_anomaly`'s duration before its random part, and the random
+/// part's range, ms (3.6).
+const DETECT_MS: u32 = 15_000;
+const DETECT_RANDOM_MS: u32 = 5_000;
+
 /// The movement targets of `X` 3 the engine's actions set (3).
 const GAME_PATH: i32 = 0;
 const LEVEL_PATH: i32 = 1;
@@ -112,6 +120,9 @@ struct Stalker {
     objects: Rc<RefCell<GameObjects>>,
     services: Rc<RefCell<EngineServices>>,
     inventories: Rc<RefCell<Inventories>>,
+    /// The inventory's members, which renew the best weapon; none when the
+    /// inventory isn't registered.
+    inventory: Option<inventory::Context>,
     simulation: Option<Rc<RefCell<AlifeSimulator>>>,
 }
 
@@ -142,22 +153,58 @@ impl Stalker {
         self.with(|o| o.entity.as_ref().is_some_and(|e| e.health > 0.0))
     }
 
-    /// The enemy rule (1.2).
+    /// The enemy rule (1.2): a chosen enemy, or the clock less than
+    /// 3,000 ms past the recorded time (0 until the choice first has one).
     fn enemy(&self) -> Result<bool, String> {
         let choices = self.choices()?;
-        if choices.enemy.is_some() {
-            return Ok(true);
+        Ok(choices.enemy.is_some()
+            || self.now().wrapping_sub(choices.enemy_chosen_at) < ENEMY_KEPT_MS)
+    }
+
+    /// The anomaly rule (1.2), reading the stored `anomaly` of the root's
+    /// set `root`.
+    fn anomaly_rule(&self, root: &PropertyStorage) -> Result<bool, String> {
+        if self.touches_anomaly()? || root.get(ANOMALY) == Some(true) {
+            self.anomaly_condition("anomaly")
+        } else {
+            Ok(false)
         }
-        let now = self.now();
-        match choices.enemy_chosen_at {
-            Some(at) => Ok(now.wrapping_sub(at) < ENEMY_KEPT_MS),
-            // The recorded time before any such update is disputed: it
-            // decides only while the clock is below 3,000 ms (from 0).
-            None if now < ENEMY_KEPT_MS => Err(format!(
-                "the stalker planner's enemy evaluator: the time recorded before the enemy choice first had an enemy is unestablished (TODO({REVIEW}), TODO({OPEN}))"
-            )),
-            None => Ok(false),
+    }
+
+    /// A draw in [0, `n`) of the random parts' sequence (3.4.1).
+    fn draw(&self, n: u32) -> u32 {
+        self.services.borrow_mut().random_parts.draw(n)
+    }
+
+    /// Its best weapon, renewed (CH-20; script API S 8.4); none without
+    /// the inventory.
+    fn renew_best_weapon(&self) -> Result<Option<u16>, String> {
+        match &self.inventory {
+            Some(ctx) => inventory::renew_best_weapon(ctx, self.id),
+            None => Ok(None),
         }
+    }
+
+    /// The item in its active slot.
+    fn active_item(&self) -> Option<u16> {
+        let inventories = self.inventories.borrow();
+        let inventory = &inventories.owner(self.id)?.inventory;
+        let slot = inventory.active_slot?;
+        inventory.slots.get(usize::from(slot)).copied().flatten()
+    }
+
+    /// The firing condition of `action_dying` (3.2), which needs the
+    /// dying-fire flag: nothing sets it yet (TODO(#1227)); with it set, the
+    /// condition's other terms (the inventory's weight, the active weapon's
+    /// rounds, 501 ms past the death time) are #1507's.
+    fn firing(&self) -> Result<bool, String> {
+        let flag = self.with(|o| o.stalker.as_ref().is_some_and(|s| s.dying_fire))?;
+        if !flag {
+            return Ok(false);
+        }
+        Err(format!(
+            "action_dying: a stalker dying while firing isn't carried out yet (TODO({FIRING}))"
+        ))
     }
 
     /// Whether it touches a zone object that is not a radiation zone (1.2,
@@ -224,33 +271,37 @@ impl Stalker {
         })
     }
 
-    /// Its slot items, the one in the active slot apart: (active, others),
-    /// never a bolt (3.2).
-    fn slot_items(&self) -> (Option<u16>, Vec<u16>) {
+    /// Its slot items but the one in the active slot, never a bolt (3.2).
+    fn other_slot_items(&self) -> Vec<u16> {
+        let active = self.active_item();
         let inventories = self.inventories.borrow();
         let Some(owner) = inventories.owner(self.id) else {
-            return (None, Vec::new());
+            return Vec::new();
         };
-        let inventory = &owner.inventory;
         let bolt = class_id(BOLT);
         let objects = self.objects.borrow();
         let is_bolt = |item: u16| objects.get(item).is_some_and(|o| o.class_id == bolt);
-        let active = (inventory.active_slot)
-            .and_then(|s| inventory.slots.get(usize::from(s)).copied().flatten())
-            .filter(|&i| !is_bolt(i));
-        let others = (inventory.slots.iter().flatten().copied())
+        (owner.inventory.slots.iter().flatten().copied())
             .filter(|&i| Some(i) != active && !is_bolt(i))
-            .collect();
-        (active, others)
+            .collect()
+    }
+
+    /// Its movement disabled as by `movement_enabled(false)` (3.2; X 4.2).
+    fn disable_movement(&self) -> Result<(), String> {
+        let mut objects = self.objects.borrow_mut();
+        let o = (objects.get_mut(self.id))
+            .ok_or_else(|| format!("the stalker planner: object {} is gone", self.id))?;
+        crate::game_object::movement::set_movement_enabled(o, false);
+        Ok(())
     }
 }
 
 /// 3.1: what every engine action does besides its own step: starting
-/// records the clock as its start time (the action's default) and clears
-/// a flag of the root that CH-18's actions set (TODO(#1227): no action
-/// sets it yet); finishing resets the stalker's motion manager (CH-11,
-/// believed its script animation request; TODO(#1129): no motion manager
-/// yet).
+/// records the clock as its start time (the action's default), resets the
+/// stalker's motion manager (CH-11, believed its script animation
+/// request; TODO(#1129): no motion manager yet) and clears a flag of the
+/// root that CH-18's actions set (TODO(#1227): no action sets it yet);
+/// finishing resets the same motion request (TODO(#1129)).
 fn engine_action(step: impl Fn(Phase) -> Result<(), String> + 'static) -> Option<EngineStep> {
     Some(Rc::new(step))
 }
@@ -325,12 +376,19 @@ impl Scripts {
     pub(crate) fn build_root(&mut self, id: u16, handle: EnginePart) -> Result<RootParts, Error> {
         let (objects, services) = self.planner_shared()?;
         let inventories = objects.borrow().inventories();
+        // The stalker's reload reads its section into its memory, which
+        // sets the enemy rule's recorded time to 0 (1.2).
+        if let Some(s) = (objects.borrow_mut().get_mut(id)).and_then(|o| o.stalker.as_mut()) {
+            s.choices.enemy_chosen_at = 0;
+        }
+        let inventory = self.inventory_context().ok();
         let simulation = (self.simulation_state.as_ref()).map(|r| Rc::clone(&r.ctx.state));
         let stalker = Stalker {
             id,
             objects,
             services,
             inventories,
+            inventory,
             simulation,
         };
         let root = self.new_engine_planner(Some(handle))?;
@@ -354,17 +412,7 @@ impl Scripts {
         )?;
         let st = stalker.clone();
         let stored = root_storage.clone();
-        b.evaluator(
-            root,
-            ANOMALY,
-            engine(move || {
-                if st.touches_anomaly()? || stored.get(ANOMALY) == Some(true) {
-                    st.anomaly_condition("anomaly")
-                } else {
-                    Ok(false)
-                }
-            }),
-        )?;
+        b.evaluator(root, ANOMALY, engine(move || st.anomaly_rule(&stored)))?;
         let st = stalker.clone();
         b.evaluator(
             root,
@@ -497,8 +545,8 @@ impl Scripts {
     }
 
     /// Loads stalker `id`'s root from `bytes` as [`Self::save_motivation_manager`]
-    /// wrote it (6): the bytes read. W defines no "loaded" mark, so none
-    /// is kept (TODO(#1229)).
+    /// wrote it (6): the bytes read. The mark loading sets on a planner is
+    /// read by nothing, so none is kept.
     pub fn load_motivation_manager(&self, id: u16, bytes: &[u8]) -> Result<usize, Error> {
         let root = self.motivation_manager(id).ok_or_else(|| no_root(id))?;
         self.load_planner(root, bytes)
@@ -594,25 +642,30 @@ fn build_death_planner(b: &mut Builder, death: EnginePart, stalker: &Stalker) ->
     )
 }
 
-/// 3.2, `action_dying`. Its condition is on the item in the active slot
-/// and on a time (unestablished): without an active item it doesn't hold
-/// (our reading), so at each run every slot item but the active one is
-/// dropped (TODO(#1230): dropping isn't carried out, so a stalker with
-/// such items stops here) and dead = true is stored.
+/// 3.2, `action_dying`, by its firing condition ([`Stalker::firing`]).
+/// Starting: while it holds, the fire action and the drop (#1507). Each
+/// run: the movement disabled; then, when it doesn't hold, every slot item
+/// but the active one dropped (TODO(#1230): dropping isn't carried out, so
+/// a stalker with such items stops here), the active one marked (believed
+/// to fall with the body; TODO(#1230)) and dead = true stored.
 fn dying(st: &Stalker, own: &PropertyStorage, phase: Phase) -> Result<(), String> {
-    let (active, others) = st.slot_items();
     match phase {
-        Phase::Initialize | Phase::Execute if active.is_some() => Err(format!(
-            "action_dying: with an item in the active slot, its condition is unestablished (TODO({OPEN}))"
-        )),
-        Phase::Execute if !others.is_empty() => Err(format!(
-            "action_dying: dropping the slot items {others:?} isn't carried out yet (TODO({DROPS}))"
-        )),
+        Phase::Initialize => st.firing().map(|_| ()),
         Phase::Execute => {
+            st.disable_movement()?;
+            if st.firing()? {
+                return Ok(());
+            }
+            let others = st.other_slot_items();
+            if !others.is_empty() {
+                return Err(format!(
+                    "action_dying: dropping the slot items {others:?} isn't carried out yet (TODO({DROPS}))"
+                ));
+            }
             own.set(DEAD, true);
             Ok(())
         }
-        _ => Ok(()),
+        Phase::Finalize => Ok(()),
     }
 }
 
@@ -626,12 +679,13 @@ fn build_alife_planner(b: &mut Builder, alife: EnginePart, stalker: &Stalker) ->
     let st = stalker.clone();
     b.evaluator(alife, ALIFE, engine(move || Ok(st.simulation_exists())))?;
     let st = stalker.clone();
+    let strap_time = Cell::new(0);
     b.action(
         alife,
         ACTION_NO_ALIFE,
         &[(ALIFE, false), (PUZZLE_SOLVED, false)],
         (PUZZLE_SOLVED, true),
-        engine_action(move |phase| zone_puzzle(&st, phase, true)),
+        engine_action(move |phase| zone_puzzle(&st, &strap_time, phase, true)),
     )?;
     let st = stalker.clone();
     b.action(
@@ -640,6 +694,7 @@ fn build_alife_planner(b: &mut Builder, alife: EnginePart, stalker: &Stalker) ->
         &[(ALIFE, true), (SMART_TERRAIN_TASK, true)],
         (SMART_TERRAIN_TASK, false),
         engine_action(move |phase| match phase {
+            // The sight update of 3.3 (TODO(#1129)).
             Phase::Initialize => st.start_targets(None, MENTAL_FREE),
             Phase::Execute => Err(format!(
                 "action_smart_terrain_task: the task's place is CH-28's (TODO({TASKS}))"
@@ -648,6 +703,7 @@ fn build_alife_planner(b: &mut Builder, alife: EnginePart, stalker: &Stalker) ->
         }),
     )?;
     let st = stalker.clone();
+    let strap_time = Cell::new(0);
     b.action(
         alife,
         ACTION_SOLVE_ZONE_PUZZLE,
@@ -657,26 +713,53 @@ fn build_alife_planner(b: &mut Builder, alife: EnginePart, stalker: &Stalker) ->
             (PUZZLE_SOLVED, false),
         ],
         (PUZZLE_SOLVED, true),
-        engine_action(move |phase| zone_puzzle(&st, phase, false)),
+        engine_action(move |phase| zone_puzzle(&st, &strap_time, phase, false)),
     )
 }
 
 /// 3.4, `action_no_alife` (`no_alife`) and `action_solve_zone_puzzle`.
 /// Starting: no desired direction, game path, detail line, standing,
 /// walking, mental state free; `action_no_alife` also drops the desired
-/// position. The time each records is not kept: what it changes and its
-/// random part are unestablished (TODO(#1229)). Each run: `action_no_alife`
-/// plays the humming sound kind (TODO(#1217): no engine sound requests
-/// yet); both renew the best weapon and ask the item handler to hold it
-/// idle (TODO(#1132): no item handler yet).
-fn zone_puzzle(st: &Stalker, phase: Phase, no_alife: bool) -> Result<(), String> {
-    if phase == Phase::Initialize {
-        st.start_targets(Some(GAME_PATH), MENTAL_FREE)?;
-        if no_alife {
-            st.request(|r| r.desired_position_set = false)?;
+/// position; the sight update of 3.3 (TODO(#1129)); the strap time
+/// recorded in `strap_time`. Each run: `action_no_alife` plays the humming
+/// sound kind (TODO(#1217): no engine sound requests yet); both ask the
+/// item handler for `idle` with the best weapon, renewed while alive,
+/// before the strap time, and for `strap` or `idle` from it on
+/// (TODO(#1132): no item handler yet).
+fn zone_puzzle(
+    st: &Stalker,
+    strap_time: &Cell<u32>,
+    phase: Phase,
+    no_alife: bool,
+) -> Result<(), String> {
+    match phase {
+        Phase::Initialize => {
+            st.start_targets(Some(GAME_PATH), MENTAL_FREE)?;
+            if no_alife {
+                st.request(|r| r.desired_position_set = false)?;
+            }
+            // The start, or, when it holds its best weapon (renewed while
+            // alive), 30,000 ms plus a random part after it.
+            let start = st.now();
+            let holds_best = st.alive()? && {
+                let best = st.renew_best_weapon()?;
+                best.is_some() && best == st.active_item()
+            };
+            strap_time.set(if holds_best {
+                (start.wrapping_add(STRAP_DELAY_MS)).wrapping_add(st.draw(STRAP_RANDOM_MS))
+            } else {
+                start
+            });
+            Ok(())
         }
+        Phase::Execute => {
+            if st.now() < strap_time.get() && st.alive()? {
+                st.renew_best_weapon()?;
+            }
+            Ok(())
+        }
+        Phase::Finalize => Ok(()),
     }
-    Ok(())
 }
 
 /// 3.3, `action_gather_items`. Starting: no desired direction, level
@@ -735,27 +818,10 @@ fn build_anomaly_planner(
             }
         }),
     )?;
-    // The anomaly rule over this planner's set; the review has it read the
-    // root's, so it decides only where the two agree.
+    // The root's rule, reading the root's set too.
     let st = stalker.clone();
-    let (stored, in_root) = (own.clone(), root.clone());
-    b.evaluator(
-        anomaly,
-        ANOMALY,
-        engine(move || {
-            let (mine, roots) = (stored.get(ANOMALY), in_root.get(ANOMALY));
-            if mine != roots {
-                return Err(format!(
-                    "the anomaly planner's anomaly evaluator: which set it reads is disputed (TODO({REVIEW}))"
-                ));
-            }
-            if st.touches_anomaly()? || mine == Some(true) {
-                st.anomaly_condition("anomaly")
-            } else {
-                Ok(false)
-            }
-        }),
-    )?;
+    let in_root = root.clone();
+    b.evaluator(anomaly, ANOMALY, engine(move || st.anomaly_rule(&in_root)))?;
     let st = stalker.clone();
     let stored = own.clone();
     b.action(
@@ -765,22 +831,47 @@ fn build_anomaly_planner(
         (INSIDE_ANOMALY, false),
         engine_action(move |phase| get_out_of_anomaly(&st, &stored, phase)),
     )?;
+    let st = stalker.clone();
+    let until = Cell::new(0);
     b.action(
         anomaly,
         DETECT_ANOMALY,
         &[(INSIDE_ANOMALY, false), (ANOMALY, true)],
         (ANOMALY, false),
-        engine_action(|phase| match phase {
-            Phase::Initialize => Err(format!(
-                "detect_anomaly: the random part of its duration and its further request are unestablished (TODO({OPEN}))"
-            )),
-            _ => Ok(()),
-        }),
+        engine_action(move |phase| detect_anomaly(&st, &own, &until, phase)),
     )
 }
 
+/// 3.6, `detect_anomaly`. Starting: the sounds stopped (TODO(#1217)); its
+/// duration's end recorded in `until`; the throw target set 10 m ahead
+/// (CH-20's throw; TODO(#1132): no item handler yet). Each run: while the
+/// duration has not passed and no enemy is chosen, the item handler's idle
+/// request (TODO(#1132)); otherwise anomaly = false stored in the anomaly
+/// planner's set.
+fn detect_anomaly(
+    st: &Stalker,
+    own: &PropertyStorage,
+    until: &Cell<u32>,
+    phase: Phase,
+) -> Result<(), String> {
+    match phase {
+        Phase::Initialize => {
+            let start = st.now();
+            until.set((start.wrapping_add(DETECT_MS)).wrapping_add(st.draw(DETECT_RANDOM_MS)));
+            Ok(())
+        }
+        Phase::Execute => {
+            if !(st.now() < until.get() && st.choices()?.enemy.is_none()) {
+                own.set(ANOMALY, false);
+            }
+            Ok(())
+        }
+        Phase::Finalize => Ok(()),
+    }
+}
+
 /// 3.5, `get_out_of_anomaly`. Starting: the sounds stopped
-/// (TODO(#1217)); level path, detail line, standing, walking, mental state
+/// (TODO(#1217)); the sight update of 3.3 (TODO(#1129)); level path, detail line, standing, walking, mental state
 /// danger; the item handler's request (TODO(#1132)); anomaly = true stored
 /// in the anomaly planner's set. Each run: the same targets and a position
 /// clear of the zones it touches, CH-9's.

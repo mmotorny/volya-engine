@@ -1278,6 +1278,21 @@ fn best_weapon(c: &mut Call, id: u16) -> Result<Option<u16>, String> {
     Ok(best.weapon)
 }
 
+/// Stalker `id`'s best weapon renewed as `best_weapon()` renews it (8.4),
+/// for the engine's own requests (stalker-planner.md 3.4).
+pub(crate) fn renew_best_weapon(ctx: &Context, id: u16) -> Result<Option<u16>, String> {
+    let system = ctx.system();
+    let mut objects = ctx.objects.borrow_mut();
+    let mut state = ctx.state.borrow_mut();
+    let mut call = Call {
+        ctx,
+        objects: &mut objects,
+        state: &mut state,
+        system,
+    };
+    best_weapon(&mut call, id)
+}
+
 /// `enable_attachable_item(b)` (8.1).
 fn enable_attachable(c: &mut Call, id: u16, b: bool) {
     let holder = c.state.holder(id);
@@ -1334,7 +1349,7 @@ impl Scripts {
         Ok(())
     }
 
-    fn inventory_context(&self) -> Result<Context, Error> {
+    pub(crate) fn inventory_context(&self) -> Result<Context, Error> {
         self.inventory_state
             .as_ref()
             .map(|r| r.ctx.clone())

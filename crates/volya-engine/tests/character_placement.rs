@@ -117,10 +117,10 @@ fn a_stalker_the_scripts_move_is_drawn_where_his_engine_object_is() {
     drop(sim);
 
     // Spawned in the scripts unbound: the engine spawns no stalker in the
-    // scripts yet (TODO(#1077)), and his think step can't run in a level
-    // yet (TODO(#1205)). The scripts send him to the campfire seat
-    // (stalker-movement.md 7), and the fake movement at his think step's
-    // end places him there (FAKE(#1234)).
+    // scripts yet (TODO(#1077)), so his root holds no scheme's actions and
+    // its own would steer him. The scripts send him to the campfire seat
+    // under script control (stalker-movement.md 7), and the fake movement
+    // at his think step's end places him there (FAKE(#1234)).
     let scripts = app.game_scripts().unwrap();
     let spawned_already = scripts.objects().borrow().get(stalker).is_some();
     assert!(!spawned_already, "spawned in the scripts already");
