@@ -900,6 +900,10 @@ pub struct GameObjects {
     /// The stalkers' root planners' stored sets, by stalker, which another
     /// stalker's combat reads (stalker-combat.md 3.4).
     pub(crate) root_storages: BTreeMap<u16, crate::action_planner::PropertyStorage>,
+    /// The engine's shared generator (original-determinism.md 2.2), the
+    /// patrol point choice's (character-paths.md 6.5); `None` in runs
+    /// without the engine.
+    pub random: Option<volya_engine_core::particles::random::Shared>,
 }
 
 /// What the engine gives an object as it spawns beyond its spawn data

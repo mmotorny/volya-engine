@@ -618,6 +618,12 @@ fn api(message: &str) -> Error {
 }
 
 impl Scripts {
+    /// The game's patrol paths, once the level's names are registered.
+    pub(crate) fn patrol_paths(&self) -> Option<Rc<PatrolPaths>> {
+        let r = self.level_state.as_ref()?;
+        r.ctx.state.borrow().patrol_paths.clone()
+    }
+
     /// Registers the level's names (1.2, 1.3) over `state`: after the game
     /// object basics (whose objects and services it shares, and whose
     /// object event callbacks made `level` a table), before

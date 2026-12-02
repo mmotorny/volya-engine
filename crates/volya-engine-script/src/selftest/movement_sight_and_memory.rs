@@ -36,6 +36,7 @@ pub const SECTIONS: &[(&str, Check)] = &[
     ("3 stalker movement", stalker_movement),
     ("3 stalker movement walking (CH-10)", walking),
     ("4 paths and patrol paths", paths),
+    ("4 patrol paths walked (CH-9 6.4)", patrol_walking),
     ("5 space restrictions", restrictions),
     ("5 space restrictions in effect", restrictions_in_effect),
     ("6 sight", sight),
@@ -86,7 +87,8 @@ decrease_value = 0.01\r\nvelocity_factor = 0.5\r\nluminocity_factor = 0.5\r\n\
 transparency_threshold = 0.4\r\n",
     movement_speeds!(),
     "[dog]\r\npanic_threshold = 0.1\r\n[bloodsucker]\r\npanic_threshold = 0.2\r\n\
-[zombie]\r\npanic_threshold = 0.5\r\n[no_threshold]\r\n[no_speeds]\r\npanic_threshold = 0\r\n"
+[zombie]\r\npanic_threshold = 0.5\r\n[no_threshold]\r\n[no_speeds]\r\npanic_threshold = 0\r\n\
+[wpn_ak74]\r\nanimation_slot = 2\r\n"
 );
 
 /// A level with the patrol path `walk` of three points.
@@ -515,7 +517,8 @@ eq(s:path_completed(), false, "before the update")
         s.is_some_and(|s| s.movement.path_completed())
     };
     while !completed(&t) && updates < 100 {
-        t.s.stalker_movement_update(STALKER);
+        t.s.stalker_movement_update(STALKER)
+            .map_err(|e| e.message)?;
         updates += 1;
         for _ in 0..5 {
             now += 20;
@@ -546,7 +549,8 @@ eq(s:path_completed(), false, "a new destination")
         ),
     )?;
     for _ in 0..2 {
-        t.s.stalker_movement_update(STALKER);
+        t.s.stalker_movement_update(STALKER)
+            .map_err(|e| e.message)?;
     }
     run(
         &mut t.s,
@@ -561,7 +565,8 @@ s:set_movement_type(2)
 "#
         ),
     )?;
-    t.s.stalker_movement_update(STALKER);
+    t.s.stalker_movement_update(STALKER)
+        .map_err(|e| e.message)?;
     let at = t.objects.borrow().get(STALKER).map(|o| o.placement[3]);
     for _ in 0..5 {
         now += 20;
@@ -579,6 +584,89 @@ s:set_movement_type(2)
 local s = obj({STALKER})
 eq(s:movement_type(), 2, "told to stand")
 eq(s:path_completed(), false, "and its new path isn't completed")
+"#
+        ),
+    )
+}
+
+/// character-paths.md 6.4, 6.5 through the members of 4.1: a stalker on
+/// the first point of a patrol path of two points linked both ways, told
+/// to walk it with `patrol.start` and `patrol.continue`, reaches its start
+/// point at once and then walks to and fro, `patrol_path_in_point` called
+/// on each point and the extrapolate callback once per detail path, with
+/// the current point.
+pub fn patrol_walking() -> Result<(), String> {
+    use volya_engine_formats::patrol_path::{PathLink, PathPoint, PatrolPath, PatrolPaths};
+    let mut t = state()?;
+    let level = Rc::new(RefCell::new(crate::level::LevelState::new()));
+    let point = |i: u32, z: f32, vertex: u32| PathPoint {
+        name: format!("walk_{i}"),
+        position: [0.0, 0.0, z],
+        flags: 0,
+        level_vertex: vertex,
+        game_vertex: 0,
+    };
+    let link = |from, to| PathLink {
+        from,
+        to,
+        weight: 1.0,
+    };
+    level.borrow_mut().patrol_paths = Some(Rc::new(PatrolPaths::from_paths(vec![PatrolPath {
+        name: "walk".into(),
+        points: vec![point(0, 0.0, 0), point(1, 1.4, 2)],
+        links: vec![link(0, 1), link(1, 0)],
+    }])));
+    t.s.register_level(level).map_err(|e| e.message)?;
+    t.s.start_level(crate::level::Level {
+        name: None,
+        bounding_volume: ([0.0; 3], [1.4, 10.0, 1.4]),
+        vertices: Some(super::level::grid()),
+    })
+    .map_err(|e| e.message)?;
+    run(
+        &mut t.s,
+        "4 patrol paths walked, the request",
+        &format!(
+            r#"
+local s = obj({STALKER})
+reached, asked = {{}}, {{}}
+s:set_callback(callback.patrol_path_in_point, function(o, kind, i)
+  table.insert(reached, i)
+end)
+s:set_patrol_extrapolate_callback(function(i)
+  table.insert(asked, i)
+  return true
+end)
+s:set_patrol_path("walk", 0, 1, false)
+s:set_path_type(2)
+s:set_movement_type(0)
+s:set_mental_state(1)
+"#
+        ),
+    )?;
+    let mut now = 0;
+    t.s.client_updates(now, false);
+    for _ in 0..80 {
+        t.s.stalker_movement_update(STALKER)
+            .map_err(|e| e.message)?;
+        for _ in 0..5 {
+            now += 20;
+            t.s.client_updates(now, false);
+        }
+    }
+    run(
+        &mut t.s,
+        "4 patrol paths walked",
+        &format!(
+            r#"
+local s = obj({STALKER})
+eq(#reached >= 4, true, "points reached: " .. #reached)
+eq(reached[1], 0, "the start point, reached at once")
+eq(reached[2], 1, "then the other")
+eq(reached[3], 0, "and back (patrol.continue)")
+eq(asked[1], 1, "the extrapolate callback with the current point")
+eq(#asked >= #reached - 1, true, "once per detail path")
+eq(s:path_completed(), false, "a continuing route")
 "#
         ),
     )
@@ -609,7 +697,7 @@ eq(s:location_on_path(15, out), s:level_vertex_id(),
   "location_on_path without a detail path: the level vertex (CH-10 5.4)")
 eq(out.x, 0, "out is the position first")
 eq(s:location_on_path(15, nil), -1, "location_on_path without out")
-raises(function() return s:extrapolate_length() end, "TODO(#1129)", "its first value")
+eq(s:extrapolate_length(), 8, "its first value, the detail path's")
 s:extrapolate_length(2.5)
 eq(s:extrapolate_length(), 2.5, "extrapolate_length")
 raises(function() return s:movement_enabled() end, "TODO(#1129)", "its first value")
@@ -1000,7 +1088,7 @@ s:play_cycle("idle")
 s:play_cycle("idle", false)
 s:set_queue_size(3)
 eq(s:weapon_unstrapped(), true, "no strappable active item")
-raises(function() return obj({RIFLE}):animation_slot() end, "TODO(#1132)", "animation_slot")
+eq(obj({RIFLE}):animation_slot(), 2, "a weapon's animation_slot (weapon-attachment.md 1.4)")
 obj({DOG}):hide_weapon()
 s:restore_weapon()
 "#

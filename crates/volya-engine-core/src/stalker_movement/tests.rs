@@ -5,6 +5,7 @@ use super::detail_path::{Build, build};
 use super::*;
 use crate::simulation::level_graph::{Accessibility, LevelGraph};
 use volya_engine_formats::level_ai::{LevelAi, LevelAiHeader, LevelAiLinks, NO_LINK};
+use volya_engine_formats::patrol_path::{PathLink, PathPoint as PatrolPoint};
 
 const C: f32 = 0.7;
 
@@ -177,6 +178,15 @@ struct Level {
     links: LevelAiLinks,
     accessibility: Accessibility,
     log: Vec<String>,
+    /// The level's patrol paths.
+    patrol_paths: Vec<PatrolPath>,
+    /// Positions that are not accessible.
+    inaccessible: Vec<[f32; 3]>,
+    /// The shared generator's next draws.
+    draws: Vec<u32>,
+    /// The game graph's vertices and the game path its search gives.
+    game_vertices: Vec<GameVertex>,
+    game_path: Option<Vec<u16>>,
 }
 
 impl Level {
@@ -187,6 +197,11 @@ impl Level {
             links,
             accessibility: Accessibility::default(),
             log: Vec::new(),
+            patrol_paths: Vec::new(),
+            inaccessible: Vec::new(),
+            draws: Vec::new(),
+            game_vertices: Vec::new(),
+            game_path: None,
         }
     }
 
@@ -227,6 +242,36 @@ impl Paths for Level {
 
     fn log(&mut self, message: String) {
         self.log.push(message);
+    }
+
+    fn accessible_position(&mut self, p: [f32; 3]) -> bool {
+        !self.inaccessible.contains(&p)
+    }
+
+    fn vertex_count(&mut self) -> u32 {
+        self.ai.len() as u32
+    }
+
+    fn draw(&mut self) -> u32 {
+        self.draws.pop().unwrap_or(0)
+    }
+
+    fn patrol_path(&mut self, name: &[u8]) -> Option<PatrolPath> {
+        (self.patrol_paths.iter())
+            .find(|p| p.name.as_bytes() == name)
+            .cloned()
+    }
+
+    fn game_path(&mut self, _goal: u16) -> Result<Option<Vec<u16>>, String> {
+        Ok(self.game_path.clone())
+    }
+
+    fn game_vertex(&mut self, vertex: u16) -> Option<GameVertex> {
+        self.game_vertices.get(usize::from(vertex)).copied()
+    }
+
+    fn report(&mut self) -> (String, [String; 4]) {
+        ("walker".into(), Default::default())
     }
 }
 
@@ -328,11 +373,19 @@ fn walk_to(
         level_vertex: vertex(start.0, start.1),
         enabled: true,
         outdated: false,
+        extrapolate_length: DEFAULT_EXTRAPOLATE_LENGTH,
     };
     let mut trail = vec![at.position];
     // Updates every 100 ms, frames every 20 ms.
     for update in 0..400 {
-        m.update(&config, &mut request, sight, at, level);
+        m.update(
+            &config,
+            &mut request,
+            sight,
+            at,
+            level,
+            &mut PatrolState::default(),
+        );
         at.outdated = false;
         if update == 0 {
             assert_eq!(m.state, STATE_TAKE, "the search stops at 5");
@@ -393,9 +446,24 @@ fn a_walker_facing_away_turns_first() {
         level_vertex: vertex(5, 5),
         enabled: true,
         outdated: false,
+        extrapolate_length: DEFAULT_EXTRAPOLATE_LENGTH,
     };
-    m.update(&config, &mut request, None, at, &mut level);
-    m.update(&config, &mut request, None, at, &mut level);
+    m.update(
+        &config,
+        &mut request,
+        None,
+        at,
+        &mut level,
+        &mut PatrolState::default(),
+    );
+    m.update(
+        &config,
+        &mut request,
+        None,
+        at,
+        &mut level,
+        &mut PatrolState::default(),
+    );
     assert_eq!(m.state, STATE_FOLLOW);
     let d = m.detail.as_ref().unwrap();
     let segment = d.segment_heading().unwrap();
@@ -426,9 +494,24 @@ fn without_a_body_or_time_the_walk_ends_at_once() {
         level_vertex: vertex(5, 5),
         enabled: true,
         outdated: false,
+        extrapolate_length: DEFAULT_EXTRAPOLATE_LENGTH,
     };
-    m.update(&config, &mut request, None, at, &mut level);
-    m.update(&config, &mut request, None, at, &mut level);
+    m.update(
+        &config,
+        &mut request,
+        None,
+        at,
+        &mut level,
+        &mut PatrolState::default(),
+    );
+    m.update(
+        &config,
+        &mut request,
+        None,
+        at,
+        &mut level,
+        &mut PatrolState::default(),
+    );
     assert!(m.speed > 0.0 && m.state == STATE_FOLLOW);
     // character-bodies.md 3.2 item 1: nothing changes.
     let (detail, speed) = (m.detail.clone(), m.speed);
@@ -467,12 +550,34 @@ fn told_to_stand_it_stops_at_once() {
         level_vertex: vertex(5, 5),
         enabled: true,
         outdated: false,
+        extrapolate_length: DEFAULT_EXTRAPOLATE_LENGTH,
     };
-    m.update(&config, &mut request, None, at, &mut level);
-    m.update(&config, &mut request, None, at, &mut level);
+    m.update(
+        &config,
+        &mut request,
+        None,
+        at,
+        &mut level,
+        &mut PatrolState::default(),
+    );
+    m.update(
+        &config,
+        &mut request,
+        None,
+        at,
+        &mut level,
+        &mut PatrolState::default(),
+    );
     assert!(m.speed > 0.0);
     request.movement_type = STAND;
-    m.update(&config, &mut request, None, at, &mut level);
+    m.update(
+        &config,
+        &mut request,
+        None,
+        at,
+        &mut level,
+        &mut PatrolState::default(),
+    );
     assert_eq!((m.speed, m.current.movement_type), (0.0, STAND));
     assert_eq!(m.body_turn_rate, PI / 2.0, "free, without a path");
     assert_eq!(m.frame(0.1, at.position, true, true), Walk::Stand);
@@ -493,8 +598,16 @@ fn without_a_path_it_takes_the_working_states() {
         level_vertex: vertex(5, 5),
         enabled: true,
         outdated: false,
+        extrapolate_length: DEFAULT_EXTRAPOLATE_LENGTH,
     };
-    m.update(&config, &mut request, None, at, &mut level);
+    m.update(
+        &config,
+        &mut request,
+        None,
+        at,
+        &mut level,
+        &mut PatrolState::default(),
+    );
     assert_eq!(
         m.current,
         CurrentStates {
@@ -508,7 +621,14 @@ fn without_a_path_it_takes_the_working_states() {
         (PI / 2.0, 3.0 * PI / 2.0)
     );
     request.mental_state = DANGER;
-    m.update(&config, &mut request, None, at, &mut level);
+    m.update(
+        &config,
+        &mut request,
+        None,
+        at,
+        &mut level,
+        &mut PatrolState::default(),
+    );
     assert_eq!(m.body_turn_rate, TAU);
 }
 
@@ -647,6 +767,7 @@ fn the_run_test() {
             point(1.0, 1.5),
         ],
         current: 0,
+        extension: 0,
     });
     m.current = CurrentStates::of(entry.code);
     m.run_test([0.0, 0.0, 0.0]);
@@ -660,6 +781,7 @@ fn the_run_test() {
             point(1.0, 2.5),
         ],
         current: 0,
+        extension: 0,
     });
     m.current = CurrentStates::of(entry.code);
     m.run_test([0.0, 0.0, 0.0]);
@@ -677,6 +799,7 @@ fn location_on_path() {
     let d = DetailPath {
         points: vec![point(0.0, 1), point(1.0, 2), point(5.0, 3), point(6.0, 4)],
         current: 0,
+        extension: 0,
     };
     assert_eq!(d.location(2.0), Some(([0.0, 0.0, 5.0], 3)));
     assert_eq!(d.location(10.0), Some(([0.0, 0.0, 6.0], 4)));
@@ -716,6 +839,7 @@ fn at_stand_point(m: &mut Movement, h: f32) -> f32 {
             point(2.0, 0x8000_008a),
         ],
         current: 0,
+        extension: 0,
     });
     m.body.heading = h;
     m.current_states(&config());
@@ -786,4 +910,467 @@ fn arcs_start_and_end_at_their_states() {
     let last = points.last().unwrap();
     assert_eq!((last.position[0], last.position[2]), (end[0], end[2]));
     assert!(b.candidates.iter().any(|e| e.code == last.entry.code));
+}
+
+/// A patrol path `name` through grid cells `cells` (their positions and
+/// vertices; flags `flags`), linked by `links` of weight 1.
+fn patrol_path(
+    name: &str,
+    cells: &[(u32, u32)],
+    flags: &[u32],
+    links: &[(u32, u32)],
+) -> PatrolPath {
+    PatrolPath {
+        name: name.into(),
+        points: (cells.iter().zip(flags))
+            .enumerate()
+            .map(|(i, (&(c, r), &flags))| PatrolPoint {
+                name: format!("{name}_{i}"),
+                position: position(c, r),
+                flags,
+                level_vertex: vertex(c, r),
+                game_vertex: 0,
+            })
+            .collect(),
+        links: (links.iter())
+            .map(|&(from, to)| PathLink {
+                from,
+                to,
+                weight: 1.0,
+            })
+            .collect(),
+    }
+}
+
+/// What a run of updates met: the callbacks and the fatal error.
+#[derive(Debug, Default)]
+struct Met {
+    in_point: Vec<(u32, [f32; 3])>,
+    extrapolate: Vec<u32>,
+    fatal: Option<String>,
+}
+
+/// `updates` updates of a walker from `start` (every 100 ms, frames every
+/// 20 ms), each stopping callback answered as the stalker binder does
+/// (character-paths.md 7: extrapolate on a point without flags); it ends
+/// early when `done` holds. What it met and where it ended.
+fn patrol_run(
+    level: &mut Level,
+    m: &mut Movement,
+    request: &mut Request,
+    patrol: &mut PatrolState,
+    start: (u32, u32),
+    updates: usize,
+    done: impl Fn(&Movement, &Met) -> bool,
+) -> (Met, [f32; 3]) {
+    let config = config();
+    let mut met = Met::default();
+    let mut at = Situation {
+        position: position(start.0, start.1),
+        level_vertex: vertex(start.0, start.1),
+        enabled: true,
+        outdated: false,
+        extrapolate_length: DEFAULT_EXTRAPOLATE_LENGTH,
+    };
+    for _ in 0..updates {
+        let mut pending = m.update(&config, request, None, at, level, patrol);
+        while let Some(p) = pending {
+            match p {
+                Pending::InPoint(i) => met.in_point.push((i, at.position)),
+                Pending::Extrapolate(i) => {
+                    met.extrapolate.push(i);
+                    let name = patrol.name.clone().unwrap();
+                    let path = level.patrol_path(&name).unwrap();
+                    m.answer_extrapolate(path.points[i as usize].flags == 0);
+                }
+                Pending::Fatal(message) => {
+                    met.fatal = Some(message);
+                    return (met, at.position);
+                }
+            }
+            pending = m.resume(&config, None, at, level, patrol);
+        }
+        for _ in 0..5 {
+            if let Some(p) = m.frame(0.02, at.position, true, true).position() {
+                at.position = p;
+                at.level_vertex = level.level_vertex_of(p).unwrap();
+            }
+        }
+        if done(m, &met) {
+            break;
+        }
+    }
+    (met, at.position)
+}
+
+fn walking_free(path_type: i32) -> Request {
+    Request {
+        body_state: STANDING,
+        movement_type: WALK,
+        mental_state: FREE,
+        path_type,
+        ..Request::default()
+    }
+}
+
+fn indices(met: &Met) -> Vec<u32> {
+    met.in_point.iter().map(|p| p.0).collect()
+}
+
+#[test]
+fn a_walker_walks_its_patrol_path_round() {
+    // character-paths.md 6.4, 6.5, 8: `move_mgr`'s setting (nearest start,
+    // continue route, random), a loop of three points; the middle one has
+    // flags, so its path is not extrapolated.
+    let mut level = Level::new();
+    level.patrol_paths.push(patrol_path(
+        "walk",
+        &[(5, 10), (15, 10), (15, 20)],
+        &[0, 1, 0],
+        &[(0, 1), (1, 2), (2, 0)],
+    ));
+    let mut m = Movement::default();
+    let mut request = walking_free(PATROL_PATH);
+    let mut patrol = PatrolState {
+        name: Some(b"walk".to_vec()),
+        start_type: patrol::NEAREST,
+        route_type: 1,
+        random: true,
+        ..PatrolState::default()
+    };
+    let (met, _) = patrol_run(
+        &mut level,
+        &mut m,
+        &mut request,
+        &mut patrol,
+        (6, 5),
+        3000,
+        |_, met| met.in_point.len() >= 5,
+    );
+    assert_eq!(met.fatal, None);
+    assert!(level.log.is_empty(), "{:?}", level.log);
+    // The nearest point first, then round the loop by the links.
+    let order = indices(&met);
+    assert!(order.len() >= 5, "{order:?}");
+    assert_eq!(order[..5], [0, 1, 2, 0, 1]);
+    // Each point reached where it lies (the walk ends on the last point
+    // before the extension).
+    for (i, at) in &met.in_point {
+        let p = level.patrol_paths[0].points[*i as usize].position;
+        assert!(xz_distance(*at, p) < 0.05, "point {i}: {at:?}");
+    }
+    // One extrapolate question per detail path built, for the current
+    // point.
+    assert_eq!(met.extrapolate[..3], [0, 1, 2]);
+    assert!(!m.path_completed(), "a continuing route never finishes");
+}
+
+#[test]
+fn an_extrapolated_path_ends_before_its_extension() {
+    // stalker-movement.md 5.4: the extension past the last point; the path
+    // counts as finished at the last point before it.
+    let mut level = Level::new();
+    level
+        .patrol_paths
+        .push(patrol_path("walk", &[(5, 15), (5, 25)], &[0, 0], &[(0, 1)]));
+    let mut m = Movement::default();
+    let mut request = walking_free(PATROL_PATH);
+    let mut patrol = PatrolState {
+        name: Some(b"walk".to_vec()),
+        ..PatrolState::default()
+    };
+    patrol_run(
+        &mut level,
+        &mut m,
+        &mut request,
+        &mut patrol,
+        (5, 5),
+        2,
+        |_, _| false,
+    );
+    assert_eq!(m.state, STATE_FOLLOW);
+    let d = m.detail.as_ref().unwrap();
+    assert_eq!(d.extension, 1);
+    assert_eq!(d.end(), d.points.len() - 2);
+    let (end, extension) = (d.points[d.end()], *d.points.last().unwrap());
+    assert!(xz_distance(end.position, position(5, 15)) < 1e-3);
+    assert!((xz_distance(end.position, extension.position) - 8.0).abs() < 1e-3);
+    // The body's drive sees the path up to its end.
+    assert_eq!(m.aim().unwrap().points.len(), d.points.len() - 1);
+}
+
+#[test]
+fn a_stop_route_finishes_at_its_last_point() {
+    // 6.5 step 3: with no next point and `patrol.stop`, the path is
+    // finished: `path_completed()`.
+    let mut level = Level::new();
+    level.patrol_paths.push(patrol_path(
+        "walk",
+        &[(5, 10), (10, 10)],
+        &[0, 0],
+        &[(0, 1)],
+    ));
+    let mut m = Movement::default();
+    let mut request = walking_free(PATROL_PATH);
+    let mut patrol = PatrolState {
+        name: Some(b"walk".to_vec()),
+        start_type: patrol::START,
+        route_type: patrol::STOP,
+        ..PatrolState::default()
+    };
+    let (met, end) = patrol_run(
+        &mut level,
+        &mut m,
+        &mut request,
+        &mut patrol,
+        (5, 5),
+        2000,
+        |m, _| m.path_completed(),
+    );
+    assert!(m.path_completed());
+    assert!(patrol.finished);
+    assert_eq!(indices(&met), [0, 1]);
+    assert!(xz_distance(end, position(10, 10)) < 0.05, "{end:?}");
+    // A patrol path out of date starts again.
+    patrol.outdated = true;
+    patrol_run(
+        &mut level,
+        &mut m,
+        &mut request,
+        &mut patrol,
+        (10, 10),
+        1,
+        |_, _| false,
+    );
+    assert!(!patrol.finished);
+    assert_eq!(patrol.current, 0);
+}
+
+#[test]
+fn a_walker_on_its_start_point_has_reached_it() {
+    // 6.5: within 0.1 m of the start point on each axis it counts as
+    // reached at once, and the next point is chosen.
+    let mut level = Level::new();
+    level.patrol_paths.push(patrol_path(
+        "walk",
+        &[(5, 5), (5, 10)],
+        &[0, 0],
+        &[(0, 1), (1, 0)],
+    ));
+    let mut m = Movement::default();
+    let mut request = walking_free(PATROL_PATH);
+    let mut patrol = PatrolState {
+        name: Some(b"walk".to_vec()),
+        route_type: 1,
+        ..PatrolState::default()
+    };
+    let (met, _) = patrol_run(
+        &mut level,
+        &mut m,
+        &mut request,
+        &mut patrol,
+        (5, 5),
+        1,
+        |_, _| false,
+    );
+    assert_eq!(indices(&met), [0]);
+    assert_eq!((patrol.previous, patrol.current), (0, 1));
+    assert_eq!(m.state, STATE_TAKE);
+}
+
+#[test]
+fn start_points() {
+    // 6.5's table.
+    use patrol::Start::{Point, Unestablished};
+    let mut level = Level::new();
+    let path = patrol_path(
+        "p",
+        &[(0, 0), (9, 9), (3, 3), (6, 6)],
+        &[0; 4],
+        &[(3, 2), (3, 1)],
+    );
+    let start = |state: &PatrolState, level: &mut Level, at: (u32, u32)| {
+        patrol::start_point(state, &path, position(at.0, at.1), level)
+    };
+    let mut state = PatrolState::default();
+    assert_eq!(start(&state, &mut level, (9, 9)), Point(0));
+    state.start_type = patrol::HIGHEST;
+    assert_eq!(start(&state, &mut level, (0, 0)), Point(3));
+    state.start_type = patrol::NEAREST;
+    assert_eq!(start(&state, &mut level, (6, 5)), Point(3));
+    // The nearest whose position is accessible.
+    level.inaccessible.push(position(6, 6));
+    assert_eq!(start(&state, &mut level, (6, 5)), Point(2));
+    level.inaccessible.clear();
+    state.start_type = patrol::CUSTOM;
+    assert_eq!(start(&state, &mut level, (0, 0)), Unestablished);
+    state.start = 2;
+    assert_eq!(start(&state, &mut level, (0, 0)), Point(2));
+    // Next: the point after the previous one; after the last, a link of
+    // it; without a previous point, the nearest.
+    state.start_type = patrol::NEXT;
+    state.previous = 0;
+    assert_eq!(start(&state, &mut level, (0, 0)), Point(1));
+    state.previous = 3;
+    assert_eq!(start(&state, &mut level, (0, 0)), Point(2));
+    state.previous = -1;
+    assert_eq!(start(&state, &mut level, (9, 8)), Point(1));
+}
+
+#[test]
+fn the_next_point_by_weights() {
+    // 6.5 step 2: with the random flag, r = draw · (sum of weights) /
+    // 32,767 and the first candidate whose running sum reaches r; the
+    // previous point is no candidate.
+    let mut level = Level::new();
+    let mut path = patrol_path(
+        "p",
+        &[(0, 0), (1, 1), (2, 2), (3, 3)],
+        &[0; 4],
+        &[(0, 1), (0, 2), (0, 3)],
+    );
+    path.links[1].weight = 2.0;
+    let fresh = PatrolState {
+        random: true,
+        route_type: patrol::STOP,
+        current: 0,
+        previous: 1,
+        ..PatrolState::default()
+    };
+    // Candidates 2 (weight 2) and 3 (weight 1): r = draw · 3 / 32,767.
+    let mut state = fresh.clone();
+    level.draws = vec![30_000];
+    patrol::advance(&mut state, &path, 0, &mut level);
+    assert_eq!((state.previous, state.current), (0, 3));
+    let mut state = fresh.clone();
+    level.draws = vec![20_000];
+    patrol::advance(&mut state, &path, 0, &mut level);
+    assert_eq!(state.current, 2);
+    // Without the flag, the first candidate.
+    let mut state = PatrolState {
+        random: false,
+        ..fresh
+    };
+    patrol::advance(&mut state, &path, 0, &mut level);
+    assert_eq!(state.current, 2);
+    // Only the previous point linked: `patrol.continue` goes back, stop
+    // finishes.
+    let back = patrol_path("b", &[(0, 0), (1, 1)], &[0; 2], &[(1, 0)]);
+    let mut state = PatrolState {
+        current: 1,
+        previous: 0,
+        route_type: 1,
+        ..PatrolState::default()
+    };
+    patrol::advance(&mut state, &back, 1, &mut level);
+    assert_eq!(
+        (state.previous, state.current, state.finished),
+        (1, 0, false)
+    );
+    let mut state = PatrolState {
+        current: 1,
+        previous: 0,
+        route_type: patrol::STOP,
+        ..PatrolState::default()
+    };
+    patrol::advance(&mut state, &back, 1, &mut level);
+    assert_eq!((state.current, state.finished), (1, true));
+}
+
+#[test]
+fn no_accessible_patrol_point_is_fatal() {
+    // 6.5: the restriction lines, then the fatal error.
+    let mut level = Level::new();
+    level
+        .patrol_paths
+        .push(patrol_path("walk", &[(5, 10)], &[0], &[]));
+    level.inaccessible.push(position(5, 10));
+    let mut m = Movement::default();
+    let mut request = walking_free(PATROL_PATH);
+    let mut patrol = PatrolState {
+        name: Some(b"walk".to_vec()),
+        start_type: patrol::NEAREST,
+        ..PatrolState::default()
+    };
+    let (met, _) = patrol_run(
+        &mut level,
+        &mut m,
+        &mut request,
+        &mut patrol,
+        (5, 5),
+        1,
+        |_, _| false,
+    );
+    assert_eq!(
+        met.fatal.as_deref(),
+        Some("any vertex in patrol path [walk] in inaccessible for object [walker]")
+    );
+    assert_eq!(level.log.len(), 4);
+    assert_eq!(level.log[0], "DEFAULT OUT RESTRICTIONS :");
+}
+
+#[test]
+fn a_walker_follows_its_game_path() {
+    // character-paths.md 6.2: the game path's vertices one by one, each a
+    // level stretch toward its level vertex, extrapolated; done, state 8.
+    let mut level = Level::new();
+    let on = |c: u32, r: u32| GameVertex {
+        level_vertex: vertex(c, r),
+        on_level: true,
+    };
+    level.game_vertices = vec![on(5, 5), on(5, 15), on(12, 15)];
+    level.game_path = Some(vec![0, 1, 2]);
+    let mut patrol = PatrolState::default();
+    let mut m = Movement::default();
+    let mut request = Request {
+        dest_game_vertex: Some(2),
+        ..walking_free(GAME_PATH)
+    };
+    let (met, end) = patrol_run(
+        &mut level,
+        &mut m,
+        &mut request,
+        &mut patrol,
+        (5, 5),
+        2000,
+        |m, _| m.path_completed(),
+    );
+    assert!(met.in_point.is_empty() && met.extrapolate.is_empty());
+    assert!(m.path_completed(), "state {}", m.state);
+    assert!(xz_distance(end, position(12, 15)) < 0.05, "{end:?}");
+    assert_eq!(m.game_path.as_ref().unwrap().1, 2);
+    assert_eq!(m.detail.as_ref().unwrap().extension, 1);
+    // Without a destination nothing is built.
+    let mut m = Movement::default();
+    let mut request = walking_free(GAME_PATH);
+    patrol_run(
+        &mut level,
+        &mut m,
+        &mut request,
+        &mut patrol,
+        (5, 5),
+        2,
+        |_, _| false,
+    );
+    assert_eq!(
+        (m.state, m.detail.is_none()),
+        (STATE_GAME_DESTINATION, true)
+    );
+    // A vertex on another level ends the building: state 9.
+    level.game_vertices[1].on_level = false;
+    let mut m = Movement::default();
+    let mut request = Request {
+        dest_game_vertex: Some(2),
+        ..walking_free(GAME_PATH)
+    };
+    patrol_run(
+        &mut level,
+        &mut m,
+        &mut request,
+        &mut patrol,
+        (5, 5),
+        2,
+        |_, _| false,
+    );
+    assert_eq!(m.state, STATE_OTHER_LEVEL);
 }

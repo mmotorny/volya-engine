@@ -1642,6 +1642,11 @@ mod movement_sight_and_memory {
     }
 
     #[test]
+    fn patrol_paths_walked() {
+        section(checks::patrol_walking);
+    }
+
+    #[test]
     fn space_restrictions() {
         section(checks::restrictions);
     }

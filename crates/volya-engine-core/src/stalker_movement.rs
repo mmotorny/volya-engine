@@ -4,24 +4,27 @@
 //! Stalker movement (docs/behavior/stalker-movement.md, CH-10, cited by
 //! section): the speeds of `[stalker_movement_speeds]` and the travel
 //! table built from them (1, 2), the movement update that turns the
-//! movement request into current states and speeds over the level path
-//! pipeline (3, 4; docs/behavior/character-paths.md 6.1), the detail path
-//! ([`detail_path`], 5), walking along it and the turning of body and head
-//! (6).
+//! movement request into current states and speeds over the path
+//! pipelines of the level, game and patrol path types (3, 4;
+//! docs/behavior/character-paths.md 6.1, 6.2, 6.4; [`patrol`]), the detail
+//! path ([`detail_path`], 5), walking along it and the turning of body and
+//! head (6).
 //!
 //! [`Movement`] keeps one stalker's state. [`Movement::update`] is the
 //! scheduled update's part (3.1, 6.2, 6.3), [`Movement::frame`] the
 //! per-frame part (6.1, 6.4). What they need of the level and of the
-//! stalker's restrictions comes through [`Paths`].
+//! stalker's restrictions comes through [`Paths`]. An update stops at each
+//! script callback its pipeline calls ([`Pending`]): the caller calls it
+//! and the update goes on with [`Movement::resume`].
 //!
 //! Left to others: the stand-path flag is switched only by the combat
 //! planner's action 35 (CH-18), which doesn't exist yet, so it stays off;
-//! the script-control step (3.1 step 3) is CH-24's; the game and patrol
-//! path pipelines are CH-9's (4); the body that moves a walking stalker is
+//! the script-control step (3.1 step 3) is CH-24's; the body that moves a walking stalker is
 //! PH-22's (6.1 step 3; [`crate::creature_body`]), [`Walk`] what a frame
 //! asks of it.
 
 pub mod detail_path;
+pub mod patrol;
 
 #[cfg(test)]
 mod tests;
@@ -31,6 +34,9 @@ use std::f32::consts::{FRAC_PI_2, FRAC_PI_4, FRAC_PI_8, PI, TAU};
 use volya_engine_formats::ltx::{Config, value};
 
 pub use detail_path::{Ground, PathPoint};
+pub use patrol::PatrolState;
+
+use volya_engine_formats::patrol_path::PatrolPath;
 
 /// Body states, movement types and mental states (the scripts' numbers,
 /// X 3).
@@ -108,15 +114,26 @@ pub const CODE_FORWARD: u32 = 0x8000_0000;
 /// The second direction bit (believed backward).
 pub const CODE_SECOND_DIRECTION: u32 = 0x4000_0000;
 
-/// The path-building states of the level path type
-/// (character-paths.md 6.1): none, search the level path, take it, build
-/// the detail path, follow it, the destination reached.
+/// The path-building states (character-paths.md 6): none; the game path
+/// type's choice of its destination, its search and the taking of its next
+/// game vertex (6.2); the patrol path type's choice of a point (6.4); the
+/// level path's search, its taking, the building of the detail path, its
+/// following and the destination reached (6.1); the request to move to
+/// another level (6.2).
 pub const STATE_NONE: i32 = -1;
+pub const STATE_GAME_DESTINATION: i32 = 0;
+pub const STATE_GAME_SEARCH: i32 = 1;
+pub const STATE_GAME_NEXT: i32 = 2;
+pub const STATE_PATROL_POINT: i32 = 3;
 pub const STATE_SEARCH: i32 = 4;
 pub const STATE_TAKE: i32 = 5;
 pub const STATE_BUILD: i32 = 6;
 pub const STATE_FOLLOW: i32 = 7;
 pub const STATE_COMPLETED: i32 = 8;
+pub const STATE_OTHER_LEVEL: i32 = 9;
+
+/// The detail path's extrapolate length when not set (5.4, X 4.2).
+pub const DEFAULT_EXTRAPOLATE_LENGTH: f32 = 8.0;
 
 /// The keys of `[stalker_movement_speeds]` (1.1), in the order they are
 /// read (ours: the table's).
@@ -206,12 +223,12 @@ fn sub(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
     [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
 }
 
-fn length(a: [f32; 3]) -> f32 {
+fn length_of(a: [f32; 3]) -> f32 {
     (a[0] * a[0] + a[1] * a[1] + a[2] * a[2]).sqrt()
 }
 
 fn distance(a: [f32; 3], b: [f32; 3]) -> f32 {
-    length(sub(a, b))
+    length_of(sub(a, b))
 }
 
 /// The speeds of a stalker's `movement_speeds` section (1.1), in
@@ -442,6 +459,9 @@ pub struct Request {
     pub desired_position: Option<[f32; 3]>,
     pub desired_direction: Option<[f32; 3]>,
     pub dest_level_vertex: Option<u32>,
+    /// The game path type's destination (character-paths.md 6.2 state 0):
+    /// the one the engine's own actions set.
+    pub dest_game_vertex: Option<u16>,
 }
 
 impl Default for Request {
@@ -457,6 +477,7 @@ impl Default for Request {
             desired_position: None,
             desired_direction: None,
             dest_level_vertex: None,
+            dest_game_vertex: None,
         }
     }
 }
@@ -523,12 +544,29 @@ pub struct DetailPath {
     pub points: Vec<PathPoint>,
     /// The current point.
     pub current: usize,
+    /// The number of points the extrapolation added past the path's end
+    /// (5.4).
+    pub extension: usize,
 }
 
 impl DetailPath {
-    /// Whether the last point is current (6.1).
+    /// Points `points`, current from point 0, not extrapolated.
+    pub fn new(points: Vec<PathPoint>) -> Self {
+        DetailPath {
+            points,
+            current: 0,
+            extension: 0,
+        }
+    }
+
+    /// The last point before the extension (5.4).
+    pub fn end(&self) -> usize {
+        (self.points.len() - self.extension).saturating_sub(1)
+    }
+
+    /// Whether the last point before the extension is current (5.4, 6.1).
     pub fn finished(&self) -> bool {
-        self.current + 1 >= self.points.len()
+        self.current >= self.end()
     }
 
     /// The x–z heading of the current segment, `None` past the end.
@@ -552,6 +590,34 @@ impl DetailPath {
     }
 }
 
+/// With the extrapolation flag on, `detail` is extended past its last
+/// point along its last segment by `length` metres (5.4): one point there,
+/// with the last point's level vertex and travel entry (TODO(#1870): the
+/// extension's points, their vertices and codes; none for a length of 0
+/// or less or a path without a last segment).
+fn extend(detail: &mut DetailPath, length: f32) {
+    let n = detail.points.len();
+    if n < 2 || length <= 0.0 {
+        return;
+    }
+    let (a, last) = (detail.points[n - 2], detail.points[n - 1]);
+    let d = sub(last.position, a.position);
+    let l = length_of(d);
+    if l <= 0.0 {
+        return;
+    }
+    let k = length / l;
+    detail.points.push(PathPoint {
+        position: [
+            last.position[0] + d[0] * k,
+            last.position[1] + d[1] * k,
+            last.position[2] + d[2] * k,
+        ],
+        ..last
+    });
+    detail.extension = 1;
+}
+
 /// What the movement needs of the level and of the stalker's
 /// restrictions (CH-8, CH-9).
 pub trait Paths {
@@ -570,6 +636,62 @@ pub trait Paths {
     fn detail_path(&mut self, build: &detail_path::Build) -> Option<Vec<PathPoint>>;
     /// A message for the log.
     fn log(&mut self, message: String);
+
+    /// Whether `position` is accessible (character-paths.md 3.4).
+    fn accessible_position(&mut self, _position: [f32; 3]) -> bool {
+        true
+    }
+    /// The level graph's vertex count.
+    fn vertex_count(&mut self) -> u32 {
+        u32::MAX
+    }
+    /// A draw of the shared generator, 0 … 32,767
+    /// (original-determinism.md 2.2).
+    fn draw(&mut self) -> u32 {
+        0
+    }
+    /// The level's patrol path `name` (OS 4).
+    fn patrol_path(&mut self, _name: &[u8]) -> Option<PatrolPath> {
+        None
+    }
+    /// The game path search from the stalker's game vertex to `goal`
+    /// (character-paths.md 6.2 state 1), its log lines written on a
+    /// failure.
+    fn game_path(&mut self, _goal: u16) -> Result<Option<Vec<u16>>, String> {
+        Ok(None)
+    }
+    /// Game vertex `vertex`, as the game path type takes it.
+    fn game_vertex(&mut self, _vertex: u16) -> Option<GameVertex> {
+        None
+    }
+    /// The stalker's name and its default out-, default in-, out- and
+    /// in-restriction texts, for a fatal error's report
+    /// (character-paths.md 6.5).
+    fn report(&mut self) -> (String, [String; 4]) {
+        Default::default()
+    }
+}
+
+/// A game vertex of a game path (character-paths.md 6.2 state 2).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct GameVertex {
+    pub level_vertex: u32,
+    /// It is on the stalker's level.
+    pub on_level: bool,
+}
+
+/// What stops an update until its caller has done it ([`Movement::resume`]).
+#[derive(Clone, Debug, PartialEq)]
+pub enum Pending {
+    /// The callback `patrol_path_in_point` (O, id 9) with the reached
+    /// point's index (character-paths.md 6.5 step 1).
+    InPoint(u32),
+    /// The extrapolate callback (O 8) with the current point's index,
+    /// answered by [`Movement::answer_extrapolate`] (character-paths.md
+    /// 6.4 state 6).
+    Extrapolate(u32),
+    /// A fatal error with this message (console-log.md 3.8).
+    Fatal(String),
 }
 
 /// The stalker as the update sees it.
@@ -582,15 +704,20 @@ pub struct Situation {
     /// Its path was marked to be rebuilt since the last update (X 3, 4,
     /// 5).
     pub outdated: bool,
+    /// The detail path's extrapolate length (X 4.2).
+    pub extrapolate_length: f32,
 }
 
 /// What the level path pipeline is built toward (3.3).
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 struct Destination {
     vertex: Option<u32>,
     desired_position: Option<[f32; 3]>,
     desired_direction: Option<[f32; 3]>,
     path_type: i32,
+    game_vertex: Option<u16>,
+    /// The patrol path, for the patrol path type.
+    patrol: Option<Vec<u8>>,
 }
 
 /// One stalker's movement (3, 6).
@@ -614,6 +741,18 @@ pub struct Movement {
     target: Option<(u32, [f32; 3])>,
     /// The level path found (character-paths.md 5).
     pub level_path: Option<Vec<u32>>,
+    /// The game path found and the index of the game vertex its level
+    /// stretch leads to (character-paths.md 6.2).
+    pub game_path: Option<(Vec<u16>, usize)>,
+    /// The patrol point reached whose callback the update stopped for
+    /// (character-paths.md 6.5).
+    reached: Option<u32>,
+    /// The extrapolate callback's answer the update stopped for.
+    extrapolate: Option<bool>,
+    /// The update's pipeline runs (3.1 steps 2, 4).
+    moving: bool,
+    /// An update stopped for its caller ([`Pending`]).
+    suspended: bool,
     pub detail: Option<DetailPath>,
     /// The current states (3.4).
     pub current: CurrentStates,
@@ -649,6 +788,11 @@ impl Default for Movement {
             destination: None,
             target: None,
             level_path: None,
+            game_path: None,
+            reached: None,
+            extrapolate: None,
+            moving: false,
+            suspended: false,
             detail: None,
             current: CurrentStates {
                 body_state: STANDING,
@@ -697,7 +841,9 @@ impl Movement {
 
     /// The scheduled update's movement (3.1; the script-control step,
     /// CH-24's, is the caller's), then the sight's targets (6.2) and the
-    /// standing torso rule (6.3).
+    /// standing torso rule (6.3); `patrol` the stalker's patrol path (X
+    /// 4.1). It stops at a callback or a fatal error its pipeline meets
+    /// ([`Pending`]), and goes on with [`Self::resume`].
     pub fn update(
         &mut self,
         config: &MovementConfig,
@@ -705,17 +851,19 @@ impl Movement {
         sight: Option<Sight>,
         at: Situation,
         paths: &mut dyn Paths,
-    ) {
+        patrol: &mut PatrolState,
+    ) -> Option<Pending> {
+        self.suspended = false;
         if !at.enabled {
-            return;
+            return None;
         }
         self.outdated |= at.outdated;
         // Step 1.
         self.working = *request;
         // Step 2.
-        let moves = self.working.movement_type != STAND || self.stand_path;
-        if moves {
-            self.path_settings(request);
+        self.moving = self.working.movement_type != STAND || self.stand_path;
+        if self.moving {
+            self.path_settings(request, patrol);
             // Step 4.
             let w = &self.working;
             let (masks, shortest) = masks(w.body_state, w.movement_type, w.mental_state);
@@ -724,47 +872,93 @@ impl Movement {
                 self.outdated = true;
             }
             self.shortest |= shortest;
+            // character-paths.md 6: a patrol path out of date marks the
+            // path to be rebuilt.
+            if self.working.path_type == PATROL_PATH && patrol.outdated {
+                self.outdated = true;
+            }
             if self.outdated {
                 self.restart(paths);
             }
-            self.pipeline(config, at, paths);
         }
+        self.suspended = true;
+        self.resume(config, sight, at, paths, patrol)
+    }
+
+    /// The update stopped for [`Pending`] goes on, its caller having done
+    /// it: the rest of the pipeline (4), then step 5, the sight's targets
+    /// and the torso rule. Nothing when no update stopped.
+    pub fn resume(
+        &mut self,
+        config: &MovementConfig,
+        sight: Option<Sight>,
+        at: Situation,
+        paths: &mut dyn Paths,
+        patrol: &mut PatrolState,
+    ) -> Option<Pending> {
+        if !self.suspended {
+            return None;
+        }
+        if self.moving
+            && let Some(pending) = self.pipeline(config, at, paths, patrol)
+        {
+            if matches!(pending, Pending::Fatal(_)) {
+                self.suspended = false;
+            }
+            return Some(pending);
+        }
+        self.suspended = false;
         // Step 5.
         self.current_states(config);
         self.run_test(at.position);
         self.sight_targets(config, sight);
+        None
+    }
+
+    /// The extrapolate callback's answer (character-paths.md 6.4 state 6)
+    /// for [`Pending::Extrapolate`].
+    pub fn answer_extrapolate(&mut self, on: bool) {
+        self.extrapolate = Some(on);
     }
 
     /// 3.3.
-    fn path_settings(&mut self, request: &mut Request) {
+    fn path_settings(&mut self, request: &mut Request, patrol: &PatrolState) {
         if matches!(self.working.path_type, GAME_PATH | PATROL_PATH) {
             request.desired_position = None;
             self.working.desired_position = None;
         }
+        let path_type = self.working.path_type;
         let destination = Destination {
             vertex: self.working.dest_level_vertex,
             desired_position: self.working.desired_position,
             desired_direction: self.working.desired_direction,
-            path_type: self.working.path_type,
+            path_type,
+            game_vertex: self.working.dest_game_vertex,
+            patrol: (path_type == PATROL_PATH)
+                .then(|| patrol.name.clone())
+                .flatten(),
         };
-        if self.destination != Some(destination) {
+        if self.destination.as_ref() != Some(&destination) {
             self.destination = Some(destination);
             self.outdated = true;
         }
     }
 
     /// A path marked to be rebuilt restarts the pipeline (4): the state
-    /// reset by path type and the destination made accessible
-    /// (character-paths.md 6).
+    /// reset by path type, and for the level path type the destination
+    /// made accessible (character-paths.md 6).
     fn restart(&mut self, paths: &mut dyn Paths) {
         self.state = match self.working.path_type {
+            GAME_PATH => STATE_GAME_DESTINATION,
             LEVEL_PATH => STATE_SEARCH,
-            // TODO(#1522): the game (0) and patrol (2) pipelines
-            // (character-paths.md 6.2, 6.4) build nothing yet.
+            PATROL_PATH => STATE_PATROL_POINT,
             _ => STATE_NONE,
         };
         self.detail = None;
         self.target = None;
+        self.game_path = None;
+        self.reached = None;
+        self.extrapolate = None;
         if self.state == STATE_SEARCH {
             self.target = self.reset_target(paths);
         }
@@ -784,44 +978,196 @@ impl Movement {
         paths.accessible_destination(vertex, end)
     }
 
-    /// The level path type's pipeline (4; character-paths.md 6.1): a
-    /// search stops at state 5 until the next update, which builds the
-    /// detail path (done at once, not deferred).
-    fn pipeline(&mut self, config: &MovementConfig, at: Situation, paths: &mut dyn Paths) {
+    /// The pipeline of the path type (4; character-paths.md 6.1, 6.2,
+    /// 6.4): a search stops at state 5 until the next update, which builds
+    /// the detail path (done at once, not deferred). It stops for a
+    /// callback or a fatal error.
+    fn pipeline(
+        &mut self,
+        config: &MovementConfig,
+        at: Situation,
+        paths: &mut dyn Paths,
+        patrol: &mut PatrolState,
+    ) -> Option<Pending> {
+        let path_type = self.working.path_type;
         loop {
             match self.state {
-                STATE_SEARCH => {
-                    let Some((goal, _)) = self.target else {
-                        return;
+                STATE_GAME_DESTINATION => {
+                    self.game_path = None;
+                    self.working.dest_game_vertex?;
+                    self.state = STATE_GAME_SEARCH;
+                }
+                STATE_GAME_SEARCH => {
+                    let goal = self.working.dest_game_vertex?;
+                    match paths.game_path(goal) {
+                        Err(message) => return Some(Pending::Fatal(message)),
+                        Ok(None) => return None,
+                        Ok(Some(path)) => {
+                            self.game_path = Some((path, 0));
+                            self.state = STATE_GAME_NEXT;
+                        }
+                    }
+                }
+                STATE_GAME_NEXT => {
+                    let (path, at_vertex) = self.game_path.as_mut()?;
+                    // TODO(#1872): the first vertex taken is the one after
+                    // the stalker's own; with none next the path is done.
+                    let Some(&next) = path.get(*at_vertex + 1) else {
+                        self.state = STATE_COMPLETED;
+                        return None;
                     };
+                    *at_vertex += 1;
+                    let vertex = paths.game_vertex(next)?;
+                    if !vertex.on_level {
+                        // TODO(#1872): the request to the simulation object
+                        // to move to the other level.
+                        self.state = STATE_OTHER_LEVEL;
+                        return None;
+                    }
+                    let k = vertex.level_vertex;
+                    let end = paths.vertex_position(k)?;
+                    self.target = paths.accessible_destination(k, end);
+                    self.state = STATE_SEARCH;
+                }
+                STATE_PATROL_POINT => {
+                    if let Some(pending) = self.patrol_point(at, paths, patrol) {
+                        return Some(pending);
+                    }
+                    if self.state == STATE_PATROL_POINT {
+                        return None;
+                    }
+                }
+                STATE_SEARCH => {
+                    let (goal, _) = self.target?;
                     self.level_path = paths.level_path(at.level_vertex, goal);
                     if self.level_path.is_some() {
                         self.state = STATE_TAKE;
                     }
-                    return;
+                    return None;
                 }
                 STATE_TAKE => self.state = STATE_BUILD,
                 STATE_BUILD => {
-                    let built = self.build(config, at, paths);
+                    let extrapolate = match path_type {
+                        GAME_PATH => true,
+                        PATROL_PATH => match (patrol.current(), self.extrapolate.take()) {
+                            (None, _) => true,
+                            (Some(_), Some(on)) => on,
+                            (Some(i), None) => return Some(Pending::Extrapolate(i)),
+                        },
+                        _ => false,
+                    };
+                    let length = extrapolate.then_some(at.extrapolate_length);
+                    let built = self.build(config, at, paths, length);
                     self.state = if built { STATE_FOLLOW } else { STATE_SEARCH };
                     if !built {
-                        return;
+                        return None;
                     }
                 }
                 STATE_FOLLOW => {
-                    if self.detail.as_ref().is_some_and(DetailPath::finished) {
-                        self.state = STATE_COMPLETED;
+                    if !self.detail.as_ref().is_some_and(DetailPath::finished) {
+                        return None;
                     }
-                    return;
+                    match path_type {
+                        // character-paths.md 6.4: the point is reached.
+                        PATROL_PATH => {
+                            self.state = STATE_PATROL_POINT;
+                            if let Some(i) = patrol.current() {
+                                self.reached = Some(i);
+                                return Some(Pending::InPoint(i));
+                            }
+                        }
+                        // 6.2: the level stretch is done.
+                        GAME_PATH => self.state = STATE_GAME_NEXT,
+                        _ => {
+                            self.state = STATE_COMPLETED;
+                            return None;
+                        }
+                    }
                 }
-                _ => return,
+                _ => return None,
             }
         }
     }
 
+    /// The patrol path type's state 3 (character-paths.md 6.4, 6.5): after
+    /// a reached point's callback, the next point; on a path not under
+    /// way, the start point; then the current point's level vertex and
+    /// position become the destination (state 4), or with none left the
+    /// path is finished (state 8). The state stays 3 while the choice is
+    /// pending.
+    fn patrol_point(
+        &mut self,
+        at: Situation,
+        paths: &mut dyn Paths,
+        patrol: &mut PatrolState,
+    ) -> Option<Pending> {
+        let name = patrol.name.clone()?;
+        let path = paths.patrol_path(&name)?;
+        if let Some(reached) = self.reached.take()
+            && patrol.under_way()
+            && patrol.current() == Some(reached)
+        {
+            patrol::advance(patrol, &path, reached, paths);
+        }
+        if !patrol.under_way() {
+            let start = match patrol::start_point(patrol, &path, at.position, paths) {
+                patrol::Start::Point(i) => i,
+                patrol::Start::None => {
+                    let (who, texts) = paths.report();
+                    let labels = [
+                        "DEFAULT OUT RESTRICTIONS :",
+                        "DEFAULT IN RESTRICTIONS  :",
+                        "OUT RESTRICTIONS         :",
+                        "IN RESTRICTIONS          :",
+                    ];
+                    // TODO(#1871): the separator between label and text.
+                    for (label, text) in labels.iter().zip(texts) {
+                        paths.log(format!("{label}{text}"));
+                    }
+                    let path_name = String::from_utf8_lossy(&name);
+                    return Some(Pending::Fatal(format!(
+                        "any vertex in patrol path [{path_name}] in inaccessible for object [{who}]"
+                    )));
+                }
+                patrol::Start::Unestablished => return None,
+            };
+            patrol.current = start as i32;
+            patrol.outdated = false;
+            patrol.finished = false;
+            let point = &path.points[start as usize];
+            if patrol::at_point(at.position, point.position) {
+                self.reached = Some(start);
+                return Some(Pending::InPoint(start));
+            }
+        }
+        if patrol.finished {
+            self.state = STATE_COMPLETED;
+            return None;
+        }
+        let point = path.points.get(patrol.current()? as usize)?;
+        if point.level_vertex >= paths.vertex_count() {
+            let (who, _) = paths.report();
+            let path_name = String::from_utf8_lossy(&name);
+            return Some(Pending::Fatal(format!(
+                "patrol path[{path_name}], point on path [{}],object [{who}]",
+                point.name
+            )));
+        }
+        self.target = paths.accessible_destination(point.level_vertex, point.position);
+        self.state = STATE_SEARCH;
+        None
+    }
+
     /// 4 step 2, 5: the detail path from the stalker's position and body
-    /// heading to the end position.
-    fn build(&mut self, config: &MovementConfig, at: Situation, paths: &mut dyn Paths) -> bool {
+    /// heading to the end position, extrapolated by `extrapolate` metres
+    /// when given (5.4).
+    fn build(
+        &mut self,
+        config: &MovementConfig,
+        at: Situation,
+        paths: &mut dyn Paths,
+        extrapolate: Option<f32>,
+    ) -> bool {
         let (Some((_, end)), Some(level_path), Some(masks)) =
             (self.target, self.level_path.as_ref(), self.masks)
         else {
@@ -849,7 +1195,11 @@ impl Movement {
         };
         // 3.4: the remembered index stays; the new path's point with it is
         // not new.
-        self.detail = Some(DetailPath { points, current: 0 });
+        let mut detail = DetailPath::new(points);
+        if let Some(length) = extrapolate {
+            extend(&mut detail, length);
+        }
+        self.detail = Some(detail);
         true
     }
 
@@ -899,7 +1249,7 @@ impl Movement {
         };
         let table = &config.table;
         let c = detail.current;
-        let last = detail.points.len() - 1;
+        let last = detail.end();
         let own = detail.points[c].entry;
         let next = detail.points.get(c + 1).map(|p| p.entry);
         let segment = detail.segment_heading().unwrap_or(self.body.heading);
@@ -962,7 +1312,7 @@ impl Movement {
         let p = |i: usize| d.points[i].position;
         let direction = |a: [f32; 3], b: [f32; 3]| {
             let v = sub(b, a);
-            let l = length(v);
+            let l = length_of(v);
             (l, [v[0] / l, v[1] / l, v[2] / l])
         };
         let (l, reference) = direction(p(c), p(c + 1));
@@ -1071,19 +1421,21 @@ impl Movement {
     }
 
     /// Where the detail path leads its body's drive (character-bodies.md
-    /// 3.4, 3.6): none without path points.
+    /// 3.4, 3.6), up to its last point before the extension (TODO(#1870)):
+    /// none without path points.
     pub fn aim(&self) -> Option<Aim> {
         let d = self.detail.as_ref().filter(|d| !d.points.is_empty())?;
+        let end = d.end();
         Some(Aim {
-            points: d.points.iter().map(|p| p.position).collect(),
-            current: d.current.min(d.points.len() - 1),
+            points: d.points[..=end].iter().map(|p| p.position).collect(),
+            current: d.current.min(end),
         })
     }
 
     /// The detail path's current point becomes `current`, as a body's drive
     /// found it (character-bodies.md 3.4).
     pub fn set_current(&mut self, current: usize) {
-        if let Some(d) = self.detail.as_mut().filter(|d| current < d.points.len()) {
+        if let Some(d) = self.detail.as_mut().filter(|d| current <= d.end()) {
             d.current = current;
         }
     }
@@ -1102,8 +1454,10 @@ impl Movement {
             return Walk::Skip;
         }
         let p = |d: &DetailPath, i: usize| d.points[i].position;
-        // 1.
-        while d.current + 1 < d.points.len() {
+        // 1. The walk ends at the last point before the extension
+        // (TODO(#1870)).
+        let end = d.end();
+        while d.current < end {
             let c = d.current;
             let here = distance(position, p(d, c));
             if here > distance(p(d, c), p(d, c + 1)) && here > distance(position, p(d, c + 1)) {
@@ -1116,7 +1470,7 @@ impl Movement {
         let mut at = position;
         let mut rest = v * dt;
         let mut hop = (at, at);
-        while d.current + 1 < d.points.len() {
+        while d.current < end {
             let target = p(d, d.current + 1);
             hop = (at, target);
             let length = distance(at, target);
@@ -1130,7 +1484,7 @@ impl Movement {
         let (from, to) = hop;
         let hop_length = distance(from, to);
         if hop_length < SHORT {
-            d.current = d.points.len() - 1;
+            d.current = end;
             self.speed = 0.0;
             // character-bodies.md 3.2 item 2: put there, its body left.
             return if at != position {
@@ -1147,7 +1501,7 @@ impl Movement {
         } else {
             sub(p(d, d.current + 1), at)
         };
-        let l = length(toward);
+        let l = length_of(toward);
         let mut velocity = [0.0; 3];
         if l > 0.0 {
             let mut u = [toward[0] / l, toward[1] / l, toward[2] / l];
@@ -1157,7 +1511,7 @@ impl Movement {
                 } else {
                     -STEEP_LIMITED
                 };
-                let n = length(u);
+                let n = length_of(u);
                 u = [u[0] / n, u[1] / n, u[2] / n];
             }
             at = [

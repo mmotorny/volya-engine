@@ -234,8 +234,8 @@ fn the_campfire_novice_walks_to_its_seat_under_its_jobs_restrictions() {
     // Under script control its think step doesn't run its movement: its
     // two updates are made here, the level path searched at the first, the
     // detail path built at the second (character-paths.md 6.1).
-    s.stalker_movement_update(id);
-    s.stalker_movement_update(id);
+    s.stalker_movement_update(id).unwrap();
+    s.stalker_movement_update(id).unwrap();
     {
         let objects = shared.borrow();
         let o = objects.get(id).unwrap();
@@ -272,7 +272,7 @@ fn the_campfire_novice_walks_to_its_seat_under_its_jobs_restrictions() {
     let s = app.game_scripts().unwrap().scripts();
     while !finished() && walked < 1_000 {
         if walked % 6 == 0 {
-            s.stalker_movement_update(id);
+            s.stalker_movement_update(id).unwrap();
         }
         now += 16;
         // Its scheduled update each frame asks for its client update

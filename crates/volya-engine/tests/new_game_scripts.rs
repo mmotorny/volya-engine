@@ -490,6 +490,19 @@ end
         Some(&PlayerHint::Text(String::new())),
         "the trader's hint with his talk off"
     );
+    // Where the bound stalkers stand before the trader's start chain.
+    let placed = |app: &mut App| -> Vec<[f32; 3]> {
+        let objects = app.game_scripts().unwrap().objects().borrow();
+        (campers.iter())
+            .map(|(id, _)| {
+                objects.get(*id).map_or([0.0; 3], |o| {
+                    let p = o.placement[3];
+                    [p[0], p[1], p[2]]
+                })
+            })
+            .collect()
+    };
+    let before = placed(&mut app);
     let mut chain = vec![start];
     frame.set(33.0);
     let mut ms = 0.0;
@@ -548,6 +561,28 @@ end
         at_campfire,
         ["esc_lager5", "esc_lager6", "esc_lager7"],
         "the campfire's stalkers under the camp scheme"
+    );
+    // #1522: those under a walker scheme walk their patrol paths
+    // (character-paths.md 6.4, 8: `move_mgr` sets the patrol path type).
+    let mut walkers = Vec::new();
+    for (i, (id, name)) in campers.iter().enumerate() {
+        if !sections[i].1.starts_with("walker@") {
+            continue;
+        }
+        let objects = scripts.objects().borrow();
+        let Some(o) = objects.get(*id) else {
+            continue;
+        };
+        let path_type = o.movement.stalker.as_ref().map(|s| s.current.path_type);
+        let (a, b) = (before[i], o.placement[3]);
+        let moved = ((a[0] - b[0]).powi(2) + (a[2] - b[2]).powi(2)).sqrt();
+        walkers.push((name.as_str(), path_type, moved));
+    }
+    eprintln!("esc_lager's walkers (path type, metres moved): {walkers:?}");
+    assert!(!walkers.is_empty(), "walkers among esc_lager's stalkers");
+    assert!(
+        (walkers.iter()).any(|&(_, path_type, moved)| path_type == Some(2) && moved > 1.0),
+        "a walker walks its patrol path: {walkers:?}"
     );
 
     // Script API Q 2.1, 5, 8.1: the trader came online with his New Game

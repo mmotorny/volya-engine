@@ -31,13 +31,17 @@ use crate::loader::Scripts;
 use crate::values::{Vector, to_bits32, to_f32};
 use volya_engine_core::config::{Config, value};
 use volya_engine_core::motion_playback::{AnimatedModel, Clock, Notified};
+use volya_engine_core::particles::random::Shared;
+use volya_engine_core::simulation::graph::{Graph, terrain_masks};
 use volya_engine_core::simulation::level_graph::{Accessibility, LevelGraph, LevelPathStep};
 use volya_engine_core::simulation::{navigation, restrictions};
 use volya_engine_core::stalker_motions::{Outcome, StalkerModel, StalkerMotions, StalkerState};
 use volya_engine_core::stalker_movement::{
-    Aim, Ground, Movement, MovementConfig, MovementSpeeds, PathPoint, Paths, Request, Sight,
-    Situation, Walk, detail_path,
+    Aim, DEFAULT_EXTRAPOLATE_LENGTH, GameVertex, Ground, Movement, MovementConfig, MovementSpeeds,
+    PathPoint, Paths, PatrolState, Pending, Request, Sight, Situation, Walk, detail_path,
 };
+use volya_engine_formats::game_graph::TerrainMask;
+use volya_engine_formats::patrol_path::{PatrolPath, PatrolPaths};
 
 /// The largest 32-bit float (conventions).
 pub const FLT_MAX: f32 = f32::MAX;
@@ -91,8 +95,8 @@ pub struct MovementRequest {
     pub desired_direction_set: bool,
     pub dest_level_vertex: Option<u32>,
     /// The destination over the game graph the engine's own actions set
-    /// (smart-terrain-jobs.md 5.1; character-paths.md 6.2), which the game
-    /// path type's pipeline reads (TODO(#1522): it builds nothing yet).
+    /// (smart-terrain-jobs.md 5.1), which the game path type's pipeline
+    /// reads (character-paths.md 6.2 state 0).
     pub dest_game_vertex: Option<u16>,
 }
 
@@ -145,6 +149,10 @@ pub struct StalkerParts {
     pub config: Option<std::rc::Rc<MovementConfig>>,
     /// Its movement (CH-10).
     pub movement: Movement,
+    /// Its terrain masks online (character-paths.md 6.3), or the report's
+    /// description when its section has no `terrain` key; `None` without a
+    /// system configuration.
+    pub terrain: Option<Result<Vec<TerrainMask>, String>>,
     /// Whether the path is marked to be rebuilt (3, 4.1).
     pub path_outdated: bool,
     pub sight: SightRequest,
@@ -155,41 +163,13 @@ pub struct StalkerParts {
     pub object_target: Option<ObjectTarget>,
 }
 
-/// A fighter's patrol path (4.1): indices −1 for "none".
-#[derive(Clone, Debug, PartialEq)]
-pub struct PatrolPath {
-    pub name: Option<Vec<u8>>,
-    pub start_type: i32,
-    pub route_type: i32,
-    pub random: bool,
-    pub current: i32,
-    pub previous: i32,
-    pub start: i32,
-    /// Marked to be rebuilt.
-    pub outdated: bool,
-}
-
-impl Default for PatrolPath {
-    fn default() -> Self {
-        PatrolPath {
-            name: None,
-            start_type: 0,
-            route_type: 0,
-            random: false,
-            current: -1,
-            previous: -1,
-            start: -1,
-            outdated: false,
-        }
-    }
-}
-
 /// A fighter's parts (4, 5, 7.4).
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct FighterParts {
-    pub patrol: PatrolPath,
-    /// The detail path's extrapolate length; `None` until set (its first
-    /// value is the detail path's, TODO(#1129)).
+    /// Its patrol path (4.1; character-paths.md 6.4, 6.5).
+    pub patrol: PatrolState,
+    /// The detail path's extrapolate length; `None` until set, which reads
+    /// as the detail path's first value, 8 (CH-10 5.4).
     pub extrapolate_length: Option<f32>,
     /// The detail path marked to be rebuilt (4.2).
     pub detail_path_outdated: bool,
@@ -332,12 +312,29 @@ pub(crate) fn load(o: &mut GameObject, system: Option<&Config>) -> Result<(), St
                 degrees("max_right_torso_angle"),
             );
             s.config = Some(std::rc::Rc::new(config));
+            s.terrain = Some(online_terrain(system, &name, &o.custom_data));
         }
         let k = o.placement[2];
         s.movement.spawn(-k[0].atan2(k[2]));
     }
     sync_headings(o);
     Ok(())
+}
+
+/// A stalker's terrain masks online (character-paths.md 6.3): by OS 7.4's
+/// reading of a `terrain` key in section `[alife]` of its custom data
+/// `custom`, else of its section's (TODO(#1872): when they are read; a
+/// missing key is the report's description, ltx-config).
+fn online_terrain(
+    system: &Config,
+    section: &str,
+    custom: &[u8],
+) -> Result<Vec<TerrainMask>, String> {
+    let custom = volya_engine_formats::ltx::parse(custom).unwrap_or_default();
+    match custom.get("alife", "terrain").flatten() {
+        Some(t) => Ok(terrain_masks(t, &custom)),
+        None => required_string(system, section, "terrain").map(|t| terrain_masks(&t, system)),
+    }
 }
 
 /// A script error for an answer the engine can't give yet (our wording).
@@ -615,13 +612,9 @@ fn paths(class: EngineClass, ctx: &Context) -> EngineClass {
     });
     let class = member(class, ctx, "extrapolate_length", |c| {
         if c.args.is_empty() {
-            return match fighter(c)? {
-                None => Ok(number(0)),
-                Some(f) => match f.extrapolate_length {
-                    Some(v) => Ok(number(v)),
-                    None => Err(unavailable(c, 1129)),
-                },
-            };
+            return Ok(number(fighter(c)?.map_or(0.0, |f| {
+                f.extrapolate_length.unwrap_or(DEFAULT_EXTRAPOLATE_LENGTH)
+            })));
         }
         let v = to_f32(c.number(0)?);
         if let Some(f) = fighter(c)? {
@@ -686,7 +679,7 @@ fn paths(class: EngineClass, ctx: &Context) -> EngineClass {
     })
 }
 
-fn set_point(c: &mut Call, i: i32, set: fn(&mut PatrolPath, i32)) -> Result<Vec<Value>, String> {
+fn set_point(c: &mut Call, i: i32, set: fn(&mut PatrolState, i32)) -> Result<Vec<Value>, String> {
     let name = fighter(c)?.and_then(|f| f.patrol.name.clone());
     let Some(name) = name else {
         return none();
@@ -889,10 +882,23 @@ fn items(class: EngineClass, ctx: &Context) -> EngineClass {
         ))
     });
     let class = member(class, ctx, "animation_slot", |c| {
-        if !c.object()?.kinds.has(Kinds::ITEM) {
+        let o = c.object()?;
+        if !o.kinds.has(Kinds::ITEM) {
             return Ok(number(-1));
         }
-        Err(unavailable(c, 1132))
+        // weapon-attachment.md 1.4: a weapon's, read from its section.
+        // TODO(#1761): the other items with a first-person part.
+        if o.kinds.has(Kinds::WEAPON) {
+            let section = cp1251::decode(o.section.as_deref().unwrap_or_default());
+            let system = c.ctx.physics.borrow().system.clone();
+            let slot = (system.as_deref())
+                .and_then(|s| s.get(&section, "animation_slot").flatten())
+                .map(value::int);
+            if let Some(slot) = slot {
+                return Ok(number(slot as i32));
+            }
+        }
+        Err(unavailable(c, 1761))
     });
     // TODO(#1129): the objects' models aren't animated for the scripts, so
     // every call gives the diagnostic and does nothing.
@@ -913,8 +919,33 @@ fn items(class: EngineClass, ctx: &Context) -> EngineClass {
     })
 }
 
-/// The level paths of one stalker's movement (CH-10's [`Paths`]): the
-/// level graph under its restrictions (character-paths.md 3 – 6.1).
+/// What a stalker's movement update reads beyond the objects: the game's
+/// patrol paths (spec N) and the simulation's game graph (OS 7.4).
+#[derive(Clone, Copy, Default)]
+pub struct MovementWorld<'a> {
+    pub patrol_paths: Option<&'a PatrolPaths>,
+    pub game_graph: Option<&'a Graph>,
+}
+
+/// How a movement update runs: from its start, or going on after the
+/// callback it stopped for, with the extrapolate callback's answer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MovementStep {
+    Update,
+    Resume(Option<bool>),
+}
+
+/// The game graph search of one stalker (character-paths.md 6.2, 6.3).
+struct GameSearch<'a> {
+    graph: &'a Graph,
+    /// Its game vertex.
+    start: u16,
+    terrain: Option<&'a Result<Vec<TerrainMask>, String>>,
+}
+
+/// The paths of one stalker's movement (CH-10's [`Paths`]): the level
+/// graph under its restrictions (character-paths.md 3 – 6.1), the patrol
+/// paths and the game graph.
 struct StalkerPaths<'a> {
     graph: LevelGraph<'a>,
     order: Option<&'a [u32]>,
@@ -923,6 +954,12 @@ struct StalkerPaths<'a> {
     step: &'a mut LevelPathStep,
     level_path: &'a mut Option<Vec<u32>>,
     log: &'a mut Vec<String>,
+    patrol_paths: Option<&'a PatrolPaths>,
+    game: Option<GameSearch<'a>>,
+    random: Option<&'a Shared>,
+    /// Its name and its default out-, default in-, out- and in-restriction
+    /// texts.
+    report: (String, [String; 4]),
 }
 
 impl Paths for StalkerPaths<'_> {
@@ -968,6 +1005,73 @@ impl Paths for StalkerPaths<'_> {
     fn log(&mut self, message: String) {
         self.log.push(message);
     }
+
+    fn accessible_position(&mut self, position: [f32; 3]) -> bool {
+        self.restrictions.accessible_position(&self.graph, position)
+    }
+
+    fn vertex_count(&mut self) -> u32 {
+        self.graph.ai.len() as u32
+    }
+
+    /// The shared generator's draw; 0 without one (ours: runs without the
+    /// engine).
+    fn draw(&mut self) -> u32 {
+        self.random.map_or(0, Shared::next_k)
+    }
+
+    fn patrol_path(&mut self, name: &[u8]) -> Option<PatrolPath> {
+        let name = std::str::from_utf8(name).ok()?;
+        self.patrol_paths?.get(name).cloned()
+    }
+
+    fn game_path(&mut self, goal: u16) -> Result<Option<Vec<u16>>, String> {
+        let Some(game) = &self.game else {
+            return Ok(None);
+        };
+        let masks = match game.terrain {
+            Some(Ok(masks)) => masks.as_slice(),
+            Some(Err(description)) => return Err(description.clone()),
+            None => &[],
+        };
+        if let Some(path) = game.graph.path(game.start, goal, masks) {
+            return Ok(Some(path));
+        }
+        let graph = &game.graph.graph;
+        let level = |v: u16| {
+            let id = graph.vertex(v).map(|v| v.level_id);
+            (graph.levels.iter())
+                .find(|l| Some(l.id) == id)
+                .map_or(String::new(), |l| l.name.clone())
+        };
+        let p = graph.vertex(game.start).map_or([0.0; 3], |v| v.level_point);
+        let lines = [
+            format!("! Cannot build GAME path! (object {})", self.report.0),
+            format!("! CURRENT LEVEL : {}", level(game.start)),
+            format!(
+                "! CURRENT game point position : [{:.6}][{:.6}][{:.6}]",
+                p[0], p[1], p[2]
+            ),
+            format!("! TARGET LEVEL : {}", level(goal)),
+        ];
+        self.log.extend(lines);
+        Ok(None)
+    }
+
+    fn game_vertex(&mut self, vertex: u16) -> Option<GameVertex> {
+        let game = self.game.as_ref()?;
+        let graph = &game.graph.graph;
+        let v = graph.vertex(vertex)?;
+        let own = graph.vertex(game.start)?;
+        Some(GameVertex {
+            level_vertex: v.level_vertex,
+            on_level: v.level_id == own.level_id,
+        })
+    }
+
+    fn report(&mut self) -> (String, [String; 4]) {
+        self.report.clone()
+    }
 }
 
 /// The movement request as CH-10 reads it.
@@ -981,6 +1085,7 @@ fn core_request(r: &MovementRequest) -> Request {
         desired_position: r.desired_position_set.then_some(r.desired_position),
         desired_direction: r.desired_direction_set.then_some(r.desired_direction),
         dest_level_vertex: r.dest_level_vertex,
+        dest_game_vertex: r.dest_game_vertex,
     }
 }
 
@@ -1015,19 +1120,26 @@ fn translation(m: &model::Mat4) -> [f32; 3] {
 
 impl GameObjects {
     /// Object `id`'s movement at an update (CH-10 3.1, 6.2, 6.3), a
-    /// living stalker's, over the level graph under its restrictions
-    /// (character-paths.md 5, 6.1): the marks to rebuild its path taken,
-    /// its current states set for the members. Without a level graph or
-    /// its section's speeds nothing moves. Its movement is enabled unless
-    /// disabled (X 4.2: its first value is unestablished). Gives the lines
-    /// for the log.
-    pub fn stalker_movement_update(&mut self, id: u16) -> Vec<String> {
+    /// living stalker's, over the level graph under its restrictions and
+    /// `world`'s patrol paths and game graph (character-paths.md 5, 6): the
+    /// marks to rebuild its path taken, its current states set for the
+    /// members. `step` starts the update or goes on with one that stopped
+    /// ([`Pending`]). Without a level graph or its section's speeds nothing
+    /// moves. Its movement is enabled unless disabled (X 4.2: its first
+    /// value is unestablished). Gives the lines for the log and what the
+    /// update stopped for.
+    pub fn stalker_movement_update(
+        &mut self,
+        id: u16,
+        world: MovementWorld,
+        step: MovementStep,
+    ) -> (Vec<String>, Option<Pending>) {
         let mut log = Vec::new();
         let Some(vertices) = self.level_graph.clone() else {
-            return log;
+            return (log, None);
         };
         let Some((out, inside)) = self.combined_restrictions(id) else {
-            return log;
+            return (log, None);
         };
         let accessibility = Accessibility::default();
         let graph = LevelGraph {
@@ -1036,29 +1148,39 @@ impl GameObjects {
             accessibility: &accessibility,
         };
         let border = self.restrictors.border(&graph, &out, &inside);
+        let text = |t: &[u8]| String::from_utf8_lossy(t).into_owned();
+        let defaults = [
+            text(&self.restrictors.default_out()),
+            text(&self.restrictors.default_in()),
+        ];
         let restrictors = &self.restrictors;
+        let random = self.random.as_ref();
         let Some(o) = self.objects.get_mut(&id) else {
-            return log;
+            return (log, None);
         };
         let alive = o.entity.as_ref().is_none_or(|e| e.health > 0.0);
         let (position, level_vertex) = (position(o), o.level_vertex);
+        let name = text(o.name.as_deref().unwrap_or_default());
+        let game_vertex = o.game_vertex;
         let (Some(s), Some(f)) = (&mut o.movement.stalker, &mut o.movement.fighter) else {
-            return log;
+            return (log, None);
         };
         let Some(config) = s.config.clone().filter(|_| alive) else {
-            return log;
+            return (log, None);
         };
         let at = Situation {
             position,
             level_vertex,
             enabled: f.movement_enabled != Some(false),
             outdated: s.path_outdated || f.path_outdated || f.detail_path_outdated,
+            extrapolate_length: f.extrapolate_length.unwrap_or(DEFAULT_EXTRAPOLATE_LENGTH),
         };
-        if at.enabled {
+        if at.enabled && step == MovementStep::Update {
             s.path_outdated = false;
             f.path_outdated = false;
             f.detail_path_outdated = false;
         }
+        let [default_out, default_in] = defaults;
         let mut paths = StalkerPaths {
             graph,
             order: vertices.order.as_deref(),
@@ -1067,11 +1189,30 @@ impl GameObjects {
             step: &mut f.level_path_step,
             level_path: &mut f.level_path,
             log: &mut log,
+            patrol_paths: world.patrol_paths,
+            game: world.game_graph.map(|graph| GameSearch {
+                graph,
+                start: game_vertex,
+                terrain: s.terrain.as_ref(),
+            }),
+            random,
+            report: (name, [default_out, default_in, text(&out), text(&inside)]),
         };
         let mut request = core_request(&s.request);
         let sight = core_sight(&s.sight);
-        s.movement
-            .update(&config, &mut request, sight, at, &mut paths);
+        let patrol = &mut f.patrol;
+        let pending = match step {
+            MovementStep::Update => {
+                s.movement
+                    .update(&config, &mut request, sight, at, &mut paths, patrol)
+            }
+            MovementStep::Resume(answer) => {
+                if let Some(on) = answer {
+                    s.movement.answer_extrapolate(on);
+                }
+                s.movement.resume(&config, sight, at, &mut paths, patrol)
+            }
+        };
         s.request.desired_position_set = request.desired_position.is_some();
         let m = &s.movement;
         s.current = MovementStates {
@@ -1081,7 +1222,7 @@ impl GameObjects {
             path_type: m.working.path_type,
         };
         sync_headings(o);
-        log
+        (log, pending)
     }
 
     /// The stalkers' bodies kept as the object list's walk starts
@@ -1258,13 +1399,78 @@ impl StalkerBodies for OpenGround {
 impl Scripts {
     /// Object `id`'s movement at the end of its think step, after its
     /// decision planner (CH-10 conventions;
-    /// [`GameObjects::stalker_movement_update`]), its lines written to the
-    /// log.
-    pub fn stalker_movement_update(&mut self, id: u16) {
+    /// [`GameObjects::stalker_movement_update`]), over the level's patrol
+    /// paths and the simulation's game graph, its lines written to the
+    /// log. Each callback its update stops for is called and the update
+    /// goes on (character-paths.md 6.4, 6.5: `patrol_path_in_point` and
+    /// the extrapolate callback); a script error or the update's fatal
+    /// error is fatal.
+    pub fn stalker_movement_update(&mut self, id: u16) -> Result<(), crate::Error> {
         let Some(basics) = self.game_object_state.as_ref() else {
-            return;
+            return Ok(());
         };
-        let log = basics.objects.borrow_mut().stalker_movement_update(id);
+        let objects = std::rc::Rc::clone(&basics.objects);
+        let patrol_paths = self.patrol_paths();
+        let simulation = (self.simulation_state.as_ref()).map(|r| std::rc::Rc::clone(&r.ctx.state));
+        let mut step = MovementStep::Update;
+        loop {
+            let (log, pending) = {
+                let simulation = simulation.as_ref().map(|s| s.borrow());
+                let world = MovementWorld {
+                    patrol_paths: patrol_paths.as_deref(),
+                    game_graph: (simulation.as_ref())
+                        .and_then(|s| s.simulation.as_ref())
+                        .map(|s| &s.graph),
+                };
+                objects
+                    .borrow_mut()
+                    .stalker_movement_update(id, world, step)
+            };
+            self.write_log(log);
+            step = match pending {
+                None => return Ok(()),
+                Some(Pending::InPoint(point)) => {
+                    let event = super::callbacks::ObjectEvent::PatrolPathInPoint { point };
+                    self.raise(id, &event)?;
+                    MovementStep::Resume(None)
+                }
+                Some(Pending::Extrapolate(point)) => {
+                    let on = self.patrol_extrapolate_callback(id, point)?;
+                    MovementStep::Resume(Some(on))
+                }
+                Some(Pending::Fatal(message)) => {
+                    return Err(self.movement_fatal(message));
+                }
+            };
+        }
+    }
+
+    /// The movement update's fatal error `description` (console-log.md
+    /// 3.8; our function name).
+    fn movement_fatal(&mut self, description: String) -> crate::Error {
+        let services = match self.registered() {
+            Ok(r) => std::rc::Rc::clone(&r.services),
+            Err(e) => return e,
+        };
+        let message = crate::services::report_fatal(
+            &services,
+            &self.fatal_flag(),
+            crate::services::Fatal {
+                function: "stalker movement",
+                file: file!(),
+                line: line!(),
+                expression: "fatal error",
+                description: &description,
+                arguments: &[],
+            },
+        );
+        crate::Error {
+            kind: crate::ErrorKind::Fatal,
+            message,
+        }
+    }
+
+    fn write_log(&mut self, log: Vec<String>) {
         if log.is_empty() {
             return;
         }

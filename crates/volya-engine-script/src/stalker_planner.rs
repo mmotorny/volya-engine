@@ -759,7 +759,7 @@ impl Scripts {
             return self.run_action_queue(id);
         }
         self.update_motivation_manager(id)?;
-        self.stalker_movement_update(id);
+        self.stalker_movement_update(id)?;
         Ok(())
     }
 

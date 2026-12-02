@@ -471,6 +471,9 @@ pub fn creating_new_game(
         communities: None,
         read: ReadEntries::default(),
     }));
+    // character-paths.md 6.5: the patrol point choice draws from the
+    // engine's shared generator.
+    scripts.objects().borrow_mut().random = Some(loading.random());
     // Script API N: the game's patrol paths, the simulation's from the
     // spawn file, which the registration calls read (`patrol`; our
     // placement, as at the level's spawning).

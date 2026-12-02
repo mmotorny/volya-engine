@@ -164,8 +164,8 @@ fn a_stalker_the_scripts_move_is_drawn_where_his_engine_object_is() {
     assert_eq!(got, [Value::Boolean(true)], "under script control");
     // His movement's two updates (under script control his think step
     // doesn't run it): the level path, then the detail path.
-    s.stalker_movement_update(stalker);
-    s.stalker_movement_update(stalker);
+    s.stalker_movement_update(stalker).unwrap();
+    s.stalker_movement_update(stalker).unwrap();
     // Drawn where his first engine object left him until the frame.
     assert_eq!(app.level().unwrap().placement(k), Some(drawn));
     let shared = std::rc::Rc::clone(app.game_scripts().unwrap().objects());
@@ -184,7 +184,7 @@ fn a_stalker_the_scripts_move_is_drawn_where_his_engine_object_is() {
     let s = app.game_scripts().unwrap().scripts();
     while !finished() && walked < 1_000 {
         if walked % 6 == 0 {
-            s.stalker_movement_update(stalker);
+            s.stalker_movement_update(stalker).unwrap();
         }
         now += 16;
         // Its scheduled update each frame asks for its client update

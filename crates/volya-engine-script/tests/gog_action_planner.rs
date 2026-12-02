@@ -191,7 +191,7 @@ fn a_campfire_stalker_walks_to_its_seat() {
         got.unwrap() == [Value::Boolean(true)]
     };
     while !completed(s) && updates < 200 {
-        s.stalker_movement_update(stalker);
+        s.stalker_movement_update(stalker).unwrap();
         updates += 1;
         for _ in 0..5 {
             now += 20;
