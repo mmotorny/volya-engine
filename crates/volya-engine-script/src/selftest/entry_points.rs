@@ -18,6 +18,7 @@ use super::ensure;
 use crate::entry_points::{
     EngineCall, GameScripts, STAND_IN_BASES, Startup, TutorialFlags, TutorialFunction,
     TutorialSample, TutorialThresholds, check_server_options, game_type_text, tutorial_check,
+    undefined,
 };
 use crate::files::FileSystem;
 use crate::game_object::GameObjects;
@@ -53,6 +54,44 @@ pub fn check() -> Result<(), String> {
         Err(failures.join("\n"))
     }
 }
+
+/// The 33 engine bases the shipped scripts derive from (script API A 1.3),
+/// in its order.
+const ENGINE_BASES: [&str; 33] = [
+    "property_evaluator",
+    "action_base",
+    "CUIScriptWnd",
+    "object_binder",
+    "effector",
+    "CUIWindow",
+    "CUIListItemEx",
+    "cse_alife_item",
+    "cse_alife_smart_zone",
+    "game_sv_mp_script",
+    "CGameObject",
+    "CSE_AbstractVisual",
+    "UIGame_custom_script",
+    "cse_alife_car",
+    "cse_alife_helicopter",
+    "cse_alife_human_stalker",
+    "cse_alife_item_artefact",
+    "cse_alife_item_custom_outfit",
+    "cse_alife_item_torch",
+    "cse_alife_item_weapon",
+    "cse_alife_item_weapon_magazined",
+    "cse_alife_item_weapon_magazined_w_gl",
+    "cse_alife_item_weapon_shotgun",
+    "cse_alife_monster_base",
+    "cse_alife_object_physic",
+    "cse_alife_space_restrictor",
+    "cse_alife_trader",
+    "cse_anomalous_zone",
+    "cse_zone_visual",
+    "game_PlayerState",
+    "game_cl_mp_script",
+    "action_planner",
+    "game_sv_Deathmatch",
+];
 
 /// Files of our own, by lowercase path.
 struct Tree(HashMap<String, Vec<u8>>);
@@ -113,7 +152,7 @@ const SCRIPTS: &[(&str, &str)] = &[
         "_g.script",
         "calls = {} state_loads = (state_loads or 0) + 1
          function note(what) calls[#calls + 1] = what end
-         class 'stand_in' (effector)
+         class 'stand_in' (UIGame_custom_script)
          function start_game_callback() note('start ' .. tostring(alive)) started = (started or 0) + 1 end
          function bad_callback() error('callback failed', 0) end
          function on_actor_psy() note('psy') end",
@@ -157,6 +196,16 @@ fn started(
     extra: &[(&str, &str)],
     command_line: &str,
 ) -> Result<(GameScripts, Rc<RefCell<FileSystem>>), String> {
+    let (startup, fs) = startup(extra, command_line)?;
+    let scripts = GameScripts::start(startup).map_err(|e| e.message)?;
+    Ok((scripts, fs))
+}
+
+/// What [`started`] starts from.
+fn startup(
+    extra: &[(&str, &str)],
+    command_line: &str,
+) -> Result<(Startup, Rc<RefCell<FileSystem>>), String> {
     let mut files: HashMap<String, Vec<u8>> = SCRIPTS
         .iter()
         .map(|(n, t)| (format!("gamedata/scripts/{n}"), t.as_bytes().to_vec()))
@@ -185,7 +234,7 @@ fn started(
     );
     fs.command_line = command_line.to_owned();
     let fs = Rc::new(RefCell::new(fs));
-    let scripts = GameScripts::start(Startup {
+    let startup = Startup {
         trees: tree,
         aliases,
         prefix: Prefix::Default,
@@ -200,9 +249,8 @@ fn started(
         effects_and_weather: Rc::default(),
         files: Rc::clone(&fs),
         window_files: Rc::default(),
-    })
-    .map_err(|e| e.message)?;
-    Ok((scripts, fs))
+    };
+    Ok((startup, fs))
 }
 
 /// The `calls` the scripts noted, joined by `|`.
@@ -277,15 +325,22 @@ pub fn initialize() -> Result<(), String> {
     let noted = noted(&mut g)?;
     ensure(noted == "register|init 0", || format!("noted: {noted}"))?;
     // The engine bases no spec registers yet are stand-ins: `_G`'s class
-    // deriving from `effector` loaded.
+    // deriving from `UIGame_custom_script` loaded.
     let r = g
         .scripts()
-        .exec("=t", b"return type(stand_in), type(effector)")
+        .exec("=t", b"return type(stand_in), type(UIGame_custom_script)")
         .map_err(|e| e.message)?;
     ensure(r == ["userdata".into(), "userdata".into()], || {
         format!("stand-ins: {r:?}")
     })?;
-    ensure(STAND_IN_BASES.len() == 33, || "33 engine bases".into())?;
+    // Of spec A 1.3's 33 engine bases, the specs implemented register all
+    // but the stand-ins.
+    let (startup, _) = startup(&[], "")?;
+    let mut interface = startup.interface().map_err(|e| e.message)?;
+    let undefined = undefined(&mut interface, &ENGINE_BASES).map_err(|e| e.message)?;
+    ensure(undefined == STAND_IN_BASES, || {
+        format!("bases no spec registers: {undefined:?}")
+    })?;
     // A base a spec registers is its own, not a stand-in (script API M's
     // `CGameObject` with its overrides).
     let r = g

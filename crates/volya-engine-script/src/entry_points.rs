@@ -41,44 +41,18 @@ use crate::{Error, ErrorKind, Lua, Value};
 const ENTRY: &str = "volya.entry_points";
 
 /// The engine bases of script API A (its 1.3) the shipped scripts derive
-/// from. Startup registers each one no spec has registered yet as an engine
-/// class without members, so the scripts deriving from it load (`_G`'s
-/// `pp_effector` derives from `effector`, and without it `_g.script` stops
-/// before `start_game_callback`). TODO(#1022): each is replaced by its
-/// spec's class.
-pub const STAND_IN_BASES: [&str; 33] = [
-    "property_evaluator",
-    "action_base",
-    "CUIScriptWnd",
-    "object_binder",
-    "effector",
-    "CUIWindow",
+/// from that no implemented spec registers yet. Startup registers each one
+/// still undefined as an engine class without members, so the scripts
+/// deriving from it load. The other 27 of A 1.3's 33 bases are their specs'
+/// classes. TODO(#1022): each is replaced by its spec's class:
+/// `CUIListItemEx` by G1's (#207), `UIGame_custom_script` by G4's (#1150),
+/// the `game_…` bases by Z's (#227).
+pub const STAND_IN_BASES: [&str; 6] = [
     "CUIListItemEx",
-    "cse_alife_item",
-    "cse_alife_smart_zone",
     "game_sv_mp_script",
-    "CGameObject",
-    "CSE_AbstractVisual",
     "UIGame_custom_script",
-    "cse_alife_car",
-    "cse_alife_helicopter",
-    "cse_alife_human_stalker",
-    "cse_alife_item_artefact",
-    "cse_alife_item_custom_outfit",
-    "cse_alife_item_torch",
-    "cse_alife_item_weapon",
-    "cse_alife_item_weapon_magazined",
-    "cse_alife_item_weapon_magazined_w_gl",
-    "cse_alife_item_weapon_shotgun",
-    "cse_alife_monster_base",
-    "cse_alife_object_physic",
-    "cse_alife_space_restrictor",
-    "cse_alife_trader",
-    "cse_anomalous_zone",
-    "cse_zone_visual",
     "game_PlayerState",
     "game_cl_mp_script",
-    "action_planner",
     "game_sv_Deathmatch",
 ];
 
@@ -157,9 +131,7 @@ impl Startup {
     /// the `clsid` table built, the `[common] script` list processed.
     fn run(&self) -> Result<(Scripts, Common, EngineCall), Error> {
         let common = self.common()?;
-        let mut scripts = Scripts::new(Rc::clone(&self.trees), &self.aliases, self.prefix)?;
-        self.register_interface(&mut scripts)?;
-        install(scripts.lua_mut())?;
+        let mut scripts = self.interface()?;
         register_stand_ins(&mut scripts)?;
         scripts.load_globals()?;
         scripts.call_class_registrators(&common)?;
@@ -169,6 +141,15 @@ impl Startup {
             initialized,
         };
         Ok((scripts, common, call))
+    }
+
+    /// A new game state with the engine interface of the specs implemented
+    /// registered and the entry points installed, before any stand-in.
+    pub(crate) fn interface(&self) -> Result<Scripts, Error> {
+        let mut scripts = Scripts::new(Rc::clone(&self.trees), &self.aliases, self.prefix)?;
+        self.register_interface(&mut scripts)?;
+        install(scripts.lua_mut())?;
+        Ok(scripts)
     }
 
     /// The engine interface of the specs implemented (B, F, I, H, M, N, P, R,
@@ -219,15 +200,22 @@ pub(crate) fn install(lua: &mut Lua) -> Result<(), Error> {
     lua.exec_kept("=entry_points", include_bytes!("entry_points.lua"), ENTRY)
 }
 
+/// The names among `names` that aren't defined globals of `scripts`, whose
+/// entry points are installed.
+pub(crate) fn undefined(scripts: &mut Scripts, names: &[&str]) -> Result<Vec<String>, Error> {
+    let mut args = vec![Value::from("undefined")];
+    args.extend(names.iter().map(|&n| Value::from(n)));
+    let undefined = scripts.guarded(|lua| lua.call_kept(ENTRY, &args))?;
+    Ok(undefined
+        .iter()
+        .filter_map(|n| n.as_str().map(str::to_owned))
+        .collect())
+}
+
 /// Registers the [`STAND_IN_BASES`] not yet defined.
 fn register_stand_ins(scripts: &mut Scripts) -> Result<(), Error> {
-    let mut args = vec![Value::from("undefined")];
-    args.extend(STAND_IN_BASES.iter().map(|&n| Value::from(n)));
-    let undefined = scripts.guarded(|lua| lua.call_kept(ENTRY, &args))?;
-    for name in undefined {
-        if let Some(name) = name.as_str() {
-            scripts.register_class(EngineClass::new(name))?;
-        }
+    for name in undefined(scripts, &STAND_IN_BASES)? {
+        scripts.register_class(EngineClass::new(&name))?;
     }
     Ok(())
 }
