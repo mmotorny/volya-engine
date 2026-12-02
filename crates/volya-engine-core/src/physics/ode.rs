@@ -26,6 +26,7 @@
 
 pub mod character;
 pub mod collide;
+pub mod probe;
 pub mod shell;
 
 pub use volya_engine_ode::{Real, STEPPING, msvc_rand, x87};
@@ -798,6 +799,13 @@ impl<O: Grouped + Object> Solver<O> for OdeSolver {
     }
 
     fn drop_contacts(&mut self) {
+        self.drop_step_contacts();
+    }
+
+    /// The groups the contacts merged list their own bodies again and the
+    /// contacts leave their lists (as after a solving), then are dropped.
+    fn drop_unsolved(&mut self) {
+        self.reset();
         self.drop_step_contacts();
     }
 }

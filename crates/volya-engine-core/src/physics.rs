@@ -174,6 +174,11 @@ pub trait Solver<O> {
     fn solve(&mut self, params: &Params, objects: &mut Active<'_, O>);
     /// Item 10: all contacts of the step are dropped.
     fn drop_contacts(&mut self);
+    /// A contacts-only pass's contacts dropped without solving (5): what
+    /// gathering them joined is undone too.
+    fn drop_unsolved(&mut self) {
+        self.drop_contacts();
+    }
 }
 
 /// An object's handle in its world.
@@ -236,10 +241,11 @@ impl<O> Active<'_, O> {
             .is_some_and(|e| e.state == State::Active)
     }
 
-    /// Whether the object at `i` is in the collision index: active, or
-    /// added and not stepped (not set aside or taken out).
+    /// Whether the object at `i` is in the collision index: active, added
+    /// and not stepped, or set aside (frozen objects keep their place in
+    /// it, item-physics.md 5.3.1, believed); not taken out.
     pub fn indexed(&self, i: usize) -> bool {
-        (self.entries.get(i)).is_some_and(|e| matches!(e.state, State::Active | State::Idle))
+        (self.entries.get(i)).is_some_and(|e| e.state != State::Inactive)
     }
 
     pub fn id(&self, i: usize) -> ObjectId {
@@ -276,12 +282,16 @@ impl<O: Object> Active<'_, O> {
     /// Makes the object at `i` active (physics-contacts.md 1.2, 1.5;
     /// physics-resting.md 7.1, 7.2): off the resting list and appended to
     /// the end of the active objects. Returns its position.
+    /// One set aside (5) is made active again alone, without joining
+    /// (physics-resting.md 6.2: not when put back).
     pub fn wake(&mut self, i: usize) -> usize {
         let id = self.entries[i].id;
         self.resting.retain(|&(r, _)| r != id);
         let mut e = self.entries.remove(i);
+        if e.state != State::SetAside {
+            e.object.joined_active();
+        }
         e.state = State::Active;
-        e.object.joined_active();
         self.entries.push(e);
         self.entries.len() - 1
     }
@@ -505,6 +515,11 @@ impl<O: Object, S: Solver<O>> World<O, S> {
             .map(|e| &mut e.object)
     }
 
+    /// The number of objects added and not removed.
+    pub fn object_count(&self) -> usize {
+        self.objects.len()
+    }
+
     /// Whether the object is stepped.
     pub fn is_active(&self, id: ObjectId) -> bool {
         self.entry(id).is_some_and(|e| e.state == State::Active)
@@ -634,6 +649,20 @@ impl<O: Object, S: Solver<O>> World<O, S> {
             u.restore();
         }
         Ok(())
+    }
+
+    /// 5: a contacts-only pass: every active object's contacts gathered
+    /// (3, item 3) and dropped without solving.
+    pub fn contacts_only(&mut self) {
+        let params = self.params;
+        self.solver.collide(
+            &params,
+            &mut Active {
+                entries: &mut self.objects,
+                resting: &mut self.resting,
+            },
+        );
+        self.solver.drop_unsolved();
     }
 
     /// 2.2: the frame's steps, `dt_f` the display frame time and `now_ms` the

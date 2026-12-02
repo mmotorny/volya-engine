@@ -923,7 +923,15 @@ fn inventory_frame(
                 holder,
                 item,
                 unusable,
-            } => level.item_left(item, holder, unusable, system),
+            } => {
+                // item-physics.md 5.1: the hand flag of a stalker holder's
+                // first queued script animation.
+                let hand = (scripts.objects().borrow().get(holder))
+                    .and_then(|o| o.movement.stalker.as_ref())
+                    .and_then(|s| s.motions.queue().first().map(|a| a.a))
+                    .unwrap_or(false);
+                level.item_left(item, holder, unusable, hand, system);
+            }
             InventoryEvent::Taken { taker, item } => level.item_taken(item, taker),
             InventoryEvent::PutAt { item, position } => level.put_item_at(item, position),
             // Served by the scripts' server.

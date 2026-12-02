@@ -841,6 +841,53 @@ impl OdeShell {
         }
     }
 
+    /// item-physics.md 5.5 (event 29): the first element's state read and
+    /// written back (`resting` 7.5) with its position and its previous
+    /// position (its kept poses for drawing) replaced by `to`: its body's
+    /// position set to `to`, its orientation, velocities, force and torque
+    /// set again to the values read, its body's on/off state to what was
+    /// read; its rest samples reset. Whether its body is switched on, so
+    /// the world is to make the shell active; `None` without the element.
+    pub fn put_first_at(&mut self, solver: &OdeSolver, params: &Params, to: Vec3) -> Option<bool> {
+        if !solver.live(self.serial, self.group) {
+            return None;
+        }
+        let e = self.elements.first_mut()?;
+        // SAFETY: the body lives while its group does; a dMatrix3 is 12
+        // reals.
+        let on = unsafe {
+            let on = dBodyIsEnabled(e.body) != 0;
+            let mut r = [0.0; 12];
+            r.copy_from_slice(std::slice::from_raw_parts(dBodyGetRotation(e.body), 12));
+            let (v, w) = (
+                vec(dBodyGetLinearVel(e.body)),
+                vec(dBodyGetAngularVel(e.body)),
+            );
+            let (f, t) = (vec(dBodyGetForce(e.body)), vec(dBodyGetTorque(e.body)));
+            dBodySetPosition(e.body, to[0], to[1], to[2]);
+            dBodySetRotation(e.body, r.as_ptr());
+            dBodySetLinearVel(e.body, v[0], v[1], v[2]);
+            dBodySetAngularVel(e.body, w[0], w[1], w[2]);
+            dBodySetForce(e.body, f[0], f[1], f[2]);
+            dBodySetTorque(e.body, t[0], t[1], t[2]);
+            if on {
+                dBodyEnable(e.body);
+            } else {
+                dBodyDisable(e.body);
+            }
+            let at = sample(e.body);
+            e.rest.reset(&e.rest_values, &at, params.rest_countdown);
+            let origin = e.frame()[3];
+            for s in &mut e.steps {
+                s[3] = origin;
+            }
+            on
+        };
+        self.dirty_draw = true;
+        self.read(solver);
+        Some(on)
+    }
+
     /// `script` 4.3: fixes an element as 5.1 does.
     pub fn fix_element(&mut self, solver: &OdeSolver, element: usize) {
         if !solver.live(self.serial, self.group) {

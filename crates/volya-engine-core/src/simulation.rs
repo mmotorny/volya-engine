@@ -872,6 +872,35 @@ impl Simulation {
         self.enter_level_list(id);
     }
 
+    /// item-physics.md 4.5: item `id` leaves holder `holder` through the
+    /// server: when the holder's record is known and the item's is not
+    /// listed on the level, the item's record first takes the holder
+    /// record's position, game-graph vertex, distance and level-graph node;
+    /// then the holder is taken off it ([`Self::set_parent`], which lists
+    /// it on the level when that vertex lies on the current level).
+    /// Nothing for an item the simulation doesn't hold.
+    pub fn leave_holder(&mut self, id: u16, holder: u16) {
+        if !self.objects.contains_key(&id) {
+            return;
+        }
+        let from = self.objects.get(&holder).map(|h| {
+            let b = h.record.object.object_block();
+            let at = (b.game_graph_vertex, b.distance, b.level_graph_node);
+            (h.record.header.position, at)
+        });
+        if !self.level_list.contains(&id)
+            && let Some((position, (vertex, distance, node))) = from
+            && let Some(o) = self.objects.get_mut(&id)
+        {
+            o.record.header.position = position;
+            let b = o.record.object.object_block_mut();
+            b.game_graph_vertex = vertex;
+            b.distance = distance;
+            b.level_graph_node = node;
+        }
+        self.set_parent(id, NO_ID);
+    }
+
     /// Places the actor at `position` (the player's feet).
     pub fn set_actor_position(&mut self, position: [f32; 3]) {
         if let Some(a) = self.objects.get_mut(&ACTOR_ID) {

@@ -439,6 +439,36 @@ fn a_drop_and_a_take_change_the_parent_and_the_level_list() {
 }
 
 #[test]
+fn a_dropped_items_record_is_put_where_its_holders_is() {
+    // item-physics.md 4.5: the holder's position, vertex, distance and
+    // node; listed on the level, its vertex on it.
+    let mut holder = inventory_box(1, 1, 5, [4.0, 5.0, 6.0]);
+    holder.object.object_block_mut().distance = 2.5;
+    let mut item = bread(2, 1);
+    item.object.object_block_mut().game_graph_vertex = 4;
+    let records = vec![actor([0.35, 0.0, 0.35], 0, 0), holder, item, bread(3, 1)];
+    let mut sim = simulation(records, config(3.0, 5.0));
+    sim.leave_holder(2, 1);
+    let r = &sim.object(2).unwrap().record;
+    assert_eq!(r.header.parent_id, NO_ID);
+    assert_eq!(r.header.position, [4.0, 5.0, 6.0]);
+    let b = r.object.object_block();
+    assert_eq!(
+        (b.game_graph_vertex, b.distance, b.level_graph_node),
+        (1, 2.5, 5)
+    );
+    assert_eq!(sim.level_list().collect::<Vec<_>>(), [0, 1, 2]);
+    // An item already listed on the level keeps its record's place.
+    sim.object_mut(3).unwrap().record.header.parent_id = NO_ID;
+    sim.enter_level_list(3);
+    sim.object_mut(3).unwrap().record.header.position = [9.0; 3];
+    sim.leave_holder(3, 1);
+    assert_eq!(sim.object(3).unwrap().record.header.position, [9.0; 3]);
+    // One the simulation doesn't hold: nothing.
+    sim.leave_holder(9, 1);
+}
+
+#[test]
 fn walking_switches_by_distance_and_carried_items_follow() {
     let records = vec![
         actor([0.0, 0.0, 7.0], 2, 10),

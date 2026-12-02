@@ -40,6 +40,7 @@ use crate::core::physics::contacts::level::LevelState;
 use crate::core::physics::contacts::{Bounds, Class, bounds, overlap, union};
 use crate::core::physics::ode::character::OdeCharacter;
 use crate::core::physics::ode::collide::{Draft, Geom};
+use crate::core::physics::ode::probe::{OdeProbe, Recording};
 use crate::core::physics::ode::shell::OdeShell;
 use crate::core::physics::ode::{GroupId, Grouped, JointId, OdeSolver};
 use crate::core::physics::shell::{
@@ -64,6 +65,9 @@ use volya_engine_formats::object::{Object as Record, ObjectRecord, Skeleton};
 pub enum LevelBody {
     Shell(OdeShell),
     Character(OdeCharacter),
+    /// The probing body of a search for a free place (item-physics.md
+    /// 5.3.1), in the world only while the search runs.
+    Probe(OdeProbe),
 }
 
 macro_rules! each {
@@ -71,6 +75,7 @@ macro_rules! each {
         match $self {
             LevelBody::Shell($b) => $e,
             LevelBody::Character($b) => $e,
+            LevelBody::Probe($b) => $e,
         }
     };
 }
@@ -677,15 +682,15 @@ impl LevelPhysics {
         Ok(())
     }
 
-    /// item-physics.md 5.3 steps 1, 2, 6 and 7: item `object`, its
-    /// transform `x`, gets its shell by `build` (section 1) when it has a
-    /// model and no shell yet, activated at `x`, not switched off, every
-    /// element's linear velocity **v** = R[2] · 2 · 2 (its third axis
-    /// times 4) and its angular velocity zero. Whether one was made. The
-    /// shell's transform is read back by the level's frame update
-    /// (section 7: the blended read). TODO(#1771): step 5, the
-    /// free-place search, whose probe's motion and contacts are open: the
-    /// shell stays where it was activated.
+    /// item-physics.md 5.3: item `object`, its transform `x`, gets its
+    /// shell by `build` (section 1) when it has a model and no shell yet,
+    /// activated at `x`, not switched off (step 2); the free-place search
+    /// ([`Self::free_place`]) moves it by the probe's displacement (step
+    /// 5); every element's linear velocity is then **v** = R[2] · 2 · 2 (its
+    /// third axis times 4), its angular velocity zero (step 6). Whether one
+    /// was made. The shell's transform is read back by the level's frame
+    /// update (step 7, section 7: the blended read). The search's fatal
+    /// errors are errors.
     pub fn drop_item(&mut self, object: u16, build: ItemBuild, x: Mat4) -> io::Result<bool> {
         if self.shell(object).is_some() {
             return Ok(false);
@@ -694,25 +699,124 @@ impl LevelPhysics {
             return Ok(false);
         };
         let model = model.clone().map_err(invalid)?;
-        let shell = shell::item(&model, build, x, &self.materials)?;
-        self.add_shell(object, &shell, &model, false)?;
+        let mut shell = shell::item(&model, build, x, &self.materials)?;
+        let params = *self.world.params();
+        let mut body = self.world.solver_mut().activate_shell(&params, &shell);
+        // The shell enters the world after the search: out of the spatial
+        // registry while it runs (5.3.1 item 3), and set aside by the
+        // freezing, it is neither met nor stepped.
+        let by = self.free_place(&body, &x)?;
+        body.translate(self.world.solver(), &params, by);
+        for (c, d) in by.iter().enumerate() {
+            shell.transform[3][c] += d;
+        }
+        self.add_activated(object, body, &shell, &model, false)?;
         let v = [x[2][0], x[2][1], x[2][2]].map(|c| c * 2.0 * 2.0);
         self.with_ode_shell(object, |s, solver| s.set_linear_velocity(solver, v));
         Ok(true)
     }
 
-    /// Item `object`'s shell moved so that the object's position is `to`,
-    /// its rotation and velocities kept (script API S 5.2, event 29,
-    /// believed; TODO(#1772): what else it does); whether it has one.
-    pub fn move_item(&mut self, object: u16, to: Vec3) -> bool {
+    /// item-physics.md 5.3.1: the search for a free place for the shell
+    /// `body` activated at `x`, out of the world: a probing box of the
+    /// shell's extents along `x`'s axes, stepped alone in the frozen world
+    /// until its contacts are shallower than 0.01 (up to 10 rounds of 15
+    /// steps). The probe's displacement (its final position − its starting
+    /// centre), by which the shell is to move whether or not the search
+    /// succeeded. The world's fatal errors are errors.
+    ///
+    /// The probe's gravity is left on, as every body is made (disputed in
+    /// review, TODO(#1786)); the objects a probe contact wakes are stepped
+    /// and given no speed limits (unestablished, TODO(#1786)), and their
+    /// velocities and on/off states are not given back after the steps (a
+    /// gap, TODO(#1786)).
+    fn free_place(&mut self, body: &OdeShell, x: &Mat4) -> io::Result<Vec3> {
+        let fatal = |e: crate::core::physics::Fatal| invalid(e.0);
+        let axes: [Vec3; 3] = std::array::from_fn(|k| [x[k][0], x[k][1], x[k][2]]);
+        // 1. The extents along the axes.
+        let mut geoms = Vec::new();
+        body.geometries(self.world.solver(), &mut geoms);
+        if geoms.is_empty() {
+            return Ok([0.0; 3]);
+        }
+        let mut least = [f32::INFINITY; 3];
+        let mut greatest = [f32::NEG_INFINITY; 3];
+        for g in &geoms {
+            for (k, axis) in axes.iter().enumerate() {
+                let (lo, hi) = extent(&g.shape, *axis);
+                least[k] = least[k].min(lo);
+                greatest[k] = greatest[k].max(hi);
+            }
+        }
+        let lengths: Vec3 = std::array::from_fn(|k| greatest[k] - least[k]);
+        let centre: Vec3 = std::array::from_fn(|c| {
+            (0..3)
+                .map(|k| axes[k][c] * (least[k] + greatest[k]) * 0.5)
+                .sum()
+        });
+        // 2. The probe.
+        let made = self.world.solver_mut().add_probe(centre, axes, lengths);
+        let id = self.world.add(LevelBody::Probe(made));
+        // 4.1.
+        self.world.activate(id).map_err(fatal)?;
+        self.world.freeze().map_err(fatal)?;
+        self.world.activate(id).map_err(fatal)?;
+        // 4.2: the start depth, the sum of the depths.
+        if let Some(p) = probe(&mut self.world, id) {
+            p.record(Recording::Sum);
+        }
+        self.world.contacts_only();
+        let d = probe(&mut self.world, id).map_or(0.0, |p| p.depth());
+        // 4.3: the linear limit (the angular one only the objects woken
+        // would use).
+        let h = self.world.params().step;
+        let longest = lengths.into_iter().fold(f32::NEG_INFINITY, f32::max);
+        let linear = ((1.0 / h) * d / 15.0).min(((1.0 / h) * longest / 15.0).min(150.0));
+        // 4.4, 4.5.
+        'rounds: for _ in 0..10 {
+            for _ in 0..15 {
+                if let Some(p) = probe(&mut self.world, id) {
+                    p.record(Recording::Deepest);
+                }
+                self.world.step(self.frame_ms, self.frame_ms);
+                let Some(p) = probe(&mut self.world, id) else {
+                    break 'rounds;
+                };
+                p.limit(linear, h);
+                if p.depth() < 0.01 {
+                    break 'rounds;
+                }
+            }
+        }
+        // 5.
+        self.world.unfreeze().map_err(fatal)?;
+        let end = probe(&mut self.world, id).map_or(centre, |p| p.position());
+        self.world.deactivate(id).map_err(fatal)?;
+        if let Some(LevelBody::Probe(p)) = self.world.remove(id) {
+            self.world.solver_mut().delete_probe(p);
+        }
+        Ok(std::array::from_fn(|c| end[c] - centre[c]))
+    }
+
+    /// item-physics.md 5.5, event 29: item `object`'s shell's first element
+    /// put at `to` ([`OdeShell::put_first_at`]), its rotation, velocities
+    /// and on/off state kept; switched on, its shell is made active. The
+    /// object's transform follows in the frame's update (section 7).
+    /// Whether it has a shell (without one nothing happens).
+    pub fn put_item(&mut self, object: u16, to: Vec3) -> bool {
         let Some(k) = self.shells.iter().position(|s| s.object == object) else {
             return false;
         };
-        let at = self.shells[k].transform[3];
-        let by = std::array::from_fn(|c| to[c] - at[c]);
+        let id = self.shells[k].id;
         let params = *self.world.params();
-        self.with_ode_shell(object, |s, solver| s.translate(solver, &params, by));
-        self.update_shell(k, true);
+        let on = match self.world.with_solver(id) {
+            (Some(LevelBody::Shell(s)), solver) => s.put_first_at(solver, &params, to),
+            _ => None,
+        };
+        if on == Some(true) {
+            // Never frozen here: the world is frozen only inside its
+            // procedures.
+            let _ = self.world.activate(id);
+        }
         true
     }
 
@@ -837,7 +941,20 @@ impl LevelPhysics {
         full_transform: bool,
     ) -> io::Result<()> {
         let params = *self.world.params();
-        let mut body = self.world.solver_mut().activate_shell(&params, shell);
+        let body = self.world.solver_mut().activate_shell(&params, shell);
+        self.add_activated(object, body, shell, model, full_transform)
+    }
+
+    /// [`Self::add_shell`] for `body`, `shell` already activated in the
+    /// solver, `shell`'s transform where its bodies are.
+    fn add_activated(
+        &mut self,
+        object: u16,
+        mut body: OdeShell,
+        shell: &Shell,
+        model: &ShellModel,
+        full_transform: bool,
+    ) -> io::Result<()> {
         body.set_owner();
         let joints = body
             .joints()
@@ -1370,6 +1487,44 @@ impl StepHook for PhysicsSteps<'_> {
 }
 
 /// The root and visible bones of a Skeleton block (`shells` 3.1).
+/// The probing body `id` of `world`'s search for a free place, while there.
+fn probe(world: &mut World<LevelBody, OdeSolver>, id: ObjectId) -> Option<&mut OdeProbe> {
+    match world.get_mut(id) {
+        Some(LevelBody::Probe(p)) => Some(p),
+        _ => None,
+    }
+}
+
+/// item-physics.md 5.3.1 item 1: the least and greatest extent of world
+/// shape `shape` along unit `axis`.
+fn extent(shape: &Shape, axis: Vec3) -> (f32, f32) {
+    let (centre, reach) = match *shape {
+        Shape::Box {
+            axes,
+            centre,
+            half_size,
+        } => {
+            let r = (0..3)
+                .map(|k| (half_size[k] * dot(axes[k], axis)).abs())
+                .sum();
+            (centre, r)
+        }
+        Shape::Sphere { centre, radius } => (centre, radius),
+        Shape::Cylinder {
+            centre,
+            direction,
+            height,
+            radius,
+        } => {
+            let along = dot(direction, axis);
+            let across = (1.0 - along * along).max(0.0).sqrt();
+            (centre, 0.5 * height * along.abs() + radius * across)
+        }
+    };
+    let c = dot(centre, axis);
+    (c - reach, c + reach)
+}
+
 fn bone_state(skeleton: &Skeleton) -> BoneState {
     skeleton
         .bone_state
@@ -1615,18 +1770,89 @@ mod tests {
         assert_eq!(b.angular, [0.0; 3]);
         assert!(b.enabled);
         assert!((0..3).all(|c| (b.position[c] - x[3][c]).abs() < 1e-5));
-        // Event 29: moved to its position, its velocity kept.
-        assert!(p.move_item(7, [5.0, 6.0, 7.0]));
+        // Nothing met: the search leaves it where it was activated, and
+        // the probe is gone.
+        assert!((0..3).all(|c| (b.position[c] - x[3][c]).abs() < 1e-5));
+        assert!(!p.world.frozen());
+        assert_eq!(p.world.object_count(), 1);
+        // Event 29 (5.5): its first element at the position, its rotation,
+        // velocity and on/off state kept; drawn there after the frame's
+        // update.
+        assert!(p.put_item(7, [5.0, 6.0, 7.0]));
         let (body, _) = p.ode_shell(7).unwrap();
-        let b = body.body(p.world.solver(), 0).unwrap();
-        assert!((0..3).all(|c| (b.position[c] - [5.0, 6.0, 7.0][c]).abs() < 1e-5));
-        assert!((0..3).all(|c| (b.linear[c] - v[c]).abs() < 1e-5));
+        let c = body.body(p.world.solver(), 0).unwrap();
+        assert!((0..3).all(|k| (c.position[k] - [5.0, 6.0, 7.0][k]).abs() < 1e-5));
+        assert!((0..3).all(|k| (c.linear[k] - v[k]).abs() < 1e-5));
+        assert!((0..3).all(|i| (0..3).all(|j| (c.rotation[i][j] - b.rotation[i][j]).abs() < 1e-5)));
+        assert!(c.enabled);
+        p.frame_update();
         let drawn = p.drawn_of(7).unwrap().transform;
         assert!((0..3).all(|c| (drawn[3][c] - [5.0, 6.0, 7.0][c]).abs() < 1e-5));
-        assert!(!p.move_item(8, [0.0; 3]));
+        // Without a shell nothing happens.
+        assert!(!p.put_item(8, [0.0; 3]));
         // Taken: deleted (4.3).
         assert!(p.destroy_shell(7).unwrap());
         assert!(p.ode_shell(7).is_none());
+    }
+
+    #[test]
+    fn the_free_place_search_moves_a_dropped_item_out_of_what_it_overlaps() {
+        let mut p = LevelPhysics::new(PhysicsSettings::default(), -100.0);
+        p.materials = vec![GameMaterial {
+            name: "objects\\clothes".into(),
+            flags: volya_engine_formats::gamemtl::DYNAMIC,
+            friction: 1.0,
+            spring: 1.0,
+            damping: 1.0,
+            ..GameMaterial::default()
+        }];
+        let materials = p.materials.clone();
+        p.world.solver_mut().set_materials(materials);
+        for id in [7, 8] {
+            p.item_models.insert(id, Ok(Rc::new(item_model())));
+        }
+        let x = transform([0.0; 3], [0.0; 3]);
+        assert!(p.drop_item(7, ItemBuild::Item, x).unwrap());
+        p.with_ode_shell(7, |s, solver| s.set_linear_velocity(solver, [0.0; 3]));
+        assert!(p.drop_item(8, ItemBuild::Item, x).unwrap());
+        let at = |p: &LevelPhysics, id| {
+            let (body, _) = p.ode_shell(id).unwrap();
+            body.body(p.world.solver(), 0).unwrap().position
+        };
+        let (a, b) = (at(&p, 7), at(&p, 8));
+        let d = [b[0] - a[0], b[1] - a[1], b[2] - a[2]];
+        // The two boxes (half sizes 0.1, 0.05, 0.1) no longer overlap
+        // deeply: moved apart along some axis.
+        assert!(
+            d[0].abs() > 0.15 || d[1].abs() > 0.08 || d[2].abs() > 0.15,
+            "{a:?} {b:?}"
+        );
+        assert!(!p.world.frozen());
+        assert_eq!(p.world.object_count(), 2);
+    }
+
+    #[test]
+    fn extents_along_an_axis() {
+        let x = [1.0, 0.0, 0.0];
+        let cuboid = Shape::Box {
+            axes: [[0.0, 1.0, 0.0], [1.0, 0.0, 0.0], [0.0, 0.0, 1.0]],
+            centre: [2.0, 0.0, 0.0],
+            half_size: [0.1, 0.5, 0.2],
+        };
+        assert_eq!(extent(&cuboid, x), (1.5, 2.5));
+        let sphere = Shape::Sphere {
+            centre: [1.0, 0.0, 0.0],
+            radius: 0.5,
+        };
+        assert_eq!(extent(&sphere, x), (0.5, 1.5));
+        let cylinder = Shape::Cylinder {
+            centre: [0.0; 3],
+            direction: [0.0, 1.0, 0.0],
+            height: 2.0,
+            radius: 0.25,
+        };
+        assert_eq!(extent(&cylinder, x), (-0.25, 0.25));
+        assert_eq!(extent(&cylinder, [0.0, 1.0, 0.0]), (-1.0, 1.0));
     }
 
     #[test]

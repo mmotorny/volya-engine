@@ -573,8 +573,9 @@ fn of_class(i: &InventoryItem, ids: &[&str]) -> bool {
 
 /// Whether loose item `i` is useful as it is made independent
 /// (script-api-script-and-smart-zones.md 5.2.1): an eatable item while its
-/// section's `can_take` is true (true when absent) and its portions left
-/// are not 0, an ammunition box while it holds rounds; any other item.
+/// can-take flag is set (item-physics.md 4.2: cleared only by its
+/// section's `can_take` false, set when absent) and its portions left are
+/// not 0, an ammunition box while it holds rounds; any other item.
 fn useful(system: &Config, state: &Inventories, i: &InventoryItem) -> bool {
     if of_class(i, &EATABLE_ITEMS) {
         let can_take =
