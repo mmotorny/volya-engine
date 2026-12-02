@@ -51,7 +51,7 @@ Conventions:
 `checks/script-api-action-planner/run_all.py` (`python3 -I run_all.py`): it reads the binaries' bytes, the evidence
 of read-only headless static analysis (produced by `gh.py` beside it, and the full decompilation the
 simulation-objects checks produced), the listing, the scoping spec's scan and the shipped scripts and configuration.
-All checks pass (`ALL PASS 31`).
+All checks pass (`ALL PASS 34`).
 
 ## 1. What this spec owns
 
@@ -233,26 +233,28 @@ A **planner** has [W-12]:
 
 - an **object** and a **store** (3);
 - its **evaluators** and **actions**, each kept by id in increasing order. Adding an evaluator under an id that is
-  there already replaces the old evaluator, which is then no longer used and is not deleted [W-12]; adding an action
-  under an id already there is **unestablished**;
+  there already replaces the old evaluator, which is then no longer used and is not deleted [W-12]. Adding an action
+  under an id already there keeps both: the new entry is placed just before the first entry whose id is not below
+  its id, with no test that the ids differ, so it comes before every action already under that id [W-32];
 - a **goal** (a world state);
 - the **cached world values** of the last planning (7.2) and the **plan**: the ids of the actions found by it, in
   order (7.3);
-- a **current action id**, an **initialized** flag and an **actual** flag.
+- a **current action id**, an **initialized** flag, an **actual** flag and a **loaded** flag (11).
 
 `action_planner()` makes a planner with none of these set up: the initialized flag is false; the lists, the goal,
 the cached world values, the plan and the store are empty and have no storage (6.4); the actual flag, the object and
-the current action id are leftover memory until `setup` [W-12, W-21]. A script must call `setup` first; 6.5 gives
-what the members do before it.
+the current action id are leftover memory until `setup` [W-12, W-21], and so is the loaded flag [W-33]. A script
+must call `setup` first; 6.5 gives what the members do before it.
 
 ### 6.2 Members
 
 - `pl:setup(object)` (an override's default, A 6.1): empties the goal, the cached world values and the plan; the
   actual flag becomes true; the current action id becomes **none** (the unsigned 32-bit value 4,294,967,295); the
-  object becomes `object`; the store is emptied; initialized becomes false [W-12]. It does not set up the actions or evaluators already added.
+  object becomes `object`; the store is emptied; initialized becomes false; the loaded flag becomes false [W-12,
+  W-33]. It does not set up the actions or evaluators already added.
 - `pl:add_action(id, a)`: adds `a` under the id (made an id); the engine takes over the script object (it is no longer
   collected by the script side, as an adopted object); actual becomes false; then `a:setup(pl.object, pl.storage)` is
-  called (section 5) [W-12].
+  called (section 5) [W-12]. Under an id already there it is added as 6.1 gives [W-32].
 - `pl:add_evaluator(id, e)`: adds `e` under the id; then `e:setup(pl.object, pl.storage)` (section 4); actual is left
   as it was [W-12]. That the engine also takes over the evaluator is **believed** (the planner deletes it on removal).
 - `pl:remove_action(id)`, `pl:remove_evaluator(id)`: deletes the action or evaluator and removes it; actual becomes
@@ -281,6 +283,13 @@ what the members do before it.
   the actual flag becomes false (static).
 - `pl.object`, `pl.storage`: read-only (A 4.2) [W-3].
 - `pl:update()`: section 6.3 (an override's default).
+
+**Two actions under one id** (6.1) [W-32]: `action`, `current_action`, `remove_action` and `update` (which finds the
+actions it finalizes, initializes and executes by the current action id) find the entry that comes first, the one
+added last; after `remove_action` of that id the earlier one is found again. The search (section 7) considers every
+entry, each with its own conditions and weight, but a plan holds only ids, so a step taken by either entry runs the
+entry found first. Saving and loading (11) visit every entry in order, the one added last first; `clear` deletes
+both.
 
 ### 6.3 `update()` (static)
 
@@ -370,6 +379,27 @@ flag, current action id and object, and positions past a list's first entry, the
 storage is made) [W-31]. What those bytes hold is therefore what earlier users of the same memory in the same run
 of the program left there, which depends on everything the program did before: it is **unestablished**, and no
 static analysis can establish it. Memory after a full list's storage is likewise **unestablished**.
+
+**Memory not used before.** Pages Windows commits to a process are zero-filled (documented, Microsoft), so bytes no
+one has written since the memory came from the system read 0. Which blocks hold such memory [W-34]:
+
+- There are 54 pools, of blocks of 16, 32, …, 864 bytes; a request of n bytes (n up to 862) takes a block of the pool
+  of (n + 1) rounded up to a multiple of 16 bytes, so a planner (176 bytes) takes a 192-byte block. **Disputed in
+  review:** the block is the smallest multiple of 16 bytes above n + 1, that is 16 × (⌊(n + 1) / 16⌋ + 1); when n + 1
+  is itself a multiple of 16 the block is 16 bytes larger than n + 1 (a request of 15 bytes takes a 32-byte block).
+  The planner's 192-byte block is right (static).
+- A pool gets memory only when it has no free block: it then takes one **chunk** of a little over 16,384 bytes from the
+  C runtime's `malloc` (of `msvcr80.dll`) and splits it into blocks (85 of 192 bytes), linked in increasing address
+  order; no pool has a chunk before its first request. The allocator never gives a chunk back while the game runs.
+- A freed block goes to the front of its pool's free blocks and is handed out again before any block not yet used, so
+  a block is used for the first time only when every block of its pool freed earlier in the run has been handed out
+  again.
+- A block used for the first time holds, beyond the 4-byte link (above), what the chunk's memory held when `malloc`
+  returned it; it reads 0 only if that memory had not been used before in the process. Whether it had is decided by
+  the C runtime's heap and depends on everything the process did before: **unestablished**. The same holds for a
+  block larger than 862 bytes, which comes from `malloc` directly.
+
+So no block, not even a pool's first block or a planner made early in a run, is established to read 0.
 
 ## 7. Planning (static)
 
@@ -541,8 +571,20 @@ spec; no loadable script uses `sound_enemy_killed_or_wounded` [W-1].
 
 A planner saves, into the save packet it is given: each evaluator's own data in id order, each action's own data in
 id order, then the store as a 32-bit count and, for each pair in order, the id (32 bits) and the value (8 bits); loading
-reads the same and sets each pair as `set_property` does [W-17]. The evaluators and actions of this spec save nothing
-of their own, so for them only the store is saved [W-17]. Who saves the motivation manager, and when, belongs to
+reads the same and sets each pair as `set_property` does [W-17], and then sets the planner's loaded flag (6.1) to
+true [W-33]. The evaluators and actions of this spec save nothing of their own, so for them only the store is saved
+[W-17].
+
+The loaded flag is cleared by `setup` (6.2) and by the engine's own planners' setups; no member of this spec reads it,
+so for a planner made by a script it has no effect [W-33]. The one reader in the game library is the engine's combat
+planner, the action the motivation manager holds under `action_combat_planner` (58, 12.2): when it is initialized it
+reads the flag of its own inner planner to decide whether to reset entries of that planner's store, then clears the
+flag; what those entries are belongs to CH-17 [W-33]. This was found by examining every place in the game library that
+reads a byte at the flag's position in an object, or 4 bytes before the action part of a planner action (where the flag
+lies for a planner action's inner planner); the others all read objects of other kinds [W-33]. A read through a
+position computed at run time would not be found this way (**believed** none).
+
+Who saves the motivation manager, and when, belongs to
 CH-17 (**unestablished** here).
 
 ## 12. Worked example: the camp fire of the beginners' camp, `l01_escape`
@@ -616,23 +658,23 @@ In each of these situations there is only one route to the goal, so the order of
 
 ## 13. Verification facts
 
-All checks pass (`ALL PASS 31`): the binary identified, the 176 items and usage counts [W-1]; the registrations
+All checks pass (`ALL PASS 34`): the binary identified, the 176 items and usage counts [W-1]; the registrations
 [W-2 … W-4]; the 119 constants [W-5]; the absent names and `ef_storage` [W-6]; the state and property rules
 [W-7 … W-9]; evaluators, actions, planners, update, search and planner actions [W-10 … W-15]; the motivation manager
 [W-16, W-18]; saving [W-17]; the example's data and plans, the plans computed by the check with the rules of
 section 7 [W-19, W-20]; a planner before `setup` [W-21]; lookups and removals past the end [W-22, W-23, W-24]; the
 plan's first id [W-25]; a condition without an evaluator [W-26]; a motivation manager asked of another object
 [W-27]; the constants' sign [W-28]; the states handed to `weight` [W-29]; when a list's storage is replaced
-[W-30]; what the allocator writes [W-31].
+[W-30]; what the allocator writes [W-31]; an action added under an id already there [W-32]; the loaded flag and its
+readers [W-33]; the pools and their chunks [W-34].
 
 ## 14. Unestablished
 
-- Adding an action or evaluator under an id that is already in the planner. **Disputed in review:** for an
-  evaluator this is established in 6.1 (the old one is replaced); only the action case is open here.
 - What leftover memory holds (6.4, 6.5, 6.6): the values of a planner's actual flag, current action id and object
   before `setup`, of a position past the end never written in its list's current storage, and of memory after a full
-  list's storage; they depend on the program's earlier use of that memory in the same run (6.6). What follows an
-  access violation.
+  list's storage; they depend on the program's earlier use of that memory in the same run (6.6), including whether a
+  block's memory had been used before in the process (6.6). What follows an access violation.
+- Whether anything reads the loaded flag through a position computed at run time (believed not, 11).
 - Whether the engine takes over an added evaluator (believed, 6.2).
 - Who saves the motivation manager and when (11); when the engine updates it, how it sets its goal in full, and
   what its own actions and evaluators do (CH-17).
@@ -641,7 +683,8 @@ plan's first id [W-25]; a condition without an evaluator [W-26]; a motivation ma
 ## Provenance
 
 - Date: 2026-11-28; revised 2026-12-02 (the outcomes of sections 2.2, 3, 6.2 to 6.5, 7.2, 7.3, 9 and 10; then when a list's storage
-  is replaced, 6.4, and what leftover memory holds, 6.6).
+  is replaced, 6.4, and what leftover memory holds, 6.6; then an action added under an id already there, 6.1 and 6.2,
+  the loaded flag, 11, and memory not used before, 6.6).
 - Edition: S.T.A.L.K.E.R.: Shadow of Chernobyl, Russian edition (GOG build); `xrGame.dll` as identified above; the
   shipped scripts (`scripts\*.script`, among them `lua_help.script`, `xr_kamp.script`, `xr_motivator.script`,
   `xr_evaluators_id.script`, `xr_actions_id.script`, `gulag_escape.script`) and configuration
@@ -653,14 +696,11 @@ plan's first id [W-25]; a condition without an evaluator [W-26]; a motivation ma
   files under `bin\`; reading the shipped scripts and configuration; a small model of section 7 run on the example.
   For the revisions also: the allocator of `xrCore.dll` (its pools and their blocks), the growth of the planner's
   lists in `xrGame.dll`, and the constant lookup of the script binding library in `xrLUA.dll` (decompilation,
-  read-only). No binary was executed.
+  read-only); for the last revision also a search of `xrGame.dll` for every instruction reading a byte at the loaded
+  flag's position. No binary was executed.
 - No leaked source code, derived engines, third-party engine documentation or recollection was used.
 
 ## Gaps found in review
 
-- Adding an action under an id already in the planner is established statically: the new entry is inserted before
-  the existing one and both are kept, so lookups and removals by that id find the new one first.
-- Loading a planner (11) also sets a flag of the planner that `setup` clears; what reads that flag is not given.
-- Memory the process has not used before (6.6): pages Windows commits to a process are zero-filled (documented,
-  Microsoft), so leftover memory in a block carved from memory never used earlier in the run reads 0; which blocks
-  are such (for example a pool's first blocks, or a planner made early in a run) is not examined.
+- The pools of 6.6 are set up only when the program's command line does not contain `-pure_alloc`; what the allocator
+  hands out, and whether it works at all, when it does contain it is not given.
