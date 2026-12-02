@@ -556,10 +556,12 @@ pub fn client_spawning(
 /// heading (our reading of M 4); the player's inventory and money between
 /// the scripts and the character state ([`sync_player`]); the offline
 /// simulation's scheduled updates ([`simulation_scheduled_updates`]);
-/// unless the game is `paused`, each object's client update (its place
-/// update, object-visibility.md 2.3) and scheduled update
-/// ([`scheduled_updates`]), then the stalkers'
-/// walking and turning (stalker-movement.md 6.1, 6.4); the objects that
+/// unless the game is `paused`, the objects' scheduled updates
+/// ([`scheduled_updates`]), then the object list's walk: the client updates
+/// of the objects that asked for one, each its place update and, for a
+/// stalker, its walking and turning (object-visibility.md 2.3;
+/// character-bodies.md 3.2; stalker-movement.md 6.1, 6.4), the camera
+/// the listener's position; the objects that
 /// went offline or were removed released and destroyed (L 5.5), the
 /// removed ones' server objects released (script API J), those
 /// that came online spawned (M 2.1); the player's use action on the object
@@ -591,6 +593,7 @@ pub fn level_frame(
         let mut o = scripts.objects().borrow_mut();
         o.server_time = now as u32;
         o.game_time = level.clock().time();
+        o.camera = level.camera().view.eye;
         if let Some(player) = o.get_mut(ACTOR_ID) {
             let p = level.player();
             player.placement = model::transform(p.state().position, [0.0, -p.heading(), 0.0]);
@@ -603,15 +606,13 @@ pub fn level_frame(
     scripts.simulation().borrow_mut().normal_time_factor = clock.game_time().normal_time_factor;
     let gone = sync_player(scripts, level, tree, data)?;
     simulation_scheduled_updates(scripts)?;
+    // Object-visibility.md 2.3: the scheduled updates come before the
+    // object list's walk.
     if !paused {
-        // Object-visibility.md 2.3: the object list's per-frame update,
-        // each object's client update, before the scheduled updates (our
-        // order).
-        scripts.objects().borrow_mut().client_updates();
         scheduled_updates(scripts, now as u32)?;
     }
     let mut bodies = level.stalker_bodies(&data.system);
-    let walked = (scripts.scripts()).stalker_movement_frame_with(now as u32, paused, &mut bodies);
+    let walked = (scripts.scripts()).client_updates_with(now as u32, paused, &mut bodies);
     walked.map_err(|message| Error {
         kind: ErrorKind::Fatal,
         message,
@@ -1772,8 +1773,9 @@ fn collision_of_kind(
 
 /// A ladder's radius (character-bodies.md 3.2): the largest of its first
 /// shape's first axis's x, second axis's y and third axis's z, the shape
-/// believed a box. None for any other record, and (our choice) for a
-/// ladder whose first shape isn't a box.
+/// read as a box whatever its kind. None for any other record, and (our
+/// choice) for a ladder whose first shape is a sphere, whose radius the
+/// spec has unestablished (no shipped ladder has one).
 fn ladder_radius(record: &ObjectRecord) -> Option<f32> {
     match &record.object {
         Object::Climbable(o) => ladder_shape_radius(&o.shapes),

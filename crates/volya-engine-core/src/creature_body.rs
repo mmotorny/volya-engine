@@ -610,9 +610,10 @@ impl CreatureBody {
             return ([0.0; 3], 0.0);
         } else {
             // Still unset (after a first drive without path points), the
-            // reach is measured from leftover memory, its outcome
-            // unestablished: from the feet here (our choice), a reach of 0
-            // that searches the whole path.
+            // reach is measured from whatever the engine's uncleared pool
+            // memory holds, so the reach and its outcome are unestablished
+            // (3.4): from the feet here (our choice), a reach of 0 that
+            // searches the whole path.
             let reach = 2.0 * movement.travel.map_or(0.0, |t| length(sub(q, t)));
             let found = travel_point(q, points, movement.index, reach);
             aim.current = found.index;

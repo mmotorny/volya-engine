@@ -302,7 +302,8 @@ impl Scripts {
     /// (object-visibility.md 2.3; where in the update it runs is
     /// unestablished, here first), then its binder's `update(delta)`
     /// ([`update_delta`]); a script zone's then its contact update
-    /// (script-api-script-and-smart-zones.md 4.2). Whether an object is
+    /// (script-api-script-and-smart-zones.md 4.2); after it the object asks
+    /// for a client update (object-visibility.md 2.3). Whether an object is
     /// scheduled is its class's ([`ObjectClass::scheduled`]).
     pub fn scheduled_update(&mut self, id: u16, delta: u32) -> Result<(), OverrideFailure> {
         (self.game_objects()?.borrow_mut()).place_update(id, SCHEDULED_TOLERANCE);
@@ -317,6 +318,7 @@ impl Scripts {
         if zone {
             self.contact_update(id)?;
         }
+        self.game_objects()?.borrow_mut().ask(id);
         Ok(())
     }
 

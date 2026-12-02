@@ -265,7 +265,10 @@ fn the_campfire_novice_walks_to_its_seat_under_its_jobs_restrictions() {
             s.stalker_movement_update(id);
         }
         now += 16;
-        s.stalker_movement_frame(now, false);
+        // Its scheduled update each frame asks for its client update
+        // (object-visibility.md 2.3), wherever the camera is.
+        s.ask_client_update(id);
+        s.client_updates(now, false);
         walked += 1;
     }
     let objects = shared.borrow();

@@ -495,7 +495,7 @@ eq(s:path_completed(), false, "before the update")
     )?;
     // Updates every 100 ms, frames every 20 ms.
     let mut now = 0;
-    t.s.stalker_movement_frame(now, false);
+    t.s.client_updates(now, false);
     let mut updates = 0;
     let completed = |t: &State| {
         let o = t.objects.borrow();
@@ -507,7 +507,7 @@ eq(s:path_completed(), false, "before the update")
         updates += 1;
         for _ in 0..5 {
             now += 20;
-            t.s.stalker_movement_frame(now, false);
+            t.s.client_updates(now, false);
         }
     }
     ensure(updates > 2, || format!("it walked for {updates} updates"))?;
@@ -553,7 +553,7 @@ s:set_movement_type(2)
     let at = t.objects.borrow().get(STALKER).map(|o| o.placement[3]);
     for _ in 0..5 {
         now += 20;
-        t.s.stalker_movement_frame(now, false);
+        t.s.client_updates(now, false);
     }
     let still = t.objects.borrow().get(STALKER).map(|o| o.placement[3]);
     ensure(at == still, || {

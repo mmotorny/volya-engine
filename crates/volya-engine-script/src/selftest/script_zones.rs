@@ -10,6 +10,7 @@ use super::ensure;
 use super::object_binder::{State, client, data, state};
 use super::services::run;
 use crate::ErrorKind;
+use crate::game_object::movement::OpenGround;
 use crate::game_object::script_zones::{in_contact, weapon_radius};
 use crate::game_object::{
     EngineState, GameObject, GameObjects, ObjectClass, Plane, Restrictor, SpawnData, Visual,
@@ -473,7 +474,7 @@ pub fn place_updates() -> Result<(), String> {
     })?;
     // Step 1: the first update records the position and updates the place.
     t.objects.borrow_mut().server_time = 100;
-    t.objects.borrow_mut().client_updates();
+    t.objects.borrow_mut().client_updates(0, &mut OpenGround)?;
     ensure(
         sphere(&t) == Some(([5.0, 0.0, 0.0], 0.5)) && records(&t) == [([5.0, 0.0, 0.0], 100)],
         || format!("step 1: {:?} {:?}", sphere(&t), records(&t)),
@@ -481,7 +482,7 @@ pub fn place_updates() -> Result<(), String> {
     // Step 3: under the client threshold (0.25), the time only.
     move_object(&t, 2, [5.2, 0.0, 0.0]);
     t.objects.borrow_mut().server_time = 120;
-    t.objects.borrow_mut().client_updates();
+    t.objects.borrow_mut().client_updates(0, &mut OpenGround)?;
     ensure(
         sphere(&t) == Some(([5.0, 0.0, 0.0], 0.5)) && records(&t) == [([5.0, 0.0, 0.0], 120)],
         || format!("step 3: {:?} {:?}", sphere(&t), records(&t)),
@@ -503,7 +504,7 @@ pub fn place_updates() -> Result<(), String> {
     {
         v.radius = 0.75;
     }
-    t.objects.borrow_mut().client_updates();
+    t.objects.borrow_mut().client_updates(0, &mut OpenGround)?;
     ensure(
         sphere(&t) == Some(([5.2, 0.0, 0.0], 0.75)) && records(&t).len() == 2,
         || format!("step 3, the radius: {:?} {:?}", sphere(&t), records(&t)),
@@ -511,7 +512,7 @@ pub fn place_updates() -> Result<(), String> {
     // At most 4 positions, the oldest dropped.
     for x in [6.0, 7.0, 8.0, 9.0] {
         move_object(&t, 2, [x, 0.0, 0.0]);
-        t.objects.borrow_mut().client_updates();
+        t.objects.borrow_mut().client_updates(0, &mut OpenGround)?;
     }
     let xs: Vec<f32> = records(&t).iter().map(|(p, _)| p[0]).collect();
     ensure(xs == [6.0, 7.0, 8.0, 9.0], || format!("records {xs:?}"))
@@ -575,7 +576,7 @@ obj(1):set_callback(callback.zone_exit, note("exit"))
     // A frame: the objects' client updates, then the zone's scheduled
     // update.
     let update = |t: &mut State| {
-        t.objects.borrow_mut().client_updates();
+        t.objects.borrow_mut().client_updates(0, &mut OpenGround)?;
         t.s.scheduled_update(1, 10).map_err(|e| e.to_string())
     };
     update(&mut t)?;

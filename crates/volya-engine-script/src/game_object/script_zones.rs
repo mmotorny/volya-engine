@@ -9,6 +9,7 @@
 //! release notice and its contact part's release routine (5.5).
 
 use super::callbacks::ObjectEvent;
+use super::movement::StalkerBodies;
 use super::spatial_index::Sphere;
 use super::{GameObject, GameObjects, ObjectClass, Restrictor, SCRIPT_ZONE};
 use crate::classes::OverrideFailure;
@@ -127,6 +128,11 @@ enum Answer {
     Ladder,
 }
 
+/// The class ids of the kinds that always ask for a client update but the
+/// player (object-visibility.md 2.3): the grenades (script API Y 2's
+/// grenade classes) and the bolt.
+const ALWAYS_ASK: [&[u8]; 3] = [b"G_F1", b"G_RGD5", b"II_BOLT"];
+
 /// The class ids of the mincer kinds, the further anomaly kind's client
 /// class (character-bodies.md 3.2; 5.4).
 const MINCERS: [&[u8]; 4] = [b"Z_MINCER", b"Z_GALANT", b"ZS_MINCE", b"ZS_GALAN"];
@@ -174,8 +180,9 @@ impl GameObjects {
     /// (our engine's gap: one with no model at all ends the game as it
     /// spawns, [`GameObject::model_less`]); such an object isn't in the
     /// index.
-    /// A ladder whose first shape isn't a box has none
-    /// (character-bodies.md 3.2 believes it always is).
+    /// A ladder whose first shape isn't a box has none (our choice:
+    /// character-bodies.md 3.2 has its radius unestablished; every shipped
+    /// ladder's only shape is a box).
     pub fn answered_sphere(&self, o: &GameObject) -> Option<Sphere> {
         let model =
             || (o.visual.as_ref()).map(|v| (transform_point(&o.placement, v.centre), v.radius));
@@ -227,12 +234,44 @@ impl GameObjects {
 
     /// Places object `id` in the spatial index, or updates its place
     /// (object-visibility.md 2.3), with its answered sphere; an object
-    /// without one leaves the index.
+    /// without one, or attached to a parent (2.1), leaves the index.
     pub(super) fn update_index_entry(&mut self, id: u16) {
-        match self.get(id).and_then(|o| self.answered_sphere(o)) {
+        let o = self.get(id).filter(|o| o.parent.is_none());
+        match o.and_then(|o| self.answered_sphere(o)) {
             Some(sphere) => self.index.update(id, sphere),
             None => self.index.remove(id),
         }
+    }
+
+    /// Object `id` asks for a client update (object-visibility.md 2.3),
+    /// served by the next walk.
+    pub fn ask(&mut self, id: u16) {
+        self.asks.push(id);
+    }
+
+    /// Object `id` is attached to `parent` (an item taken into an
+    /// inventory or a hand): it leaves the spatial index
+    /// (object-visibility.md 2.1; character-bodies.md 3.2) and asks for a
+    /// client update (2.3).
+    pub fn attach(&mut self, id: u16, parent: u16) {
+        let Some(o) = self.get_mut(id) else {
+            return;
+        };
+        o.parent = Some(parent);
+        self.index.remove(id);
+        self.ask(id);
+    }
+
+    /// Object `id` becomes independent of its parent: it is placed in the
+    /// spatial index again, its sphere taken anew (object-visibility.md
+    /// 2.1; character-bodies.md 3.2), and asks for a client update (2.3).
+    pub fn detach(&mut self, id: u16) {
+        let Some(o) = self.get_mut(id) else {
+            return;
+        };
+        o.parent = None;
+        self.update_index_entry(id);
+        self.ask(id);
     }
 
     /// Object `id`'s place update (object-visibility.md 2.3; 5.2), in its
@@ -277,13 +316,37 @@ impl GameObjects {
         self.index.sphere(id)
     }
 
-    /// The object list's per-frame update (object-visibility.md 2.3):
-    /// every object's client update, an object's parent first, of which
-    /// the engine's part here is its place update.
-    pub fn client_updates(&mut self) {
+    /// The object list's walk of a frame at engine time `now` ms
+    /// (object-visibility.md 2.3; character-bodies.md 3.2): the stalkers'
+    /// bodies kept ([`StalkerBodies::keep`]), then a client update for
+    /// each object that asked since the previous walk, in the order they
+    /// asked, each once, an object's parent first. An object's client
+    /// update is its place update, then its own ask (below), then, for a
+    /// living stalker, its walking step ([`GameObjects::stalker_step`])
+    /// with the frame time since its previous client update (whole ms ×
+    /// 0.001 s). Asks made during the walk are served by the next one.
+    ///
+    /// An object asks in its own client update when its parent is the
+    /// player (the level's current view entity), when its kind always asks
+    /// (the player, grenades, bolts), or when its position is less than
+    /// 30 m from the camera ([`GameObjects::camera`]). Which states of
+    /// anomalous zones and vehicles ask is unestablished: none here.
+    /// TODO(#1784): the asks of drawn objects, of processing switches and
+    /// of the launchers' rockets.
+    ///
+    /// A creature's first frame time after its spawn is unestablished
+    /// (character-bodies.md 3.2): its first client update only records
+    /// the time here (our choice). An error is fatal.
+    pub fn client_updates(
+        &mut self,
+        now: u32,
+        bodies: &mut dyn StalkerBodies,
+    ) -> Result<(), String> {
+        self.keep_bodies(bodies)?;
+        let asked = std::mem::take(&mut self.asks);
         let mut order: Vec<u16> = Vec::new();
         let mut done = std::collections::BTreeSet::new();
-        for id in self.iter().map(|o| o.id).collect::<Vec<_>>() {
+        for id in asked {
             // Its parents not yet updated, nearest first.
             let mut chain = Vec::new();
             let mut next = Some(id);
@@ -294,8 +357,39 @@ impl GameObjects {
             order.extend(chain.into_iter().rev());
         }
         for id in order {
+            // An earlier object's update may have destroyed it.
+            if self.get(id).is_none() {
+                continue;
+            }
             self.place_update(id, FRAME_TOLERANCE);
+            if self.asks_itself(id) {
+                self.ask(id);
+            }
+            let Some(o) = self.get_mut(id) else {
+                continue;
+            };
+            let previous = o.client_updated_at.replace(now);
+            if let Some(previous) = previous {
+                let dt = now.wrapping_sub(previous) as f32 * 0.001;
+                self.stalker_step(id, dt, bodies)?;
+            }
         }
+        Ok(())
+    }
+
+    /// Whether object `id` asks for a client update in its own client
+    /// update (object-visibility.md 2.3; [`GameObjects::client_updates`]).
+    fn asks_itself(&self, id: u16) -> bool {
+        let Some(o) = self.get(id) else {
+            return false;
+        };
+        let held_by_player =
+            (o.parent.and_then(|p| self.get(p))).is_some_and(|p| p.class == ObjectClass::Player);
+        let always =
+            o.class == ObjectClass::Player || ALWAYS_ASK.iter().any(|&t| class_id(t) == o.class_id);
+        let p = position(o);
+        let d = [0, 1, 2].map(|k| p[k] - self.camera[k]);
+        held_by_player || always || d[0] * d[0] + d[1] * d[1] + d[2] * d[2] < 900.0
     }
 
     /// The contact candidates of script zone `zone` (5.2): one query of
@@ -464,10 +558,10 @@ impl Scripts {
 
 #[cfg(test)]
 mod tests {
-    use super::super::movement::{Creature, Sphere as Gathered, StalkerBodies};
+    use super::super::movement::{Creature, Sphere as Gathered};
     use super::super::{SpawnData, Visual};
     use super::*;
-    use volya_engine_core::stalker_movement::{Aim, Walk};
+    use volya_engine_core::stalker_movement::{Aim, MovementConfig, MovementSpeeds, Walk};
     use volya_engine_formats::model::transform;
 
     fn object(id: u16, id_text: &[u8], at: [f32; 3]) -> GameObject {
@@ -586,12 +680,12 @@ mod tests {
         assert_eq!(objects.index.sphere(1), Some(([0.3, 1.25, 0.0], 0.75)));
     }
 
+    /// Stalkers' bodies that record the spheres each walk was given.
     #[derive(Default)]
-    struct Recorded(Vec<Gathered>);
+    struct Recorded(Vec<(u16, Vec<Gathered>)>);
 
     impl StalkerBodies for Recorded {
-        fn keep(&mut self, _: &[Creature], spheres: &[Gathered]) -> Result<(), String> {
-            self.0 = spheres.to_vec();
+        fn keep(&mut self, _: &[Creature]) -> Result<(), String> {
             Ok(())
         }
 
@@ -599,52 +693,178 @@ mod tests {
             false
         }
 
-        fn walk(&mut self, _: u16, _: Walk, _: Option<&mut Aim>, _: f32) -> Option<[f32; 3]> {
+        fn walk(
+            &mut self,
+            id: u16,
+            _: Walk,
+            _: Option<&mut Aim>,
+            _: f32,
+            spheres: &[Gathered],
+        ) -> Option<[f32; 3]> {
+            self.0.push((id, spheres.to_vec()));
             None
         }
     }
 
+    /// A walking stalker at `at`, its model's radius 0.5.
+    fn stalker(id: u16, at: [f32; 3]) -> GameObject {
+        let data = SpawnData {
+            id,
+            name: Vec::new(),
+            section: b"stalker".to_vec(),
+            class_id: class_id(b"AI_STL_S"),
+            story_id: -1,
+            custom_data: Vec::new(),
+            parent: None,
+            placement: transform(at, [0.0; 3]),
+            level_vertex: 0,
+            game_vertex: 0,
+            health: None,
+            server: None,
+        };
+        let o = GameObject::new(ObjectClass::Named("CAI_Stalker"), &data, 0);
+        let mut o = with_model(o, 0.5);
+        let speeds = MovementSpeeds([1.0; 19]);
+        o.movement.stalker.as_mut().unwrap().config =
+            Some(std::rc::Rc::new(MovementConfig::new(speeds, None, None)));
+        o
+    }
+
+    fn gathered(id: u16, centre: [f32; 3], radius: f32) -> Gathered {
+        Gathered { id, centre, radius }
+    }
+
     #[test]
-    fn the_walks_gather_the_marked_objects_as_the_index_recorded_them() {
+    fn the_walks_gather_the_marked_objects_in_the_index() {
         let mut objects = GameObjects::new();
-        objects.insert(with_model(object(1, b"O_PHYSIC", [0.0; 3]), 0.5));
+        objects.insert(stalker(1, [0.0, 0.0, 20.0]));
         let mut disabled = with_model(object(2, b"O_PHYSIC", [5.0, 0.0, 0.0]), 0.5);
         disabled.set_enabled(false);
         objects.insert(disabled);
-        let mut attached = with_model(object(3, b"W_AK74", [0.0; 3]), 0.5);
-        attached.parent = Some(1);
-        objects.insert(attached);
         let mut ladder = object(4, b"O_CLMBL", [0.0, 0.0, 9.0]);
         ladder.ladder_radius = Some(2.0);
         objects.insert(ladder);
         // Without a sphere: not in the index.
         objects.insert(object(5, b"O_PHYSIC", [0.0; 3]));
+        // Marked for destruction, it stays in the index until destroyed.
+        let mut marked = with_model(object(6, b"O_PHYSIC", [0.0; 3]), 0.5);
+        marked.destroying = true;
+        objects.insert(marked);
         let mut bodies = Recorded::default();
-        objects.client_updates();
-        objects.stalker_movement_frame(0.02, &mut bodies).unwrap();
-        let expected = |x: f32| {
-            vec![
-                Gathered {
-                    id: 1,
-                    centre: [x, 1.0, 0.0],
-                    radius: 0.5,
-                },
-                Gathered {
-                    id: 4,
-                    centre: [0.0, 0.0, 9.0],
-                    radius: 2.0,
-                },
-            ]
-        };
-        assert_eq!(bodies.0, expected(0.0));
-        // Its update each frame keeps the recorded sphere within 0.25 m.
-        move_to(&mut objects, 1, [0.2, 0.0, 0.0]);
-        objects.client_updates();
-        objects.stalker_movement_frame(0.02, &mut bodies).unwrap();
-        assert_eq!(bodies.0, expected(0.0));
-        move_to(&mut objects, 1, [0.25, 0.0, 0.0]);
-        objects.client_updates();
-        objects.stalker_movement_frame(0.02, &mut bodies).unwrap();
-        assert_eq!(bodies.0, expected(0.25));
+        // The stalker's first client update records the time only.
+        objects.client_updates(0, &mut bodies).unwrap();
+        assert!(bodies.0.is_empty());
+        objects.client_updates(20, &mut bodies).unwrap();
+        let expected = vec![
+            gathered(1, [0.0, 1.0, 20.0], 0.5),
+            gathered(4, [0.0, 0.0, 9.0], 2.0),
+            gathered(6, [0.0, 1.0, 0.0], 0.5),
+        ];
+        assert_eq!(bodies.0, [(1, expected)]);
+    }
+
+    #[test]
+    fn attached_objects_leave_the_index_until_they_are_independent() {
+        let mut objects = GameObjects::new();
+        objects.insert(with_model(object(1, b"O_PHYSIC", [0.0; 3]), 0.5));
+        objects.insert(with_model(object(3, b"W_AK74", [4.0, 0.0, 0.0]), 0.25));
+        objects.update_index_entry(1);
+        objects.update_index_entry(3);
+        assert!(objects.index_sphere(3).is_some());
+        objects.attach(3, 1);
+        assert_eq!(objects.index_sphere(3), None);
+        // No place update puts it back while it is attached.
+        move_to(&mut objects, 3, [8.0, 0.0, 0.0]);
+        objects.place_update(3, SCHEDULED_TOLERANCE);
+        assert_eq!(objects.index_sphere(3), None);
+        // Independent again: placed anew, its sphere taken now.
+        move_to(&mut objects, 3, [9.0, 0.0, 0.0]);
+        objects.detach(3);
+        assert_eq!(objects.index_sphere(3), Some(([9.0, 1.0, 0.0], 0.25)));
+        assert_eq!(objects.get(3).unwrap().parent, None);
+    }
+
+    /// The objects given a client update in the walk at `now`, by
+    /// increasing id: those whose last recorded position took that time.
+    fn walked(objects: &mut GameObjects, now: u32) -> Vec<u16> {
+        objects.server_time = now;
+        let mut bodies = Recorded::default();
+        objects.client_updates(now, &mut bodies).unwrap();
+        (objects.iter())
+            .filter(|o| o.recorded_positions.last().is_some_and(|r| r.1 == now))
+            .map(|o| o.id)
+            .collect()
+    }
+
+    #[test]
+    fn only_the_objects_that_asked_get_a_client_update() {
+        let mut objects = GameObjects::new();
+        let mut player = with_model(object(0, b"O_ACTOR", [100.0, 0.0, 0.0]), 0.5);
+        player.class = ObjectClass::Player;
+        objects.insert(player);
+        // Less than 30 m from the camera, 30 m from it, a bolt and an item
+        // the player holds, both far.
+        objects.insert(with_model(object(1, b"O_PHYSIC", [29.9, 0.0, 0.0]), 0.5));
+        objects.insert(with_model(object(2, b"O_PHYSIC", [30.0, 0.0, 0.0]), 0.5));
+        objects.insert(with_model(object(3, b"II_BOLT", [50.0, 0.0, 0.0]), 0.1));
+        objects.insert(with_model(object(4, b"W_AK74", [60.0, 0.0, 0.0]), 0.1));
+        objects.attach(4, 0);
+        // Every object asked as it was made.
+        assert_eq!(walked(&mut objects, 10), [0, 1, 2, 3, 4]);
+        assert_eq!(walked(&mut objects, 20), [0, 1, 3, 4]);
+        // An ask made before the walk (a scheduled update's) is served by
+        // it.
+        objects.ask(2);
+        assert_eq!(walked(&mut objects, 30), [0, 1, 2, 3, 4]);
+        // Asks made during a walk wait for the next.
+        assert_eq!(walked(&mut objects, 40), [0, 1, 3, 4]);
+    }
+
+    #[test]
+    fn a_walk_sees_the_spheres_recorded_so_far() {
+        let mut objects = GameObjects::new();
+        // The camera far away: only the asks below.
+        objects.camera = [1000.0, 0.0, 0.0];
+        objects.insert(with_model(object(1, b"O_PHYSIC", [0.0, 0.0, 5.0]), 0.5));
+        objects.insert(stalker(2, [0.0; 3]));
+        objects.insert(with_model(object(3, b"O_PHYSIC", [0.0, 0.0, 9.0]), 0.5));
+        let mut bodies = Recorded::default();
+        objects.client_updates(0, &mut bodies).unwrap();
+        // Each moved by 1 m; the walk serves 3, the stalker, then 1.
+        for (id, z) in [(1, 6.0), (2, 1.0), (3, 10.0)] {
+            move_to(&mut objects, id, [0.0, 0.0, z]);
+        }
+        for id in [3, 2, 1] {
+            objects.ask(id);
+        }
+        objects.client_updates(20, &mut bodies).unwrap();
+        // The stalker's own sphere is refreshed before its walk, as is the
+        // object before it in the walk; the one after it not yet.
+        let expected = vec![
+            gathered(1, [0.0, 1.0, 5.0], 0.5),
+            gathered(2, [0.0, 1.0, 1.0], 0.5),
+            gathered(3, [0.0, 1.0, 10.0], 0.5),
+        ];
+        assert_eq!(bodies.0, [(2, expected)]);
+        assert_eq!(objects.index_sphere(1), Some(([0.0, 1.0, 6.0], 0.5)));
+    }
+
+    #[test]
+    fn a_creature_walks_with_the_time_since_its_previous_client_update() {
+        let mut objects = GameObjects::new();
+        objects.camera = [1000.0, 0.0, 0.0];
+        objects.insert(stalker(1, [0.0; 3]));
+        objects.insert(with_model(object(2, b"O_PHYSIC", [0.0, 0.0, 5.0]), 0.5));
+        let mut bodies = Recorded::default();
+        objects.client_updates(0, &mut bodies).unwrap();
+        // Far from the camera and not asking: no walk.
+        objects.client_updates(20, &mut bodies).unwrap();
+        assert!(bodies.0.is_empty());
+        // Its item asks as it is attached: the parent's client update
+        // comes first, and the stalker walks.
+        objects.attach(2, 1);
+        objects.client_updates(100, &mut bodies).unwrap();
+        assert_eq!(bodies.0.len(), 1);
+        assert_eq!(objects.get(1).unwrap().client_updated_at, Some(100));
     }
 }

@@ -603,6 +603,9 @@ pub struct GameObject {
     /// The positions its place updates recorded, each with the server
     /// time, the last the latest (object-visibility.md 2.3).
     pub recorded_positions: Vec<([f32; 3], u32)>,
+    /// The engine time of its previous client update, ms (CB 3.2), none
+    /// before its first.
+    pub client_updated_at: Option<u32>,
     /// Whether it has no model at all: its visual name is empty (SZ 5.2),
     /// as the engine gives it ([`EngineState::model_less`]).
     pub model_less: bool,
@@ -682,6 +685,7 @@ impl GameObject {
             collidable: true,
             ladder_radius: None,
             recorded_positions: Vec::new(),
+            client_updated_at: None,
             model_less: false,
             local: false,
             invisible: class.is(BLOODSUCKER).then_some(false),
@@ -798,8 +802,14 @@ pub struct GameObjects {
     pub level_graph: Option<crate::level::LevelVertices>,
     /// The level's registered restrictors (character-paths.md 2.1).
     pub restrictors: restrictors::Restrictors,
-    /// The time of the stalkers' last movement frame, ms.
+    /// The time of the object list's last per-frame update, ms.
     pub movement_frame_at: Option<u32>,
+    /// The objects that asked for a client update since the previous walk,
+    /// in the order they asked (object-visibility.md 2.3).
+    asks: Vec<u16>,
+    /// The camera's position (object-visibility.md 2.3: the position handed
+    /// to the sound system as the listener's), set each frame.
+    pub camera: [f32; 3],
     /// Spawn data awaiting `net_Spawn`, by token.
     pending: HashMap<u32, (SpawnData, Option<u16>)>,
     next_token: u32,
@@ -872,8 +882,10 @@ impl GameObjects {
     }
 
     /// Adds `object`, made by the engine outside the spawning (tests):
-    /// without a handle, replacing one of its id.
+    /// without a handle, replacing one of its id. It asks for a client
+    /// update, as a spawned object does (object-visibility.md 2.3).
     pub fn insert(&mut self, object: GameObject) {
+        self.asks.push(object.id);
         self.objects.insert(object.id, object);
     }
 
@@ -1005,6 +1017,9 @@ impl GameObjects {
         *spawned = Some(id);
         self.objects.insert(id, object);
         self.update_index_entry(id);
+        // Object-visibility.md 2.3: it asks for a client update as it is
+        // spawned.
+        self.ask(id);
         Ok(Some(id))
     }
 }

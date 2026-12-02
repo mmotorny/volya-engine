@@ -182,7 +182,7 @@ fn a_campfire_stalker_walks_to_its_seat() {
     // Updates every 100 ms, frames every 20 ms (7 step 5: the scheme's
     // test is on the vertex, the path's completion here).
     let (mut now, mut updates) = (0, 0);
-    s.stalker_movement_frame(now, false);
+    s.client_updates(now, false);
     let completed = |s: &mut Scripts| {
         let got = s.exec(
             "=done",
@@ -195,7 +195,10 @@ fn a_campfire_stalker_walks_to_its_seat() {
         updates += 1;
         for _ in 0..5 {
             now += 20;
-            s.stalker_movement_frame(now, false);
+            // Its scheduled update each frame asks for its client update
+            // (object-visibility.md 2.3), wherever the camera is.
+            s.ask_client_update(stalker);
+            s.client_updates(now, false);
         }
     }
     assert!(updates > 2, "it walked for {updates} updates");

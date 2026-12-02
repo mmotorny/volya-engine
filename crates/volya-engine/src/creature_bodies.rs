@@ -70,8 +70,6 @@ pub struct FrameBodies<'a> {
     pub world: Arc<CollisionWorld>,
     pub physics: &'a RefCell<LevelPhysics>,
     pub player: Option<PlayerShapes>,
-    /// The objects the query can gather, as the index recorded them.
-    spheres: Vec<Sphere>,
 }
 
 impl<'a> FrameBodies<'a> {
@@ -88,14 +86,12 @@ impl<'a> FrameBodies<'a> {
             world,
             physics,
             player,
-            spheres: Vec::new(),
         }
     }
 }
 
 impl StalkerBodies for FrameBodies<'_> {
-    fn keep(&mut self, creatures: &[Creature], spheres: &[Sphere]) -> Result<(), String> {
-        self.spheres = spheres.to_vec();
+    fn keep(&mut self, creatures: &[Creature]) -> Result<(), String> {
         let keep: HashMap<u16, (&[u8], Vec3)> = (creatures.iter())
             .filter_map(|c| Some((c.id, (c.body.as_deref()?, c.position))))
             .collect();
@@ -133,7 +129,14 @@ impl StalkerBodies for FrameBodies<'_> {
         self.bodies.bodies.contains_key(&id)
     }
 
-    fn walk(&mut self, id: u16, walk: Walk, aim: Option<&mut Aim>, dt: f32) -> Option<[f32; 3]> {
+    fn walk(
+        &mut self,
+        id: u16,
+        walk: Walk,
+        aim: Option<&mut Aim>,
+        dt: f32,
+        spheres: &[Sphere],
+    ) -> Option<[f32; 3]> {
         match walk {
             Walk::Skip => None,
             // 3.2 item 2: put there, its body left.
@@ -155,7 +158,7 @@ impl StalkerBodies for FrameBodies<'_> {
                 let movement = self.bodies.movements.entry(id).or_default();
                 let mut around = Around {
                     id,
-                    spheres: &self.spheres,
+                    spheres,
                     bodies: &self.bodies.bodies,
                     physics: self.physics,
                     player: self.player,
@@ -374,24 +377,24 @@ material = creatures\\nowhere\n";
             creature(1, [0.0; 3], true),
             creature(2, [5.0, 0.0, 0.0], false),
         ];
-        f.keep(&all, &[]).unwrap();
+        f.keep(&all).unwrap();
         assert!(f.has_body(1) && !f.has_body(2));
         // 2.1: the section's material, matched without regard to case.
         assert_eq!(f.bodies.get(1).unwrap().material(), 1);
         assert!(f.bodies.movement(1).unwrap().placed);
         // 2.2: dead, wounded, attached or offline: removed; the movement
         // stays while it is online.
-        f.keep(&[creature(1, [0.0; 3], false)], &[]).unwrap();
+        f.keep(&[creature(1, [0.0; 3], false)]).unwrap();
         assert!(f.bodies.is_empty() && f.bodies.movement(1).is_some());
-        f.keep(&[], &[]).unwrap();
+        f.keep(&[]).unwrap();
         assert!(f.bodies.movement(1).is_none());
         let broken = |section: &[u8]| Creature {
             id: 3,
             position: [0.0; 3],
             body: Some(section.to_vec()),
         };
-        assert!(f.keep(&[broken(b"broken")], &[]).is_err(), "a missing key");
-        let unknown = f.keep(&[broken(b"unknown_material")], &[]);
+        assert!(f.keep(&[broken(b"broken")]).is_err(), "a missing key");
+        let unknown = f.keep(&[broken(b"unknown_material")]);
         assert!(unknown.unwrap_err().contains("creatures\\nowhere"));
     }
 
@@ -399,18 +402,21 @@ material = creatures\\nowhere\n";
     fn a_walk_without_a_body_does_not_move_it() {
         let mut level = Level::new();
         let mut f = level.frame(None);
-        f.keep(&[creature(1, [0.0; 3], false)], &[]).unwrap();
+        f.keep(&[creature(1, [0.0; 3], false)]).unwrap();
         assert!(!f.has_body(1));
-        assert_eq!(f.walk(1, Walk::Skip, Some(&mut aim()), 0.02), None);
-        assert_eq!(f.walk(1, walk_x([0.0; 3], 1.8, 0.02), None, 0.02), None);
+        assert_eq!(f.walk(1, Walk::Skip, Some(&mut aim()), 0.02, &[]), None);
+        assert_eq!(
+            f.walk(1, walk_x([0.0; 3], 1.8, 0.02), None, 0.02, &[]),
+            None
+        );
     }
 
     #[test]
     fn the_short_hop_puts_it_and_leaves_the_body() {
         let mut level = Level::new();
         let mut f = level.frame(None);
-        f.keep(&[creature(1, [0.0; 3], true)], &[]).unwrap();
-        let put = f.walk(1, Walk::Put([1.0, 0.0, 0.0]), None, 0.02);
+        f.keep(&[creature(1, [0.0; 3], true)]).unwrap();
+        let put = f.walk(1, Walk::Put([1.0, 0.0, 0.0]), None, 0.02, &[]);
         assert_eq!(put, Some([1.0, 0.0, 0.0]));
         let body = f.bodies.get(1).unwrap();
         assert_eq!(body.position(), [0.0; 3]);
@@ -422,12 +428,13 @@ material = creatures\\nowhere\n";
         let mut level = Level::new();
         let mut f = level.frame(Some(player_at([10.0, 0.0, 0.0])));
         let spheres = [sphere(1, [0.0; 3]), sphere(0, [10.0, 0.0, 0.0])];
-        f.keep(&[creature(1, [0.0; 3], true)], &spheres).unwrap();
+        f.keep(&[creature(1, [0.0; 3], true)]).unwrap();
         let walk = walk_x([0.0; 3], 1.8, 0.02);
-        assert_eq!(f.walk(1, walk, Some(&mut aim()), 0.02), walk.position());
+        assert_eq!(
+            f.walk(1, walk, Some(&mut aim()), 0.02, &spheres),
+            walk.position()
+        );
         assert!(!f.bodies.get(1).unwrap().active());
-        // The recorded spheres stay as they were through the walks.
-        assert_eq!(f.spheres[0], spheres[0]);
     }
 
     #[test]
@@ -484,7 +491,7 @@ material = creatures\\nowhere\n";
             centre: [5.0, 0.0, 0.0],
             radius: 1.0,
         };
-        f.keep(&[creature(1, [0.0; 3], true)], &[other]).unwrap();
+        f.keep(&[creature(1, [0.0; 3], true)]).unwrap();
         let walk = Walk::Move {
             centre: [0.0; 3],
             target: [2.0, 0.0, 0.0],
@@ -493,7 +500,7 @@ material = creatures\\nowhere\n";
             stop: false,
         };
         assert_eq!(
-            f.walk(1, walk, Some(&mut aim()), 0.02),
+            f.walk(1, walk, Some(&mut aim()), 0.02, &[other]),
             Some([2.0, 0.0, 0.0])
         );
         assert!(!f.bodies.get(1).unwrap().active(), "placed, not tried");
@@ -505,12 +512,12 @@ material = creatures\\nowhere\n";
         // The player's shapes overlap the stalker's: the try fails at once.
         let mut f = level.frame(Some(player_at([0.5, 0.0, 0.0])));
         let spheres = [sphere(0, [0.5, 0.0, 0.0])];
-        f.keep(&[creature(1, [0.0; 3], true)], &spheres).unwrap();
+        f.keep(&[creature(1, [0.0; 3], true)]).unwrap();
         let mut p = [0.0; 3];
         let mut path = aim();
         for _ in 0..10 {
             p = f
-                .walk(1, walk_x(p, 1.8, 0.02), Some(&mut path), 0.02)
+                .walk(1, walk_x(p, 1.8, 0.02), Some(&mut path), 0.02, &spheres)
                 .unwrap();
         }
         let body = f.bodies.get(1).unwrap();
@@ -527,20 +534,25 @@ material = creatures\\nowhere\n";
         let mut f = level.frame(None);
         let other = creature(2, [1.5, 0.0, 0.0], true);
         let spheres = [sphere(1, [0.0; 3]), sphere(2, [1.5, 0.0, 0.0])];
-        f.keep(&[creature(1, [0.0; 3], true), other.clone()], &spheres)
+        f.keep(&[creature(1, [0.0; 3], true), other.clone()])
             .unwrap();
         let p = f
-            .walk(1, walk_x([0.0; 3], 1.8, 0.02), Some(&mut aim()), 0.02)
+            .walk(
+                1,
+                walk_x([0.0; 3], 1.8, 0.02),
+                Some(&mut aim()),
+                0.02,
+                &spheres,
+            )
             .unwrap();
         assert!((p[0] - 0.036).abs() < 1e-3, "{p:?}");
         assert!(f.bodies.movement(1).unwrap().placed);
         // Remade within the other's shapes: the try fails and the body
         // drives.
         let p = [0.9, 0.0, 0.0];
-        f.keep(&[creature(1, p, false), other.clone()], &spheres)
-            .unwrap();
-        f.keep(&[creature(1, p, true), other], &spheres).unwrap();
-        f.walk(1, walk_x(p, 1.8, 0.02), Some(&mut aim()), 0.02)
+        f.keep(&[creature(1, p, false), other.clone()]).unwrap();
+        f.keep(&[creature(1, p, true), other]).unwrap();
+        f.walk(1, walk_x(p, 1.8, 0.02), Some(&mut aim()), 0.02, &spheres)
             .unwrap();
         assert!(!f.bodies.movement(1).unwrap().placed);
     }

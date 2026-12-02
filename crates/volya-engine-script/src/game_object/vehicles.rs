@@ -602,6 +602,10 @@ fn car_class(ctx: &Context) -> EngineClass {
         }
         physics::explode(c.p, id, position, Some([0.0, 1.0, 0.0]));
         c.p.push(PhysicsEvent::CarExploded { object: id });
+        // Disabled as it explodes (character-bodies.md 3.2).
+        if let Some(o) = c.objects.get_mut(id) {
+            o.set_enabled(false);
+        }
         Ok(Vec::new())
     });
     CAR_CONSTANTS
@@ -916,6 +920,10 @@ fn helicopter_class(ctx: &Context) -> EngineClass {
         let position = h.position;
         c.p.push(PhysicsEvent::HelicopterExploded { object: id });
         physics::explode(c.p, id, position, None);
+        // Disabled as it explodes (character-bodies.md 3.2).
+        if let Some(o) = c.objects.get_mut(id) {
+            o.set_enabled(false);
+        }
         Ok(Vec::new())
     });
     // 8.4's properties.

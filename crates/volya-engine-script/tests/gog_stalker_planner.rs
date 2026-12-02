@@ -57,7 +57,7 @@ fn the_campfire_novice_reaches_the_scripts_actions() {
         // Five frames of 20 ms of its movement (stalker-movement.md 6.1).
         for _ in 0..5 {
             now += 20;
-            scripts.scripts().stalker_movement_frame(now as u32, false);
+            scripts.scripts().client_updates(now as u32, false);
         }
         scripts
             .services()

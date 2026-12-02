@@ -921,7 +921,13 @@ c:CarExplode()
             )
             && events[1] == PhysicsEvent::CarExploded { object: CAR },
         || format!("7: CarExplode once: {events:?}"),
-    )
+    )?;
+    // Disabled as it explodes (character-bodies.md 3.2).
+    let car = t.objects.borrow();
+    let car = car.get(CAR).ok_or("the car")?;
+    ensure(!car.enabled && !car.collidable, || {
+        "7: the exploded car is disabled".into()
+    })
 }
 
 /// 8.

@@ -173,7 +173,10 @@ fn a_stalker_the_scripts_move_is_drawn_where_his_engine_object_is() {
             s.stalker_movement_update(stalker);
         }
         now += 16;
-        s.stalker_movement_frame(now, false);
+        // Its scheduled update each frame asks for its client update
+        // (object-visibility.md 2.3), wherever the camera is.
+        s.ask_client_update(stalker);
+        s.client_updates(now, false);
         walked += 1;
     }
     frames(&mut app, &mut input, 2);

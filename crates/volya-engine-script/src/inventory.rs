@@ -551,10 +551,10 @@ fn take(
     inventory.inventory.take(taken);
     inventory.changed = inventory.changed.wrapping_add(1);
     state.marks.entry(item).or_default().dropped = false;
+    // Attached to a parent: out of the spatial index (object-visibility.md
+    // 2.1) and disabled (script-api-script-and-smart-zones.md 5.2.1).
+    objects.attach(item, owner);
     if let Some(o) = objects.get_mut(item) {
-        o.parent = Some(owner);
-        // Attached to a parent: disabled
-        // (script-api-script-and-smart-zones.md 5.2.1).
         o.set_enabled(false);
     }
     Ok(())
@@ -611,10 +611,12 @@ fn release(objects: &mut GameObjects, state: &mut Inventories, system: &Config, 
         i.place = Place::None;
         state.loose.insert(item, i);
     }
+    // Back in the spatial index, its sphere taken anew (object-visibility.md
+    // 2.1).
+    objects.detach(item);
     let Some(o) = objects.get_mut(item) else {
         return;
     };
-    o.parent = None;
     let not_useful = (state.loose.get(&item))
         .filter(|i| !useful(system, state, i))
         .map(|i| of_class(i, &AMMUNITION_BOXES));
@@ -1576,8 +1578,8 @@ impl Scripts {
             }
             state.loose.remove(&id);
             state.marks.entry(id).or_default().dropped = false;
+            objects.attach(id, owner);
             if let Some(o) = objects.get_mut(id) {
-                o.parent = Some(owner);
                 o.set_enabled(false);
             }
         }
