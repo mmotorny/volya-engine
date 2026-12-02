@@ -1890,6 +1890,11 @@ mod script_windows {
     }
 
     #[test]
+    fn held() {
+        section(checks::held);
+    }
+
+    #[test]
     fn rectangle() {
         section(checks::rectangle);
     }

@@ -32,9 +32,9 @@ end
 -- object, with_object}. Entries are never replaced or removed.
 local lists = {}
 
--- `AddCallback(name, event, f)` and `AddCallback(name, event, f, object)`.
--- A nil `f` makes an entry that calls nothing (believed; TODO(#1693):
--- item 6).
+-- `AddCallback(name, event, f)` and `AddCallback(name, event, f, object)`:
+-- a text, a number, a function or nil, any value. A nil `f` makes an entry
+-- that holds no function.
 local function add_callback(self, ...)
   local n = select("#", ...)
   local name, event, f, object = ...
@@ -53,8 +53,9 @@ end
 
 -- Script window `id` receives a message from a sender named `name` (nil
 -- for none) with `event`: the first entry for both is called ("called"),
--- or there is none ("none"). An entry's name is a text, so a sender
--- without a name matches none (TODO(#1693): item 2).
+-- or there is none ("none"); an entry without a function calls nothing.
+-- Names are texts compared as they are, the empty one included: a sender
+-- without a name matches no entry, and `""` only a sender named `""`.
 local function message(id, name, event)
   local list = lists[id]
   if list == nil then return "none" end
@@ -75,10 +76,16 @@ local function message(id, name, event)
   return "none"
 end
 
+-- Script objects of script windows that `AttachChild` took away from the
+-- scripts: each window keeps a reference to its own (3.1).
+local kept = {}
+
 CUIScriptWnd.AddCallback = add_callback
 
 return function(op, ...)
   if op == "message" then
     return message(...)
+  elseif op == "keep" then
+    kept[#kept + 1] = ...
   end
 end

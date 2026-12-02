@@ -166,6 +166,10 @@ pub struct Window {
     /// A script window's script object (G1 5.1), which engine calls look
     /// overrides up on.
     pub script: Option<EnginePart>,
+    /// Held by the scripts (G1 3.1): made by a constructor a script called
+    /// and not taken away by `AttachChild`; collecting its script object
+    /// destroys it.
+    pub held: bool,
     /// Destroyed (G1 3.4); the record stays.
     pub destroyed: bool,
 }
@@ -196,6 +200,7 @@ impl Window {
             left_press: None,
             dialog: None,
             script: None,
+            held: false,
             destroyed: false,
         }
     }
@@ -282,9 +287,38 @@ impl WindowFiles {
     }
 }
 
-/// A window object's engine part: the window it is.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct WindowPart(pub WindowId);
+/// A window object's engine part: the window it is, and for the object a
+/// constructor made from a script, its `Collected` mark.
+#[derive(Clone, Debug)]
+pub struct WindowPart(
+    pub WindowId,
+    // Kept for its drop only.
+    #[allow(dead_code)] pub(crate) Option<Rc<Collected>>,
+);
+
+impl WindowPart {
+    /// The part of an object for window `id` the scripts didn't make.
+    pub fn new(id: WindowId) -> Self {
+        WindowPart(id, None)
+    }
+}
+
+/// The mark of a window object a constructor made from a script (G1 3.1):
+/// when the object is collected (its part released), the window joins
+/// `queue`, for the engine to destroy if the scripts still hold it.
+#[derive(Debug)]
+pub(crate) struct Collected {
+    pub window: WindowId,
+    pub queue: Rc<RefCell<Vec<WindowId>>>,
+}
+
+impl Drop for Collected {
+    fn drop(&mut self) {
+        if let Ok(mut queue) = self.queue.try_borrow_mut() {
+            queue.push(self.window);
+        }
+    }
+}
 
 /// A reader's engine part (2.1).
 #[derive(Default)]
@@ -765,7 +799,7 @@ fn window_arg(
     match arg(args, i) {
         Value::Nil => Ok(None),
         v => match o.get::<WindowPart>(v) {
-            Some(Operand::Other(WindowPart(id))) => Ok(Some(id)),
+            Some(Operand::Other(WindowPart(id, _))) => Ok(Some(id)),
             _ => Err(format!("{what}: CUIWindow expected")),
         },
     }
@@ -920,7 +954,7 @@ fn init(
     if let Some(parent) = parent {
         files.attach(id, parent, m.kind == WindowKind::TextSpinBox);
     }
-    Ok(vec![o.new_object(m.class, WindowPart(id))])
+    Ok(vec![o.new_object(m.class, WindowPart::new(id))])
 }
 
 /// The readings of 3.2 beyond the main one.

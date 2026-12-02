@@ -34,10 +34,13 @@ use crate::classes::{
     Conversion, EngineClass, EnginePart, NOT_LOGGED, Objects, Operand, dispatch_within,
 };
 use crate::hud::HolderPart;
+use crate::libc::string_number;
 use crate::loader::Scripts;
 use crate::services::{EngineServices, Fatal, report_fatal};
-use crate::values::Frect;
-use crate::window_files::{GameFont, Window, WindowFiles, WindowId, WindowKind, WindowPart};
+use crate::values::{Frect, to_bits32};
+use crate::window_files::{
+    Collected, GameFont, Window, WindowFiles, WindowId, WindowKind, WindowPart,
+};
 use crate::{Error, ErrorKind, Value, call_kept_within};
 
 /// The registry key of the entry function (script_windows.lua).
@@ -217,18 +220,17 @@ pub fn dik_keys() -> Vec<(String, i32)> {
         .collect()
 }
 
-/// A number argument made an integer (1): rounded to nearest, ties to
-/// even, wrapping beyond 32 bits, as `luaconf.h` converts results
-/// (TODO(#1693): item 3, A leaves argument conversion).
+/// A number argument made an integer (1): truncated toward zero. Beyond
+/// the 32-bit signed range, and for NaN, the outcome is unestablished;
+/// ours is −2³¹.
 fn integer(n: f64) -> i32 {
-    n.round_ties_even() as i64 as i32
+    to_bits32(n)
 }
 
-/// Whether `rect` holds `point` (3.7), both in the same coordinates
-/// (TODO(#1693): item 1, the left and top edges in, the right and bottom
-/// ones out).
+/// Whether `rect` holds `point` (3.7, "inside a rectangle"), both in the
+/// same coordinates: all four edges are inside, compared in f32.
 fn holds(rect: Rect, [x, y]: [f32; 2]) -> bool {
-    x >= rect.x && x < rect.x + rect.width && y >= rect.y && y < rect.y + rect.height
+    x >= rect.x && x <= rect.x + rect.width && y >= rect.y && y <= rect.y + rect.height
 }
 
 /// What the names and the engine's calls share.
@@ -237,6 +239,9 @@ struct Context {
     services: Rc<RefCell<EngineServices>>,
     files: Rc<RefCell<WindowFiles>>,
     fatal: Rc<RefCell<Option<String>>>,
+    /// The windows whose script objects were collected, to destroy if the
+    /// scripts still hold them (3.1).
+    collected: Rc<RefCell<Vec<WindowId>>>,
 }
 
 /// The registration's context, which [`Scripts`] keeps for the engine's
@@ -361,6 +366,36 @@ fn destroy(c: &Context, id: WindowId) -> Result<(), String> {
     leave_post_process(c, id);
     c.window_mut(id, |w| w.destroyed = true);
     Ok(())
+}
+
+/// Adds window `w`, made by a constructor a script called, held by the
+/// scripts: its part, marked to queue the window when its object is
+/// collected (3.1).
+fn held(c: &Context, mut w: Window) -> WindowPart {
+    w.held = true;
+    let id = c.files.borrow_mut().add(w);
+    let mark = Collected {
+        window: id,
+        queue: Rc::clone(&c.collected),
+    };
+    WindowPart(id, Some(Rc::new(mark)))
+}
+
+/// Destroys the windows still held by the scripts whose script objects
+/// were collected (3.1).
+fn destroy_collected(c: &Context) -> Result<(), String> {
+    loop {
+        let queue = std::mem::take(&mut *c.collected.borrow_mut());
+        if queue.is_empty() {
+            return Ok(());
+        }
+        for id in queue {
+            if c.window(id, |w| w.held && !w.destroyed) {
+                c.window_mut(id, |w| w.held = false);
+                destroy(c, id)?;
+            }
+        }
+    }
 }
 
 /// `DetachChild` (3.4).
@@ -727,7 +762,7 @@ fn window_arg(
         Value::Nil => Ok(None),
         v => match o.get::<WindowPart>(v) {
             Some(Operand::This) => Ok(Some(this)),
-            Some(Operand::Other(WindowPart(id))) => Ok(Some(id)),
+            Some(Operand::Other(WindowPart(id, _))) => Ok(Some(id)),
             None => Err(no_form(what)),
         },
     }
@@ -756,7 +791,7 @@ fn rect_arg(o: &Objects, args: &[Value], what: &str) -> Result<Rect, String> {
 fn window_object(o: &Objects, w: &Window, id: WindowId) -> Value {
     match w.script {
         Some(part) => Value::Object(part),
-        None => o.new_object(w.kind.class().unwrap_or("CUIWindow"), WindowPart(id)),
+        None => o.new_object(w.kind.class().unwrap_or("CUIWindow"), WindowPart::new(id)),
     }
 }
 
@@ -766,7 +801,7 @@ type Member = fn(&Context, WindowId, &Objects, &[Value]) -> Result<Vec<Value>, S
 /// destroyed window (our choice: the original's is undefined).
 fn member(class: EngineClass, ctx: &Context, name: &'static str, f: Member) -> EngineClass {
     let c = ctx.clone();
-    class.handle_method(name, move |WindowPart(id), o, args| {
+    class.handle_method(name, move |WindowPart(id, _), o, args| {
         guard(&c, id, name)?;
         f(&c, id, o, args)
     })
@@ -775,7 +810,7 @@ fn member(class: EngineClass, ctx: &Context, name: &'static str, f: Member) -> E
 /// A member the engine calls on script classes (5.6), as [`member`].
 fn overridable(class: EngineClass, ctx: &Context, name: &'static str, f: Member) -> EngineClass {
     let c = ctx.clone();
-    class.handle_overridable(name, move |WindowPart(id), o, args| {
+    class.handle_overridable(name, move |WindowPart(id, _), o, args| {
         guard(&c, id, name)?;
         f(&c, id, o, args)
     })
@@ -783,6 +818,7 @@ fn overridable(class: EngineClass, ctx: &Context, name: &'static str, f: Member)
 
 fn guard(c: &Context, id: WindowId, name: &str) -> Result<(), String> {
     c.stopped()?;
+    destroy_collected(c)?;
     if c.window(id, |w| w.destroyed) {
         return Err(format!("{name}: the window was destroyed"));
     }
@@ -796,11 +832,7 @@ fn window_class(ctx: &Context) -> EngineClass {
         .constructor(
             0,
             |_| Some(0),
-            move |_, _| {
-                Ok(WindowPart(
-                    c.files.borrow_mut().add(Window::new(WindowKind::Window)),
-                ))
-            },
+            move |_, _| Ok(held(&c, Window::new(WindowKind::Window))),
         )
         .constructible();
     // 3.2: on the windows here, `Init` and `SetWndRect` both set the
@@ -824,7 +856,8 @@ fn window_class(ctx: &Context) -> EngineClass {
     class = member(class, ctx, "SetWndSize", |c, _, _, args| {
         number(args, 0, "CUIWindow:SetWndSize")?;
         number(args, 1, "CUIWindow:SetWndSize")?;
-        // Believed a crash (3.2; ours, the game stops: TODO(#1693) item 5).
+        // 3.2: believed a crash for width 0; for other widths the outcome
+        // is unestablished, and ours is the same.
         Err(c.assertion(
             "CUIWindow::SetWndSize",
             line!(),
@@ -866,9 +899,21 @@ fn window_class(ctx: &Context) -> EngineClass {
     });
     // 3.4.
     class = member(class, ctx, "AttachChild", |c, id, o, args| {
-        if let Some(child) = window_arg(o, id, args, 0, "CUIWindow:AttachChild")? {
-            attach(c, id, child)?;
+        // 3.1: only a window the scripts hold, which they let go first.
+        let what = "CUIWindow:AttachChild";
+        let child = window_arg(o, id, args, 0, what)?.ok_or_else(|| no_form(what))?;
+        if !c.window(child, |w| w.held) {
+            return Err(no_form(what));
         }
+        let script = c.window_mut(child, |w| {
+            w.held = false;
+            w.script
+        });
+        if let Some(part) = script {
+            call_kept_within(ENTRY, &["keep".into(), Value::Object(part)])
+                .map_err(|e| e.message)?;
+        }
+        attach(c, id, child)?;
         Ok(Vec::new())
     });
     class = member(class, ctx, "DetachChild", |c, id, o, args| {
@@ -967,7 +1012,7 @@ fn script_window_class(ctx: &Context) -> EngineClass {
                 (w.shown, w.enabled) = (false, false);
                 w.dialog = Some(Dialog::default());
                 w.script = Some(part);
-                Ok(WindowPart(c.files.borrow_mut().add(w)))
+                Ok(held(&c, w))
             },
         );
     class = member(class, ctx, "Register", |c, id, o, args| {
@@ -988,7 +1033,7 @@ fn script_window_class(ctx: &Context) -> EngineClass {
     });
     for (method, lookup) in LOOKUPS {
         let c = ctx.clone();
-        class = class.handle_method(method, move |WindowPart(id), o, args| {
+        class = class.handle_method(method, move |WindowPart(id, _), o, args| {
             guard(&c, id, method)?;
             let name = text(args, 0, &format!("CUIScriptWnd:{method}"))?;
             let files = c.files.borrow();
@@ -1013,7 +1058,13 @@ fn script_window_class(ctx: &Context) -> EngineClass {
     });
     class = overridable(class, ctx, "OnKeyboard", |c, id, _, args| {
         let key = integer(number(args, 0, "CUIScriptWnd:OnKeyboard")?);
-        let event = integer(number(args, 1, "CUIScriptWnd:OnKeyboard")?);
+        let event = match arg(args, 1) {
+            Value::String(s) => string_number(s),
+            Value::Number(n) => Some(*n),
+            _ => None,
+        }
+        .ok_or_else(|| no_form("CUIScriptWnd:OnKeyboard"))?;
+        let event = integer(event);
         Ok(vec![dialog_keyboard(c, id, key, event)?.into()])
     });
     overridable(class, ctx, "Dispatch", |_, _, _, args| {
@@ -1035,6 +1086,7 @@ pub(crate) fn register(
         services,
         files,
         fatal: s.fatal_flag(),
+        collected: Rc::default(),
     };
     s.register_class(window_class(&ctx))?;
     s.register_class(dialog_class(&ctx))?;
@@ -1081,7 +1133,7 @@ pub(crate) fn register(
     lua.register_with_objects("__volya_script_window_of", move |maker, args| {
         // A script window's id and the event kept as its low 16 bits (5.3).
         let id = match maker.get::<WindowPart>(arg(args, 0)) {
-            Some(WindowPart(id)) if c.window(id, |w| w.script.is_some()) => id,
+            Some(WindowPart(id, _)) if c.window(id, |w| w.script.is_some()) => id,
             _ => return Err(no_form("CUIScriptWnd:AddCallback")),
         };
         guard(&c, id, "CUIScriptWnd:AddCallback")?;
@@ -1113,7 +1165,11 @@ impl Scripts {
     fn drive<T>(&mut self, f: impl FnOnce(&Context) -> Result<T, String>) -> Result<T, Error> {
         let c = self.windows()?;
         self.guarded(|lua| {
-            lua.within(|| f(&c)).map_err(|message| Error {
+            lua.within(|| {
+                destroy_collected(&c)?;
+                f(&c)
+            })
+            .map_err(|message| Error {
                 kind: ErrorKind::Api,
                 message,
             })

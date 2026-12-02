@@ -20,7 +20,7 @@ use crate::hud::{Holder, Hud};
 use crate::loader::{Prefix, Scripts};
 use crate::script_windows::{KEY_BINDINGS, UI_EVENTS, dik_keys};
 use crate::services::{EngineServices, GameType};
-use crate::window_files::{WindowFiles, WindowId};
+use crate::window_files::{WindowFiles, WindowId, WindowPart};
 use crate::{ErrorKind, Value};
 
 /// A section's check: `Err` lists its failures.
@@ -34,6 +34,7 @@ pub const SECTIONS: &[(&str, Check)] = &[
     ("2.3 key_bindings", bindings),
     ("2.4 dik_to_bind", dik_to_bind),
     ("3.1 CUIWindow()", initial),
+    ("3.1 who destroys it", held),
     ("3.2 rectangle", rectangle),
     ("3.3 shown and enabled", shown),
     ("3.4 children", children),
@@ -363,6 +364,7 @@ eq(dik_to_bind(DIK_keys.DIK_O), 53, "the single-player action in single player")
 eq(dik_to_bind(DIK_keys.DIK_U), 15, "a single-player action")
 eq(dik_to_bind(DIK_keys.MOUSE_1), 78, "a mouse button without an action")
 eq(dik_to_bind(9999), 78, "no such key")
+eq(dik_to_bind(DIK_keys.DIK_W + 0.9), key_bindings.kFWD, "truncated toward zero")
 "##,
     )?;
     st.services.borrow_mut().console.exec("bind back kW");
@@ -408,6 +410,85 @@ eq(w:GetFont(), nil, "no font")
     )
 }
 
+/// Section 3.1, who destroys a window: collecting the script object of a
+/// window the scripts hold destroys it; `AttachChild` takes only such a
+/// window and lets it go, keeping a script window's object.
+pub fn held() -> Result<(), String> {
+    let mut st = state()?;
+    let ids = st.windows(
+        r##"
+parent = CUIWindow()
+local loose, plain, kept, dropped = CUIWindow(), plain_wnd(), test_wnd(), test_wnd()
+local loose_child, kept_child = CUIWindow(), CUIWindow()
+loose_child:SetAutoDelete(true)
+loose:AttachChild(loose_child)
+kept:AttachChild(kept_child)
+parent:AttachChild(plain)
+parent:AttachChild(kept)
+-- The last script object constructed stays referenced by `super`.
+last = plain_wnd()
+return loose, plain, kept, loose_child, kept_child, dropped
+"##,
+    )?;
+    let [loose, plain, kept, loose_child, kept_child, dropped] = ids[..] else {
+        return Err(format!("{ids:?}"));
+    };
+    {
+        let files = st.files.borrow();
+        ensure(files.windows[loose].held, || {
+            "a script's window is held".into()
+        })?;
+        ensure(!files.windows[kept].held, || "attached: let go".into())?;
+    }
+    st.exec_ok("collectgarbage() collectgarbage()")?;
+    st.s.update_window(kept).map_err(|e| e.message)?;
+    {
+        let files = st.files.borrow();
+        ensure(files.windows[loose].destroyed, || {
+            "a held window is destroyed when collected".into()
+        })?;
+        ensure(files.windows[loose_child].destroyed, || {
+            "with its owned children".into()
+        })?;
+        ensure(files.windows[dropped].destroyed, || {
+            "a held script window is destroyed when collected".into()
+        })?;
+        for (id, what) in [
+            (plain, "plain"),
+            (kept, "kept"),
+            (kept_child, "kept's child"),
+        ] {
+            ensure(!files.windows[id].destroyed, || {
+                format!("{what}: a window let go is not destroyed")
+            })?;
+        }
+    }
+    // The script window's own object is kept.
+    let part = st.files.borrow().windows[kept].script;
+    let alive = part.and_then(|p| st.s.with_part(p, |_: &mut WindowPart| ()));
+    ensure(alive.is_some(), || {
+        "the script window's object is kept".into()
+    })?;
+    run(
+        &mut st.s,
+        "3.1",
+        r##"
+local p, c = CUIWindow(), CUIWindow()
+raises(function() p:AttachChild(nil) end, "no form", "nil")
+p:AttachChild(c)
+raises(function() p:AttachChild(c) end, "no form", "already taken away")
+raises(function() CUIWindow():AttachChild(c) end, "no form", "taken away, to another")
+p:DetachChild(c)
+raises(function() p:AttachChild(c) end, "no form", "detached: still taken away")
+local s = test_wnd()
+local xml = CScriptXmlInit()
+xml:ParseFile("test.xml")
+xml:InitButton("button", s)
+raises(function() p:AttachChild(s:GetButton("btn")) end, "no form", "an engine window")
+"##,
+    )
+}
+
 /// Section 3.2.
 pub fn rectangle() -> Result<(), String> {
     let mut st = state()?;
@@ -442,6 +523,7 @@ global_window = w
     ensure(rect == Rect::new(100.0, 200.0, 0.1, 9.0), || {
         format!("{rect:?}")
     })?;
+    fatal("CUIWindow():SetWndSize(0, 2)", &["SetWndSize"])?;
     fatal("CUIWindow():SetWndSize(1, 2)", &["SetWndSize"])
 }
 
@@ -473,7 +555,6 @@ pub fn children() -> Result<(), String> {
     let ids = st.windows(
         r##"
 parent, a, b, owned, grandchild = CUIWindow(), CUIWindow(), CUIWindow(), CUIWindow(), CUIWindow()
-parent:AttachChild(nil)
 parent:AttachChild(a)
 parent:AttachChild(b)
 owned:SetAutoDelete(true)
@@ -518,14 +599,8 @@ raises(function() loose:IsShown() end, "destroyed", "an owned window not a child
         ensure(p.mouse_capture.is_none(), || "the capture released".into())?;
         ensure(files.windows[a].parent.is_none(), || "a's parent".into())?;
     }
-    fatal(
-        "local p, c = CUIWindow(), CUIWindow() p:AttachChild(c) p:AttachChild(c)",
-        &["already a child"],
-    )?;
-    fatal(
-        "local p, q, c = CUIWindow(), CUIWindow(), CUIWindow() p:AttachChild(c) q:AttachChild(c)",
-        &["child of another window"],
-    )?;
+    // A window attached twice or to two parents is taken away after the
+    // first (3.1), so scripts can't reach those assertions.
     fatal(
         "local p, q, c = CUIWindow(), CUIWindow(), CUIWindow() p:AttachChild(c) q:DetachChild(c)",
         &["child of another window"],
@@ -643,6 +718,17 @@ return root, one, two
     ensure(st.files.borrow().windows[one].cursor_over.is_none(), || {
         "cursor left".into()
     })?;
+    // The right and bottom edges are inside ("inside a rectangle").
+    st.files.borrow_mut().cursor = [160.0, 160.0];
+    st.s.update_window(root).map_err(|e| e.message)?;
+    ensure(st.files.borrow().windows[one].cursor_over.is_some(), || {
+        "the right and bottom edges".into()
+    })?;
+    st.files.borrow_mut().cursor = [160.0, 160.01];
+    st.s.update_window(root).map_err(|e| e.message)?;
+    ensure(st.files.borrow().windows[one].cursor_over.is_none(), || {
+        "below the bottom edge".into()
+    })?;
     st.log().map(drop)
 }
 
@@ -758,6 +844,21 @@ return root, child, other
         st.s.window_mouse(root, [115.0, 115.0], 6)
             .map_err(|e| e.message)?;
     ensure(taken, || "the capture takes it".into())?;
+    // A press on the right and bottom edges of the root and the child
+    // reaches the child.
+    st.frame(5000);
+    {
+        let mut files = st.files.borrow_mut();
+        files.windows[root].mouse_capture = None;
+        files.windows[child].left_press = None;
+    }
+    st.files.borrow_mut().windows[root].rect = Rect::new(100.0, 100.0, 60.0, 60.0);
+    st.s.window_mouse(root, [160.0, 160.0], 0)
+        .map_err(|e| e.message)?;
+    ensure(
+        st.files.borrow().windows[child].left_press == Some(5000),
+        || "the root's and the child's edges".into(),
+    )?;
     Ok(())
 }
 
@@ -958,13 +1059,19 @@ pub fn callbacks() -> Result<(), String> {
         r##"
 s = test_wnd()
 s:Show(true)
-btn, quiet, child = CUIWindow(), CUIWindow(), test_wnd()
+btn, quiet, child, unnamed, empty = CUIWindow(), CUIWindow(), test_wnd(), CUIWindow(), CUIWindow()
 btn:SetWindowName("btn")
 quiet:SetWindowName("quiet")
+empty:SetWindowName("")
 child:Show(true)
 s:AttachChild(btn)
 s:AttachChild(quiet)
 s:AttachChild(child)
+s:AttachChild(unnamed)
+s:AttachChild(empty)
+s:AddCallback("", 16, function() table.insert(log, "empty name") end)
+s:AddCallback("btn", 18.9, function() table.insert(log, "eighteen") end)
+s:AddCallback("btn", -0.9, function() table.insert(log, "zero") end)
 local o = {}
 s:AddCallback("btn", ui_events.BUTTON_CLICKED, function(...)
   table.insert(log, "object " .. select("#", ...) .. " " .. tostring(rawequal(..., o)))
@@ -974,10 +1081,10 @@ s:AddCallback("btn", 65536 + 17, function(...) table.insert(log, "none " .. sele
 s:AddCallback("quiet", 16, nil)
 child:AddCallback("quiet", 16, function() table.insert(log, "child") end)
 s:AddCallback("btn", 20, function() error("callback failed", 0) end)
-return btn, quiet
+return btn, quiet, unnamed, empty
 "##,
     )?;
-    let [btn, quiet] = ids[..] else {
+    let [btn, quiet, unnamed, empty] = ids[..] else {
         return Err(format!("{ids:?}"));
     };
     st.s.send_window_message(btn, 16).map_err(|e| e.message)?;
@@ -985,6 +1092,15 @@ return btn, quiet
     st.s.send_window_message(quiet, 16).map_err(|e| e.message)?;
     let log = st.log()?;
     ensure(log == "object 1 true|none 0", || log.clone())?;
+    // An unnamed sender matches no entry, `""` only the empty name; events
+    // are truncated toward zero.
+    st.s.send_window_message(unnamed, 16)
+        .map_err(|e| e.message)?;
+    st.s.send_window_message(empty, 16).map_err(|e| e.message)?;
+    st.s.send_window_message(btn, 18).map_err(|e| e.message)?;
+    st.s.send_window_message(btn, 0).map_err(|e| e.message)?;
+    let log = st.log()?;
+    ensure(log == "empty name|eighteen|zero", || log.clone())?;
     run(
         &mut st.s,
         "5.3",
@@ -1077,12 +1193,23 @@ eq(plain:Dispatch(1, 2), true, "Dispatch from a script")
 eq(keys:Dispatch(3, 4), false, "the override from a script")
 eq(plain:OnKeyboard(1, 10), false, "OnKeyboard from a script")
 plain:Update()
+local d, child = test_wnd(), keys_wnd("child")
+d:Enable(true)
+child:Show(true)
+d:AttachChild(child)
+d:OnKeyboard(30.9, " 10 ")
+d:OnKeyboard(-2.9, 11.5)
+raises(function() d:OnKeyboard("30", 10) end, "no form", "a text key")
+raises(function() d:OnKeyboard(30, "ten") end, "no form", "a text that is no number")
 "##,
     )?;
     let log = st.log()?;
-    ensure(log == "keys dispatch 3 4", || log.clone())?;
+    ensure(
+        log == "keys dispatch 3 4|child key 30 10|child key -2 11",
+        || log.clone(),
+    )?;
     // An error in an override ends the game.
-    let ids = st.windows("return failing_wnd()")?;
+    let ids = st.windows("failing = failing_wnd() return failing")?;
     let result = st.s.update_window(ids[0]);
     ensure(
         matches!(&result, Err(e) if e.kind == ErrorKind::Fatal && e.message == "LUA error: update failed"),

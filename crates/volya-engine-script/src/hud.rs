@@ -467,7 +467,7 @@ fn window_of(
 ) -> Result<(WindowId, EnginePart), String> {
     let expected = if dialog { "CUIDialogWnd" } else { "CUIWindow" };
     match (part, value) {
-        (Some(WindowPart(id)), Value::Object(object))
+        (Some(WindowPart(id, _)), Value::Object(object))
             if !dialog || files.windows[id].kind == WindowKind::ScriptWindow =>
         {
             Ok((id, *object))
@@ -842,7 +842,7 @@ fn custom_static_class(ctx: &Context) -> EngineClass {
                     w
                 }
             };
-            Ok(vec![o.new_object("CUIStatic", WindowPart(window))])
+            Ok(vec![o.new_object("CUIStatic", WindowPart::new(window))])
         })
 }
 
