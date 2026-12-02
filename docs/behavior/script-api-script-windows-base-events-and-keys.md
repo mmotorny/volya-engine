@@ -32,7 +32,9 @@ Builds on (not repeated here):
 Conventions:
 
 - "The game library" is `bin\xrGame.dll` (6,246,400 bytes, MD5 `19938b4b9fa11e3b4b6462ce7e7a12ac`); also examined:
-  `bin\xrLUA.dll` (290,816 bytes, MD5 `a65ba53867962afc92e0f17409e9cd1f`) [GW-1].
+  `bin\xrLUA.dll` (290,816 bytes, MD5 `a65ba53867962afc92e0f17409e9cd1f`), the **binding library** [GW-1];
+  `bin\xrCore.dll` (856,064 bytes, MD5 `eab71f90f01575eca3500e623873e57c`), the **core library** [GW-24]; and the
+  header of `bin\XR_3DA.exe` (1,636,424 bytes, MD5 `ba3ad0127bff6619ed991a7c82d8b946`) [GW-27].
 - **The listing** is `scripts\lua_help.script` (scoping spec 2.1), a guide only; every member and value below is
   established from the game library's registration code.
 - A **window** is an object of `CUIWindow` or of a class derived from it (all controls are). A window has a
@@ -52,7 +54,7 @@ Conventions:
 `checks/script-api-windows/run_all.py` (`python3 -I run_all.py`): it reads the binaries' bytes, the evidence of
 read-only headless static analysis of them (produced by `gh.py` beside it into `bin/`, items in `manifest.json`), the
 listing, the shipped scripts, the options-screens specification's key list and the scoping spec's own check modules
-for the item counts. All checks pass (`ALL PASS 22`, output in `run_all.out`).
+for the item counts. All checks pass (`ALL PASS 28`, output in `run_all.out`).
 
 ## 1. What is registered
 
@@ -82,11 +84,20 @@ The scoping spec gives this spec 270 listed items: the classes `CUIWindow` (22 d
 | `dik_to_bind(key)` | global | → number | 2.4 |
 
 Argument kinds [GW-4]: *x*, *y*, *width*, *height*, *n* are numbers converted to f32 (E 2.2); *key*, *event*,
-*command*, *value* numbers converted to integers; *b* a boolean; *rect* an `Frect` (E 5.1); *window* an object of
-`CUIWindow` or a class derived from it; *font* a `CGameFont` (G3 4.2); *holder* a `CDialogHolder` (G4); *name* and
-*text* Lua strings. `AddCallback` takes 3 or 4 arguments: a name, an event number, a function and, in the second form,
-any value (the **object**) (static: arity; the kinds of its arguments are the listing's, **believed**). Which overload
-a call selects and what a mismatched call does **depend on A**.
+*command*, *value* numbers converted to integers (below); *b* a boolean; *rect* an `Frect` (E 5.1); *window* an object
+of `CUIWindow` or a class derived from it (for `AttachChild`, only one the scripts hold, 3.1); *font* a `CGameFont` (G3
+4.2); *holder* a `CDialogHolder` (G4); *name* and *text* Lua strings. `AddCallback` takes 3 or 4 arguments: a name, an
+event number, a function and, in the second form, any value (the **object**). Its name must be a Lua string (a number
+or nil does not match), its event a number, its function a function or nil; the object may be any value [GW-28].
+Which overload a call selects and what a mismatched call does **depend on A**.
+
+Integers from numbers [GW-25]: *key* (`dik_to_bind`, `OnKeyboard`), *event* (`OnKeyboard`, `AddCallback`), *command*
+and *value* (`Dispatch`) are read as Lua numbers and converted by truncation toward zero (2.9 gives 2, −2.9 gives −2,
+0.5 gives 0). The conversion is the C library's: it has two paths, chosen by the processor's capabilities, and both
+truncate for every number in the 32-bit signed range; what a number outside that range gives is **unestablished**.
+`AddCallback` then keeps the low 16 bits of the event (5.3). These arguments must be numbers, except the *event* of
+`OnKeyboard`, which also accepts a text that Lua reads as a number. This applies when a call reaches the engine's
+method (a script's own override of `OnKeyboard` or `Dispatch` receives its arguments unconverted, A 5.2).
 
 Differences from the listing [GW-3, GW-5, GW-8]:
 
@@ -188,10 +199,23 @@ an action compares unequal to every `key_bindings` constant. The function reads 
 ### 3.1 `CUIWindow()` and the initial state
 
 Makes a new window: rectangle (0, 0, 0, 0), alignment none (UL 4.1), no name, no font, no parent, no children, no
-message target, shown, enabled, not owned, not in post-process mode (3.6) [GW-13]. Who destroys a window made this way
-(the script side when the object is collected, its parent when it is owned and attached, or both) is
-**unestablished**; `SetAutoDelete(true)` before `AttachChild` makes the parent destroy it (3.4), as the loadable
-scripts do (17 of them call `SetAutoDelete`) [GW-2].
+message target, shown, enabled, not owned, not in post-process mode (3.6) [GW-13].
+
+**Who destroys it** [GW-26]. A window made by a constructor called from a script (`CUIWindow()`, or a script class on
+`CUIWindow` or `CUIScriptWnd`, 5.1) is **held by the scripts**: when the scripts' garbage collector collects its script object while
+the scripts still hold it, the window is destroyed (3.4, "when a window is destroyed"). `AttachChild(window)` called
+from a script takes the window away from the scripts before attaching it: collecting its script object then no longer
+destroys it, and a script window (5.1) also keeps a reference to its own script object from then on, so that object
+is not collected (a script class on `CUIWindow` gets no such reference). A window taken away is destroyed only through its owned mark (3.4): by `DetachChild` or by its parent's
+destruction when the mark is set (`SetAutoDelete(true)`, before or after attaching); with the mark clear, nothing in
+this spec destroys it. The loadable scripts set the mark (17 of them call `SetAutoDelete`) [GW-2]. When the collector
+collects an object (and so when a window still held by the scripts is destroyed) is **unestablished**, and so is what
+a script's use of a window object does after its window was destroyed.
+
+Only a window held by the scripts matches `AttachChild` from a script [GW-26]: nil does not, a window already taken
+away by an earlier `AttachChild` does not, and nor does a window object for an engine window the scripts did not make
+(for example the result of `GetButton` for a button made by the engine; **believed** the same for the other `Get…`
+lookups, 5.4, which return windows the same way). What a call that matches no overload does **depends on A**.
 
 ### 3.2 Rectangle
 
@@ -204,9 +228,13 @@ scripts do (17 of them call `SetAutoDelete`) [GW-2].
   `GetHeight()` return them [GW-11].
 - `SetWndSize(width, height)` does not set the size. The two numbers are passed to the window's size setting, which
   takes the location of a pair of numbers instead: it reads the new width and height from memory at the address that
-  the f32 bit pattern of *width* forms, ignores *height*, and leaves the call's arguments unbalanced (static) [GW-12].
-  The result is **believed** to be a crash (that address is not a valid location for ordinary sizes). No loadable
-  script calls `SetWndSize` [GW-2].
+  the f32 bit pattern of *width* forms and ignores *height* (static) [GW-12]. The call's arguments are left
+  unbalanced: the routine that made the call returns normally, but two registers that its callers expect it to
+  preserve come back holding other values (one of them the bit pattern of *height*) (static)
+  [GW-27]. For *width* 0 the address is 0: **believed** a crash, as the lowest page of a Windows process is never
+  mapped. For other widths the outcome depends on the process's memory and on what its callers do with the
+  two registers: **unestablished** (a negative width does not settle it either: the game program is marked to use
+  addresses above 2 GB) [GW-27]. No loadable script calls `SetWndSize` [GW-2].
 
 What a position and size mean on screen (coordinates relative to the parent, alignment) is UL 4.1.
 
@@ -220,7 +248,8 @@ What a position and size mean on screen (coordinates relative to the parent, ali
 
 ### 3.4 Children
 
-- `AttachChild(window)` [GW-15]: nil does nothing. Attaching a window that is already a child of this window is an
+- `AttachChild(window)` [GW-15]: which windows a script may pass is in 3.1 (nil never reaches the engine from a
+  script); for nil the engine does nothing. Attaching a window that is already a child of this window is an
   assertion failure. The window's parent becomes this window; if the window is still a child of another window, that
   is an assertion failure too. It is added as the last child (drawn after the earlier ones, UL 4.3).
 - `DetachChild(window)` [GW-15]: nil does nothing. If the window holds this window's mouse capture, the capture is
@@ -257,6 +286,9 @@ sections 4 and 5 [GW-20, GW-19]:
 - **Update** (each time the engine updates the window): if the mouse cursor is shown, the window notes whether the
   cursor is inside its rectangle on screen ("cursor over", with the time it began); then each shown child is updated,
   in attach order. Drawing goes the same way over the shown children (UL 4.3).
+- **Inside a rectangle** (here and in the mouse tests below) [GW-23]: a point (px, py) is inside the rectangle
+  (x, y, width, height) when x ≤ px ≤ x + width and y ≤ py ≤ y + height, compared in f32: all four edges, the right
+  and bottom ones included, are inside.
 - **Keyboard** (a key code and an event, 10 pressed or 11 released): the child that holds the window's keyboard
   capture (set by controls such as edit boxes, G2), if any, is offered the key first; if it takes it, the window takes
   it. Otherwise each enabled child is offered it, the last attached first; the first that takes it ends the offer.
@@ -348,10 +380,12 @@ When a script window receives a message (sender, event, value) [GW-19]:
    program terminates).
 3. Otherwise the message is passed on to the enabled children as in 3.7.
 
-So a second entry for the same name and event is never called. A sender without a name matches only an entry whose
-name is no name; whether `AddCallback("", …)` is such an entry is **unestablished**. A function argument of nil makes
-an entry that calls nothing but still stops the message (**believed**: the converter is the one that accepts nil for
-`set_callback`, object-event-callbacks spec).
+So a second entry for the same name and event is never called. Names are compared as kept by the core library's
+shared store of texts, which keeps no text as "none" and every text, the empty text included, as an entry of its own
+[GW-24]. An entry's name is always a text (section 1), so a sender without a name matches no entry, and
+`AddCallback("", …)` matches only a sender whose name is the empty text (set by `SetWindowName("")`) [GW-24].
+A function argument of nil makes an entry that holds no function: when it matches, nothing is called and the message
+goes no further (static) [GW-28].
 
 Example: `ui_main_menu.script` calls `self:AddCallback("btn_novice", ui_events.BUTTON_CLICKED,
 self.OnButton_new_novice_game, self)`; when the button named `btn_novice` sends `BUTTON_CLICKED` (16), the engine calls
@@ -445,20 +479,23 @@ once each `GetFrameWindow`, `IsShown`, `key_bindings.kCONSOLE`, `kINVENTORY`, `k
   `dik_to_bind` of an unbound key = 78 [GW-7].
 - Overridable: exactly `Update` (1 argument, no result), `OnKeyboard` and `Dispatch` (3 arguments, a truth value)
   [GW-9]; default `Dispatch` true [GW-10]; one engine `Dispatch(2, 1)` [GW-21].
-- Message handling: first matching callback, called with its object or none [GW-19].
+- Message handling: first matching callback, called with its object or none [GW-19]; an unnamed sender matches no
+  entry, `""` only the empty name [GW-24]; a nil function calls nothing [GW-28].
+- Rectangle tests include all four edges [GW-23]; integer arguments truncate toward zero [GW-25].
+- `AttachChild` from a script: only a window the scripts hold; the scripts then let it go [GW-26].
 
 ## 8. Unestablished
 
-- Who destroys a window made by `CUIWindow()` or a script window, and when (3.1).
-- The effect of `SetWndSize` beyond the static reading (believed crash, 3.2).
+- When the scripts' garbage collector collects a window's script object; what using a window object does after its
+  window was destroyed (3.1).
+- Integer arguments outside the 32-bit signed range (section 1).
+- The effect of `SetWndSize` for a width other than 0 (believed crash for 0, 3.2).
 - What the main-menu object does with the post-process list (3.6).
 - When the holder sets a dialog's holder, updates it and gives it keys; when a parent updates a child script window
   (G4; 4.1, 5.6).
 - What sets a dialog's "works during a pause" mark (4.2).
-- Whether `AddCallback` with an empty name matches unnamed senders; a nil function (believed accepted) (5.3).
 - What `GetRadioButton` gives for a radio button (5.4).
 - Which failure case calls `Dispatch(2, 1)`, and whether other engine calls of `Dispatch` exist (5.6).
-- The kinds of `AddCallback`'s arguments beyond its arity (section 1, believed as listed).
 
 ## Provenance
 
@@ -468,6 +505,7 @@ once each `GetFrameWindow`, `IsShown`, `key_bindings.kCONSOLE`, `kINVENTORY`, `k
 - Analysis: static analysis of `xrGame.dll` with Ghidra in headless read-only mode (the registration code of the
   classes, constants and function of section 1, the routines they register and the routines those call, the game
   library's run-time type information and virtual tables, the constant tables built by the registration code, the
-  action and key tables); reading of file bytes; reading of the shipped scripts, of the scoping spec's scan and of the
+  action and key tables); of `xrLUA.dll` (object construction, ownership and collection of the binding library) and
+  of `xrCore.dll` (the shared store of texts), the same way; reading of file bytes and of `XR_3DA.exe`'s header; reading of the shipped scripts, of the scoping spec's scan and of the
   approved options-screens specification's key list. No binary was executed.
 - No leaked source code, derived engines, third-party engine documentation or recollection was used.
