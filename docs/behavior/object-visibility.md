@@ -22,8 +22,10 @@ ODL `docs/behavior/object-detail-level.md`.
 (`run.py` runs them all): `binary.py` [B…] reads saved read-only static analysis (headless decompilation and
 disassembly, tables of virtual functions, constants and section layout) of `bin\xrRender_R1.dll`, `bin\XR_3DA.exe`
 and `bin\xrGame.dll`; `data_levels.py` [L…] reads the shipped `level.cform` files; `model.py` [M…] is a
-single-precision model of the spatial index written from section 2 and computes the worked examples. All checks
-pass.
+single-precision model of the spatial index written from section 2 and computes the worked examples;
+`checks/script-zones/rev2.py` [B13, B14] reads saved read-only static analysis of `bin\xrGame.dll` and
+`bin\XR_3DA.exe` (and `scripts\class_registrator.script`) for the further anomaly kind and the updating of a game
+object's place, with the detail of its tags SZ-19 and SZ-25. All checks pass.
 
 ## 1. Place in the camera pass
 
@@ -70,10 +72,14 @@ An entry's sphere is set when it is placed in the index and at each later placem
   sphere's radius as stored (not scaled) [B5]. Kinds of object that differ [B5]:
   - human characters (the player's character, also in multiplayer, and the non-player humans): the default
     centre; the radius is the model's plus the radius of the item in the character's active inventory slot, when
-    there is one and it answers a further test of the game's (which items pass is **unestablished**);
+    there is one and it answers a further test of the game's (which items pass is **unestablished**).
+    **Disputed in review:** which items pass is established: exactly the weapons (the 38 class ids listed in
+    `docs/behavior/script-api-script-and-smart-zones.md` 5.4, binoculars and knives included; scopes, silencers,
+    grenade launchers, grenades and ammunition not), adding their model's radius;
   - anomaly zones, level changers and the other space restrictors (14 kinds): the centre of their shape's bounding
     sphere mapped by the object's transform, and that sphere's radius;
-  - one further anomaly kind: the object's position, with its shape's radius;
+  - one further anomaly kind, the client class of `Z_MINCER`, `Z_GALANT`, `ZS_MINCE` and `ZS_GALAN` [B13]: the
+    object's position, with its shape's radius;
   - ladders: the object's position, with a radius of their own;
   - the multiplayer observer: its position, radius 10⁻⁵;
   - hanging lamps: the default when they have a model, otherwise their position and radius 10⁻⁵.
@@ -98,6 +104,32 @@ every axis) [B11]:
 - **Updating** an entry's place: the sphere is set anew (2.2); the entry stays at its node while its sphere lies
   within the node's centre ± (recorded size) on every axis (inclusive), otherwise it is removed and placed again
   [B11]. Every placement and update also marks the entry for a sector refresh (section 4) [B3].
+- **When a game object's place is updated** [B14]. A game object is placed when its spawning registers it in the
+  index, and afterwards its place is updated only by the object's **place update**, which runs as part of the
+  engine's client update of the object and of its scheduled update (every game class's client and scheduled
+  updates call on to the engine's; static: each reaches them by direct calls, so **believed** on every path); no
+  query and nothing else updates places. The object list's per-frame update gives each object of its list one
+  client update per frame, an object's parent first. **Disputed in review:** not every object gets one each frame.
+  The per-frame update does nothing while the game is paused (unless it is forced) or when the frame's time step
+  is not above a small constant; an object whose processing is off gets no client update; and, unless device
+  flag 0x800 is set (then every object whose processing is on is walked), it walks only the objects that asked
+  for a client update since the previous walk, each at most once. An object asks at its spawning, in each of its
+  scheduled updates, when it is drawn, when it is attached to a parent, and in its own client update when it is
+  the level's current entity (or answers a query of its own); the walk's list is then emptied. Whether flag 0x800
+  is set by default is unestablished. The place update keeps up to 4 recorded positions of the
+  object, each with the engine time (when a fifth is recorded the oldest is dropped), and with a threshold *t* of
+  0.25 in the client update and 0.05 in the scheduled update (single precision, compared with the absolute
+  differences):
+  1. With no position recorded: it records the object's position and updates the place.
+  2. Otherwise, when the position differs from the last recorded one by at least *t* on some axis: it records the
+     position and updates the place.
+  3. Otherwise it sets the last record's time to the engine time; then, when the object is in the index, it
+     updates the place if the object's radius answer differs from the entry's radius by at least *t*, or its
+     centre answer differs from the entry's centre by at least *t* on some axis; otherwise nothing.
+
+  So an object that moves by less than *t* per axis from its last recorded position, with its centre and radius
+  answers within *t* of the entry's, keeps its place and sphere. Where in a class's own client or scheduled update
+  the place update runs (before or after the class moves the object) is **unestablished** here.
 
 ### 2.4 The query
 
@@ -240,13 +272,15 @@ gets a full update in this frame. In the next pass with 7 results the index is 0
 ## 10. Unestablished
 
 - The order of results at equal distance (section 3).
-- Which held items enlarge a character's radius (2.2).
+- Which held items enlarge a character's radius (2.2). **Disputed in review:** established, the weapons (2.2).
 - Which kinds of object with an overridden sphere have a model, and so are ever returned (2.2).
 - The counter's value before the first level is unloaded (believed 0) (section 7).
+- Where within each class's client and scheduled update the place update runs (2.3).
 
 ## 11. Provenance
 
-- Date: 2026-11-25.
+- Date: 2026-11-25; revised 2026-12-02 (sections 2.2, 2.3: the further anomaly kind; when a game object's place
+  is updated).
 - Edition: S.T.A.L.K.E.R.: Shadow of Chernobyl, Russian edition (GOG); binaries `bin\xrRender_R1.dll`,
   `bin\XR_3DA.exe`, `bin\xrGame.dll`; archives `gamedata.db0` … `gamedata.dbd` (merged view).
 - Data examined: `levels\*\level.cform` (header bounding boxes, 30 files).

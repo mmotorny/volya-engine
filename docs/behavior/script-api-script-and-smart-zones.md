@@ -23,6 +23,7 @@ Builds on (not repeated here):
 - `docs/formats/sav.md` (cited as **sav**): the Shape block and the restrictor type (7.4.1, 7.4.2).
 - `docs/behavior/object-visibility.md` (cited as **OV**): the engine's spatial index of objects (2).
 - `docs/behavior/environment-hits.md` (cited as **EH**): which objects an anomalous zone holds (4.1).
+- `docs/behavior/console-log.md` (cited as **CL**): the unhandled-exception occasion (3.3).
 
 Conventions:
 
@@ -40,9 +41,12 @@ Conventions:
 - Each fact is **measured** (from the game files), **static** (from static analysis of the binaries, not
   observed at run time), **believed** (inferred; the reason is given) or **unestablished**. No binary was run.
 - Checks: `checks/script-zones/run_all.py` in the dirty workspace (`python3 -I run_all.py`; it runs `data.py`
-  for the measured facts and `rev.py` for SZ-12 to SZ-17, and reads the cached output of read-only headless
-  static analysis beside it). Each claim carries the tag of the check lines that reproduce it, [SZ-*n*]; the run
-  prints `ALL PASS 99`.
+  for the measured facts, `rev.py` for SZ-12 to SZ-17 and `rev2.py` for SZ-18 to SZ-25, and reads the cached
+  output of read-only headless static analysis beside it). Each claim carries the tag of the check lines that
+  reproduce it, [SZ-*n*]; the run prints `ALL PASS 139`.
+- An **access violation** is a read or write of memory the process cannot access. The lowest 64 KB of a Windows
+  process's address space are never accessible (documented, Microsoft), so a read through an absent object (a
+  null reference) at a small offset is one.
 
 ## 1. The classes and their class ids
 
@@ -125,12 +129,21 @@ CP 2.2, normalised, so that a character whose combined out- or in-text is exactl
 name; the callers of the lookup were not followed). Such a lookup first runs a **collection**, and each
 unregistration runs one at its end: it removes every entry that nobody holds, that was last released at least
 300,000 units of the engine's time before (believed milliseconds: 300 s) and whose restriction answers no to a
-query of its own (which restrictions answer yes is **unestablished**). Unregistering a restrictor runs, in order:
+query of its own. The query is asked of the restriction the entry holds: an entry put by a registration holds a
+restriction of the registered restrictor's own shape, which answers yes, so the collection never removes it; an
+entry put by a lookup or by an unregistration holds a composed restriction, which answers no [SZ-23].
+Unregistering a restrictor runs, in order:
 
 1. The table's entry under the restrictor's name is looked up and removed. When there is none, an **exception** is
    raised (the C++ standard library's out-of-range error for an invalid table position) and the steps below are
-   not done; what the game does then is **unestablished** (no handler on the path was looked for; believed: the
-   game ends, as with other unhandled errors).
+   not done. No exception handler lies between it and the engine's top-level handling [SZ-24, SZ-18]: no routine
+   of the game library from which the unregistration (or the raising removal) is reached installs one, nor does
+   the level's spawn routine (which is not reached from a scheduled update, 5.2); the engine's frame loop, object
+   destroying, object-list, application and level routines install none; its entry routine has one that takes
+   only a stack overflow (exception code `0xC00000FD`). So the exception reaches the
+   unhandled-exception occasion of CL 3.3 (**believed** for the last step: the C runtime's start-up passes an
+   exception that no handler took to the engine's top-level handling, as for any crash), and the game does not
+   go on (**believed**: it ends; how is not established here).
 2. Every item equal to the name is removed from the default out-list; only if none was, from the default in-list.
    When one of them changed, every character's restrictions are computed again (CP 2.1).
 3. A new entry for the name is put in the table.
@@ -205,15 +218,26 @@ and script zones are disabled at spawning (2.1 step 7) and nothing in 5.2.1 enab
 candidate and a zone is never its own (**believed**: the enablings found are those of 5.2.1). Anomalous zones and
 level changers, also restrictors, are enabled (5.2.1) and so are candidates.
 
-An object's index sphere is the centre and radius it answers (5.4), placed at its spawning and at each update of
-its place (OV 2.2, 2.3) [SZ-14]. For the kinds that answer with something of their own (OV 2.2; 5.4) that holds
-without a model too. **Disputed in review:** not for the human characters: their centre is the default one and
-their radius starts from their model's radius, both read without any test that the object has a model, as for the
-default kinds below; the statement holds for the restrictor kinds, the further anomaly kind, ladders, the
-multiplayer observer and hanging lamps. Every other kind answers with its model's bounding sphere, read without any test that the
-object has a model [SZ-14]: an object of such a kind without a model reads a model that does not exist, at its
-spawning already (**believed**: an invalid memory access that ends the game; not observed). Whether any shipped
-object is such a one is **unestablished**.
+An object's index sphere is the centre and radius it answers (5.4), placed at its spawning and set anew at each
+update of its place; places are updated only by each object's place update in its client and scheduled updates,
+as OV 2.3 gives, never before a query [SZ-14, SZ-25]. The restrictor kinds, the further anomaly kind, ladders, the
+multiplayer observer and hanging lamps answer without reading a model (OV 2.2; 5.4) [SZ-14]. Every other kind,
+the human characters included (their centre is the default one and their radius starts from the default radius),
+reads its model's bounding sphere with no test that the object has a model [SZ-14, SZ-18]. An engine object has no
+model until a non-empty visual name makes one [SZ-18]. So an object of such a kind without a model, when it is
+placed at its spawning, reads its centre (the first of the two answers asked) through the absent model: an
+**access violation** (static) [SZ-18]. No exception handler lies on the paths to it [SZ-18]: spawning is reached
+only from the level's spawn routine, which runs in the level's per-frame step, the game's handling of engine
+events, the level's connection loop and disconnection and one load step; no routine of the game library from
+which the spawning or the spawn routine is reached installs a handler, nor do the engine's frame loop, its object
+spawning and placing, or its application and level routines; the engine's entry routine has one that takes only
+a stack overflow. (The scheduler has a handler that takes every exception raised in an object's scheduled update:
+it writes `Scheduler tried to update object %s` to the log, flushes the log and goes on with the next object,
+without scheduling the failed one again; none of the starting points above is a scheduled update.) So the access
+violation reaches the unhandled-exception occasion of CL 3.3 (**believed** for the
+last step, as in 2.3; and **believed** for the load step, whose caller was not followed), and the game does not go
+on (**believed**: it ends; how is not established here). Whether any shipped object is such a one is
+**unestablished**.
 
 #### 5.2.1 Which objects have kind value 4 (static)
 
@@ -236,7 +260,7 @@ The engine's destroying deletes the collision shape (section 6).
 | Kind | At spawning |
 |---|---|
 | creatures: every client class built on the monster kind (20 classes: the mutants and the stalkers) | enabled |
-| psy-dog phantoms (`AI_DOG_F`, one of those 20) | then disabled again; enabled later by their own update, under a condition of their own (**unestablished**) |
+| psy-dog phantoms (`AI_DOG_F`, one of those 20) | then disabled again; enabled later when they appear (below) |
 | traders (`AI_TRADE`, `AI_TRD_S`), crows (`AI_CROW`), phantoms (`AI_PHANT`), script objects (`SCRPTOBJ`), projectors (`O_SEARCH`) | enabled |
 | the player's character (`O_ACTOR`) | enabled when bit 0x01 of its spawn data's flags (sav 7.2, "local") is set, as in the player's record (0x0029); always when the game type is other than 0 and 1 (believed: the multiplayer types) |
 | every item (68 client classes: weapons, ammunition, grenades and rockets, artefacts, outfits, devices, torches, food, medicine, documents and other inventory items) | enabled |
@@ -249,12 +273,45 @@ The engine's destroying deletes the collision shape (section 6).
 
 **Later changes.** An item is disabled when it is attached to a parent (taken into an inventory or a hand, or put
 into an inventory box) and enabled again when it is made independent (dropped), unless a flag of the item's own
-is set (what sets it is **unestablished**) [SZ-13]. An item spawned with a parent is enabled by its spawning and
+is set [SZ-13]. Each item's reinitialisation at spawning (L 5.1) clears the flag; only two things set it, both when
+the item is made independent while it is **not useful** [SZ-22]:
+
+- an **eatable item** (class ids `II_FOOD`, `II_BOTTL`, `II_MEDKI`, `II_BANDG`, `II_ANTIR`) is useful when its
+  section's `can_take` is true (true when the key is absent) and its **portions left** are not 0. The portions left
+  are set to the section's `eat_portions_num` at spawning; each use takes one while they are at least 1 and sets
+  them to 0 otherwise. A not useful eatable item made independent is made invisible and disabled and gets the flag;
+- an **ammunition box** (class ids `AMMO`, `A_VOG25`, `A_OG7B`, `A_M209`) is useful while it holds rounds (its
+  count of rounds is not 0). A not useful box made independent gets the flag and, when the object is local (bit
+  0x01 of its spawn data's flags, sav 7.2) and is not already being destroyed, asks once for its own destruction
+  (a destroy event).
+
+So such an item stays disabled (and invisible) after it is dropped. An item spawned with a parent is enabled by its spawning and
 disabled when attached (**believed**: the attaching follows the spawning). Network copies of objects (multiplayer
 only) are enabled when their state is received. The game library has 67 places that enable or disable objects
 [SZ-13]; besides the above, objects are disabled and enabled again in breaking physics objects, exploding
 objects, thrown grenades and rockets and a few weapons' own ray tests; when those happen is **unestablished**
 here. Kinds not named in this section are not enabled by any place found (**believed**).
+
+**Psy-dog phantoms.** A phantom's spawning keeps an object id from its spawn data's monster part, notes the
+engine time, and leaves the phantom invisible and disabled [SZ-21]. A **psy dog** is an object of the client class
+of `AI_DOG_P` and `SM_DOG_P` (script name `CPsyDog`) [SZ-21]. Until the phantom appears, each run of its decision
+step (the monster kind's step, run from its scheduled update; when that step runs is **unestablished** here) does
+[SZ-21]:
+
+1. Nothing, once the id has been dropped (step 2).
+2. While it has no parent: looks the id up among the level's objects, and takes the object found as its parent when
+   it is a psy dog. If it still has none: when less than 10,000 ms of engine time have passed since its spawning,
+   it sends a destroy event for itself and drops the id; otherwise nothing.
+3. With a parent: it **appears** when all of these hold, in this order of testing:
+   - a value of its motion is at least 2/3 of a stored value of its own (which two values is **unestablished**);
+   - it holds an object at a field of its own (**believed**: the object it is set against; **unestablished**);
+   - the direction from it to that object's position lies within π/6 of its heading (horizontal angles, compared
+     after wrapping; the angle computation's details are **unestablished**);
+   - the point 10 m ahead of its position along its forward axis lies on a level-graph vertex found from that
+     point, which is a valid vertex and passes an accessibility test (which test is **unestablished**).
+
+   Appearing marks it as appeared (so steps 2 and 3 are not done again) and makes it visible and **enabled**, with
+   its appearance effects (not described here).
 
 #### 5.2.2 The order of the candidates (static)
 
@@ -295,7 +352,9 @@ test, EH 4.1) [SZ-8]. The object is taken as a sphere [SZ-8]:
   [SZ-8, SZ-14]. By default they are its model's bounding-sphere centre mapped by its transform, and that sphere's
   radius [SZ-8]. Exactly the kinds that OV 2.2 lists answer otherwise [SZ-14]: the human characters (the
   player's character, also in multiplayer, and the stalkers), the 14 restrictor kinds, the one further anomaly
-  kind, ladders, the multiplayer observer and hanging lamps, as OV 2.2 gives. A human character's radius is its
+  kind (the client class of `Z_MINCER`, `Z_GALANT`, `ZS_MINCE` and `ZS_GALAN`, whose centre is its position and
+  whose radius is its shape's bounding-sphere radius) [SZ-19], ladders, the multiplayer observer and hanging lamps,
+  as OV 2.2 gives. A human character's radius is its
   model's radius plus, when the item in its active inventory slot is a **weapon**, that weapon's model radius;
   the weapons are the items of the 38 class ids `W_WMAGAZ`, `W_WMAGGL`, `W_FN2000`, `W_AK74`, `W_LR300`, `W_HPSA`,
   `W_PM`, `W_FORT`, `W_BINOC`, `W_SHOTGN`, `W_SVD`, `W_SVU`, `W_RPG7`, `W_VAL`, `W_VINT`, `W_WALTHR`, `W_USP45`,
@@ -319,8 +378,18 @@ It is in contact when any shape of the zone, mapped by the zone's transform, mee
   plane [SZ-17]. For a mirrored box with perpendicular axes of half-lengths *h*₁, *h*₂, *h*₃ and the object's
   centre at offsets *x*₁, *x*₂, *x*₃ from the box's centre along them, that is |*x*ᵢ| ≤ *r* − *h*ᵢ on every axis:
   the object is in contact only when its radius is at least the largest half-length, and never when it is small
-  and inside the box [SZ-17]. A flat box (zero triple product) is **unestablished**. All 1,091 boxes of
-  `spawns\all.spawn` (every class id) are right-handed [SZ-1].
+  and inside the box [SZ-17]. A **flat** box (zero triple product) is tested by the same computation [SZ-20].
+  A face's direction is (*Q* − *R*) × (*Q* − *S*) scaled by the square root of 1 / (its squared length), the
+  quotient in single precision. When that cross product is the zero vector, the quotient is +∞ and the
+  direction's components (0 · ∞) are not numbers, so the face's signed distance is not a number; the comparison
+  that ends the box's test (no contact) only when the distance is **greater** than the radius is an ordered one,
+  false for a non-number, so such a face is passed [SZ-20] (with floating-point exceptions masked: as the engine
+  runs, physics-library.md 7.2; **believed** for the single-precision unit, whose masks that section does not
+  give). A face with a direction is tested as for any box. So a box whose three axes are all zero (every corner at
+  its centre) passes all six faces: every object tested against it is in contact with that shape. Which faces of
+  another flat box get an exactly zero cross product depends on how its corners round in single precision (the
+  order in which each corner's terms are added is **unestablished**). All 1,091 boxes of `spawns\all.spawn`
+  (every class id) are right-handed [SZ-1].
 
 ### 5.5 Callbacks, release notices
 
@@ -395,30 +464,36 @@ the script zone's spawning [SZ-5]; destroying [SZ-6]; the script zone's update, 
 [SZ-10]; the further query [SZ-11]; the order of the spatial query and of a node's list [SZ-12]; collision shapes,
 enabling, the class ids and the configuration's `cform` keys [SZ-13]; centre and radius, the human characters'
 weapon, the default's model read [SZ-14]; the refusal list [SZ-15]; the table of restrictions and unregistration
-[SZ-16]; the box test's plane directions for right-handed and mirrored boxes [SZ-17].
+[SZ-16]; the box test's plane directions for right-handed and mirrored boxes [SZ-17]; an absent model, the
+handlers on the spawning paths, the entry routine's and the scheduler's handlers [SZ-18]; the further anomaly
+kind [SZ-19]; the flat box [SZ-20]; the psy-dog phantom [SZ-21]; the item flag, usefulness and the class ids of
+eatable items and ammunition [SZ-22]; the collection's query [SZ-23]; the handlers on the unregistration's path
+[SZ-24]; when a place in the index is updated [SZ-25].
 
 ## 11. Unestablished
 
 - That the assertion failure of 2.1 step 2 ends the game (believed), and that no shipped spawn data reaches it
   (believed).
-- What the game does when unregistering raises its exception, and which restrictions answer yes to the
-  collection's query (2.3).
+- That the exception of an unregistration (2.3) and the access violation of an object of a default-answering kind
+  without a model (5.2) end the game, and how (believed; the last step to the top-level handling, believed; for
+  the access violation also the load step's caller, not followed).
 - How often zones are scheduled (section 3).
 - The bounding sphere of a shape with no entries (5.1).
 - That nothing enables a plain, smart or script zone after its spawning, so that none is a contact candidate
   (5.2, believed).
-- The condition under which psy-dog phantoms are enabled; the flag that keeps a dropped item disabled; when the
+- Of a psy-dog phantom's appearing (5.2.1): when its decision step runs, the two values of its motion test, the
+  object it is set against (believed), the angle computation's details and the accessibility test; when the
   breaking, exploding, thrown and weapon-test disablings of 5.2.1 happen; that kinds not named in 5.2.1 are never
   enabled (believed).
-- That an object of a default-answering kind without a model ends the game (believed), and whether a shipped one
-  exists (5.2).
+- Whether a shipped object of a default-answering kind has no model (5.2).
 - That nothing adds to a script zone's refusal list (5.3, believed).
-- The box test of a flat box (5.4).
+- Which faces of a flat box, other than one with all three axes zero, get a zero direction (5.4).
 - What else asks the further query of section 7.
 
 ## Provenance
 
-- Date: 2026-12-02; revised 2026-12-02 (sections 2.3, 5.2, 5.2.1, 5.2.2, 5.3 step 1, 5.4).
+- Date: 2026-12-02; revised 2026-12-02 (sections 2.3, 5.2, 5.2.1, 5.2.2, 5.3 step 1, 5.4) and again (sections 2.3,
+  5.2, 5.2.1, 5.4).
 - Edition: S.T.A.L.K.E.R.: Shadow of Chernobyl, Russian edition (GOG build); `xrGame.dll` and `XR_3DA.exe` as
   identified above; the archive file tree of `gamedata.db0` … `gamedata.dbd` extracted with the project's archive
   tool; `config\system.ltx` with its includes and section inheritance (ltx-config.md); `spawns\all.spawn` read as
@@ -431,7 +506,12 @@ weapon, the default's model read [SZ-14]; the refusal list [SZ-15]; the table of
   queue); for the revision also `xrGame.dll`'s collision shape and enabling places, the spawning of the kinds
   they belong to, the centre and radius answers, the restriction table and its unregistration, and
   `XR_3DA.exe`'s spatial index walk, placing and removal, the refusal routine's references and the box test's
-  plane construction (re-evaluated numerically); run-time type information read by a throwaway parser; the
+  plane construction (re-evaluated numerically); for the second revision also both binaries' exception
+  registration frames and C++ exception tables (read from the file bytes), the direct-call paths to the spawning
+  and to the unregistration, the entry routine's and the scheduler's structured handlers, the object's place
+  update and its callers, the box test's face comparison (re-evaluated numerically), the psy-dog phantom's
+  spawning and step, the physical items' independence and reinitialisation and the restriction kinds' answers to
+  the collection's query; run-time type information read by a throwaway parser; the
   spawn records and configuration read by throwaway readers; the shipped scripts' text. No binary was executed.
 - No leaked source code, derived engines, third-party engine documentation or recollection was used.
 
