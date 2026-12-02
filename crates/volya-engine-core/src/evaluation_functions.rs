@@ -14,9 +14,9 @@
 //! ([`Store::user_value`], 3.2), scripts and inputs through the slots.
 //!
 //! What is left to other issues:
-//! - TODO(#1824): the unestablished parts of the spec: what a file whose
-//!   word (3.2) is outside the slots and second references leads to, and
-//!   the class index with 0 or more than 2³¹ classes (4.2).
+//! - TODO(#1836): the unestablished parts of 3.2: what follows from a file
+//!   whose word is the store's own (word 0), from a parameter holding a
+//!   file function read as an object, and from a word outside the store.
 
 use std::fmt;
 use std::rc::Rc;
@@ -143,14 +143,52 @@ impl Parameters {
             Set::Simulation => &mut self.simulation,
         }
     }
+}
 
-    /// The set most functions take: online when the online member is set
-    /// (4.1).
-    fn current(&self) -> Set {
-        if self.online.member.is_some() {
-            Set::Online
-        } else {
-            Set::Simulation
+/// One of a set's four parameters (4.1).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Parameter {
+    Member,
+    Enemy,
+    MemberItem,
+    EnemyItem,
+}
+
+impl Parameter {
+    /// Its name in errors.
+    fn name(self) -> &'static str {
+        match self {
+            Parameter::Member => "member",
+            Parameter::Enemy => "enemy",
+            Parameter::MemberItem => "member's item",
+            Parameter::EnemyItem => "enemy's item",
+        }
+    }
+
+    /// Its store word (3.2) less 1: online 0 … 3, simulation 4 … 7.
+    fn word(self, set: Set) -> usize {
+        let base = match set {
+            Set::Online => 0,
+            Set::Simulation => 4,
+        };
+        base + self as usize
+    }
+
+    fn of(self, p: &ParameterSet) -> Option<u16> {
+        match self {
+            Parameter::Member => p.member,
+            Parameter::Enemy => p.enemy,
+            Parameter::MemberItem => p.member_item,
+            Parameter::EnemyItem => p.enemy_item,
+        }
+    }
+
+    fn of_mut(self, p: &mut ParameterSet) -> &mut Option<u16> {
+        match self {
+            Parameter::Member => &mut p.member,
+            Parameter::Enemy => &mut p.enemy,
+            Parameter::MemberItem => &mut p.member_item,
+            Parameter::EnemyItem => &mut p.enemy_item,
         }
     }
 }
@@ -170,6 +208,17 @@ pub enum TypeKind {
     MainWeapon,
     /// `ef_anomaly_type`.
     Anomaly,
+}
+
+/// What an object is asked a type as (5.3): a simulation member or enemy
+/// answers through its scheduled answers, a simulation item through its
+/// item answers.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Role {
+    /// The member or the enemy.
+    Party,
+    /// The member's or the enemy's item.
+    Item,
 }
 
 /// The three values of a living member functions 22, 25 and 26 read
@@ -195,8 +244,9 @@ pub enum Preferences {
 pub trait Objects {
     /// Its position.
     fn position(&mut self, set: Set, id: u16) -> Result<[f32; 3], String>;
-    /// Its answer of `kind` (5.3); one with no answer for it fails a check.
-    fn answer(&mut self, set: Set, id: u16, kind: TypeKind) -> Result<u32, String>;
+    /// Its answer of `kind` (5.3) when asked as `role`; one with no answer
+    /// for it fails a check.
+    fn answer(&mut self, set: Set, id: u16, kind: TypeKind, role: Role) -> Result<u32, String>;
     /// Online: whether it is an inventory owner; simulation: whether it is
     /// a human (5.2, 9 and 24).
     fn is_inventory_owner(&mut self, set: Set, id: u16) -> Result<bool, String>;
@@ -317,12 +367,20 @@ const REFERENCES: usize = PRIMARY.len() + FILES.len();
 /// The store (3.2): its 192 words are its own, the eight parameters, the
 /// 128 slots and the [`REFERENCES`] second references. A slot or a
 /// reference holds a function, by its index in `functions`.
+///
+/// The users of section 8 set the parameters through
+/// [`Store::set_parameters`], [`Store::set_online`] and
+/// [`Store::set_online_member_and_enemy`]: a parameter a file function
+/// replaced (3.2) holds it until a user sets it.
 #[derive(Clone, Debug)]
 pub struct Store {
     functions: Vec<Function>,
     slots: Vec<Option<usize>>,
     references: Vec<Option<usize>>,
     pub parameters: Parameters,
+    /// Which parameter words (less 1, as [`Parameter::word`]) hold a file
+    /// function instead of an object (3.2).
+    held: [bool; 8],
 }
 
 impl Default for Store {
@@ -373,14 +431,36 @@ impl Store {
             slots,
             references,
             parameters: Parameters::default(),
+            held: [false; 8],
         }
+    }
+
+    /// A user's setting of all eight parameters (8.7: the script forms).
+    pub fn set_parameters(&mut self, parameters: Parameters) {
+        self.parameters = parameters;
+        self.held = [false; 8];
+    }
+
+    /// A user's setting of the four online parameters (8.1 … 8.4); the
+    /// simulation four stay as they are.
+    pub fn set_online(&mut self, online: ParameterSet) {
+        self.parameters.online = online;
+        self.held[..4].fill(false);
+    }
+
+    /// A user's setting of the online member and enemy only (8.2: the
+    /// enemy choice's use of function 68).
+    pub fn set_online_member_and_enemy(&mut self, member: u16, enemy: u16) {
+        self.parameters.online.member = Some(member);
+        self.parameters.online.enemy = Some(enemy);
+        self.held[..2].fill(false);
     }
 
     /// Loads the file `name` of [`FILES`] (3.1) whose full path is
     /// `full_path`, from `bytes` (none when not found): the function goes
-    /// to the store's word 9 + its own number (a slot, or a second
-    /// reference for 128 … 182), then the file's own second reference is
-    /// set to it (3.2).
+    /// to the store's word 9 + its own number (a slot, a second reference
+    /// for 128 … 182, a parameter for 2³⁰ − 8 … 2³⁰ − 1), then the file's
+    /// own second reference is set to it (3.2).
     pub fn load(
         &mut self,
         name: &str,
@@ -408,12 +488,23 @@ impl Store {
         let word = (9 + u64::from(file.own_number)) % (1 << 30);
         let index = self.functions.len();
         match word {
+            // The store's own word: believed a crash when the AI services
+            // are destroyed, what follows unestablished (3.2).
+            0 => {
+                return Err(LoadError::Other(format!(
+                    "evaluation function {name}: own number {} replaces the store's own word, \
+                     what follows is unestablished (TODO(#1836))",
+                    file.own_number
+                )));
+            }
+            // A parameter: it holds the function until a user sets it.
+            1..=8 => self.held[word as usize - 1] = true,
             9..=136 => self.slots[word as usize - 9] = Some(index),
             137..=191 => self.references[word as usize - 137] = Some(index),
             _ => {
                 return Err(LoadError::Other(format!(
-                    "evaluation function {name}: what own number {} leads to is unestablished \
-                     (TODO(#1824))",
+                    "evaluation function {name}: what own number {} overwrites outside the \
+                     store is unestablished (TODO(#1836))",
                     file.own_number
                 )));
             }
@@ -537,24 +628,78 @@ impl Store {
             Some(31) => Ok(max_health_class(v, classes)),
             _ => {
                 let f = &self.functions[f];
-                range_class(v, f.minimum, f.maximum, classes)
+                Ok(range_class(v, f.minimum, f.maximum, classes))
             }
         }
+    }
+
+    /// Whether parameter `p` of `set` holds something: an object, or a
+    /// file function that replaced it (3.2).
+    fn is_set(&self, set: Set, p: Parameter) -> bool {
+        self.held[p.word(set)] || p.of(self.parameters.set(set)).is_some()
+    }
+
+    /// Parameter `p` of `set` read as an object; none when not set.
+    fn object(&self, set: Set, p: Parameter) -> Result<Option<u16>, Error> {
+        if self.held[p.word(set)] {
+            return Err(Error::Unestablished(format!(
+                "evaluation function: the {} parameter holds a file function, what reading it \
+                 as an object leads to is unestablished (TODO(#1836))",
+                p.name()
+            )));
+        }
+        Ok(p.of(self.parameters.set(set)))
+    }
+
+    /// Parameter `p` of `set` read as an object, which must be set.
+    fn required(&self, set: Set, p: Parameter) -> Result<u16, Error> {
+        self.object(set, p)?.ok_or(Error::NotSet(p.name()))
+    }
+
+    /// The set most functions take: online when the online member is set
+    /// (4.1).
+    fn current(&self) -> Set {
+        if self.is_set(Set::Online, Parameter::Member) {
+            Set::Online
+        } else {
+            Set::Simulation
+        }
+    }
+
+    /// Parameter `p` of the online set when that is set, else of the
+    /// simulation set (none: crash): functions 2, 3, 5 and 49.
+    fn online_else_simulation(&self, p: Parameter) -> Result<(Set, u16), Error> {
+        let set = if self.is_set(Set::Online, p) {
+            Set::Online
+        } else {
+            Set::Simulation
+        };
+        Ok((set, self.required(set, p)?))
+    }
+
+    /// Copies parameter `from` of `set` to `to`, with whether it holds a
+    /// file function.
+    fn copy_parameter(&mut self, set: Set, from: Parameter, to: Parameter) {
+        let v = from.of(self.parameters.set(set));
+        *to.of_mut(self.parameters.set_mut(set)) = v;
+        self.held[to.word(set)] = self.held[from.word(set)];
     }
 
     /// `f` with the enemy in the member's place and the enemy's item in
     /// the member's item's place, in the set most functions take, then the
     /// parameters put back (5.4).
     fn as_enemy<R>(&mut self, f: impl FnOnce(&mut Self) -> R) -> R {
-        let set = self.parameters.current();
-        let saved = *self.parameters.set(set);
-        let p = self.parameters.set_mut(set);
-        p.member = saved.enemy;
-        p.member_item = saved.enemy_item;
+        let set = self.current();
+        let (saved, held) = (*self.parameters.set(set), self.held);
+        self.copy_parameter(set, Parameter::Enemy, Parameter::Member);
+        self.copy_parameter(set, Parameter::EnemyItem, Parameter::MemberItem);
         let r = f(self);
         let p = self.parameters.set_mut(set);
         p.member = saved.member;
         p.member_item = saved.member_item;
+        for q in [Parameter::Member, Parameter::MemberItem] {
+            self.held[q.word(set)] = held[q.word(set)];
+        }
         r
     }
 
@@ -587,25 +732,22 @@ impl Store {
     }
 
     fn member(&self, set: Set) -> Result<u16, Error> {
-        (self.parameters.set(set).member).ok_or(Error::NotSet("member"))
+        self.required(set, Parameter::Member)
     }
 
     fn enemy(&self, set: Set) -> Result<u16, Error> {
-        (self.parameters.set(set).enemy).ok_or(Error::NotSet("enemy"))
+        self.required(set, Parameter::Enemy)
     }
 
     fn member_item(&self, set: Set) -> Result<u16, Error> {
-        (self.parameters.set(set).member_item).ok_or(Error::NotSet("member's item"))
+        self.required(set, Parameter::MemberItem)
     }
 
     /// Functions 2 and 5: the online member's item's answer when that item
     /// is set, else the simulation member's item's.
     fn item_answer(&self, kind: TypeKind, objects: &mut dyn Objects) -> Result<f64, Error> {
-        let (set, item) = match self.parameters.online.member_item {
-            Some(item) => (Set::Online, item),
-            None => (Set::Simulation, self.member_item(Set::Simulation)?),
-        };
-        Ok(f64::from(objects.answer(set, item, kind)?))
+        let (set, item) = self.online_else_simulation(Parameter::MemberItem)?;
+        Ok(f64::from(objects.answer(set, item, kind, Role::Item)?))
     }
 
     /// Functions 4 and 6: a simulation human's preference number *j*,
@@ -618,7 +760,7 @@ impl Store {
         classes: u32,
         objects: &mut dyn Objects,
     ) -> Result<f64, Error> {
-        if self.parameters.online.member.is_some() {
+        if self.is_set(Set::Online, Parameter::Member) {
             return Ok(0.0);
         }
         let member = self.member(Set::Simulation)?;
@@ -640,8 +782,8 @@ impl Store {
 
     /// A primary function's value (5.2).
     fn primary_value(&mut self, number: usize, objects: &mut dyn Objects) -> Result<f64, Error> {
-        let set = self.parameters.current();
-        let online = self.parameters.online;
+        let set = self.current();
+        let online_member = self.is_set(Set::Online, Parameter::Member);
         Ok(match number {
             0 => {
                 let a = objects.position(set, self.member(set)?)?;
@@ -650,19 +792,15 @@ impl Store {
             }
             1 => f64::from(objects.vertex_type_t0(self.member_item(Set::Simulation)?)?),
             2 => self.item_answer(TypeKind::Equipment, objects)?,
-            3 => match online.member_item {
-                Some(item) => match objects.item_deterioration(Set::Online, item)? {
-                    Some(v) => 1.0 - v,
-                    None => 0.0,
-                },
-                None => {
-                    let item = self.member_item(Set::Simulation)?;
-                    match objects.item_deterioration(Set::Simulation, item)? {
-                        Some(v) => v,
-                        None => return Err(Error::FailedCheck(NON_ITEM)),
-                    }
+            3 => {
+                let (set, item) = self.online_else_simulation(Parameter::MemberItem)?;
+                match (set, objects.item_deterioration(set, item)?) {
+                    (Set::Online, Some(v)) => 1.0 - v,
+                    (Set::Online, None) => 0.0,
+                    (Set::Simulation, Some(v)) => v,
+                    (Set::Simulation, None) => return Err(Error::FailedCheck(NON_ITEM)),
                 }
-            },
+            }
             4 => self.preference(Preferences::Equipment, 2, 2, objects)?,
             5 => self.item_answer(TypeKind::MainWeapon, objects)?,
             6 => {
@@ -670,7 +808,7 @@ impl Store {
                 self.preference(Preferences::MainWeapon, 5, classes, objects)?
             }
             7 => {
-                if online.member.is_some() {
+                if online_member {
                     return Ok(0.0);
                 }
                 let item = self.member_item(Set::Simulation)?;
@@ -680,7 +818,7 @@ impl Store {
                 f64::from(v)
             }
             8 => {
-                if online.member.is_none() {
+                if !online_member {
                     let member = self.member(Set::Simulation)?;
                     if !objects.is_inventory_owner(Set::Simulation, member)? {
                         return Err(Error::FailedCheck(NON_HUMAN_AMMO));
@@ -689,16 +827,16 @@ impl Store {
                 0.0
             }
             9 => {
-                let Some(item) = self.parameters.set(set).member_item else {
+                if !self.is_set(set, Parameter::MemberItem) {
                     return Ok(0.0);
-                };
+                }
                 let member = self.member(set)?;
-                let answering = if objects.is_inventory_owner(set, member)? {
-                    item
+                let (answering, role) = if objects.is_inventory_owner(set, member)? {
+                    (self.member_item(set)?, Role::Item)
                 } else {
-                    member
+                    (member, Role::Party)
                 };
-                f64::from(objects.answer(set, answering, TypeKind::Detector)?)
+                f64::from(objects.answer(set, answering, TypeKind::Detector, role)?)
             }
             21 => {
                 let (health, maximum) = objects.health(set, self.member(set)?)?;
@@ -713,23 +851,28 @@ impl Store {
                 };
                 f64::from(objects.personal(set, self.member(set)?, which)?)
             }
-            23 => f64::from(objects.answer(set, self.member(set)?, TypeKind::Creature)?),
+            23 => {
+                let member = self.member(set)?;
+                f64::from(objects.answer(set, member, TypeKind::Creature, Role::Party)?)
+            }
             24 => self.weapon_type(set, objects)?,
             27 | 28 | 29 | 44 | 46 => 0.0,
             30 => f64::from(objects.eye_range(self.member(Set::Simulation)?)?),
             31 => f64::from(objects.max_health_value(self.member(Set::Simulation)?)?),
-            45 => match online.member {
-                Some(member) if objects.is_inventory_owner(Set::Online, member)? => {
-                    f64::from(objects.carried_weight(member)?)
+            45 => {
+                if !online_member {
+                    return Ok(0.0);
                 }
-                _ => 0.0,
-            },
+                let member = self.member(Set::Online)?;
+                if objects.is_inventory_owner(Set::Online, member)? {
+                    f64::from(objects.carried_weight(member)?)
+                } else {
+                    0.0
+                }
+            }
             49 => {
-                let (set, enemy) = match online.enemy {
-                    Some(enemy) => (Set::Online, enemy),
-                    None => (Set::Simulation, self.enemy(Set::Simulation)?),
-                };
-                f64::from(objects.answer(set, enemy, TypeKind::Anomaly)?)
+                let (set, enemy) = self.online_else_simulation(Parameter::Enemy)?;
+                f64::from(objects.answer(set, enemy, TypeKind::Anomaly, Role::Party)?)
             }
             50 => {
                 let enemy = self.enemy(Set::Simulation)?;
@@ -752,23 +895,26 @@ impl Store {
     fn weapon_type(&mut self, set: Set, objects: &mut dyn Objects) -> Result<f64, Error> {
         let member = self.member(set)?;
         let owner = objects.is_inventory_owner(set, member)?;
+        let weapon = TypeKind::Weapon;
         let v = match (set, owner) {
-            (_, false) => objects.answer(set, member, TypeKind::Weapon)?,
-            (Set::Online, true) => match self.parameters.online.member_item {
-                Some(item) => objects.answer(Set::Online, item, TypeKind::Weapon)?,
-                None => {
-                    let mut best = 0;
-                    for weapon in objects.slot_weapons_with_enough_rounds(member)? {
-                        best = best.max(objects.answer(Set::Online, weapon, TypeKind::Weapon)?);
-                    }
-                    best
+            (_, false) => objects.answer(set, member, weapon, Role::Party)?,
+            (Set::Online, true) if self.is_set(Set::Online, Parameter::MemberItem) => {
+                let item = self.member_item(Set::Online)?;
+                objects.answer(Set::Online, item, weapon, Role::Item)?
+            }
+            (Set::Online, true) => {
+                let mut best = 0;
+                for w in objects.slot_weapons_with_enough_rounds(member)? {
+                    best = best.max(objects.answer(Set::Online, w, weapon, Role::Item)?);
                 }
-            },
+                best
+            }
             (Set::Simulation, true) => match objects.referred_item(member)? {
                 None => 0,
                 Some(item) => {
                     self.parameters.simulation.member_item = Some(item);
-                    objects.answer(Set::Simulation, item, TypeKind::Weapon)?
+                    self.held[Parameter::MemberItem.word(Set::Simulation)] = false;
+                    objects.answer(Set::Simulation, item, weapon, Role::Item)?
                 }
             },
         };
@@ -786,7 +932,7 @@ impl Store {
             return Ok(0);
         }
         if v < 10.0
-            && let Some(item) = self.parameters.simulation.member_item
+            && let Some(item) = self.object(Set::Simulation, Parameter::MemberItem)?
             && let Some(b) = objects.first_ammunition_box_size(item)?
         {
             let factor = if v <= 3.0 * f64::from(b) {
@@ -818,22 +964,22 @@ fn scaled(factor: f32, classes: u32) -> u32 {
 
 /// The class index of 4.2: *v* − *lo*, *hi* − *lo*, the quotient, the
 /// product and the addition of 0.5 each rounded to single precision (the
-/// x87 unit's 24-bit precision; the values stay in the normal range).
-pub fn range_class(v: f64, minimum: f32, maximum: f32, classes: u32) -> Result<u32, Error> {
+/// x87 unit's 24-bit precision; the values stay in the normal range). The
+/// factor *c* − 1, a 32-bit value, is exact below 2³¹ and rounded to
+/// single precision from 2³¹ (*c* = 0 gives 2³²); a sum of 2³² converts
+/// to 1.
+pub fn range_class(v: f64, minimum: f32, maximum: f32, classes: u32) -> u32 {
     let (lo, hi) = (f64::from(minimum), f64::from(maximum));
     if v <= lo {
-        return Ok(0);
+        return 0;
     }
     if v as f32 >= maximum {
-        return Ok(classes.wrapping_sub(1));
+        return classes.wrapping_sub(1);
     }
-    let factor = classes.wrapping_sub(1);
-    if factor >= 1 << 31 {
-        return Err(Error::Unestablished(format!(
-            "evaluation function: the class index with {classes} classes is unestablished \
-             (TODO(#1824))"
-        )));
-    }
+    let factor = match classes.wrapping_sub(1) {
+        f if f < 1 << 31 => f64::from(f),
+        f => f64::from(f as f32),
+    };
     // Single-precision operands: an operation in double precision rounded
     // to single is the single-precision operation, except where an
     // operand is wider (v, the factor), whose exact result is kept.
@@ -841,10 +987,16 @@ pub fn range_class(v: f64, minimum: f32, maximum: f32, classes: u32) -> Result<u
     let difference = single(d, error);
     let range = (hi - lo) as f32;
     let quotient = (f64::from(difference) / f64::from(range)) as f32;
-    let p = f64::from(factor) * f64::from(quotient);
-    let product = single(p, f64::from(factor).mul_add(f64::from(quotient), -p));
+    let p = factor * f64::from(quotient);
+    let product = single(p, factor.mul_add(f64::from(quotient), -p));
     let sum = (f64::from(product) + 0.5) as f32;
-    Ok(sum as u32)
+    // Below 2³², the integer part as an unsigned 32-bit number; 2³²
+    // itself becomes 1 (4.2).
+    if f64::from(sum) >= 4_294_967_296.0 {
+        1
+    } else {
+        sum as u32
+    }
 }
 
 /// `a` + `b` in double precision and its exact error (Knuth's two-sum).

@@ -10,10 +10,8 @@
 //! the simulation objects' from the [`SimulationObject`]s given.
 //!
 //! What is left to other issues:
-//! - TODO(#1824): the spec's unestablished parts: the online values of
-//!   functions 25 and 26, and the failed check of a simulation object
-//!   other than a creature or a group asked its creature, weapon or anomaly
-//!   type.
+//! - TODO(#1837): the weapon type of an object the simulation schedules
+//!   given as a simulation item, and a creature's detector type so (5.3).
 //! - TODO(#1797): the answers this module doesn't hold yet (each raises
 //!   an error naming the issue).
 
@@ -23,7 +21,7 @@ use std::rc::Rc;
 
 use volya_engine_core::config::{Config, value};
 use volya_engine_core::evaluation_functions::{
-    self as ef, FILES, Objects, Personal, Preferences, Set, Store, TypeKind,
+    self as ef, FILES, Objects, Personal, Preferences, Role, Set, Store, TypeKind,
 };
 use volya_engine_formats::cp1251;
 use volya_engine_formats::object::Object;
@@ -217,7 +215,7 @@ fn evaluate(
         member_item: ids[2],
         enemy_item: ids[3],
     };
-    store.parameters = if online {
+    store.set_parameters(if online {
         ef::Parameters {
             online: set,
             simulation: ef::ParameterSet::default(),
@@ -227,7 +225,7 @@ fn evaluate(
             online: ef::ParameterSet::default(),
             simulation: set,
         }
-    };
+    });
     let Some(number) = store.lookup(name) else {
         return Ok(0.0);
     };
@@ -257,9 +255,10 @@ fn evaluate(
 }
 
 /// Function `number`'s value for the online member `member` and online
-/// enemy `enemy`, both items cleared, or with `classes` its class index
-/// (8.2: the enemy choice's use), through its second reference (3.2); the
-/// store made first.
+/// enemy `enemy`, or with `classes` its class index (8.2: the enemy
+/// choice's use), through its second reference (3.2); the store made
+/// first. Function 66's use sets the four online parameters, both items
+/// cleared; function 68's only the member and the enemy.
 pub(crate) fn online(
     ctx: &Context,
     store: &RefCell<Option<Store>>,
@@ -273,15 +272,16 @@ pub(crate) fn online(
     let store = store
         .as_mut()
         .ok_or_else(|| "the evaluation functions' store isn't made".to_owned())?;
-    store.parameters = ef::Parameters {
-        online: ef::ParameterSet {
+    if number == 68 {
+        store.set_online_member_and_enemy(member, enemy);
+    } else {
+        store.set_online(ef::ParameterSet {
             member: Some(member),
             enemy: Some(enemy),
             member_item: None,
             enemy_item: None,
-        },
-        simulation: ef::ParameterSet::default(),
-    };
+        });
+    }
     let objects = ctx.objects.borrow();
     let system = ctx.physics.borrow().system.clone().unwrap_or_default();
     let simulation = HashMap::new();
@@ -407,28 +407,13 @@ impl Answers<'_> {
                 ),
                 self.online(id)?.class_id,
             ),
-            Set::Simulation => {
-                let o = self.simulation(id)?;
-                let creature_or_group = derives(o.class, "cse_alife_creature_abstract")
-                    || derives(o.class, "cse_alife_group_abstract");
-                let stated = matches!(
-                    kind,
-                    TypeKind::Detector | TypeKind::Equipment | TypeKind::MainWeapon
-                );
-                if !creature_or_group && !stated {
-                    return Err(format!(
-                        "evaluation functions: the {name} type of a simulation object that is \
-                         neither a creature nor a group is unestablished (TODO(#1824))"
-                    ));
-                }
-                (
-                    format!(
-                        "Invalid alife {name} type request, virtual function is not properly \
-                         overloaded!"
-                    ),
-                    o.class_id,
-                )
-            }
+            Set::Simulation => (
+                format!(
+                    "Invalid alife {name} type request, virtual function is not properly \
+                     overloaded!"
+                ),
+                self.simulation(id)?.class_id,
+            ),
         };
         let class_id = cp1251::decode(&id_text(class_id));
         Err(failed_check(
@@ -452,10 +437,34 @@ impl Objects for Answers<'_> {
         }
     }
 
-    fn answer(&mut self, set: Set, id: u16, kind: TypeKind) -> Result<u32, String> {
+    fn answer(&mut self, set: Set, id: u16, kind: TypeKind, role: Role) -> Result<u32, String> {
         use Category as C;
         use TypeKind as K;
         let category = self.category(set, id)?;
+        if set == Set::Simulation {
+            let scheduled = derives(self.simulation(id)?.class, "cse_alife_schedulable");
+            let creature = category == C::Living;
+            match role {
+                // The member and the enemy answer through their scheduled
+                // answers: a creature its creature, weapon and detector
+                // types, the others (smart zones, online–offline groups)
+                // none (5.3).
+                Role::Party
+                    if !(creature && matches!(kind, K::Creature | K::Weapon | K::Detector)) =>
+                {
+                    return self.no_answer(set, id, kind);
+                }
+                Role::Item
+                    if scheduled && (kind == K::Weapon || creature && kind == K::Detector) =>
+                {
+                    return Err(format!(
+                        "evaluation functions: the {kind:?} type of an object the simulation \
+                         schedules given as an item is unestablished (TODO(#1837))"
+                    ));
+                }
+                _ => {}
+            }
+        }
         let section = self.section(set, id)?;
         let read = |key, optional| self.key(&section, key, optional);
         match (category, kind) {
@@ -469,6 +478,8 @@ impl Objects for Answers<'_> {
             (C::Detector, K::Detector) => read("ef_detector_type", false),
             (C::Outfit, K::Equipment) => read("ef_equipment_type", false),
             (C::OtherItem, K::Weapon) if set == Set::Online => Ok(0),
+            // A simulation item without its own weapon-type answer (5.3).
+            (_, K::Weapon) if set == Set::Simulation => Ok(0),
             // The detectors online are of no class scripts name.
             _ if set == Set::Online
                 && matches!(self.online(id)?.class, ObjectClass::Unnamed(_)) =>
@@ -578,15 +589,12 @@ impl Objects for Answers<'_> {
                 if !self.online(id)?.kinds.has(Kinds::LIVING) {
                     return Err(self.fatal("evaluation function: the member is not living", ""));
                 }
-                match which {
+                Ok(match which {
                     // Set when the living object loads its section (5.2).
-                    Personal::Morale => Ok(66.0),
-                    Personal::Accuracy | Personal::Intelligence => Err(
-                        "evaluation functions: a living member's accuracy and intelligence \
-                         are unestablished (TODO(#1824))"
-                            .to_owned(),
-                    ),
-                }
+                    Personal::Morale => 66.0,
+                    // Set when it is re-initialised at its spawn (5.2).
+                    Personal::Accuracy | Personal::Intelligence => 25.0,
+                })
             }
             Set::Simulation => {
                 if !derives(self.simulation(id)?.class, "cse_alife_creature_abstract") {

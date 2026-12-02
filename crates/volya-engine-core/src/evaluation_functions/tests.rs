@@ -21,6 +21,8 @@ struct Fake {
     max_health_value: HashMap<u16, f32>,
     eye_range: HashMap<u16, f32>,
     distance: HashMap<u16, f32>,
+    /// Each answer asked: the object, the kind and the role.
+    asked: Vec<(u16, TypeKind, Role)>,
 }
 
 fn missing(what: &str, id: u16) -> String {
@@ -34,7 +36,8 @@ impl Objects for Fake {
             .copied()
             .ok_or_else(|| missing("position", id))
     }
-    fn answer(&mut self, set: Set, id: u16, kind: TypeKind) -> Result<u32, String> {
+    fn answer(&mut self, set: Set, id: u16, kind: TypeKind, role: Role) -> Result<u32, String> {
+        self.asked.push((id, kind, role));
         (self.answers.get(&(set, id, kind)).copied()).ok_or_else(|| missing("answer", id))
     }
     fn is_inventory_owner(&mut self, set: Set, id: u16) -> Result<bool, String> {
@@ -207,12 +210,12 @@ fn a_large_own_number_replaces_a_second_reference() {
 }
 
 #[test]
-fn own_numbers_outside_the_known_words_are_unestablished() {
+fn own_numbers_outside_the_store_and_word_0_are_unestablished() {
     let mut store = Store::new();
-    for own in [183, (1 << 30) - 10, (1 << 30) - 1, (1 << 30) - 9] {
+    for own in [183, (1 << 30) - 10, (1 << 30) - 9] {
         let e = load_constant(&mut store, 0, own, 1.0).unwrap_err();
         assert!(
-            matches!(&e, LoadError::Other(t) if t.contains("#1824")),
+            matches!(&e, LoadError::Other(t) if t.contains("#1836")),
             "{own}: {e:?}"
         );
     }
@@ -223,52 +226,124 @@ fn own_numbers_outside_the_known_words_are_unestablished() {
     );
 }
 
+fn unestablished(r: Result<f64, Error>) -> bool {
+    matches!(r, Err(Error::Unestablished(t)) if t.contains("#1836"))
+}
+
+#[test]
+fn a_parameter_holds_a_file_function_until_a_user_sets_it() {
+    let mut f = stalker_and_dog();
+    let mut store = Store::new();
+    // 2³⁰ − 5: word 4, the online enemy's item (3.2). The function takes
+    // no slot; its own second reference is set.
+    load_constant(&mut store, 0, (1 << 30) - 5, 3.0).unwrap();
+    assert!(!store.filled(61));
+    assert_eq!(store.user_value(61, &mut f), Ok(3.0));
+    // The best weapon sets the online member, enemy and member's item, not
+    // the enemy's item: function 43 reads it as the item of an enemy that
+    // is an inventory owner, not of one that isn't (3.2's example).
+    store.parameters.online.member = Some(STALKER);
+    store.parameters.online.enemy = Some(DOG);
+    assert_eq!(store.value(43, &mut f), Ok(2.0));
+    f.owners.push((Set::Online, DOG));
+    assert!(unestablished(store.value(43, &mut f)));
+    // The swap put it back where it was.
+    assert!(unestablished(store.value(43, &mut f)));
+    assert_eq!(store.value(24, &mut f), Ok(6.0));
+    // A user setting the four online parameters replaces it.
+    store.set_online(ParameterSet {
+        member: Some(STALKER),
+        enemy: Some(DOG),
+        member_item: None,
+        enemy_item: None,
+    });
+    assert_eq!(store.value(43, &mut f), Ok(0.0));
+}
+
+#[test]
+fn a_held_online_member_counts_as_set() {
+    let mut f = stalker_and_dog();
+    let mut store = Store::new();
+    // 2³⁰ − 8: word 1, the online member.
+    load_constant(&mut store, 0, (1 << 30) - 8, 3.0).unwrap();
+    // Tested for being set, it is: the online set, and 4's 0.
+    assert_eq!(store.value(4, &mut f), Ok(0.0));
+    assert!(unestablished(store.value(45, &mut f)));
+    // Read as an object.
+    assert!(unestablished(store.value(0, &mut f)));
+    store.set_online_member_and_enemy(STALKER, DOG);
+    assert_eq!(store.value(0, &mut f), Ok(10.0));
+    // The script forms set all eight.
+    load_constant(&mut store, 1, (1 << 30) - 1, 3.0).unwrap();
+    assert!(store.held[7]);
+    store.set_parameters(Parameters::default());
+    assert_eq!(store.held, [false; 8]);
+}
+
+#[test]
+fn a_simulation_humans_weapon_sets_a_held_item() {
+    let mut f = Fake::default();
+    let sim = Set::Simulation;
+    f.owners.push((sim, 10));
+    f.referred.insert(10, 11);
+    f.answers.insert((sim, 11, TypeKind::Weapon), 7);
+    f.answers.insert((sim, 11, TypeKind::Equipment), 4);
+    let mut store = Store::new();
+    // 2³⁰ − 2: word 7, the simulation member's item.
+    load_constant(&mut store, 0, (1 << 30) - 2, 3.0).unwrap();
+    store.parameters.simulation.member = Some(10);
+    assert!(unestablished(store.value(2, &mut f)));
+    assert_eq!(store.value(24, &mut f), Ok(7.0));
+    assert_eq!(store.value(2, &mut f), Ok(4.0));
+}
+
 #[test]
 fn class_indices_round_each_step_to_single_precision() {
     // 1/3 one unit below: 3 · (v / 2) is 0.49999999 in double precision,
     // 0.5 in single, so the class is 1, not 0.
     let v = f64::from(f32::from_bits(0x3EAA_AAAA));
-    assert_eq!(range_class(v, 0.0, 2.0, 4), Ok(1));
+    assert_eq!(range_class(v, 0.0, 2.0, 4), 1);
     // v − lo just below the midpoint 2²⁵ + 6 of two single-precision
     // values rounds down to 2²⁵ + 4 (rounded through double precision it
     // would tie to 2²⁵ + 8, giving 2²¹ + 1):
     // 2²² · (2²⁵ + 4) / 2²⁶ + 0.5 = 2²¹ + 0.75.
     let tiny = f32::from_bits(27 << 23);
     let v = f64::from((1u32 << 25) + 6);
-    assert_eq!(
-        range_class(v, tiny, 67_108_864.0, (1 << 22) + 1),
-        Ok(1 << 21)
-    );
+    assert_eq!(range_class(v, tiny, 67_108_864.0, (1 << 22) + 1), 1 << 21);
 }
 
 #[test]
-fn class_indices_of_wide_factors_are_unestablished() {
-    for classes in [0, (1 << 31) + 1, u32::MAX] {
-        assert!(matches!(
-            range_class(1.0, 0.0, 2.0, classes),
-            Err(Error::Unestablished(t)) if t.contains("#1824")
-        ));
-    }
+fn class_indices_of_wide_factors() {
+    // 4.2's examples: c = 0 takes the factor 2³², c − 1 at the maximum.
+    assert_eq!(range_class(50.0, 0.0, 100.0, 0), 2_147_483_648);
+    assert_eq!(range_class(100.0, 0.0, 100.0, 0), u32::MAX);
+    assert_eq!(range_class(50.0, 0.0, 100.0, (1 << 31) + 1), 1 << 30);
+    // v − lo rounds to 200: the quotient 1, the sum 2³² converts to 1.
+    assert_eq!(range_class(99.999995, -100.0, 100.0, 0), 1);
+    assert_eq!(range_class(99.999995, -100.0, 100.0, 21), 20);
+    // Above 2³¹ the factor is rounded to single precision: 2³² − 2
+    // rounds to 2³², half of it 2³¹.
+    assert_eq!(range_class(1.0, 0.0, 2.0, u32::MAX), 1 << 31);
     // At either end the factor is not used.
-    assert_eq!(range_class(2.0, 0.0, 2.0, 0), Ok(u32::MAX));
-    assert_eq!(range_class(0.0, 0.0, 2.0, 0), Ok(0));
-    assert_eq!(range_class(1.0, 0.0, 2.0, 1 << 31), Ok(1 << 30));
+    assert_eq!(range_class(2.0, 0.0, 2.0, 0), u32::MAX);
+    assert_eq!(range_class(0.0, 0.0, 2.0, 0), 0);
+    assert_eq!(range_class(1.0, 0.0, 2.0, 1 << 31), 1 << 30);
 }
 
 #[test]
 fn class_indices_follow_the_range() {
     // Section 9's steps.
-    assert_eq!(range_class(17.0, 1.0, 21.0, 21), Ok(16));
-    assert_eq!(range_class(6.0, 1.0, 21.0, 21), Ok(5));
-    assert_eq!(range_class(f64::from(69.9715f32), 1.0, 100.0, 20), Ok(13));
-    assert_eq!(range_class(25.0, 0.0, 100.0, 5), Ok(1));
-    assert_eq!(range_class(6.0, 1.0, 12.0, 12), Ok(5));
-    assert_eq!(range_class(2.0, 1.0, 12.0, 12), Ok(1));
+    assert_eq!(range_class(17.0, 1.0, 21.0, 21), 16);
+    assert_eq!(range_class(6.0, 1.0, 21.0, 21), 5);
+    assert_eq!(range_class(f64::from(69.9715f32), 1.0, 100.0, 20), 13);
+    assert_eq!(range_class(25.0, 0.0, 100.0, 5), 1);
+    assert_eq!(range_class(6.0, 1.0, 12.0, 12), 5);
+    assert_eq!(range_class(2.0, 1.0, 12.0, 12), 1);
     // At or below the minimum, at or above the maximum.
-    assert_eq!(range_class(1.0, 1.0, 12.0, 12), Ok(0));
-    assert_eq!(range_class(-5.0, 1.0, 12.0, 12), Ok(0));
-    assert_eq!(range_class(12.0, 1.0, 12.0, 12), Ok(11));
-    assert_eq!(range_class(f64::from(u32::MAX), 1.0, 12.0, 12), Ok(11));
+    assert_eq!(range_class(1.0, 1.0, 12.0, 12), 0);
+    assert_eq!(range_class(-5.0, 1.0, 12.0, 12), 0);
+    assert_eq!(range_class(12.0, 1.0, 12.0, 12), 11);
+    assert_eq!(range_class(f64::from(u32::MAX), 1.0, 12.0, 12), 11);
 }
 
 #[test]
@@ -509,8 +584,16 @@ fn the_rest_of_the_primary_functions() {
     assert_eq!(store.value(9, &mut f).unwrap(), 0.0);
     store.parameters.online.member_item = Some(RIFLE);
     assert_eq!(store.value(9, &mut f).unwrap(), 2.0);
+    assert_eq!(
+        f.asked.last(),
+        Some(&(RIFLE, TypeKind::Detector, Role::Item))
+    );
     store.parameters.online.member = Some(DOG);
     assert_eq!(store.value(9, &mut f).unwrap(), 1.0);
+    assert_eq!(
+        f.asked.last(),
+        Some(&(DOG, TypeKind::Detector, Role::Party))
+    );
     // Function 45 of a member that is not an inventory owner: 0.
     assert_eq!(store.value(45, &mut f).unwrap(), 0.0);
     // An input of an empty slot.

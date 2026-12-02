@@ -63,7 +63,9 @@ const SYSTEM: &str = concat!(
     "[wpn_ak74]\r\nef_main_weapon_type = 2\r\nef_weapon_type = 6\r\n\
     [dog]\r\nclass = AI_DOG_R\r\npanic_threshold = 0.1\r\nef_creature_type = 6\r\nef_weapon_type = 2\r\n\
     ef_detector_type = 1\r\nMaxHealthValue = 40\r\neye_range = 30\r\n\
-    [medkit]\r\nclass = II_MEDKI\r\n"
+    [medkit]\r\nclass = II_MEDKI\r\n\
+    [smart]\r\nclass = SMRTZONE\r\n\
+    [human]\r\nclass = AI_STL_S\r\nef_creature_type = 17\r\n"
 );
 
 const STALKER: u16 = 1;
@@ -163,9 +165,8 @@ eq(ef:evaluate("PersonalCreatureType", wolf, dog, rifle, rifle), 17, "23")
 eq(ef:evaluate("PersonalWeaponType", wolf, dog, rifle, rifle), 6, "24 of the item")
 eq(ef:evaluate("PersonalHealth", dog, wolf, rifle, rifle), 0.5, "21")
 eq(ef:evaluate("PersonalMorale", wolf, dog, rifle, rifle), 66, "22")
-local accuracy, e = pcall(ef.evaluate, ef, "PersonalAccuracy", wolf, dog, rifle, rifle)
-eq(accuracy, false, "25 online")
-eq(string.find(e, "(#1824)", 1, true) ~= nil, true, "25 online: " .. e)
+eq(ef:evaluate("PersonalAccuracy", wolf, dog, rifle, rifle), 25, "25")
+eq(ef:evaluate("PersonalIntelligence", wolf, dog, rifle, rifle), 25, "26")
 eq(ef:evaluate("PersonalRelation", wolf, dog, rifle, rifle), 0, "27")
 eq(ef:evaluate("CreatureEffectiveness", wolf, dog, rifle, rifle), 62, "62")
 eq(ef:evaluate("BirthSpeed", wolf, dog, rifle, rifle), 84, "84")
@@ -229,7 +230,8 @@ pub(super) fn simulation() -> Result<(), String> {
         t.s.exec(
             "=make",
             b"dog = cse_alife_monster_base(\"dog\") medkit = cse_alife_item(\"medkit\") \
-              return dog",
+              smart = cse_alife_smart_zone(\"smart\") \
+              human = cse_alife_human_stalker(\"human\") return dog",
         )
         .map_err(|e| e.message)?;
     let Some(Value::Object(dog)) = made.first() else {
@@ -252,8 +254,33 @@ eq(ef:evaluate("PersonalEyeRange", dog), 30, "30")
 eq(ef:evaluate("PersonalMaxHealth", dog), 40, "31")
 eq(ef:evaluate("PersonalCreatureType", medkit), 0, "not scheduled")
 eq(pcall(ef.evaluate, ef, "Distance", dog, obj(3)), false, "mixed forms")
+-- A human answers its detector type through the item: a creature given
+-- as the item (5.3, unestablished).
+local ok, e = pcall(ef.evaluate, ef, "DetectorType", human, dog, dog)
+eq(ok, false, "9 of a creature item")
+eq(string.find(e, "(#1837)", 1, true) ~= nil, true, "9 of a creature item: " .. e)
 "#,
     )?;
+    // A smart zone has no scheduled answers (5.3).
+    let result = t.s.exec(
+        "=smart",
+        b"ef_storage():evaluate(\"PersonalCreatureType\", smart)",
+    );
+    ensure(
+        matches!(&result, Err(e) if e.kind == ErrorKind::Fatal),
+        || format!("a smart zone's creature type: {result:?}"),
+    )?;
+    log_has(
+        &t,
+        &[
+            "[error]Description   : Invalid alife creature type request, virtual function is \
+             not properly overloaded!",
+            "[error]Arguments     : SMRTZONE",
+        ],
+    )?;
+    let mut t = state()?;
+    t.s.exec("=make", b"dog = cse_alife_monster_base(\"dog\")")
+        .map_err(|e| e.message)?;
     // A creature asked its anomaly type (5.3).
     let result = t.s.exec(
         "=anomaly",
