@@ -286,6 +286,42 @@ fn restoring_a_registry_causes_no_effect() {
 }
 
 #[test]
+fn the_registry_round_trips_through_the_saved_part() {
+    // 2, `sav` 9 part 1: per holder in increasing id, the ids and times in
+    // the order given; restoring keeps only those, with no effect.
+    let mut s = state();
+    s.give(TRADER, "plain", 100).unwrap();
+    s.give(PLAYER, "other", 200).unwrap();
+    s.give(TRADER, "second", 300).unwrap();
+    s.take_events();
+    let part = s.saved();
+    let holders: Vec<u16> = part.iter().map(|(h, _)| *h).collect();
+    let mut increasing = holders.clone();
+    increasing.sort_unstable();
+    assert_eq!(holders, increasing);
+    let trader = &part.iter().find(|(h, _)| *h == TRADER).unwrap().1;
+    assert_eq!(
+        trader,
+        &[
+            InfoPortion {
+                id: "plain".into(),
+                received: 100
+            },
+            InfoPortion {
+                id: "second".into(),
+                received: 300
+            }
+        ]
+    );
+    let mut loaded = state();
+    loaded.restore_saved(&part);
+    assert_eq!(loaded.registry(), s.registry());
+    assert_eq!(loaded.saved(), part);
+    assert!(loaded.take_events().is_empty() && loaded.sent().is_empty());
+    assert!(loaded.tasks().is_empty() && loaded.articles().is_empty());
+}
+
+#[test]
 fn a_transfer_sends_a_message_that_gives_again_when_it_returns() {
     // 3.1: the message, the lookup, receiving at once.
     let mut s = state();

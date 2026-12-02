@@ -6,7 +6,9 @@
 //! player hurt and turned in the save, then `load <name>` in the running
 //! game loads the same level at the saved time, with the saved objects and
 //! the player's saved state, without the New Game's intro, the name
-//! remembered as the last save (1.3); `load_last_save` loads it again, and
+//! remembered as the last save (1.3), the player's and a character's
+//! information portions with their times kept (sav.md 9 part 1,
+//! info-portions.md 2); `load_last_save` loads it again, and
 //! so does `load` what the `save` command wrote; a
 //! save of another spawn file and a missing one end the game with the
 //! original's texts. Skips when `VOLYA_GOG_INSTALLER` is unset.
@@ -24,6 +26,7 @@ use volya_engine::app::{App, AppState};
 use volya_engine::audio::Silent;
 use volya_engine::core::camera::Angles;
 use volya_engine::core::character::PLAYER_ID;
+use volya_engine::core::info_portions::Known;
 use volya_engine::core::input::{Event, Input, Key};
 use volya_engine::core::simulation::class_of;
 use volya_engine::core::vfs::db::DbVfs;
@@ -31,7 +34,7 @@ use volya_engine::core::vfs::{StdVfs, Vfs, VfsFile};
 use volya_engine::data::GameData;
 use volya_engine::saved_games::{LocalTime, SaveFiles, SavedFile, SavedGames};
 use volya_engine::script::loader::Trees;
-use volya_engine_formats::object::{Object, ObjectRecord, section};
+use volya_engine_formats::object::{Kind, Object, ObjectRecord, section};
 use volya_engine_formats::sav::{RawRecord, Save};
 use volya_engine_formats::ui::Resolution;
 
@@ -179,6 +182,45 @@ fn save_of(run: &mut Run) -> (Save, [f32; 3]) {
     (save, player.header.position)
 }
 
+/// Gives the player and a character each a declared portion they don't
+/// hold, at distinct game times, as entries of their lists
+/// (info-portions.md 2); the registry then held, by holder.
+fn hold_portions(run: &mut Run) -> Vec<(u16, Vec<Known>)> {
+    let screen = run.app.level().unwrap();
+    let character = {
+        let sim = screen.simulation().unwrap();
+        (sim.objects())
+            .find(|o| o.record.kind() == Kind::Stalker)
+            .expect("a character")
+            .id
+    };
+    let shared = screen.info_portions().unwrap();
+    let mut portions = shared.borrow_mut();
+    let mut registry = portions.registry().clone();
+    let declared: Vec<String> = (portions.declarations().each_portion())
+        .map(|(id, _)| id.to_string())
+        .filter(|id| !portions.holds(PLAYER_ID, id) && !portions.holds(character, id))
+        .take(3)
+        .collect();
+    assert_eq!(declared.len(), 3);
+    let entry = |k: usize, received| Known {
+        id: declared[k].clone(),
+        received,
+    };
+    let player = registry.entry(PLAYER_ID).or_default();
+    player.extend([entry(0, 123_456_789), entry(1, 5)]);
+    registry
+        .entry(character)
+        .or_default()
+        .push(entry(2, 987_654_321));
+    portions.restore(registry);
+    portions
+        .registry()
+        .iter()
+        .map(|(h, l)| (*h, l.clone()))
+        .collect()
+}
+
 /// Whether `health` is the saved one, restored for at most a few frames.
 fn saved_health(health: f32) -> bool {
     (HEALTH..HEALTH + 0.01).contains(&health)
@@ -196,7 +238,16 @@ fn a_saved_game_loads_into_its_level_time_objects_and_player() {
     let Some(mut run) = new_game() else {
         return;
     };
+    let portions = hold_portions(&mut run);
     let (save, feet) = save_of(&mut run);
+    // Chunk 9 part 1 is the holders' lists (info-portions.md 2).
+    let part: Vec<(u16, Vec<(String, u64)>)> = (save.registries.info_portions.iter())
+        .map(|(h, l)| (*h, l.iter().map(|p| (p.id.clone(), p.received)).collect()))
+        .collect();
+    let expected: Vec<(u16, Vec<(String, u64)>)> = (portions.iter())
+        .map(|(h, l)| (*h, l.iter().map(|k| (k.id.clone(), k.received)).collect()))
+        .collect();
+    assert_eq!(part, expected);
     let file = save.write().unwrap();
     let player_items: Vec<String> = (run.app.level().unwrap().character().unwrap())
         .inventory
@@ -276,6 +327,14 @@ fn a_saved_game_loads_into_its_level_time_objects_and_player() {
         screen.camera().yaw
     );
     drop(sim);
+    // Each holder's saved portions and times, in their order (sav.md 9
+    // part 1, info-portions.md 2); the scripts may have given more since.
+    let loaded = screen.info_portions().unwrap().borrow();
+    for (holder, list) in &portions {
+        let now = loaded.list(*holder);
+        assert!(now.starts_with(list), "{holder}: {now:?} against {list:?}");
+    }
+    drop(loaded);
 
     // `load_last_save` loads it again.
     run.app.exec("load_last_save");

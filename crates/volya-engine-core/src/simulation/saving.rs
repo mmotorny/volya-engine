@@ -181,8 +181,9 @@ impl Simulation {
             game_time,
             spawn_binding,
             objects,
-            // TODO(#75): chunk 9's parts from their systems (#1403, #1404,
-            // #1405, #1199, #1065); talk contacts stay empty (talk.md 7).
+            // TODO(#75): chunk 9's parts from their systems (#1404, #1405,
+            // #1199, #1065); talk contacts stay empty (talk.md 7). Part 1 is
+            // the level's (its information portions).
             registries: empty_registries(),
         })
     }

@@ -27,6 +27,7 @@ use std::sync::Arc;
 use volya_engine_formats::cp1251;
 use volya_engine_formats::dialog_files::DIALOG;
 use volya_engine_formats::ltx::Config;
+use volya_engine_formats::sav::registries::{InfoPortion, PerObject};
 use volya_engine_formats::ui::int_attr;
 use volya_engine_formats::xml::{self, Document, Element};
 
@@ -484,6 +485,42 @@ impl InfoPortions {
     /// effects of 3 happen.
     pub fn restore(&mut self, registry: BTreeMap<u16, Vec<Known>>) {
         self.known = registry;
+    }
+
+    /// The registry as a save writes it (2, `sav` 9 part 1): per holder in
+    /// increasing object id, its entries' ids and received times in the
+    /// order given.
+    pub fn saved(&self) -> PerObject<Vec<InfoPortion>> {
+        (self.known.iter())
+            .map(|(&holder, list)| {
+                let list = (list.iter())
+                    .map(|k| InfoPortion {
+                        id: k.id.clone(),
+                        received: k.received,
+                    })
+                    .collect();
+                (holder, list)
+            })
+            .collect()
+    }
+
+    /// Restores the registry a save holds (2, `sav` 9 part 1) as
+    /// [`Self::restore`] does: each entry's id and received time, in stored
+    /// order, nothing else. An object id stored twice is unestablished
+    /// (the format keeps ids increasing); its last entry is kept.
+    pub fn restore_saved(&mut self, part: &PerObject<Vec<InfoPortion>>) {
+        let registry = (part.iter())
+            .map(|(holder, list)| {
+                let list = (list.iter())
+                    .map(|p| Known {
+                        id: p.id.clone(),
+                        received: p.received,
+                    })
+                    .collect();
+                (*holder, list)
+            })
+            .collect();
+        self.restore(registry);
     }
 
     /// The player character's articles (3.4 step 1).

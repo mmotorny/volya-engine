@@ -117,6 +117,7 @@ use volya_engine_formats::ogf::{TreeInstance, VisualType};
 use volya_engine_formats::particles as particle_records;
 use volya_engine_formats::patrol_path::PatrolPaths;
 use volya_engine_formats::sav::Save;
+use volya_engine_formats::sav::registries::{InfoPortion, PerObject};
 use volya_engine_formats::shaders_xr;
 use volya_engine_formats::spawn;
 use volya_engine_formats::ui::Resolution;
@@ -1221,6 +1222,9 @@ pub struct LoadedGame {
     pub simulation: Simulation,
     pub character: CharacterState,
     pub clock: GameClock,
+    /// Chunk 9 part 1, the holders' information portions
+    /// (info-portions.md 2).
+    pub info_portions: PerObject<Vec<InfoPortion>>,
 }
 
 /// Reads `.sav` file `file` (sav.md 11.2, "Reading the save", in its
@@ -1253,9 +1257,10 @@ pub fn read_loaded_game(tree: &dyn Vfs, data: &GameData, file: &[u8]) -> io::Res
     let (spawn_path, spawn, identifier, spawn_name) = earlier(spawn, "spawn file")?;
     let binding = spawn_binding(&spawn_name, &spawn)?;
     let saved = read_save(&save, identifier, &data.system)?;
-    // TODO(#1403, #1404, #1405, #1199, #1065): chunk 9's parts to their
+    // TODO(#1404, #1405, #1199, #1065): chunk 9's other parts to their
     // systems, between the registration and the post-registration step
-    // (11.2 steps 5 to 7).
+    // (11.2 steps 5 to 7); part 1 goes to the level's information portions
+    // as it makes them, before the scripts' `on_register`.
     let graph = GameGraph::read(&mut tree.open(&data.aliases.path("$game_data$", "game.graph")?)?)?;
     let character = CharacterState::loaded(&saved.records, &data.system)?;
     let player = &saved.records[0];
@@ -1292,6 +1297,7 @@ pub fn read_loaded_game(tree: &dyn Vfs, data: &GameData, file: &[u8]) -> io::Res
         simulation,
         character,
         clock: GameClock::new(saved.game_time),
+        info_portions: saved.registries.info_portions,
     })
 }
 
@@ -2236,7 +2242,7 @@ impl NewGameLoad {
             // given (loading-screen.md covers a New Game): a load shows the
             // New Game's.
             Stage::CreatingNewGame => {
-                let (level, actor, spawn_path, binding, clock, sim, character) =
+                let (level, actor, spawn_path, binding, clock, sim, character, portions) =
                     if let Some(save) = self.save.take() {
                         let l = read_loaded_game(tree, data, &save)?;
                         let (sim, character) = (l.simulation, l.character);
@@ -2248,6 +2254,7 @@ impl NewGameLoad {
                             l.clock,
                             sim,
                             character,
+                            l.info_portions,
                         )
                     } else {
                         let new = read_new_game(tree, data)?;
@@ -2263,6 +2270,7 @@ impl NewGameLoad {
                             clock,
                             sim,
                             character,
+                            Vec::new(),
                         )
                     };
                 self.spawn_binding = Some(binding);
@@ -2274,12 +2282,13 @@ impl NewGameLoad {
                     .object(character.owner.id)
                     .and_then(|o| o.record.object.visual())
                     .map(|v| v.model.to_string());
-                // info-portions.md 2: no holder holds a portion yet.
+                // info-portions.md 2: at a New Game no holder holds a
+                // portion yet; a load restores the saved lists (sav.md 9
+                // part 1, 11.2 step 6), with none of their effects.
                 let declarations = data.info_portions(tree)?;
-                self.info_portions = Some(Rc::new(RefCell::new(InfoPortions::new(
-                    declarations,
-                    character.owner.id,
-                ))));
+                let mut held = InfoPortions::new(declarations, character.owner.id);
+                held.restore_saved(&portions);
+                self.info_portions = Some(Rc::new(RefCell::new(held)));
                 self.character = Some(character);
                 self.simulation.borrow_mut().simulation = Some(sim);
                 self.clock = Some(clock);
@@ -4353,7 +4362,8 @@ impl LevelScreen {
     /// time, with the spawn file's binding as chunk 1: the player's
     /// state, its feet, its camera and its movement collected into the
     /// records first (sav.md 8, 1.2 step 1, 7.4.2;
-    /// [`Simulation::save_running`]).
+    /// [`Simulation::save_running`]); the holders' information portions
+    /// as chunk 9 part 1 (info-portions.md 2).
     pub fn save(&mut self) -> io::Result<volya_engine_formats::sav::Save> {
         let character = (self.character.as_ref()).ok_or_else(|| invalid("no player character"))?;
         let spawn_binding =
@@ -4369,7 +4379,11 @@ impl LevelScreen {
             acceleration: self.player.acceleration(),
             velocity: state.velocity,
         };
-        sim.save_running(self.clock.game_time(), spawn_binding.clone(), &player)
+        let mut save = sim.save_running(self.clock.game_time(), spawn_binding.clone(), &player)?;
+        if let Some(portions) = &self.info_portions {
+            save.registries.info_portions = portions.borrow().saved();
+        }
+        Ok(save)
     }
 
     /// The holders' information portions (info-portions.md), shared with
