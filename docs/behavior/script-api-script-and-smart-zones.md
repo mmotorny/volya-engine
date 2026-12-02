@@ -19,11 +19,15 @@ Builds on (not repeated here):
 - Spec C, `docs/behavior/script-api-class-ids-and-the-object-factory.md` (cited as **C**): class ids and the
   client class of each (3.3), the factory (6).
 - `docs/behavior/character-paths.md` (cited as **CP**): restrictor types and the registration of restrictors
-  (1.1, 2.1).
+  (1.1, 2.1); accessible vertices and positions (3.3, 3.4), a character's border (3.6) and its disabling (5 step 1).
 - `docs/formats/sav.md` (cited as **sav**): the Shape block and the restrictor type (7.4.1, 7.4.2).
 - `docs/behavior/object-visibility.md` (cited as **OV**): the engine's spatial index of objects (2).
 - `docs/behavior/environment-hits.md` (cited as **EH**): which objects an anomalous zone holds (4.1).
 - `docs/behavior/console-log.md` (cited as **CL**): the unhandled-exception occasion (3.3).
+- `docs/behavior/creature-memory.md` (cited as **CM**): the monsters' enemy memory and its taking over of another
+  monster's enemy (8.1), the monster's enemy (8.5).
+- `docs/behavior/level-graph.md` (cited as **LG**): a vertex's cell, packed column and row and validity
+  (conventions), the accessibility bits (2.2), a creature's current vertex (2.3), the walk to a point (3.2).
 
 Conventions:
 
@@ -41,9 +45,9 @@ Conventions:
 - Each fact is **measured** (from the game files), **static** (from static analysis of the binaries, not
   observed at run time), **believed** (inferred; the reason is given) or **unestablished**. No binary was run.
 - Checks: `checks/script-zones/run_all.py` in the dirty workspace (`python3 -I run_all.py`; it runs `data.py`
-  for the measured facts, `rev.py` for SZ-12 to SZ-17 and `rev2.py` for SZ-18 to SZ-25, and reads the cached
-  output of read-only headless static analysis beside it). Each claim carries the tag of the check lines that
-  reproduce it, [SZ-*n*]; the run prints `ALL PASS 139`.
+  for the measured facts, `rev.py` for SZ-12 to SZ-17, `rev2.py` for SZ-18 to SZ-25 and `rev3.py` for SZ-26 to
+  SZ-31, and reads the cached output of read-only headless static analysis beside it). Each claim carries the tag
+  of the check lines that reproduce it, [SZ-*n*]; the run prints `ALL PASS 171`.
 - An **access violation** is a read or write of memory the process cannot access. The lowest 64 KB of a Windows
   process's address space are never accessible (documented, Microsoft), so a read through an absent object (a
   null reference) at a small offset is one.
@@ -294,24 +298,98 @@ here. Kinds not named in this section are not enabled by any place found (**beli
 
 **Psy-dog phantoms.** A phantom's spawning keeps an object id from its spawn data's monster part, notes the
 engine time, and leaves the phantom invisible and disabled [SZ-21]. A **psy dog** is an object of the client class
-of `AI_DOG_P` and `SM_DOG_P` (script name `CPsyDog`) [SZ-21]. Until the phantom appears, each run of its decision
-step (the monster kind's step, run from its scheduled update; when that step runs is **unestablished** here) does
-[SZ-21]:
+of `AI_DOG_P` and `SM_DOG_P` (script name `CPsyDog`) [SZ-21].
 
-1. Nothing, once the id has been dropped (step 2).
-2. While it has no parent: looks the id up among the level's objects, and takes the object found as its parent when
+*When the decision step runs.* The phantom's decision step is run only by its scheduled update (the monsters'
+one), after the general creature update that begins it, when all of these hold [SZ-26]. **Disputed in review:** the
+step is not run after the general creature update but inside it, partway through it (the conditions below are
+tested there, and the rest of that update follows the step).
+
+- the time the update is given (milliseconds, taken as unsigned, × 0.001, rounded to single precision) is at most
+  3 s;
+- the phantom is local: bit 0x01 of its spawn data's flags (sav 7.2) was set at its spawning;
+- it is not under script control (the state the script method `get_script` reports); under script control the
+  script's action step runs instead;
+- the engine's frame number (a counter raised by one each frame) is greater than the frame number noted at its
+  spawning, so the step never runs in the frame of the spawning. (A global value added to the noted number is
+  never written, so 0.) That nothing else writes the noted number is **believed** (no other writer of it was found).
+
+How often the phantom gets scheduled updates is the scheduler's (L 5.2, **unestablished**). No other path to the
+step was found (**believed**: the other scheduled updates that call a step in the same way are the trader's and the
+stalker's) [SZ-26, SZ-31].
+
+*The step.* Until the phantom appears, each run of its decision step does, in this order [SZ-21, SZ-27]:
+
+1. Nothing at all, once the id has been dropped (step 3). **Disputed in review:** the condition is that the kept
+   id is 65535 (none); step 3 does not set it (see there), so this holds for an id that is 65535 from the spawn
+   data, or that something not described here sets so.
+2. The monster kind's step, only while the phantom's health is above 0 and it is not being destroyed. Among other
+   things it updates the phantom's memories and chooses its enemy (CM 8.5) [SZ-27]; the rest of it is monster
+   behaviour (`characters-scope` CH-22), not described here.
+3. While it has no parent: looks the id up among the level's objects, and takes the object found as its parent when
    it is a psy dog. If it still has none: when less than 10,000 ms of engine time have passed since its spawning,
-   it sends a destroy event for itself and drops the id; otherwise nothing.
-3. With a parent: it **appears** when all of these hold, in this order of testing:
-   - a value of its motion is at least 2/3 of a stored value of its own (which two values is **unestablished**);
-   - it holds an object at a field of its own (**believed**: the object it is set against; **unestablished**);
-   - the direction from it to that object's position lies within π/6 of its heading (horizontal angles, compared
-     after wrapping; the angle computation's details are **unestablished**);
-   - the point 10 m ahead of its position along its forward axis lies on a level-graph vertex found from that
-     point, which is a valid vertex and passes an accessibility test (which test is **unestablished**).
+   it sends a destroy event for itself and drops the id; otherwise nothing. **Disputed in review:** on this path
+   the id is not dropped (the routine drops it only when the phantom has a parent, which here it has not), so each
+   run in the first 10,000 ms without a parent sends another destroy event, until the phantom is destroyed.
+   **Disputed in review:** an object found that is not a psy dog does not simply leave the phantom without a
+   parent: the phantom is then registered with its parent through the absent psy dog, a read through a null
+   reference at a small offset, an access violation (static), raised in the scheduled update (the scheduler's
+   handling of 5.2 then applies, believed).
+4. With a parent, and not yet appeared: first, when the parent has an enemy (CM 8.5), that object with the parent's
+   remembered position, level vertex and time is entered into the phantom's own enemy memory (CM 8.1) as CM 8.1's
+   taking over of another monster's enemy enters it: a new record, or into the existing record only when the given
+   time is later than the record's [SZ-27]. (So it can change the phantom's enemy only from its next step on.)
+   Then it **appears** when all of these hold, in this order of testing:
+   - **motion**: its current speed (below) is at least 2/3 of its run speed (below): the test fails only when 2/3
+     of the run speed, in single precision, is greater than the current speed [SZ-28];
+   - **enemy**: it has an enemy, the one chosen in step 2 of this run (CM 8.5) [SZ-29]; **Disputed in review:**
+     the one chosen in step 2 of this run only when step 2 ran; otherwise (health not above 0, or being
+     destroyed) the enemy as it was last set;
+   - **angle**: the direction from it to its enemy's position lies within π/6 of its forward axis, as computed
+     below [SZ-30];
+   - **point**: the point 10 m ahead of its position along its forward axis lies on a level vertex that is valid
+     and accessible to it, as found below [SZ-31].
 
-   Appearing marks it as appeared (so steps 2 and 3 are not done again) and makes it visible and **enabled**, with
+   Appearing marks it as appeared (so steps 3 and 4 are not done again) and makes it visible and **enabled**, with
    its appearance effects (not described here).
+
+*The run speed* is the first number of the line `Velocity_RunFwdNormal` of the configuration section the phantom
+is loaded from (its first comma-separated item, read as a number), and 0 when the line is absent [SZ-28]. It is
+read at the phantom's loading, into a table of speeds that keeps the first entry for each line [SZ-28]. Measured:
+`psy_dog_phantom` (class id `SM_DOG_F`) is the only phantom section; its line is `6.6, 2.0, 2.0, 0.05, 1.0`, so
+the motion test needs a current speed of at least 4.4 m/s [SZ-28].
+
+*The current speed* is the phantom's movement's [SZ-28]:
+
+- when its physical character exists and its body is enabled, or a velocity is waiting to be added to its physical
+  movement at the movement's next step: *v*x·*d*x + *v*z·*d*z (single precision), with **v** the physical
+  movement's velocity (as its character last gave it) and **d** its path direction (the direction toward its
+  path's next point that the movement keeps); 0 when this is not above 0.001, and 15 when it is above 15;
+- otherwise its movement control's **kept speed**: 0 when the control is reinitialised, and at each update of the
+  control moved toward the control's target speed by the control's acceleration times the elapsed time, never past
+  the target and never below 0. Which target and acceleration the phantom's behaviour sets is CH-22's.
+
+*The angle* [SZ-30]. The **heading** of a horizontal vector (*x*, *z*) is: 0 when |*x*| < 10⁻⁷ and |*z*| < 10⁻⁷;
+otherwise, when |*z*| < 10⁻⁷, −π/2 if *x* > 0 and π/2 if not; otherwise −atan(*x*/*z*) when *z* ≥ 0 and
+π − atan(*x*/*z*) when *z* < 0, with *x*/*z* in single precision and the arctangent on the x87 unit, rounded to
+single precision (the unit's precision setting is not established here). Let *h*₁ be the heading of the enemy's
+position minus the phantom's (x and z, each difference rounded to single precision) and *h*₂ the heading of the
+phantom's forward axis (its x and z). Each of the two outside [−π, π] is brought into range: *t* = *h* · 0.15915494
+(the single-precision 1/(2π)); *t* minus its integer part (truncated toward zero), plus 1 when negative; times 2π;
+minus 2π when above π (all single precision). By the heading's formula only headings above π occur, so this
+subtracts 2π up to rounding. Then *d* = *h*₁ − *h*₂, minus 2π when above π or plus 2π when below −π; the test
+passes when |*d*| ≤ π/6. The constants are single precision: π = 3.1415927, 2π = 6.2831855, π/6 = 0.5235988.
+Worked headings: (0, 1) gives 0, (1, 0) gives −π/2, (−1, −1) gives 3π/4, and (1, −1) gives 5π/4, brought to −3π/4.
+
+*The point and its vertex* [SZ-31]. **p** is the phantom's position plus 10 times its forward axis (all three
+coordinates, single precision). Its vertex is the phantom's current level vertex (LG 2.3) when **p** lies in that
+vertex's cell (the same packed column and row, LG conventions); otherwise the result of the walk to a point
+(LG 3.2) from the current vertex, with **a** the phantom's position and **b** = **p**; the walk's "none" is not a
+valid vertex. While the vertex is looked up, when the phantom's position is accessible to it (CP 3.4), its border
+(CP 3.6) is disabled in the level graph, as for its level path (CP 5 step 1, LG 2.2), and enabled again after it; so
+a walk that reaches a border vertex gives none (LG 3.2 tests accessibility). The vertex then passes when it is valid (below
+*N*) and accessible to the phantom as CP 3.3 gives (the test behind the script method `accessible(v)`); an object
+that has no restrictions in the level's restriction manager counts every vertex accessible.
 
 #### 5.2.2 The order of the candidates (static)
 
@@ -468,7 +546,12 @@ weapon, the default's model read [SZ-14]; the refusal list [SZ-15]; the table of
 handlers on the spawning paths, the entry routine's and the scheduler's handlers [SZ-18]; the further anomaly
 kind [SZ-19]; the flat box [SZ-20]; the psy-dog phantom [SZ-21]; the item flag, usefulness and the class ids of
 eatable items and ammunition [SZ-22]; the collection's query [SZ-23]; the handlers on the unregistration's path
-[SZ-24]; when a place in the index is updated [SZ-25].
+[SZ-24]; when a place in the index is updated [SZ-25]; when the phantom's decision step runs, the frame noted at
+spawning, the local bit and script control [SZ-26]; the order of the phantom's step, the monster kind's step and
+the hand-over of the parent's enemy [SZ-27]; the run speed, its line and the measured section, the current speed
+[SZ-28]; the enemy as the object tested [SZ-29]; the heading, the bringing into range (the integer part emulated on
+20,013 values) and the angle test [SZ-30]; the point ahead, the vertex lookup, the border around it and the
+accessibility test [SZ-31].
 
 ## 11. Unestablished
 
@@ -481,10 +564,11 @@ eatable items and ammunition [SZ-22]; the collection's query [SZ-23]; the handle
 - The bounding sphere of a shape with no entries (5.1).
 - That nothing enables a plain, smart or script zone after its spawning, so that none is a contact candidate
   (5.2, believed).
-- Of a psy-dog phantom's appearing (5.2.1): when its decision step runs, the two values of its motion test, the
-  object it is set against (believed), the angle computation's details and the accessibility test; when the
-  breaking, exploding, thrown and weapon-test disablings of 5.2.1 happen; that kinds not named in 5.2.1 are never
-  enabled (believed).
+- Of a psy-dog phantom's appearing (5.2.1): how often it is scheduled; that nothing but its spawning writes the
+  frame noted there, and that its step has no other path (both believed); the x87 unit's precision setting for the
+  heading's arctangent; the target speed and acceleration its behaviour gives its movement control (CH-22). When
+  the breaking, exploding, thrown and weapon-test disablings of 5.2.1 happen; that kinds not named in 5.2.1 are
+  never enabled (believed).
 - Whether a shipped object of a default-answering kind has no model (5.2).
 - That nothing adds to a script zone's refusal list (5.3, believed).
 - Which faces of a flat box, other than one with all three axes zero, get a zero direction (5.4).
@@ -492,8 +576,8 @@ eatable items and ammunition [SZ-22]; the collection's query [SZ-23]; the handle
 
 ## Provenance
 
-- Date: 2026-12-02; revised 2026-12-02 (sections 2.3, 5.2, 5.2.1, 5.2.2, 5.3 step 1, 5.4) and again (sections 2.3,
-  5.2, 5.2.1, 5.4).
+- Date: 2026-12-02; revised 2026-12-02 (sections 2.3, 5.2, 5.2.1, 5.2.2, 5.3 step 1, 5.4), again (sections 2.3,
+  5.2, 5.2.1, 5.4) and again (5.2.1, the psy-dog phantom's appearing).
 - Edition: S.T.A.L.K.E.R.: Shadow of Chernobyl, Russian edition (GOG build); `xrGame.dll` and `XR_3DA.exe` as
   identified above; the archive file tree of `gamedata.db0` … `gamedata.dbd` extracted with the project's archive
   tool; `config\system.ltx` with its includes and section inheritance (ltx-config.md); `spawns\all.spawn` read as
@@ -511,7 +595,17 @@ eatable items and ammunition [SZ-22]; the collection's query [SZ-23]; the handle
   and to the unregistration, the entry routine's and the scheduler's structured handlers, the object's place
   update and its callers, the box test's face comparison (re-evaluated numerically), the psy-dog phantom's
   spawning and step, the physical items' independence and reinitialisation and the restriction kinds' answers to
-  the collection's query; run-time type information read by a throwaway parser; the
+  the collection's query; for the third revision also `xrGame.dll`'s monster scheduled update, the phantom's step
+  and the monster kind's step, the enemy hand-over, the speed table and its loading, the movement's speed, the
+  angle routine (its integer part emulated), the vertex lookup, the border bracket and the accessibility test,
+  and `XR_3DA.exe`'s frame counter; run-time type information read by a throwaway parser; the
   spawn records and configuration read by throwaway readers; the shipped scripts' text. No binary was executed.
 - No leaked source code, derived engines, third-party engine documentation or recollection was used.
 
+
+## Gaps found in review
+
+- Taking a psy dog as its parent (5.2.1 step 3) also adds the phantom to a list the psy dog keeps; that list and its
+  use are not described.
+- What appearing does besides marking the phantom as appeared, making it visible and enabling it (among other
+  things it hands the point 10 m ahead, raised by 1 m, to one of its controls) is not described.
