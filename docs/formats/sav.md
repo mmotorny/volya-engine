@@ -308,7 +308,7 @@ Read and written in this order:
 | script version | `u16` | written as the value of `current_server_entity_version` in section `[script]` of `config\system.ltx`: **7** in this edition (the winning copy, dbc; db0 has 5, dbb 6), so every record this game writes carries 7 (static); all.spawn records carry 6. Scripted object kinds use the record's value to decide which of their fields to read (section 7.5) |
 | client-data length `k` | `u16` | (a `u8` for versions below 94) |
 | client data | `k` bytes | state of the object's interactive (online) counterpart, section 8; empty in all.spawn |
-| spawn id | `u16` | object index of the all.spawn record the object was created from (section 10) |
+| spawn id | `u16` | object index of the all.spawn record the object was created from (section 10); for objects created otherwise, section 10.3 |
 | data size `s` | `u16` | `s` counts itself, i.e. `s` = 2 + length of the object state |
 | object state | `s − 2` bytes | layout by object kind, section 7.4 |
 
@@ -367,21 +367,79 @@ centre, `float` radius; type 1 = box: four `float3` rows (the box's 4×3 transfo
 the centre). Other types do not occur.
 
 **Skeleton** (physically simulated skeletons): `stringZ` startup animation, `u8` skeleton flags,
-`u16` source id; if skeleton flags bit 0x04 is set, saved **bone state** follows:
+`u16` source id; if skeleton flags bit 0x04 is set, saved **bone state** follows [M1]. Bracketed
+labels M… in this block, in the Item update below and in section 8 are the assertions of
+`checks/sav-movable-bodies/checks.py` in the dirty workspace (`python3 -I checks.py`); all are static.
 
 | Field | Type |
 |---|---|
-| bones mask | `u64` |
-| root bone | `u16` |
+| bones mask | `u64` (visible bones of the model; all ones if the object has no skeleton model) |
+| root bone | `u16` (0 if the object has no skeleton model) |
 | bounding box min | `float3` |
 | bounding box max | `float3` |
-| bone count | `u16` |
-| per bone: position | 3 × `q8`, axis by axis in the box min … max |
-| per bone: rotation | 4 × `q8(…, −1, 1)` quaternion components (which is the scalar part is **unestablished**) |
-| per bone: enabled | `u8` |
+| bone count `n` | `u16` (the number of physics elements of the object's physics shell; 0 without a shell) |
+| per element: position | 3 × `q8`, axis by axis in the box min … max |
+| per element: rotation | 4 × `q8(…, −1, 1)`: the element's orientation quaternion, below |
+| per element: enabled | `u8`: 1 if the element's body was enabled (simulated, not at rest) in the physics world, else 0 |
 
-Skeleton flags bit 0x08 decides whether physics objects, skeleton objects, vehicles and helicopters
-are saved (section 7.1). Bits 0x04 and 0x08 are clear in all.spawn.
+The writer takes the box as the per-axis minimum and maximum of the element positions, widened by
+0.002 on every side (with `n` = 0 the box min is `float` maximum − 0.002 and the box max `float`
+minimum + 0.002 on every axis) [M9]. The four rotation bytes encode, in this order, `x`, `y`, `z`
+and `−w` of the element body's orientation quaternion `(w, x, y, z)` as the physics library (ODE)
+reports it (ODE's documented order: scalar first): the vector part first, then the negated scalar
+part [M10, M11, M12]. (Read as a quaternion with the scalar last, the four values describe the
+inverse rotation; both are the same stored values.)
+
+For vehicles (`C_NIVA`, `SCRPTCAR`) the bone state continues with vehicle fields [M4, M5, M5c]:
+
+| Field | Type |
+|---|---|
+| position | `float3` (believed: the vehicle's position) |
+| angles | `float3` (angles derived from the vehicle's transform; believed: its orientation) |
+| door count `d` | `u16` |
+| per door: state | `u8` (3: the door is torn off; other values **unestablished**) |
+| per door: health | `float` (the door's health) |
+| wheel count `e` | `u16` |
+| per wheel: health | `float` (the wheel's health) |
+| health | `float` (the same value as the vehicle state's `float` health, section 7.4.2) |
+
+All other kinds with a Skeleton block (physics object, hanging lamp, helicopter, skeleton object,
+player, stalker, monster) have the bone state above alone [M4]. The vehicle's state ends with its
+health after the Skeleton block whether or not bit 0x04 is set [M5b].
+
+Skeleton flags (static):
+
+- **0x04, bone state present.** Set on the simulation's object whenever the game collects the state
+  of the online objects (section 8: before a save made by the save command or an automatic save, at
+  the level-change save, and on a request message of the simulation whose senders were not traced):
+  the online object writes its skeleton flags and its bone state after its client data, and the
+  simulation's object reads them, sets bit 0x04 and sets the source id to 0xFFFF [M3, M3b, M6, M7,
+  M8]. Every kind with a Skeleton block takes part; physics objects, skeleton objects and vehicles
+  are always collected, a hanging lamp only when it has a script binder object or a physics shell
+  [M8b]. When the object next comes online it applies the stored element states (the bone count
+  must not exceed the number of physics elements of its shell; otherwise an assertion stops the
+  game) and clears bit 0x04 again [M13]. So a record has bit 0x04 set if its object was online at a
+  collection and has not come online since; an object that was offline at every collection keeps
+  bit 0x04 as read from all.spawn (clear).
+- **0x08, removal pending.** Set by the online object when it has scheduled its own removal, and
+  carried into the record by the next collection [M9, M14]: after the object breaks apart (a part
+  breaks off), if the configuration of its model has a section `[autoremove]` (the object itself)
+  or `[autoremove_parts]` (the part broken off), with removal after `time` seconds of that section;
+  or, after a part has broken off, when no visible bone is left under the object's root bone (removal
+  after `remove_time` seconds, the key of the object kinds' configuration section; the value of the
+  last such section loaded applies) [M14, M15b]. When the time has elapsed the object is destroyed
+  (static; the further condition on that path was not traced). A record with bit 0x08 is not saved
+  for the kinds of section 7.1.
+- **0x02, broken-off part.** Set on the record of a part created when an object breaks apart: a new
+  skeleton object (section `ph_skeleton_object`) whose source id is the id of the object it broke
+  off from [M15]. When the part comes online it is attached to that object's physics and bit 0x02
+  is cleared (and its source id set to 0xFFFF) [M13].
+- **0x01, physics enabled.** At each collection, if the object's physics shell is active in the
+  physics world, set if the shell's physics object was being simulated (not at rest) and cleared
+  otherwise; without an active shell it is left as it was [M9, M16, M17]. Its use when the object
+  comes online is **unestablished**.
+
+Bits 0x04 and 0x08 are clear in all.spawn.
 
 **Creature** = Object, Visual, then:
 
@@ -416,13 +474,23 @@ separated restrictor names), `u16` smart-terrain id (0xFFFF none), `u8` smart-te
 
 | Field | Type | Condition |
 |---|---|---|
-| `f` | `u8` | bits 0–4: number of physics elements; 0x20: a further state flag of the item (believed: physics active); 0x40: the first velocity is zero and omitted; 0x80: the second velocity is zero and omitted |
+| `f` | `u8` | bits 0–4: number of physics elements; 0x20: the first element's body was enabled (simulated, not at rest) in the physics world; 0x40: the first velocity is zero and omitted; 0x80: the second velocity is zero and omitted |
 | position | `float3` | if `f` ≠ 0 |
-| rotation | 4 × `q8(…, 0, 1)` quaternion components | if `f` ≠ 0 |
+| rotation | 4 × `q8(…, 0, 1)`: `x`, `y`, `z`, `−w` of the first element's orientation quaternion as in the bone state (Skeleton above), normalised, each value then clamped to 0 … 1 (`(0, 0, 1, 0)` if its length is below a small threshold) | if `f` ≠ 0 |
 | first velocity (believed: angular) | 3 × `q8(…, 0, 20π)` | if `f` ≠ 0 and bit 0x40 clear |
 | second velocity (believed: linear) | 3 × `q8(…, −32, 32)` | if `f` ≠ 0 and bit 0x80 clear |
 
-(`20π` = 62.831856.) If `f` = 0 the block is the single byte 0.
+(`20π` = 62.831856.) If `f` = 0 the block is the single byte 0. The velocities are clamped to
+their ranges before quantising [M22].
+
+Where `f` comes from (static): the simulation's object keeps what it last read from the online item
+and writes it back (with `f` = 0 as the single byte 0, and bit 0x20 unchanged) [M23]. The online item
+writes the full block only when it has no parent and the game is not a single-player game (the game
+types other than single-player and the unset type); in a single-player game, and for an item with a
+parent, it writes the single byte 0 [M22]. So in a save of this game an item record keeps the block
+as read from all.spawn (e.g. 44 records there have `f` ≠ 0, section 15) until the simulation reads an
+update of the online item, after which it holds the single byte 0 (that the online items' updates
+reach the simulation in a single-player game is **believed**, not traced).
 
 **Creature update**:
 
@@ -504,24 +572,109 @@ size, `float` ambient radius, `float` ambient power, `stringZ` ambient texture, 
 texture, `stringZ` light bone, `float` spot cone angle, `stringZ` glow texture, `float` glow radius,
 `stringZ` ambient light bone.
 
-Player update block, after the Creature update:
+Player update block, after the Creature update. All statements about it are static. Bracketed labels are
+the assertions of the checks in `pupd/checks/` of the dirty workspace: [E] `c1_direction_encoding.py`,
+[S] `c3_allspawn_values.py`, every other label `c2_player_block.py` (each run as `python3 -I <check>`).
 
 | Field | Type | Condition |
 |---|---|---|
 | movement state | `u16` | |
-| acceleration | `u16` compressed direction + `float` magnitude | |
-| velocity | `u16` compressed direction + `float` magnitude | |
+| acceleration | `u16` compressed direction + `float` length | |
+| velocity | `u16` compressed direction + `float` length | |
 | radiation | `float` | |
 | active weapon | `u8` | |
 | physics element count `m` | `u16` | |
 | physics state | `u8` enabled, then 5 × `float3`, 4 × `float` | if `m` = 1 |
 | interpolation data | `u8` `e`, then `m · e + 24` bytes | if `m` > 1 |
 
-A vector is written as its direction (compressed into a `u16`) and its length; a vector of length
-≤ 1e−7 is written as the direction (0, 0, 1) with length 0. The `u16` direction encoding is
-**unestablished**; a reader may skip each such field as 6 bytes.
-The physics-state floats and the interpolation data are **unestablished** in meaning. all.spawn has
-`m` = 0.
+The record carries the values the player's online object last handed to the simulation in its update
+(the object's network export); when that happens relative to the save was not examined. The fields are:
+
+- **Movement state:** the player's movement *state* flags of `docs/behavior/player-movement.md` section 3
+  (what the character actually does, not the request) [export movement state]:
+
+  | Bit | Flag |
+  |---|---|
+  | 0x0001 | forward |
+  | 0x0002 | back |
+  | 0x0004 | left (strafe) |
+  | 0x0008 | right (strafe) |
+  | 0x0010 | crouch (either height) |
+  | 0x0020 | accel (the walk/run toggle of `player-movement` 4.1) |
+  | 0x0040 | turning: set while no direction flag is set and the view's yaw differs from the body's yaw by more than π/4; cleared when the body's yaw is within 0.001 of the yaw it turns to, or when a direction flag is set |
+  | 0x0080 | jump |
+  | 0x0100 | falling |
+  | 0x0200 | landing |
+  | 0x0400 | hard landing |
+  | 0x0800 | climbing |
+  | 0x1000 | sprint |
+  | 0x2000 | lean left |
+  | 0x4000 | lean right |
+
+  Bits 0x0001–0x0020, 0x0080, 0x1000, 0x2000 and 0x4000 are the request flags the actions `forward`,
+  `back`, `lstrafe`, `rstrafe`, `crouch`, `accel`, `jump`, `sprint_toggle`, `llookout`, `rlookout` set
+  [hold …, press …], carried into the state as `player-movement` 3–4
+  describe [crouch 0x10 in state, jump 0x80 in state]. Falling replaces jump when the falling countdown ends
+  [falling 0x100 replaces jump]; landing and hard landing are the two landing flags of `player-movement`
+  6.7 (landing 0.1 s, hard landing 0.3 s), and falling and jump are cleared at that contact [landing 0x200 /
+  hard landing 0x400, fall and jump cleared; landing speed > 4, countdowns 0.3/0.1]; climbing is the
+  climbing flag of `player-movement` section 3, taken from the character's movement mode [climbing 0x800
+  from controller mode 1];
+  turning as in the table [turning 0x40 rules]. The game keeps the flags in 32 bits and writes the low 16;
+  no flag above 0x4000 was found (**believed**: none exists).
+- **Acceleration:** the desired acceleration `a` of `docs/behavior/player-movement.md` section 5, as left by
+  the last movement update (world axes) [export acceleration field; movement update output].
+- **Velocity:** the player's velocity in m/s (world axes) as taken from the character's physics body after
+  the last physics step; its length is the character's speed [export velocity from
+  controller; controller velocity = character velocity after the step].
+- **Radiation:** the player's radiation level (the condition value) × 100 [radiation x100].
+- **Active weapon:** the index of the player's active inventory slot as a byte; 0xFF when no slot is
+  active [export active slot].
+- **`m`:** the number of physics elements of the player (1 while its character body exists), except that it
+  is written as **0 in a single-player game** (game type 1, "single") and
+  whenever the player's health is ≤ 0 [count zero in game type 1; game type single = 1; persistent single
+  = 1; count zero when dead]. Saves are written in a single-player game (**believed**: the offline
+  simulation that writes them runs only there), so a save written by this game has `m` = 0 and neither the
+  physics state nor the interpolation data; a new player record (not yet exported) has `m` = 0, both vectors
+  zero and radiation 0 [new record: m = 0, vectors and radiation 0]. A reader must still accept the two
+  conditional forms; a writer writes `m` = 0.
+- **Physics state** (`m` = 1), in this order: `u8` enabled (0/1), angular velocity, linear velocity, force,
+  torque, position (`float3` each), rotation quaternion (4 `float`) [m==1 field order; m==1 state struct
+  order]. For the player's character body the angular velocity and torque are 0 and the rotation is written
+  (0, 0, 0, 1); the linear velocity, force and position are the body's [state: …; character velocity / force
+  / position]. That the quaternion's scalar part is the last component is **believed** (from that identity
+  value).
+- **Interpolation data** (`m` > 1): `e` = 10 (bytes per element), then a box `float3` min, `float3` max (the
+  24 bytes), then per element 10 bytes: its position as 3 × `q8` axis by axis in the box min … max, its
+  rotation as 4 × `q8(…, −1, 1)` quaternion components, and its position 0.1 s ahead (position + 0.1 ×
+  linear velocity) as 3 × `q8` in the box; the box is the smallest one holding both positions of every
+  element [m>1 data; m>1 raw copy e*m+24]. The simulation keeps these bytes as they are.
+
+**Compressed direction.** A vector `v` is written as a `u16` direction and a `float` length, computed in
+single precision: `L = √(x² + y² + z²)` (the squares summed in the order x, y, z); if `L` ≤ 1e−7 the
+direction written is (0, 0, 1) and the length 0, otherwise the direction is `v` with each component
+multiplied by `1 / L`, and the length is `L` [vector writer]. A reader multiplies the decoded direction by the
+length. The direction `d` = (dx, dy, dz) is encoded as [E]:
+
+1. Bits 15, 14, 13 are the sign bits of dx, dy, dz (set for a negative component, including −0).
+2. With `a = |dx|`, `b = |dy|`, `c = |dz|`: `k = 126 / ((c + b) + a)`, `X = ⌊a · k⌋`, `Y = ⌊b · k⌋`
+   (single precision throughout, products rounded to single before the floor).
+3. If `X` ≥ 64: `X ← 127 − X`, `Y ← 127 − Y`.
+4. The value is the sign bits + `X · 128 + Y` (`X` in bits 7–12, `Y` in bits 0–6).
+
+Decoding: `X` = bits 7–12, `Y` = bits 0–6; if `X + Y` > 126 then `X ← 127 − X`, `Y ← 127 − Y`; `Z = 126 − X −
+Y`; the direction is (X, Y, Z) · `1/√(X² + Y² + Z²)` (single precision), each component made negative when
+its sign bit is set [E]. Decoded directions have length 1 and lie within 0.034 rad of the encoded one (over
+300,000 random unit vectors) [E]. The value 0x0000 is the direction (0, 0, 1) [E].
+
+**On load** the player's online object does not take any field of this block from its record: when it is
+created it sets its movement state, its movement request and its acceleration to 0 [spawn zeroes
+state/request/accel; spawn reads no player-block field of the record]. A writer that does not have the
+player's movement state may therefore write 0 with no effect on loading (static).
+
+all.spawn's player record holds movement state 0x0D20, both directions 0x0000 with length 0, radiation 0,
+active-weapon byte 110 and `m` = 0 [S]; 0x0D20 combines accel, falling, hard landing and climbing, which the rules above do not produce together on
+a standing player; the values are believed to be left by the level-making tools.
 
 #### 7.4.3 Class ids that cannot occur in a save
 
@@ -623,8 +776,11 @@ the block they have. The `k` bytes of the block (section 7.2) are, with no furth
 | engine part | by kind, below |
 | script part | written by the object's script binder (`save(packet)` of the binder class in `scripts\bind_*.script`), if the object has one; read back by its `load` |
 
-Engine parts. The **physics flag** is a `u8`: 2 if the object has no physics shell (or its shell is
-not active), otherwise 0 or 1 according to the shell's state (which state is **unestablished**).
+Engine parts. The **physics flag** is a `u8`: 2 if the object has no physics shell or its shell is
+not active in the physics world; otherwise 0 if the shell's physics object is being simulated (it is
+in the physics world's list of active objects) and 1 if it is not (at rest, or frozen) [M16, M17].
+When the object comes online with a non-empty block, 0 enables the shell (wakes every element's body)
+and 1 disables it (puts it to rest); 2 changes nothing [M18].
 Rows marked (believed) were read statically in an earlier pass and not re-checked in this revision.
 
 | Kind | Engine part |
@@ -644,8 +800,22 @@ Rows marked (believed) were read statically in an earlier pass and not re-checke
 | PDA | physics flag, item block, `stringZ` (believed) |
 | helicopter | **unestablished** |
 
-Item block: `u8` item place, `float` condition, then `u8` physics-element flag (0: no physics state
-follows; otherwise followed by the item's physics state, **unestablished**) (believed).
+Item block: `u8` item place, `float` condition (believed), then [M19, M20, M21]:
+
+- if the item has a parent (it is in an inventory or a box): the byte 0;
+- otherwise: `u8` element count (the number of physics elements of its physics shell; 0 without a
+  shell), then the item's **physics state**, which has exactly the layout of the bone state of the
+  Skeleton block (section 7.4.1: bones mask, root bone, box, `u16` element count, per element
+  position, rotation, enabled), the writer always writing the mask and root bone (all ones and 0
+  without a skeleton model).
+
+The reader reads the physics state only if the count byte is non-zero, and the mask and root bone
+only if the item has a skeleton model; it then puts the shell to rest, creating it first if needed
+[M21]. A writer must therefore write the count byte 0 with no physics state, or a non-zero count
+followed by the physics state (with mask and root bone only for an item with a skeleton model). The
+game itself writes the physics state also after a count byte of 0 (an item without a parent and
+without a shell), which its reader does not read; the bytes then misalign the rest of the block on
+load (static).
 
 Condition block: `bool8` alive; if alive: 4 × `float` (believed: power, health-related values,
 radiation), `u8` wound count `w`, then `w` wound records (**unestablished**). Player condition
@@ -741,7 +911,7 @@ both are present.
   packet's **spawn id** field (all.spawn: spawn id = object index in all 8,641 records). Its state
   layout is the all.spawn record's layout, with the id, parent id and flags changed as above.
 - Objects created at run time (inventory items handed out from character supplies, scripted spawns)
-  appear only in saves; their spawn id is **unestablished**.
+  appear only in saves; their spawn id, script version and state at creation are in section 10.3.
 - The save does not repeat all.spawn's other parts (header, chunks 2 and 3: artefact spawn data and
   patrol paths), which are re-read from the spawn file on load.
 
@@ -818,6 +988,55 @@ Its object state begins with the Object block of section 7.4.1 [S6]:
 
 Vertex 4 is resolved against `game.graph` as in the level-loading specification, sections 2.2 and 5.11 (the
 level to load, `levels\l01_escape\`).
+
+### 10.3 Objects created at run time
+
+Objects that are not made from a record of the spawn file: the supplies of a New Game
+(`docs/behavior/player-state.md` 3.1, `docs/behavior/new-game-supplies.md`), the objects scripts create
+(`docs/behavior/script-api-simulation-registry-and-game-graph.md` 7.1, 7.2), the artefacts anomalies create
+(`docs/behavior/script-api-simulation-objects.md` 3.9, 5.4) and the objects the online game creates (an addon taken
+off a weapon, rounds unloaded from a weapon, …). All statements here are static. Bracketed labels are the
+assertions of `checks/sav-runtime-objects/checks.py` in the dirty workspace (`python3 -I checks.py`).
+
+**Spawn id.** Every simulation object starts with spawn id 0xFFFF when it is constructed [R4]. Only these
+creations set another value, and nothing else writes the field (the record reader of section 7.2 aside,
+which reads it from a record) [R5]:
+
+| Created | Spawn id in its record |
+|---|---|
+| from a record of the spawn file (New Game; a script's `create(spawn_id)`) | the record's object index (section 10) [R8] |
+| as a member of a group, by the group's object when the group is created | the group's spawn id [R9]; this edition's all.spawn has no record of a group kind [R9b] |
+| as an artefact, by an anomaly's artefact spawning (the anomaly's creation step and `spawn_artefacts`, `docs/behavior/script-api-simulation-objects.md` 3.9, 5.4) | the anomaly's spawn id, set right after the artefact is created [R10, R10b, R10c]; for an anomaly made from all.spawn its record's object index |
+| any other way: by section (supplies, a script's `create(section, …)` and `create_ammo`, a monster's item, `docs/behavior/script-api-simulation-objects.md` 5.4) | 0xFFFF [R7] |
+| by the online game and handed to the simulation (a spawn message) | 0xFFFF: the object is newly constructed, the field is not set, and the server reads the message's value back [R3b, R4, R11] |
+
+The record writer writes the field as it is (section 7.2) [R1]. Apart from the writer, the field is read only by
+the two creations that copy it (group members, artefacts) [R6]; that nothing else in the game depends on its value
+is **believed** (no other read of it was found).
+
+**Script version.** Every record the game writes carries script version 7, whatever the object: the writer writes
+the value of `current_server_entity_version` (section 7.2), not a value kept by the object [R1, R2]. (An object
+holds a script version of its own, the one read from its record, 6 for objects made from all.spawn, and 0 for an
+object created at run time until it is read from a record [R3, R3b]; it is not written.) The scripted readers of
+section 7.5 therefore read every field of a run-time object on load.
+
+**State at creation.** The record of an item created by section, its Item block and the Weapon state and Weapon
+update of every weapon at creation are those of `docs/behavior/player-state.md` 3.1 (Weapon state: ammo in reserve
+90, ammo in magazine the section's `ammo_mag_size` or 0 when absent, weapon state 0, installed addons from the
+creating line, ammo type 0 [R7, R7b, R13]; Weapon update: the same ammo in magazine, a single field written in both
+packets [R13b, R13c]). The kinds below add:
+
+| Kind (section 7.4.2) | State at creation | Update at creation |
+|---|---|---|
+| document | Item, info portion empty (the single byte 0) [R12] | Item update |
+| weapon with grenade launcher (scripted kinds included [R16]) | Weapon state as above | grenade mode 0 (`bool8`), the Weapon update, fire mode 0 [R14] |
+| shotgun (scripted kinds included [R16]) | Weapon state as above | the Weapon update, fire mode 0, count 0 and no ammo types of loaded rounds [R15] |
+
+(A magazine weapon's fire mode at creation is 0 as well [R15b].) The shotgun's list of loaded rounds is empty at
+creation although its ammo in magazine is `ammo_mag_size`. The Item update's first byte and the Weapon update's
+zoom at creation are **unestablished** (`docs/behavior/player-state.md` 3.1). These are the values a record carries
+while the object has not been online; once it has, the record carries the state the online object gave it
+(**believed**, not examined here).
 
 ## 11. Loading
 
@@ -972,6 +1191,10 @@ From the game data (`spawns\all.spawn`, dbb, 4,474,073 bytes; `config\`; `script
   preference counts are 5 and 4 in all 1,073 stalkers, values 0–2.
 - The player's record: spawn packet 298 bytes, data size 222, game-graph vertex 4, distance 0.7,
   direct control 1, health 1.0, update `m` = 0.
+- The player's update block after the Creature update: movement state 0x0D20, acceleration and velocity
+  0x0000 with length 0, radiation 0, active-weapon byte 110 (section 7.4.2) [S].
+- The compressed-direction encoding of section 7.4.2, run over 300,009 unit vectors (axes, ±0 and
+  random), gives the same `u16` as the original encoder, emulated instruction by instruction [E].
 - `spawns\all.spawn` layout (section 10.1): top-level chunks ids 0, 1, 2, 3 of sizes 44, 2,552,770,
   850,944, 1,070,283; chunk 1's sub-chunks ids 0, 1, 2 of sizes 4, 2,552,742, 0, sub-chunk 0 holding
   8,641; 8,641 object sub-chunks, ids 0 … 8,640 in order, each with chunk 0 (2 bytes, value = id) and
@@ -1005,11 +1228,13 @@ a bolt.
 - The meaning of several fields (monster-group `u16`, team-base team values, equipment preference
   contents, torch bit 2, task objective first field and state values, the third task time,
   statistics detail fields, named counters).
-- The compressed-direction encoding and the physics fields of the player update; the quaternion
-  component order; item physics state in client data.
+- The order of the player update's quaternion components (believed: scalar last, section 7.4.2).
+- Skeleton flags bit 0x01's use when an object comes online; the meanings of a vehicle door's state
+  values other than 3; the senders of the simulation's request for a state collection (section 7.4.1).
 - Most of the client data (section 8): wound records, AI memory, helicopter state, inventory-owner
   strings; the rows marked believed; the script binders' data is defined by the shipped scripts.
-- The spawn id of objects created at run time; the exact level-selection rule on load (believed:
+- Whether anything depends on an object's spawn id (section 10.3; believed: nothing beyond the two
+  creations that copy it); the exact level-selection rule on load (believed:
   the player's game vertex); what the in-place reload of section 11.2 skips.
 - The inverse of the game-time conversion.
 
@@ -1045,5 +1270,40 @@ a bolt.
   and against 306 streams produced by an independent LZO1X-1 compressor (the publicly available LZO
   library) from varied inputs, including all.spawn and inputs of 0–13 bytes; the library reproduces
   the test vector byte for byte.
+- Section 10.3 (objects created at run time) was added on 2026-12-01: static analysis of `bin\xrGame.dll`
+  (the existing headless Ghidra decompilation and instruction listing of the whole library, its run-time type
+  information for the object kinds' tables) of the construction of simulation objects, of documents and of every
+  weapon kind, the record writer and reader, the creation by section, from a record, of group members, of an
+  anomaly's artefacts and on the online game's paths, and every write and read of the spawn id; data: the winning
+  `config\system.ltx` tree, `spawns\all.spawn` (record kinds), `scripts\se_item.script`,
+  `scripts\class_registrator.script`. Checks: `checks/sav-runtime-objects/checks.py` (25 assertions). No
+  debugging or execution.
+- The player update block (section 7.4.2: movement state flags, acceleration, velocity, radiation, active
+  weapon, the physics element count and its single-player rule, physics state, interpolation data, the
+  compressed-direction encoding, what loading does with the block) was established on 2026-12-01: static
+  analysis (headless Ghidra decompilation and instruction listings) of `bin\xrGame.dll` (the player's network
+  export and creation, its movement update, input handling and turning, the character physics state, the
+  simulation's player record reader and writer, the game-type table and the action table) and of
+  `bin\xrCore.dll` (the direction encoder and decoder, emulated in the check); data: `spawns\all.spawn`.
+  Checks: `pupd/checks/c1_direction_encoding.py`, `c2_player_block.py` (44 assertions),
+  `c3_allspawn_values.py`. No debugging or execution.
+- The saved state of movable bodies and loose items (section 7.4.1: skeleton flags 0x01, 0x02, 0x04 and
+  0x08, the bone state's quaternion components and box, the vehicle's bone-state fields, the Item update's
+  flag 0x20 and rotation, where the Item update comes from; section 8: the physics flag and the item block's
+  physics state) was established on 2026-12-01: static analysis (the existing headless Ghidra decompilation and
+  instruction listing of the whole of `bin\xrGame.dll`, its run-time type information for the kinds' tables) of
+  the Skeleton block's reader and writer and every kind's bone-state reader and writer, the collection of the
+  online objects' state and its reading by the simulation, the online skeleton's state writer and restore,
+  its breaking apart and scheduled removal, the physics element's state and orientation getter, the physics
+  shell's activation and enabling, the online item's update writer, client-data writer and reader. The
+  quaternion order of the physics library is from ODE's public documentation. Checks:
+  `checks/sav-movable-bodies/checks.py` (30 assertions). No debugging or execution.
 - No leaked source code, derived projects or third-party documentation of the engine were used.
   LZO1X and DDS are public formats.
+
+## Gaps found in review
+
+- The Item update's rotation (section 7.4.1): the length below which the quaternion is written as
+  `(0, 0, 1, 0)` is not given.
+- The player update's interpolation data (section 7.4.2, `m` > 1): the order of the four rotation
+  components and which orientation they encode are not given.
