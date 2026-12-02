@@ -82,6 +82,7 @@ use crate::core::sound::player_body::{
 use crate::core::talk::TalkSides;
 use crate::core::vfs::{self, Vfs};
 use crate::core::visibility::{Frustum, Sectors};
+use crate::core::weapons::attachment::{Mount as WeaponMount, MountKeys, WeaponBones};
 use crate::core::weapons::dispersion::{self, CameraSpeed};
 use crate::core::weapons::flight::{
     self, BulletFlight, Contact, ElementHit, FlightSettings, FlightWorld, FlyingBullet, Living,
@@ -107,6 +108,7 @@ use crate::data::GameData;
 use crate::detector::{DetectorReport, DetectorSound, PlayerDetectors};
 use crate::first_person_models::{self, FirstPersonModels, FirstPersonScene};
 use crate::footsteps::{self, MaterialPairs, PlayerFootsteps};
+use crate::held_weapons::HeldWeapon;
 use crate::level_details::{self, DetailsScene, DetailsWorld, LevelDetailObjects};
 use crate::level_doors::{DoorReport, LevelDoors};
 use crate::level_lights::{self, GlowShader, LevelLights, LightCamera, LightsData};
@@ -608,6 +610,8 @@ pub struct LevelScreen {
     item_instances: HashMap<u16, usize>,
     /// The stalkers' items shown on them (character-items.md 8).
     attached_items: AttachedItems,
+    /// The weapons the characters hold (weapon-attachment.md).
+    held_weapons: crate::held_weapons::HeldWeapons,
     /// The level's particle objects: the effects of `level.ps_static`
     /// (level-placed-effects.md), the zones' idle effects
     /// (zone-idle-effects.md) and the weather's ambient effect
@@ -3666,6 +3670,7 @@ impl NewGameLoad {
             instances,
             item_instances,
             attached_items,
+            held_weapons: Default::default(),
             effects,
             view_size: std::cell::Cell::new((1024, 768)),
             stereo_view: std::cell::Cell::new(None),
@@ -4963,9 +4968,12 @@ impl LevelScreen {
     /// bone as the model was last posed (its bind matrix before it plays a
     /// motion); our order: the bones of the previous frame's tracks update,
     /// the poses following the shot effects in the frame.
-    // TODO(#1761): a weapon's own transform, for its world points; a
-    // dropped weapon's effects end with it here.
+    // The weapons' own transforms (weapon-attachment.md 5.1: the update
+    // runs before the points) are the player's model's at rest, as its body
+    // is not drawn. TODO(#1892): a dropped weapon's effects end with it
+    // here.
     fn shot_effects_frame(&mut self) {
+        let transforms = self.player_weapon_transforms();
         let view = self.camera().view;
         let (frame, dt) = (self.frame, self.frame_time);
         let Some(c) = &mut self.character else {
@@ -4998,7 +5006,7 @@ impl LevelScreen {
                 frame,
                 mount: Mount {
                     hud,
-                    transform: None,
+                    transform: transforms.get(&item.id).copied(),
                     held: true,
                 },
                 camera: view.eye,
@@ -5020,6 +5028,49 @@ impl LevelScreen {
                 released.offline(effects, lights);
             }
         }
+    }
+
+    /// The player's weapons' transforms (weapon-attachment.md 5.2), by
+    /// item: each updated once per frame, else as last updated; none for a
+    /// weapon whose keys were not read with its motions.
+    fn player_weapon_transforms(&mut self) -> HashMap<u16, Mat4> {
+        let Some(c) = &self.character else {
+            return HashMap::new();
+        };
+        let player = c.owner.id;
+        let weapons: Vec<HeldWeapon> = (c.inventory.items.iter())
+            .filter_map(|i| {
+                let w = i.weapon.as_ref()?;
+                Some(HeldWeapon {
+                    holder: player,
+                    holder_section: spawn::ACTOR_SECTION.to_owned(),
+                    item: i.id,
+                    section: i.config.section.clone(),
+                    mount: self
+                        .held_weapons
+                        .mounts
+                        .get(&i.id)
+                        .copied()
+                        .unwrap_or_default(),
+                    reloading: w.state == crate::core::weapons::hand::RELOAD,
+                    front_a: false,
+                })
+            })
+            .collect();
+        let health = self.holder_health(player, None);
+        let own = self.held_weapons.cached_bones(spawn::ACTOR_SECTION);
+        let mut transforms = HashMap::new();
+        for w in &weapons {
+            let (Some(keys), Some(own)) = (self.held_weapons.cached_keys(&w.section), &own) else {
+                continue;
+            };
+            let kind = Some(record::Kind::Player);
+            self.weapon_transform(w, (&keys, own), kind, (health, None), false);
+            if let Some(x) = self.held_weapons.transforms.get(&w.item) {
+                transforms.insert(w.item, *x);
+            }
+        }
+        transforms
     }
 
     /// The impact particle effects (bullet-impacts.md 4.6, 4.7): those
@@ -5568,16 +5619,18 @@ impl LevelScreen {
     /// it stands (as drawn while attached to its holder, else its
     /// record's), then by its holder. An owner's bones
     /// ([`Self::owner_bones`]) give the general items their position (5.1)
-    /// and weapons, artefacts, grenades and the bolt their whole transform
-    /// (5.1.1), but an item in the owner's list of attached objects
-    /// (artefacts excepted) is left. A monster leaves it (5.1; 5.1.1's
-    /// bones are undefined with one in the original: our choice, the
-    /// same). Any other holder gives its whole transform to the items that
-    /// take it (5.2, 5.4). A stalker's strapped weapon without strap
-    /// bones fails the lookup, which ends the game (5.1): an error.
+    /// and artefacts, grenades and the bolt their whole transform (5.1.1),
+    /// but an item in the owner's list of attached objects (artefacts
+    /// excepted) is left. A monster leaves it (5.1; 5.1.1's bones are
+    /// undefined with one in the original: our choice, the same). Any
+    /// other holder gives its whole transform to the items that take it
+    /// (5.2, 5.4). A weapon runs its transform update
+    /// (weapon-attachment.md 5.4, [`Self::weapon_transform`]) with its
+    /// mount as last updated; in the frame of that update it stays where
+    /// it was drawn. A missing required key is an error.
     #[allow(clippy::too_many_arguments)]
     fn left_transform(
-        &self,
+        &mut self,
         item: u16,
         k: usize,
         record: &ObjectRecord,
@@ -5597,18 +5650,43 @@ impl LevelScreen {
                 return Ok(x);
             }
         }
-        let kind = if holder == self.player_id() && self.character.is_some() {
-            Some(record::Kind::Player)
-        } else {
-            holder_record.map(ObjectRecord::kind)
-        };
+        let kind = self.holder_kind(holder, holder_record);
+        if held == Held::Weapon {
+            // weapon-attachment.md 5.4: the update of section 5 with the
+            // mark as it stands; in the frame of its last update it stays
+            // where it was drawn.
+            let mount = self.held_weapons.mounts.remove(&item).unwrap_or_default();
+            let last = self.held_weapons.transforms.remove(&item);
+            if mount.frame == Some(self.frame) {
+                return Ok(last.or(self.placements[k]).unwrap_or(x));
+            }
+            let reloading = (self.character.as_ref())
+                .filter(|c| c.owner.id == holder)
+                .and_then(|c| c.inventory.item(item)?.weapon.as_ref())
+                .is_some_and(|w| w.state == crate::core::weapons::hand::RELOAD);
+            let section = holder_record.map_or("", |r| r.header.section.as_str());
+            let w = HeldWeapon {
+                holder,
+                holder_section: section.to_owned(),
+                item,
+                section: h.section.as_str().to_owned(),
+                mount,
+                reloading,
+                front_a: hand,
+            };
+            let health = self.holder_health(holder, holder_record);
+            let at =
+                holder_record.map(|r| model_math::transform(r.header.position, r.header.angles));
+            let keys = (self.held_weapons.keys(system, &w.section)).map_err(|e| e.to_string())?;
+            let own = self.held_weapons.bones(system, &w.holder_section);
+            let placed = self.weapon_transform(&w, (&keys, &own), kind, (health, at), attached);
+            self.held_weapons.mounts.remove(&item);
+            self.held_weapons.transforms.remove(&item);
+            return Ok(placed.map_or(x, |(x, _)| x));
+        }
         let owner = match kind {
             Some(record::Kind::Player) => Owner::Player,
-            // TODO(#1132): the weapon in its active slot, when strapped.
-            Some(record::Kind::Stalker) => Owner::Stalker {
-                strapped: None,
-                hand,
-            },
+            Some(record::Kind::Stalker) => Owner::Stalker { hand },
             Some(record::Kind::Trader) => Owner::Trader,
             Some(record::Kind::Monster) => return Ok(x),
             _ => {
@@ -5631,27 +5709,85 @@ impl LevelScreen {
             x[3][..3].copy_from_slice(&dropped::item_position(&p, &d, &owner_x));
             return Ok(x);
         }
-        let own = h.section.as_str();
-        let (direction, offset) = if held == Held::Weapon {
-            let hand_dependence =
-                (system.get(own, "hand_dependence").flatten()).map_or(0, config::value::int);
-            // TODO(#1132): its strapped mark, which only a stalker
-            // holder's answer sets. Reloading (state 3): the player's
-            // weapons' hand states are the only ones held here.
-            let health = self.holder_health(holder, holder_record);
-            let reloading = (self.character.as_ref())
-                .filter(|c| c.owner.id == holder)
-                .and_then(|c| c.inventory.item(item)?.weapon.as_ref())
-                .is_some_and(|w| w.state == crate::core::weapons::hand::RELOAD);
-            let third = dropped::weapon_uses_third(hand_dependence, reloading, health);
-            let direction = if third { t } else { d };
-            (direction, dropped::weapon_offset(system, own, false))
+        let offset = dropped::attach_item_offset(system, h.section.as_str());
+        Ok(dropped::held_transform(&p, &t, &owner_x, &offset))
+    }
+
+    /// Holder `holder`'s kind: the player's when it is the level's
+    /// character, else its record's.
+    fn holder_kind(&self, holder: u16, record: Option<&ObjectRecord>) -> Option<record::Kind> {
+        if holder == self.player_id() && self.character.is_some() {
+            Some(record::Kind::Player)
         } else {
-            (t, dropped::attach_item_offset(system, own))
+            record.map(ObjectRecord::kind)
+        }
+    }
+
+    /// weapon-attachment.md 5.2: weapon `w`'s transform update with its
+    /// keys and its holder section's weapon bones, its holder of `kind`
+    /// with its health and its record's transform, `attached` whether it
+    /// is in the
+    /// holder's list of attached items: its new transform and mount, or
+    /// `None` when it is left as it is. The holder's bones as last posed
+    /// (at rest while it plays no motion; the player's own model at rest,
+    /// drawn nowhere), its transform where it is drawn; a holder that is
+    /// not a living being gives its own. The mount is kept for the
+    /// weapon's leaving (5.4).
+    // TODO(#1132): the stalker's object handler's fact 2 (CH-20): clear.
+    // TODO(#1238): a stalker's corpse-model flag, taken as clear.
+    fn weapon_transform(
+        &mut self,
+        w: &HeldWeapon,
+        (keys, own): (&MountKeys, &WeaponBones),
+        kind: Option<record::Kind>,
+        (health, record_transform): (f32, Option<Mat4>),
+        attached: bool,
+    ) -> Option<(Mat4, WeaponMount)> {
+        use crate::core::weapons::attachment::{self, Holder, UpdateInputs};
+        let holder = match kind {
+            Some(record::Kind::Player) => Holder::Player,
+            Some(record::Kind::Stalker) => Holder::Stalker {
+                fact_2: false,
+                front_a: w.front_a,
+                corpse_model: false,
+                strap_bones: [&keys.strap_bones[0], &keys.strap_bones[1]],
+            },
+            Some(record::Kind::Trader) => Holder::Trader,
+            Some(record::Kind::Monster) => Holder::Monster,
+            _ => Holder::Other,
         };
-        Ok(dropped::held_transform(
-            held, &p, &direction, &owner_x, &offset,
-        ))
+        let posed = self.posed(w.holder, kind);
+        let holder_transform = match (&posed, holder) {
+            (Some((.., x)), _) => *x,
+            (None, Holder::Other) => {
+                let parent = (self.instances.get(&w.holder)).and_then(|&p| self.placements[p]);
+                parent.or(record_transform)?
+            }
+            (None, _) => return None,
+        };
+        let inputs = UpdateInputs {
+            frame: self.frame,
+            holder: Some(holder),
+            // Single play.
+            game_type: 1,
+            holder_transform,
+            attached,
+            reloading: w.reloading,
+            holder_health: health,
+        };
+        let bone = |name: &str| {
+            let (model, names, poses, _) = posed.as_ref()?;
+            let b = (0..model.bone_count())
+                .find(|&b| names.get(model.bone_name(b)).eq_ignore_ascii_case(name))?;
+            Some((poses.and_then(|p| p.get(b).copied())).unwrap_or_else(|| model.bind(b)))
+        };
+        let mut mount = w.mount;
+        let x = attachment::update(&mut mount, keys, own, &inputs, &bone);
+        self.held_weapons.mounts.insert(w.item, mount);
+        if let Some(x) = x {
+            self.held_weapons.transforms.insert(w.item, x);
+        }
+        x.map(|x| (x, mount))
     }
 
     /// Holder `holder`'s health (item-physics.md 5.1.1, step 1, believed a
@@ -5674,17 +5810,16 @@ impl LevelScreen {
     /// model or its section (its bone number 65535 is used unchecked in the
     /// original, undefined: our choice, nothing changes; no shipped model
     /// lacks one). TODO(#1238): a stalker's corpse model, taken as never
-    /// shown. A failed lookup ([`crate::dropped_items::OwnerBones::of`])
-    /// is an error.
+    /// shown.
     fn owner_bones(
         &self,
         owner: u16,
         kind: Option<record::Kind>,
-        answer: crate::dropped_items::Owner<'_>,
+        answer: crate::dropped_items::Owner,
         section: &str,
         system: &Config,
     ) -> Result<Option<([Mat4; 3], Mat4)>, String> {
-        let Some(bones) = crate::dropped_items::OwnerBones::of(answer, system, section)? else {
+        let Some(bones) = crate::dropped_items::OwnerBones::of(answer, system, section) else {
             return Ok(None);
         };
         Ok(self.posed_bones(owner, kind, &bones))
@@ -5697,20 +5832,7 @@ impl LevelScreen {
         kind: Option<record::Kind>,
         bones: &crate::dropped_items::OwnerBones,
     ) -> Option<([Mat4; 3], Mat4)> {
-        let objects = &self.world.objects;
-        let (model, names, posed, x) = match kind? {
-            record::Kind::Player => {
-                let (model, names) = self.player_model.as_deref()?;
-                (model, names, None, self.player_transform())
-            }
-            _ => {
-                let &k = self.instances.get(&owner)?;
-                let model = &objects.models[objects.instances[k].model];
-                let x = (self.placements[k])
-                    .or_else(|| self.character_placements.get(&owner).copied())?;
-                (model, &objects.names, self.motions.bone_poses(k), x)
-            }
-        };
+        let (model, names, posed, x) = self.posed(owner, kind)?;
         let at = |name: &str| {
             let b = (0..model.bone_count())
                 .find(|&b| names.get(model.bone_name(b)).eq_ignore_ascii_case(name))?;
@@ -5728,6 +5850,31 @@ impl LevelScreen {
             ],
             x,
         ))
+    }
+
+    /// Owner `owner`'s (`kind`) model, its bone names, its bones as last
+    /// posed (`None`: at rest) and its transform where it is drawn (the
+    /// player's own model at rest, drawn nowhere); `None` without its model
+    /// or where it is not drawn.
+    fn posed(
+        &self,
+        owner: u16,
+        kind: Option<record::Kind>,
+    ) -> Option<(&LoadedModel, &Names, Option<&[Mat4]>, Mat4)> {
+        let objects = &self.world.objects;
+        match kind? {
+            record::Kind::Player => {
+                let (model, names) = self.player_model.as_deref()?;
+                Some((model, names, None, self.player_transform()))
+            }
+            _ => {
+                let &k = self.instances.get(&owner)?;
+                let model = &objects.models[objects.instances[k].model];
+                let x = (self.placements[k])
+                    .or_else(|| self.character_placements.get(&owner).copied())?;
+                Some((model, &objects.names, self.motions.bone_poses(k), x))
+            }
+        }
     }
 
     /// Item `item` taken by `taker` (`use` 9.2: event 1 granted and
@@ -5767,7 +5914,7 @@ impl LevelScreen {
     }
 
     /// The player character's object id (0 without one).
-    fn player_id(&self) -> u16 {
+    pub(crate) fn player_id(&self) -> u16 {
         self.character.as_ref().map_or(0, |c| c.owner.id)
     }
 
@@ -6418,6 +6565,11 @@ impl LevelScreen {
         &self.attached_items
     }
 
+    /// The weapons the characters hold (weapon-attachment.md).
+    pub fn held_weapons(&self) -> &crate::held_weapons::HeldWeapons {
+        &self.held_weapons
+    }
+
     /// What script API S asked of the attached items and what the
     /// inventories now hold (character-items.md 8.4): each
     /// `enable_attachable_item` of `enabled` (item, holder, whether
@@ -6463,6 +6615,90 @@ impl LevelScreen {
                 all[k] = p;
             }
         }
+    }
+
+    /// The characters' weapons in their hands (character-items.md 8.5,
+    /// weapon-attachment.md 5): each weapon of `held` (the item in a
+    /// character's active slot) is drawn, while its holder is drawn, at
+    /// the transform its update (5.2) gives after the holder's bones are
+    /// posed, else where it last was; the weapons no longer held are no
+    /// longer drawn. Each weapon's mount is given back with its mark as the
+    /// update left it (3). The player's body is not drawn, so neither are
+    /// its weapons here. A missing required key is fatal.
+    pub fn place_held_weapons(&mut self, held: &mut [HeldWeapon], system: &Config) {
+        let simulation = Rc::clone(&self.simulation);
+        let mut drawn = HashSet::new();
+        for w in held.iter_mut() {
+            let Some(&k) = self.item_instances.get(&w.item) else {
+                continue;
+            };
+            // An item lying in the world is drawn where it lies.
+            if self.instances.contains_key(&w.item) {
+                continue;
+            }
+            let holder_drawn =
+                (self.instances.get(&w.holder)).is_some_and(|&h| self.placements[h].is_some());
+            let kind = {
+                let shared = simulation.borrow();
+                let record = shared
+                    .simulation
+                    .as_ref()
+                    .and_then(|s| s.object(w.holder))
+                    .map(|o| &o.record);
+                let kind = self.holder_kind(w.holder, record);
+                let health = self.holder_health(w.holder, record);
+                let at = record.map(|r| model_math::transform(r.header.position, r.header.angles));
+                if let Some(r) = record {
+                    w.holder_section = r.header.section.as_str().to_owned();
+                }
+                (kind, health, at)
+            };
+            if !holder_drawn || kind.0 == Some(record::Kind::Player) {
+                continue;
+            }
+            let frame = self.held_weapons.mounts.get(&w.item).and_then(|m| m.frame);
+            w.mount.frame = frame;
+            let attached =
+                (self.attached_items.attached(w.holder).iter()).any(|a| a.item == w.item);
+            let keys = match self.held_weapons.keys(system, &w.section) {
+                Ok(k) => k,
+                Err(e) => {
+                    self.fatal.get_or_insert(e.to_string());
+                    continue;
+                }
+            };
+            let own = self.held_weapons.bones(system, &w.holder_section);
+            match self.weapon_transform(w, (&keys, &own), kind.0, (kind.1, kind.2), attached) {
+                Some((x, mount)) => {
+                    w.mount = mount;
+                    if self.placements[k] != Some(x) {
+                        Arc::make_mut(&mut self.placements)[k] = Some(x);
+                    }
+                }
+                None => {
+                    if let Some(m) = self.held_weapons.mounts.get(&w.item) {
+                        w.mount = *m;
+                    }
+                }
+            }
+            if attached {
+                continue;
+            }
+            // Never placed yet: drawn once it is.
+            if self.placements[k].is_some() {
+                drawn.insert(k);
+            }
+        }
+        for k in std::mem::take(&mut self.held_weapons.drawn) {
+            let id = self.world.objects.instances[k].id;
+            if !drawn.contains(&k)
+                && !self.instances.contains_key(&id)
+                && !self.attached_items.holds(id)
+            {
+                Arc::make_mut(&mut self.placements)[k] = None;
+            }
+        }
+        self.held_weapons.drawn = drawn;
     }
 
     /// The motions the object instances play.
@@ -7558,6 +7794,10 @@ impl LevelScreen {
                 (self.weapon_effects).insert(section.clone(), (Arc::new(keys), bone));
             }
             w.effect_keys = self.weapon_effects.get(section).map(|(k, _)| k.clone());
+            // weapon-attachment.md 1.1, 1.2: its keys, and the player's
+            // weapon bones (4.1), for its transform update.
+            self.held_weapons.keys(&data.system, section)?;
+            self.held_weapons.bones(&data.system, spawn::ACTOR_SECTION);
             if !self.weapon_motions.contains_key(section) {
                 let visual = weapons::hud_visual(&data.system, section)?;
                 let path = crate::objects::locate_model(tree, data, &self.world.dir, &visual)?;
@@ -8713,6 +8953,7 @@ impl LevelScreen {
             instances: HashMap::new(),
             item_instances: HashMap::new(),
             attached_items: AttachedItems::default(),
+            held_weapons: Default::default(),
             effects: None,
             view_size: std::cell::Cell::new((1024, 768)),
             stereo_view: std::cell::Cell::new(None),
@@ -9496,6 +9737,7 @@ mod tests {
               PDM_disp_base = 1.25\nzoom_enabled = false\n\
               light_disabled = true\nshell_point = 0\nfire_point = 0\n\
               grenade_flame_particles = weapons\\generic_weapon01\n\
+              hand_dependence = 1\nposition = 0, 0, 0\norientation = 0, 0, 0\n\
               [actor]\ndisp_base = 0.8\ndisp_aim = 0.04\ndisp_vel_factor = 2\n\
               disp_accel_factor = 2\ndisp_crouch_factor = -0.2\ndisp_crouch_no_acc_factor = -0.4\n\
               [ammo]\nk_dist = 1\nk_disp = 1.5\nk_hit = 1\nk_impulse = 1\nk_pierce = 1\nbuck_shot = 1\n\

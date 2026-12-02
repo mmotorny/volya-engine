@@ -5,8 +5,10 @@
 //! (docs/behavior/item-physics.md, cited by section): which transform
 //! update an item kind runs (5.1, 5.1.1), the bones an owner answers with
 //! (5.1), the position the update of the general items gives (5.1) and the
-//! whole transform the update of weapons, artefacts, grenades and the bolt
-//! gives (5.1.1), with their offsets.
+//! whole transform the update of artefacts, grenades and the bolt gives
+//! (5.1.1), with their offsets. A weapon's is its transform update
+//! (weapon-attachment.md 5, which settles 5.1.1 for weapons:
+//! [`crate::core::weapons::attachment`]).
 
 use crate::core::config::{Config, value};
 use crate::core::torch::attach_offset;
@@ -27,7 +29,7 @@ pub enum Held {
     /// The torch: as [`Held::Item`], but never takes a parent's transform
     /// (5.2).
     Torch,
-    /// Every weapon (5.1.1).
+    /// Every weapon (5.1.1; weapon-attachment.md 5).
     Weapon,
     /// Artefacts (5.1.1).
     Artefact,
@@ -70,15 +72,15 @@ impl Held {
     }
 }
 
-/// An owner (5.1): its kind and what its answer depends on.
+/// An owner (5.1) of an item that is not a weapon: its kind and what its
+/// answer depends on (a stalker's strapped row is for weapons only,
+/// weapon-attachment.md 4.1).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Owner<'a> {
+pub enum Owner {
     Player,
-    /// A stalker: the section of the weapon in its active slot when that
-    /// weapon is strapped, and the hand flag of its first queued script
-    /// animation (false with the queue empty).
+    /// A stalker: the hand flag of its first queued script animation
+    /// (false with the queue empty).
     Stalker {
-        strapped: Option<&'a str>,
         hand: bool,
     },
     Trader,
@@ -97,26 +99,8 @@ impl OwnerBones {
     /// Owner `owner`'s answer, its section `section`: `None` when a key
     /// naming a bone is missing (its bone number is then 65535, which the
     /// update uses unchecked, undefined in the original, 5.1: our choice,
-    /// nothing changes; no shipped section lacks one). A stalker's strapped
-    /// weapon whose section lacks a strap bone key has no name to look up,
-    /// and the lookup fails, which ends the game (5.1): an error.
-    pub fn of(owner: Owner<'_>, system: &Config, section: &str) -> Result<Option<Self>, String> {
-        if let Owner::Stalker {
-            strapped: Some(w), ..
-        } = owner
-            && ["strap_bone0", "strap_bone1"]
-                .iter()
-                .any(|k| system.get(w, k).flatten().is_none())
-        {
-            return Err(format!(
-                "strapped weapon {w}: its section names no strap bones"
-            ));
-        }
-        Ok(Self::answer(owner, system, section))
-    }
-
-    /// [`OwnerBones::of`] but for a strapped weapon's missing strap bones.
-    fn answer(owner: Owner<'_>, system: &Config, section: &str) -> Option<Self> {
+    /// nothing changes; no shipped section lacks one).
+    pub fn of(owner: Owner, system: &Config, section: &str) -> Option<Self> {
         let key = |section: &str, k: &str| {
             let v = system.get(section, k).flatten()?;
             Some(value::unquote(v.trim()).to_owned())
@@ -137,11 +121,7 @@ impl OwnerBones {
                 "bip01_l_finger1".into(),
                 "bip01_r_finger2".into(),
             )),
-            Owner::Stalker { strapped, hand } => {
-                if let Some(w) = strapped {
-                    let s1 = key(w, "strap_bone1")?;
-                    return Some(bones(key(w, "strap_bone0")?, s1.clone(), s1));
-                }
+            Owner::Stalker { hand } => {
                 let direction = if hand { "weapon_bone2" } else { "weapon_bone1" };
                 Some(bones(
                     key(section, "weapon_bone0")?,
@@ -202,18 +182,10 @@ pub fn item_position(p: &Mat4, d: &Mat4, owner: &Mat4) -> Vec3 {
     }
 }
 
-/// 5.1.1, step 1: whether a weapon takes its direction from the third
-/// bone: its `hand_dependence` 1, the weapon reloading (state 3) or the
-/// holder's health not above 0.
-pub fn weapon_uses_third(hand_dependence: i64, reloading: bool, holder_health: f32) -> bool {
-    hand_dependence == 1 || reloading || holder_health <= 0.0
-}
-
-/// 5.1.1: the whole transform of `held` (a weapon, artefact, grenade or
-/// the bolt) leaving a holder whose position bone is `p` and direction
-/// bone (as step 1 chose it) `d`, the holder's transform `holder`, with
-/// `offset` (step 4).
-pub fn held_transform(held: Held, p: &Mat4, d: &Mat4, holder: &Mat4, offset: &Mat4) -> Mat4 {
+/// 5.1.1: the whole transform of an artefact, a grenade or the bolt
+/// leaving a holder whose position bone is `p` and direction bone `d`,
+/// the holder's transform `holder`, with `offset` (step 4).
+pub fn held_transform(p: &Mat4, d: &Mat4, holder: &Mat4, offset: &Mat4) -> Mat4 {
     let c = row(p, 3);
     let v = sub(row(d, 3), c);
     let j = row(p, 1);
@@ -225,46 +197,11 @@ pub fn held_transform(held: Held, p: &Mat4, d: &Mat4, holder: &Mat4, offset: &Ma
             [c[0], c[1], c[2], 1.0],
         ]
     };
-    let world = if held == Held::Weapon {
-        let n = squared(v).sqrt();
-        if n < 1e-7 {
-            let mut f = *holder;
-            f[3] = [c[0], c[1], c[2], 1.0];
-            f
-        } else {
-            let dir = v.map(|x| x / n);
-            let a = cross(j, dir);
-            // A zero `b` (`j` along the direction) is left zero (our
-            // choice: the spec's normalisation of it is undefined there).
-            let b = normalise(cross(dir, a));
-            multiply(&frame(a, b, dir), holder)
-        }
-    } else {
-        let dir = normalise(v);
-        let a = normalise(cross(j, dir));
-        let b = normalise(cross(dir, a));
-        multiply(&frame(a, b, dir), holder)
-    };
+    let dir = normalise(v);
+    let a = normalise(cross(j, dir));
+    let b = normalise(cross(dir, a));
+    let world = multiply(&frame(a, b, dir), holder);
     multiply(offset, &world)
-}
-
-/// 5.1.1, step 4: a weapon's offset from its section `section`: the strap
-/// offset (`strap_orientation`, `strap_position`, degrees; a copy of the
-/// hand offset when either is missing) when its strapped mark is set,
-/// else the hand offset (`orientation`, `position`). A missing hand key
-/// reads as zeros (our choice: every weapon section has both).
-pub fn weapon_offset(system: &Config, section: &str, strapped: bool) -> Mat4 {
-    let get = |k: &str| system.get(section, k).flatten().map(value::floats::<3>);
-    let offset =
-        |angles: Vec3, position: Vec3| attach_offset(angles.map(f32::to_radians), position);
-    let hand = offset(
-        get("orientation").unwrap_or_default(),
-        get("position").unwrap_or_default(),
-    );
-    match (strapped, get("strap_orientation"), get("strap_position")) {
-        (true, Some(angles), Some(position)) => offset(angles, position),
-        _ => hand,
-    }
 }
 
 /// 5.1.1, step 4: the attach offset of an artefact, grenade or the bolt
@@ -328,45 +265,26 @@ mod tests {
         let system = config(
             "[actor]\nweapon_bone0 = bip01_r_finger1\nweapon_bone1 = bip01_l_finger1\n\
              weapon_bone2 = bip01_r_finger11\n\
-             [stalker]\nweapon_bone0 = a\nweapon_bone1 = b\nweapon_bone2 = c\n\
-             [wpn]\nstrap_bone0 = bip01_spine2\nstrap_bone1 = bip01_spine1\n[plain]\n\
-             [half]\nstrap_bone0 = bip01_spine2\n",
+             [stalker]\nweapon_bone0 = a\nweapon_bone1 = b\nweapon_bone2 = c\n[plain]\n",
         );
-        let b = OwnerBones::of(Owner::Player, &system, "actor")
-            .unwrap()
-            .unwrap();
+        let b = OwnerBones::of(Owner::Player, &system, "actor").unwrap();
         assert_eq!(
             (b.position.as_str(), b.direction.as_str(), b.third.as_str()),
             ("bip01_r_finger1", "bip01_l_finger1", "bip01_r_finger11")
         );
-        let b = OwnerBones::of(Owner::Trader, &system, "").unwrap().unwrap();
+        let b = OwnerBones::of(Owner::Trader, &system, "").unwrap();
         assert_eq!(
             (b.position.as_str(), b.direction.as_str(), b.third.as_str()),
             ("bip01_r_hand", "bip01_l_finger1", "bip01_r_finger2")
         );
-        let stalker = |strapped, hand| {
-            let b = OwnerBones::of(Owner::Stalker { strapped, hand }, &system, "stalker")
-                .unwrap()
-                .unwrap();
+        let stalker = |hand| {
+            let b = OwnerBones::of(Owner::Stalker { hand }, &system, "stalker").unwrap();
             (b.position, b.direction, b.third)
         };
         let s = |a: &str, b: &str, c: &str| (a.to_owned(), b.to_owned(), c.to_owned());
-        assert_eq!(stalker(None, false), s("a", "b", "c"));
-        assert_eq!(stalker(None, true), s("a", "c", "c"));
-        assert_eq!(
-            stalker(Some("wpn"), true),
-            s("bip01_spine2", "bip01_spine1", "bip01_spine1")
-        );
-        assert_eq!(OwnerBones::of(Owner::Player, &system, "plain"), Ok(None));
-        // A strapped weapon without strap bones: the lookup fails.
-        for w in ["plain", "half"] {
-            let strapped = Some(w);
-            let owner = Owner::Stalker {
-                strapped,
-                hand: false,
-            };
-            assert!(OwnerBones::of(owner, &system, "stalker").is_err(), "{w}");
-        }
+        assert_eq!(stalker(false), s("a", "b", "c"));
+        assert_eq!(stalker(true), s("a", "c", "c"));
+        assert_eq!(OwnerBones::of(Owner::Player, &system, "plain"), None);
     }
 
     #[test]
@@ -394,56 +312,26 @@ mod tests {
             [1.0, 0.0, 0.0, 0.0],
             [5.0, 1.0, 0.0, 1.0],
         ];
-        for held in [Held::Weapon, Held::Artefact, Held::Missile] {
-            let x = held_transform(held, &p, &d, &holder, &IDENTITY);
-            assert!(close(&x, &expected), "{held:?}: {x:?}");
-        }
+        let x = held_transform(&p, &d, &holder, &IDENTITY);
+        assert!(close(&x, &expected), "{x:?}");
         // The offset first: a shift along the frame's third axis.
-        let x = held_transform(Held::Missile, &p, &d, &holder, &at([0.0, 0.0, 0.5]));
+        let x = held_transform(&p, &d, &holder, &at([0.0, 0.0, 0.5]));
         assert!(
             (0..3).all(|c| (x[3][c] - [5.5, 1.0, 0.0][c]).abs() < 1e-5),
             "{x:?}"
         );
-        // Two bones at one place: a weapon takes the holder's rotation at
-        // the bone's model-space position; the others zero rows.
-        let mut turned = holder;
-        turned[0] = [0.0, 1.0, 0.0, 0.0];
-        turned[1] = [-1.0, 0.0, 0.0, 0.0];
-        let x = held_transform(Held::Weapon, &p, &p, &turned, &IDENTITY);
-        let mut w = turned;
-        w[3] = [0.0, 1.0, 0.0, 1.0];
-        assert!(close(&x, &w), "{x:?}");
-        let x = held_transform(Held::Artefact, &p, &p, &holder, &IDENTITY);
+        // Two bones at one place: zero rows.
+        let x = held_transform(&p, &p, &holder, &IDENTITY);
         assert_eq!(x[0][..3], [0.0; 3]);
         assert_eq!(x[2][..3], [0.0; 3]);
         assert_eq!(x[3][..3], [5.0, 1.0, 0.0]);
     }
 
     #[test]
-    fn a_weapon_turns_to_its_third_bone() {
-        assert!(!weapon_uses_third(0, false, 1.0));
-        assert!(weapon_uses_third(1, false, 1.0));
-        assert!(weapon_uses_third(0, true, 1.0));
-        assert!(weapon_uses_third(0, false, 0.0));
-    }
-
-    #[test]
     fn offsets() {
         let system = config(
-            "[w]\norientation = 0, 90, 0\nposition = 1, 2, 3\n\
-             [s]\norientation = 0, 0, 0\nposition = 0, 0, 0\n\
-             strap_orientation = 0, 0, 90\nstrap_position = 4, 5, 6\n\
-             [a]\nattach_angle_offset = 0, 1.5707964, 0\nattach_position_offset = 1, 0, 0\n[n]\n",
+            "[a]\nattach_angle_offset = 0, 1.5707964, 0\nattach_position_offset = 1, 0, 0\n[n]\n",
         );
-        let hand = weapon_offset(&system, "w", false);
-        let r = attach_offset([0.0, std::f32::consts::FRAC_PI_2, 0.0], [1.0, 2.0, 3.0]);
-        assert!(close(&hand, &r));
-        // Without strap keys the strap offset is the hand offset.
-        assert!(close(&weapon_offset(&system, "w", true), &hand));
-        let strap = weapon_offset(&system, "s", true);
-        let r = attach_offset([0.0, 0.0, std::f32::consts::FRAC_PI_2], [4.0, 5.0, 6.0]);
-        assert!(close(&strap, &r));
-        assert!(close(&weapon_offset(&system, "s", false), &IDENTITY));
         let a = attach_item_offset(&system, "a");
         let r = attach_offset([0.0, 1.570_796_4, 0.0], [1.0, 0.0, 0.0]);
         assert!(close(&a, &r));

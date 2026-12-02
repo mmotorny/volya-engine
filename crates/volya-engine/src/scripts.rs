@@ -1080,7 +1080,56 @@ fn inventory_frame(
     // shown as the inventories now hold them.
     let inventories = scripts.objects().borrow().inventories();
     level.attach_items(&enabled, &mut ScriptHoldings(&mut inventories.borrow_mut()));
+    place_held_weapons(scripts, level, &inventories, system);
     Ok(())
+}
+
+/// The weapons in the characters' active slots drawn in their hands
+/// ([`LevelScreen::place_held_weapons`], weapon-attachment.md 5), each
+/// with its mount, hand state and its stalker holder's front script
+/// animation's flag *a* (4.1); the mounts given back to the inventories.
+fn place_held_weapons(
+    scripts: &GameScripts,
+    level: &mut LevelScreen,
+    inventories: &RefCell<Inventories>,
+    system: &Config,
+) {
+    use crate::held_weapons::HeldWeapon;
+    let player = level.player_id();
+    let objects = scripts.objects().borrow();
+    let front_a = |holder: u16| {
+        (objects.get(holder))
+            .and_then(|o| o.movement.stalker.as_ref())
+            .and_then(|s| s.motions.queue().first().map(|a| a.a))
+            .unwrap_or(false)
+    };
+    let mut held: Vec<HeldWeapon> = (inventories.borrow().owners())
+        .filter(|&(id, _)| id != player)
+        .filter_map(|(holder, o)| {
+            let item = o.inventory.in_hands()?;
+            let i = o.inventory.item(item)?;
+            let w = i.weapon.as_ref()?;
+            Some(HeldWeapon {
+                holder,
+                holder_section: String::new(),
+                item,
+                section: i.config.section.clone(),
+                mount: w.mount,
+                reloading: w.state == crate::core::weapons::hand::RELOAD,
+                front_a: front_a(holder),
+            })
+        })
+        .collect();
+    drop(objects);
+    level.place_held_weapons(&mut held, system);
+    let mut inventories = inventories.borrow_mut();
+    for w in held {
+        let owner = inventories.owner_mut(w.holder);
+        let item = owner.and_then(|o| o.inventory.items.iter_mut().find(|i| i.id == w.item));
+        if let Some(weapon) = item.and_then(|i| i.weapon.as_mut()) {
+            weapon.mount = w.mount;
+        }
+    }
 }
 
 /// The inventories as the attached items read them (script API S 2.2,

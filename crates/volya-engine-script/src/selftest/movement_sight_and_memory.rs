@@ -67,6 +67,9 @@ pub fn check() -> Result<(), String> {
 const PLAYER: u16 = 0;
 const STALKER: u16 = 10;
 const RIFLE: u16 = 20;
+const GRENADE: u16 = 21;
+const TORCH: u16 = 22;
+const ARTEFACT: u16 = 23;
 const TRADER: u16 = 30;
 const DOG: u16 = 40;
 const BLOODSUCKER: u16 = 50;
@@ -88,7 +91,8 @@ transparency_threshold = 0.4\r\n",
     movement_speeds!(),
     "[dog]\r\npanic_threshold = 0.1\r\n[bloodsucker]\r\npanic_threshold = 0.2\r\n\
 [zombie]\r\npanic_threshold = 0.5\r\n[no_threshold]\r\n[no_speeds]\r\npanic_threshold = 0\r\n\
-[wpn_ak74]\r\nanimation_slot = 2\r\n"
+[wpn_ak74]\r\nanimation_slot = 2\r\n[grenade_f1]\r\nanimation_slot = 7\r\n\
+[af_medusa]\r\nanimation_slot = 11\r\n[device_torch]\r\n"
 );
 
 /// A level with the patrol path `walk` of three points.
@@ -131,6 +135,18 @@ fn spawned() -> Vec<(ObjectClass, SpawnData)> {
             data(STALKER, "wolf", "stalker", "AI_STL_S"),
         ),
         (ObjectClass::Named("CWeaponAK74"), rifle),
+        (
+            ObjectClass::Named("CF1"),
+            data(GRENADE, "", "grenade_f1", "G_F1"),
+        ),
+        (
+            ObjectClass::Named("CTorch"),
+            data(TORCH, "", "device_torch", "TORCH_S"),
+        ),
+        (
+            ObjectClass::Named("CBastArtefact"),
+            data(ARTEFACT, "", "af_medusa", "AF_BAST"),
+        ),
         (
             ObjectClass::Named("CAI_Trader"),
             data(TRADER, "trader", "trader", "AI_TRADE"),
@@ -1089,6 +1105,10 @@ s:play_cycle("idle", false)
 s:set_queue_size(3)
 eq(s:weapon_unstrapped(), true, "no strappable active item")
 eq(obj({RIFLE}):animation_slot(), 2, "a weapon's animation_slot (weapon-attachment.md 1.4)")
+eq(obj({GRENADE}):animation_slot(), 7, "a grenade's")
+eq(obj({ARTEFACT}):animation_slot(), 11, "an artefact's")
+raises(function() return obj({TORCH}):animation_slot() end, "TODO(#1894)", "no first-person part")
+eq(s:animation_slot(), -1, "not an item")
 obj({DOG}):hide_weapon()
 s:restore_weapon()
 "#

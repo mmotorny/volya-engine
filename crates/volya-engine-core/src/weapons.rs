@@ -30,6 +30,7 @@ use crate::config::Config;
 use crate::first_person_model::HudState;
 use crate::motion_playback::{KEY_TIME, STOP_AT_END, speed_value};
 
+pub mod attachment;
 pub mod dispersion;
 pub mod firing;
 pub mod flight;
@@ -479,6 +480,9 @@ pub struct Weapon {
     /// Its shot effects with their queued steps and its first-person flag
     /// (shot-effects.md 3.1).
     pub shot_effects: ShotEffects,
+    /// Its strapped mark and last transform update (weapon-attachment.md
+    /// 3, 5.2).
+    pub mount: attachment::Mount,
 }
 
 impl Weapon {
@@ -518,6 +522,7 @@ impl Weapon {
             boxes_made: Vec::new(),
             effect_keys: None,
             shot_effects: ShotEffects::default(),
+            mount: attachment::Mount::default(),
         }
     }
 
@@ -570,10 +575,12 @@ impl Weapon {
     /// **Leaving the holder** (section 2, dropped): the first-person model
     /// no longer animated and marked hidden, its first-person flag
     /// cleared (hud-first-person-model.md 2), firing stops (WP-2), the
-    /// busy flag cleared, idle requested, not zoomed.
+    /// busy flag cleared, idle requested, not zoomed; the strapped mark
+    /// cleared after the transform update (weapon-attachment.md 5.4).
     // TODO(#1748): the holder is told (4.5: the player's shot camera effect
     // ends, WP-5).
     pub fn leave_holder(&mut self) {
+        self.mount.left();
         self.shot_effects.first_person = false;
         self.hud.left_holder(true);
         self.stop_firing();
@@ -707,7 +714,10 @@ impl Weapon {
                 self.report = None;
                 self.busy = false;
                 self.hud.hidden = true;
-                // TODO(#1761): the weapon made invisible with a holder.
+                // Made invisible with a holder: nothing drawn changes, as
+                // a held object is not drawn on its own (object-visibility.md
+                // 2.1) and its holder draws the item in its active slot
+                // (character-items.md 8.5, weapon-attachment.md 5.1).
                 // TODO(#1748): the holder told (the player's shot camera
                 // effect ends, WP-5).
             }
@@ -731,7 +741,7 @@ impl Weapon {
             HIDDEN => {
                 self.busy = false;
                 self.hud.hidden = true;
-                // TODO(#1761): made invisible with a holder.
+                // Made invisible with a holder: as in the other kinds'.
             }
             // TODO(#1763): the attacks of fire (1) and second fire (2).
             _ => {}

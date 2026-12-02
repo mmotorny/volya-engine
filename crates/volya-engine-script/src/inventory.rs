@@ -172,6 +172,11 @@ impl Inventories {
         self.owners.get_mut(&id)
     }
 
+    /// The owners' inventories, by id.
+    pub fn owners(&self) -> impl Iterator<Item = (u16, &OwnerInventory)> {
+        self.owners.iter().map(|(&id, o)| (id, o))
+    }
+
     /// Item `id`'s marks.
     pub fn marks(&self, id: u16) -> Marks {
         self.marks.get(&id).copied().unwrap_or_default()

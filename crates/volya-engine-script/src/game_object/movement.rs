@@ -944,19 +944,22 @@ fn items(class: EngineClass, ctx: &Context) -> EngineClass {
         if !o.kinds.has(Kinds::ITEM) {
             return Ok(number(-1));
         }
-        // weapon-attachment.md 1.4: a weapon's, read from its section.
-        // TODO(#1761): the other items with a first-person part.
-        if o.kinds.has(Kinds::WEAPON) {
-            let section = cp1251::decode(o.section.as_deref().unwrap_or_default());
-            let system = c.ctx.physics.borrow().system.clone();
-            let slot = (system.as_deref())
-                .and_then(|s| s.get(&section, "animation_slot").flatten())
-                .map(value::int);
-            if let Some(slot) = slot {
-                return Ok(number(slot as i32));
-            }
+        // weapon-attachment.md 1.4: an item with a first-person part
+        // (weapons, grenades, the bolt, artefacts) answers its section's
+        // `animation_slot`, which it reads when it loads its section
+        // (required). TODO(#1894): the answer of another item.
+        if !has_first_person_part(o) {
+            return Err(unavailable(c, 1894));
         }
-        Err(unavailable(c, 1761))
+        let section = cp1251::decode(o.section.as_deref().unwrap_or_default());
+        let system = c.ctx.physics.borrow().system.clone();
+        let Some(system) = system else {
+            return Err(unavailable(c, 1894));
+        };
+        let slot = system
+            .read(&section, "animation_slot")
+            .map_err(|e| e.to_string())?;
+        Ok(number(value::int(slot) as i32))
     });
     // TODO(#1129): the objects' models aren't animated for the scripts, so
     // every call gives the diagnostic and does nothing.
@@ -975,6 +978,21 @@ fn items(class: EngineClass, ctx: &Context) -> EngineClass {
         hide_weapon_event(c, false);
         none()
     })
+}
+
+/// Whether item `o` has a first-person part (weapon-attachment.md 1.4):
+/// a weapon, a grenade (`G_F1`, `G_RGD5`), the bolt (`II_BOLT`) or an
+/// artefact (`AF_*`, `ARTEFACT`, `SCRPTART`).
+fn has_first_person_part(o: &GameObject) -> bool {
+    let bytes = o.class_id.to_be_bytes();
+    let class = String::from_utf8_lossy(&bytes);
+    let class = class.trim_end();
+    o.kinds.has(Kinds::WEAPON)
+        || matches!(
+            class,
+            "G_F1" | "G_RGD5" | "II_BOLT" | "ARTEFACT" | "SCRPTART"
+        )
+        || class.starts_with("AF_")
 }
 
 /// What a stalker's movement update reads beyond the objects: the game's

@@ -34,6 +34,7 @@ pub mod first_person_models;
 mod fixture;
 pub mod footsteps;
 pub mod game_log;
+pub mod held_weapons;
 pub mod inventory_screen;
 pub mod level;
 pub mod level_details;
