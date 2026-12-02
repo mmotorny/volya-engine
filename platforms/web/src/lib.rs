@@ -1764,10 +1764,6 @@ mod runtime {
             // The zones and the weather's ambient effect (tests).
             #[cfg(feature = "test-ops")]
             "zones_state" => to_json(&engine::zones_state()?),
-            // The stalkers in the scripts: scheme sections, script
-            // animation queues (tests).
-            #[cfg(feature = "test-ops")]
-            "stalkers_state" => to_json(&engine::stalkers_state()?),
             // `{frames}`: the placed effects' update cost in wasm.
             #[cfg(feature = "test-ops")]
             "debug_particles_bench" => {

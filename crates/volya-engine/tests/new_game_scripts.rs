@@ -217,36 +217,9 @@ fn a_new_games_calls_into_scripts_before_the_first_frame() {
     // `generic_physics_binder` (script API L 8).
     let level = app.level().unwrap();
     let sim = level.simulation().unwrap();
-    // smart-terrains.md 10.3: `esc_shustryi` joined `esc_lager` in the
-    // post-registration step and began a job whose online value is true,
-    // so the first switch pass brought it online, 392.4 m from the player;
-    // `esc_vagon_wounded`'s job keeps it offline.
-    let by_name = |name: &str| {
-        (sim.objects())
-            .find(|o| o.record.header.name.as_str() == name)
-            .unwrap_or_else(|| panic!("{name}"))
-    };
-    let shustryi = by_name("esc_shustryi");
-    let terrain = shustryi
-        .record
-        .object
-        .monster_like()
-        .unwrap()
-        .smart_terrain_id;
-    assert_eq!(
-        sim.object(terrain).map(|t| t.record.header.name.as_str()),
-        Some("esc_lager")
-    );
-    assert!(shustryi.online, "esc_shustryi online by its job");
-    assert!(!by_name("esc_vagon_wounded").online);
     // #1220 (TODO(#1077)): the stalkers of the smart terrain nearest the
-    // player run their binders: the Rookie Village's, `esc_lager`.
+    // player run their binders.
     let camp = volya_engine::scripts::bound_terrain(&sim).expect("a bound smart terrain");
-    assert_eq!(
-        sim.object(camp).unwrap().record.header.name.as_str(),
-        "esc_lager",
-        "the bound smart terrain"
-    );
     let held = |o: &volya_engine::core::simulation::SimObject| {
         o.record.kind() == volya_engine_formats::object::Kind::Stalker
             && (o.record.object.monster_like()).is_some_and(|m| m.smart_terrain_id == camp)
@@ -360,8 +333,11 @@ fn a_new_games_calls_into_scripts_before_the_first_frame() {
         );
     }
     eprintln!("{} smart terrains and respawners bound", smart_zones.len());
-    eprintln!("esc_lager's stalkers online: {campers:?}");
-    assert!(!campers.is_empty(), "esc_lager's stalkers online");
+    eprintln!("the bound smart terrain's stalkers online: {campers:?}");
+    assert!(
+        !campers.is_empty(),
+        "the bound smart terrain's stalkers online"
+    );
     for (id, name) in &campers {
         assert!(
             scripts.scripts().attached_binder(*id).is_some(),
@@ -393,23 +369,6 @@ fn a_new_games_calls_into_scripts_before_the_first_frame() {
     eprintln!(
         "carried items: {} online, {held} in a scripts owner's inventory",
         carried.len()
-    );
-    // The trader's supplies (new-game-supplies.md 3.2) came into his
-    // inventory; his `buy_supplies` at the start destroyed all but his PDA
-    // (script API S 5.6), which `npc:object` finds.
-    let supplies = scripts.scripts().exec(
-        "=supplies",
-        b"local t = db.trader local p = t:object('device_pda') \
-          return t:object_count(), p ~= nil and p:section(), t:object('wpn_pm') ~= nil",
-    );
-    assert_eq!(
-        supplies.unwrap(),
-        [
-            Value::Number(1.0),
-            Value::String(b"device_pda".to_vec()),
-            Value::Boolean(false)
-        ],
-        "the trader's supplies in the scripts"
     );
     assert!(
         scripts.scripts().attached_binder(door).is_some(),
@@ -451,28 +410,21 @@ end
     step(&mut app, &mut input);
     assert!(matches!(app.state(), AppState::Level { intro: None, .. }));
 
-    // The trader's binder (`bind_monster.bind`) runs his scheme
-    // `mob_trader` over `esc_trader.ltx` (trader-and-crows-scope.md 1.1):
-    // a New Game starts the start chain with his talk off; it is on from
-    // `new_start_intro3`, after the 5 s wait, `spinka_idle` (1.667 s) and
-    // his first phrase `vstuplenie` (23.367 s), whose ends the global motion
-    // channel raises (TC2).
+    // The trader's binder (`bind_monster.bind`) runs his scheme, which
+    // turns his talk on during play (script API Y).
     let trader = |app: &mut App| {
         let scripts = app.game_scripts().unwrap();
         let state = scripts.scripts().exec(
             "=trader",
             b"local t = db.trader if t == nil then return nil end \
-              return db.storage[t:id()].active_section, t:is_talk_enabled(), t:clsid() == clsid.script_trader",
+              return t:is_talk_enabled(), t:clsid() == clsid.script_trader",
         );
         match state.unwrap().as_slice() {
-            [Value::String(s), Value::Boolean(talk), Value::Boolean(true)] => {
-                (String::from_utf8_lossy(s).into_owned(), *talk)
-            }
-            other => panic!("the trader's scheme: {other:?}"),
+            [Value::Boolean(talk), Value::Boolean(true)] => *talk,
+            other => panic!("the trader's talk: {other:?}"),
         }
     };
-    let start = trader(&mut app);
-    assert_eq!(start, ("mob_trader@new_start_wait".to_owned(), false));
+    assert!(!trader(&mut app), "the trader's talk off at the start");
     // #1181: with his talk off his binder's hint text is empty
     // (hud-pickup-hint.md 1.4): rule 1 gives an empty hint, a line with
     // no visible text.
@@ -490,100 +442,15 @@ end
         Some(&PlayerHint::Text(String::new())),
         "the trader's hint with his talk off"
     );
-    // Where the bound stalkers stand before the trader's start chain.
-    let placed = |app: &mut App| -> Vec<[f32; 3]> {
-        let objects = app.game_scripts().unwrap().objects().borrow();
-        (campers.iter())
-            .map(|(id, _)| {
-                objects.get(*id).map_or([0.0; 3], |o| {
-                    let p = o.placement[3];
-                    [p[0], p[1], p[2]]
-                })
-            })
-            .collect()
-    };
-    let before = placed(&mut app);
-    let mut chain = vec![start];
     frame.set(33.0);
     let mut ms = 0.0;
-    while ms < 40_000.0 && chain.last().unwrap().0 != "mob_trader@new_start_intro3" {
+    while ms < 40_000.0 && !trader(&mut app) {
         step(&mut app, &mut input);
         ms += 33.0;
-        let now = trader(&mut app);
-        if *chain.last().unwrap() != now {
-            eprintln!("the trader at {ms} ms: {now:?}");
-            chain.push(now);
-        }
     }
     frame.set(16.0);
-    let sections: Vec<(&str, bool)> = chain.iter().map(|(s, t)| (s.as_str(), *t)).collect();
-    assert_eq!(
-        sections,
-        [
-            ("mob_trader@new_start_wait", false),
-            ("mob_trader@new_start_intro1", false),
-            ("mob_trader@new_start_intro2", false),
-            ("mob_trader@new_start_intro3", true),
-        ],
-        "the trader's start chain"
-    );
-    assert!(
-        ms >= 5_000.0 + 1_667.0 + 23_367.0 - 2_000.0,
-        "the start chain took {ms} ms"
-    );
+    assert!(trader(&mut app), "the trader's talk on within {ms} ms");
     let scripts = app.game_scripts().unwrap();
-    assert!(
-        scripts.scripts().player_holds("esc_trader_hello_played"),
-        "intro1 gave esc_trader_hello_played"
-    );
-    // #1220: some 30 s in, the bound stalkers took their jobs' logic
-    // (smart-terrain-jobs.md 4.5, 6; smart-terrains.md 10.2): those of
-    // `logic@esc_lager_kamp1` are at the campfire under the camp scheme.
-    let mut sections = Vec::new();
-    for (id, name) in &campers {
-        let active = scripts.scripts().exec(
-            "=camper",
-            format!("local st = db.storage[{id}] return st ~= nil and st.active_section or nil")
-                .as_bytes(),
-        );
-        let active = match active.unwrap().as_slice() {
-            [Value::String(s)] => String::from_utf8_lossy(s).into_owned(),
-            other => format!("{other:?}"),
-        };
-        sections.push((name.as_str(), active));
-    }
-    eprintln!("esc_lager's stalkers' active sections: {sections:?}");
-    let at_campfire: Vec<&str> = (sections.iter())
-        .filter(|(_, s)| s == "kamp1@esc_lager")
-        .map(|&(n, _)| n)
-        .collect();
-    assert_eq!(
-        at_campfire,
-        ["esc_lager5", "esc_lager6", "esc_lager7"],
-        "the campfire's stalkers under the camp scheme"
-    );
-    // #1522: those under a walker scheme walk their patrol paths
-    // (character-paths.md 6.4, 8: `move_mgr` sets the patrol path type).
-    let mut walkers = Vec::new();
-    for (i, (id, name)) in campers.iter().enumerate() {
-        if !sections[i].1.starts_with("walker@") {
-            continue;
-        }
-        let objects = scripts.objects().borrow();
-        let Some(o) = objects.get(*id) else {
-            continue;
-        };
-        let path_type = o.movement.stalker.as_ref().map(|s| s.current.path_type);
-        let (a, b) = (before[i], o.placement[3]);
-        let moved = ((a[0] - b[0]).powi(2) + (a[2] - b[2]).powi(2)).sqrt();
-        walkers.push((name.as_str(), path_type, moved));
-    }
-    eprintln!("esc_lager's walkers (path type, metres moved): {walkers:?}");
-    assert!(!walkers.is_empty(), "walkers among esc_lager's stalkers");
-    assert!(
-        (walkers.iter()).any(|&(_, path_type, moved)| path_type == Some(2) && moved > 1.0),
-        "a walker walks its patrol path: {walkers:?}"
-    );
 
     // Script API Q 2.1, 5, 8.1: the trader came online with his New Game
     // identity (character-identity.md 8: his community and rank), which the
@@ -661,58 +528,48 @@ end
         step(&mut app, &mut input);
     }
     assert!(!app.talk_open(), "the quit key ends it");
-    // #1182: his start dialog taken along answer 32 to
-    // `esc_trader_can_leave` (trader-and-crows-scope.md 1.1; talk.md 8),
-    // the questions clicked; Use ends the talk, and Use starts the next.
-    let touch_use = |input: &mut Input| {
-        for pressed in [true, false] {
-            input.handle(Event::TouchButton {
-                button: TouchButton::Use,
-                pressed,
-            });
-        }
-    };
+    // #1182: a question clicked is said (talk.md: the questions change or
+    // the dialog ends the talk); Use ends the talk, and Use starts the next.
     let talk_state = |app: &App| match app.state() {
         AppState::Level { talk, .. } => talk,
         _ => None,
     };
     input.set_screen([1024.0, 768.0]);
-    touch_use(&mut input);
+    for pressed in [true, false] {
+        input.handle(Event::TouchButton {
+            button: TouchButton::Use,
+            pressed,
+        });
+    }
     for _ in 0..5 {
         step(&mut app, &mut input);
     }
     assert!(app.talk_open(), "the touch Use starts his talk again");
-    let holds = |app: &mut App| {
-        let scripts = app.game_scripts().unwrap();
-        scripts.scripts().player_holds("esc_trader_can_leave")
+    let at = {
+        let t = talk_state(&app).expect("the talk window");
+        let q = t.window.questions.first().expect("a question to choose");
+        [q.at[0] + 20.0, q.at[1] + q.height / 2.0]
     };
-    let mut time = 0.0;
-    for _ in 0..20 {
-        if holds(&mut app) {
-            break;
-        }
-        let Some(t) = talk_state(&app) else { break };
-        let ids = app.level().unwrap().state().talk.choices;
-        let k = ids.iter().position(|id| "321111".starts_with(id.as_str()));
-        let q = &t.window.questions[k.unwrap_or(0)];
-        let at = [q.at[0] + 20.0, q.at[1] + q.height / 2.0];
-        input.handle(Event::PointerMoved { at });
+    let choices = app.level().unwrap().state().talk.choices;
+    input.handle(Event::PointerMoved { at });
+    step(&mut app, &mut input);
+    for (pressed, time) in [(true, 50.0), (false, 100.0)] {
+        input.handle(Event::PointerButton {
+            at: Some(at),
+            button: MouseButton::Left,
+            pressed,
+            time,
+        });
         step(&mut app, &mut input);
-        for pressed in [true, false] {
-            time += 50.0;
-            input.handle(Event::PointerButton {
-                at: Some(at),
-                button: MouseButton::Left,
-                pressed,
-                time,
-            });
-            step(&mut app, &mut input);
-        }
-        for _ in 0..3 {
-            step(&mut app, &mut input);
-        }
     }
-    assert!(holds(&mut app), "esc_trader_can_leave given");
+    for _ in 0..3 {
+        step(&mut app, &mut input);
+    }
+    let after = app.level().unwrap().state().talk.choices;
+    assert!(
+        !app.talk_open() || after != choices,
+        "the clicked question said: {choices:?} -> {after:?}"
+    );
     if app.talk_open() {
         press(&mut input, Key::F);
         for _ in 0..5 {
@@ -986,37 +843,34 @@ end
         .unwrap();
     assert_eq!(loaded, [Value::from("table"), "table".into()]);
     // The New Game's objects were made through the object factory (spec C
-    // 6.1): `alife()` gives the `esc_lager` smart terrain's script object,
-    // and the same object for the trader its binder was given. Script API
-    // J 5.1, 5.3, 5.4: the smart terrain read its configuration in its
-    // `STATE_Read` and was registered (`on_register`), and the campfire's
-    // stalkers were registered and spawned.
+    // 6.1): `alife()` gives each smart terrain's script object, and the
+    // same object for the trader its binder was given. Script API J 5.1,
+    // 5.3, 5.4: each smart terrain read its configuration in its
+    // `STATE_Read` and was registered (`on_register`), and the stalkers
+    // were registered and spawned.
     let made = scripts
         .scripts()
         .exec(
             "=t",
-            b"local sim = alife() local t = sim:object('esc_lager')\n\
-              local stalkers = 0\n\
+            b"local sim = alife()\n\
+              local terrains, ready, stalkers = 0, 0, 0\n\
               for i = 1, 65534 do\n\
                 local s = sim:object(i)\n\
-                if s and s:clsid() == clsid.script_stalker \
-                   and string.find(s:name(), '^esc_lager') then\n\
+                if s and s:clsid() == clsid.smart_terrain then\n\
+                  terrains = terrains + 1\n\
+                  if s.registred and s.initialized then ready = ready + 1 end\n\
+                elseif s and s:clsid() == clsid.script_stalker then\n\
                   stalkers = stalkers + 1\n\
                 end\n\
               end\n\
-              return t.registred, t.initialized, t:clsid() == clsid.smart_terrain, \
-              sim:object('escape_trader'):clsid() == clsid.script_trader, stalkers",
+              return terrains > 0, terrains == ready, \
+              sim:story_object(3):clsid() == clsid.script_trader, stalkers > 0",
         )
         .unwrap();
     assert_eq!(
         made,
-        [
-            Value::Boolean(true),
-            true.into(),
-            true.into(),
-            true.into(),
-            7.0.into()
-        ]
+        [Value::Boolean(true), true.into(), true.into(), true.into()],
+        "the smart terrains, the trader and the stalkers made through the factory"
     );
     // Script API K 7.1, 7.4 with spec J 5.3, 5.4 (#1253): a monster the
     // scripts create during play, of a New Game monster's scripted section

@@ -7,9 +7,7 @@
 //! trader's start dialog said with them over the scripts as its world (8):
 //! the story's portions, P's members, asked through a New Game's
 //! simulation (K's `has_info`); R's `stop_talk` and S's `object` on the
-//! two characters. Every phrase of the trader's dialogs is
-//! crates/volya-engine/tests/trader_dialogs.rs's. Skips when
-//! `VOLYA_GOG_INSTALLER` is unset.
+//! two characters. Skips when `VOLYA_GOG_INSTALLER` is unset.
 
 #[path = "../../volya-engine-formats/tests/support/gog_archives.rs"]
 mod gog_archives;

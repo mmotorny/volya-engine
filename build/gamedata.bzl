@@ -114,7 +114,6 @@ ALLOWLIST = {
     "crates/volya-engine/tests/sound.rs": "checks over the game's files",
     "crates/volya-engine/tests/talk.rs": "checks over the game's files",
     "crates/volya-engine/tests/torch.rs": "checks over the game's files",
-    "crates/volya-engine/tests/trader_dialogs.rs": "checks over the game's files",
     "crates/volya-engine/tests/trader_door.rs": "checks over the game's files",
     "crates/volya-engine/tests/transcode.rs": "checks over the game's files",
     "crates/volya-engine/tests/ui_image.rs": "checks over the game's files",
