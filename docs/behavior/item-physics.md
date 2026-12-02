@@ -4,8 +4,9 @@ Behaviour specification, for S.T.A.L.K.E.R.: Shadow of Chernobyl (Russian editio
 which shell each item kind builds (section 1) and its mass (section 2), when an item gets its shell and when it
 loses it: lying in the level at spawn (section 3), leaving its holder (dropped, given out of a container, thrown)
 and taken (section 4), the starting transform and velocity of an item that leaves its holder, with the search for
-a free place (section 5), what the record's Item update does at spawn (section 6), each frame (section 7), and
-the worked example of a medkit the player drops (section 8). It is PH-6 of `docs/behavior/physics-scope.md`
+a free place and what an event that puts an item at a position does (section 5), where the simulation's record of a
+dropped item is put (4.5), what the record's Item update does at spawn (section 6), each frame (section 7), and the
+worked example of a medkit the player drops (section 8). It is PH-6 of `docs/behavior/physics-scope.md`
 (section 3).
 
 Builds on (not repeated):
@@ -18,7 +19,12 @@ Builds on (not repeated):
 - `docs/behavior/physics-world.md` (cited as `world`): the world, its *active* objects, the step and its length
   *h*, freezing (5);
 - `docs/behavior/physics-resting.md` (cited as `resting`), `docs/behavior/physics-contacts.md` (cited as
-  `contacts`): what a shell does once activated;
+  `contacts`): what a shell does once activated; a contact's materials, the pass-through flag 0x80 and a
+  geometry's own contact callbacks (`contacts` 2.3), the class word (`contacts` 1.3); a saved element state
+  (`resting` 7.5);
+- `docs/behavior/physics-library.md` (cited as `library`): stepping one body alone (4.4);
+- `docs/behavior/script-api-inventory.md` (cited as `inventory`): the drop messages and the server's handling of
+  them (5.1, 5.2);
 - `docs/formats/bone-physics.md` (cited as `bone`): *used shape* (2.2), masses (5);
 - `docs/behavior/object-visual-and-transform.md` (cited as `OV`): the object's transform *X* and its rotation
   rows R[0], R[1], R[2] (4); `docs/formats/skeleton-ogf.md` (cited as `SK`): bones and the model-space bone
@@ -143,8 +149,10 @@ When an item leaves its holder [P2, P2b]:
    its destruction, its shell is **activated** (section 5.2).
 
 An eatable (food, drinks, medkits, bandages, antiradiation drugs) that is no longer usable when it leaves (no
-portions left, or the item's own usability flag clear: **unestablished** what that flag means) is made invisible
-and disabled and marked, so it gets no shell [P2c]. Nothing else marks an item [P2c].
+portions left, or the item's **can-take flag** clear) is made invisible and disabled and marked, so it gets no
+shell [P2c]. Nothing else marks an item [P2c]. The can-take flag is set when an item is made; loading the item's
+section clears it when the section has `can_take` false and leaves it set when the key is absent; nothing else
+changes it. No eatable section of the data has `can_take`, so in the shipped data only the portions decide [P2d].
 
 So an item gets a shell whenever it leaves a holder other than just before its destruction: dropped by the player
 (`inventory-screen` 5.7) or by a character, given out of an inventory box, a vehicle or a body, and a grenade or
@@ -165,6 +173,26 @@ is therefore without a parent in between: it gets its shell at the source (secti
 destination (4.3). (**Believed**: both messages are applied in the order sent, the item becoming independent and
 then a child; whether in the same frame is **unestablished**.)
 
+### 4.5 The simulation's record of a dropped item
+
+When an item leaves its holder through the server (`inventory` 5.1, step 5), the server first hands the leave to
+the simulation, which places the record as follows, and then takes the holder off the item's record [R1]. "Known" means
+entered in the simulation's registry of objects; "listed on the level" means entered among the current level's
+objects (**believed**, from the registries the test reads).
+
+1. The holder's record is known, the item's record is not listed on the level and is known (**believed** the case
+   of every item an owner drops): the item's record takes the holder record's **position** (`sav` 7.2) and its
+   Object block's game-graph vertex, distance and level-graph node (`sav` 7.4.1), and is listed on the level when
+   that game-graph vertex lies on the current level.
+2. Otherwise, when the item's record is known: nothing more.
+3. Otherwise (the item's record is not known): it takes only the holder record's game-graph vertex and level-graph
+   node, two of its state marks are set (meaning **unestablished**) and it is entered into the registry.
+
+So the record is put where its holder's record is, not where the item's shell is put or comes to rest. (The names
+of the copied fields are **believed**: four fields of the record's position and Object block, copied each from the
+same field of the holder's record.) Whether a later message moves the record's position is **unestablished**: an
+Item update the record reads (`sav` 7.4.1) writes the item part's own state, not the record's position [R1].
+
 ## 5. A dropped item's starting transform and velocity
 
 ### 5.1 The transform update
@@ -177,16 +205,38 @@ owner, the owner's model's bones are computed and the item's position (only; its
 - but when the direction from the position bone to the owner's **direction bone**, normalised, has a length
   below 1e-7 (the two bones at the same place), the model-space position itself, not carried into the world.
 
-Nothing changes when the parent is not a living being, when the item is in the owner's list of attached objects,
-or when the owner is a stalker shown with its corpse model (the player and the trader never are) [A3, A3b].
+Nothing changes when the parent is not a living being, when it is a monster (every monster answers the test that
+ends the update at once; the player, stalkers and the trader do not) [A3e], when the item is in the owner's list
+of attached objects, or when the owner is a stalker shown with its corpse model (the player and the trader never
+are) [A3, A3b].
 
-| Owner | Position bone | Direction bone |
-|---|---|---|
-| player (`O_ACTOR`) | `weapon_bone0` of its section: `bip01_r_finger1` | `weapon_bone1`: `bip01_l_finger1` |
-| stalker | `weapon_bone0` of its section (`stalker`: `bip01_r_finger1`); in a case tied to its active weapon (**unestablished**) a bone named by the weapon | `weapon_bone1` (`bip01_l_finger1`) or `weapon_bone2` (`bip01_r_finger11`), by a condition **unestablished** |
-| trader | `bip01_r_hand` | `bip01_l_finger1` |
+Each owner answers with three bones: a **position bone**, a **direction bone** and a **third bone** (used by
+5.1.1) [A3c, A3f, A3h]:
 
-[A3c]
+| Owner | Position bone | Direction bone | Third bone |
+|---|---|---|---|
+| player (`O_ACTOR`) | `weapon_bone0` of its section: `bip01_r_finger1` | `weapon_bone1`: `bip01_l_finger1` | `weapon_bone2`: `bip01_r_finger11` |
+| stalker, weapon strapped (below) | the weapon's `strap_bone0` | the weapon's `strap_bone1` | the weapon's `strap_bone1` |
+| stalker, otherwise | `weapon_bone0` of its section | `weapon_bone2` when its first queued script animation was queued with the hand flag (below), else `weapon_bone1` | `weapon_bone2` |
+| trader | `bip01_r_hand` | `bip01_l_finger1` | `bip01_r_finger2` |
+
+- **Weapon strapped**: the stalker's active slot holds a weapon and the stalker's weapon-handling state marks the
+  weapon as strapped (the mark the script method `weapon_strapped` also reads, which adds its own tests) [A3f].
+  The stalker's answer then also sets the weapon's **strapped mark**, and clears it when the active slot holds a
+  weapon that is not strapped. In the data the 67 sections that name strap bones all name `bip01_spine2` and
+  `bip01_spine1`; all 94 stalker sections name `bip01_r_finger1`, `bip01_l_finger1`, `bip01_r_finger11`
+  [A3f]. Which bones a stalker answers with when its strapped weapon's section names no strap bones is
+  **unestablished**.
+- **The hand flag**: the script method `add_animation(name, a, b)` queues an animation for a stalker; the flag is
+  its second argument `a`. Only the first animation of the queue counts; with the queue empty, `weapon_bone1` is
+  the direction bone [A3f].
+
+**A bone the model lacks.** Naming a bone the owner's model does not have gives the bone number 65535, which every
+transform update (5.1, 5.1.1) uses unchecked as an index into the model's bones: what it reads is outside them
+(undefined in the original; no fatal error) [A3g]. It does not arise with the shipped data: each of the 184 models
+under `meshes\actors\` has every bone the player and stalkers name (the trader's model lacks only `bip01_spine2`,
+which the trader does not name), and all 1,074 player and stalker records of `spawns\all.spawn` and all 904 visuals
+of the character descriptions name models there [A3g].
 
 The item's rotation is whatever its transform last held: as it was when it was taken, for an item picked up in
 the world (its transform read from its shell, section 7); from its record for an item created in an inventory
@@ -194,8 +244,53 @@ the world (its transform read from its shell, section 7); from its record for an
 
 #### 5.1.1 Weapons, artefacts, grenades and the bolt
 
-Each of these kinds has its own transform update, which sets the whole transform (rotation and position) from
-the holder's bones (the item as held in the hands) [A3d]. Its rules are **unestablished** here.
+Each of these kinds has its own transform update, which sets the whole transform *X* (rotation and position) from
+the holder's bones, the item as held in the hands [A3d]. All three run at most once per frame: a second call in
+the frame that already ran it changes nothing [A5d]. Each changes nothing when the parent is not a living being
+(weapons too in single play), or the holder is shown with its corpse model; weapons, grenades and the bolt also
+when the item is in the holder's list of attached objects (artefacts are not tested for it) [A5d]. They do not
+test for monsters: a monster's bone answer sets no bone numbers, so with a monster as holder the bones used are
+whatever the storage held (undefined in the original) [A5d].
+
+Otherwise, with the holder's bones computed and its answer of 5.1 (position bone *P*, direction bone *D*, third bone
+*T*; model-space bone matrices of `SK`, rows R[0] … R[2] and position **c**) [A5]:
+
+1. **Which bone gives the direction.** Weapons: *T* instead of *D* when the weapon's `hand_dependence` (an integer
+   of its section) is 1, or the weapon is in state 3 (reloading: the state entered by a reload, which plays its
+   `snd_reload`; at the end of its animation the magazine is filled and the weapon goes back to state 0 [A5c]), or
+   the holder's health is not above 0 (**believed** its health: a value of the holder's conditions). Artefacts, grenades and the bolt: always *T*.
+2. **The model-space frame.** With **d** = (that bone's **c**) − *P*.**c** and **j** = *P*'s R[1]:
+   - weapons: when |**d**| < 1e-7, the frame is the holder's rotation with position *P*.**c**, not carried into the
+     world (step 3 is skipped). Otherwise **d̂** = **d** / |**d**|, **a** = **j** × **d̂** (not normalised),
+     **b** = normalise(**d̂** × **a**);
+   - artefacts, grenades and the bolt: **d̂** = **d** normalised, **a** = normalise(**j** × **d̂**),
+     **b** = normalise(**d̂** × **a**), where each normalisation is skipped for a vector whose squared length is not
+     above 1.1754944e-38 (so two bones at the same place give zero rows).
+
+   The frame has rows **a**, **b**, **d̂** and position *P*.**c**.
+3. **Into the world**: the frame is multiplied by the holder's transform (frame × holder's *X*, row vectors).
+4. **The offset**: *X* = offset × (the result), with the offset [A5b, A5s]:
+   - weapons: the **strap offset** when the weapon's strapped mark is set, else the **hand offset**. The hand offset
+     is made from the section's `orientation` (three angles in degrees) and `position`; the strap offset from
+     `strap_orientation` and `strap_position` (degrees), or is a copy of the hand offset when either key is
+     missing;
+   - artefacts, grenades and the bolt: the **attach offset**, made from the section's `attach_angle_offset` (three
+     angles in radians, as written) and `attach_position_offset`; the identity when `attach_angle_offset` is
+     absent (every item section loads it).
+
+   An offset made from angles *a*, *b*, *c* (in radians) and a position **q** has, with `sa` = sin *a*, `ca` = cos
+   *a*, `sb` = sin *b*, `cb` = cos *b*, `sc` = sin *c*, `cc` = cos *c* [A5b]:
+
+   | Row | Value |
+   |---|---|
+   | R[0] | (`cc·ca − sc·sa·sb`, `−sc·cb`, `sc·ca·sb + cc·sa`) |
+   | R[1] | (`cc·sa·sb + sc·ca`, `cc·cb`, `sc·sa − cc·ca·sb`) |
+   | R[2] | (`−cb·sa`, `sb`, `cb·ca`) |
+   | position | **q** |
+
+The weapon's strapped mark is clear when the weapon's section is loaded, is set and cleared only by a stalker
+holder's answer (5.1), and is cleared when the weapon leaves a holder, after the steps of 4.2 [A5d] (so a dropped
+weapon is placed with the offset its last holder's answer chose).
 
 ### 5.2 Activating the shell
 
@@ -228,7 +323,7 @@ angular velocity (`shells` 2.1), switched on and active, at the place the search
 
 #### 5.3.1 The free-place search
 
-[A4, A4b]
+[A4, A4b, A4c]
 
 1. The shell's **extents** along *X*'s three axes are taken: for each axis, the least and the greatest extent of
    all elements along it; the probe's lengths are (greatest − least) per axis, and its centre is the sum over the
@@ -236,13 +331,45 @@ angular velocity (`shells` 2.1), switched on and active, at the place the search
 2. A **probing body** is made: total mass 1 (the mass of a sphere of radius 100000, adjusted to 1), a box of
    those full lengths, placed at that centre and rotated like *X*, and switched on.
 3. The item's shell is taken out of the spatial registry of objects (so the probe does not meet it, **believed**).
-4. The search, with the world frozen (`world` 5): up to 10 rounds of up to 15 world steps. Before each step a
-   recorded depth is reset to 0; during the step the probe's contacts record the deepest contact depth; when after
-   a step the recorded depth is below **0.01**, the search stops (**believed**: the depths recorded are those of
-   the probe's contacts). Two speed limits are computed for the probe from the step length *h*: linear, the
-   smaller of (1/*h*) · *d* / 15, with *d* the recorded depth when the search starts, and (1/*h*) · (the greatest
-   of the three lengths) / 15 capped at 150; angular, (1/*h*) · 0.0261799 capped at 9.817477. How the probe uses
-   them, what *d* is at the start, and how the probe's contacts are made, is **unestablished**.
+4. The search [A4b, A4c]:
+   1. The probe is made active; the world is frozen (`world` 5), which sets every active object aside, the probe
+      included; the probe alone is then made active again.
+   2. **The start depth *d***: the recorded depth is set to 0 and the probe's geometry gets a contact callback
+      (`contacts` 2.3, item 3) that adds the depth of each contact it sees to the recorded depth; a contacts-only
+      pass runs (`world` 5: every active object, so the probe, runs its collision pass of `contacts` 1.1, and the
+      contacts are dropped without solving). *d* is the recorded depth after it: the **sum** of the depths.
+   3. **Two speed limits**, from the step length *h*: linear *l* = the smaller of (1/*h*) · *d* / 15 and
+      (1/*h*) · (the greatest of the three lengths) / 15 capped at 150; angular, (1/*h*) · 0.0261799 capped at
+      9.817477.
+   4. The probe's contact callback is replaced by one that keeps the **deepest** depth it sees in the recorded
+      depth and changes the contact: its friction is multiplied by a stored factor that no code writes (so 0:
+      frictionless, **believed** from the factor's zero initial value), its soft ERP becomes 1 and its soft CFM
+      1e-10.
+   5. Up to 10 rounds of up to 15 steps; each step: the recorded depth is set to 0; one world step (`world` 3, with
+      its step counter; only the active objects are stepped); then every active object is given the two limits.
+      When after a step the recorded depth is below **0.01**, the search stops.
+
+   Both callbacks see a contact only while it is still made, and skip it when either of its materials is
+   pass-through (0x80, `contacts` 2.3). The probe's geometry is a box of material 0 (the first material) on its
+   body; its class word is 0x4 (`contacts` 1.3), so it meets the level and the other objects as any active object
+   does (`contacts` 1.1): the other objects are set aside but keep their place in the spatial index (**believed**
+   they are met as resting objects are, `contacts` 1.5). A set-aside object a probe contact joins is made active
+   again alone (`contacts` 1.5's waking) and is stepped for the rest of the search (**believed** from the waking
+   rule; what such an object does with the limits is **unestablished**). The probe's gravity is off (`world` 1.4).
+   **Disputed in review:** the item's search does not switch the probe's gravity off: neither the item's activation
+   nor the search itself switches it, so the probe keeps the gravity every body has when made (`world` 1.4) and falls
+   with the world's gravity in each step; the switch `world` 1.4 cites belongs to another procedure that runs the
+   same search.
+
+   **The probe and the limits.** The probe uses only the linear limit: when after a step its linear speed |**v**|
+   exceeds *l*, with **v**′ = **v** · (1 / (|**v**| / *l*)), its velocity is set to **v**′ − **v** and its angular
+   velocity to 0, its body alone is stepped by *h* (`library` 4.4), and its velocity is set to **v**′; so the step
+   moves it as if at **v**′. At a speed not above *l* nothing is done.
+
+   **After each step** (the probe's own post-step work, `world` 3 item 8), the probe's rotation is set to the
+   identity and its angular velocity to 0, and any component of its position or velocity that is not a finite
+   number is replaced by the last finite value kept for it (each finite one is kept). So the box is rotated like
+   *X* only in the first step's contacts; from the second step on its sides are along the world axes.
 5. The world is unfrozen; the shell is put back into the spatial registry; the shell is moved by the probe's
    displacement (its final position − its starting centre), whether or not the search succeeded; the object's
    transform is read back from the shell.
@@ -253,6 +380,26 @@ A grenade or the bolt that leaves its holder without being launched is activated
 update, general activation). When launched (PH-17), its shell is made by the item build (1.2) and activated at the
 launch transform with the launch's linear and angular velocities, without the free-place search; its drags are
 then set to 0 / 0, and for the bolt to 0.0001 / 0.05 [T1]. The launch values are PH-17's.
+
+### 5.5 Event 29: putting an item at a position
+
+`drop_item_and_teleport` (`inventory` 5.2) sends event 29 with a position **p** after its drop; the level passes it
+to the item, whose handling is the same for every item kind [E1]:
+
+1. **p** is read.
+2. If the item has a shell, its **first element's** state is read (the fields `resting` 7.5 applies: position,
+   orientation, linear and angular velocity, force, torque and whether its body is on; and the previous position and
+   orientation the element keeps for drawing), its position and its previous position are replaced by **p**, and
+   the state is written back as `resting` 7.5 applies a saved element state: the body's position is set to **p**
+   (only when the element is active), the orientation, the velocities, the force and the torque are set again to
+   the values read, and the body's on/off state is set to what was read (so a resting item stays at rest, a moving
+   one keeps moving).
+3. If the item has no shell (an item a holder holds, 4.3), nothing happens.
+
+So only the first element moves; the item's rotation, velocities and rest state are kept; the free-place search
+does not run. (`drop_item_and_teleport`'s drop comes first; that the level applies the drop, which gives the item
+its shell and runs the search of 5.3.1, before event 29 is **believed**, as in 4.4.) The object's transform then
+follows its shell in the frame's update (section 7).
 
 ## 6. The Item update at spawn
 
@@ -291,30 +438,34 @@ The player drops a medkit (`II_MEDKI`, section `medkit`) from the inventory scre
 - `shells` 1 (items row) and 6 ("Items build one of two simple shells"): as above; artefacts use the artefact
   build (1.1), every other item the item build (1.2).
 - `shells` 12 ("Which sphere of the box-and-sphere shell gets which radius"): established in 1.4.
+- `inventory` 5.2 ("What the item does with it is **unestablished** (**believed**: it is put at `position`)"):
+  established in 5.5: only an item with a shell is moved, its first element's body to `position`, keeping its
+  rotation, velocities and rest state.
 
 ## 10. Unestablished and believed
 
 - **Believed**: the box and box-and-sphere builders are never called (1.4); every kind is made invisible and disabled
-  when taken (4.3); the search's depths are those of the probe's contacts (5.3.1); a drop is not marked as just before
-  destruction (4.2); the source's "give out" and the destination's "take" are applied in the order sent (4.4); an
-  inventory item's rotation is set by nothing but its shell and its record (5.1); the probe does not meet the
-  item's own shell (5.3.1); the Item update's network reading does not happen in single player (6).
-- **Unestablished**: what the eatable's usability flag means (4.2); whether a transfer's two messages are applied in
-  the same frame (4.4); the stalker's position bone in the case tied to its active weapon and its choice of direction bone (5.1); the transform
-  update of weapons, artefacts, grenades and the bolt (5.1.1); how the probe uses its speed limits and how its
-  contacts are made (5.3.1); the step outside single-player games (5.3); the transform update with a monster as
-  parent (monsters are not owners). **Disputed in review:** established, not unestablished: with a monster as parent the
-  transform update (5.1) changes nothing (it is skipped for monsters as for a parent that is not a living being).
+  when taken (4.3); a drop is not marked as just before destruction (4.2); the source's "give out" and the
+  destination's "take" are applied in the order sent (4.4); which registries the record's placement tests, and the
+  names of the fields it copies (4.5); an inventory item's rotation is set by nothing but its shell and its record
+  (5.1); the probe does not meet the item's own shell, meets the set-aside objects as resting ones, wakes those
+  its contacts join, and its friction factor is 0 (5.3.1); event 29 is applied after the drop sent before it (5.5);
+  the Item update's network reading does not happen in single player (6).
+- **Unestablished**: whether a transfer's two messages are applied in the same frame (4.4); the meaning of the two
+  state marks set on an unknown record, and whether a later message moves a dropped item's record (4.5); a
+  stalker's bones when its strapped weapon's section names no strap bones (5.1); the step outside single-player
+  games (5.3); what an object woken by the probe does with the speed limits (5.3.1).
 
 ## 11. Provenance
 
 - Date: 2026-12-02.
 - Edition: S.T.A.L.K.E.R.: Shadow of Chernobyl, Russian edition (GOG), archives `gamedata.db0` …
   `gamedata.dbd` (merged view); binaries `bin\xrGame.dll` and `bin\XR_3DA.exe`.
-- Data examined: `config\system.ltx` and its includes (every section of an item class id, its model and its
-  `inv_weight`; the player's, stalkers' weapon-bone keys), every model those sections name and every model of an
-  item record (bones, bone physics data), `spawns\all.spawn` (every record of an item class id, its parent and
-  model).
+- Data examined: `config\system.ltx` and its includes (every section of an item class id, its model, its
+  `inv_weight`, its offset keys and `can_take`; the player's, stalkers' weapon-bone keys; every section's strap
+  bones), every model those sections name and every model of an item record (bones, bone physics data), every
+  model under `meshes\actors\` (bones), `config\gameplay\*.xml` (character visuals), `spawns\all.spawn` (every
+  record of an item class id, its parent and model; every player and stalker record's model).
 - Analysis: static analysis of `bin\xrGame.dll` (whole-binary headless Ghidra decompilation and instruction
   listing; its run-time type information for the tables of virtual functions and the class hierarchies; the object
   factory's table) of the item kinds' shell makers, the artefact and item builds, the box and box-and-sphere
@@ -323,15 +474,20 @@ The player drops a medkit (`II_MEDKI`, section `medkit`) from the inventory scre
   item by kind and parent, the general activation, the shell's activation with two transforms and its velocity
   setter, the transform update of inventory items and the owners' weapon bones, the free-place search and its
   probe, the grenades' and the bolt's activation, the inventory box's and the container window's messages, the
-  item's frame update, and every caller of the shells' mass and density setters; of `bin\XR_3DA.exe` (Ghidra
-  decompilation) for the engine's parent change. Constants read from the binary. No execution or debugging; the
-  game was not run. The checks in `checks/item-physics/` reproduce every fact.
+  item's frame update, every caller of the shells' mass and density setters, the transform updates of weapons,
+  artefacts and missiles with their offsets and the owners' bone answers, the eatables' usability, the
+  simulation's handling of a leave, the free-place probe's callbacks, limiter and post-step work, and the items'
+  event handling; of `bin\XR_3DA.exe` (Ghidra decompilation) for the engine's parent change and the bone lookup by
+  name. Constants read from the binary. The transform updates and the offset construction were also run
+  instruction by instruction in an interpreter of the binary's own code (`emu.py`, `xf.py`, `hpb.py` in
+  `checks/item-physics/`) on prepared holders and bones; no debugging, and the game was not run. The checks in
+  `checks/item-physics/` reproduce every fact.
 - No leaked source code, derived projects or third-party documentation of the engine were used.
 
 ## Gaps found in review
 
-- 5.3.1: *d* is established: before the steps, a contacts-only pass (`world`) runs while the probe's contacts add
-  their depths into the recorded depth, so *d* is the **sum** of the probe's contact depths in that pass (during the
-  steps the deepest is recorded instead).
+- 5.3.1: before the steps (after the limits are computed) the search keeps the state of every element of every
+  active object, and after the last step, before unfreezing, gives each of those elements back its kept linear and
+  angular velocity and on/off state (its position and orientation stay where the steps left them); not stated.
 - 3: the bast artefact (`AF_BAST`) at spawn also installs a contact handler on its shell's elements (what it does is
   not described); the drop activation (5.3), which rebuilds the shell, does not install it again.
