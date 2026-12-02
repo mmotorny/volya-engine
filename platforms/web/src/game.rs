@@ -17,7 +17,7 @@ use serde::{Deserialize, Serialize};
 use volya_engine::core::audio::Playback;
 use volya_engine::core::vfs::db::DbVfs;
 use volya_engine::core::vfs::{EntryKind, Vfs, VfsFile};
-use volya_engine::saved_games::SavedGames;
+use volya_engine::saved_games::{SavedGames, WriteFailure};
 use wasm_bindgen::JsValue;
 
 use crate::io_ring::IoRing;
@@ -486,6 +486,10 @@ pub fn write_user_config_sync(bytes: &[u8]) {
 /// 1.1): Volya Engine's own, beside `user.ltx` (`$app_data_root$`), made
 /// by the first save written.
 pub const SAVED_GAMES: &str = "savedgames";
+/// The saved-games folder's full path in lower case, with its final `\`,
+/// as the game names it (docs/formats/sav.md 1.4): the namespace is
+/// `$app_data_root$`.
+pub const SAVED_GAMES_PATH: &str = "volya-engine\\savedgames\\";
 
 /// Lists `savedgames/`, capturing `.sav` and `.dds` snapshots in
 /// `io-worker.js` so the load screen reads them synchronously over [`IoRing`] without holding OPFS
@@ -516,8 +520,9 @@ pub async fn delete_saved_file(path: &str) -> Result<(), JsValue> {
 }
 
 /// Writes file `path` (relative to the saved-games folder, `\` between
-/// folders) with `bytes`, replacing a file of that path.
-pub async fn write_saved_file(path: &str, bytes: &[u8]) -> Result<(), JsValue> {
+/// folders) with `bytes`, replacing a file of that path, as the original's
+/// writer does (docs/formats/sav.md 1.4).
+pub async fn write_saved_file(path: &str, bytes: &[u8]) -> Result<(), WriteFailure> {
     let Some(ring) = crate::io_ring() else {
         return Ok(());
     };

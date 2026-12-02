@@ -15,9 +15,12 @@
 //! deletions, which the app hands the platform
 //! ([`crate::app::App::take_written_saves`],
 //! [`crate::app::App::take_deleted_saves`]); the files written are read
-//! from memory until the platform lists the folder again.
+//! from memory until the platform lists the folder again. The platform
+//! tells the app how each write went ([`crate::app::App::save_written`]):
+//! a file it could not open is listed as before the write (sav.md 1.4
+//! step 6).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::fmt;
 use std::io;
 use std::rc::Rc;
@@ -39,6 +42,18 @@ pub fn quick_save_name() -> String {
 /// (save-load-screens.md 8.2).
 pub fn save_path(name: &str) -> String {
     format!("{name}{SAV}").to_lowercase()
+}
+
+/// Why the platform could not write a file of the folder (sav.md 1.4):
+/// each with the platform's message for the error.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum WriteFailure {
+    /// The file could not be opened for writing (step 6): nothing was
+    /// written, and an earlier file of that path is as it was.
+    Open(String),
+    /// A write failed once the file was open, truncated (step 7): the file
+    /// keeps what reached it.
+    Write(String),
 }
 
 /// Bytes of a `.sav` file kept from the listing: enough for the validity
@@ -108,6 +123,28 @@ pub struct SavedGames {
     source: Option<Rc<dyn SaveFiles>>,
     /// The contents of the files written since the folder was listed.
     written: HashMap<String, Rc<Vec<u8>>>,
+    /// The folder's full path in lower case, with its final `\`, as the
+    /// platform names it (sav.md 1.4: `P`, and the path a write that
+    /// cannot open a file logs).
+    folder: String,
+    /// The files whose writes the platform has not yet reported, by path.
+    pending: HashMap<String, Pending>,
+}
+
+/// A file as listed, with its contents when held in memory.
+#[derive(Clone)]
+struct Listed {
+    file: SavedFile,
+    bytes: Option<Rc<Vec<u8>>>,
+}
+
+/// A file's writes not yet reported, in the order the platform takes them.
+#[derive(Clone)]
+struct Pending {
+    /// The file as the folder holds it: as listed before the first of
+    /// these writes, then as the latest write reported done left it.
+    stored: Option<Listed>,
+    writes: VecDeque<Listed>,
 }
 
 impl fmt::Debug for SavedGames {
@@ -137,8 +174,19 @@ impl SavedGames {
         Self {
             files,
             source,
-            written: HashMap::new(),
+            ..Self::default()
         }
+    }
+
+    /// The folder's full path in lower case, with its final `\`, as the
+    /// platform names it.
+    pub fn with_folder(mut self, folder: &str) -> Self {
+        self.folder = folder.to_owned();
+        self
+    }
+
+    pub fn folder(&self) -> &str {
+        &self.folder
     }
 
     pub fn files(&self) -> &[SavedFile] {
@@ -273,6 +321,7 @@ impl SavedGames {
         let mut removed = Vec::new();
         for doomed in std::iter::once(path.to_owned()).chain(picture) {
             self.written.remove(&doomed);
+            self.pending.remove(&doomed);
             if let Some(i) = self.files.iter().position(|f| f.path == doomed) {
                 removed.push(self.files.remove(i).path);
             }
@@ -284,6 +333,16 @@ impl SavedGames {
     /// path: listed at once (save-load-screens.md 8.2), modified at the
     /// source's clock, its contents read from memory.
     pub fn write(&mut self, path: &str, bytes: Rc<Vec<u8>>) {
+        if !self.pending.contains_key(path) {
+            let stored = self.listed(path);
+            self.pending.insert(
+                path.to_owned(),
+                Pending {
+                    stored,
+                    writes: VecDeque::new(),
+                },
+            );
+        }
         let (modified_ms, modified) =
             (self.source.as_ref()).map_or_else(|| (0.0, LocalTime::default()), |s| s.now());
         let head = if has_ext(path, SAV) && !path.contains(['\\', '/']) {
@@ -297,11 +356,72 @@ impl SavedGames {
             modified,
             head,
         };
-        match self.files.iter_mut().find(|f| f.path == path) {
-            Some(f) => *f = file,
+        if let Some(p) = self.pending.get_mut(path) {
+            p.writes.push_back(Listed {
+                file: file.clone(),
+                bytes: Some(Rc::clone(&bytes)),
+            });
+        }
+        self.relist(
+            path,
+            Some(Listed {
+                file,
+                bytes: Some(bytes),
+            }),
+        );
+    }
+
+    /// The platform's write of `path` (the earliest not yet reported) went
+    /// as `outcome` (sav.md 1.4). Once none is pending, the file is listed
+    /// as the folder holds it: unchanged by a write that could not open
+    /// it (step 6); a write that failed once the file was open, truncating
+    /// it, leaves contents not known here, so the file is no longer listed
+    /// (the platform's next listing finds it, step 7).
+    pub fn written(&mut self, path: &str, outcome: &Result<(), WriteFailure>) {
+        let Some(p) = self.pending.get_mut(path) else {
+            return;
+        };
+        let Some(write) = p.writes.pop_front() else {
+            return;
+        };
+        match outcome {
+            Ok(()) => p.stored = Some(write),
+            Err(WriteFailure::Open(_)) => {}
+            Err(WriteFailure::Write(_)) => p.stored = None,
+        }
+        if p.writes.is_empty()
+            && let Some(p) = self.pending.remove(path)
+        {
+            self.relist(path, p.stored);
+        }
+    }
+
+    /// File `path` as listed.
+    fn listed(&self, path: &str) -> Option<Listed> {
+        let file = self.files.iter().find(|f| f.path == path)?;
+        Some(Listed {
+            file: file.clone(),
+            bytes: self.written.get(path).cloned(),
+        })
+    }
+
+    /// Lists file `path` as `listed`, or not at all.
+    fn relist(&mut self, path: &str, listed: Option<Listed>) {
+        self.written.remove(path);
+        let at = self.files.iter().position(|f| f.path == path);
+        let Some(Listed { file, bytes }) = listed else {
+            if let Some(i) = at {
+                self.files.remove(i);
+            }
+            return;
+        };
+        match at {
+            Some(i) => self.files[i] = file,
             None => self.files.push(file),
         }
-        self.written.insert(path.to_owned(), bytes);
+        if let Some(bytes) = bytes {
+            self.written.insert(path.to_owned(), bytes);
+        }
     }
 
     /// The remembered last save is valid (title-menu.md section 4.1): the
@@ -442,6 +562,45 @@ pub mod tests {
         assert!(saves.last_save_valid(Some("new")));
         assert_eq!(saves.delete("new.sav"), ["new.sav"]);
         assert!(saves.read("new.sav").is_none());
+    }
+
+    /// sav.md 1.4 step 6: a write that cannot open the file leaves the
+    /// folder's index as it was (a new name not listed, an existing file
+    /// as before); step 7: a write failing once the file is open (and
+    /// truncated) leaves contents not known here.
+    #[test]
+    fn a_write_that_cannot_open_the_file_leaves_the_list_as_it_was() {
+        let source = MemFiles(HashMap::from([("old.sav".to_owned(), VALID.to_vec())]));
+        let mut saves = SavedGames::new(
+            vec![file("old.sav", 60_000.0, &VALID)],
+            Some(Rc::new(source)),
+        )
+        .with_folder("root\\savedgames\\");
+        assert_eq!(saves.folder(), "root\\savedgames\\");
+        let mut bytes = VALID.to_vec();
+        bytes.extend([7; 20]);
+        let open = Err(WriteFailure::Open("denied".into()));
+        saves.write("new.sav", Rc::new(bytes.clone()));
+        saves.write("old.sav", Rc::new(bytes.clone()));
+        saves.written("new.sav", &open);
+        saves.written("old.sav", &open);
+        assert!(saves.read("new.sav").is_none());
+        assert_eq!(saves.files().len(), 1);
+        assert_eq!(saves.files()[0].modified_ms, 60_000.0);
+        assert_eq!(saves.read("old.sav").unwrap().unwrap(), VALID);
+
+        // Two writes of one name: the first written, the second not
+        // opened; the first's file stays listed.
+        saves.write("new.sav", Rc::new(bytes.clone()));
+        saves.write("new.sav", Rc::new(VALID.to_vec()));
+        saves.written("new.sav", &Ok(()));
+        assert_eq!(saves.read("new.sav").unwrap().unwrap(), VALID);
+        saves.written("new.sav", &open);
+        assert_eq!(saves.read("new.sav").unwrap().unwrap(), bytes);
+
+        saves.write("old.sav", Rc::new(bytes.clone()));
+        saves.written("old.sav", &Err(WriteFailure::Write("full".into())));
+        assert!(saves.read("old.sav").is_none());
     }
 
     #[test]

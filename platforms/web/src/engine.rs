@@ -22,6 +22,7 @@ use volya_engine::formats::ui::Resolution;
 use volya_engine::level::LevelWorld;
 use volya_engine::present::Presenter;
 use volya_engine::render::{DrawList, Renderer};
+use volya_engine::saved_games::WriteFailure;
 use volya_engine::scene::Scene;
 use wasm_bindgen::JsValue;
 
@@ -91,6 +92,10 @@ thread_local! {
     /// Why writes of the game's log file failed, for the log to say
     /// (console-log.md 3.9) at the next frame.
     static LOG_FILE_FAILED: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
+    /// How the saved-games folder's writes went, in the order the I/O
+    /// worker took them, for the game at the next frame (sav.md 1.4).
+    static SAVES_WRITTEN: RefCell<Vec<(String, Result<(), WriteFailure>)>> =
+        const { RefCell::new(Vec::new()) };
     /// The output size in pixels, as the canvas was last sized.
     static RESOLUTION: RefCell<Resolution> = const { RefCell::new(Resolution::new(1024, 768)) };
     /// Whether an `immersive-vr` WebXR session is active (`xr_set_active`).
@@ -251,6 +256,7 @@ pub async fn launch() -> Result<serde_json::Value, JsValue> {
         web_sys::console::error_1(&e);
         Default::default()
     });
+    let saves = saves.with_folder(crate::game::SAVED_GAMES_PATH);
     crate::game::io_idle().await;
     // The renderer released at the last game's exit, made again.
     crate::gpu::restore();
@@ -633,10 +639,14 @@ pub fn frame(time: f64) {
                 ring.forget_saved_snapshot(&path);
             }
             wasm_bindgen_futures::spawn_local(async move {
-                if let Err(e) = crate::game::write_saved_file(&path, &bytes).await {
-                    web_sys::console::error_1(&e);
+                let outcome = crate::game::write_saved_file(&path, &bytes).await;
+                if active() {
+                    SAVES_WRITTEN.with(|w| w.borrow_mut().push((path, outcome)));
                 }
             });
+        }
+        for (path, outcome) in SAVES_WRITTEN.with(|w| std::mem::take(&mut *w.borrow_mut())) {
+            app.save_written(&path, outcome);
         }
         // A command took effect: the settings again where they changed,
         // unless only typed commands changed them, which the game's log

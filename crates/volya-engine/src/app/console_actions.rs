@@ -15,6 +15,7 @@ use crate::core::input::Input;
 use crate::saved_games::{FORBIDDEN, quick_save_name, save_path};
 use crate::scripts::SERVER_OPTIONS;
 use crate::title_menu::TitleMenu;
+use volya_engine_formats::cp1251;
 use volya_engine_formats::sav;
 
 use super::{App, NewGame, Phase, display_mode_request, supersample, video_mode};
@@ -60,6 +61,18 @@ const MULTIPLAYER: &[&str] = &[
     "sv_unbanplayer_ip",
     "sv_votestop",
 ];
+
+/// sav.md 1.4 step 4: the original's writer copies save `name` into
+/// 520-byte buffers, appending `.sav` and prefixing the saved-games
+/// folder's full path `folder` with size-checked string functions, which
+/// fail when the name's length `L` in bytes is 258 or more, or `L` + 4 >
+/// 519 − 2·`P`, `P` the folder's length (with its final `\`). The name's
+/// bytes are its characters' in the game's code page.
+fn name_too_long(name: &str, folder: &str) -> bool {
+    let bytes = |t: &str| cp1251::encode(t).map_or(t.len(), |b| b.len()) as i64;
+    let (l, p) = (bytes(name), bytes(folder));
+    l >= 258 || l + 4 > 519 - 2 * p
+}
 
 /// What `start`'s argument asks for (steering-the-original.md 3.2).
 #[derive(Debug, PartialEq, Eq)]
@@ -230,17 +243,26 @@ impl App {
         self.screens.menu_opened();
     }
 
-    /// `save N` (save-load-screens.md 8.1, 8.2; sav.md 1.1, 1.3): refused
-    /// with only its log line outside a single-player game (without a
-    /// level, our reading: no game is running), when the player
+    /// `save N` (save-load-screens.md 8.1, 8.2; sav.md 1.1, 1.3, 1.4):
+    /// refused with only its log line outside a single-player game
+    /// (without a level, our reading: no game is running), when the player
     /// character's health is not above 0, or for a name holding one of
-    /// [`FORBIDDEN`]. Otherwise the running game's save is written to
-    /// `<N>.sav` in the saved-games folder, an empty `N` being the
-    /// quick-save name, and `N` is remembered as the last save.
+    /// [`FORBIDDEN`]; nothing written, the last save unchanged (1.4 step
+    /// 1). Otherwise the writer runs with `N`, an empty `N` being the
+    /// quick-save name: `N` is remembered as the last save first (step 3),
+    /// a name too long for the original's path buffers ends the game
+    /// ([`name_too_long`], step 4), and the running game's save is handed
+    /// to the platform to write as `<N>.sav` in the saved-games folder;
+    /// how the write went ([`App::save_written`], steps 6 and 7) is
+    /// logged when the platform reports it.
     ///
     /// A save the engine cannot build (a state no spec describes yet, e.g.
     /// an item kind without a described record) writes nothing and is
     /// reported in the diagnostics only: the original has no such case.
+    /// The original's fatal failures building the body (step 5: a script
+    /// writer's error, #1425 and #1087; an empty object state, which every
+    /// state writer here rules out; memory exhaustion) have no path here
+    /// yet.
     fn save_game(&mut self, argument: &str) {
         let Some(Phase::Level { level, .. }) = &mut self.phase else {
             self.console.log_mut().message("for single-mode only");
@@ -259,6 +281,17 @@ impl App {
             "" => quick_save_name(),
             n => n.to_owned(),
         };
+        // TODO(#1436): the HUD message `game_saved` (save-load-screens.md
+        // 8.3) and TODO(#1421): the picture `<N>.dds` (8.4) follow the
+        // save request whatever the writer did (sav.md 1.4).
+        self.console.set_last_save(&name);
+        if name_too_long(&name, self.screens.saves().folder()) {
+            // TODO(#1012): reported as a failed check of this condition
+            // with an empty message (console-log.md 3.8).
+            self.failed
+                .get_or_insert("error handler is invoked!".to_owned());
+            return;
+        }
         let bytes = match level.save().and_then(|s| s.write()) {
             Ok(bytes) => bytes,
             Err(e) => {
@@ -266,10 +299,9 @@ impl App {
                 return;
             }
         };
-        self.screens.write_save(&save_path(&name), bytes);
-        self.console.set_last_save(&name);
-        // TODO(#1421): the picture `<N>.dds` (save-load-screens.md 8.4).
-        // TODO(#1436): the HUD message `game_saved` (8.3).
+        let path = save_path(&name);
+        self.screens.write_save(&path, bytes);
+        self.saving.push((path, name));
     }
 
     /// `main_menu` (title-menu.md 2, save-load-screens.md 2): `open`, or

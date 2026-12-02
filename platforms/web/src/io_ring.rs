@@ -1189,6 +1189,7 @@ mod wasm {
     use js_sys::{
         Array, Atomics, Int32Array, Object, Promise, Reflect, SharedArrayBuffer, Uint8Array,
     };
+    use volya_engine::saved_games::WriteFailure;
     use wasm_bindgen::closure::Closure;
     use wasm_bindgen::{JsCast, JsValue};
     use wasm_bindgen_futures::JsFuture;
@@ -1910,12 +1911,46 @@ mod wasm {
 
         /// Drops any held snapshot of file `path` (relative to
         /// `savedgames/`, `\` between folders), whose contents change, and
-        /// writes it in OPFS with `bytes`, replacing it, the folder made
-        /// if missing.
-        pub async fn write_saved_file(&self, path: &str, bytes: &[u8]) -> Result<(), JsValue> {
+        /// writes it in OPFS with `bytes` as the original's writer does
+        /// (docs/formats/sav.md 1.4): the folder made if missing, the file
+        /// opened and truncated, then written. A failure to open it leaves
+        /// it as it was; a write failing once it is open leaves what
+        /// reached it. Each failure carries the browser's message.
+        pub async fn write_saved_file(&self, path: &str, bytes: &[u8]) -> Result<(), WriteFailure> {
             self.forget_saved_snapshot(path);
-            self.write_namespace_file(&format!("savedgames/{path}"), bytes)
+            let text = |e: JsValue| {
+                Reflect::get(&e, &"message".into())
+                    .ok()
+                    .and_then(|m| m.as_string())
+                    .or_else(|| e.as_string())
+                    .unwrap_or_default()
+            };
+            let path = normalize(&format!("savedgames/{path}"))
+                .map_err(|e| WriteFailure::Open(e.to_string()))?;
+            let copy = Uint8Array::from(bytes);
+            let buf = copy.buffer();
+            let transfer = Array::of1(&buf);
+            let ok = self
+                .call_async(
+                    "write_save",
+                    |m| {
+                        let _ = Reflect::set(m, &"path".into(), &path.into());
+                        let _ = Reflect::set(m, &"bytes".into(), &copy);
+                    },
+                    Some(&transfer),
+                )
                 .await
+                .map_err(|e| WriteFailure::Open(text(e)))?;
+            let field = |name: &str| {
+                Reflect::get(&ok, &name.into())
+                    .ok()
+                    .and_then(|v| v.as_string())
+            };
+            match (field("failed").as_deref(), field("error")) {
+                (Some("open"), error) => Err(WriteFailure::Open(error.unwrap_or_default())),
+                (Some(_), error) => Err(WriteFailure::Write(error.unwrap_or_default())),
+                (None, _) => Ok(()),
+            }
         }
 
         /// Deletes `user.ltx`, `savedgames/` and `logs/` under the OPFS

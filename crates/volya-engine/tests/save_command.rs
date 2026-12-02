@@ -88,6 +88,10 @@ fn save_writes_the_running_game_to_the_saved_games_folder() {
     let saves = app.saved_games();
     assert!(saves.is_valid("all.sav"));
     assert!(saves.last_save_valid(Some("all")));
+    // The writer's line once the platform reports the file written (1.4).
+    app.save_written("all.sav", Ok(()));
+    let line = "* Game all.sav is successfully saved to file 'all.sav'";
+    assert_eq!(app.console().log().iter().last().map(|l| &**l), Some(line));
     let save = Save::read(&written[0].1).unwrap();
     // Made at the New Game start, 01.05.2012 05:30:00 (sav.md 12).
     assert_eq!(save.game_time.time, 63_471_533_400_000);
@@ -131,6 +135,11 @@ fn save_writes_the_running_game_to_the_saved_games_folder() {
     assert!(saves.is_valid("probe.sav"));
     assert!(saves.rows(false).iter().any(|r| r.name == "probe"));
     assert_eq!(&saves.read("probe.sav").unwrap().unwrap(), &**bytes);
+    // The writer's line once the platform reports the file written
+    // (sav.md 1.4; no folder path given here).
+    app.save_written("probe.sav", Ok(()));
+    let line = "* Game probe.sav is successfully saved to file 'probe.sav'";
+    assert_eq!(app.console().log().iter().last().map(|l| &**l), Some(line));
 
     // Read back as the game's state: the spawn file's binding, the
     // player's record first (sav.md 7.1) where the player stands.

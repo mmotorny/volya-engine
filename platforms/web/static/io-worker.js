@@ -941,6 +941,46 @@ async function handleAsyncRequest(req) {
       });
       return {};
     }
+    // A saved game's file, written as the original's writer writes it
+    // (docs/formats/sav.md 1.4): the folders made, the file opened and
+    // truncated, then written; closing is not checked. A failure is a
+    // reply, `failed` "open" (the file as it was) or "write" (the file
+    // keeps what reached it), with the error's text.
+    case "write_save": {
+      const parts = normalizeParts(req.path);
+      const rel = parts.slice(1).join("\\");
+      const snapId = snapshotIdsByPath.get(rel);
+      if (snapId !== undefined) {
+        snapshots.delete(snapId);
+        snapshotIdsByPath.delete(rel);
+      }
+      const bytes = req.bytes instanceof Uint8Array ? req.bytes : new Uint8Array(req.bytes);
+      let handle;
+      try {
+        handle = await withConfigRetry(() => openReadWrite(namespaceDir, parts.join("/")));
+        handle.truncate(0);
+      } catch (error) {
+        try {
+          handle?.close();
+        } catch {
+          // Not checked.
+        }
+        return { failed: "open", error: errorText(error) };
+      }
+      try {
+        if (bytes.byteLength > 0) handle.write(bytes, { at: 0 });
+      } catch (error) {
+        return { failed: "write", error: errorText(error) };
+      } finally {
+        try {
+          handle.flush();
+          handle.close();
+        } catch {
+          // Not checked.
+        }
+      }
+      return {};
+    }
     case "read_file": {
       const path = normalizeParts(req.path).join("/");
       const slotEntry = writableHandles.find((e) => e?.path === path);

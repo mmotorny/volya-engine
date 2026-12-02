@@ -50,7 +50,7 @@ use crate::quick_info::{HintLine, QuickInfo};
 use crate::render::present::Presentation;
 use crate::render::world::Filtering;
 use crate::save_load::FieldFont;
-use crate::saved_games::{SavedGames, save_path};
+use crate::saved_games::{SavedGames, WriteFailure, save_path};
 use crate::scene::{Scene, Sprite, TextureId};
 use crate::script::dialogs::Event as DialogEvent;
 use crate::script::entry_points::{EngineCall, GameScripts};
@@ -820,6 +820,10 @@ pub struct App {
     /// A fatal error met during this update, taken by [`App::fatal`] at
     /// its end.
     failed: Option<String>,
+    /// The saves written whose writes the platform has not reported, in
+    /// order: the file's path in the saved-games folder and the save's
+    /// name (sav.md 1.4).
+    saving: Vec<(String, String)>,
     /// The game type of the latest game started in this run
     /// (loading-screen.md section 5).
     game_type: Option<&'static str>,
@@ -1207,6 +1211,7 @@ impl App {
             loads: 0,
             error: None,
             failed: None,
+            saving: Vec::new(),
             game_type: None,
             server_options: crate::scripts::SERVER_OPTIONS.to_owned(),
             prefetched: None,
@@ -1394,6 +1399,41 @@ impl App {
     /// [`App::take_deleted_saves`].
     pub fn take_written_saves(&mut self) -> Vec<(String, std::rc::Rc<Vec<u8>>)> {
         self.screens.take_written()
+    }
+
+    /// The platform's write of file `path` of the saved-games folder (the
+    /// earliest of [`App::take_written_saves`] not yet reported) went as
+    /// `outcome` (sav.md 1.4). A save's writer logs
+    /// `* Game <name>.sav is successfully saved to file '<path>'` when the
+    /// file was written, and also when it could not be opened (step 6),
+    /// after `!Can't write file: '<path>'. Error: '<text>'.`
+    /// (console-log.md 3.9), and the game goes on; a write that failed once
+    /// the file was open is fatal (step 7): the game ends at the next
+    /// update. `<path>` is the file's full path in lower case.
+    pub fn save_written(&mut self, path: &str, outcome: Result<(), WriteFailure>) {
+        self.screens.saves_mut().written(path, &outcome);
+        let Some(i) = self.saving.iter().position(|(p, _)| p == path) else {
+            return;
+        };
+        let (_, name) = self.saving.remove(i);
+        let full = format!("{}{path}", self.screens.saves().folder()).to_lowercase();
+        let log = self.console.log_mut();
+        match outcome {
+            Ok(()) => {}
+            Err(WriteFailure::Open(text)) => log.cannot_write(&full, &text),
+            Err(WriteFailure::Write(text)) => {
+                // TODO(#1012): reported as a failed check with this
+                // message and the error as its argument (console-log.md
+                // 3.8, 3.9).
+                self.failed.get_or_insert(format!(
+                    "Can't write mem block to file. Disk maybe full. {text}"
+                ));
+                return;
+            }
+        }
+        log.message(&format!(
+            "* Game {name}.sav is successfully saved to file '{full}'"
+        ));
     }
 
     /// The saved-games folder as the game sees it.
@@ -2137,13 +2177,17 @@ impl App {
                         // it is made (our reading: with its server objects
                         // registered in the scripts), with no picture and no
                         // message (save-load-screens.md 10), and remembered
-                        // as the last save (sav.md 1.3).
+                        // as the last save (sav.md 1.3) before anything
+                        // else (1.4 step 3); its write is logged as the
+                        // platform reports it ([`App::save_written`]).
                         if step.is_ok() && ran == Some(Stage::CreatingNewGame) && !loads_save {
                             let name = (self.server_options.split('/').next()).unwrap_or_default();
+                            self.console.set_last_save(name);
                             match loading.new_game_save().and_then(|s| s.write()) {
                                 Ok(bytes) => {
-                                    self.screens.write_save(&save_path(name), bytes);
-                                    self.console.set_last_save(name);
+                                    let path = save_path(name);
+                                    self.screens.write_save(&path, bytes);
+                                    self.saving.push((path, name.to_owned()));
                                 }
                                 // A save the engine cannot build (a state no
                                 // spec describes yet) is reported in the
@@ -4117,6 +4161,88 @@ mod tests {
     /// How many log lines are `line`.
     fn logged(app: &App, line: &str) -> usize {
         app.console().log().iter().filter(|l| *l == line).count()
+    }
+
+    /// sav.md 1.4 steps 3 and 4: the writer remembers the name as the
+    /// last save before anything else, so a save that is then not written
+    /// leaves it named; a name of `L` bytes with `L` ≥ 258, or `L` + 4 >
+    /// 519 − 2·`P` for a folder path of `P` bytes, ends the game with
+    /// nothing written.
+    #[test]
+    fn save_remembers_the_name_first_and_a_name_too_long_is_fatal() {
+        let (tree, mut app, mut input, mut audio) = in_level_with_inventory();
+        // The unit tests' empty level has no save to build: nothing is
+        // written, yet the name is remembered.
+        app.exec("save probe");
+        app.update(&tree, 32.0, &mut input, &mut audio);
+        assert_eq!(app.console().last_save(), Some("probe"));
+        assert!(app.take_written_saves().is_empty());
+
+        for (folder, longest) in [("", 257), (&*"p".repeat(200), 115)] {
+            let (tree, mut app, mut input, mut audio) = in_level_with_inventory();
+            app.set_saved_games(SavedGames::default().with_folder(folder));
+            app.exec(&format!("save {}", "a".repeat(longest)));
+            app.update(&tree, 32.0, &mut input, &mut audio);
+            assert!(matches!(app.state(), AppState::Level { .. }), "{longest}");
+            let name = "я".repeat(longest + 1);
+            app.exec(&format!("save {name}"));
+            app.update(&tree, 48.0, &mut input, &mut audio);
+            assert!(matches!(app.state(), AppState::Menu { .. }), "{longest}");
+            assert!(logged(&app, "[error]Arguments     : error handler is invoked!") == 1);
+            assert_eq!(app.console().last_save(), Some(&*name));
+            assert!(app.take_written_saves().is_empty());
+        }
+    }
+
+    /// sav.md 1.4 steps 6 and 7: the writer's success line follows a write
+    /// done and one that could not open the file (after console-log.md
+    /// 3.9's line, the file not listed); a write failing once the file is
+    /// open ends the game.
+    #[test]
+    fn save_writes_are_logged_as_the_platform_reports_them() {
+        let (tree, mut app, mut input, mut audio) = in_level_with_inventory();
+        app.set_saved_games(SavedGames::default().with_folder("root\\savedgames\\"));
+        let write = |app: &mut App, name: &str| {
+            let path = crate::saved_games::save_path(name);
+            app.screens
+                .write_save(&path, crate::saved_games::tests::VALID.to_vec());
+            app.saving.push((path, name.to_owned()));
+        };
+        write(&mut app, "a");
+        write(&mut app, "b");
+        app.save_written("a.sav", Ok(()));
+        let denied = WriteFailure::Open("Permission denied".into());
+        app.save_written("b.sav", Err(denied));
+        let log = app.console().log();
+        assert_eq!(
+            log.iter().rev().take(3).rev().collect::<Vec<_>>(),
+            [
+                "* Game a.sav is successfully saved to file 'root\\savedgames\\a.sav'",
+                "!Can't write file: 'root\\savedgames\\b.sav'. Error: 'Permission denied'.",
+                "* Game b.sav is successfully saved to file 'root\\savedgames\\b.sav'",
+            ]
+        );
+        let rows = app.saved_games().rows(false);
+        assert_eq!(rows.iter().map(|r| &*r.name).collect::<Vec<_>>(), ["a"]);
+
+        write(&mut app, "c");
+        app.save_written("c.sav", Err(WriteFailure::Write("Quota exceeded".into())));
+        assert_eq!(
+            logged(
+                &app,
+                "* Game c.sav is successfully saved to file 'root\\savedgames\\c.sav'"
+            ),
+            0
+        );
+        app.update(&tree, 32.0, &mut input, &mut audio);
+        assert!(matches!(app.state(), AppState::Menu { .. }));
+        assert_eq!(
+            logged(
+                &app,
+                "[error]Arguments     : Can't write mem block to file. Disk maybe full. Quota exceeded"
+            ),
+            1
+        );
     }
 
     /// save-load-screens.md 8.1: `save` refused with only its log line

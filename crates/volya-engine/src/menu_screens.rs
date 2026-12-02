@@ -121,6 +121,10 @@ impl MenuScreens {
         &self.saves
     }
 
+    pub fn saves_mut(&mut self) -> &mut SavedGames {
+        &mut self.saves
+    }
+
     pub fn set_saves(&mut self, saves: SavedGames) {
         self.saves = saves;
     }
