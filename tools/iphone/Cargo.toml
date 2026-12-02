@@ -1,0 +1,24 @@
+# SPDX-FileCopyrightText: 2026 Maksym Motorny
+# SPDX-License-Identifier: BSD-3-Clause
+
+[package]
+name = "volya-engine-iphone"
+description = "Volya Engine's iphone tool: a driven Safari session on a tethered iPhone, importing the game from the Mac and playing a level."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[lints]
+workspace = true
+
+[[bin]]
+name = "iphone"
+path = "src/main.rs"
+
+[dependencies]
+serde_json.workspace = true
+volya-engine-common = { path = "../common" }
+volya-engine-devserver = { path = "../devserver" }
+volya-engine-suite = { path = "../suite" }

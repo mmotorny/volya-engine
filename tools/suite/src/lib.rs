@@ -241,6 +241,21 @@ fn serve(
     tests: &Path,
     kept: bool,
 ) -> Result<(Arc<Server>, u16, Receiver<String>)> {
+    let (server, reports) = server(dist, next, tests)?;
+    let (port, listeners) = listen(kept)?;
+    let server = Arc::new(server);
+    for listener in listeners {
+        let server = Arc::clone(&server);
+        thread::spawn(move || server.run_shared(listener));
+    }
+    Ok((server, port, reports))
+}
+
+/// The dev server the suites run on, for the sites `dist` and `next` and
+/// the suites in `tests` (their own directory, not a link to it), serving
+/// VOLYA_GOG_INSTALLER, VOLYA_DUMP_DIR and VOLYA_COMPARE_DIR where set,
+/// with the reports pages post; not yet listening.
+pub fn server(dist: &Path, next: &Path, tests: &Path) -> Result<(Server, Receiver<String>)> {
     let (tx, reports) = mpsc::channel();
     // Cached as GitHub Pages caches, so browser caches are tested too (#446).
     let server = Server::new(dist)
@@ -267,13 +282,7 @@ fn serve(
             None => Ok(s),
         })
         .map_err(|e| format!("dev server: {e}"))?;
-    let (port, listeners) = listen(kept)?;
-    let server = Arc::new(server);
-    for listener in listeners {
-        let server = Arc::clone(&server);
-        thread::spawn(move || server.run_shared(listener));
-    }
-    Ok((server, port, reports))
+    Ok((server, reports))
 }
 
 /// Runs one suite on one target against `server`, printing its report;

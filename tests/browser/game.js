@@ -167,6 +167,76 @@ export let gpu;
 // The size the game draws at (#49), shown scaled to fit the canvas.
 export let render;
 export const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+const quantile = (values, q) => {
+  const sorted = [...values].sort((a, b) => a - b);
+  return sorted[Math.min(sorted.length - 1, Math.floor(q * sorted.length))] ?? NaN;
+};
+const round2 = (v) => +v.toFixed(2);
+/** `values`' count, median, 90th and 99th percentiles and maximum. */
+export const summary = (values) => ({
+  n: values.length,
+  p50: round2(quantile(values, 0.5)),
+  p90: round2(quantile(values, 0.9)),
+  p99: round2(quantile(values, 0.99)),
+  max: round2(Math.max(...values)),
+});
+
+/** Whether the browser reports long tasks (`longtask` entries). */
+export const longTasks = PerformanceObserver.supportedEntryTypes?.includes("longtask");
+
+/**
+ * The level's frames while `during` runs: the engine's frames from the
+ * `heap_log` op (intervals between their animation-frame times and the CPU
+ * time of each, on whichever thread runs the engine), the page's own
+ * animation-frame intervals and its long tasks, where the browser has them.
+ */
+export async function measureWindow(during) {
+  const page = [];
+  let last = null;
+  let running = true;
+  const tick = (t) => {
+    if (last !== null) page.push(t - last);
+    last = t;
+    if (running) requestAnimationFrame(tick);
+  };
+  requestAnimationFrame(tick);
+  const tasks = [];
+  const observer = longTasks ? new PerformanceObserver((list) => tasks.push(...list.getEntries().map((e) => e.duration))) : null;
+  observer?.observe({ type: "longtask" });
+  await volya.call("heap_log", { on: true });
+  try {
+    await during();
+  } finally {
+    running = false;
+    observer?.disconnect();
+  }
+  const log = (await volya.call("heap_log", { on: false })).filter((e) => e.phase === "level");
+  assert(log.length > 10, `${log.length} level frames logged`);
+  const intervals = [];
+  for (let i = 1; i < log.length; i++) intervals.push(log[i].time_ms - log[i - 1].time_ms);
+  return {
+    interval: summary(intervals),
+    cpu: summary(log.map((e) => e.cpu_ms)),
+    page: summary(page),
+    long_tasks: longTasks
+      ? { n: tasks.length, ms: round2(tasks.reduce((a, b) => a + b, 0)), max: round2(Math.max(0, ...tasks)) }
+      : null,
+  };
+}
+
+/** A key's `keydown` (`down`) or `keyup` on the page, by code. */
+export const press = (code, down) =>
+  document.body.dispatchEvent(new KeyboardEvent(down ? "keydown" : "keyup", { code, bubbles: true, cancelable: true }));
+
+/**
+ * A measuring window's figures in a line: the engine's frame intervals and
+ * CPU times, and the page's long tasks where it has them.
+ */
+export const windowLine = (w) =>
+  `interval p50 ${w.interval.p50}/p99 ${w.interval.p99}/max ${w.interval.max} ms, CPU p50 ${w.cpu.p50}/p99 ${w.cpu.p99}/max ${w.cpu.max} ms` +
+  (w.long_tasks ? `, ${w.long_tasks.n} long tasks (${w.long_tasks.ms} ms)` : "");
+
 /**
  * WebGL 2's calls per frame over 2 s (`debug_gl_calls`): the total and the
  * most frequent kinds; and, from the diagnostic log meanwhile, where it is

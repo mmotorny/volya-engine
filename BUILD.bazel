@@ -36,6 +36,7 @@ PACKAGES = [
     "//tools/frames-receive",
     "//tools/gc",
     "//tools/gog-extract",
+    "//tools/iphone",
     "//tools/log-worker",
     "//tools/logs",
     "//tools/measure",

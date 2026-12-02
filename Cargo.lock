@@ -1598,6 +1598,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "volya-engine-iphone"
+version = "0.1.0"
+dependencies = [
+ "serde_json",
+ "volya-engine-common",
+ "volya-engine-devserver",
+ "volya-engine-suite",
+]
+
+[[package]]
 name = "volya-engine-logs"
 version = "0.1.0"
 dependencies = [

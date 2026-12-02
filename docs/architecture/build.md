@@ -166,6 +166,7 @@ One test target per suite and target: `//tests/browser:<suite>_<target>` (e.g. `
 - Heavy tests gate themselves: the runner and game-data tests call the memory gate (at least 20% free) before starting, so Bazel's parallel tests never start a browser into pressure; time waiting counts against an `eternal` timeout.
 - Builds: Bazel's `--local_resources=memory=HOST_RAM*.5` (`.bazelrc`) caps what it schedules; before a build or `bazel test` an agent runs `bazel run //tools/wait-memory` (cached, instant), as today.
 - The Simulator lock (`/tmp/volya-engine-simulator.lock`, held by PID) is taken by each iphone suite's runner; `exclusive` keeps one per invocation, the lock one per machine.
+- The tethered iPhone's lock (`volya-engine-iphone.lock` beside the Simulator's, the same kind) is taken by `tools/iphone`; a run finding it held fails at once instead of waiting (AGENTS.md: no agent queues behind another's work).
 
 ## Commands
 

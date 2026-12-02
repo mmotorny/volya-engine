@@ -44,9 +44,12 @@ pub fn wait_memory() -> Result {
     }
 }
 
-fn lock_dir() -> PathBuf {
-    std::env::temp_dir().join("volya-engine-simulator.lock")
+fn lock_dir(name: &str) -> PathBuf {
+    std::env::temp_dir().join(format!("volya-engine-{name}.lock"))
 }
+
+const SIMULATOR: &str = "simulator";
+const PHONE: &str = "iphone";
 
 /// Whether process `pid` exists.
 pub fn alive(pid: u32) -> bool {
@@ -59,20 +62,22 @@ pub fn alive(pid: u32) -> bool {
 
 /// The PID in the iOS Simulator's lock, if it is held.
 pub fn simulator_holder() -> Option<u32> {
-    fs::read_to_string(lock_dir().join("pid"))
+    fs::read_to_string(lock_dir(SIMULATOR).join("pid"))
         .ok()?
         .trim()
         .parse()
         .ok()
 }
 
-/// The iOS Simulator held by this process until dropped: a lock directory
-/// with the holder's PID; a lock whose holder is gone is taken over.
-pub struct SimulatorLock(PathBuf);
+/// A device held by this process until dropped: a lock directory with the
+/// holder's PID; a lock whose holder is gone is taken over.
+struct DirLock(PathBuf);
 
-impl SimulatorLock {
-    pub fn acquire() -> Result<Self> {
-        let dir = lock_dir();
+impl DirLock {
+    /// Takes lock `name` of `what`, waiting for its holder when `wait`,
+    /// otherwise failing at once when it is held.
+    fn take(name: &str, what: &str, wait: bool) -> Result<Self> {
+        let dir = lock_dir(name);
         let mut told = false;
         loop {
             match fs::create_dir(&dir) {
@@ -88,11 +93,11 @@ impl SimulatorLock {
                         let _ = fs::remove_dir_all(&dir);
                         continue;
                     }
+                    if !wait {
+                        return Err(format!("{what} is held by pid {}", holder.trim()));
+                    }
                     if !told {
-                        println!(
-                            "==> Waiting for the iOS Simulator (held by pid {})",
-                            holder.trim()
-                        );
+                        println!("==> Waiting for {what} (held by pid {})", holder.trim());
                         told = true;
                     }
                     thread::sleep(Duration::from_secs(10));
@@ -103,8 +108,29 @@ impl SimulatorLock {
     }
 }
 
-impl Drop for SimulatorLock {
+impl Drop for DirLock {
     fn drop(&mut self) {
         let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+/// The iOS Simulator held by this process until dropped, waiting for
+/// another holder.
+pub struct SimulatorLock(#[allow(dead_code)] DirLock);
+
+impl SimulatorLock {
+    pub fn acquire() -> Result<Self> {
+        DirLock::take(SIMULATOR, "the iOS Simulator", true).map(Self)
+    }
+}
+
+/// The tethered iPhone held by this process until dropped, one driven
+/// session at a time (`tools/iphone`); failing at once when another process
+/// holds it, so no agent queues behind another's run.
+pub struct PhoneLock(#[allow(dead_code)] DirLock);
+
+impl PhoneLock {
+    pub fn acquire() -> Result<Self> {
+        DirLock::take(PHONE, "the tethered iPhone", false).map(Self)
     }
 }

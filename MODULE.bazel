@@ -73,6 +73,7 @@ crate.from_cargo(
         "//tools/frames-receive:Cargo.toml",
         "//tools/gc:Cargo.toml",
         "//tools/gog-extract:Cargo.toml",
+        "//tools/iphone:Cargo.toml",
         "//tools/logs:Cargo.toml",
         "//tools/measure:Cargo.toml",
         "//tools/parity:Cargo.toml",

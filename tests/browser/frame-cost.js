@@ -19,28 +19,23 @@
 // page's first task after that frame.
 
 import { assert } from "./harness.js";
-import { keptSetup, keptTeardown, needsGame, sleep, state } from "./game.js";
+import {
+  keptSetup,
+  keptTeardown,
+  longTasks,
+  measureWindow,
+  needsGame,
+  press,
+  sleep,
+  state,
+  summary,
+  windowLine,
+} from "./game.js";
 
 const ROUNDS = 3;
 const SETTLE_MS = 3000;
 const WINDOW_MS = 10000;
 const LATENCY = 30;
-
-const quantile = (values, q) => {
-  const sorted = [...values].sort((a, b) => a - b);
-  return sorted[Math.min(sorted.length - 1, Math.floor(q * sorted.length))] ?? NaN;
-};
-const round = (v) => +v.toFixed(2);
-const summary = (values) => ({
-  n: values.length,
-  p50: round(quantile(values, 0.5)),
-  p90: round(quantile(values, 0.9)),
-  p99: round(quantile(values, 0.99)),
-  max: round(Math.max(...values)),
-});
-
-const press = (code, down) =>
-  document.body.dispatchEvent(new KeyboardEvent(down ? "keydown" : "keyup", { code, bubbles: true, cancelable: true }));
 
 // The page's next task, without a timer's clamping.
 const channel = new MessageChannel();
@@ -51,43 +46,6 @@ const nextTask = () =>
     waiting.push(resolve);
     channel.port2.postMessage(null);
   });
-
-const longTasks = PerformanceObserver.supportedEntryTypes?.includes("longtask");
-
-/** The page's animation-frame intervals and long tasks while `during` runs, with the engine's frames. */
-async function measureWindow(during) {
-  const page = [];
-  let last = null;
-  let running = true;
-  const tick = (t) => {
-    if (last !== null) page.push(t - last);
-    last = t;
-    if (running) requestAnimationFrame(tick);
-  };
-  requestAnimationFrame(tick);
-  const tasks = [];
-  const observer = longTasks ? new PerformanceObserver((list) => tasks.push(...list.getEntries().map((e) => e.duration))) : null;
-  observer?.observe({ type: "longtask" });
-  await volya.call("heap_log", { on: true });
-  try {
-    await during();
-  } finally {
-    running = false;
-    observer?.disconnect();
-  }
-  const log = (await volya.call("heap_log", { on: false })).filter((e) => e.phase === "level");
-  assert(log.length > 10, `${log.length} level frames logged`);
-  const intervals = [];
-  for (let i = 1; i < log.length; i++) intervals.push(log[i].time_ms - log[i - 1].time_ms);
-  return {
-    interval: summary(intervals),
-    cpu: summary(log.map((e) => e.cpu_ms)),
-    page: summary(page),
-    long_tasks: longTasks
-      ? { n: tasks.length, ms: round(tasks.reduce((a, b) => a + b, 0)), max: round(Math.max(0, ...tasks)) }
-      : null,
-  };
-}
 
 /** Keydown to the first state showing the view turned, ms. */
 async function latency() {
@@ -181,9 +139,7 @@ export const tests = {
     }
     const report = { long_tasks_observed: longTasks, rounds };
     console.log(`frame-cost ${JSON.stringify(report)}`);
-    const line = (w) =>
-      `interval p50 ${w.interval.p50}/p99 ${w.interval.p99}/max ${w.interval.max} ms, CPU p50 ${w.cpu.p50}/p99 ${w.cpu.p99}/max ${w.cpu.max} ms` +
-      (w.long_tasks ? `, ${w.long_tasks.n} long tasks (${w.long_tasks.ms} ms)` : "");
+    const line = windowLine;
     return (
       rounds
         .map(
