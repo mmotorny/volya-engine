@@ -30,9 +30,10 @@ Builds on (not repeated here):
   taken item goes, 3.3; the active slot and the pending active slot, 3.3; eating, 5), `docs/behavior/use-action.md`
   (cited as `use`: inventory boxes, 5; the take request, its server log lines and event 1, and event 3, 9.2),
   `docs/behavior/player-hits.md` (hit types *t* 0 … 10, the outfit's protections *p_t* and condition *c*),
-  `docs/behavior/character-identity.md` (specific characters, money), `docs/behavior/original-determinism.md`
-  2.2 (the generator step), `docs/behavior/console-log.md` 3.8 (failed checks), `docs/formats/sav.md` (an
-  object's **state flags** and an ammunition object's **rounds left**, in its state and its update),
+  `docs/behavior/character-identity.md` (cited as `identity`: specific characters, money),
+  `docs/behavior/original-determinism.md` 2.2 (the generator step), `docs/behavior/console-log.md` 3.8 (failed checks), `docs/formats/sav.md` (an
+  object's **state flags** and an ammunition object's **rounds left**, in its state and its update; the Trader-like
+  block, 7.4; client data, 8),
   `docs/formats/ltx-config.md` (sections and keys).
 
 Conventions:
@@ -62,7 +63,7 @@ Conventions:
 `checks/script-api-inventory/run_all.py` (`python3 -I run_all.py`): it reads the game library's bytes and run-time
 type information, the evidence of read-only headless static analysis (produced by `gh.py` beside it; spec M's
 registration evidence as M's checks produced it), the listing, the scoping spec's scan and the shipped scripts.
-All checks pass (`ALL PASS 38`).
+All checks pass (`ALL PASS 39`).
 
 ## 1. What this spec owns
 
@@ -358,12 +359,44 @@ The sums wrap modulo 2³² (a transfer of more than `obj` has gives it a very la
 the three tests that `obj` (or `to`) is an owner: on another object they reach through no owner (**believed**: the
 program crashes) [S-19]. Setting an owner's money: when the owner's specific character has the attribute
 `infinitive` of its `money` element set (read as an integer, non-zero = set), the money becomes the larger of the
-old and the new value (so it never falls); otherwise the new value [S-19]. Each setting also sends event 32 for the
-owner with the new money, and the server stores it as the owner's money on its side (**believed**: the money a
-saved game holds) [S-19, S-14].
+old and the new value (so it never falls); otherwise the new value [S-19]. Each setting by these members also sends
+event 32 for the owner with the new money, and the server stores it as the money of the owner's simulation record:
+the `u32` money of its Trader-like block (`sav` 7.4), which a saved game holds [S-19, S-14, S-36].
 
 For example `dialogs.relocate_money` gives the player `num` with `give_money(num)`, or moves `num` from the player
 to the partner with `db.actor:transfer_money(num, victim)` [S-25].
+
+### 6.1 The money when an owner comes online
+
+A stalker, the trader and the player each get their money when their online object is made from their simulation
+record (when they come online), in this order [S-36]:
+
+1. Their inventory-owner part comes online, setting their specific character from the record (whose `money` element
+   gives the `infinitive` attribute above) [S-36].
+2. The object comes online. If the record's client data (`sav` 8) is not empty, it is applied: its inventory-owner
+   block (`sav` 8: active slot, two texts, `u32`) ends with the money, which becomes the owner's money directly (no
+   `infinitive` rule, no event); the block is written from the owner's money when client data is collected
+   [S-36]. Later in this step, after the client data, the object's script binder gets `net_spawn`
+   (`docs/behavior/script-api-object-binders.md`), so a binder's `net_spawn` sees the money before step 3 [S-36].
+3. The money is set to the record's money (the Trader-like block's, set when the record was made: `identity` 1.1
+   and 3 step 7) by the setting rule of section 6: with `infinitive`, the larger of the money of step 2 and the
+   record's; otherwise the record's. This setting sends no event 32 [S-36].
+
+So without `infinitive` an owner's money when it comes online is its record's money. With `infinitive`, when the
+client data is not empty, it is the larger of the saved money and the record's. When the client data is empty (an
+owner that was never online, and every owner of `all.spawn` at a New Game, `sav` 8), the money before step 3 is whatever the newly made object's memory holds: nothing in the
+game library sets it before, and the memory is not cleared when the object is made (static); the result is then
+**unestablished** [S-36].
+
+Four shipped specific characters have `infinitive` set: `escape_trader` (`min` = `max` = 100,000) and
+`bar_barman`, `bar_dolg_petrenko`, `yan_general_ecolog` (100,000 … 110,000) [S-36]. For example the trader of the
+beginners' village (`identity`'s worked example: record money 100,000 after the New Game) comes online at a New
+Game with the larger of 100,000 and that unestablished initial value; from 100,000, a scripted `give_money(100)`
+makes it 100,100 (section 6). A stalker without `infinitive` comes online with exactly its record's money, the
+amount drawn for it at the New Game (`identity` 3 step 7).
+
+The other owners (monsters) get no money when they come online: the setting routine is reached on coming online
+only by the stalker, the trader and the player [S-36]; their money is **unestablished**.
 
 ## 7. Ammunition (static)
 
@@ -665,7 +698,7 @@ scripts) per name [S-25]: `object` 41 (51), `money` 10 (10), `active_item` 8 (10
 
 ## 11. Verification facts
 
-All reproduced by `run_all.py` (38 PASS lines, no failure):
+All reproduced by `run_all.py` (39 PASS lines, no failure):
 
 - Scope: 29 listed items, the candidate `invulnerable` (M's), 21 used names, 26 (54) loadable scripts [S-2]; 30
   registered forms paired with implementations [S-3].
@@ -694,6 +727,10 @@ All reproduced by `run_all.py` (38 PASS lines, no failure):
   `can_take`, the useful answers by class [S-33].
 - An ammunition item's rounds and their five writers; a new ammunition object's `box_size` [S-34]; the novices of
   `esc_lager`, their supplies and sections, and the ratings of the worked example [S-35].
+- The money when an owner comes online: the order for the stalker, the trader and the player, the Trader-like
+  block's money and where each record holds that block, the client data's owner block, the binder's `net_spawn`
+  before the setting, the setting without event 32, no earlier initialisation and no clearing of the object's
+  memory, the callers of the setting routine, the four `infinitive` specific characters [S-36].
 
 ## 12. Unestablished
 
@@ -713,6 +750,8 @@ All reproduced by `run_all.py` (38 PASS lines, no failure):
 - The enemy-weapon parameter of the weapon rating (8.5; believed never set to an object).
 - What else changes an ammunition item's rounds through its update data (7.5; believed the server's updates).
 - What `iterate_inventory`'s function may do to the inventory during the iteration (3.3).
+- The money of an owner with `infinitive` that comes online with empty client data (6.1: the initial value the
+  setting compares with); the money of monsters (6.1).
 - Everything that depends on A (argument matching, nil for handle arguments, calls of missing members).
 
 ## Gaps found in review
@@ -720,20 +759,25 @@ All reproduced by `run_all.py` (38 PASS lines, no failure):
 - The item memory's update for a fighter whose memory belongs to a group: after the enemy choice is updated, a
   second walk of the seen, heard and hitting records may run under a group condition, adding to the same list
   before the selection, followed by a second enemy-choice update; when it runs is not stated.
+- Which settings of an owner's money other than the three script members (trade among them) send event 32, and so
+  whether the record's money, which 6.1 step 3 restores, follows those changes.
 
 ## Provenance
 
-- Date: 2026-11-28.
+- Date: 2026-11-28; revised 2026-12-02 (6.1, the money when an owner comes online).
 - Edition: S.T.A.L.K.E.R.: Shadow of Chernobyl, Russian edition (GOG build); the game library identified above;
   the archive file tree of `gamedata.db0` … `gamedata.dbd` as extracted for earlier approved specs
   (`scripts\*.script`, `config\` item and weapon sections, `config\mp\mp_ranks.ltx`,
-  `config\gameplay\character_desc_escape.xml`, `ai\common\weaponeffectiveness.efd`, `spawns\all.spawn`).
+  `config\gameplay\character_desc_*.xml`, `ai\common\weaponeffectiveness.efd`, `spawns\all.spawn`).
 - Analysis: static analysis with Ghidra (headless, read-only) of the registration of these `game_object` members
   and of their argument matching and conversions; of the member implementations and the engine routines they
   reach (the inventory's item lists, slots and slot switching, its update, taking items, the item's section keys,
   trade permissions, eating, the restock routine and its spawning, money and its event, the server's handling of
   the drop, take, destroy, position and money events, the weapon's magazine and ammunition counting, unloading,
-  attachments, the inventory box, the best item and weapon; the evaluation-function files' reader and evaluation
+  attachments, the inventory box, the best item and weapon; the coming online of the stalker, the trader, the
+  player and their inventory-owner part, the object's application of client data and the owner block's reading and
+  writing, the server records' Trader-like part, the client object's construction and the memory allocator of
+  `bin\xrCore.dll`; the evaluation-function files' reader and evaluation
   and the rating's inputs; the fighter's memory update and its item memory, the stalker's and the monsters' item
   tests and values, the weapon comparison and ranks; the ammunition item's rounds and the server's ammunition
   object); run-time type information read from the file bytes; the game data's evaluation-function file decoded;
