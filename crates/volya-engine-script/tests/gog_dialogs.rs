@@ -5,10 +5,11 @@
 //! (docs/behavior/dialog-conditions.md 7.3, cited by section) called as
 //! entry points (script API R 3.2, 3.3) on the shipped scripts, and the
 //! trader's start dialog said with them over the scripts as its world (8):
-//! the story's portions, P's members. The engine members they reach whose
-//! specs are not implemented (K's simulation question, R's `stop_talk`,
-//! S's `object`) are stand-ins of this test that note their calls. Skips
-//! when `VOLYA_GOG_INSTALLER` is unset.
+//! the story's portions, P's members, asked through a New Game's
+//! simulation (K's `has_info`); R's `stop_talk` and S's `object` on the
+//! two characters. Every phrase of the trader's dialogs is
+//! crates/volya-engine/tests/trader_dialogs.rs's. Skips when
+//! `VOLYA_GOG_INSTALLER` is unset.
 
 #[path = "../../volya-engine-formats/tests/support/gog_archives.rs"]
 mod gog_archives;
@@ -25,10 +26,14 @@ use volya_engine_core::console::{Console, ConsoleFiles};
 use volya_engine_core::dialogs::Dialogs;
 use volya_engine_core::dialogs::conditions::{DialogInProgress, DialogWorld};
 use volya_engine_core::info_portions::{Declarations, InfoPortions};
-use volya_engine_core::vfs::StdVfs;
+use volya_engine_core::simulation::graph::Graph;
+use volya_engine_core::simulation::{AlifeConfig, Simulation};
 use volya_engine_core::vfs::db::DbVfs;
+use volya_engine_core::vfs::{StdVfs, read};
 use volya_engine_formats::dialog_files::Dialog;
+use volya_engine_formats::game_graph::GameGraph;
 use volya_engine_formats::model::transform;
+use volya_engine_formats::patrol_path::PatrolPaths;
 use volya_engine_script::Value;
 use volya_engine_script::entry_points::{GameScripts, Startup};
 use volya_engine_script::files::FileSystem;
@@ -36,35 +41,12 @@ use volya_engine_script::game_object::{GameObjects, ObjectClass, SpawnData};
 use volya_engine_script::loader::{Prefix, Scripts};
 use volya_engine_script::object_factory::class_id;
 use volya_engine_script::services::EngineServices;
+use volya_engine_script::simulation::AlifeSimulator;
 use volya_engine_script::story::Story;
 
 const PLAYER: u16 = 0;
 const TRADER: u16 = 7;
 const DIALOG: &str = "escape_trader_start_dialog";
-
-/// The stand-ins: the simulation asked whether object 0 holds a portion
-/// (the player's list, `IP` 2, asked through P's `has_info`), `stop_talk`
-/// and `object`, the last two noting their calls.
-const STAND_INS: &str = r#"
-volya_test = { calls = {} }
-local function note(text) table.insert(volya_test.calls, text) end
-function volya_test.taken()
-  local c = table.concat(volya_test.calls, ", ")
-  volya_test.calls = {}
-  return c
-end
-function volya_test_set_player(handle) volya_test.player = handle end
-local simulation = {}
-function simulation:has_info(id, portion)
-  return id == 0 and volya_test.player:has_info(portion)
-end
-function alife() return simulation end
-game_object.stop_talk = function(self) note("stop_talk " .. self:id()) end
-game_object.object = function(self, section)
-  note("object " .. self:id() .. " " .. section)
-  return nil
-end
-"#;
 
 struct Game {
     scripts: GameScripts,
@@ -104,6 +86,17 @@ fn game() -> Option<Game> {
     let declarations = Arc::new(Declarations::read(tree, &aliases, &system).unwrap());
     let mut dialogs = Dialogs::new(Arc::clone(&declarations));
     let dialog = dialogs.load(tree, &aliases, DIALOG).unwrap();
+    // A New Game's simulation, which `has_alife_info` asks (7.3).
+    let alife_ltx = config::load_aliased(tree, &aliases, "$game_config$", "alife.ltx").unwrap();
+    let spawn_file = read(tree, "gamedata/spawns/all.spawn").unwrap();
+    let graph_file = read(tree, "gamedata/game.graph").unwrap();
+    let mut sim = Simulation::new(
+        Graph::new(GameGraph::parse(&graph_file).unwrap()),
+        PatrolPaths::parse(&spawn_file).unwrap(),
+        AlifeConfig::read(&alife_ltx, &system).unwrap(),
+    );
+    sim.new_game(&spawn_file, &system, &mut |_, _| Ok(5), None)
+        .unwrap();
     let console = Console::new(ConsoleFiles {
         default_controls: Vec::new(),
         presets: Default::default(),
@@ -116,6 +109,7 @@ fn game() -> Option<Game> {
         Rc::new(game),
     )));
     let story = Rc::new(RefCell::new(Story::new()));
+    let alife = Rc::new(RefCell::new(AlifeSimulator::new()));
     let mut scripts = GameScripts::start(Startup {
         trees,
         aliases,
@@ -127,20 +121,22 @@ fn game() -> Option<Game> {
         dialogs: Rc::default(),
         times: Rc::default(),
         sounds: Rc::default(),
-        simulation: Rc::default(),
+        simulation: Rc::clone(&alife),
         window_files: Rc::default(),
         level: Rc::default(),
         effects_and_weather: Rc::default(),
     })
     .unwrap();
+    {
+        let mut a = alife.borrow_mut();
+        a.simulation = Some(sim);
+        a.graph_file = Some(graph_file.into());
+    }
     let s = scripts.scripts();
-    let player =
-        (s.spawn_engine_object(ObjectClass::Player, spawn_data(PLAYER, b"O_ACTOR"))).unwrap();
+    s.spawn_engine_object(ObjectClass::Player, spawn_data(PLAYER, b"O_ACTOR"))
+        .unwrap();
     let trader = ObjectClass::Named("CAI_Trader");
     s.spawn_engine_object(trader, spawn_data(TRADER, b"AI_TRADE"))
-        .unwrap();
-    s.exec("=stand_ins", STAND_INS.as_bytes()).unwrap();
-    s.call("volya_test_set_player", &[Value::Object(player)])
         .unwrap();
     Some(Game {
         scripts,
@@ -161,15 +157,6 @@ fn world<'a>(g: &'a mut Game, held: &[&str]) -> &'a mut Scripts {
         s.give_to_player(id).unwrap();
     }
     s
-}
-
-/// The stand-ins' calls since the last time.
-fn taken(s: &mut Scripts) -> String {
-    let r = s.exec("=taken", b"return volya_test.taken()").unwrap();
-    match r.as_slice() {
-        [Value::String(s)] => String::from_utf8_lossy(s).into_owned(),
-        other => panic!("{other:?}"),
-    }
 }
 
 fn precondition(s: &mut Scripts, function: &str, first: u16, second: u16) -> bool {
@@ -214,8 +201,8 @@ fn the_first_paths_preconditions() {
         TRADER,
         PLAYER
     ));
-    assert_eq!(taken(w), "");
-    // The document tests ask the first argument's inventory.
+    // The document tests ask the first argument's inventory: neither
+    // holds the document.
     assert!(!precondition(
         w,
         "bar_dialogs.have_darklab_documents",
@@ -228,7 +215,6 @@ fn the_first_paths_preconditions() {
         TRADER,
         PLAYER
     ));
-    assert_eq!(taken(w), "object 0 dar_document4, object 7 dar_document4");
 
     let w = world(&mut g, &["tutorial_end"]);
     assert!(!precondition(
@@ -296,6 +282,30 @@ fn sayable(talk: &DialogInProgress) -> Vec<&str> {
         .collect()
 }
 
+/// Both characters talking to each other (R 4.1).
+fn start_talk(g: &Game) {
+    let mut objects = g.scripts.objects().borrow_mut();
+    for (id, partner) in [(PLAYER, TRADER), (TRADER, PLAYER)] {
+        let owner = objects.get_mut(id).unwrap().owner.as_mut().unwrap();
+        owner.talk.start(partner);
+    }
+}
+
+/// Whether the player character and the trader are talking.
+fn talking(g: &Game) -> [bool; 2] {
+    let objects = g.scripts.objects().borrow();
+    [PLAYER, TRADER].map(|id| {
+        objects
+            .get(id)
+            .unwrap()
+            .owner
+            .as_ref()
+            .unwrap()
+            .talk
+            .talking
+    })
+}
+
 /// 8 with the shipped functions: the first path, and the other answer.
 #[test]
 fn the_traders_start_dialog_with_the_shipped_functions() {
@@ -303,6 +313,7 @@ fn the_traders_start_dialog_with_the_shipped_functions() {
         return;
     };
     let dialog = Arc::clone(&g.dialog);
+    start_talk(&g);
     let w = world(&mut g, &[]);
     let mut talk = DialogInProgress::start(Arc::clone(&dialog), TRADER, PLAYER);
     say(&mut talk, "0", w);
@@ -310,10 +321,12 @@ fn the_traders_start_dialog_with_the_shipped_functions() {
     for id in ["12", "3", "32", "321", "3211", "32111"] {
         assert!(!say(&mut talk, id, w), "{id}");
     }
-    assert_eq!(taken(w), "");
+    assert_eq!(talking(&g), [true, true]);
+    let w = g.scripts.scripts();
     assert!(say(&mut talk, "321111", w));
-    // `dialogs.break_dialog` stops the talk on the first, then the second.
-    assert_eq!(taken(w), "stop_talk 0, stop_talk 7");
+    // `dialogs.break_dialog` stops the talk on both.
+    assert_eq!(talking(&g), [false, false]);
+    let w = g.scripts.scripts();
     for id in ["esc_trader_tutorial_chosen", "tutorial_wounded_start"] {
         assert!(w.player_holds(id), "{id}");
     }
@@ -322,20 +335,18 @@ fn the_traders_start_dialog_with_the_shipped_functions() {
     assert_eq!(tasks, 1);
 
     // 31: `break_dialog`, then `run_tutorial_pda`; the trader's 311 follows.
+    start_talk(&g);
     let w = world(&mut g, &[]);
     let mut talk = DialogInProgress::start(Arc::clone(&dialog), TRADER, PLAYER);
     for id in ["0", "12", "3"] {
         say(&mut talk, id, w);
     }
     assert!(!say(&mut talk, "31", w));
-    assert_eq!(
-        taken(w),
-        "stop_talk 0, stop_talk 7, stop_talk 0, stop_talk 7"
-    );
+    assert_eq!(talking(&g), [false, false]);
+    let w = g.scripts.scripts();
     let active = w.exec("=t", b"return game.has_active_tutorial()").unwrap();
     assert_eq!(active, [Value::Boolean(true)], "part_1_pda started");
     assert!(say(&mut talk, "311", w));
-    assert_eq!(taken(w), "stop_talk 7, stop_talk 0");
     // A later talk offers 15 instead of 12.
     let mut talk = DialogInProgress::start(dialog, TRADER, PLAYER);
     say(&mut talk, "0", w);
