@@ -18,9 +18,10 @@ use crate::attached_items::Holdings;
 use crate::characters::{CharacterData, CharacterFiles, Characters, ReadEntries, communities_in};
 use crate::console_window::ConsoleWindow;
 use crate::core::camera;
+use crate::core::character::CharacterState;
 use crate::core::character::active_slot::ALL_SLOTS;
 use crate::core::character::hits::{Hit, HitType};
-use crate::core::character::inventory::{Inventory, ItemState, Place};
+use crate::core::character::inventory::{Inventory, InventoryItem, ItemState, Place};
 use crate::core::character_identity::{Identities, owner_trader_like};
 use crate::core::collision::CollisionWorld;
 use crate::core::collision::geometry::{self, Vec3};
@@ -777,7 +778,7 @@ pub fn level_frame(
     apply_events(scripts, level);
     crate::creature_hits::creature_hits_frame(scripts, level)?;
     apply_physics_events(scripts, level)?;
-    apply_simulation_events(scripts, level);
+    apply_simulation_events(scripts, level, tree, data)?;
     place_characters(scripts, level);
     inventory_frame(scripts, level, &data.system)?;
     let gone = sync_player(scripts, level, tree, data)?;
@@ -864,17 +865,78 @@ fn effect_values(set: &EffectorParams) -> EffectValues {
 /// What script API K's members asked of the engine: `release` of an
 /// online object destroys it, which then leaves the simulation (7.3,
 /// believed; at once, our choice: its client object goes with the next
-/// frame's changes); an object `create` made in an online parent is already
-/// registered online in it, and items in a parent have no client object
-/// of their own here, so nothing more is done (7.1).
-fn apply_simulation_events(scripts: &GameScripts, level: &mut LevelScreen) {
+/// frame's changes); an object `create` made in an online parent, already
+/// registered online in it, comes online there (7.1, believed: at once, as
+/// the server does for a spawn message): an item made in the player's
+/// character is taken into its character state (player-state.md 3.3, as
+/// the bolt it requests, 3.2; active-slot.md 8), which [`sync_player`]
+/// then gives the scripts; any other object spawns in the scripts with its
+/// parent as carrier ([`spawn_client_object`]), so a stalker or the trader
+/// takes it into its inventory (character-items.md 5 step 2, placed by
+/// player-state.md 3.3). TODO(#1909): whether such a take can be refused
+/// (character-items.md 4) and runs the single-item rule (5 step 3).
+fn apply_simulation_events(
+    scripts: &mut GameScripts,
+    level: &mut LevelScreen,
+    tree: &dyn Vfs,
+    data: &GameData,
+) -> Result<(), Error> {
     let events = scripts.simulation().borrow_mut().take_events();
     for event in events {
         match event {
             SimulationEvent::Destroy { id, .. } => level.release_object(id),
-            SimulationEvent::SpawnedOnline { .. } => {}
+            SimulationEvent::SpawnedOnline { id, parent } => {
+                spawned_online(scripts, level, tree, data, id, parent)?;
+            }
         }
     }
+    Ok(())
+}
+
+/// Object `id`, made by `create` in online parent `parent`, comes online
+/// in it ([`apply_simulation_events`]). A section missing an item's keys
+/// is fatal.
+fn spawned_online(
+    scripts: &mut GameScripts,
+    level: &mut LevelScreen,
+    tree: &dyn Vfs,
+    data: &GameData,
+    id: u16,
+    parent: u16,
+) -> Result<(), Error> {
+    let player = level.character().map(|c| c.owner.id);
+    if player == Some(parent) {
+        let record = (level.simulation()).and_then(|s| Some(s.object(id)?.record.clone()));
+        if let Some(record) = record {
+            let character = level.character_mut().expect("the player's character");
+            let taken = player_takes_created(character, &record, &data.system);
+            if taken.map_err(io_fatal)?.is_some() {
+                return Ok(());
+            }
+        }
+    }
+    if let Some(object) = level.client_object(id) {
+        let mut characters = Characters::new(tree, data);
+        spawn_client_object(scripts, &data.system, &mut characters, object)?;
+    }
+    Ok(())
+}
+
+/// The player's character takes the item of `record`, made by `create`
+/// with the online player as parent (player-state.md 3.3, active-slot.md
+/// 8; [`CharacterState::take`]), with the condition and state its record
+/// holds: the place it went to, or none for a record of no item. A
+/// section missing an item's keys is an error.
+fn player_takes_created(
+    character: &mut CharacterState,
+    record: &ObjectRecord,
+    system: &Config,
+) -> io::Result<Option<Place>> {
+    if record.object.item().is_none() {
+        return Ok(None);
+    }
+    let item = InventoryItem::of_record(record, system)?;
+    Ok(Some(character.take(item)))
 }
 
 /// The player's inventory and money as script API S sees them are its
@@ -2679,6 +2741,52 @@ mod tests {
         assert!(Rc::ptr_eq(&first, &again));
         assert_eq!((*reads.borrow(), *builds.borrow()), (1, 1));
         assert_eq!(first.borrow().id, "generated");
+    }
+
+    /// An item `create` makes in the online player is taken into the
+    /// character state as player-state.md 3.3 places it, with the state
+    /// its record holds; an object of no item is not taken.
+    #[test]
+    fn an_item_created_in_the_player_is_taken_by_3_3() {
+        use crate::core::character::inventory::{ItemConfig, Owner};
+        use crate::inventory_screen::tests::{character, items};
+        use volya_engine_formats::object::Climbable;
+        let system = items();
+        let mut c = character(&[("wpn_pm", 4, 0)]);
+        let owner = Owner {
+            id: 0,
+            position: [0.0; 3],
+            game_graph_vertex: 0,
+            level_graph_node: 0,
+        };
+        let created = |section: &str, id: u16, state: Option<ItemState>| {
+            let config = ItemConfig::read(&system, section).unwrap();
+            let mut item = InventoryItem::create(config, id, None, 0, "");
+            if let Some(state) = state {
+                item.state = state;
+            }
+            item.record(&owner).unwrap()
+        };
+        let mut take = |r: &ObjectRecord| player_takes_created(&mut c, r, &system).unwrap();
+        // Slot 2 empty: there; slot 1 held: the backpack (no `belt`).
+        assert_eq!(take(&created("wpn_ak74", 9, None)), Some(Place::Slot(2)));
+        assert_eq!(take(&created("wpn_pm", 10, None)), Some(Place::Backpack));
+        // No `slot`, no `belt`: the backpack, its record's state kept.
+        let portion = ItemState::Document {
+            info_portion: "found".into(),
+        };
+        let doc = created("quest_doc", 11, Some(portion.clone()));
+        assert_eq!(take(&doc), Some(Place::Backpack));
+        let mut not_item = doc.clone();
+        not_item.header.id = 12;
+        not_item.object = Object::Climbable(Climbable {
+            object: doc.object.item().unwrap().object.clone(),
+            shapes: Vec::new(),
+        });
+        assert_eq!(take(&not_item), None, "no item");
+        let ids: Vec<u16> = c.inventory.items.iter().map(|i| i.id).collect();
+        assert_eq!(ids, [4, 9, 10, 11]);
+        assert_eq!(c.inventory.item(11).unwrap().state, portion);
     }
 
     /// What the scripts change of the player's inventory reaches the
