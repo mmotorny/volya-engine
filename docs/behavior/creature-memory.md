@@ -208,8 +208,8 @@ At each update the memory does, in order [K-22]:
 6. feeds from the sound records, then from the hit records, each with the flag of step 3 (monsters: off);
 7. updates the enemy choice (5.3); for a stalker then step 8;
 8. when the stalker has no enemy or its enemy is a stalker in the `wounded` state (AS 3), and it is in the combat set:
-   the coordinator redistributes (5.4), steps 5 and 6 are run again with the flag on, and the enemy choice is updated
-   again;
+   the coordinator redistributes (5.4: its enemy list is rebuilt and distributed), steps 5 and 6 are run again with
+   the flag on, and the enemy choice is updated again;
 9. updates the item choice (7), then the danger choice (6.4).
 
 **Feeding** from a list goes through its records in list order. A record takes part when it is enabled and, for a
@@ -301,9 +301,12 @@ Each group of stalkers has a coordinator (2.2) with a **combat set** of members 
 of the group's enemies, each with a mask of the members it is **assigned** to [K-9, K-26]. A stalker joins the combat
 set when its combat planner starts and leaves it when that planner ends (CH-17, CH-18; **believed** from the classes
 whose functions do it) [K-39]. The coordinator's redistribution (section 4 step 8) rebuilds the list from its
-combat members' enemy choices and assigns enemies, treating `wounded` stalker enemies specially [K-40]; the rule by
-which it assigns is **unestablished** here (believed CH-18's squad combat). This specification uses only its result:
-the candidate test of 5.1 item 4 and the score 0 of 5.2.
+combat members' enemy choices and assigns enemies, treating `wounded` stalker enemies specially [K-40]. Its rule is
+`docs/behavior/stalker-combat.md` 8.3 – 8.5: the routine the coordinator's kill-enemy action runs (the rebuild, the
+distribution with its sharing steps or wounded mode), without that action's grenade alarms and reports; section 4
+step 8 runs it whatever action the coordinator's planner runs [K-75]. The rebuild asks the candidate test of 5.1
+without item 4 [K-76]. This specification uses only its result: the candidate test of 5.1 item 4 and the score 0 of
+5.2.
 
 ### 5.5 Sharing between stalkers
 
@@ -535,7 +538,6 @@ Computed by `model.py` from sections 5.2 and 6.4 [K-71]:
 
 ## 12. Unestablished
 
-- The coordinator's rule for assigning enemies to combat members and its handling of `wounded` enemies (5.4).
 - Which item flag the item choice tests (7), and what the value of a monster's hit record is (8.4).
 - The direction and bone index a hit record holds (3.4: the hit's are not stored).
 - When the step that drops an inaccessible chosen item runs (7).
@@ -552,7 +554,8 @@ Computed by `model.py` from sections 5.2 and 6.4 [K-71]:
 - Data examined: the winning copies of `config\` (the `system.ltx` tree) and `scripts\`, as extracted for the approved
   `pda-scope`; the approved specifications listed above.
 - Analysis: static analysis of `bin\xrGame.dll` (the full headless read-only Ghidra decompilation and instruction
-  listing made for earlier approved specifications, run-time type information, initial values read from the file);
+  listing made for earlier approved specifications, run-time type information, initial values read from the file),
+  with the coordinator's redistribution as far as section 5.4 states it;
   a single-precision model of sections 5.2 and 6.4 for section 11. No debugging or execution; the game was not run.
 - Checks: `checks/creature-memory/run_all.py` (with `x.py` and `model.py` beside it and the `stalker-planner`,
   `creature-hearing`, `creature-vision`, `game-object-basics` and `characters-scope` helpers), run with `python3 -I`;

@@ -424,7 +424,8 @@ danger position) [C-27, C-28]:
 
 The actions that reach their cover set the change request when the path is completed, the cover is valid and it is
 not the last reached one (6.2, 6.4) [C-29]. A danger location that is removed (8.1) makes every member in its mask whose
-combat cover (or, without one, whose position) lies within its radius drop the valid mark [C-27].
+combat cover (or, without one, whose position) lies within its radius (the radius included, 8.1) drop the valid mark
+[C-27, C-83].
 
 ### 5.4 Being hit in cover
 
@@ -823,29 +824,58 @@ to another member (an assignment of none counts as free) [C-48].
 
 A stalker is in its coordinator's combat set from its combat planner's start to its finish while alive (2.3) [C-12].
 The coordinator is updated from the scheduled update of each living member (SP 5.1 step 1, "the group's periodic
-update"), at most once every 1,000 ms: when now is after the last update and at least 1,000 ms after it [C-52]. Each
-update [C-52]:
+update"), at most once every 1,000 ms: when now is after the last update and at least 1,000 ms after it [C-52]. A
+coordinator is made when its group gets a stalker member while it has no coordinator, and removed when its last member
+leaves; it is made with a last update of 0 [C-82]. So its first update comes at a living member's update once now is at
+least 1,000 ms (**derived**). Each update [C-52]:
 
 1. **Shared knowledge**: every seen, sound and hit record of the group's storage whose squad mask (CM 3.1) has a bit
    of the combat set gets the whole combat set added to it.
 2. **Expired danger locations** are removed: a location that is no longer active (now is past its start + interval,
    **believed**: its own test) is removed, and first every member in its mask whose combat cover (or position) lies
-   within its radius drops its combat cover's valid mark (5.3). This settles SD 5.3's open question.
-3. The coordinator's planner is updated (SD 6.1): kill enemy runs while a member has an enemy.
+   within its radius drops its combat cover's valid mark (5.3). This settles SD 5.3's open question. "Within" includes
+   the radius: the squared distance (the sum of the three squared differences) is at most the radius times itself
+   [C-83].
+3. The coordinator's planner is updated (SD 6.1): kill enemy runs while a member has an enemy. The update is a
+   planner's update (W 6.3) [C-86]: it plans again only when the planner is not actual (W 6.3 step 1: a property's
+   evaluator now gives another value than the one kept from the last planning), so not at every update; and when the
+   plan's first action differs from the current one, the current action's finish runs, then the new action's start.
+   The planner has its own copy of the search (**believed** to work as W 7's; the copy was not compared) [C-86]. The
+   coordinator's four actions [C-86]:
+
+   | Action | Start | Each run | Finish |
+   |---|---|---|---|
+   | no orders | notes the start time and sets the first-execution flag (as W 5's default start) | clears the flag | empties the coordinator's list of reported objects (SD 6.2) |
+   | gather items | as no orders | clears the flag | nothing |
+   | kill enemy | as no orders, then empties the danger locations (SD 6.2) | clears the flag, then 8.2 | nothing |
+   | react on danger | as kill enemy | clears the flag, then SD 6.2 | nothing |
+
+   So kill enemy's finish leaves the enemy list, its masks and the wounded list as they are (**derived**).
 
 ### 8.2 Kill enemy
 
 Its start empties the danger locations (SD 6.2). Each run [C-53]: when the combat set is not empty, the enemy list is
-rebuilt and distributed (8.3 – 8.5); then the grenade alarms and reports of SD 6.2.
+rebuilt and distributed (8.3 – 8.5); then the grenade alarms and reports of SD 6.2. When the rebuilt list is empty,
+neither the distribution, wounded mode nor the sharing steps run [C-80].
+
+The **redistribution** of CM 4 step 8 is the same routine on the stalker's coordinator: the rebuild (8.3), then the
+distribution with its sharing steps (8.4) or wounded mode (8.5), without the grenade alarms and reports [C-80]. It runs
+from the member's memory update, whatever action the coordinator's planner runs and without reading the planner
+[C-80].
 
 ### 8.3 The enemy list
 
 Each entry has an enemy, a mask of members that **know** it, a mask of members **assigned** to it, a **strength**, and
 the newest known time and position of it (from the group's seen, sound and hit records) [C-53]. Rebuilding:
 
-1. Every combat member's capacity becomes 1. For each combat member, every object of the enabled seen records its
-   memory reads (CM 3.2; **believed**: the member's view of the group's seen records) that its enemy choice accepts
-   (CM 5.1; **believed** the test called) is added to the list, or the member's bit is added to its know mask [C-53].
+1. The list is emptied [C-81]. Every combat member's capacity becomes 1. For each combat member, every object of the
+   enabled seen records its memory reads (CM 3.2; **believed**: the member's view of the group's seen records) that
+   its enemy choice's candidate test accepts is added to the list, or the member's bit is added to its know mask
+   [C-53]. The test asked is CM 5.1 without item 4 (items 1 – 3, 5 and 6), so nothing in the rebuild reads the list
+   being rebuilt, and a member's test of an enemy another member already listed is not changed by that entry [C-81]. A new
+   entry's know mask is the bit of the member that added it, its assigned mask is empty and its strength 1 [C-81].
+   CM 5.1 item 4, asked by the members' own enemy choices (CM 4), reads the list as the last rebuild and distribution
+   left it (**derived**).
 2. Entries of the wounded list whose enemy left the list are removed [C-53].
 3. **Wounded mode**: when every enemy is a `wounded` stalker, the mode is on; otherwise, when some enemies are wounded
    stalkers, those are removed from the list [C-53].
@@ -855,9 +885,14 @@ the newest known time and position of it (from the group's seen, sound and hit r
 Outside wounded mode [C-54]:
 
 1. Each entry's strength is the greatest *v* (4.1) of a combat member against it (−1 when none); the list is sorted
-   by strength, greatest first (**believed** from the sort's comparison).
+   by strength, greatest first [C-84]. With at most 32 entries the sort is an insertion that moves an entry before
+   another only when its strength is greater, so entries of equal strength keep their list order [C-84]; with more
+   than 32 entries the order of equal strengths is **unestablished** (the sort then partitions the list first).
 2. Repeatedly: the first entry (in list order) that has a knowing member whose capacity is still 1 (within 10⁻⁵) is
-   given the one of those members with the greatest *v* against it; that member's bit joins the assigned mask, its
+   given the one of those members with the greatest *v* against it (the members are tried lowest bit first, that is in
+   the coordinator's member order, and a later one is taken only with a greater *v*, so of equal greatest values the
+   first in member order is given; the search starts from −1, so a *v* of −1 or less is never taken) [C-85]; that
+   member's bit joins the assigned mask, its
    capacity becomes that *v*, and the entry's strength is multiplied by (1 − *v*). Then the list is moved from its
    first entry, not from the entry just given a member: the entry at the first place is exchanged with the next
    while the next one's strength is greater, carried down place by place, and the moving stops at the first place
@@ -992,6 +1027,8 @@ away becomes its chosen enemy and sees it (**derived** from the stated rules unl
   that the looks are chosen at each sight update (6.1); that the fault without a chosen enemy is fatal (6.1).
 - The tie rule of the danger-cover evaluator and the vertex of SD 4.6's safe search (5.6).
 - That the bit the distribution's step 4 reads is the member's own (8.4).
+- The order of entries of equal strength when the enemy list has more than 32 entries (8.4); that the coordinator's
+  planner search is W 7's (8.1).
 - That a hit by the player with no player present is a script error in the combat-ignore scheme (9.4).
 - What fills the coordinator's reports (SD 6.2).
 - That the flag of the group rating's members is "online", the enemies list read is the candidate list (4.1), the
@@ -1012,12 +1049,17 @@ away becomes its chosen enemy and sees it (**derived** from the stated rules unl
 - Analysis: static analysis of `bin\xrGame.dll` (the full headless read-only Ghidra decompilation and instruction
   listing made for earlier approved specifications, run-time type information, initial values read from the file):
   the combat planner and its evaluators and actions, the kill-wounded planner, the stalker's combat cover, the group
-  rating, the coordinator's update and enemy distribution, the readers of `panic_threshold`, the four cover
+  rating, the coordinator's update, planner and its actions, its enemy distribution and the memory update's call of it, the readers of `panic_threshold`, the four cover
   evaluators, the sight's list of looks, `get_enemy`; of `bin\XR_3DA.exe`, the ray query's decompilation made for
   the approved `particle-collision`; of `bin\xrCore.dll`, its memory allocator's decompilation made for earlier
   investigations. No debugging or execution; the game was not run.
 - Checks: `checks/stalker-combat/run_all.py` (with the `stalker-danger`, `stalker-planner`, `creature-hearing`,
   `creature-vision`, `game-object-basics`, `characters-scope` and `pda-scope` helpers; checks C-60 – C-71 in
-  `fix1849.py` and C-72 – C-79 in `fix1879.py`, run by it), run with `python3 -I`; all pass.
+  `fix1849.py`, C-72 – C-79 in `fix1879.py` and C-80 – C-86 in `fix1897.py`, run by it), run with `python3 -I`; all
+  pass.
 - No leaked source code, derived projects or third-party documentation of the engine were used.
 
+## Gaps found in review
+
+- 8.4 step 2: what happens to an entry whose knowing members with capacity 1 all have a *v* of −1 or less: no member
+  is taken, so the entry is passed over and the search goes on with the next entry in list order.
