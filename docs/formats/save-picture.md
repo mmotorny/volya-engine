@@ -11,7 +11,9 @@ Built on the approved specifications, which are not repeated here:
 - `docs/behavior/save-load-screens.md` (section 5.2: the load screen's picture element; 8.3: the save
   message; 8.4: the menu during a capture; 10: automatic saves; 12: lifetime of the screens);
 - `docs/formats/ui-layout.md` (section 6.3: how a texture path is resolved);
-- `docs/formats/ltx-config.md` (the `user.ltx` console lines), `docs/formats/db-archive.md`.
+- `docs/formats/ui-layout.md` (section 1: what "the game stops" means, with its review note);
+- `docs/behavior/console-log.md` (section 3.8: the fatal-error report);
+- `docs/formats/ltx-config.md` (the `user.ltx` console lines), `docs/formats/db-archive.md` (section 9: read failures).
 
 Scope (proposal SL-1 of `docs/behavior/narrowed-specs-scope.md`): whether the HUD and the save message
 are in the captured frame; the gamma applied; how the frame is reduced to 128 × 128; what happens to an
@@ -23,8 +25,8 @@ whether a rewritten picture is shown fresh).
 Conventions: the original game was not run. Every statement is **static** (read from the shipped binaries
 or data) unless marked **documented** (taken from Microsoft's public Direct3D 9 / D3DX 9 documentation),
 **believed** (inferred, not traced to the end) or **unestablished**. The bracketed ids name the check that
-backs a statement: `B…` in `bin.py`, `D…` in `data.py`, `L…` in `lut.py`, all in the dirty workspace's
-`checks/save-picture/`; `run.py` regenerates the analysis dumps (`ghidra.py`) and runs all three.
+backs a statement: `B…` in `bin.py` and `tex.py`, `D…` in `data.py`, `L…` in `lut.py`, all in the dirty
+workspace's `checks/save-picture/`; `run.py` regenerates the analysis dumps (`ghidra.py`) and runs all four.
 Statements taken from an approved specification name its section instead. Colours are 8-bit channels
 R, G, B, A.
 
@@ -184,7 +186,10 @@ The element and its placement are those of save-load-screens 5.2; the screen set
 - **No reduction.** The texture-quality setting (`texture_lod`, and the list `[reduce_lod_texture_list]`)
   only drops mip levels while more than one level remains, so a one-level picture is always loaded at
   128 × 128 [B7]. A file with a different size or format is loaded as stored (the loader keeps the file's
-  dimensions and format) [B31].
+  dimensions and format) [B31]. **Disputed in review:** the loader leaves width and height to the
+  library's default, which takes them from the file and rounds each up to a power of two (documented
+  D3DX behaviour), and the library may substitute the closest format the device supports for the file's
+  (documented); so only a power-of-two file in a device-supported format keeps its size and format exactly.
 - **Textures are shared by name.** Loading a texture whose name matches a texture currently loaded returns
   that texture without reading the file again; a texture is unloaded the moment nothing refers to it any
   more [B17]. Setting the element's texture always builds the element's new drawing state from the name and
@@ -203,6 +208,37 @@ shown fresh unless the texture of that name is still in use at the moment the el
 - Across menu openings the screens are rebuilt (save-load-screens 12) and the element's texture is released
   with the old screen, so the next opening shows the current file (**believed**: nothing else in the game
   refers to a texture named after a save).
+
+### 6.1 A picture file that can't be loaded
+
+The screen tests only that `<N>.dds` exists before selecting `<N>` [D1]; nothing checks its contents.
+When the texture `<N>` is read (on selection or at its first drawing, as ui-layout 6.3 leaves open), the
+renderer reads the whole file into memory and has the D3DX 9 library identify the image from its bytes
+alone: no file type or name is given to the library [B33]. Both shipped renderers do this identically
+[B33].
+
+- **Not an image the library can read** (a damaged header, a truncated or empty file, or any content
+  that is not an image file the library reads): identifying the image fails, and the failure goes to the
+  engine's fatal-error report (console-log 3.8), which names the file as its argument [B33, B34]. The
+  report routine does not return to the loader [B35]: no texture results, no other texture (neither
+  `ui\ui_noise` nor any default) is tried in its place [B33], and the picture element never shows the file.
+  This is "the game stops" of ui-layout 6.3 and section 1; whether a catch-all exception handler above
+  the load keeps the program running is **unestablished**, as there (ui-layout section 1, review note).
+  An empty file is read as zero bytes (db-archive section 9) and so fails here too (**believed**: the
+  library cannot identify an image in zero bytes).
+- **Identified, but the texture can't be created from it:** the same fatal-error report [B33, B34, B35].
+- **Another image file format under the `.dds` name:** the library reads BMP, JPEG, TGA, PNG, DDS, PPM,
+  DIB, HDR and PFM files (**documented**); since it is given only the bytes, a file in any of these
+  formats is loaded and shown as a picture of its own size and format (section 6, No reduction)
+  (**believed**: the library recognises these formats from their contents; not traced into the
+  library). **Disputed in review:** "of its own size and format" holds only for power-of-two dimensions
+  in a format the device supports; other sizes are rounded up to powers of two and other formats may be
+  replaced by the closest supported one (see section 6, No reduction).
+- **A DDS file whose block data is damaged but whose header and length are intact** is loaded and shown
+  with whatever colours the damaged blocks decode to (**believed**: DXT1 block data carries no checksum,
+  so the library has nothing to reject; not traced into the library).
+- **A DDS cube map** (six faces) is loaded as a cube texture by a separate path [B33]; what the picture
+  element shows with it is **unestablished**.
 
 ## 7. Verification facts
 
@@ -226,26 +262,32 @@ shown fresh unless the texture of that name is still in use at the moment the el
 - Whether the save is written before frame *F* + 1 is drawn, and so whether a slow save can remove the save
   message before the capture.
 - That the cursor stays visible during a capture from the menu (believed).
+- Whether the program ends after a picture file can't be loaded (section 6.1; ui-layout section 1), which
+  damaged contents the D3DX 9 library rejects and which it loads, and what the picture element shows for a
+  cube-map file.
 
 ## Provenance
 
-- Date: 2026-11-24.
+- Date: 2026-11-24; section 6.1 2026-12-02.
 - Edition: S.T.A.L.K.E.R.: Shadow of Chernobyl, Russian edition (GOG): archives `gamedata.db0` …
   `gamedata.dbd`, `__support\userdocs\user.ltx`; binaries `bin\XR_3DA.exe`, `bin\xrGame.dll`,
   `bin\xrRender_R1.dll`, `bin\xrRender_R2.dll` (SHA-256 prefixes `c5d0008f`, `60f6b66b`, `1fe7a5bc`,
-  `2a91c9bb`).
+  `2a91c9bb`), and for section 6.1 the core library `bin\xrCore.dll`, whose SHA-256 prefix is
+  `e6b6e0c1`.
 - Analysis: static analysis with Ghidra 12.2 (headless, disassembly and decompilation) of the save and
   automatic-save commands, the picture request and its per-frame handling, the frame loop, the menu's
   drawing, the level's and the HUD's drawing, the cursor, the colour-correction table and its console
   variables, the renderers' frame capture and texture loading, the engine's texture sharing and release,
-  and every file-deletion call in the four binaries. Reading of `config\ui\ui_custom_msgs.xml`, the shipped
+  and every file-deletion call in the four binaries; for section 6.1, the renderers' texture loading of a
+  found file and its failure handling, and `xrCore.dll`'s error-report entry points. Reading of `config\ui\ui_custom_msgs.xml`, the shipped
   scripts and `user.ltx`, extracted with the project's archive tool. The colour table was recomputed from
   the text of section 4.1 by a throwaway program (check `lut.py`). The binaries were not executed; no saved
   game or picture produced by the game was available.
 - Public documentation: Microsoft Learn pages for the Direct3D 9 front-buffer copy, the gamma ramp and the
-  D3DX surface conversion (default filter, colour key).
+  D3DX surface conversion (default filter, colour key), and the D3DX image file formats
+  (`D3DXIMAGE_FILEFORMAT`).
 - No leaked source code, derived projects or third-party documentation of the engine were used.
 
 ## Gaps found in review
 
-- What the load screen's picture element shows when `<N>.dds` exists but cannot be loaded as a texture (damaged or not a DDS file).
+- What the load screen shows for a DDS volume-texture file under `<N>.dds`: it is not given the cube-map path, so it goes through the two-dimensional texture creation, whose outcome for it is not established.
