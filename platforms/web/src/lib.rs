@@ -413,12 +413,14 @@ mod runtime {
         }
     }
 
-    /// Schedules an asynchronous [`io_flush`] if one is not already running.
+    /// Schedules an asynchronous [`io_flush`] if one is not already running:
+    /// one of the game's writes, which hold its updates until it finishes
+    /// ([`engine::spawn_game_write`]).
     pub(crate) fn schedule_io_flush() {
         if IO_FLUSHING.with(|f| f.replace(true)) {
             return;
         }
-        wasm_bindgen_futures::spawn_local(async {
+        engine::spawn_game_write(async {
             loop {
                 io_flush().await;
                 if !io_has_dirty() {
@@ -713,10 +715,24 @@ mod runtime {
         diagnostics::tick(false);
     }
 
+    /// Whether this animation frame runs nothing, the last frame staying on
+    /// screen: while `io-worker.js` serves an asynchronous request on mounted
+    /// game files (a synchronous ring call would panic) or a write of the
+    /// game's files is outstanding, whose outcome the game gets before its
+    /// next update (#1527).
+    fn held_for_io() -> bool {
+        let held = (io_busy() && game::is_mounted()) || engine::writes_pending();
+        #[cfg(feature = "test-ops")]
+        if engine::writes_pending() {
+            engine::write_held_frame();
+        }
+        held
+    }
+
     /// Runs one animation frame; `time` in milliseconds.
     #[wasm_bindgen]
     pub fn frame(time: f64) {
-        if io_busy() && game::is_mounted() {
+        if held_for_io() {
             return;
         }
         // The diagnostic log's spans (#346): the frame and what runs in it.
@@ -951,7 +967,7 @@ mod runtime {
             volya_engine::render::xr::ControllerRay::from_pose(pose)
         });
 
-        if io_busy() && game::is_mounted() {
+        if held_for_io() {
             return Ok(());
         }
         let stereo = match (head_pose, stereo_inputs.as_slice()) {
@@ -1627,6 +1643,19 @@ mod runtime {
                 }
                 to_json(&view)
             }
+            // The save writes handed over, their outcomes delivered to the
+            // game and the frames held between, with the game's updates by
+            // then ([`engine::take_write_trace`]); cleared as read; `{end}`
+            // ends `debug_game_write`'s stand-in for the game.
+            #[cfg(feature = "test-ops")]
+            "debug_game_writes" => to_json(&engine::take_write_trace(
+                args.get("end").and_then(|v| v.as_bool()).unwrap_or(false),
+            )),
+            // `{path}`: file `path` of the saved-games folder written as the
+            // game's saves are while no game runs, the frame loop standing
+            // in for the game's updates ([`engine::debug_game_write`]).
+            #[cfg(feature = "test-ops")]
+            "debug_game_write" => engine::debug_game_write(text("path")).map(|()| "null".into()),
             // `{path}`: file `path` deleted from the saved-games folder in
             // OPFS only (tests leaving the kept profile as they found it).
             #[cfg(feature = "test-ops")]

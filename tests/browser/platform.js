@@ -206,4 +206,37 @@ export const tests = {
     if (blocked.length) throw new Error(`blocked while the page spun: ${blocked.join(", ")}. ${note}`);
     return note;
   },
+
+  "a save's write holds the frame loop until it finishes, its outcome delivered before the next update": async () => {
+    // sav.md 1.4: the original's writer writes the file and logs how it
+    // went before the game goes on; here the frame loop runs no frame
+    // meanwhile (#1527). The frame loop stands in for the game's updates.
+    const written = async (path) => {
+      const trace = [];
+      await volya.call("debug_game_write", { path });
+      for (const deadline = performance.now() + 10000; performance.now() < deadline; ) {
+        trace.push(...(await volya.call("debug_game_writes")));
+        if (trace.some((e) => e.event === "delivered" && e.path === path)) break;
+        await new Promise((resolve) => setTimeout(resolve, 20));
+      }
+      const handed = trace.find((e) => e.event === "handed" && e.path === path);
+      const delivered = trace.find((e) => e.event === "delivered" && e.path === path);
+      assert(handed && delivered, `${path} handed over and delivered: ${JSON.stringify(trace)}`);
+      assertEqual(delivered.update, handed.update, `updates between handing ${path} over and its outcome`);
+      const held = trace.filter((e) => e.event === "held");
+      assert(held.every((e) => e.update === handed.update), `frames held at the hand-over's update: ${JSON.stringify(trace)}`);
+      return { delivered, held: held.reduce((n, e) => n + e.frames, 0) };
+    };
+    try {
+      const ok = await written("wprobe.sav");
+      assert(ok.delivered.ok, `written: ${JSON.stringify(ok.delivered)}`);
+      // A folder that is a file: the file can't be opened (step 6).
+      const failed = await written("wprobe.sav\\x.sav");
+      assert(!failed.delivered.ok && failed.delivered.error?.startsWith("Open("), `can't be opened: ${JSON.stringify(failed.delivered)}`);
+      return `${ok.held} and ${failed.held} frames held; ${failed.delivered.error}`;
+    } finally {
+      await volya.call("debug_game_writes", { end: true });
+      await volya.call("debug_delete_saved_file", { path: "wprobe.sav" }).catch(() => {});
+    }
+  },
 };

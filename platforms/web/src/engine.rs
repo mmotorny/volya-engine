@@ -90,10 +90,10 @@ thread_local! {
     /// The splash picture's size while it shows (loading).
     static SPLASH: RefCell<Option<(u32, u32)>> = const { RefCell::new(None) };
     /// Why writes of the game's log file failed, for the log to say
-    /// (console-log.md 3.9) at the next frame.
+    /// (console-log.md 3.9) before its next update.
     static LOG_FILE_FAILED: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
     /// How the saved-games folder's writes went, in the order the I/O
-    /// worker took them, for the game at the next frame (sav.md 1.4).
+    /// worker took them, for the game before its next update (sav.md 1.4).
     static SAVES_WRITTEN: RefCell<Vec<(String, Result<(), WriteFailure>)>> =
         const { RefCell::new(Vec::new()) };
     /// The output size in pixels, as the canvas was last sized.
@@ -582,6 +582,7 @@ pub fn frame(time: f64) {
         }
         step_debug_save_keyboard();
         step_debug_xr_level(time);
+        step_debug_writes();
     }
     let quit = RUNNING.with(|r| {
         let mut r = r.borrow_mut();
@@ -591,6 +592,11 @@ pub fn frame(time: f64) {
             voices,
             settings: logged,
         } = running;
+        // The writes the last update handed over finished while the frame
+        // loop held the game ([`writes_pending`]): their outcomes before
+        // this update, as the original's synchronous writer reports them
+        // before the game goes on (sav.md 1.4, console-log.md 3.9).
+        deliver_writes(app);
         let updated = crate::game::with_trees(|tree, _| {
             crate::input::with_input_mut(|input| {
                 crate::audio::with_sounds(|host| {
@@ -611,11 +617,10 @@ pub fn frame(time: f64) {
                 })
             })
         });
+        #[cfg(feature = "test-ops")]
+        UPDATES.with(|n| n.set(n.get() + 1));
         if let Some(bytes) = app.take_save() {
             store_user_config(bytes);
-        }
-        for error in LOG_FILE_FAILED.with(|f| std::mem::take(&mut *f.borrow_mut())) {
-            app.log_file_not_written(crate::game::LOG_FILE_PATH, &error);
         }
         if let Some(bytes) = app.take_log_file() {
             store_log_file(bytes);
@@ -627,7 +632,7 @@ pub fn frame(time: f64) {
             if let Some(ring) = crate::io_ring() {
                 ring.forget_saved_snapshot(&path);
             }
-            wasm_bindgen_futures::spawn_local(async move {
+            spawn_game_write(async move {
                 if let Err(e) = crate::game::delete_saved_file(&path).await {
                     web_sys::console::error_1(&e);
                 }
@@ -635,18 +640,7 @@ pub fn frame(time: f64) {
         }
         // After the deletions: the I/O worker takes its requests in order.
         for (path, bytes) in app.take_written_saves() {
-            if let Some(ring) = crate::io_ring() {
-                ring.forget_saved_snapshot(&path);
-            }
-            wasm_bindgen_futures::spawn_local(async move {
-                let outcome = crate::game::write_saved_file(&path, &bytes).await;
-                if active() {
-                    SAVES_WRITTEN.with(|w| w.borrow_mut().push((path, outcome)));
-                }
-            });
-        }
-        for (path, outcome) in SAVES_WRITTEN.with(|w| std::mem::take(&mut *w.borrow_mut())) {
-            app.save_written(&path, outcome);
+            hand_save_write(path, bytes);
         }
         // A command took effect: the settings again where they changed,
         // unless only typed commands changed them, which the game's log
@@ -674,6 +668,154 @@ pub fn frame(time: f64) {
         stop(reason, &message);
     } else {
         crate::input::sync_touch_controls_after_update();
+    }
+}
+
+thread_local! {
+    /// The game's file writes handed to the I/O worker and not finished
+    /// ([`spawn_game_write`]).
+    static WRITES_PENDING: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+    /// The game's updates run so far (tests: `debug_game_writes`).
+    #[cfg(feature = "test-ops")]
+    static UPDATES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    /// The game's save writes handed over and delivered, and the frames held
+    /// meanwhile (tests: `debug_game_writes`).
+    #[cfg(feature = "test-ops")]
+    static WRITE_TRACE: RefCell<Vec<serde_json::Value>> = const { RefCell::new(Vec::new()) };
+    /// Whether `debug_game_write` stands in for the game (tests).
+    #[cfg(feature = "test-ops")]
+    static DEBUG_WRITES: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Runs `write`, a write of the game's files handed to the I/O worker (a
+/// save, its picture, a deletion, a flush of `user.ltx` or the game's log),
+/// holding the game's updates until it finishes: the original writes its
+/// files synchronously, the game going on only once a write and its log
+/// lines are done (sav.md 1.4, console-log.md 3.9), and in WebKit the page
+/// thread can't wait for OPFS writes by spinning (#1475, #1527).
+pub(crate) fn spawn_game_write(write: impl std::future::Future<Output = ()> + 'static) {
+    WRITES_PENDING.with(|n| n.set(n.get() + 1));
+    wasm_bindgen_futures::spawn_local(async move {
+        write.await;
+        WRITES_PENDING.with(|n| n.set(n.get() - 1));
+    });
+}
+
+/// Whether a write of the game's files is outstanding: the frame loop runs
+/// no game frame meanwhile, the last one staying on screen (#1527).
+pub fn writes_pending() -> bool {
+    WRITES_PENDING.with(|n| n.get() > 0)
+}
+
+/// A frame the frame loop held for [`writes_pending`] (tests).
+#[cfg(feature = "test-ops")]
+pub fn write_held_frame() {
+    WRITE_TRACE.with(|t| {
+        let mut t = t.borrow_mut();
+        match t.last_mut() {
+            Some(last) if last["event"] == "held" => {
+                last["frames"] = (last["frames"].as_u64().unwrap_or(0) + 1).into();
+            }
+            _ => t.push(json!({
+                "event": "held",
+                "frames": 1,
+                "update": UPDATES.with(std::cell::Cell::get),
+            })),
+        }
+    });
+}
+
+/// Records `event` with the game's updates run so far (tests).
+#[cfg(feature = "test-ops")]
+fn trace_write(mut event: serde_json::Value) {
+    event["update"] = UPDATES.with(std::cell::Cell::get).into();
+    WRITE_TRACE.with(|t| t.borrow_mut().push(event));
+}
+
+/// The `debug_game_writes` op (tests): the save writes handed over
+/// (`handed`), their outcomes delivered to the game with the log lines they
+/// added (`delivered`), and the frames held between (`held`), each with the
+/// game's updates run by then; cleared as read.
+/// `end` ends `debug_game_write`'s stand-in.
+#[cfg(feature = "test-ops")]
+pub fn take_write_trace(end: bool) -> Vec<serde_json::Value> {
+    if end {
+        DEBUG_WRITES.set(false);
+    }
+    WRITE_TRACE.with(|t| std::mem::take(&mut *t.borrow_mut()))
+}
+
+/// Hands file `path` of the saved-games folder, with `bytes`, to the I/O
+/// worker to write ([`spawn_game_write`]); its outcome is kept for the game
+/// (`SAVES_WRITTEN`).
+fn hand_save_write(path: String, bytes: std::rc::Rc<Vec<u8>>) {
+    if let Some(ring) = crate::io_ring() {
+        ring.forget_saved_snapshot(&path);
+    }
+    #[cfg(feature = "test-ops")]
+    trace_write(json!({ "event": "handed", "path": path }));
+    spawn_game_write(async move {
+        let outcome = crate::game::write_saved_file(&path, &bytes).await;
+        #[cfg(feature = "test-ops")]
+        let debug = DEBUG_WRITES.get();
+        #[cfg(not(feature = "test-ops"))]
+        let debug = false;
+        if active() || debug {
+            SAVES_WRITTEN.with(|w| w.borrow_mut().push((path, outcome)));
+        }
+    });
+}
+
+/// The `debug_game_write` op (tests): file `path` of the saved-games folder
+/// written as a save is while no game runs, each frame of the frame loop
+/// then standing for a game update that takes the outcomes first
+/// ([`step_debug_writes`]), until `debug_game_writes` ends it.
+#[cfg(feature = "test-ops")]
+pub fn debug_game_write(path: &str) -> Result<(), JsValue> {
+    if active() {
+        return Err(error("a game is running"));
+    }
+    DEBUG_WRITES.set(true);
+    hand_save_write(path.to_owned(), std::rc::Rc::new(b"debug".to_vec()));
+    Ok(())
+}
+
+/// A frame of the frame loop while no game runs and `debug_game_write` is
+/// on: the outcomes delivered, then an update counted, as for the game.
+#[cfg(feature = "test-ops")]
+fn step_debug_writes() {
+    if !DEBUG_WRITES.get() {
+        return;
+    }
+    for (path, outcome) in SAVES_WRITTEN.with(|w| std::mem::take(&mut *w.borrow_mut())) {
+        trace_write(json!({
+            "event": "delivered",
+            "path": path,
+            "ok": outcome.is_ok(),
+            "error": outcome.err().map(|e| format!("{e:?}")),
+        }));
+    }
+    UPDATES.with(|n| n.set(n.get() + 1));
+}
+
+/// Gives `app` the outcomes of the writes finished since its last update:
+/// the game's log's failed writes (console-log.md 3.9), then the saved-games
+/// folder's writes in the order the I/O worker took them (sav.md 1.4).
+fn deliver_writes(app: &mut App) {
+    for error in LOG_FILE_FAILED.with(|f| std::mem::take(&mut *f.borrow_mut())) {
+        app.log_file_not_written(crate::game::LOG_FILE_PATH, &error);
+    }
+    for (path, outcome) in SAVES_WRITTEN.with(|w| std::mem::take(&mut *w.borrow_mut())) {
+        #[cfg(feature = "test-ops")]
+        let (before, ok) = (app.console().log().len(), outcome.is_ok());
+        app.save_written(&path, outcome);
+        #[cfg(feature = "test-ops")]
+        trace_write(json!({
+            "event": "delivered",
+            "path": path,
+            "ok": ok,
+            "log": app.console().log()[before..].to_vec(),
+        }));
     }
 }
 
