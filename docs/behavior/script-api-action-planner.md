@@ -39,6 +39,11 @@ Conventions:
   integer** (T's conventions); an **id** is made an unsigned 32-bit integer; a **weight** is made an integer and kept
   as an unsigned 16-bit number (modulo 65,536).
 - **Fatal** means the program reports the failure and ends (A 5.3).
+- An **access violation** is a read or write of memory the process cannot access; what the program does then is not
+  part of this spec (**believed**: it ends). The lowest 64 KB of a Windows process's address space are never
+  accessible (documented, Microsoft), so a read through an absent object (a null pointer) is one.
+- **Leftover memory**: the game's memory allocator does not clear what it hands out [W-21], so a value the engine
+  never wrote is whatever that memory held before; its value is **unestablished**.
 - Each fact is **static** (from static analysis of the binaries, not observed at run time), **measured** (from game
   data or file bytes), **believed** (inferred; the reason is given) or **unestablished**. No binary was run.
 
@@ -46,7 +51,7 @@ Conventions:
 `checks/script-api-action-planner/run_all.py` (`python3 -I run_all.py`): it reads the binaries' bytes, the evidence
 of read-only headless static analysis (produced by `gh.py` beside it, and the full decompilation the
 simulation-objects checks produced), the listing, the scoping spec's scan and the shipped scripts and configuration.
-All checks pass (`ALL PASS 20`).
+All checks pass (`ALL PASS 29`).
 
 ## 1. What this spec owns
 
@@ -149,8 +154,10 @@ properties' hashes (0 when empty) [W-8].
   whether the condition is already there: adding (5, false) and then (5, true) keeps both [W-8].
 - `s:remove_property(c)` (c made an id) removes the first property not sorted below (c, false), that is the first
   property whose condition is at least c, and XORs its hash out — without testing that its condition is c: if there
-  is none with condition c, it removes the next one; if none follows, the list is read past its end (**believed**:
-  the state is corrupted or the program crashes) [W-8].
+  is none with condition c, it removes the next one. If none follows, it XORs out the hash of the position just
+  past the last property and then moves the properties after that position one place down, a move whose end test
+  cannot be met before it has passed through the whole 32-bit address space: the call always ends in an access
+  violation (also when the state has never held a property) [W-23].
 - `s:property(c)` returns that same property (the first whose condition is at least c), which may have another
   condition, or nil when there is none [W-8].
 - `s:includes(t)` is true when every property of `t` is in `s` with the same condition and value [W-8].
@@ -165,8 +172,11 @@ A **property store** is a list of (id, truth value) pairs in the order added [W-
 
 - `property_storage()` is empty [W-9].
 - `st:set_property(id, v)`: if the id is in the list its value becomes `v`, otherwise (id, `v`) is appended [W-9].
-- `st:property(id)` returns the value stored for the id; for an id not in the list the value read is past the end of
-  the list (**believed**: an arbitrary truth value) [W-9].
+- `st:property(id)` returns the value stored for the id. For an id not in the list it reads the value of the
+  position just past the last pair (6.4), whose byte is read as a truth value (any byte other than 0 is true) [W-24]:
+  a store that has never held a pair has no storage, so the read is an access violation; a planner's `setup` empties
+  its store without clearing it, so that position may hold a pair stored before the `setup` [W-24]; otherwise it is
+  leftover memory (**unestablished**).
 
 Each planner has its own store (6.1), handed to its actions and evaluators by `setup` (4, 5); no shipped loadable
 script reads or writes a store (the scripts keep their own tables) [W-1].
@@ -230,8 +240,10 @@ A **planner** has [W-12]:
   order (7.3);
 - a **current action id**, an **initialized** flag and an **actual** flag.
 
-`action_planner()` makes a planner with none of these set up: the initialized flag is false, while the actual flag,
-the object and the current action id are left unset until `setup` [W-12]. A script must call `setup` first.
+`action_planner()` makes a planner with none of these set up: the initialized flag is false; the lists, the goal,
+the cached world values, the plan and the store are empty and have no storage (6.4); the actual flag, the object and
+the current action id are leftover memory until `setup` [W-12, W-21]. A script must call `setup` first; 6.5 gives
+what the members do before it.
 
 ### 6.2 Members
 
@@ -244,14 +256,20 @@ the object and the current action id are left unset until `setup` [W-12]. A scri
 - `pl:add_evaluator(id, e)`: adds `e` under the id; then `e:setup(pl.object, pl.storage)` (section 4); actual is left
   as it was [W-12]. That the engine also takes over the evaluator is **believed** (the planner deletes it on removal).
 - `pl:remove_action(id)`, `pl:remove_evaluator(id)`: deletes the action or evaluator and removes it; actual becomes
-  false [W-12]. The entry removed is the first whose id is not below `id` (no test that it is `id`; with none, the
-  list is read past its end) [W-12]. **Disputed in review:** this holds for `remove_action` only;
-  `remove_evaluator` removes the evaluator with exactly that id, and with none it acts on the position past the end
-  of the evaluator list (static).
-- `pl:action(id)`: the action of the first entry whose id is not below `id` (no test; past the end when none)
-  [W-12]. `pl:evaluator(id)`: the evaluator with exactly that id; with none, a value read past the end of the list
-  (**believed**: not an evaluator) [W-12]. Both return the engine's object, also for actions and evaluators the
-  engine added itself (as the motivation manager's, 12.2), so a script can add conditions to them.
+  false [W-12]. `remove_action` removes the first action whose id is not below `id` (no test that it is `id`);
+  `remove_evaluator` the evaluator with exactly that id [W-12, W-22]. With no such entry (for `remove_action`, no
+  action's id is at least `id`) the removal acts on the position past the end (6.4): it deletes that position's
+  object if it has one (which may be the last action or evaluator, still in the planner) and then moves the positions
+  after it one place down, a move whose end test cannot be met before it has passed through the whole 32-bit address
+  space: the call always ends in an access violation [W-22].
+- `pl:action(id)`: the action of the first entry whose id is not below `id` (no test that it is `id`); with none, the
+  object of the position past the end (6.4) [W-12, W-22]. `pl:evaluator(id)`: the evaluator with exactly that id;
+  with none, likewise the object of the position past the end [W-12, W-22]. Both return the engine's object, also
+  for actions and evaluators the engine added itself (as the motivation manager's, 12.2), so a script can add
+  conditions to them. The script receives the script class's own object when the object is one (A 1.3), otherwise
+  a new handle to it, made without testing that there is an object: for a position with no object the result is a
+  handle to no object, not nil (**believed**: using a member of it is an access violation); for leftover memory the
+  result is **unestablished** [W-22].
 - `pl:set_goal_world_state(s)`: the goal becomes a copy of `s`; actual stays true only if it was true and `s` equals
   the old goal (the same hash and the same properties in the same order) [W-12].
 - `pl:current_action_id()`: the current action id (none before the first `update` after `setup`; **believed** read by
@@ -281,9 +299,54 @@ Each call does, in order [W-13]:
 4. The current action's `execute` is called.
 
 So each update runs exactly one action, the first of the plan; the others are only the reason it was chosen. An
-action is initialized when it becomes the first step and finalized when another becomes the first step. If the plan
-is empty (the goal held in the current world) or no plan was ever found, the first id is read without a test and
-is not an id of any plan (**unestablished** what follows; **believed** an arbitrary action, or a crash) [W-13].
+action is initialized when it becomes the first step and finalized when another becomes the first step.
+
+The plan's first id is read from the plan's storage without testing that the plan has a step [W-25]. A search that
+finds the goal already holding in the current world empties the plan without clearing its storage, a failed search
+leaves the plan as it was, and `setup` too empties the plan without clearing it [W-25]. So:
+
+- When the plan is empty, the id read is the first id of the most recent plan with at least one step that this
+  planner has found since it was made, and steps 3 and 4 use it as the plan's first id: if initialized is true and
+  it is the current action id, the current action is executed again; otherwise the current action (if initialized)
+  is finalized and the action found for that id as `action` finds it (6.2, 6.4) is initialized and executed
+  [W-25].
+- When the planner has never found a plan with at least one step (every search failed, or found the goal already
+  holding), the plan has no storage and the read is an access violation [W-25].
+
+### 6.4 Reading past the last entry (static)
+
+A planner's actions and evaluators (each a list of id and object entries kept by id), the pairs of a store (3) and
+the plan are each kept in one block of storage, made when the first entry is added and only ever replaced by a
+larger one [W-22, W-24, W-25]. Where this spec says a lookup reads **the position past the end**, the engine reads
+the entry in the position just after the last entry, without testing it [W-22]. What that position holds:
+
+- A list that has never held an entry has no storage: the read is an access violation [W-21, W-22].
+- Removing an action or evaluator first deletes its object and marks its entry as having none, then moves each later
+  entry one place down; the position the last entry vacated keeps what it held. So right after a removal, the
+  position past the end holds the entry that was last before it: an entry with no object if the removed entry was
+  the last, otherwise a second copy of the entry that is now last, whose object is still in the planner [W-22].
+- Emptying a list without clearing it (a planner's `setup` with its store and plan, 6.2, 6.3) leaves its positions
+  holding what they held [W-24, W-25].
+- Adding an entry never writes past the new last entry; when the storage is replaced by a larger one, the entries
+  move to the new storage and the positions after them are leftover memory [W-22].
+- A position holds what the last of these writes left there; a position never written in the current storage, and
+  memory after the storage (when the list fills its storage), is leftover memory (**unestablished**) [W-22].
+
+### 6.5 Before `setup` (static)
+
+Until its first `setup`, a planner's actual flag, current action id and object are leftover memory (6.1) [W-21]:
+
+- `pl:actual()`: false if the actual flag's byte is 0, otherwise true (there are no cached world values) [W-21].
+- `pl:update()`: if that byte is not 0, the planner counts as actual and does not plan, and reading the plan's
+  first id is an access violation (the plan has no storage, 6.3). If it is 0, the planner plans and continues as
+  6.3 gives from the empty goal or the goal set by `set_goal_world_state`; an empty plan is again an access
+  violation; otherwise the update sets the actual flag and the current action id [W-21, W-25].
+- `pl:set_goal_world_state(s)`: as in 6.2, with the actual flag's byte read as true when it is not 0 [W-21].
+- `pl:current_action_id()`: the leftover current action id; `pl:current_action()`: `pl:action` of it (6.2) [W-21].
+- `pl.object`: nil if the leftover object is 0, otherwise a handle to whatever is at that address
+  (**unestablished**) [W-21]. `pl:add_action` and `pl:add_evaluator` set the action or evaluator up with that same
+  leftover object and the planner's (empty) store [W-21].
+- `pl:initialized()` is false [W-21].
 
 ## 7. Planning (static)
 
@@ -307,8 +370,13 @@ condition's value in a search state is the state's own value if it has one, else
 The world value of a condition is computed only when planning first needs it, by calling the `evaluate` of the
 planner's evaluator with that id, and is then cached for the rest of this planning; the cache is what the actuality
 test of 6.3 checks at later updates [W-14]. Conditions are evaluated in the order the search needs them (goal tests,
-then preconditions and effects as actions are tried), each at most once per planning. A condition with no evaluator
-in the planner reads a value past the end of its evaluator list (**believed**: a crash) [W-14].
+then preconditions and effects as actions are tried), each at most once per planning. For a condition with no
+evaluator in the planner, the engine calls `evaluate` on the object of the position past the end of the evaluator
+list (6.4): an access violation when that position has no object or the list has no storage, the `evaluate` of the
+evaluator now last when it holds a copy of the last entry (its result becomes the condition's world value), and
+**unestablished** for leftover memory [W-26]. The actuality test (6.3 step 1) takes for each cached condition the
+first evaluator whose id is not below the condition (the condition's own evaluator when there is one), and the
+position past the end when there is none [W-26].
 
 ### 7.3 The search
 
@@ -333,8 +401,10 @@ The search is a best-first search over search states. Each state reached has a c
 - On success the **plan** is the action ids along the predecessors from the start state to the state that
   satisfied the goal, first step first; it is empty when the start state satisfied the goal [W-14].
 
-The two states handed to `weight` are search states (only the conditions that differ from the world); the order and
-lifetime of the script objects they arrive as are **unestablished** beyond that [W-14].
+The two states handed to `weight` are search states (only the conditions that differ from the world) [W-14]. Each
+call hands the script two new `world_state` objects, copies of the two states (their properties and hash) made for
+that call; the engine never hands its own states, so what a script does with them does not affect the search
+[W-29].
 
 ### 7.4 Order of the open states
 
@@ -428,8 +498,8 @@ Sound kinds [W-5]: `sound_die` 0, `sound_die_in_anomaly` 1, `sound_injuring` 2, 
 `sound_grenade_alarm` 16, `sound_friendly_grenade_alarm` 17, `sound_need_backup` 18, `sound_running_in_danger` 19,
 `sound_kill_wounded` 20, `sound_enemy_critically_wounded` 21, `sound_script` 23, and
 `sound_enemy_killed_or_wounded`, registered with the 32-bit pattern 3,489,665,024 (hexadecimal D0001000) [W-5];
-whether scripts see it as that number or as the signed −805,302,272 is **unestablished** (**believed** the signed
-value: constants are registered as signed integers). What the sound kinds select belongs to the characters' sound
+scripts read it as the number −805,302,272, since every constant of the class is kept as a signed 32-bit integer
+and read by a signed conversion [W-28]. What the sound kinds select belongs to the characters' sound
 spec; no loadable script uses `sound_enemy_killed_or_wounded` [W-1].
 
 ## 10. `motivation_action_manager`, `ef_storage` (static)
@@ -437,8 +507,8 @@ spec; no loadable script uses `sound_enemy_killed_or_wounded` [W-1].
 - `npc:motivation_action_manager()`: for an object of the kind **stalker** (M 2.2), the character's **motivation
   manager**, the planner the engine made for it (an `action_planner`: every member of section 6 applies, its update
   being 6.3; when the engine itself updates it, it first sets the goal, 12.2) [W-16, W-18]. For any other object the text `CAI_Stalker :
-  cannot access class member action_planner!` is handed to the routine that returns at once (M 2.3), and the result
-  is then read through the missing stalker part (**believed**: the program crashes) [W-16]. The same planner is
+  cannot access class member action_planner!` is handed to the routine that returns at once (M 2.3), and
+  the engine then reads the planner through an absent object: an access violation [W-16, W-27]. The same planner is
   returned on every call; the engine owns it. 18 loadable scripts call the member (measured, scoping scan [W-1]).
 - `ef_storage()`: the store of evaluation functions (spec X 12's `cef_storage`); the engine's AI services are created
   on the first call if not yet made (the same as on their first use elsewhere) [W-6]. No shipped script calls it.
@@ -523,28 +593,28 @@ In each of these situations there is only one route to the goal, so the order of
 
 ## 13. Verification facts
 
-All checks pass (`ALL PASS 20`): the binary identified, the 176 items and usage counts [W-1]; the registrations
+All checks pass (`ALL PASS 29`): the binary identified, the 176 items and usage counts [W-1]; the registrations
 [W-2 … W-4]; the 119 constants [W-5]; the absent names and `ef_storage` [W-6]; the state and property rules
 [W-7 … W-9]; evaluators, actions, planners, update, search and planner actions [W-10 … W-15]; the motivation manager
 [W-16, W-18]; saving [W-17]; the example's data and plans, the plans computed by the check with the rules of
-section 7 [W-19, W-20].
+section 7 [W-19, W-20]; a planner before `setup` [W-21]; lookups and removals past the end [W-22, W-23, W-24]; the
+plan's first id [W-25]; a condition without an evaluator [W-26]; a motivation manager asked of another object
+[W-27]; the constants' sign [W-28]; the states handed to `weight` [W-29].
 
 ## 14. Unestablished
 
 - Adding an action or evaluator under an id that is already in the planner. **Disputed in review:** for an
   evaluator this is established in 6.1 (the old one is replaced); only the action case is open here.
-- What `update` does with an empty plan or when no plan was ever found (6.3); what reading a missing evaluator,
-  action, store entry or state entry gives (2.2, 3, 6.2, 7.2).
-- Whether the engine takes over an added evaluator (believed, 6.2), and the lifetime of the states handed to
-  `weight` (7.3).
-- Whether `sound_enemy_killed_or_wounded` reads as signed or unsigned (9).
+- What leftover memory holds (6.4, 6.5): the values of a planner's actual flag, current action id and object before
+  `setup`, and of a position past the end that was never written; what follows an access violation.
+- Whether the engine takes over an added evaluator (believed, 6.2).
 - Who saves the motivation manager and when (11); when the engine updates it, how it sets its goal in full, and
   what its own actions and evaluators do (CH-17).
 - The value the engine reads to choose the motivation manager's goal (believed health, 12.2).
 
 ## Provenance
 
-- Date: 2026-11-28.
+- Date: 2026-11-28; revised 2026-12-02 (the outcomes of sections 2.2, 3, 6.2 to 6.5, 7.2, 7.3, 9 and 10).
 - Edition: S.T.A.L.K.E.R.: Shadow of Chernobyl, Russian edition (GOG build); `xrGame.dll` as identified above; the
   shipped scripts (`scripts\*.script`, among them `lua_help.script`, `xr_kamp.script`, `xr_motivator.script`,
   `xr_evaluators_id.script`, `xr_actions_id.script`, `gulag_escape.script`) and configuration
@@ -554,7 +624,8 @@ section 7 [W-19, W-20].
   the registration code of these classes, their members, the planner's update and search, the script call-outs, the
   registration of the `stalker_ids` constants and of the motivation manager's own actions); string searches of the
   files under `bin\`; reading the shipped scripts and configuration; a small model of section 7 run on the example.
-  No binary was executed.
+  For the revision also: the allocator of `xrCore.dll` and the constant lookup of the script binding library in
+  `xrLUA.dll` (decompilation, read-only). No binary was executed.
 - No leaked source code, derived engines, third-party engine documentation or recollection was used.
 
 ## Gaps found in review
