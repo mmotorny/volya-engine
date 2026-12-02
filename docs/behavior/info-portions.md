@@ -121,8 +121,11 @@ A portion's children are the element's direct children with these names, in file
 - The simulation can be asked the same about any object id (the script interface's `has_info` of the
   simulation, which `_g.has_alife_info` calls with object 0, believed the player character [D10c]): *does not
   hold* when that object has no list [B7f].
-- The list also gives each held portion's received time (named in `xrGame.dll`: `get_info_time`; the
-  shipped scripts never call it [D10]).
+- **Received time** (the question `get_info_time` asks; named in `xrGame.dll`, the shipped scripts never
+  call it [D10]): the game time of the holder's entry with that id (the time stored when it was given, 3.2
+  step 2) [B25, B25a, B25b, B25c, B25e]. When the holder does not hold the portion, when the object has no
+  list, and on an object that is not a holder, the answer is game time 0, without error [B25b, B25d]. Like
+  *holds*, it does not look the id up in the index, so an undeclared id also answers 0 [B25d, B25f].
 
 ## 3. Giving
 
@@ -213,8 +216,11 @@ function, no callback, and the portion's articles and tasks stay [B6]. On the pl
 dialogue window is open it is then marked to rebuild its questions (6) [B8d].
 
 A pair of portions that disable each other (each the other's only `disable` child) is a two-state switch:
-giving one removes the other. The data has six such pairs, all `ui_*` (7.3) [D7b]; no portion disables
-itself [D5e].
+giving one removes the other. The data has ten such pairs, and no other two portions name each other in
+`disable` children: the six `ui_*` pairs (7.3) [D7b], `esc_blockpost_alarm` / `esc_blockpost_normal` and
+`esc_bridge_pass_off` / `esc_bridge_pass_on` (`info_l01escape`), and `bar_barman_need_hole` /
+`bar_barman_need_room` and `bar_barman_stay_hole` / `bar_barman_stay_room` (`info_l07rostok`); in each pair
+the `disable` child is each portion's only child [D7d]. No portion disables itself [D5e].
 
 ## 5. Giving and asking from scripts and dialogs
 
@@ -330,7 +336,7 @@ not stop the game (3.4). Whether the shipped game ever gives any of these is not
 ## 9. The first path
 
 The first level's trader dialog and tutorial (`dialogue-scope` 3) use these portions, all declared in
-`info_l01escape.xml` [D6, D6b]:
+`info_l01escape.xml` [D6, D6b, D6e]:
 
 | Portion | Children | Effect when given (beyond 3.2) |
 |---|---|---|
@@ -341,11 +347,18 @@ The first level's trader dialog and tutorial (`dialogue-scope` 3) use these port
 | `esc_trader_newbie` | none | none |
 | `tutorial_end` | none | none |
 | `esc_serious_talk` | none | none |
+| `esc_return` | none | none |
+| `escape_blockpost_case_have` | none | none |
 
 On the player character each of them also calls `inventory_info` (3.4 step 3), through which the shipped
 scripts react (`level_tasks`; the trader's door's locked logic switches on `esc_trader_can_leave`,
 `script-api-configuration-and-files` 9).
 `global_dialogs` (6, 7.2) gives the first talk its `actor_break_dialog`.
+
+The trader's dialogs test the last two [D6f, D6g]: in `escape_trader_start_dialog`, phrases 12, 14, 15, 17,
+18 and 66 require `esc_return` not held, phrases 13 and 19 require it held, and phrase 19111 disables it;
+`escape_blockpost_case_have` is the `has_info` condition of `escape_trader_done_blockpost_box`, one of the
+trader's actor dialogs. No other dialog names either.
 
 Who gives two of them in the shipped data: `esc_trader_can_leave` is given by one dialog phrase of the
 configuration, phrase 32111 of `escape_trader_start_dialog` (`dialogue-scope` 3); elsewhere it occurs only in its
@@ -369,7 +382,8 @@ its locked section, whose `on_info` is its only switch (`script-api-configuratio
 
 ## Provenance
 
-- Date: 2026-11-27. Edition: S.T.A.L.K.E.R.: Shadow of Chernobyl, Russian edition (GOG installer), data
+- Date: 2026-11-27, revised 2026-12-02 (received time of 2, the pairs of 4.2, two portions of 9).
+  Edition: S.T.A.L.K.E.R.: Shadow of Chernobyl, Russian edition (GOG installer), data
   as extracted by the dirty workspace's `checks/pda-scope/extract.py` (winning copies of `config\`,
   `scripts\` and `spawns\all.spawn`).
 - Data examined: `config\system.ltx` (`[info_portions]`, `[encyclopedia]`, `[dialogs]`), the 32 listed and
@@ -380,11 +394,3 @@ its locked section, whose `on_info` is its only switch (`script-api-configuratio
   searches, and scripted reading of the game data. The game was not run. The givers of section 9's last
   paragraph come, with their checks, from an earlier specification of the trader's door (its data read from the
   merged archive files of `checks/particles-and-lights-scope/extract_all.py`).
-
-## Gaps found in review
-
-- Section 9 omits two portions the trader's start dialog and actor dialogs test: `esc_return` (phrases 12
-  and 15 require it not held) and `escape_blockpost_case_have` (the condition of
-  `escape_trader_done_blockpost_box`); both are declared in `info_l01escape.xml` with no children.
-- What the received-time question (`get_info_time`) answers for a portion the holder does not hold is not
-  stated.
