@@ -418,6 +418,29 @@ pub fn add_model(
     )
 }
 
+/// The model file at `path` loaded as a visual that is not drawn: its
+/// header and bones (`model::skeleton`), each bone at its bind matrix, no
+/// meshes; its names its own. The player's (`OV` 2: its specific
+/// character's visual; `OV` 3: the first-person view draws no body), which
+/// its game object in the scripts carries as any object with a model does
+/// (script API M 4: `center`, `bone_position`).
+pub fn undrawn_model(
+    path: &str,
+    header: model::Header,
+    bones: &[model::Bone],
+) -> io::Result<(LoadedModel, Names)> {
+    let pose = model::bind_pose(bones)?;
+    let mut names = Names::default();
+    let named: Vec<(Name, Mat4)> = (bones.iter().zip(pose))
+        .map(|(b, m)| (names.add(&b.name), m))
+        .collect();
+    let parents = (bones.iter()).map(|b| b.parent.map(|p| p as u16)).collect();
+    let loaded =
+        LoadedModel::new(names.add(path), header, Box::default(), &named).with_parents(parents);
+    names.seal();
+    Ok((loaded, names))
+}
+
 /// The section listing the models prefetched for the single-player game
 /// type (console-diagnostics.md 2.4.1: `prefetch_visuals_single`, its keys
 /// the visual names).

@@ -1941,4 +1941,111 @@ mod tests {
         let ids: Vec<u16> = m.items.iter().map(|i| i.id).collect();
         assert_eq!(ids, [1, 4], "both sides' items");
     }
+
+    #[test]
+    fn the_players_undrawn_model_is_its_game_objects_visual() {
+        use volya_engine_formats::bone_physics::{
+            AxisLimits, BonePhysics, BoxShape, Cylinder, JointType, Shape, ShapeType, Sphere,
+        };
+        const AXES: [[f32; 3]; 3] = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
+        let physics = BonePhysics {
+            version: 1,
+            material: "".into(),
+            shape: Shape {
+                kind: ShapeType::None,
+                flags: 0,
+                cuboid: BoxShape {
+                    axes: AXES,
+                    centre: [0.0; 3],
+                    half_size: [0.0; 3],
+                },
+                sphere: Sphere {
+                    centre: [0.0; 3],
+                    radius: 0.0,
+                },
+                cylinder: Cylinder {
+                    centre: [0.0; 3],
+                    direction: [0.0, 0.0, 1.0],
+                    height: 0.0,
+                    radius: 0.0,
+                },
+            },
+            joint: JointType::Rigid,
+            limits: [AxisLimits {
+                low: 0.0,
+                high: 0.0,
+                spring_factor: 1.0,
+                damping_factor: 1.0,
+            }; 3],
+            spring: 1.0,
+            damping: 1.0,
+            joint_flags: 0,
+            break_force: 0.0,
+            break_torque: 0.0,
+            friction: None,
+            mass: 0.0,
+            centre_of_mass: [0.0; 3],
+        };
+        let bone = |name: &str, parent, rotation, position| model::Bone {
+            name: name.into(),
+            parent,
+            box_rotation: AXES,
+            box_centre: [0.0; 3],
+            box_half_size: [0.0; 3],
+            bind_rotation: rotation,
+            bind_position: position,
+            physics: physics.clone(),
+        };
+        // A root at the feet, a head 1.6 m above it turned a quarter about
+        // y, a tip 0.25 m along the head's own z axis.
+        let quarter = std::f32::consts::FRAC_PI_2;
+        let bones = [
+            bone("root", None, [0.0; 3], [0.0; 3]),
+            bone("head", Some(0), [0.0, quarter, 0.0], [0.0, 1.6, 0.0]),
+            bone("tip", Some(1), [0.0; 3], [0.0, 0.0, 0.25]),
+        ];
+        let header = model::Header {
+            kind: 10,
+            shader: 0,
+            box_min: [-0.5, 0.0, -0.5],
+            box_max: [0.5, 1.8, 0.5],
+            sphere_centre: [0.0, 0.9, 0.05],
+            sphere_radius: 1.0,
+        };
+        let path = "meshes\\actors\\hero\\stalker_novice.ogf";
+        let (loaded, names) = crate::objects::undrawn_model(path, header, &bones).unwrap();
+        // Nothing to draw: no meshes are loaded.
+        assert!(loaded.meshes.is_empty());
+        assert_eq!(names.get(loaded.path), path);
+        assert_eq!(loaded.bone_parent(2), Some(1));
+
+        // Its visual as the place members read it (M 4): the header
+        // sphere's centre and the bones at their bind matrices, the root
+        // first; the same bind pose the drawn models take.
+        let pose = model::bind_pose(&bones).unwrap();
+        let visual = visual_of(&loaded, &names);
+        assert_eq!(visual.centre, [0.0, 0.9, 0.05]);
+        assert_eq!(visual.root, 0);
+        for (i, name) in [&b"root"[..], b"head", b"tip"].into_iter().enumerate() {
+            assert_eq!(visual.bone(name), Some(i));
+            assert_eq!(visual.bones[i].1, pose[i]);
+        }
+        assert_eq!(visual.bone(b"hand"), None);
+        // The tip's offset turns with the head: off the z axis.
+        let tip = visual.bones[2].1[3];
+        assert!((tip[1] - 1.6).abs() < 1e-5, "{tip:?}");
+        assert!(
+            (tip[0].abs() - 0.25).abs() < 1e-5 && tip[2].abs() < 1e-5,
+            "{tip:?}"
+        );
+
+        // The player's game object carries it (M 4: `center` and
+        // `bone_position` read the visual, which the script crate's own
+        // checks cover).
+        let mut player = object(ACTOR_ID, ObjectClass::Player);
+        player.visual = Some(visual.clone());
+        let mut objects = GameObjects::new();
+        objects.insert(player);
+        assert_eq!(objects.get(ACTOR_ID).unwrap().visual, Some(visual));
+    }
 }

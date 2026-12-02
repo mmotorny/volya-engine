@@ -91,7 +91,7 @@ use crate::level_sound::{LevelSoundData, SoundInputs};
 use crate::level_talk::{self, Candidate, LevelTalk, TalkReport};
 use crate::level_visibility::{Item, LevelVisibility, Seen, portal_fade_into};
 use crate::loading_screen::Stage;
-use crate::objects::{self, LevelObjects, ObjectsReport};
+use crate::objects::{self, LevelObjects, LoadedModel, Names, ObjectsReport};
 use crate::particle_drawing::{self, ParticleShader};
 use crate::player_hint::{self, HintConfig, HintKind, PlayerHint};
 use crate::render::billboards::BillboardGroup;
@@ -457,6 +457,10 @@ pub struct LevelScreen {
     /// the latest frame's time (s), for its once-per-frame steps.
     sky_visibility: SkyVisibility,
     player_sphere: ([f32; 3], f32),
+    /// The player's model, not drawn, for its game object in the scripts
+    /// ([`objects::undrawn_model`]); `None` only in the unit tests' empty
+    /// level.
+    player_model: Option<Rc<(LoadedModel, Names)>>,
     frames: u64,
     frame_s: f32,
     player: Player,
@@ -1902,6 +1906,9 @@ pub struct NewGameLoad {
     player_visual: Option<String>,
     /// Its model's header sphere (sound-weather-ambient.md 4.3).
     player_sphere: Option<([f32; 3], f32)>,
+    /// Its model, not drawn, as its game object in the scripts carries it
+    /// ([`objects::undrawn_model`]).
+    player_model: Option<Rc<(LoadedModel, Names)>>,
     footsteps: Option<PlayerFootsteps>,
     /// The level's lights, glows and their shaders
     /// (docs/behavior/dynamic-lights.md, glows.md), and chunk 7's records
@@ -2198,6 +2205,9 @@ impl NewGameLoad {
             .filter(|i| !shown.holds(i.id))
             .map(|i| (i.id, i.model))
             .collect();
+        // The player's model is not drawn (its own, `player_model`).
+        let player = (self.character.as_ref()).map(|c| c.owner.id);
+        let player_model = self.player_model.as_deref();
         let no_id = crate::core::simulation::NO_ID;
         let mut carried: BTreeMap<u16, Vec<u16>> = BTreeMap::new();
         for o in sim.objects() {
@@ -2216,7 +2226,10 @@ impl NewGameLoad {
             .map(|o| ClientObject {
                 id: o.id,
                 record: o.record.clone(),
-                model: (models.get(&o.id)).map(|&m| (&spawned.models[m], &spawned.names)),
+                model: match player_model {
+                    Some((m, names)) if player == Some(o.id) => Some((m, names)),
+                    _ => (models.get(&o.id)).map(|&m| (&spawned.models[m], &spawned.names)),
+                },
                 physics: physics.script_physics(o.id),
                 shell: physics.script_shell(o.id),
                 door: doors.holds(o.id),
@@ -2578,6 +2591,13 @@ impl NewGameLoad {
                     volya_engine_formats::model::skeleton(&vfs::read(tree, &path)?)
                         .map_err(|e| io::Error::new(e.kind(), format!("{path}: {e}")))?;
                 self.player_sphere = Some((header.sphere_centre, header.sphere_radius));
+                // Its game object in the scripts carries its visual (script
+                // API M 4), whether or not the first-person view draws it.
+                // TODO(#418): the model does not change with the worn
+                // outfit's `actor_visual`.
+                let model = objects::undrawn_model(&path, header, &bones)
+                    .map_err(|e| io::Error::new(e.kind(), format!("{path}: {e}")))?;
+                self.player_model = Some(Rc::new(model));
                 // The player's model is set (player-hits.md 4.3): the damage
                 // table against its bones.
                 let character = earlier(self.character.as_mut(), "player character")?;
@@ -3203,6 +3223,7 @@ impl NewGameLoad {
             footsteps: Some(footsteps),
             sky_visibility: SkyVisibility::default(),
             player_sphere,
+            player_model: self.player_model,
             frames: 0,
             frame_s: 0.0,
             player,
@@ -6048,15 +6069,19 @@ impl LevelScreen {
     }
 
     /// Object `id` as the scripts' spawning takes it: its record, its
-    /// visual loaded with the level and its shell's physics part and
-    /// script view.
+    /// visual loaded with the level (the player's not drawn) and its
+    /// shell's physics part and script view.
     pub fn client_object(&self, id: u16) -> Option<ClientObject<'_>> {
         let record = self
             .simulation()
             .and_then(|s| Some(s.object(id)?.record.clone()))?;
         let objects = &self.world.objects;
-        let model = (self.instances.get(&id))
-            .map(|&k| (&objects.models[objects.instances[k].model], &objects.names));
+        let player = (self.character.as_ref()).map(|c| c.owner.id);
+        let model = match self.player_model.as_deref() {
+            Some((m, names)) if player == Some(id) => Some((m, names)),
+            _ => (self.instances.get(&id))
+                .map(|&k| (&objects.models[objects.instances[k].model], &objects.names)),
+        };
         Some(ClientObject {
             id,
             record,
@@ -6602,6 +6627,7 @@ impl LevelScreen {
             footsteps: None,
             sky_visibility: SkyVisibility::default(),
             player_sphere: ([0.0; 3], 0.0),
+            player_model: None,
             frames: 0,
             frame_s: 0.0,
             player,
