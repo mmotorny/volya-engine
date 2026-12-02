@@ -30,6 +30,8 @@ use std::io;
 use std::rc::{Rc, Weak};
 
 use volya_engine_core::info_portions::{self, InfoPortions, TASKS_FILE};
+use volya_engine_core::news::News;
+pub use volya_engine_core::news::NewsItem;
 use volya_engine_core::vfs;
 use volya_engine_formats::cp1251;
 use volya_engine_formats::xml::{self, Document};
@@ -54,17 +56,6 @@ pub(crate) const STORY_ENTRY: &str = "volya.story";
 
 /// The sequence file (11.1), under `$game_config$`.
 const SEQUENCE_FILE: &str = "ui\\game_tutorials.xml";
-
-/// A news item (7.1).
-#[derive(Clone, Debug, PartialEq)]
-pub struct NewsItem {
-    pub text: Vec<u8>,
-    pub texture: Vec<u8>,
-    /// The texture's rectangle: x1, y1, x2, y2 (a `Frect`).
-    pub rect: [f32; 4],
-    /// Shown for this long, ms.
-    pub show_time: u32,
-}
 
 /// A sequence's item (11.2): its start and stop functions.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -101,6 +92,10 @@ pub type TextureLookup = Rc<dyn Fn(&[u8]) -> Option<Icon>>;
 /// The game's information portions, shared by the level and the story.
 pub type SharedInfoPortions = Rc<RefCell<InfoPortions>>;
 
+/// The player's news list (game-news.md), shared by the level, which
+/// saves and loads it, and the story.
+pub type SharedNews = Rc<RefCell<News>>;
+
 /// What the story state asks of the engine, in order ([`Story::take_events`]).
 #[derive(Clone, Debug)]
 pub enum Event {
@@ -121,8 +116,9 @@ pub enum Event {
     InfoPortion(info_portions::Event),
     /// The PDA is told that its contents changed (4.1 step 6, 5.2 step 6).
     PdaChanged,
-    /// A news item added to the player's news (7.1): what it shows is
-    /// PD-11's and `hud-scope` 9's.
+    /// A news item added to the player's news (7.1, game-news.md 2.2):
+    /// the HUD's news line (2.3, `hud-game-log`) and the PDA's diary flags
+    /// and flashing icon (2.2 step 4) take it.
     NewsAdded(NewsItem),
     /// An iconed line for the talk window (7.2, `talk-window` 6.2).
     TalkMessage {
@@ -174,10 +170,9 @@ pub struct Story {
     pub info_portions: Option<SharedInfoPortions>,
     pub tasks: PlayerTasks,
     pub map_spots: MapSpots,
-    /// The player's news (`sav` 9 part 5), oldest first.
-    pub news: Vec<NewsItem>,
-    /// News items waiting for their due time on the frame clock, ms.
-    pub queued_news: Vec<(u32, NewsItem)>,
+    /// The player's news and its delay queue (game-news.md), shared with
+    /// the level, which sets it when the game starts.
+    pub news: SharedNews,
     /// The usable parts' hint texts (8), by object id; none for no text
     /// (hud-pickup-hint.md 1.4: an empty text is kept).
     pub tip_texts: BTreeMap<u16, Vec<u8>>,
@@ -212,6 +207,13 @@ impl Story {
     /// The events since the last call, oldest first.
     pub fn take_events(&mut self) -> Vec<Event> {
         std::mem::take(&mut self.events)
+    }
+
+    /// Adds news `item` to the player's list at game time `now`
+    /// (game-news.md 2.2), handing it on as [`Event::NewsAdded`].
+    pub(crate) fn add_news(&mut self, item: NewsItem, now: u64) {
+        let added = self.news.borrow_mut().add(item, now).clone();
+        self.events.push(Event::NewsAdded(added));
     }
 
     /// A new game's story (its level ended): everything the game changed
@@ -1088,19 +1090,17 @@ impl Scripts {
         Ok(result)
     }
 
-    /// The frame's story work: queued news due on the frame clock is added
-    /// (7.1, believed), and the previous sequence and an ended one are
-    /// discarded (11.1).
+    /// The frame's story work: every queued news item due on the frame
+    /// clock is added, earliest due first (game-news.md 2.4: the player's
+    /// update, believed once per frame), and the previous sequence and an
+    /// ended one are discarded (11.1).
     pub fn story_frame(&mut self) -> Result<(), Error> {
         self.with_story(|ctx, story| {
             let now = ctx.services.borrow().device.time_global();
-            let (due, waiting) = std::mem::take(&mut story.queued_news)
-                .into_iter()
-                .partition::<Vec<_>, _>(|(at, _)| *at <= now);
-            story.queued_news = waiting;
-            for (_, item) in due {
-                story.news.push(item.clone());
-                story.events.push(Event::NewsAdded(item));
+            loop {
+                let due = story.news.borrow_mut().take_due(now);
+                let Some(item) = due else { break };
+                story.add_news(item, ctx.now());
             }
             story.sequences.previous = None;
             if story.sequences.current.as_ref().is_some_and(|s| s.ended) {

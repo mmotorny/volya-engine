@@ -2718,6 +2718,10 @@ impl App {
                         }
                     }
                 }
+                // The phrases' records (game-news.md 3) join the news.
+                if let Some(screen) = talk.as_deref_mut() {
+                    level.add_talk_records(screen.window.take_news());
+                }
                 if let Some(screen) = talk.as_deref_mut().filter(|s| s.is_open()) {
                     // talk-window-input.md 2: the game runs on; nothing
                     // reaches the character's controls (1.2 item 4, 3.1
@@ -2739,6 +2743,7 @@ impl App {
                         self.failed.get_or_insert(e.to_string());
                     }
                     level.give_player(&screen.take_portions());
+                    level.add_talk_records(screen.window.take_news());
                     level.update(now, &Input::new());
                     // The screen has the quit key (3.2), and the page holds
                     // no pointer lock while it shows: a back request or an

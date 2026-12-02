@@ -54,6 +54,7 @@ use crate::core::level::{DrawItem, Level};
 use crate::core::lights::LightId;
 use crate::core::lights::{LightSettings, Lights};
 use crate::core::movement::{Flags, MovementConfig, Player};
+use crate::core::news::News;
 use crate::core::object_light::{self, SkyVisibility};
 use crate::core::occlusion::object_box;
 use crate::core::occlusion::{OcclusionMesh, View};
@@ -102,7 +103,7 @@ use crate::script::dialogs::Event as DialogEvent;
 use crate::script::game_object::callbacks::ObjectEvent;
 use crate::script::level::LevelVertices;
 use crate::script::simulation::AlifeSimulator;
-use crate::script::story::SharedInfoPortions;
+use crate::script::story::{SharedInfoPortions, SharedNews};
 use crate::scripts::{ClientObject, ClientSpawning};
 use crate::shading::{self, ShaderLibrary};
 use crate::sky::{self, Flares, SkyCamera, SunFade};
@@ -497,6 +498,8 @@ pub struct LevelScreen {
     /// The holders' information portions (info-portions.md), shared with
     /// the scripts' story; `None` only in the unit tests' empty level.
     info_portions: Option<SharedInfoPortions>,
+    /// The player's news (game-news.md), shared with the scripts' story.
+    news: SharedNews,
     /// Where each of the objects' instances is drawn; `None` while it is
     /// not online. Shared with the scenes, replaced when it changes.
     placements: Arc<Vec<Option<Mat4>>>,
@@ -1257,6 +1260,8 @@ pub struct LoadedGame {
     /// Chunk 9 part 1, the holders' information portions
     /// (info-portions.md 2).
     pub info_portions: PerObject<Vec<InfoPortion>>,
+    /// Chunk 9 part 5, the player's news (game-news.md 4).
+    pub news: Vec<volya_engine_formats::sav::registries::News>,
 }
 
 /// Reads `.sav` file `file` (sav.md 11.2, "Reading the save", in its
@@ -1339,6 +1344,10 @@ pub fn read_loaded_game(tree: &dyn Vfs, data: &GameData, file: &[u8]) -> io::Res
         character,
         clock: GameClock::new(saved.game_time),
         info_portions: saved.registries.info_portions,
+        news: (saved.registries.news.into_iter())
+            .find(|(holder, _)| *holder == owner)
+            .map(|(_, list)| list)
+            .unwrap_or_default(),
     })
 }
 
@@ -1856,6 +1865,9 @@ pub struct NewGameLoad {
     /// ([`NewGameLoad::share_simulation`]).
     simulation: SharedSimulation,
     info_portions: Option<SharedInfoPortions>,
+    /// The player's news: a New Game's empty, a load's the saved list
+    /// (game-news.md 4).
+    news: SharedNews,
     /// The objects whose visuals the level loads.
     level_objects: Vec<objects::LevelObject>,
     /// The items the stalkers of `level_objects` may show
@@ -2262,6 +2274,7 @@ impl NewGameLoad {
             collision: Arc::clone(collision),
             paths: sim.paths.clone(),
             info_portions: self.info_portions.clone(),
+            news: Rc::clone(&self.news),
         })
     }
 
@@ -2328,7 +2341,7 @@ impl NewGameLoad {
             // given (loading-screen.md covers a New Game): a load shows the
             // New Game's.
             Stage::CreatingNewGame => {
-                let (level, actor, spawn_path, binding, clock, sim, character, portions) =
+                let (level, actor, spawn_path, binding, clock, sim, character, portions, news) =
                     if let Some(save) = self.save.take() {
                         let l = read_loaded_game(tree, data, &save)?;
                         let (sim, character) = (l.simulation, l.character);
@@ -2341,6 +2354,7 @@ impl NewGameLoad {
                             sim,
                             character,
                             l.info_portions,
+                            l.news,
                         )
                     } else {
                         let new = read_new_game(tree, data)?;
@@ -2357,6 +2371,7 @@ impl NewGameLoad {
                             sim,
                             character,
                             PerObject::new(),
+                            Vec::new(),
                         )
                     };
                 self.spawn_binding = Some(binding);
@@ -2375,6 +2390,9 @@ impl NewGameLoad {
                 let mut held = InfoPortions::new(declarations, character.owner.id);
                 held.restore_saved(&portions);
                 self.info_portions = Some(Rc::new(RefCell::new(held)));
+                // game-news.md 4: a load empties the list and appends the
+                // saved items; the delay queue starts empty (2.4).
+                self.news = Rc::new(RefCell::new(News::from_saved(&news)));
                 self.character = Some(character);
                 self.simulation.borrow_mut().simulation = Some(sim);
                 self.clock = Some(clock);
@@ -3258,6 +3276,7 @@ impl NewGameLoad {
             sun_fade: SunFade::default(),
             simulation,
             info_portions: Some(info_portions),
+            news: self.news,
             motions: crate::level_motions::LevelMotions::new(placements.len()),
             motion_channels,
             stalker_motions,
@@ -4531,7 +4550,7 @@ impl LevelScreen {
     /// state, its feet, its camera and its movement collected into the
     /// records first (sav.md 8, 1.2 step 1, 7.4.2;
     /// [`Simulation::save_running`]); the holders' information portions
-    /// as chunk 9 part 1 (info-portions.md 2).
+    /// as chunk 9 part 1 (info-portions.md 2), the player's news as part 5.
     pub fn save(&mut self) -> io::Result<volya_engine_formats::sav::Save> {
         let character = (self.character.as_ref()).ok_or_else(|| invalid("no player character"))?;
         let spawn_binding =
@@ -4551,6 +4570,13 @@ impl LevelScreen {
         if let Some(portions) = &self.info_portions {
             save.registries.info_portions = portions.borrow().saved();
         }
+        // Chunk 9 part 5: the player's news in the list's order
+        // (game-news.md 4). TODO(#1645): whether an empty list writes an
+        // entry; none is written until the spec says.
+        let news = self.news.borrow();
+        if !news.is_empty() {
+            save.registries.news = PerObject::from([(character.owner.id, news.saved())]);
+        }
         Ok(save)
     }
 
@@ -4558,6 +4584,26 @@ impl LevelScreen {
     /// the scripts' story.
     pub fn info_portions(&self) -> Option<&SharedInfoPortions> {
         self.info_portions.as_ref()
+    }
+
+    /// The player's news (game-news.md), shared with the scripts' story.
+    pub fn news(&self) -> &SharedNews {
+        &self.news
+    }
+
+    /// The talk window's records (game-news.md 3), appended to the
+    /// player's news at the clock's game time.
+    pub fn add_talk_records(&mut self, records: Vec<crate::talk_window::NewsRecord>) {
+        let now = self.clock.game_time().time;
+        let mut news = self.news.borrow_mut();
+        // A record without a picture, or a picture without a rectangle,
+        // gives an empty texture and zeros (our choice).
+        for r in records {
+            let (texture, rect) = r.icon.map_or_else(Default::default, |i| {
+                (cp1251_bytes(&i.texture), i.rect.unwrap_or_default())
+            });
+            news.add_talk_record(cp1251_bytes(&r.text), texture, rect, now);
+        }
     }
 
     /// The simulation, shared with the scripts' `alife()` (script API K).
@@ -6499,6 +6545,12 @@ fn is_character(kind: record::Kind) -> bool {
     )
 }
 
+/// `text` in the scripts' Windows-1251; a character it lacks becomes `?`
+/// (the talk window's texts come from the game's own, so have none).
+fn cp1251_bytes(text: &str) -> Vec<u8> {
+    let encode = volya_engine_formats::cp1251::encode_char;
+    text.chars().map(|c| encode(c).unwrap_or(b'?')).collect()
+}
 #[cfg(test)]
 impl LevelScreen {
     /// The level with `character` as its player character.
@@ -6662,6 +6714,7 @@ impl LevelScreen {
             sun_fade: SunFade::default(),
             simulation: SharedSimulation::default(),
             info_portions: None,
+            news: SharedNews::default(),
             placements: Arc::new(Vec::new()),
             character_placements: HashMap::new(),
             motions: Default::default(),
@@ -6720,6 +6773,44 @@ impl LevelScreen {
 mod tests {
     use super::*;
     use volya_engine_formats::shaders_xr::Definition;
+
+    /// game-news.md 3: the talk window's records join the player's news,
+    /// type 1 at the clock's game time, in Windows-1251; a record without
+    /// a picture has an empty texture and zeros.
+    #[test]
+    fn talk_records_join_the_news() {
+        use crate::controls::Bindings;
+        use crate::core::movement::Settings;
+        use crate::core::news::TALK_RECORD;
+        use crate::talk_window::{Icon, NewsRecord};
+        let controls = Controls::new(Bindings::default(), Settings::default());
+        let mut level = LevelScreen::empty(controls, 0);
+        let picture = Icon {
+            texture: "ui\\p".into(),
+            rect: Some([5.0, 6.0, 7.0, 8.0]),
+        };
+        level.add_talk_records(vec![
+            NewsRecord {
+                text: "\u{410} >> b".into(),
+                icon: Some(picture),
+            },
+            NewsRecord {
+                text: "c".into(),
+                icon: None,
+            },
+        ]);
+        let time = level.clock().time();
+        let news = level.news().borrow();
+        let [first, second] = news.items() else {
+            panic!("{:?}", news.items());
+        };
+        assert_eq!(first.news_type, TALK_RECORD);
+        assert_eq!((first.time, first.show_time), (time, 5_000));
+        assert_eq!(first.text, b"\xc0 >> b");
+        assert_eq!(first.texture, b"ui\\p");
+        assert_eq!(first.rect, [5.0, 6.0, 7.0, 8.0]);
+        assert_eq!((second.texture.len(), second.rect), (0, [0.0; 4]));
+    }
 
     /// Script API O 4: the player's items used up (15), taken (27) and
     /// dropped (28), and its death (8), on the player's object; none at

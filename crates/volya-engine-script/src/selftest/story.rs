@@ -679,13 +679,16 @@ actor:give_talk_message("hidden", "ui\\tex", r, nil)
     )?;
     {
         let story = t.story.borrow();
+        let news = story.news.borrow();
+        let items = news.items();
         ensure(
-            story.news.len() == 1
-                && story.news[0].show_time == 5000
-                && story.news[0].rect == [1.0, 2.0, 3.0, 4.0],
-            || format!("news at once: {:?}", story.news),
+            items.len() == 1
+                && items[0].news_type == 0
+                && items[0].show_time == 5000
+                && items[0].rect == [1.0, 2.0, 3.0, 4.0],
+            || format!("news at once: {items:?}"),
         )?;
-        ensure(story.queued_news.len() == 1, || "news queued".into())?;
+        ensure(news.queued() == 1, || "news queued".into())?;
     }
     t.story.borrow_mut().talk_window_shown = true;
     check_lua(
@@ -697,11 +700,21 @@ actor:give_talk_message("hidden", "ui\\tex", r, nil)
     t.s.story_frame().map_err(|e| e.message)?;
     let story = t.story.borrow();
     ensure(
-        story.news.len() == 2 && story.news[1].show_time == 3000,
+        story
+            .news
+            .borrow()
+            .items()
+            .get(1)
+            .is_some_and(|i| i.show_time == 3000),
         || "queued news added when due".into(),
     )?;
     drop(story);
     let events = t.story.borrow_mut().take_events();
+    let added = events
+        .iter()
+        .filter(|e| matches!(e, Event::NewsAdded(_)))
+        .count();
+    ensure(added == 2, || format!("{added} news added events"))?;
     let talk: Vec<&Event> = events
         .iter()
         .filter(|e| matches!(e, Event::TalkMessage { .. }))

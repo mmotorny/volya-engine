@@ -438,18 +438,14 @@ fn member(
             let rect = frect(maker, args, 3, name)?;
             let delay = integer(args, 4, name)? as u32;
             let show = integer(args, 5, name)? as u32;
-            let item = NewsItem {
-                text: text_,
-                texture,
-                rect,
-                show_time: if show == 0 { 5_000 } else { show },
-            };
+            // game-news.md 2.1: the player's list, whatever object it is
+            // called on. TODO(#1517): whether it works with no player.
+            let item = NewsItem::news(text_, texture, rect, show);
             if delay == 0 {
-                story.news.push(item.clone());
-                story.events.push(Event::NewsAdded(item));
+                story.add_news(item, ctx.now());
             } else {
                 let now = ctx.services.borrow().device.time_global();
-                story.queued_news.push((now.wrapping_add(delay), item));
+                story.news.borrow_mut().queue(item, now.wrapping_add(delay));
             }
             Ok(Vec::new())
         }

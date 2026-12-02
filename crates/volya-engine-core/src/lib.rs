@@ -35,6 +35,7 @@ pub mod lights;
 pub mod memory_manager;
 pub mod motion_playback;
 pub mod movement;
+pub mod news;
 pub mod object_light;
 pub mod occlusion;
 pub mod particles;

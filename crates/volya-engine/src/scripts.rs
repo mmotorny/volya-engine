@@ -57,7 +57,7 @@ use crate::script::services::{Camera as DeviceCamera, EngineServices};
 use crate::script::simulation::Event as SimulationEvent;
 use crate::script::simulation::GameServerObjects;
 use crate::script::simulation_objects::Creation;
-use crate::script::story::{Event as StoryEvent, Icon, SharedInfoPortions, Story};
+use crate::script::story::{Event as StoryEvent, Icon, SharedInfoPortions, SharedNews, Story};
 use crate::script::window_files::WindowFiles;
 use crate::script::{Error, ErrorKind};
 use volya_engine_formats::cp1251;
@@ -421,6 +421,8 @@ pub struct ClientSpawning<'a> {
     pub collision: Arc<CollisionWorld>,
     pub paths: PatrolPaths,
     pub info_portions: Option<SharedInfoPortions>,
+    /// The player's news (game-news.md), shared with the story.
+    pub news: SharedNews,
 }
 
 /// `st_creating_new_game` (3.3 step 9.4), after the caption's own work,
@@ -483,10 +485,11 @@ pub fn creating_new_game(
 
 /// `st_client_spawning` (3.3 step 11.4), after the caption's own work
 /// (our placement: the objects' visuals and shells are made by it): the
-/// level vertices' light bytes, the game's information portions shared
-/// with the story (script API P), and the objects online at the start,
-/// each created through the factory and spawned (spec C 6, spec M 3, spec
-/// L 5.1); the server time the engine clock `now` (ms).
+/// level vertices' light bytes, the game's information portions and the
+/// player's news shared with the story (script API P, game-news.md), and
+/// the objects online at the start, each created through the factory and
+/// spawned (spec C 6, spec M 3, spec L 5.1); the server time the engine
+/// clock `now` (ms).
 pub fn client_spawning(
     scripts: &mut GameScripts,
     loading: &mut Loading,
@@ -540,6 +543,7 @@ pub fn client_spawning(
         vertices: spawning.vertices,
     })?;
     scripts.story().borrow_mut().info_portions = spawning.info_portions;
+    scripts.story().borrow_mut().news = spawning.news;
     scripts.scripts().exec("=fake_player", FAKE_PLAYER)?;
     for object in spawning.objects {
         spawn_client_object(scripts, &data.system, &mut characters, object)?;
@@ -1052,9 +1056,10 @@ fn story_frame(scripts: &mut GameScripts, level: &mut LevelScreen) -> Result<(),
     s.story_frame()?;
     // What else the story asks of the engine's other parts, which have no
     // receiver yet: the talk window's lines (TODO(#993)); the PDA's changed
-    // mark (TODO(#179)); news (TODO(#176)); the difficulty applied to the
-    // player (TODO(#652)); sequences (TODO(#1062)); `article_info`, whose
-    // group and name are the articles' (TODO(#1088)).
+    // mark (TODO(#179)); the news added: its HUD line (TODO(#1463)) and the
+    // PDA's diary flags (TODO(#1518)); the difficulty applied to the player
+    // (TODO(#652)); sequences (TODO(#1062)); `article_info`, whose group
+    // and name are the articles' (TODO(#1088)).
     let events = s.raise_story_callbacks()?;
     level.talk_portion_events(events.iter().filter_map(|e| match e {
         StoryEvent::InfoPortion(e) => Some(e),
