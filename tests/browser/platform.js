@@ -121,4 +121,89 @@ export const tests = {
   "OPFS sync access handle works in a worker": async () => {
     assertEqual(await inWorker("opfs"), "volya");
   },
+
+  // Whether a worker's OPFS operations need the page thread's run loop
+  // (docs/architecture/web-platform.md, I/O ring; #1475): the page spins in
+  // JavaScript, as `IoRing::call` does, while the worker runs each step. A
+  // step that hasn't finished after SPIN_MS waits for the page to yield, and
+  // the note says so.
+  "OPFS writes within capacity, shrinks and flushes complete while the page thread spins": async () => {
+    const SPIN_MS = 3000;
+    const LATE_MS = 20000;
+    const names = [
+      "nothing",
+      "getFileHandle(create)",
+      "createSyncAccessHandle",
+      "write 4 KiB to the new file",
+      "write 4 MiB past capacity",
+      "truncate to 16 MiB",
+      "write 1 MiB within capacity",
+      "truncate to 1 KiB",
+      "flush",
+      "close",
+      "removeEntry",
+    ];
+    const MAY_BLOCK = new Set([
+      "getFileHandle(create)",
+      "createSyncAccessHandle",
+      "write 4 KiB to the new file",
+      "write 4 MiB past capacity",
+      "truncate to 16 MiB",
+      "close",
+      "removeEntry",
+    ]);
+    const shared = new SharedArrayBuffer(8 + 8 * (names.length + 1));
+    const ctrl = new Int32Array(shared, 0, 2);
+    const times = new Float64Array(shared, 8);
+    const worker = new Worker(new URL("./platform-worker.js", import.meta.url), { type: "module" });
+    const finished = new Promise((resolve, reject) => {
+      worker.onmessage = ({ data }) => (data.error ? reject(new Error(data.error)) : resolve(data.ok));
+      worker.onerror = (e) => {
+        e.preventDefault();
+        reject(new Error(`worker error: ${e.message}`));
+      };
+    });
+    worker.postMessage({ op: "spinProbe", shared });
+    const results = [];
+    try {
+      const readyBy = performance.now() + LATE_MS;
+      while (Atomics.load(ctrl, 1) !== -1) {
+        if (performance.now() > readyBy) throw new Error("the worker didn't start");
+        await new Promise((resolve) => setTimeout(resolve, 5));
+      }
+      for (let step = 1; step <= names.length; step++) {
+        Atomics.store(ctrl, 0, step);
+        Atomics.notify(ctrl, 0);
+        const start = performance.now();
+        const deadline = start + SPIN_MS;
+        while (Atomics.load(ctrl, 1) !== step && performance.now() < deadline) {
+          // Spin, as IoRing::call does.
+        }
+        const spun = Atomics.load(ctrl, 1) === step;
+        if (!spun) {
+          const lateDeadline = performance.now() + LATE_MS;
+          while (Atomics.load(ctrl, 1) !== step) {
+            if (performance.now() > lateDeadline) throw new Error(`${names[step - 1]}: unfinished after yielding`);
+            await new Promise((resolve) => setTimeout(resolve, 5));
+          }
+        }
+        results.push({ name: names[step - 1], spun, ms: times[step], waited: performance.now() - start });
+      }
+      const { errors } = await finished;
+      const failed = errors.map((e, i) => e && `${names[i - 1]}: ${e}`).filter(Boolean);
+      if (failed.length) throw new Error(failed.join("; "));
+    } finally {
+      worker.terminate();
+    }
+    const note = results
+      .map((r) => `${r.name} ${r.spun ? `${r.ms.toFixed(1)} ms` : `blocked until the page yielded (${r.waited.toFixed(0)} ms)`}`)
+      .join("; ");
+    console.log(`spin-probe ${JSON.stringify(results)}`);
+    // What io-worker.js does on the ring's synchronous path must finish
+    // under the spin everywhere; WebKit blocks the rest until the page
+    // yields (measured in the iOS Simulator), Chrome doesn't.
+    const blocked = results.filter((r) => !r.spun && !MAY_BLOCK.has(r.name)).map((r) => r.name);
+    if (blocked.length) throw new Error(`blocked while the page spun: ${blocked.join(", ")}. ${note}`);
+    return note;
+  },
 };
