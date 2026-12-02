@@ -9,7 +9,8 @@
 //! of the objects through [`World`].
 //!
 //! Not here: the coordinator's combat set and its assignments (5.4: a
-//! stalker joins the set as its combat planner starts, TODO(#1227)), the
+//! stalker joins the set as its combat planner starts; the assignments
+//! are TODO(#1856)), the
 //! item choice (7, TODO(#1211)), the monsters' own memories (8,
 //! TODO(#1809)) and the saved state (9, TODO(#1810)).
 
@@ -455,8 +456,8 @@ pub struct EnemyChoice {
     /// The time of the last change (5.3 step 4).
     pub last_change: u32,
     /// The see check (5.3 step 2): on when the choice is made; the
-    /// stalker's combat turns it off while one of its actions runs
-    /// (TODO(#1227)).
+    /// stalker's get-ready-to-kill action turns it off while it runs
+    /// (stalker-combat.md 6.2).
     pub see_check: bool,
     pub last_enemy_time: u32,
     pub last_enemy: Option<u16>,
@@ -602,8 +603,8 @@ impl Memory {
     ) -> Result<f32, String> {
         let d2 = distance_squared(c.position, w.position(id));
         if w.wounded(id) && w.accessible(id) {
-            // The coordinator's assignment (score 0) is unestablished and
-            // never made yet (5.4, TODO(#1227)).
+            // The coordinator's assignment (score 0) is never made yet
+            // (5.4, TODO(#1856)).
             return Ok(d2);
         }
         let hitter = self.last_hitter == Some(id);
@@ -635,7 +636,7 @@ impl Memory {
             return Ok(false);
         }
         // Item 4, the coordinator's assignment while in the combat set:
-        // the set is never joined yet (TODO(#1227)).
+        // no assignment is made yet (TODO(#1856)).
         if c.human && !w.human(id) && !self.dangerous(w, group, id)? {
             let distance = distance_squared(c.position, w.position(id)).sqrt();
             if self.score(c, group, w, id)? >= c.ignore_threshold && distance >= c.ignore_distance {
@@ -738,8 +739,8 @@ impl Memory {
         self.feed_sounds(c, group, w, combat)?;
         self.feed_hits(c, group, w, combat)?;
         self.choose_enemy(c, group, w, now)?;
-        // Step 8, the coordinator's redistribution, needs the combat set
-        // (TODO(#1227)); step 9's item choice is TODO(#1211).
+        // Step 8, the coordinator's redistribution, is TODO(#1856); step
+        // 9's item choice is TODO(#1211).
         self.danger.update(now);
         Ok(())
     }

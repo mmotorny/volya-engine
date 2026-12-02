@@ -10,14 +10,17 @@
 //! The scripts reach the root through W's members and add their own parts
 //! to it (4); the root's update hands them control by planning (W 6.3).
 //!
-//! The combat and danger planners are CH-18's and CH-19's: the root holds
-//! them as inner planners whose start raises a script error naming their
-//! issue. What the engine's actions ask of systems Volya Engine doesn't run
-//! yet (sounds, the item handler, sight, motions) has no receiver, named by
+//! The combat planner is docs/behavior/stalker-combat.md's (CH-18,
+//! [`combat`]); the danger planner is CH-19's: the root holds it as an
+//! inner planner whose start raises a script error naming its issue. What
+//! the engine's actions ask of systems Volya Engine doesn't run yet
+//! (sounds, the item handler, sight, motions) has no receiver, named by
 //! TODOs; what they would have to carry out raises a script error naming
 //! its issue. The alife planner's smart-terrain property and action are
 //! docs/behavior/smart-terrain-jobs.md's (CH-28, 5.1). See
 //! docs/architecture/scripts.md, The stalker planner.
+
+pub mod combat;
 
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
@@ -40,8 +43,6 @@ use crate::simulation::movement::BRAIN_ENTRY;
 use crate::{Error, ErrorKind, Value, call_kept_within};
 use volya_engine_core::simulation::NO_ID;
 
-/// The combat planner (CH-18).
-const COMBAT: &str = "#1227";
 /// The danger planner (CH-19).
 const DANGER: &str = "#1228";
 /// A stalker dying while firing (3.2).
@@ -135,6 +136,14 @@ struct TaskPoint {
     position: [f32; 3],
 }
 
+/// The evaluation functions' access for the engine's own calls (EF).
+#[derive(Clone)]
+struct Evaluations {
+    ctx: crate::game_object::Context,
+    store: Rc<RefCell<Option<volya_engine_core::evaluation_functions::Store>>>,
+    files: Rc<RefCell<crate::files::FileSystem>>,
+}
+
 /// What the engine's evaluators and actions of one stalker read and write.
 #[derive(Clone)]
 struct Stalker {
@@ -146,6 +155,13 @@ struct Stalker {
     /// inventory isn't registered.
     inventory: Option<inventory::Context>,
     simulation: Option<Rc<RefCell<AlifeSimulator>>>,
+    /// The evaluation functions (the group rating, stalker-combat.md 4.1).
+    evaluations: Option<Evaluations>,
+    /// The relations (stalker-combat.md 3.4), when registered.
+    relations: Option<crate::relations::Context>,
+    /// The sound players (stalker-combat.md conventions: talking), when
+    /// registered.
+    sounds: Option<Rc<RefCell<crate::sound::ScriptSounds>>>,
 }
 
 impl Stalker {
@@ -187,7 +203,7 @@ impl Stalker {
     /// set `root`.
     fn anomaly_rule(&self, root: &PropertyStorage) -> Result<bool, String> {
         if self.touches_anomaly()? || root.get(ANOMALY) == Some(true) {
-            self.anomaly_condition("anomaly")
+            self.anomaly_condition()
         } else {
             Ok(false)
         }
@@ -216,7 +232,7 @@ impl Stalker {
     }
 
     /// The firing condition of `action_dying` (3.2), which needs the
-    /// dying-fire flag: nothing sets it yet (TODO(#1227)); with it set, the
+    /// dying-fire flag: the death doesn't set it yet (TODO(#1507)); with it set, the
     /// condition's other terms (the inventory's weight, the active weapon's
     /// rounds, 501 ms past the death time) are #1507's.
     fn firing(&self) -> Result<bool, String> {
@@ -250,14 +266,13 @@ impl Stalker {
     }
 
     /// In an anomaly, the anomaly rule's condition (1.2): true without a
-    /// chosen enemy; with one, the group rating of CH-18 decides.
-    fn anomaly_condition(&self, what: &str) -> Result<bool, String> {
+    /// chosen enemy; with one, when the group rating (stalker-combat.md
+    /// 4.2) is 0.
+    fn anomaly_condition(&self) -> Result<bool, String> {
         if self.choices()?.enemy.is_none() {
             Ok(true)
         } else {
-            Err(format!(
-                "the stalker planner's {what} evaluator: in an anomaly with an enemy, the group rating of CH-18 decides (TODO({COMBAT}))"
-            ))
+            Ok(combat::group_rating(self)? == 0)
         }
     }
 
@@ -317,8 +332,8 @@ impl Stalker {
             s.object_target = Some(ObjectTarget {
                 action,
                 object,
-                queue_size: DEFAULT_QUEUE_SIZE,
-                interval: DEFAULT_INTERVAL,
+                queue: (DEFAULT_QUEUE_SIZE, DEFAULT_QUEUE_SIZE),
+                intervals: (DEFAULT_INTERVAL, DEFAULT_INTERVAL),
             });
         })
     }
@@ -367,9 +382,8 @@ impl Stalker {
 
     /// The movement targets toward the task's point (smart-terrain-jobs.md
     /// 5.1): on the task's game vertex a level path to its level vertex and
-    /// position when that vertex is accessible (X 5), else to the
-    /// accessible place nearest its position (`accessible_nearest`); on
-    /// another game vertex a game path to the task's game vertex.
+    /// position ([`Self::request_place`]); on another game vertex a game
+    /// path to the task's game vertex.
     fn go_to(&self, task: TaskPoint) -> Result<(), String> {
         if self.with(|o| o.game_vertex)? != task.game_vertex {
             return self.request(|r| {
@@ -377,30 +391,40 @@ impl Stalker {
                 r.dest_game_vertex = Some(task.game_vertex);
             });
         }
-        let (vertex, position) = {
+        self.request(|r| r.target.path_type = LEVEL_PATH)?;
+        self.request_place(task.level_vertex, task.position)
+    }
+
+    /// Whether level vertex `vertex` is accessible to its restrictions (X
+    /// 5); without a level graph nothing is restricted (as the member, our
+    /// choice).
+    fn accessible_vertex(&self, vertex: u32) -> bool {
+        let mut objects = self.objects.borrow_mut();
+        (objects.with_restrictions(self.id, |g, r, _| r.accessible_vertex(g, vertex)))
+            .unwrap_or(true)
+    }
+
+    /// The destination and desired position requested from a level vertex
+    /// and position (3.4's task request, CH-9 / CH-10): the vertex and the
+    /// position when the vertex is accessible, else the accessible place
+    /// nearest the position (`accessible_nearest`).
+    fn request_place(&self, vertex: u32, position: [f32; 3]) -> Result<(), String> {
+        let (vertex, position) = if self.accessible_vertex(vertex) {
+            (vertex, position)
+        } else {
+            // TODO(#1795): whether the desired position becomes the
+            // nearest place's point, or only the vertex is set.
             let mut objects = self.objects.borrow_mut();
-            let accessible = objects
-                .with_restrictions(self.id, |g, r, _| r.accessible_vertex(g, task.level_vertex))
-                // Without a level graph nothing is restricted (as the
-                // member, our choice).
-                .unwrap_or(true);
-            if accessible {
-                (task.level_vertex, task.position)
-            } else {
-                // TODO(#1795): whether the desired position becomes the
-                // nearest place's point, or only the vertex is set.
-                let nearest = objects.with_restrictions(self.id, |g, r, border| {
-                    r.accessible_nearest(g, border, task.position)
-                });
-                nearest.flatten().ok_or_else(|| {
-                    "action_smart_terrain_task: no accessible vertex near the restrictions' \
-                     border (unestablished)"
-                        .to_owned()
-                })?
-            }
+            let nearest = objects.with_restrictions(self.id, |g, r, border| {
+                r.accessible_nearest(g, border, position)
+            });
+            nearest.flatten().ok_or_else(|| {
+                "the stalker planner: no accessible vertex near the restrictions' border \
+                 (unestablished)"
+                    .to_owned()
+            })?
         };
         self.request(|r| {
-            r.target.path_type = LEVEL_PATH;
             r.dest_level_vertex = Some(vertex);
             r.desired_position = position;
             r.desired_position_set = true;
@@ -432,6 +456,17 @@ impl Stalker {
         }
     }
 
+    /// The root's in-cover flag (3.1; stalker-combat.md 5.1).
+    fn set_in_cover(&self, on: bool) -> Result<(), String> {
+        let mut objects = self.objects.borrow_mut();
+        let o = (objects.get_mut(self.id))
+            .ok_or_else(|| format!("the stalker planner: object {} is gone", self.id))?;
+        if let Some(s) = o.stalker.as_mut() {
+            s.in_cover = on;
+        }
+        Ok(())
+    }
+
     /// Its movement disabled as by `movement_enabled(false)` (3.2; X 4.2).
     fn disable_movement(&self) -> Result<(), String> {
         let mut objects = self.objects.borrow_mut();
@@ -445,10 +480,25 @@ impl Stalker {
 /// 3.1: what every engine action does besides its own step: starting
 /// records the clock as its start time (the action's default), resets the
 /// stalker's motion manager (CH-11, believed its script animation
-/// request; TODO(#1129): no motion manager yet) and clears a flag of the
-/// root that CH-18's actions set (TODO(#1227): no action sets it yet);
-/// finishing resets the same motion request (TODO(#1129)).
-fn engine_action(step: impl Fn(Phase) -> Result<(), String> + 'static) -> Option<EngineStep> {
+/// request; TODO(#1129): no motion manager yet) and clears the root's
+/// in-cover flag (stalker-combat.md 5.1); finishing resets the same motion
+/// request (TODO(#1129)).
+fn engine_action(
+    st: &Stalker,
+    step: impl Fn(Phase) -> Result<(), String> + 'static,
+) -> Option<EngineStep> {
+    let st = st.clone();
+    Some(Rc::new(move |phase| {
+        if phase == Phase::Initialize {
+            st.set_in_cover(false)?;
+        }
+        step(phase)
+    }))
+}
+
+/// An engine planner action's own step (W 8): the engine start of 3.1 is
+/// an action's, not a planner's.
+fn planner_step(step: impl Fn(Phase) -> Result<(), String> + 'static) -> Option<EngineStep> {
     Some(Rc::new(step))
 }
 
@@ -506,6 +556,28 @@ impl Builder<'_> {
         Ok(part)
     }
 
+    /// An action (or, with `inner`, a planner action) with several effects
+    /// and its weight (CH-18 2.1). Its part.
+    fn add(
+        &mut self,
+        planner: EnginePart,
+        id: u32,
+        (pre, effects): (Pairs, Pairs),
+        weight: u16,
+        step: Option<EngineStep>,
+        inner: bool,
+    ) -> Result<EnginePart, Error> {
+        let (pre, effects) = (state(pre), state(effects));
+        let part = if inner {
+            (self.s).add_engine_planner_action(planner, id, &pre, &effects, step)?
+        } else {
+            (self.s).add_engine_action(planner, id, &pre, &effects, step)?
+        };
+        self.s.with_action(part, |a| a.weight = weight);
+        self.parts.push(part);
+        Ok(part)
+    }
+
     fn storage(&self, planner: EnginePart) -> Result<PropertyStorage, Error> {
         (self.s.with_planner(planner, |p| p.storage.clone())).ok_or_else(|| Error {
             kind: ErrorKind::Api,
@@ -529,13 +601,24 @@ impl Scripts {
         }
         let inventory = self.inventory_context().ok();
         let simulation = (self.simulation_state.as_ref()).map(|r| Rc::clone(&r.ctx.state));
+        let evaluations = match (self.object_context(), self.registered()) {
+            (Ok(ctx), Ok(r)) => Some(Evaluations {
+                ctx,
+                store: Rc::clone(&r.evaluation_store),
+                files: Rc::clone(&r.files),
+            }),
+            _ => None,
+        };
         let stalker = Stalker {
             id,
-            objects,
+            objects: Rc::clone(&objects),
             services,
             inventories,
             inventory,
             simulation,
+            evaluations,
+            relations: self.relations_context(),
+            sounds: self.script_sounds(),
         };
         let root = self.new_engine_planner(Some(handle))?;
         let mut b = Builder {
@@ -543,6 +626,7 @@ impl Scripts {
             parts: Vec::new(),
         };
         let root_storage = b.storage(root)?;
+        (objects.borrow_mut().root_storages).insert(id, root_storage.clone());
         // 1.2, in their order.
         b.evaluator(root, ALREADY_DEAD, constant(false))?;
         b.evaluator(root, PUZZLE_SOLVED, constant(false))?;
@@ -589,18 +673,7 @@ impl Scripts {
             None,
         )?;
         build_alife_planner(&mut b, alife, &stalker)?;
-        b.planner(
-            root,
-            ACTION_COMBAT_PLANNER,
-            &[(ALIVE, true), (ANOMALY, false), (ENEMY, true)],
-            (ENEMY, false),
-            engine_action(|phase| match phase {
-                Phase::Initialize => Err(format!(
-                    "the stalker's combat planner is CH-18's (TODO({COMBAT}))"
-                )),
-                _ => Ok(()),
-            }),
-        )?;
+        combat::build(&mut b, root, &stalker, &root_storage)?;
         b.planner(
             root,
             ACTION_DANGER_PLANNER,
@@ -611,7 +684,7 @@ impl Scripts {
                 (DANGER_PROPERTY, true),
             ],
             (DANGER_PROPERTY, false),
-            engine_action(|phase| match phase {
+            planner_step(|phase| match phase {
                 Phase::Initialize => Err(format!(
                     "the stalker's danger planner is CH-19's (TODO({DANGER}))"
                 )),
@@ -629,7 +702,7 @@ impl Scripts {
             ACTION_ANOMALY_PLANNER,
             &[(ALIVE, true), (ANOMALY, true)],
             (ANOMALY, false),
-            engine_action(move |phase| {
+            planner_step(move |phase| {
                 if phase == Phase::Execute
                     && let Some(own) = &*copied.borrow()
                     && let Some(v) = own.get(ANOMALY)
@@ -653,7 +726,7 @@ impl Scripts {
                 (ITEMS, true),
             ],
             (ITEMS, false),
-            engine_action(move |phase| gather_items(&st, phase)),
+            engine_action(&stalker, move |phase| gather_items(&st, phase)),
         )?;
         // 1.4: the life goal until the first update chooses.
         let life = state(&[(PUZZLE_SOLVED, true)]);
@@ -779,14 +852,14 @@ fn build_death_planner(b: &mut Builder, death: EnginePart, stalker: &Stalker) ->
         ACTION_DYING,
         &[(DEAD, false)],
         (DEAD, true),
-        engine_action(move |phase| dying(&st, &own, phase)),
+        engine_action(stalker, move |phase| dying(&st, &own, phase)),
     )?;
     b.action(
         death,
         ACTION_DEAD,
         &[(DEAD, true)],
         (ALREADY_DEAD, true),
-        engine_action(|_| Ok(())),
+        engine_action(stalker, |_| Ok(())),
     )
 }
 
@@ -830,7 +903,9 @@ fn build_alife_planner(b: &mut Builder, alife: EnginePart, stalker: &Stalker) ->
         ACTION_NO_ALIFE,
         &[(ALIFE, false), (PUZZLE_SOLVED, false)],
         (PUZZLE_SOLVED, true),
-        engine_action(move |phase| zone_puzzle(&st, &strap_time, phase, true)),
+        engine_action(stalker, move |phase| {
+            zone_puzzle(&st, &strap_time, phase, true)
+        }),
     )?;
     let st = stalker.clone();
     let start = Cell::new(0);
@@ -839,7 +914,7 @@ fn build_alife_planner(b: &mut Builder, alife: EnginePart, stalker: &Stalker) ->
         ACTION_SMART_TERRAIN_TASK,
         &[(ALIFE, true), (SMART_TERRAIN_TASK, true)],
         (SMART_TERRAIN_TASK, false),
-        engine_action(move |phase| smart_terrain_task(&st, &start, phase)),
+        engine_action(stalker, move |phase| smart_terrain_task(&st, &start, phase)),
     )?;
     let st = stalker.clone();
     let strap_time = Cell::new(0);
@@ -852,7 +927,9 @@ fn build_alife_planner(b: &mut Builder, alife: EnginePart, stalker: &Stalker) ->
             (PUZZLE_SOLVED, false),
         ],
         (PUZZLE_SOLVED, true),
-        engine_action(move |phase| zone_puzzle(&st, &strap_time, phase, false)),
+        engine_action(stalker, move |phase| {
+            zone_puzzle(&st, &strap_time, phase, false)
+        }),
     )
 }
 
@@ -998,7 +1075,7 @@ fn build_anomaly_planner(
         INSIDE_ANOMALY,
         engine(move || {
             if st.touches_anomaly()? {
-                st.anomaly_condition("inside_anomaly")
+                st.anomaly_condition()
             } else {
                 Ok(false)
             }
@@ -1015,7 +1092,9 @@ fn build_anomaly_planner(
         GET_OUT_OF_ANOMALY,
         &[(INSIDE_ANOMALY, true)],
         (INSIDE_ANOMALY, false),
-        engine_action(move |phase| get_out_of_anomaly(&st, &stored, phase)),
+        engine_action(stalker, move |phase| {
+            get_out_of_anomaly(&st, &stored, phase)
+        }),
     )?;
     let st = stalker.clone();
     let until = Cell::new(0);
@@ -1024,7 +1103,9 @@ fn build_anomaly_planner(
         DETECT_ANOMALY,
         &[(INSIDE_ANOMALY, false), (ANOMALY, true)],
         (ANOMALY, false),
-        engine_action(move |phase| detect_anomaly(&st, &own, &until, phase)),
+        engine_action(stalker, move |phase| {
+            detect_anomaly(&st, &own, &until, phase)
+        }),
     )
 }
 

@@ -1616,10 +1616,13 @@ pub fn engine_state(
     let start_dialog = characters.start_dialog(&object.record)?;
     // stalker-motions.md 3.1: its model's motions are given at its first
     // motion update ([`stalker_motions_frame`]).
-    let crouch_type = if object.record.kind() == Kind::Stalker {
-        characters.crouch_type(&object.record)?
+    let (crouch_type, panic_threshold) = if object.record.kind() == Kind::Stalker {
+        (
+            characters.crouch_type(&object.record)?,
+            characters.panic_threshold(&object.record)?,
+        )
     } else {
-        0
+        (0, 0.0)
     };
     // character-paths.md 2.3: a character's own restriction texts as it
     // comes online.
@@ -1654,6 +1657,7 @@ pub fn engine_state(
         collision,
         start_dialog: cp1251::encode(&start_dialog).unwrap_or_else(|| start_dialog.into_bytes()),
         crouch_type,
+        panic_threshold,
         ..EngineState::default()
     })
 }

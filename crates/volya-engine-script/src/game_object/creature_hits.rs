@@ -9,10 +9,12 @@
 //! keeps the rest.
 //!
 //! Left to other issues:
-//! - TODO(#1227): a stalker's combat set (4.2 "allowed"), which it never
-//!   joins yet, so no stalker becomes critically wounded; the start's
-//!   global-slot function then (4.2) and the hitter's
-//!   `sound_enemy_critically_wounded` (3.5 item 5, TODO(#1850)).
+//! - TODO(#1132): a stalker's "allowed" (4.2) also needs its active
+//!   weapon's animation slot (the combat set is kept, stalker-combat.md
+//!   2.3), so no stalker becomes critically wounded; the start's
+//!   global-slot function and property 29 in the root's stored set then
+//!   (4.2) and the hitter's `sound_enemy_critically_wounded` (3.5 item 5,
+//!   TODO(#1850)).
 //! - TODO(#961): a monster's motion control (4.3 "allowed", the hit effect
 //!   motion of 5.5): never allowed here.
 //! - TODO(#972): a monster in a jump (3.2), its morale (5.5) and its squad

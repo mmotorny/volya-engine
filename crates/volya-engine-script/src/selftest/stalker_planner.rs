@@ -276,34 +276,35 @@ fn evaluators() -> Result<(), String> {
     storage.set(ANOMALY, true);
     let got = evaluate(&mut t, ROOT, ANOMALY)?;
     ensure(got == Ok(true), || format!("stored anomaly: {got:?}"))?;
+    // With an enemy, the group rating (stalker-combat.md 4.2): no group
+    // and no candidates, so the members win and it is 0.
     with_stalker(&t, |o| o.stalker.as_mut().unwrap().choices.enemy = Some(20))?;
     let got = evaluate(&mut t, ROOT, ANOMALY)?;
-    ensure(matches!(&got, Err(e) if e.contains("#1227")), || {
+    ensure(got == Ok(true), || {
         format!("anomaly with an enemy: {got:?}")
     })
 }
 
-/// 1.3: the combat and danger planners are CH-18's and CH-19's.
+/// 1.3: the combat planner (stalker-combat.md) runs with an enemy; the
+/// danger planner is CH-19's.
 fn combat_and_danger() -> Result<(), String> {
-    for (danger, issue, first) in [(false, "#1227", 58), (true, "#1228", 60)] {
-        let mut t = at(10_000)?;
-        with_stalker(&t, |o| {
-            let c = &mut o.stalker.as_mut().unwrap().choices;
-            if danger {
-                c.danger = true;
-            } else {
-                c.enemy = Some(20);
-            }
-        })?;
-        let got = t.s.update_motivation_manager(STALKER);
-        ensure(
-            matches!(&got, Err(e) if e.kind == ErrorKind::Fatal && e.message.contains(issue)),
-            || format!("{issue}: {got:?}"),
-        )?;
-        let plan = seen(&t, root_of(&t)?)?.plan;
-        ensure(plan == [first, 57], || format!("{issue}'s plan {plan:?}"))?;
-    }
-    Ok(())
+    let mut t = at(10_000)?;
+    with_stalker(&t, |o| o.stalker.as_mut().unwrap().choices.enemy = Some(20))?;
+    t.s.update_motivation_manager(STALKER)
+        .map_err(|e| e.message)?;
+    let root = seen(&t, root_of(&t)?)?;
+    ensure(root.plan == [58, 57] && root.current == Some(58), || {
+        format!("combat: {:?} {:?}", root.plan, root.current)
+    })?;
+    let mut t = at(10_000)?;
+    with_stalker(&t, |o| o.stalker.as_mut().unwrap().choices.danger = true)?;
+    let got = t.s.update_motivation_manager(STALKER);
+    ensure(
+        matches!(&got, Err(e) if e.kind == ErrorKind::Fatal && e.message.contains("#1228")),
+        || format!("#1228: {got:?}"),
+    )?;
+    let plan = seen(&t, root_of(&t)?)?.plan;
+    ensure(plan == [60, 57], || format!("#1228's plan {plan:?}"))
 }
 
 /// 2.1, 3.2: a dead stalker runs `action_dying`, then `action_dead`.
@@ -587,7 +588,22 @@ fn saving() -> Result<(), String> {
     let mut want = Vec::new();
     want.extend(pair(1, 0)); // 56, death
     want.extend(empty); // 57, alife
-    want.extend(empty); // 58, combat
+    // 58, combat (stalker-combat.md 10): its kill-wounded planner's set,
+    // then its own.
+    want.extend(pair(27, 0));
+    want.extend([8, 0, 0, 0]);
+    for (id, v) in [
+        (18, 0),
+        (19, 0),
+        (20, 0),
+        (21, 0),
+        (22, 1),
+        (24, 1),
+        (33, 0),
+        (29, 0),
+    ] {
+        want.extend([id, 0, 0, 0, v]);
+    }
     want.extend(pair(42, 0)); // 59, anomaly
     want.extend(empty); // 60, danger
     want.extend(pair(42, 0)); // the root's

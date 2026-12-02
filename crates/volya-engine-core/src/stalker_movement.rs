@@ -690,6 +690,11 @@ impl Movement {
         !self.outdated && self.state == STATE_COMPLETED
     }
 
+    /// Whether the path is marked up to date (stalker-combat.md 3.4).
+    pub fn up_to_date(&self) -> bool {
+        !self.outdated
+    }
+
     /// The scheduled update's movement (3.1; the script-control step,
     /// CH-24's, is the caller's), then the sight's targets (6.2) and the
     /// standing torso rule (6.3).

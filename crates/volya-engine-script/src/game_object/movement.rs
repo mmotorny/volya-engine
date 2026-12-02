@@ -129,8 +129,10 @@ impl Default for SightRequest {
 pub struct ObjectTarget {
     pub action: i32,
     pub object: Option<u16>,
-    pub queue_size: i32,
-    pub interval: u32,
+    /// The minimum and maximum queue sizes (CH-20 2.2).
+    pub queue: (i32, i32),
+    /// The minimum and maximum intervals, ms.
+    pub intervals: (u32, u32),
 }
 
 /// A stalker's parts (3, 6, 8.1, 10).
@@ -294,9 +296,22 @@ pub(super) fn float_or(system: Option<&Config>, section: &[u8], key: &str, defau
 /// set them (our choice: their first values are unestablished) and its
 /// movement's speeds and torso limits (CH-10 1.2; a missing speed or
 /// `movement_speeds` key fatal), its body and head facing as its placement
-/// does (CH-10 6.4: minus the yaw).
+/// does (CH-10 6.4: minus the yaw); a stalker also its panic threshold
+/// (stalker-combat.md 1.2: the section's key, read without a presence
+/// test, then its specific character's value when that is at least 10⁻⁷
+/// in size; our placement: the character's value is applied here, as it
+/// comes online).
 pub(crate) fn load(o: &mut GameObject, system: Option<&Config>) -> Result<(), String> {
     let section = o.section.clone().unwrap_or_default();
+    if let (Some(s), Some(system)) = (o.stalker.as_mut(), system) {
+        let threshold = required_float(system, &cp1251::decode(&section), "panic_threshold")?;
+        let character = s.character_panic_threshold;
+        s.panic_threshold = if character.abs() >= 1e-7 {
+            character
+        } else {
+            threshold
+        };
+    }
     if let Some(monster) = &mut o.movement.monster {
         let Some(system) = system else {
             return Err("no system configuration".into());
@@ -806,8 +821,8 @@ fn items(class: EngineClass, ctx: &Context) -> EngineClass {
             s.object_target = Some(ObjectTarget {
                 action,
                 object,
-                queue_size,
-                interval,
+                queue: (queue_size, queue_size),
+                intervals: (interval, interval),
             });
         }
         none()

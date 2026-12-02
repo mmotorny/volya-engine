@@ -58,7 +58,7 @@ pub(super) fn files() -> Vec<(String, Vec<u8>)> {
 }
 
 const SYSTEM: &str = concat!(
-    "[stalker]\r\nef_creature_type = 17\r\nmovement_speeds = stalker_movement_speeds\r\n",
+    "[stalker]\r\nef_creature_type = 17\r\npanic_threshold = 0\r\nmovement_speeds = stalker_movement_speeds\r\n",
     movement_speeds!(),
     "[wpn_ak74]\r\nef_main_weapon_type = 2\r\nef_weapon_type = 6\r\n\
     [dog]\r\nclass = AI_DOG_R\r\npanic_threshold = 0.1\r\nef_creature_type = 6\r\nef_weapon_type = 2\r\n\

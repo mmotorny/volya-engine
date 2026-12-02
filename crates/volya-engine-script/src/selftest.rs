@@ -34,12 +34,19 @@ panic_stand_run_forward = 7.0\r\n"
     };
 }
 
-/// A system configuration's `[stalker]` section with only its
-/// `movement_speeds`, and the section it names.
+/// A system configuration's `[stalker]` section with its
+/// `panic_threshold`, its `movement_speeds` and the section it names, and
+/// its queue keys (stalker-weapons.md 1.2).
 macro_rules! stalker_section {
     () => {
         concat!(
-            "[stalker]\r\nmovement_speeds = stalker_movement_speeds\r\n",
+            "[stalker]\r\npanic_threshold = 0\r\nmovement_speeds = stalker_movement_speeds\r\n",
+            "weapon_min_queue_size_far = 1\r\nweapon_max_queue_size_far = 6\r\n",
+            "weapon_min_queue_interval_far = 500\r\nweapon_max_queue_interval_far = 1000\r\n",
+            "weapon_min_queue_size_medium = 4\r\nweapon_max_queue_size_medium = 6\r\n",
+            "weapon_min_queue_interval_medium = 500\r\nweapon_max_queue_interval_medium = 750\r\n",
+            "weapon_min_queue_size_close = 4\r\nweapon_max_queue_size_close = 10\r\n",
+            "weapon_min_queue_interval_close = 300\r\nweapon_max_queue_interval_close = 500\r\n",
             movement_speeds!()
         )
     };
@@ -76,6 +83,7 @@ pub mod simulation_objects;
 pub mod smart_terrain_jobs;
 pub mod smart_terrains;
 pub mod sound;
+pub mod stalker_combat;
 pub mod stalker_planner;
 pub mod story;
 pub mod time;
@@ -189,6 +197,9 @@ pub fn check() -> Result<(), String> {
         fail(e);
     }
     if let Err(e) = stalker_planner::check() {
+        fail(e);
+    }
+    if let Err(e) = stalker_combat::check() {
         fail(e);
     }
     if let Err(e) = smart_terrain_jobs::check() {

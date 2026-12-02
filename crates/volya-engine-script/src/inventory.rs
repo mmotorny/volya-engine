@@ -257,6 +257,23 @@ struct BestWeapon {
     /// the enemy choice's enemy clears it, which none makes here
     /// (TODO(#1211)).
     chosen: bool,
+    /// The killing item the update recorded (stalker-combat.md 3.3): the
+    /// best weapon step 2 found.
+    killing: Option<u16>,
+    /// The remembered pick-ups (steps 3, 4).
+    to_take: Option<u16>,
+    ammo_to_take: Option<u16>,
+}
+
+/// What a stalker's best-weapon update recorded (8.4), for the engine's
+/// combat (stalker-combat.md 3.3): the best weapon, the killing item, the
+/// weapon to take and the ammunition to take.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(crate) struct WeaponChoice {
+    pub best: Option<u16>,
+    pub killing: Option<u16>,
+    pub to_take: Option<u16>,
+    pub ammo_to_take: Option<u16>,
 }
 
 /// What the members share.
@@ -1324,6 +1341,9 @@ fn best_weapon(c: &mut Call, id: u16) -> Result<Option<u16>, String> {
         weapon: None,
         rating: 0.0,
         chosen: true,
+        killing: None,
+        to_take: None,
+        ammo_to_take: None,
     };
     let items: Vec<u16> = c.owner(id)?.inventory.items.iter().map(|i| i.id).collect();
     for item in items {
@@ -1340,11 +1360,61 @@ fn best_weapon(c: &mut Call, id: u16) -> Result<Option<u16>, String> {
                 && best.weapon.is_none_or(|b| kind(c, item) > kind(c, b)));
         if taken {
             best.weapon = Some(item);
+            best.killing = Some(item);
             best.rating = v;
         }
     }
     c.state.best_weapons.insert(id, best);
     Ok(best.weapon)
+}
+
+/// Stalker `id`'s best weapon renewed (8.4), with what the update recorded
+/// (stalker-combat.md 3.3).
+pub(crate) fn renew_weapon_choice(ctx: &Context, id: u16) -> Result<WeaponChoice, String> {
+    renew_best_weapon(ctx, id)?;
+    Ok(weapon_choice(ctx, id))
+}
+
+/// What stalker `id`'s last best-weapon update recorded, not renewed
+/// (stalker-weapons.md 8: the best weapon as last chosen).
+pub(crate) fn weapon_choice(ctx: &Context, id: u16) -> WeaponChoice {
+    let state = ctx.state.borrow();
+    let b = state.best_weapons.get(&id).copied().unwrap_or_default();
+    WeaponChoice {
+        best: b.weapon,
+        killing: b.killing,
+        to_take: b.to_take,
+        ammo_to_take: b.ammo_to_take,
+    }
+}
+
+/// Weapon `id`'s parts the engine's combat reads (stalker-weapons.md 4.1,
+/// 8): its `ef_weapon_type`, its rounds in the magazine and its
+/// `ammo_mag_size`; `None` for an item that is not a weapon.
+pub(crate) fn weapon_parts(ctx: &Context, id: u16) -> Option<(u32, u32, u16)> {
+    let system = ctx.system();
+    let state = ctx.state.borrow();
+    let item = state.item(id).filter(|i| is_weapon(i))?;
+    Some((
+        weapon_type(&system, &item.config.section),
+        magazine(item),
+        item.config.ammo_mag_size,
+    ))
+}
+
+/// Whether item `id` is usable (8.4), for the engine's combat
+/// (stalker-combat.md 7.1).
+pub(crate) fn item_usable(ctx: &Context, id: u16) -> Result<bool, String> {
+    let system = ctx.system();
+    let mut objects = ctx.objects.borrow_mut();
+    let mut state = ctx.state.borrow_mut();
+    let mut call = Call {
+        ctx,
+        objects: &mut objects,
+        state: &mut state,
+        system,
+    };
+    usable(&mut call, id)
 }
 
 /// Stalker `id`'s best weapon renewed as `best_weapon()` renews it (8.4),

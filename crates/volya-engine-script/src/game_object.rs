@@ -471,10 +471,51 @@ pub struct Stalker {
     /// step 4): nothing touches yet (TODO(#1821)).
     pub touching: Vec<u16>,
     /// The dying-fire flag (stalker-planner.md 3.2): its death sets it
-    /// when its combat planner is running, its weapon isn't strapped and a
-    /// random number is even, and clears it otherwise. The combat planner
-    /// never runs yet, so it stays clear (TODO(#1227)).
+    /// when its combat mark is set, its weapon isn't strapped and a random
+    /// number is even, and clears it otherwise (TODO(#1507): the death
+    /// doesn't set it yet).
     pub dying_fire: bool,
+    /// The combat mark (stalker-planner.md 3.2): set while its combat
+    /// planner runs (stalker-combat.md 2.3).
+    pub combat_mark: bool,
+    /// The root's in-cover flag (stalker-planner.md 3.1, stalker-combat.md
+    /// 5.1): the engine start of every engine action clears it, the combat
+    /// actions set it.
+    pub in_cover: bool,
+    /// Its panic threshold (stalker-combat.md 1.2), as its reload reads it.
+    pub panic_threshold: f32,
+    /// Its specific character's `panic_threshold` (stalker-combat.md 1.2;
+    /// 0 without one), as the engine gives it.
+    pub character_panic_threshold: f32,
+    /// Its cover at its coordinator (stalker-danger.md conventions).
+    pub coordinator_cover: Option<crate::level::CoverPoint>,
+    /// Its detour mark at its coordinator (stalker-danger.md conventions).
+    pub detour: bool,
+    /// Its combat cover (stalker-combat.md 5.3).
+    pub combat_cover: CombatCover,
+}
+
+/// A stalker's combat cover (stalker-combat.md 5.3).
+#[derive(Clone, Debug, PartialEq)]
+pub struct CombatCover {
+    pub cover: Option<crate::level::CoverPoint>,
+    pub value: f32,
+    pub valid: bool,
+    pub last_reached: Option<crate::level::CoverPoint>,
+    pub change_request: bool,
+}
+
+impl Default for CombatCover {
+    /// None, not valid (believed: as the stalker is made).
+    fn default() -> Self {
+        CombatCover {
+            cover: None,
+            value: f32::MAX,
+            valid: false,
+            last_reached: None,
+            change_request: false,
+        }
+    }
 }
 
 /// A stalker's memory choices (CH-15; script API X 8, 9).
@@ -851,6 +892,9 @@ pub struct GameObjects {
     index: spatial_index::SpatialIndex,
     /// The creatures' senses and their groups' memories (CH-13 – CH-15).
     pub senses: senses::Senses,
+    /// The stalkers' root planners' stored sets, by stalker, which another
+    /// stalker's combat reads (stalker-combat.md 3.4).
+    pub(crate) root_storages: BTreeMap<u16, crate::action_planner::PropertyStorage>,
 }
 
 /// What the engine gives an object as it spawns beyond its spawn data
@@ -880,6 +924,9 @@ pub struct EngineState {
     pub start_dialog: Vec<u8>,
     pub stalker_model: Option<StalkerModel>,
     pub crouch_type: i32,
+    /// A stalker's specific character's `panic_threshold`
+    /// (stalker-combat.md 1.2).
+    pub panic_threshold: f32,
     /// A character's out- and in-restriction texts as it comes online
     /// (character-paths.md 2.3), which a fighter takes as its own.
     pub out_restrictions: Vec<u8>,
@@ -1010,6 +1057,9 @@ impl GameObjects {
         let mut enabled_at_spawning = None;
         if let Some(state) = self.prepared.remove(&data.id) {
             stalker_model = (state.stalker_model, state.crouch_type);
+            if let Some(s) = object.stalker.as_mut() {
+                s.character_panic_threshold = state.panic_threshold;
+            }
             object.visual = state.visual;
             object.model_less = state.model_less;
             object.local = state.local;

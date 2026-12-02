@@ -300,6 +300,16 @@ impl<'a> Characters<'a> {
         }
     }
 
+    /// The `panic_threshold` of `record`'s specific character
+    /// (stalker-combat.md 1.2: 0 when the element is absent), as
+    /// `start_dialog` finds it; 0 for a record without one.
+    pub fn panic_threshold(&mut self, record: &ObjectRecord) -> io::Result<f32> {
+        match trader_like(record).map(|t| t.specific_character.as_str()) {
+            Some(id) if !id.is_empty() => Ok(self.specific_character(id)?.panic_threshold),
+            _ => Ok(0.0),
+        }
+    }
+
     /// The voice prefix of `record`'s character as it comes online (script
     /// API T 6.5): its specific character's `snd_config`
     /// (character-descriptions.md), as `start_dialog` finds it; empty for

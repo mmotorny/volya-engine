@@ -506,7 +506,8 @@ fn enemies(class: EngineClass, ctx: &Context) -> EngineClass {
         let enemy = (c.objects.senses.creatures.get(&c.id)).and_then(|s| s.memory.enemy.enemy);
         Ok(vec![c.objects.handle_value(enemy)])
     });
-    // TODO(#1227): the fighting logic's enemy (CH-18).
+    // TODO(#1855): which enemy the fighting logic holds (stalker-combat.md
+    // doesn't say).
     let class = member(class, ctx, "get_enemy", |_| Ok(vec![Value::Nil]));
     let class = member(class, ctx, "best_danger", |c| {
         let chosen = (c.objects.senses.creatures.get(&c.id)).and_then(|s| s.memory.danger.chosen);

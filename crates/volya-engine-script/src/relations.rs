@@ -1131,6 +1131,19 @@ pub(crate) struct Registered {
     ctx: Context,
 }
 
+/// `a:relation(b)` (4.1) over the relations' context `ctx`.
+pub(crate) fn relation_in(ctx: &Context, a: u16, b: u16) -> Result<i32, String> {
+    ctx.stopped()?;
+    let mut objects = (ctx.objects.try_borrow_mut()).map_err(|_| "the game objects are in use")?;
+    let mut alife = (ctx.alife.try_borrow_mut()).map_err(|_| "the simulation is in use")?;
+    let call = Call {
+        ctx,
+        objects: &mut objects,
+        alife: &mut alife,
+    };
+    call.relation(a, b)
+}
+
 impl Scripts {
     /// Registers script API Q's names (1): after the game object basics
     /// and the simulation registry (whose objects, services, files and
@@ -1195,17 +1208,13 @@ impl Scripts {
         let Some(r) = &self.relations_state else {
             return Err("the relations aren't registered".into());
         };
-        let ctx = r.ctx.clone();
-        ctx.stopped()?;
-        let mut objects =
-            (ctx.objects.try_borrow_mut()).map_err(|_| "the game objects are in use")?;
-        let mut alife = (ctx.alife.try_borrow_mut()).map_err(|_| "the simulation is in use")?;
-        let call = Call {
-            ctx: &ctx,
-            objects: &mut objects,
-            alife: &mut alife,
-        };
-        call.relation(a, b)
+        relation_in(&r.ctx.clone(), a, b)
+    }
+
+    /// The relations' context, for the engine's own calls that keep it
+    /// (stalker-combat.md 3.4); none when not registered.
+    pub(crate) fn relations_context(&self) -> Option<Context> {
+        self.relations_state.as_ref().map(|r| r.ctx.clone())
     }
 
     /// Object `id` comes online (2.1): its values copied from its

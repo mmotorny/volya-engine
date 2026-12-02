@@ -837,9 +837,6 @@ taken()
     let result = t.s.update_motivation_manager(STALKER);
     let got = plan(&mut t)?;
     ensure(got == [58, 202, 204, 57], || format!("step 4 plan {got:?}"))?;
-    // The engine's combat planner is CH-18's.
-    ensure(
-        matches!(&result, Err(e) if e.kind == ErrorKind::Fatal && e.message.contains("#1227")),
-        || format!("step 4: {result:?}"),
-    )
+    // The engine's combat planner (CH-18) runs.
+    ensure(result.is_ok(), || format!("step 4: {result:?}"))
 }

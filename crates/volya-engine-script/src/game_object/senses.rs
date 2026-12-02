@@ -47,12 +47,49 @@ use crate::{Error, ErrorKind};
 pub type GroupKey = (u8, u8, u8);
 
 /// A group's level entry (CM 2.2): its record lists, its members and its
-/// coordinator's member list (stalkers, in the order they joined).
+/// coordinator's member list (stalkers, in the order they joined), with
+/// the coordinator's combat set (CM 5.4; stalker-combat.md 8.1, in the
+/// order they joined), its danger locations (stalker-danger.md 5.3) and
+/// the group rating's kept time and value (stalker-combat.md 4.1).
 #[derive(Clone, Debug, Default)]
 pub struct Group {
     pub memory: GroupMemory,
     pub members: Vec<u16>,
     pub coordinator: Vec<u16>,
+    pub combat: Vec<u16>,
+    pub danger_locations: Vec<DangerLocation>,
+    pub rating: Option<(u32, u8)>,
+}
+
+/// A danger location of a coordinator (stalker-danger.md 5.3).
+#[derive(Clone, Debug, PartialEq)]
+pub struct DangerLocation {
+    /// The cover point it was made at (the equality test, believed).
+    pub cover: Option<crate::level::CoverPoint>,
+    pub position: [f32; 3],
+    pub start: u32,
+    pub interval: u32,
+    pub radius: f32,
+    pub mask: u32,
+}
+
+impl Group {
+    /// Adds a cover danger location (stalker-danger.md 5.3): one equal to
+    /// a listed one (the same cover point) keeps the listed entry, whose
+    /// start becomes the new one's and whose interval and radius the larger
+    /// of the two.
+    pub fn add_danger_location(&mut self, location: DangerLocation) {
+        let same = (self.danger_locations.iter_mut())
+            .find(|l| l.cover.is_some() && l.cover == location.cover);
+        match same {
+            Some(l) => {
+                l.start = location.start;
+                l.interval = l.interval.max(location.interval);
+                l.radius = l.radius.max(location.radius);
+            }
+            None => self.danger_locations.push(location),
+        }
+    }
 }
 
 /// A cached ray of a sight record (V 4.6 step 1).
@@ -96,6 +133,9 @@ pub struct CreatureSenses {
     step: u64,
     traced_at: Option<u32>,
     random: u32,
+    /// The clock (`time_global()`) at its last vision update, 0 before the
+    /// first (stalker-combat.md 6.4, believed: its sensing's).
+    pub vision_at: u32,
 }
 
 /// Every creature's senses and the groups' entries.
@@ -156,6 +196,7 @@ impl Senses {
         if let Some(g) = self.groups.get_mut(&key) {
             g.members.retain(|&m| m != id);
             g.coordinator.retain(|&m| m != id);
+            g.combat.retain(|&m| m != id);
             if g.members.is_empty() {
                 self.groups.remove(&key);
             }
@@ -413,9 +454,11 @@ impl Scripts {
                 human: true,
                 position: position(x),
                 vision: senses.visual.enabled,
-                // TODO(#1227): the combat set is joined as the combat
-                // planner starts.
-                combat: false,
+                // Stalker-combat.md 2.3: the combat planner joins and
+                // leaves the set.
+                combat: (senses.group)
+                    .and_then(|k| o.senses.groups.get(&k))
+                    .is_some_and(|g| g.combat.contains(&id)),
                 ignore_threshold: 1.0,
                 ignore_distance: 0.0,
             };
@@ -517,6 +560,7 @@ impl Scripts {
             step: 0,
             traced_at: None,
             random: u32::from(id),
+            vision_at: 0,
         };
         let all = &mut objects.senses;
         all.creatures.insert(id, senses);
@@ -604,6 +648,7 @@ impl Scripts {
         };
         let objects = self.game_objects()?;
         let now = self.registered()?.services.borrow().device.time_global();
+        senses.vision_at = now;
         let (mental_danger, eye_fov, eye_range, stalker) = {
             let o = objects.borrow();
             let x = o.get(id).ok_or_else(|| api(format!("no object {id}")))?;
@@ -724,9 +769,11 @@ impl Scripts {
                 human: stalker,
                 position: position(x),
                 vision: senses.visual.enabled,
-                // TODO(#1227): the combat set is joined as the combat
-                // planner starts.
-                combat: false,
+                // Stalker-combat.md 2.3: the combat planner joins and
+                // leaves the set.
+                combat: (senses.group)
+                    .and_then(|k| o.senses.groups.get(&k))
+                    .is_some_and(|g| g.combat.contains(&id)),
                 ignore_threshold: threshold,
                 ignore_distance: distance,
             }

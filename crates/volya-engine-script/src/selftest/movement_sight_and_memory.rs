@@ -72,7 +72,7 @@ const BLOODSUCKER: u16 = 50;
 const ZOMBIE: u16 = 60;
 
 const SYSTEM: &str = concat!(
-    "[stalker]\r\nignore_monster_threshold = 0.25\r\nmax_ignore_distance = 7\r\n\
+    "[stalker]\r\npanic_threshold = 0\r\nignore_monster_threshold = 0.25\r\nmax_ignore_distance = 7\r\n\
 movement_speeds = stalker_movement_speeds\r\neye_fov = 110\r\neye_range = 80\r\n\
 vision_free_section = vision_free\r\nvision_danger_section = vision_danger\r\n\
 DynamicObjectsCount = 32\r\n\
@@ -86,7 +86,7 @@ decrease_value = 0.01\r\nvelocity_factor = 0.5\r\nluminocity_factor = 0.5\r\n\
 transparency_threshold = 0.4\r\n",
     movement_speeds!(),
     "[dog]\r\npanic_threshold = 0.1\r\n[bloodsucker]\r\npanic_threshold = 0.2\r\n\
-[zombie]\r\npanic_threshold = 0.5\r\n[no_threshold]\r\n"
+[zombie]\r\npanic_threshold = 0.5\r\n[no_threshold]\r\n[no_speeds]\r\npanic_threshold = 0\r\n"
 );
 
 /// A level with the patrol path `walk` of three points.
@@ -1002,7 +1002,10 @@ s:restore_weapon()
         .and_then(|s| s.object_target.clone());
     ensure(
         target.as_ref().is_some_and(|t| {
-            t.action == 6 && t.object == Some(RIFLE) && t.queue_size == 3 && t.interval == 300
+            t.action == 6
+                && t.object == Some(RIFLE)
+                && t.queue == (3, 3)
+                && t.intervals == (300, 300)
         }),
         || format!("set_item's target: {target:?}"),
     )?;
@@ -1122,15 +1125,27 @@ obj({BLOODSUCKER}):set_alien_control(true)
         Err(e) => return Err(format!("a missing key: {e}")),
         Ok(_) => return Err("a missing key loads".into()),
     }
-    // A stalker whose section lacks `movement_speeds` (CH-10 1.2): fatal
-    // as it loads too.
+    // A stalker whose section lacks `panic_threshold` (stalker-combat.md
+    // 1.2): fatal as it loads too.
     let mut missing = spawned();
     missing.push((
         ObjectClass::Named("CAI_Stalker"),
         data(70, "loner", "no_threshold", "AI_STL_S"),
     ));
     match state_with(missing) {
-        Err(e) if e.contains("Can't find variable movement_speeds in [no_threshold]") => Ok(()),
+        Err(e) if e.contains("Can't find variable panic_threshold in [no_threshold]") => {}
+        Err(e) => return Err(format!("a stalker's missing panic_threshold: {e}")),
+        Ok(_) => return Err("a stalker's missing panic_threshold loads".into()),
+    }
+    // A stalker whose section lacks `movement_speeds` (CH-10 1.2): fatal
+    // as it loads too.
+    let mut missing = spawned();
+    missing.push((
+        ObjectClass::Named("CAI_Stalker"),
+        data(70, "loner", "no_speeds", "AI_STL_S"),
+    ));
+    match state_with(missing) {
+        Err(e) if e.contains("Can't find variable movement_speeds in [no_speeds]") => Ok(()),
         Err(e) => Err(format!("a missing movement_speeds: {e}")),
         Ok(_) => Err("a missing movement_speeds loads".into()),
     }

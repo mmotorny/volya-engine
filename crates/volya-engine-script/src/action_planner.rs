@@ -357,9 +357,15 @@ impl Planner {
     }
 
     /// The loaded flag (11), unless it is leftover memory (6.1). No member
-    /// of this spec reads it; the engine's combat planner does (CH-17).
+    /// of this spec reads it; the engine's combat planner does (CH-18 2.3).
     pub fn loaded(&self) -> Option<bool> {
         self.loaded
+    }
+
+    /// Clears the loaded flag, as the engine's combat planner does at its
+    /// start (CH-18 2.3).
+    pub fn clear_loaded(&mut self) {
+        self.loaded = Some(false);
     }
 
     /// The object, or the error of reading it before `setup` (6.5).
@@ -1211,6 +1217,10 @@ fn raw(ctx: &Context, maker: &ObjectMaker, args: &[Value]) -> Results {
             };
             ctx.call_found(current, "finalize", &[], &w)?;
             planner.borrow_mut().initialized = false;
+            // An engine planner action's own step, after its current
+            // action's finish.
+            let engine = part.the_action(ctx, &w)?.borrow().engine.clone();
+            engine.map_or(Ok(()), |f| f(Phase::Finalize))?;
             Ok(Vec::new())
         }
         "pa_weight" => {
@@ -1677,6 +1687,7 @@ impl Scripts {
         let Ok(ctx) = self.planner_context() else {
             return Ok(());
         };
+        ctx.objects.borrow_mut().root_storages.remove(&id);
         let Some(root) = ctx.roots.borrow_mut().remove(&id) else {
             return Ok(());
         };
@@ -1777,7 +1788,8 @@ impl Scripts {
     /// planner's object and store, its inner planner set up with the
     /// object, its goal its effects, its own store empty. `engine` runs
     /// after the default of `initialize` and after the inner planner's
-    /// update in `execute`. Its part.
+    /// update in `execute` and after its current action's `finalize` in
+    /// `finalize`. Its part.
     pub fn add_engine_planner_action(
         &mut self,
         planner: EnginePart,

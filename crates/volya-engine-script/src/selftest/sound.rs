@@ -123,7 +123,7 @@ impl SoundFiles for OurFiles {
 const SYSTEM: &str = concat!(
     "[trade]\r\nbuy_price_factor_hostile = 1\r\nbuy_price_factor_friendly = 1\r\n\
 sell_price_factor_hostile = 1\r\nsell_price_factor_friendly = 1\r\n\
-[stalker]\r\nsound_threshold = 0.25\r\nmovement_speeds = stalker_movement_speeds\r\n\
+[stalker]\r\nsound_threshold = 0.25\r\npanic_threshold = 0\r\nmovement_speeds = stalker_movement_speeds\r\n\
 [dog]\r\npanic_threshold = 0.1\r\n",
     movement_speeds!()
 );
