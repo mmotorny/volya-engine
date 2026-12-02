@@ -50,7 +50,7 @@ use crate::quick_info::{HintLine, QuickInfo};
 use crate::render::present::Presentation;
 use crate::render::world::Filtering;
 use crate::save_load::FieldFont;
-use crate::saved_games::SavedGames;
+use crate::saved_games::{SavedGames, save_path};
 use crate::scene::{Scene, Sprite, TextureId};
 use crate::script::dialogs::Event as DialogEvent;
 use crate::script::entry_points::{EngineCall, GameScripts};
@@ -2131,6 +2131,28 @@ impl App {
                         {
                             self.failed.get_or_insert(e.message);
                             return;
+                        }
+                        // Sav.md 1.1: the new simulation saved under the
+                        // game name, the first server parameter, as soon as
+                        // it is made (our reading: with its server objects
+                        // registered in the scripts), with no picture and no
+                        // message (save-load-screens.md 10), and remembered
+                        // as the last save (sav.md 1.3).
+                        if step.is_ok() && ran == Some(Stage::CreatingNewGame) && !loads_save {
+                            let name = (self.server_options.split('/').next()).unwrap_or_default();
+                            match loading.new_game_save().and_then(|s| s.write()) {
+                                Ok(bytes) => {
+                                    self.screens.write_save(&save_path(name), bytes);
+                                    self.console.set_last_save(name);
+                                }
+                                // A save the engine cannot build (a state no
+                                // spec describes yet) is reported in the
+                                // diagnostics only, as `save`'s
+                                // ([`App::save_game`]).
+                                Err(e) => {
+                                    tracing::error!(name, error = %e, "the save could not be built");
+                                }
+                            }
                         }
                         // The level's client objects in the scripts, after
                         // the spawning caption's own work.

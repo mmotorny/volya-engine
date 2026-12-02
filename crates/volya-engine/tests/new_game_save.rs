@@ -427,3 +427,53 @@ fn the_players_state_at_a_save() {
         assert_eq!(t.torch_flags, 0b101);
     });
 }
+
+/// Sav.md 1.1: the New Game's save as the simulation is made, the player's
+/// supplies right after its record as its children (7.1) and every record
+/// without client data, none having been online (8); with what it adds
+/// to the New Game's load reported (time and the file it keeps).
+#[test]
+fn the_new_games_own_save() {
+    with_game(|tree, data| {
+        let sim = new_game_offline_simulation(tree, data, &Shared::new(1)).unwrap();
+        let player = sim.object(PLAYER_ID).unwrap().record.clone();
+        let character = new_game_character(tree, data, &player, sim.actor_items().start).unwrap();
+        let alife = config::load(tree, "gamedata/config/alife.ltx").unwrap();
+        let clock = GameClock::new_game(&alife).unwrap();
+        let spawn_file = read(tree, "gamedata/spawns/all.spawn").unwrap();
+        let binding = spawn_binding("all", &spawn_file).unwrap();
+
+        let start = Instant::now();
+        let save = (sim.save_new_game(clock.game_time(), binding.clone(), &character)).unwrap();
+        let built = start.elapsed();
+        let start = Instant::now();
+        let file = save.write().unwrap();
+        eprintln!(
+            "New Game save: {} records built in {built:.1?}, written ({} bytes) in {:.1?}",
+            save.objects.len(),
+            file.len(),
+            start.elapsed()
+        );
+
+        let read = Save::read(&file).unwrap();
+        let loaded = read_save(&read, binding.identifier, &data.system).unwrap();
+        let plain = sim.save(clock.game_time(), binding).unwrap();
+        let n = character.item_count();
+        assert_eq!(loaded.records.len(), plain.objects.len() + n);
+        assert_eq!(read.objects[0], plain.objects[0]);
+        assert_eq!(read.objects[n + 1..], plain.objects[1..]);
+        let ids: Vec<u16> = (loaded.records[1..=n].iter())
+            .map(|r| r.header.id)
+            .collect();
+        assert_eq!(ids, sim.actor_items().collect::<Vec<_>>());
+        for r in &loaded.records[1..=n] {
+            assert_eq!(r.header.parent_id, PLAYER_ID, "{}", r.header.name);
+        }
+        assert!(
+            loaded
+                .records
+                .iter()
+                .all(|r| r.header.client_data.is_empty())
+        );
+    });
+}

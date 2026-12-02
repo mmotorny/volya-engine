@@ -2077,6 +2077,20 @@ impl NewGameLoad {
         self.save = Some(file);
     }
 
+    /// The New Game's save (sav.md 1.1) once `st_creating_new_game` made
+    /// the simulation: its records as made, at the clock's game time, with
+    /// the spawn file's binding as chunk 1
+    /// ([`Simulation::save_new_game`]).
+    pub fn new_game_save(&self) -> io::Result<volya_engine_formats::sav::Save> {
+        let made = "the new game is not made";
+        let character = (self.character.as_ref()).ok_or_else(|| invalid(made))?;
+        let clock = (self.clock.as_ref()).ok_or_else(|| invalid(made))?;
+        let binding = (self.spawn_binding.clone()).ok_or_else(|| invalid(made))?;
+        let shared = self.simulation.borrow();
+        let sim = (shared.simulation.as_ref()).ok_or_else(|| invalid(made))?;
+        sim.save_new_game(clock.game_time(), binding, character)
+    }
+
     /// The models made under `st_prefetching_objects`
     /// ([`objects::Prefetching`]), with their textures' files listed: the
     /// prefetched models it loads with.

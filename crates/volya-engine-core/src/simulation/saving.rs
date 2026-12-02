@@ -89,6 +89,27 @@ impl Simulation {
         self.save_with(game_time, spawn_binding, &[])
     }
 
+    /// The save of a New Game (sav.md 1.1), written as soon as the new
+    /// simulation is made: [`Self::save`] with `character`'s items, the
+    /// player's supplies (10.3), right after the player's record, children
+    /// of the player as its record stands, in the order it lists them
+    /// (7.1). Nothing has been online yet, so their client data is empty
+    /// like every other record's (section 8).
+    pub fn save_new_game(
+        &self,
+        game_time: GameTime,
+        spawn_binding: SpawnBinding,
+        character: &CharacterState,
+    ) -> io::Result<Save> {
+        let id = character.owner.id;
+        let o = (self.object(id)).ok_or_else(|| invalid(format!("no player object {id}")))?;
+        let mut items = character.item_records(&Owner::of_record(&o.record))?;
+        for item in &mut items {
+            item.header.client_data.clear();
+        }
+        self.save_with(game_time, spawn_binding, &items)
+    }
+
     /// The save of the running game (sav.md 11.3): first the online
     /// player's state goes into the records ([`Self::collect_player`]),
     /// then the save as [`Self::save`] writes it, with the player's items

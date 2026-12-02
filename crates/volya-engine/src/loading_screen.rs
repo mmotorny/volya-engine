@@ -471,6 +471,12 @@ impl Loading {
         self.load.load_save(file);
     }
 
+    /// The New Game's save once its simulation is made
+    /// ([`NewGameLoad::new_game_save`]).
+    pub fn new_game_save(&self) -> std::io::Result<volya_engine_formats::sav::Save> {
+        self.load.new_game_save()
+    }
+
     /// The game type's prefetched models, once made or given.
     pub fn prefetched(&self) -> Option<&Arc<Prefetched>> {
         self.load.prefetched()
