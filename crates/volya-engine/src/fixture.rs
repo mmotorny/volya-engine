@@ -349,10 +349,12 @@ pub fn tree() -> MemVfs {
     let c = "gamedata/config/";
     add(
         &format!("{c}system.ltx"),
-        // The inventory screen's item sections (it reads their panel keys).
+        // The inventory screen's item sections (it reads their panel keys)
+        // and the autosave schedule (autosave-timing.md 2.1).
         format!(
             "[texture_desc]\nfiles = ui_mainmenu, ui_asus_intro, ui_common, ui_inventory, ui_pda, ui_old_textures, ui_numpad, ui_inventory2\n\
-             [evaluation]\nline1 = \"\"\nline2 = \"\"\nline3 = \"\"\n{}{}",
+             [evaluation]\nline1 = \"\"\nline2 = \"\"\nline3 = \"\"\n\
+             [alife]\nautosave_interval = 01:05:00\ndelay_autosave_interval = 00:00:30\n{}{}",
             crate::inventory_screen::tests::ITEMS,
             crate::talk_window::tests::SECTIONS
         )
