@@ -137,13 +137,16 @@ impl Run {
             silencer: false,
             weapon: 1,
             boxes: &mut self.boxes,
+            addons: 0,
         };
         f(&mut h);
         (self.rounds, self.ammo_type) = (h.rounds, h.ammo_type);
     }
 
     fn act(&mut self, w: &mut Weapon, action: WeaponAction) {
-        self.with(|h| w.action(action, h));
+        self.with(|h| {
+            w.action(action, h);
+        });
     }
 
     /// `n` frames of 16 ms.

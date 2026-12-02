@@ -123,13 +123,16 @@ impl Run {
             silencer: self.silencer,
             weapon: 7,
             boxes: &mut self.boxes,
+            addons: 0,
         };
         f(&mut h);
         self.rounds = h.rounds;
     }
 
     fn act(&mut self, w: &mut Weapon, action: WeaponAction) {
-        self.with(|h| w.action(action, h));
+        self.with(|h| {
+            w.action(action, h);
+        });
     }
 
     /// One frame: the clock advances by `dt`, then the client update.

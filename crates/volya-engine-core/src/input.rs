@@ -666,10 +666,16 @@ pub enum TouchButton {
     Throw,
     /// `wpn_next` (active-slot.md 7).
     GrenadeType,
+    /// `wpn_zoom`, held while touched (weapon-zoom.md 2).
+    Aim,
+    /// `wpn_zoom_inc` (weapon-zoom.md 3.2).
+    ZoomIn,
+    /// `wpn_zoom_dec`.
+    ZoomOut,
 }
 
 impl TouchButton {
-    pub const ALL: [TouchButton; 24] = [
+    pub const ALL: [TouchButton; 27] = [
         TouchButton::Jump,
         TouchButton::Crouch,
         TouchButton::CrouchLow,
@@ -694,6 +700,9 @@ impl TouchButton {
         TouchButton::AmmoType,
         TouchButton::Throw,
         TouchButton::GrenadeType,
+        TouchButton::Aim,
+        TouchButton::ZoomIn,
+        TouchButton::ZoomOut,
     ];
 
     pub fn name(self) -> &'static str {
@@ -723,6 +732,9 @@ impl TouchButton {
             TouchButton::AmmoType => "ammo_type",
             TouchButton::Throw => "throw",
             TouchButton::GrenadeType => "grenade_type",
+            TouchButton::Aim => "aim",
+            TouchButton::ZoomIn => "zoom_in",
+            TouchButton::ZoomOut => "zoom_out",
         }
     }
 
@@ -953,6 +965,9 @@ impl Control {
             Control::Touch(TouchButton::AmmoType) => "touch_ammo_type",
             Control::Touch(TouchButton::Throw) => "touch_throw",
             Control::Touch(TouchButton::GrenadeType) => "touch_grenade_type",
+            Control::Touch(TouchButton::Aim) => "touch_aim",
+            Control::Touch(TouchButton::ZoomIn) => "touch_zoom_in",
+            Control::Touch(TouchButton::ZoomOut) => "touch_zoom_out",
         }
     }
 }

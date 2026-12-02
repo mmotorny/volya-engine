@@ -84,6 +84,7 @@ struct Run {
     sprint: bool,
     in_vehicle: bool,
     rounds: u16,
+    addons: u8,
     draws: Vec<u32>,
 }
 
@@ -94,6 +95,7 @@ impl Run {
             sprint: false,
             in_vehicle: false,
             rounds: 30,
+            addons: 0,
             draws: Vec::new(),
         }
     }
@@ -114,6 +116,7 @@ impl Run {
             silencer: false,
             weapon: 0,
             boxes: &mut [],
+            addons: self.addons,
         });
         self.draws = draws.collect();
     }

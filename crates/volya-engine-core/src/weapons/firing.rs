@@ -333,6 +333,8 @@ pub enum FireEffect {
     /// A sound of the hud section, by its key, started at the fire point
     /// (S19).
     Sound(&'static str),
+    /// A sound of the hud section, by its key, stopped (S19).
+    SoundStopped(&'static str),
     /// The holder is told of a shot (the player's shot camera effect,
     /// WP-5).
     Shot,
@@ -398,16 +400,25 @@ impl Weapon {
     }
 
     /// A weapon action of the player offered to the weapon (2.2, 5.2;
-    /// weapon-reloading.md 3.1, 5); those refused while busy are refused
-    /// (`WS` 4), a refused `wpn_fire` press then offered to the
-    /// cartridge-by-cartridge reload (weapon-reloading.md 6).
-    pub fn action(&mut self, action: WeaponAction, holder: &mut Holder<'_>) {
+    /// weapon-reloading.md 3.1, 5): first to the zoom actions' common
+    /// handling (weapon-zoom.md 2); then those refused while busy are
+    /// refused (`WS` 4), a refused `wpn_fire` press then offered to the
+    /// cartridge-by-cartridge reload (weapon-reloading.md 6). Whether the
+    /// weapon took it: the zoom steps only while zoomed (weapon-zoom.md
+    /// 2), every other action always.
+    pub fn action(&mut self, action: WeaponAction, holder: &mut Holder<'_>) -> bool {
         self.sync_magazine(holder);
+        if self.zoom_action(action, holder) {
+            return true;
+        }
+        if matches!(action, WeaponAction::ZoomInc | WeaponAction::ZoomDec) {
+            return false;
+        }
         if self.refuses(action) {
             if action == WeaponAction::FirePress {
                 self.refused_fire_press(holder);
             }
-            return;
+            return true;
         }
         match action {
             WeaponAction::FirePress => self.fire_press(holder),
@@ -416,17 +427,22 @@ impl Weapon {
             WeaponAction::FiremodeNext => self.change_fire_mode(true),
             WeaponAction::Reload => self.reload_step(holder),
             WeaponAction::NextPress => self.next_press(holder),
-            // TODO(#1754): `wpn_zoom` (WP-11).
-            WeaponAction::ZoomPress | WeaponAction::ZoomRelease => {}
+            // TODO(#1763): the knife's `wpn_zoom` (WP-20); with
+            // `zoom_enabled` false nothing else takes it (weapon-zoom.md 2).
+            WeaponAction::ZoomPress
+            | WeaponAction::ZoomRelease
+            | WeaponAction::ZoomInc
+            | WeaponAction::ZoomDec => {}
         }
+        true
     }
 
     fn fire_press(&mut self, holder: &mut Holder<'_>) {
         match self.kind {
             // TODO(#1763): the knife's attacks (WP-20).
             WeaponKind::Knife => {}
-            // TODO(#1754): the binoculars' `wpn_fire` is the zoom action
-            // (WS 7, WP-11).
+            // Their `wpn_fire` is the zoom action (weapon-zoom.md 2),
+            // taken before; with `zoom_enabled` false, nothing.
             WeaponKind::Binoculars => {}
             _ => self.pull(holder),
         }
@@ -434,7 +450,8 @@ impl Weapon {
 
     fn fire_release(&mut self, holder: &mut Holder<'_>) {
         if matches!(self.kind, WeaponKind::Knife | WeaponKind::Binoculars) {
-            // TODO(#1763, #1754): the knife's and the binoculars' release.
+            // TODO(#1763): the knife's release. The binoculars' is their
+            // zoom's (weapon-zoom.md 2).
             return;
         }
         self.release(holder);
@@ -555,11 +572,11 @@ impl Weapon {
     }
 
     /// The empty entry (3.4; weapon-reloading.md 3.3): the weapon zooms
-    /// out, then the common reload attempt: when it reloads, firing stops;
-    /// when it fails (idle requested), the empty click.
-    // TODO(#1754): zooming out (WP-11) beyond the flag.
+    /// out (weapon-zoom.md 4), then the common reload attempt: when it
+    /// reloads, firing stops; when it fails (idle requested), the empty
+    /// click.
     pub(super) fn empty_entry(&mut self, holder: &mut Holder<'_>) {
-        self.zoomed = false;
+        self.zoom_out(Some(holder));
         if self.common_attempt(holder) {
             self.stop_firing();
         } else {

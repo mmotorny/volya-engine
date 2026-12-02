@@ -39,6 +39,8 @@
 //! | `wpn_next` (weapon-reloading.md 5) | none yet (#1829) | Ammo type, left of Reload, shown for a weapon of more than one ammunition type |
 //! | `wpn_fire` with a grenade or the bolt in the hands (docs/behavior/throwing-hands.md 5.1: thrown at once) | right trigger | Fire, shown while a grenade or the bolt is in the hands |
 //! | `wpn_zoom` (throwing-hands.md 5.1: held, a throw whose force grows) | left trigger (Aim), held past half its travel | Throw, left of Fire, held while touched, shown while a grenade or the bolt is in the hands |
+//! | `wpn_zoom` with a weapon in the hands (docs/behavior/weapon-zoom.md 2: zoomed while held) | left trigger (Aim), held past half its travel | Aim, in Throw's place, held while touched, shown while the weapon in the hands zooms |
+//! | `wpn_zoom_inc`, `wpn_zoom_dec` (weapon-zoom.md 2, 3.2; the mouse wheel, active-slot.md 5.2) | none yet (#1829) | Zoom in and Zoom out, in Fire mode's and Reload's places, as a press, shown while the binoculars are zoomed |
 //! | `wpn_next` with a grenade in the hands (the grenade type) | none yet (#1829) | Grenade type, in Ammo type's place, shown while a grenade is in the hands and the backpack holds one of another section |
 //!
 //! The layout's other on-foot buttons do nothing yet: X reloads too, but
@@ -149,10 +151,12 @@ pub enum MoveAction {
     WpnReload,
     WpnZoom,
     WpnNext,
+    WpnZoomInc,
+    WpnZoomDec,
 }
 
 impl MoveAction {
-    pub const ALL: [MoveAction; 37] = [
+    pub const ALL: [MoveAction; 39] = [
         MoveAction::Forward,
         MoveAction::Back,
         MoveAction::LStrafe,
@@ -190,6 +194,8 @@ impl MoveAction {
         MoveAction::WpnReload,
         MoveAction::WpnZoom,
         MoveAction::WpnNext,
+        MoveAction::WpnZoomInc,
+        MoveAction::WpnZoomDec,
     ];
 
     /// The action's name in `bind` lines.
@@ -232,6 +238,8 @@ impl MoveAction {
             MoveAction::WpnReload => "wpn_reload",
             MoveAction::WpnZoom => "wpn_zoom",
             MoveAction::WpnNext => "wpn_next",
+            MoveAction::WpnZoomInc => "wpn_zoom_inc",
+            MoveAction::WpnZoomDec => "wpn_zoom_dec",
         }
     }
 }
@@ -614,6 +622,9 @@ impl Controls {
                     (MoveAction::WpnZoom, true) if reaches => WeaponAction::ZoomPress,
                     (MoveAction::WpnZoom, false) => WeaponAction::ZoomRelease,
                     (MoveAction::WpnNext, true) if reaches => WeaponAction::NextPress,
+                    // weapon-zoom.md 2: press and release alike.
+                    (MoveAction::WpnZoomInc, _) if reaches || !pressed => WeaponAction::ZoomInc,
+                    (MoveAction::WpnZoomDec, _) if reaches || !pressed => WeaponAction::ZoomDec,
                     _ => continue,
                 };
                 actions.push(action);
@@ -677,6 +688,21 @@ impl Controls {
                 Action::Release {
                     control: Control::Touch(TouchButton::Throw),
                 } => WeaponAction::ZoomRelease,
+                Action::Press {
+                    control: Control::Touch(TouchButton::Aim),
+                    ..
+                } if !keys_only => WeaponAction::ZoomPress,
+                Action::Release {
+                    control: Control::Touch(TouchButton::Aim),
+                } => WeaponAction::ZoomRelease,
+                Action::Press {
+                    control: Control::Touch(TouchButton::ZoomIn),
+                    ..
+                } if !keys_only => WeaponAction::ZoomInc,
+                Action::Press {
+                    control: Control::Touch(TouchButton::ZoomOut),
+                    ..
+                } if !keys_only => WeaponAction::ZoomDec,
                 Action::Press {
                     control: Control::Touch(TouchButton::GrenadeType),
                     ..
@@ -2480,5 +2506,32 @@ bind sprint_toggle kX\nbind wpn_fire mouse1\nbind quit kESCAPE\n";
         i.end_frame();
         trigger(&mut i, 0.0);
         assert_eq!(c.fire_actions(&i), [ZoomRelease]);
+    }
+
+    /// docs/behavior/weapon-zoom.md 2: the keys bound to `wpn_zoom_inc` and
+    /// `wpn_zoom_dec` step on press and release alike; the touch Aim button
+    /// holds `wpn_zoom`, Zoom in and Zoom out press the steps.
+    #[test]
+    fn zoom_actions_follow_the_bindings_and_touch() {
+        use WeaponAction::*;
+        let mut c = controls();
+        c.bindings = Bindings::read(&[DEFAULTS, b"bind wpn_zoom_inc kZ\nbind wpn_zoom_dec kX\n"]);
+        let mut i = Input::new();
+        let touch =
+            |i: &mut Input, button, pressed| i.handle(Event::TouchButton { button, pressed });
+        key(&mut i, Key::Z, true);
+        key(&mut i, Key::X, true);
+        touch(&mut i, TouchButton::Aim, true);
+        touch(&mut i, TouchButton::ZoomIn, true);
+        touch(&mut i, TouchButton::ZoomOut, true);
+        assert_eq!(
+            c.fire_actions(&i),
+            [ZoomInc, ZoomDec, ZoomPress, ZoomInc, ZoomDec]
+        );
+        i.end_frame();
+        key(&mut i, Key::Z, false);
+        touch(&mut i, TouchButton::Aim, false);
+        touch(&mut i, TouchButton::ZoomIn, false);
+        assert_eq!(c.fire_actions(&i), [ZoomInc, ZoomRelease]);
     }
 }

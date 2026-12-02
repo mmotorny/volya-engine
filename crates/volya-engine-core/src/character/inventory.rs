@@ -713,7 +713,8 @@ impl InventoryItem {
     /// the weapon, torch, PDA, document and ammunition state of its kind's
     /// blocks; not yet in a place. A weapon's client data, when it holds
     /// one, replaces the rounds in its magazine, its addons and its
-    /// ammunition type ([`weapon_part`]). A
+    /// ammunition type ([`weapon_part`]), and its zoom byte is kept for the
+    /// weapon's zoom (weapon-zoom.md 4). A
     /// record of no item kind is an error. An eatable's portions are not
     /// saved (sav.md 7.4.2): its section's, as at creation.
     pub fn of_record(record: &ObjectRecord, system: &Config) -> io::Result<Self> {
@@ -724,19 +725,25 @@ impl InventoryItem {
             .ok_or_else(|| invalid(format!("{}: a {} is no item", h.name, record.kind().name())))?;
         let config = ItemConfig::read(system, h.section.as_str())?;
         let mut state = ItemState::of_record(&record.object).unwrap_or(ItemState::Undescribed);
+        let mut saved_zoom = None;
         if let ItemState::Weapon(w) = &mut state
             && let Some(part) = weapon_part(record)?
         {
+            saved_zoom = Some(part.zoomed_in);
             let narrow = |what: &str| invalid(format!("{}: {what} out of range", h.name));
             w.ammo_in_magazine =
                 u16::try_from(part.rounds).map_err(|_| narrow("rounds in the magazine"))?;
             w.installed_addons = part.addons;
             w.ammo_type = u8::try_from(part.ammo_type).map_err(|_| narrow("ammunition type"))?;
         }
+        let mut weapon = weapon_in_hands(&config, &state);
+        if let Some(w) = &mut weapon {
+            w.saved_zoom = saved_zoom;
+        }
         Ok(Self {
             id: h.id,
             portions: config.eatable.map(|e| e.eat_portions_num),
-            weapon: weapon_in_hands(&config, &state),
+            weapon,
             throwable: Throwable::of(config.class_id.as_str(), h.id),
             config,
             condition: item.condition,
@@ -945,8 +952,7 @@ pub struct WeaponPart {
 /// (sav.md 8): after the physics flag and the item block, which for an
 /// item with a parent ends with the byte 0; `None` for empty client data.
 /// The parts after it are not read: the fire mode they restore follows the
-/// weapon's fire modes, which no spec gives (TODO(#251)); nor is the zoom,
-/// which nothing here holds. Client data cut short is an error, and so is
+/// weapon's fire modes, which no spec gives (TODO(#251)). Client data cut short is an error, and so is
 /// a physics state after the item block (sav.md 8: written only for an
 /// item without a parent).
 pub fn weapon_part(record: &ObjectRecord) -> io::Result<Option<WeaponPart>> {
@@ -1058,9 +1064,10 @@ impl Inventory {
 
     fn attach(&mut self, mut item: InventoryItem) {
         // A weapon taken by a holder has no pending ammunition type
-        // (weapon-reloading.md 1).
+        // (weapon-reloading.md 1) and zooms out (weapon-zoom.md 4).
         if let Some(w) = &mut item.weapon {
             w.pending_type = None;
+            w.taken();
         }
         let place = item.place;
         if place == Place::Belt {

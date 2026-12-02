@@ -540,6 +540,56 @@ fn sprint_needs_forward_running() {
     assert!(!p.state().flags.sprint && !p.state().sprint_requested);
 }
 
+/// 4.1, 4.3, 4.4 with the aiming flag (weapon-zoom.md 5): aiming walks,
+/// cancels the sprint request and refuses the jump; crouched, the state
+/// still runs.
+#[test]
+fn aiming_walks_and_neither_sprints_nor_jumps() {
+    let world = floor();
+    let (mut p, now) = player(&world);
+    let now = run(
+        &mut p,
+        &world,
+        now,
+        &Request {
+            sprint_toggle: true,
+            ..FORWARD
+        },
+        0.2,
+    );
+    assert!(p.state().flags.sprint && p.state_runs());
+    p.aiming = true;
+    let now = run(&mut p, &world, now, &FORWARD, 0.05);
+    assert!(!p.state().flags.sprint && !p.state().sprint_requested);
+    assert!(!p.state_runs());
+    let now = run(
+        &mut p,
+        &world,
+        now,
+        &Request {
+            jump_pressed: true,
+            jump_held: true,
+            ..Request::default()
+        },
+        0.3,
+    );
+    assert!(!p.state().airborne && !p.state().flags.jump);
+    let now = run(
+        &mut p,
+        &world,
+        now,
+        &Request {
+            crouch: true,
+            ..FORWARD
+        },
+        0.2,
+    );
+    assert!(p.state().flags.crouch && p.state_runs(), "crouched: exempt");
+    p.aiming = false;
+    run(&mut p, &world, now, &FORWARD, 0.3);
+    assert!(p.state_runs());
+}
+
 #[test]
 fn looking_follows_the_mouse_and_keys_within_limits() {
     let world = floor();

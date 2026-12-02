@@ -167,14 +167,13 @@ impl Weapon {
     }
 
     /// **The weapon tries to reload** (3.2; 6 for the cartridge-by-cartridge
-    /// shotguns): it zooms out, then the common attempt.
-    // TODO(#1754): zooming out (WP-11) beyond the flag.
+    /// shotguns): it zooms out (weapon-zoom.md 4), then the common attempt.
     fn try_reload(&mut self, config: &FireConfig, holder: &mut Holder<'_>) {
         if config.tri_state_reload {
             self.cartridge_attempt(holder);
             return;
         }
-        self.zoomed = false;
+        self.zoom_out(Some(holder));
         self.common_attempt(holder);
     }
 

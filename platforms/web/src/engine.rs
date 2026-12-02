@@ -214,6 +214,8 @@ pub fn control_state(
         ammo_type: lc.is_some_and(|c| c.slot_buttons.ammo_type),
         throw: lc.is_some_and(|c| c.slot_buttons.throw),
         grenade_type: lc.is_some_and(|c| c.slot_buttons.grenade_type),
+        aim: lc.is_some_and(|c| c.slot_buttons.aim),
+        zoom_steps: lc.is_some_and(|c| c.slot_buttons.zoom_steps),
         cursor_shown: cursor_shown(),
         console_open: console_open(),
         console_opens_over_menu: console_opens_over_menu(),

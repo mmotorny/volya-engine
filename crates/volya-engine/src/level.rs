@@ -89,9 +89,10 @@ use crate::core::weapons::flight::{
 use crate::core::weapons::impacts::{self, ImpactSettings, Response};
 use crate::core::weapons::throwing::{ThrowConfig, ThrowEvent, ThrowHolder};
 use crate::core::weapons::tracers::{self, Tracer, TracerBullet, TracerCamera, Tracers};
+use crate::core::weapons::zoom::{self, ZoomConfig, ZoomEvent, ZoomInertia};
 use crate::core::weapons::{
     self, DispersionConfig, FireConfig, FireEffect, FireFrame, PlayerAim, PlayerDispersion,
-    WeaponAction, WeaponMotions,
+    WeaponAction, WeaponKind, WeaponMotions,
 };
 use crate::core::weather::weathers::Weathers;
 use crate::core::weather::{Environment, texture_name as weather_texture_name};
@@ -475,6 +476,9 @@ pub struct LevelScreen {
     /// The weapons' firing keys by weapon section, as loaded (`None` for
     /// a class that does not fire, weapon-firing.md 1).
     weapon_fire: HashMap<String, Option<Arc<FireConfig>>>,
+    /// The weapons' zoom keys and the player's zoom state
+    /// (weapon-zoom.md).
+    zoom: LevelZoom,
     /// The shot dispersion's keys and the player's state for it
     /// (weapon-dispersion.md).
     dispersion: LevelDispersion,
@@ -1011,6 +1015,12 @@ pub struct SlotButtons {
     pub ammo_type: bool,
     /// A grenade or the bolt is in the hands (`wpn_zoom`).
     pub throw: bool,
+    /// The weapon in the hands zooms (`wpn_zoom`, weapon-zoom.md 2).
+    pub aim: bool,
+    /// That weapon is zoomed and its zoom steps change its factor
+    /// (`wpn_zoom_inc`, `wpn_zoom_dec`: the binoculars', weapon-zoom.md
+    /// 3.2).
+    pub zoom_steps: bool,
     /// A grenade is in the hands and the backpack holds one of another
     /// section (`wpn_next`).
     pub grenade_type: bool,
@@ -1502,6 +1512,9 @@ struct LevelDispersion {
     dynamic_crosshair: bool,
     /// The crosshair's value *x*, radians (3).
     crosshair: f32,
+    /// The weapon in the hands' dispersion θ as last computed (1; the zoom
+    /// inertia's *D*, weapon-zoom.md 7), 0 without one.
+    theta: f32,
 }
 
 impl Default for LevelDispersion {
@@ -1513,8 +1526,22 @@ impl Default for LevelDispersion {
             crt: Generator::new(1),
             dynamic_crosshair: true,
             crosshair: 0.0,
+            theta: 0.0,
         }
     }
+}
+
+/// The weapons' zoom keys and the player's zoom state (weapon-zoom.md).
+#[derive(Default)]
+struct LevelZoom {
+    /// The weapons' zoom keys by weapon section, as loaded.
+    configs: HashMap<String, Arc<ZoomConfig>>,
+    /// The player's aiming flag (5), as its latest update left it.
+    aiming: bool,
+    /// The zoom inertia in the player's camera manager (7).
+    inertia: Option<ZoomInertia>,
+    /// The zoom seed (2).
+    seed: u32,
 }
 
 fn come_online_at_start(
@@ -3475,6 +3502,7 @@ impl NewGameLoad {
             boxes_made: Vec::new(),
             weapon_motions: HashMap::new(),
             weapon_fire: HashMap::new(),
+            zoom: LevelZoom::default(),
             dispersion: LevelDispersion::default(),
             bullets: LevelBullets {
                 flight: Some(BulletFlight::new(flight)),
@@ -4085,6 +4113,7 @@ impl LevelScreen {
         self.dispersion_frame();
         let fire = self.fire_frame();
         self.weapon_frame(&weapon_actions, fire);
+        self.aim_frame();
         if let Some(c) = &mut self.character {
             if self.player.jump_started() {
                 c.jump();
@@ -4110,6 +4139,10 @@ impl LevelScreen {
                 &mut || random.next_k(),
                 &mut || crt.next_k(),
             );
+            // weapon-zoom.md 5: the aim step of the weapon in the hands, in
+            // its client update after the player's update, which set the
+            // aiming flag (our order: unestablished).
+            (c.inventory).aim_step(self.zoom.aiming, self.player.frame_time());
             // weapon-reloading.md 4.3: the boxes returned rounds make.
             self.boxes_made.extend(c.inventory.take_boxes_made());
             // throwing-hands.md 4: the throwables' client updates, after
@@ -4147,7 +4180,7 @@ impl LevelScreen {
             for effect in c.inventory.take_fire_effects() {
                 match effect {
                     // TODO(#142): the hud section's sounds (S19).
-                    FireEffect::Sound(_) => {}
+                    FireEffect::Sound(_) | FireEffect::SoundStopped(_) => {}
                     // TODO(#1748): the shot camera effect (WP-5).
                     FireEffect::Shot | FireEffect::FiringStopped => {}
                     // bullet-flight.md 1.2: made in this frame.
@@ -7033,6 +7066,7 @@ impl LevelScreen {
     /// inventory's update that switches the item in the hands is the
     /// player's scheduled update's ([`CharacterState::update`]).
     fn slot_frame(&mut self, input: &Input) {
+        let fire = self.fire_frame();
         let climbing = self.player.state().flags.climbing;
         if climbing != self.climbing {
             self.climbing = climbing;
@@ -7077,13 +7111,27 @@ impl LevelScreen {
                 }
             }
         }
-        // 5.2: one wheel event a frame with its total.
-        // TODO(#1754): offered to the item in the hands first, as
-        // `wpn_zoom_dec` (positive) or `wpn_zoom_inc`, which a zoomed weapon
-        // takes.
+        // 5.2: one wheel event a frame with its total, offered to the item
+        // in the hands first as a press of `wpn_zoom_dec` (positive) or
+        // `wpn_zoom_inc`, which a zoomed weapon takes (weapon-zoom.md 2;
+        // TODO(#1713): active-slot.md 5.2 has only a zoom that can change
+        // take it).
         let total = self.controls.wheel_total(input);
         if total != 0 {
-            c.inventory.cycle(total > 0);
+            let action = if total > 0 {
+                WeaponAction::ZoomDec
+            } else {
+                WeaponAction::ZoomInc
+            };
+            let sprint = self.player.state().flags.sprint;
+            let (now, random) = (self.global_ms as u32, &self.random);
+            let crt = &mut self.dispersion.crt;
+            let draw = &mut || random.next_k();
+            let taken =
+                (c.inventory).weapon_action(action, now, sprint, fire, draw, &mut || crt.next_k());
+            if !taken {
+                c.inventory.cycle(total > 0);
+            }
         }
     }
 
@@ -7110,12 +7158,61 @@ impl LevelScreen {
         }
     }
 
+    /// The player's update's zoom part (weapon-zoom.md 5, after this
+    /// frame's weapon actions; our order): the zoom inertia added or
+    /// removed as the weapons' zooming asked (4, 7); the aiming flag
+    /// cleared; the camera step (view-projection.md 3.1): the field of
+    /// view, 67.5 or the zoomed weapon in the active slot's, which the
+    /// player's camera manager smooths (1 step 2, over `f_time_delta`),
+    /// then its effects, the zoom inertia turning the view's direction (7);
+    /// then, with the item in the active slot a zoomed weapon, the zoom
+    /// inertia's parameters from its dispersion and the flag set. The
+    /// movement reads the flag from the next frame.
+    fn aim_frame(&mut self) {
+        let Some(c) = &mut self.character else {
+            return;
+        };
+        for event in c.inventory.take_zoom_events() {
+            match event {
+                ZoomEvent::InertiaAdded(base, keys) => {
+                    let effect = self.zoom.inertia.get_or_insert_with(|| {
+                        let mut effect = ZoomInertia::new(base);
+                        effect.keys = keys;
+                        effect
+                    });
+                    effect.set_seed(self.zoom.seed);
+                }
+                ZoomEvent::InertiaRemoved => self.zoom.inertia = None,
+            }
+        }
+        self.zoom.aiming = false;
+        let zoomed = c.inventory.weapon_in_hands().filter(|w| w.zoomed);
+        let fov = zoomed.map_or(zoom::UNZOOMED, |w| w.fov());
+        self.player.set_fov(fov, self.frame_time);
+        if let Some(effect) = &mut self.zoom.inertia {
+            let d = effect.process(self.player.view().direction, self.time_delta);
+            self.player.set_view_direction(d);
+        }
+        if zoomed.is_some() {
+            if let Some(effect) = &mut self.zoom.inertia {
+                effect.parameters(self.dispersion.theta);
+            }
+            self.zoom.aiming = true;
+        }
+        self.player.aiming = self.zoom.aiming;
+    }
+
+    /// The player's aiming flag (weapon-zoom.md 5).
+    pub fn aiming(&self) -> bool {
+        self.zoom.aiming
+    }
+
     /// The player's inputs to its dispersion term (weapon-dispersion.md
-    /// 1.5): the aiming flag set when the item in the active slot is a
-    /// zoomed weapon.
+    /// 1.5): the aiming flag, set when the item in the active slot is a
+    /// zoomed weapon (weapon-zoom.md 5).
     fn player_aim(&self) -> PlayerAim {
         let weapon = (self.character.as_ref()).and_then(|c| c.inventory.weapon_in_hands());
-        let aiming = weapon.is_some_and(|w| w.zoomed);
+        let aiming = self.zoom.aiming;
         let state = self.player.state();
         let v = state.velocity;
         PlayerAim {
@@ -7140,6 +7237,7 @@ impl LevelScreen {
         (self.dispersion.camera_speed).update(eye, self.player.frame_time());
         let fire = self.fire_frame();
         let theta = (self.character.as_mut()).and_then(|c| c.inventory.dispersion_in_hands(fire));
+        self.dispersion.theta = theta.unwrap_or(0.0);
         self.dispersion.crosshair = match theta {
             None => 0.0,
             Some(theta) if self.dispersion.dynamic_crosshair => theta,
@@ -7171,6 +7269,12 @@ impl LevelScreen {
             return;
         };
         for &action in actions {
+            // weapon-zoom.md 2: `wpn_zoom` reaching the inventory records
+            // the zoom seed. TODO(#1875): the level's asynchronous
+            // server time; the global clock stands in.
+            if matches!(action, WeaponAction::ZoomPress | WeaponAction::ZoomRelease) {
+                self.zoom.seed = now;
+            }
             let draw = &mut || random.next_k();
             (c.inventory).weapon_action(action, now, sprint, fire, draw, &mut || crt.next_k());
             // throwing-hands.md 5.1, active-slot.md 7.
@@ -7265,9 +7369,17 @@ impl LevelScreen {
                     .insert(section.clone(), Arc::new(motions));
             }
             w.motions = self.weapon_motions.get(section).cloned();
-            // The binoculars' `wpn_fire` is their zoom (weapon-states.md 7;
-            // TODO(#1754)): they never fire.
-            if w.kind == weapons::WeaponKind::Binoculars {
+            // weapon-zoom.md 1, 3.1, 6, 7: every weapon's zoom keys.
+            if !self.zoom.configs.contains_key(section) {
+                let config = ZoomConfig::read(&data.system, &item.config, w.kind)?;
+                self.zoom.configs.insert(section.clone(), Arc::new(config));
+            }
+            if let Some(z) = self.zoom.configs.get(section) {
+                w.set_zoom(Arc::clone(z), weapons::addons_of(&item.state));
+            }
+            // The binoculars' `wpn_fire` is their zoom (weapon-states.md 7,
+            // weapon-zoom.md 2): they never fire.
+            if w.kind == WeaponKind::Binoculars {
                 continue;
             }
             if !self.weapon_fire.contains_key(section) {
@@ -7353,6 +7465,9 @@ impl LevelScreen {
             fire: inv.weapon_in_hands().is_some_and(|w| w.fire.is_some())
                 || inv.throwable_in_hands().is_some(),
             fire_mode: inv.weapon_in_hands().is_some_and(|w| w.has_fire_modes()),
+            aim: inv.weapon_in_hands().is_some_and(|w| w.zoom_enabled()),
+            zoom_steps: (inv.weapon_in_hands())
+                .is_some_and(|w| w.zoomed && w.kind == WeaponKind::Binoculars),
             reload: (inv.weapon_in_hands().and_then(|w| w.fire.as_ref()))
                 .is_some_and(|f| f.magazine_size > 0),
             ammo_type: (inv.weapon_in_hands().and_then(|w| w.fire.as_ref()))
@@ -8202,6 +8317,7 @@ impl LevelScreen {
             boxes_made: Vec::new(),
             weapon_motions: HashMap::new(),
             weapon_fire: HashMap::new(),
+            zoom: LevelZoom::default(),
             dispersion: LevelDispersion::default(),
             bullets: LevelBullets::default(),
             frame_time: 0.0,
@@ -8578,6 +8694,104 @@ mod tests {
         assert_eq!(inv.weapon_in_hands().unwrap().state, hand::IDLE);
     }
 
+    /// weapon-zoom.md: the gamepad's left trigger held zooms the weapon in
+    /// the hands: the aiming flag is set, the field of view moves toward
+    /// the zoom factor × 0.75, the zoom progress reaches 1 in 0.25 s and
+    /// the wheel steps the zoom instead of the slots; released, all goes
+    /// back. The touch Aim button shows for it.
+    #[test]
+    fn the_player_aims_the_weapon_in_its_hands() {
+        use crate::controls::Bindings;
+        use crate::core::input::{Event, GamepadAxis};
+        use crate::core::movement::Settings;
+        use crate::core::weapons::zoom::InertiaKeys;
+        use crate::core::weapons::{Cycle, WeaponMotions};
+        let level = LevelScreen::empty(Controls::new(Bindings::default(), Settings::default()), 0);
+        let mut character = crate::inventory_screen::tests::character(&[("wpn_ak74", 2, 0)]);
+        let cycle = |name: &str, stop_at_end, keys| Cycle {
+            name: name.to_owned(),
+            stop_at_end,
+            speed: 655,
+            keys,
+        };
+        let lists = [
+            (("anim_idle", false), vec![cycle("idle", false, 30)]),
+            (("anim_idle_aim", false), vec![cycle("idle_aim", false, 30)]),
+            (("anim_draw", false), vec![cycle("draw", true, 3)]),
+        ];
+        let keys = InertiaKeys {
+            epsilon: 0.03,
+            disp_min: 0.0,
+            speed_min: 0.0,
+            disp_k: 0.0,
+            speed_k: 0.0,
+            delta_time: 2000,
+        };
+        let zoom = ZoomConfig {
+            enabled: true,
+            ironsight: zoom::SIGHT_FACTOR,
+            own_scope: Some(50.0),
+            scope_status: 0,
+            attached_scope: None,
+            launcher_status: 0,
+            aim: None,
+            aim_launcher: None,
+            rotate_time: zoom::ROTATE_TIME,
+            inertia: Some((keys, keys)),
+        };
+        let w = character.inventory.items[0].weapon.as_mut().unwrap();
+        w.motions = Some(Arc::new(WeaponMotions::new(lists.into_iter().collect())));
+        w.set_zoom(Arc::new(zoom), 0);
+        let mut level = level.with_character(character);
+        level.set_frame_time(1.0 / 60.0);
+        let mut input = Input::new();
+        let mut t = 0;
+        let mut frames = |level: &mut LevelScreen, input: &mut Input, n: usize| {
+            for _ in 0..n {
+                t += 16;
+                level.set_global_clock(t);
+                level.update(t, input);
+                input.end_frame();
+            }
+        };
+        let weapon = |level: &LevelScreen| {
+            let inv = &level.character().unwrap().inventory;
+            inv.weapon_in_hands().cloned()
+        };
+        frames(&mut level, &mut input, 12);
+        assert!(level.slot_buttons().aim && !level.slot_buttons().zoom_steps);
+        assert_eq!(level.player().fov(), 67.5);
+        input.handle(Event::GamepadAxis {
+            axis: GamepadAxis::LeftTrigger,
+            value: 1.0,
+        });
+        frames(&mut level, &mut input, 1);
+        let w = weapon(&level).unwrap();
+        assert!(w.zoomed && level.aiming() && level.player().aiming);
+        assert_eq!(w.played.unwrap().motion, "idle_aim");
+        assert!(level.zoom.inertia.is_some());
+        // view-projection.md 1: smoothed by 10 × 1/60 a frame.
+        let fov = level.player().fov();
+        assert!((fov - (67.5 - (67.5 - 37.5) / 6.0)).abs() < 1e-4, "{fov}");
+        frames(&mut level, &mut input, 50);
+        assert!((level.player().fov() - 37.5).abs() < 0.01);
+        assert_eq!(weapon(&level).unwrap().zoom_progress, 1.0);
+        // active-slot.md 5.2: the wheel is the zoom step's, taken.
+        input.handle(Event::Wheel { steps: -1 });
+        frames(&mut level, &mut input, 1);
+        assert_eq!(level.character().unwrap().inventory.active_slot, Some(2));
+        input.handle(Event::GamepadAxis {
+            axis: GamepadAxis::LeftTrigger,
+            value: 0.0,
+        });
+        frames(&mut level, &mut input, 1);
+        assert!(!weapon(&level).unwrap().zoomed && level.zoom.inertia.is_none());
+        frames(&mut level, &mut input, 60);
+        assert!(!level.aiming());
+        assert!((level.player().fov() - 67.5).abs() < 0.01);
+        assert_eq!(weapon(&level).unwrap().zoom_progress, 0.0);
+    }
+
     /// bullet-tracers.md 3: the frames draw the tracers of the copy taken
     /// at the hand-over, so a tracer bullet fired in frame F shows from
     /// frame F + 1, after its first step; one without the flag never does.
@@ -8916,7 +9130,7 @@ mod tests {
               ammo_class = ammo\nhit_power = 0.35\nhit_impulse = 50\nfire_distance = 1000\n\
               bullet_speed = 400\nuse_aim_bullet = false\nfire_dispersion_base = 0.5\n\
               fire_dispersion_condition_factor = 5\nmin_radius = 30\nmax_radius = 100\n\
-              PDM_disp_base = 1.25\n\
+              PDM_disp_base = 1.25\nzoom_enabled = false\n\
               [actor]\ndisp_base = 0.8\ndisp_aim = 0.04\ndisp_vel_factor = 2\n\
               disp_accel_factor = 2\ndisp_crouch_factor = -0.2\ndisp_crouch_no_acc_factor = -0.4\n\
               [ammo]\nk_dist = 1\nk_disp = 1.5\nk_hit = 1\nk_impulse = 1\nk_pierce = 1\nbuck_shot = 1\n\
@@ -8975,6 +9189,9 @@ mod tests {
         assert_eq!((disp(0).factors.base, w.k_disp), (1.25, 1.0));
         let p = level.dispersion.player.unwrap();
         assert_eq!((p.vel_factor, p.crouch_factor), (2.0, -0.2));
+        // weapon-zoom.md 1: the zoom keys, once per section.
+        let zoom = |i: usize| weapon(i).zoom.clone().unwrap();
+        assert!(Arc::ptr_eq(&zoom(0), &zoom(1)) && !zoom(0).enabled);
     }
 
     /// docs/behavior/active-slot.md: the slot keys, cycling (by the

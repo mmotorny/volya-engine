@@ -16,10 +16,13 @@
 //! [`crate::character`]). Climbing ladders follows
 //! docs/behavior/climbing.md (S12; [`crate::climbing`]): its states run at
 //! each physics step, and the climbing flag, set after the physics, changes
-//! the movement as sections 4, 5 and 6 say. Out of scope, as the spec
-//! allows a first version (section 10): leaning, aiming, impulses from
-//! other objects, and the body turning on its own (the heading follows the
-//! camera, see [`HEADING_SLACK`]).
+//! the movement as sections 4, 5 and 6 say. Aiming is the player's aiming
+//! flag (docs/behavior/weapon-zoom.md 5, believed `PM`'s aiming), which
+//! the level sets ([`Player::aiming`]); its field of view is the camera
+//! manager's ([`Player::set_fov`]). Out of scope, as the spec allows a
+//! first version (section 10): leaning, impulses from other objects, and
+//! the body turning on its own (the heading follows the camera, see
+//! [`HEADING_SLACK`]).
 
 use std::f32::consts::{FRAC_PI_4, PI};
 use std::io;
@@ -399,6 +402,10 @@ pub struct Player {
     /// `c` of 8.1 and 8.2, the control-inertia factor of the active item
     /// (weapon-states.md 8), set before each frame; 1 at first.
     pub control_inertia: f32,
+    /// The player's aiming flag (weapon-zoom.md 5) as the player's latest
+    /// update left it: aiming makes the run rule walk (4.1) and prevents
+    /// sprint (4.3) and the jump (4.4).
+    pub aiming: bool,
     /// A jump started in the latest frame (4.4).
     jump_started: bool,
     body: PlayerBody,
@@ -576,6 +583,7 @@ impl Player {
             settings,
             limits: Limits::default(),
             control_inertia: 1.0,
+            aiming: false,
             jump_started: false,
             body: PlayerBody::new(config.body, position),
             angles,
@@ -738,17 +746,30 @@ impl Player {
         self.damage = None;
     }
 
-    /// Whether flags `f` run (4.1) without the ability part; leaning and
-    /// aiming are out of scope, so only `g_always_run` and `accel` decide.
-    fn runs(&self, accel: bool) -> bool {
-        self.settings.always_run != accel
+    /// Whether a set of flags with `accel` runs (4.1) without the ability
+    /// part: not while aiming unless the set is `exempt` (has crouch,
+    /// jump, a landing flag or climbing).
+    // TODO(#1839): the lean flags, taken as clear.
+    fn runs(&self, accel: bool, exempt: bool) -> bool {
+        (self.settings.always_run != accel) && !(self.aiming && !exempt)
+    }
+
+    /// Whether the state's flags are exempt from aiming's walk (4.1).
+    fn state_exempt(&self) -> bool {
+        let s = &self.state;
+        s.crouch || s.jump || s.landing || s.climbing
+    }
+
+    /// Whether the state runs (4.1 without the ability part).
+    fn state_set_runs(&self) -> bool {
+        self.runs(self.state.accel, self.state_exempt())
     }
 
     /// Whether the state runs (4.1 without the ability part, on the state
     /// switched to walking when unable to run), as the condition's power use
     /// reads it (player-state.md 4.2).
     pub fn state_runs(&self) -> bool {
-        self.runs(self.state.accel)
+        self.state_set_runs()
     }
 
     /// Whether the latest frame started a jump (4.4).
@@ -921,6 +942,23 @@ impl Player {
         self.fov
     }
 
+    /// The player's camera manager updated toward field of view `target`
+    /// over frame time `dt` (view-projection.md 1 step 2, 3.1): the
+    /// smoothed value is the view's from now on.
+    pub fn set_fov(&mut self, target: f32, dt: f32) {
+        self.fov = camera::smooth(self.fov, target, dt);
+        self.view.fov_y_degrees = self.fov;
+    }
+
+    /// The view's direction as the camera manager's effects left it
+    /// (view-projection.md 1 step 3), renormalised.
+    pub fn set_view_direction(&mut self, d: Vec3) {
+        let l = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt();
+        if l > 0.0 {
+            self.view.direction = d.map(|c| c / l);
+        }
+    }
+
     /// Sections 3–5: the state from the request, and the desired
     /// acceleration; whether a jump starts.
     fn movement_update(
@@ -1018,7 +1056,9 @@ impl Player {
             // 4.2: entering a crouch, and changing its height while crouched
             // (also on the frame the crouch request ends, before standing up).
             // Unable to run, both sets walk (3.1, 4.1).
-            let request_runs = self.runs(request.accel) && self.able_to_run();
+            // The request's set: its crouch and jump flags (3).
+            let request_exempt = crouch || self.jump_request;
+            let request_runs = self.runs(request.accel, request_exempt) && self.able_to_run();
             let mut keep_accel = false;
             if self.state.climbing {
                 // While climbing a crouch request is ignored (4.2).
@@ -1028,7 +1068,7 @@ impl Player {
                     self.state.crouch = true;
                 }
             } else if self.state.crouch {
-                let state_runs = self.runs(self.state.accel);
+                let state_runs = self.state_set_runs();
                 if !state_runs && request_runs {
                     keep_accel = !self.body.request_box(world, 1, now);
                 } else if state_runs && !request_runs {
@@ -1041,7 +1081,7 @@ impl Player {
             self.walk_if_unable_to_run();
             // 4.3: sprint; the request's run test here is 4.1's without the
             // ability (the ability is part of "can sprint" below).
-            let request_runs_raw = self.runs(request.accel);
+            let request_runs_raw = self.runs(request.accel, request_exempt);
             let s = &mut self.state;
             let cancel =
                 !(s.forward || s.left || s.right) || s.crouch || s.climbing || !request_runs_raw;
@@ -1051,6 +1091,7 @@ impl Player {
             } else {
                 // The ability to run and the condition (player-state.md 4.3).
                 s.sprint = self.sprint_request
+                    && !self.aiming
                     && !s.left
                     && !s.right
                     && !self.limits.limping
@@ -1061,6 +1102,7 @@ impl Player {
             self.cooldown -= dt_m;
             if self.jump_request
                 && !blocked
+                && !self.aiming
                 && !s.jump
                 && self.cooldown <= 0.0
                 && self.jump_released
@@ -1127,7 +1169,7 @@ impl Player {
             return [0.0; 3];
         }
         let c = &self.config;
-        let running = self.runs(s.accel);
+        let running = self.state_set_runs();
         let m = match (running, s.back) {
             (true, true) => c.run_back_coef,
             (true, false) => c.run_coef,
@@ -1474,7 +1516,7 @@ impl Player {
         if w.abs() >= BOB_MIN_FADE {
             let k = if self.state.crouch { BOB_CROUCH } else { 1.0 };
             let bob = &self.config.bobbing;
-            let (amplitude, rate) = if self.runs(self.state.accel) {
+            let (amplitude, rate) = if self.state_set_runs() {
                 (bob.run_amplitude, bob.run_speed)
             } else if self.limits.limping {
                 // player-state.md 4.3: believed to be the limping state.

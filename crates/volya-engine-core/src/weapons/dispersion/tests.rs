@@ -105,6 +105,7 @@ impl Run {
             silencer: self.silencer,
             weapon: 7,
             boxes: &mut [],
+            addons: 0,
         };
         let out = f(&mut h);
         self.rounds = h.rounds;
@@ -420,7 +421,9 @@ fn the_trace_turns_its_bullets() {
     run.draw = 12054;
     run.rand = 1;
     run.ammo_type = 1;
-    run.with(|h| w.action(WeaponAction::FirePress, h));
+    run.with(|h| {
+        w.action(WeaponAction::FirePress, h);
+    });
     run.with(|h| w.update(h));
     let bullets: Vec<_> = (w.take_fire_effects().into_iter())
         .filter_map(|e| match e {

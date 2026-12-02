@@ -9,7 +9,7 @@
 //! binoculars' and the RPG-7's additions (7). `sprint_allowed` and
 //! `control_inertion_factor` (8) are the items' configuration's
 //! ([`crate::character::inventory::ItemConfig`]). Firing is [`firing`]'s
-//! (WP-2), reloading [`reloading`]'s (WP-3).
+//! (WP-2), reloading [`reloading`]'s (WP-3), zooming [`zoom`]'s (WP-11).
 //!
 //! The holder here is always the player, the level's current view object,
 //! so a weapon's first-person model is always active (3.2 step 2): what it
@@ -38,12 +38,14 @@ pub mod impacts;
 pub mod reloading;
 pub mod throwing;
 pub mod tracers;
+pub mod zoom;
 
 pub use dispersion::{DispersionConfig, PdmFactors, PlayerAim, PlayerDispersion};
 pub use firing::{Bullet, FireConfig, FireEffect, FireFrame, FiringKind, Round, Trigger};
 pub use flight::{BulletFlight, FlightSettings, FlightWorld, FlyingBullet};
 pub use reloading::{AmmoBox, ShownAmmo, Step};
 pub use tracers::{Tracer, TracerBullet, TracerCamera, Tracers};
+pub use zoom::{ZoomConfig, ZoomEvent, ZoomInertia};
 
 fn invalid(message: impl Into<String>) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, message.into())
@@ -347,6 +349,10 @@ pub enum WeaponAction {
     Reload,
     FiremodePrev,
     FiremodeNext,
+    /// `wpn_zoom_inc` (34), pressed or released (weapon-zoom.md 2).
+    ZoomInc,
+    /// `wpn_zoom_dec` (35), pressed or released.
+    ZoomDec,
 }
 
 /// What a weapon's update and entries read of its holder, the player, and
@@ -379,6 +385,9 @@ pub struct Holder<'a> {
     /// The holder's ammunition boxes, its belt's then its backpack's, each
     /// in list order (weapon-reloading.md 2).
     pub boxes: &'a mut [AmmoBox],
+    /// The weapon's installed addons (PS-15), which its zoom factors read
+    /// (weapon-zoom.md 3.1).
+    pub addons: u8,
 }
 
 /// A request's event 19 (section 2): the state asked for, with the
@@ -407,9 +416,25 @@ pub struct Weapon {
     report: Option<EndReport>,
     /// A pistol's slide-open flag (5.2).
     pub slide_open: bool,
-    /// Zoomed (WP-11). TODO(#1754): zooming in and out, and the idle played
-    /// again then (4.1).
+    /// Zoomed (weapon-zoom.md 1).
     pub zoomed: bool,
+    /// The current zoom factor (weapon-zoom.md 1): 67.5 when made.
+    pub zoom_factor: f32,
+    /// The first-person model's inertia switch (weapon-zoom.md 4, HUD 26):
+    /// off while zoomed.
+    pub model_inertia: bool,
+    /// The binoculars' remembered factor (weapon-zoom.md 4).
+    pub remembered_factor: f32,
+    /// Its zoom keys, once loaded (weapon-zoom.md 1, 3, 6, 7).
+    pub zoom: Option<Arc<ZoomConfig>>,
+    /// The zoom byte of a loaded saved game, applied as the zoom keys are
+    /// loaded (weapon-zoom.md 4).
+    pub saved_zoom: Option<u8>,
+    /// Idle is to be played again at the next client update (a zoom in or
+    /// out without the holder at hand, weapon-zoom.md 4).
+    idle_owed: bool,
+    /// What zooming handed on to the player's camera manager.
+    zoom_events: Vec<ZoomEvent>,
     /// The first-person model's hidden mark (sections 2, 4.5).
     pub model_hidden: bool,
     /// What the first-person model last started.
@@ -427,8 +452,8 @@ pub struct Weapon {
     pub dispersion: Option<Arc<DispersionConfig>>,
     /// The remembered `k_disp` (weapon-dispersion.md 1.3).
     pub k_disp: f32,
-    /// The zoom progress *r*, 0 … 1 (weapon-dispersion.md 1.6).
-    // TODO(#1754): its advance in the aim step (weapon-zoom.md 5).
+    /// The zoom progress *r*, 0 … 1 (weapon-dispersion.md 1.6), advanced by
+    /// the aim step (weapon-zoom.md 5).
     pub zoom_progress: f32,
     /// What firing and reloading handed on and was not yet taken.
     effects: Vec<FireEffect>,
@@ -463,6 +488,15 @@ impl Weapon {
             report: None,
             slide_open: false,
             zoomed: false,
+            zoom_factor: zoom::UNZOOMED,
+            // Our choice: the spec gives the switch no value at creation;
+            // zooming out, the state of a weapon not zoomed, switches it on.
+            model_inertia: true,
+            remembered_factor: zoom::UNZOOMED,
+            zoom: None,
+            saved_zoom: None,
+            idle_owed: false,
+            zoom_events: Vec::new(),
             model_hidden: false,
             played: None,
             rocket_shown: (false, false),
@@ -516,12 +550,13 @@ impl Weapon {
         self.model_hidden = false;
     }
 
-    /// **Put away** (section 2, single play): *hiding* requested, the hand
-    /// and next state set to hidden at once, the first-person model marked
-    /// hidden.
-    // TODO(#1754): the weapon zooms out (WP-11).
+    /// **Put away** (section 2, single play): *hiding* requested, the
+    /// weapon zooms out (weapon-zoom.md 4: idle played again, when idle, at
+    /// the next client update), the hand and next state set to hidden at
+    /// once, the first-person model marked hidden.
     pub fn put_away(&mut self) {
         self.request(HIDING);
+        self.zoom_out(None);
         self.state = HIDDEN;
         self.next = HIDDEN;
         self.model_hidden = true;
@@ -560,6 +595,9 @@ impl Weapon {
     /// (weapon-firing.md 3.2).
     pub fn update(&mut self, holder: &mut Holder<'_>) {
         self.sync_magazine(holder);
+        if std::mem::take(&mut self.idle_owed) {
+            self.idle(holder);
+        }
         for r in std::mem::take(&mut self.events) {
             self.step = r.step;
             self.pending_type = r.pending;
@@ -849,6 +887,15 @@ fn magazine(item: &InventoryItem) -> (u16, u8, bool) {
     }
 }
 
+/// The installed addons of an item in state `state` (PS-15), none for an
+/// item without them.
+pub fn addons_of(state: &ItemState) -> u8 {
+    match state {
+        ItemState::Weapon(w) => w.installed_addons,
+        _ => 0,
+    }
+}
+
 /// What the holder, the player, gives a weapon's call.
 struct Call<'a> {
     now: u32,
@@ -868,6 +915,7 @@ fn with_holder(
     f: impl FnOnce(&mut Weapon, &mut Holder<'_>),
 ) {
     let (rounds, ammo_type, silencer) = magazine(item);
+    let addons = addons_of(&item.state);
     let Some(w) = &mut item.weapon else {
         return;
     };
@@ -885,6 +933,7 @@ fn with_holder(
         silencer,
         weapon: item.id,
         boxes,
+        addons,
     };
     f(w, &mut holder);
     let (rounds, ammo_type) = (holder.rounds, holder.ammo_type);
@@ -962,7 +1011,8 @@ impl Inventory {
     }
 
     /// A weapon action of the player, offered to the item in the hands
-    /// (`AS` 4.1; weapon-firing.md 2.2, 5.2; weapon-reloading.md 3.1, 5).
+    /// (`AS` 4.1; weapon-firing.md 2.2, 5.2; weapon-reloading.md 3.1, 5;
+    /// weapon-zoom.md 2): whether a weapon took it.
     pub fn weapon_action(
         &mut self,
         action: WeaponAction,
@@ -971,8 +1021,37 @@ impl Inventory {
         frame: FireFrame,
         draw: &mut dyn FnMut() -> u32,
         rand: &mut dyn FnMut() -> u32,
-    ) {
-        self.with_weapon_in_hands(now, sprint, frame, draw, rand, |w, h| w.action(action, h));
+    ) -> bool {
+        let mut taken = false;
+        self.with_weapon_in_hands(now, sprint, frame, draw, rand, |w, h| {
+            taken = w.action(action, h);
+        });
+        taken
+    }
+
+    /// The aim step (weapon-zoom.md 5) of the weapon in the hands, the one
+    /// whose first-person model the player's view draws (believed, 5),
+    /// with the player's aiming flag `aiming` and display frame time
+    /// `dt_f`.
+    pub fn aim_step(&mut self, aiming: bool, dt_f: f32) {
+        let Some(id) = self.in_hands() else {
+            return;
+        };
+        if let Some(w) = (self.items.iter_mut())
+            .find(|i| i.id == id)
+            .and_then(|i| i.weapon.as_mut())
+        {
+            w.aim_step(aiming, dt_f);
+        }
+    }
+
+    /// What the player's weapons' zooming handed on since last taken,
+    /// weapon by weapon in inventory order (weapon-zoom.md 4).
+    pub fn take_zoom_events(&mut self) -> Vec<ZoomEvent> {
+        (self.items.iter_mut())
+            .filter_map(|i| i.weapon.as_mut())
+            .flat_map(Weapon::take_zoom_events)
+            .collect()
     }
 
     /// The dispersion θ of the weapon in the hands with the player's frame

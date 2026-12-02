@@ -330,6 +330,27 @@ impl ViewportLayout {
                 44.0,
                 44.0,
             ],
+            // Where Throw is for a throwable (never shown together).
+            ButtonId::Aim => [
+                w - safe.right - EDGE - 184.0 - 64.0,
+                h - safe.bottom - EDGE - 100.0 - 64.0,
+                64.0,
+                64.0,
+            ],
+            // Where Fire mode and Reload are (the binoculars have
+            // neither).
+            ButtonId::ZoomIn => [
+                w - safe.right - EDGE - 18.0 - 44.0,
+                h - safe.bottom - EDGE - 176.0 - 44.0,
+                44.0,
+                44.0,
+            ],
+            ButtonId::ZoomOut => [
+                w - safe.right - EDGE - 74.0 - 44.0,
+                h - safe.bottom - EDGE - 176.0 - 44.0,
+                44.0,
+                44.0,
+            ],
             // A second row under the top row, slot 6 under Inventory.
             ButtonId::Slot1
             | ButtonId::Slot2
@@ -430,10 +451,16 @@ pub enum ButtonId {
     Throw,
     /// `wpn_next` (active-slot.md 7).
     GrenadeType,
+    /// `wpn_zoom`, held while touched (weapon-zoom.md 2).
+    Aim,
+    /// `wpn_zoom_inc` (weapon-zoom.md 3.2).
+    ZoomIn,
+    /// `wpn_zoom_dec`.
+    ZoomOut,
 }
 
 impl ButtonId {
-    pub const ALL: [ButtonId; 23] = [
+    pub const ALL: [ButtonId; 26] = [
         ButtonId::Menu,
         ButtonId::Console,
         ButtonId::Inventory,
@@ -457,6 +484,9 @@ impl ButtonId {
         ButtonId::AmmoType,
         ButtonId::Throw,
         ButtonId::GrenadeType,
+        ButtonId::Aim,
+        ButtonId::ZoomIn,
+        ButtonId::ZoomOut,
     ];
 
     /// The slot key `wpn_<n>` of a slot button, `n` 1 … 6.
@@ -497,6 +527,9 @@ impl ButtonId {
             ButtonId::AmmoType => "ammo_type",
             ButtonId::Throw => "throw",
             ButtonId::GrenadeType => "grenade_type",
+            ButtonId::Aim => "aim",
+            ButtonId::ZoomIn => "zoom_in",
+            ButtonId::ZoomOut => "zoom_out",
         }
     }
 
@@ -519,8 +552,10 @@ impl ButtonId {
             | ButtonId::FireMode
             | ButtonId::Reload
             | ButtonId::AmmoType
-            | ButtonId::GrenadeType => 44.0,
-            ButtonId::Use | ButtonId::Crouch | ButtonId::Throw => 64.0,
+            | ButtonId::GrenadeType
+            | ButtonId::ZoomIn
+            | ButtonId::ZoomOut => 44.0,
+            ButtonId::Use | ButtonId::Crouch | ButtonId::Throw | ButtonId::Aim => 64.0,
             ButtonId::Jump | ButtonId::Fire => 80.0,
         }
     }
@@ -637,6 +672,10 @@ pub struct EngineControlState {
     pub ammo_type: bool,
     /// The Throw button: a grenade or the bolt is in the hands.
     pub throw: bool,
+    /// The Aim button: the weapon in the hands zooms.
+    pub aim: bool,
+    /// The Zoom in and Zoom out buttons: the binoculars are zoomed.
+    pub zoom_steps: bool,
     /// The Grenade type button: a grenade is in the hands and the backpack
     /// holds one of another section.
     pub grenade_type: bool,
@@ -678,6 +717,8 @@ impl EngineControlState {
             ammo_type: lc.is_some_and(|c| c.slot_buttons.ammo_type),
             throw: lc.is_some_and(|c| c.slot_buttons.throw),
             grenade_type: lc.is_some_and(|c| c.slot_buttons.grenade_type),
+            aim: lc.is_some_and(|c| c.slot_buttons.aim),
+            zoom_steps: lc.is_some_and(|c| c.slot_buttons.zoom_steps),
             cursor_shown: app.cursor_shown(),
             console_open: app.console_open(),
             console_opens_over_menu: app.console_opens_over_menu(),
@@ -783,6 +824,9 @@ pub enum ButtonGlyph {
     AmmoType,
     Throw,
     GrenadeType,
+    Aim,
+    ZoomIn,
+    ZoomOut,
 }
 
 impl ButtonGlyph {
@@ -806,8 +850,10 @@ impl ButtonGlyph {
             | ButtonGlyph::FireMode
             | ButtonGlyph::Reload
             | ButtonGlyph::AmmoType
-            | ButtonGlyph::GrenadeType => [44.0 * 0.56, 44.0 * 0.56],
-            ButtonGlyph::Throw => [64.0 * 0.56, 64.0 * 0.56],
+            | ButtonGlyph::GrenadeType
+            | ButtonGlyph::ZoomIn
+            | ButtonGlyph::ZoomOut => [44.0 * 0.56, 44.0 * 0.56],
+            ButtonGlyph::Throw | ButtonGlyph::Aim => [64.0 * 0.56, 64.0 * 0.56],
             ButtonGlyph::Fire => [80.0 * 0.56, 80.0 * 0.56],
         }
     }
@@ -826,12 +872,15 @@ impl ButtonGlyph {
             | ButtonGlyph::FireMode
             | ButtonGlyph::Reload
             | ButtonGlyph::AmmoType
-            | ButtonGlyph::GrenadeType => GlyphColor::Grey,
+            | ButtonGlyph::GrenadeType
+            | ButtonGlyph::ZoomIn
+            | ButtonGlyph::ZoomOut => GlyphColor::Grey,
             ButtonGlyph::Use
             | ButtonGlyph::Jump
             | ButtonGlyph::CrouchNormal
             | ButtonGlyph::Fire
-            | ButtonGlyph::Throw => GlyphColor::Teal,
+            | ButtonGlyph::Throw
+            | ButtonGlyph::Aim => GlyphColor::Teal,
             ButtonGlyph::TorchOn
             | ButtonGlyph::NightOn
             | ButtonGlyph::CrouchOn
@@ -1403,6 +1452,8 @@ impl TouchControls {
                 ButtonId::AmmoType => !self.state.ammo_type,
                 ButtonId::Throw => !self.state.throw,
                 ButtonId::GrenadeType => !self.state.grenade_type,
+                ButtonId::Aim => !self.state.aim,
+                ButtonId::ZoomIn | ButtonId::ZoomOut => !self.state.zoom_steps,
                 _ => id
                     .slot_key()
                     .is_some_and(|k| self.state.slots[usize::from(k - 1)].is_none()),
@@ -1753,6 +1804,10 @@ impl TouchControls {
             ButtonId::AmmoType => self.view == View::Level && self.state.ammo_type,
             ButtonId::Throw => self.view == View::Level && self.state.throw,
             ButtonId::GrenadeType => self.view == View::Level && self.state.grenade_type,
+            ButtonId::Aim => self.view == View::Level && self.state.aim,
+            ButtonId::ZoomIn | ButtonId::ZoomOut => {
+                self.view == View::Level && self.state.zoom_steps
+            }
             ButtonId::Slot1
             | ButtonId::Slot2
             | ButtonId::Slot3
@@ -1995,7 +2050,11 @@ impl TouchControls {
             PointerTarget::Button(button) => {
                 if matches!(
                     button,
-                    ButtonId::Jump | ButtonId::Crouch | ButtonId::Fire | ButtonId::Throw
+                    ButtonId::Jump
+                        | ButtonId::Crouch
+                        | ButtonId::Fire
+                        | ButtonId::Throw
+                        | ButtonId::Aim
                 ) {
                     if self.looking.contains_key(&id) {
                         if let Some(ev) = self.look_to(id, at, time_ms) {
@@ -2433,6 +2492,9 @@ impl TouchControls {
             ButtonId::AmmoType => TouchButton::AmmoType,
             ButtonId::Throw => TouchButton::Throw,
             ButtonId::GrenadeType => TouchButton::GrenadeType,
+            ButtonId::Aim => TouchButton::Aim,
+            ButtonId::ZoomIn => TouchButton::ZoomIn,
+            ButtonId::ZoomOut => TouchButton::ZoomOut,
             ButtonId::Slot1
             | ButtonId::Slot2
             | ButtonId::Slot3
@@ -2650,6 +2712,9 @@ impl TouchControls {
                 ButtonId::AmmoType => ButtonGlyph::AmmoType,
                 ButtonId::Throw => ButtonGlyph::Throw,
                 ButtonId::GrenadeType => ButtonGlyph::GrenadeType,
+                ButtonId::Aim => ButtonGlyph::Aim,
+                ButtonId::ZoomIn => ButtonGlyph::ZoomIn,
+                ButtonId::ZoomOut => ButtonGlyph::ZoomOut,
                 ButtonId::Slot1
                 | ButtonId::Slot2
                 | ButtonId::Slot3
@@ -3170,6 +3235,78 @@ mod tests {
         );
         let snap = tc.snapshot(70.0);
         assert!(snap.button("throw").is_none() && snap.button("grenade_type").is_none());
+    }
+
+    /// Aim shows for a weapon that zooms and holds `wpn_zoom` while
+    /// touched; Zoom in and Zoom out show while the binoculars are zoomed
+    /// (weapon-zoom.md 2, 3.2; our design), clear of the other buttons.
+    #[test]
+    fn the_aim_buttons_follow_the_weapon_in_the_hands() {
+        let mut tc = TouchControls::new(true);
+        let state = EngineControlState {
+            capture: true,
+            level: true,
+            usable: true,
+            aim: true,
+            zoom_steps: true,
+            ..EngineControlState::default()
+        };
+        tc.sync_state(state, 0.0);
+        let snap = tc.snapshot(0.0);
+        let names = [
+            "aim", "zoom_in", "zoom_out", "fire", "use", "jump", "crouch",
+        ];
+        let rects: Vec<_> = (names.iter())
+            .map(|n| (n, snap.button(n).map(|b| b.rect)))
+            .collect();
+        for (a, ra) in &rects {
+            for (b, rb) in &rects {
+                let (Some(ra), Some(rb)) = (ra, rb) else {
+                    continue;
+                };
+                if a == b {
+                    continue;
+                }
+                let apart = ra[0] + ra[2] <= rb[0]
+                    || rb[0] + rb[2] <= ra[0]
+                    || ra[1] + ra[3] <= rb[1]
+                    || rb[1] + rb[3] <= ra[1];
+                assert!(apart, "{a} {b}");
+            }
+        }
+        let press = |button, pressed| Event::TouchButton { button, pressed };
+        let at = rect_centre(snap.button("aim").unwrap().rect);
+        assert_eq!(
+            tc.on_pointer(1, PointerKind::Touch, PointerPhase::Down, at, 10.0)
+                .events,
+            vec![press(TouchButton::Aim, true)]
+        );
+        assert_eq!(
+            tc.on_pointer(1, PointerKind::Touch, PointerPhase::Up, at, 50.0)
+                .events
+                .first(),
+            Some(&press(TouchButton::Aim, false))
+        );
+        let at = rect_centre(snap.button("zoom_in").unwrap().rect);
+        assert_eq!(
+            tc.on_pointer(2, PointerKind::Touch, PointerPhase::Down, at, 60.0)
+                .events,
+            vec![press(TouchButton::ZoomIn, true)]
+        );
+        tc.sync_state(
+            EngineControlState {
+                aim: false,
+                zoom_steps: false,
+                ..state
+            },
+            70.0,
+        );
+        let snap = tc.snapshot(70.0);
+        assert!(
+            ["aim", "zoom_in", "zoom_out"]
+                .iter()
+                .all(|n| snap.button(n).is_none())
+        );
     }
 
     #[test]

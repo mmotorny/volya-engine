@@ -115,6 +115,9 @@ pub(crate) struct AtlasRects {
     pub reload: [f32; 4],
     pub ammo_type: [f32; 4],
     pub throw: [f32; 4],
+    pub aim: [f32; 4],
+    pub zoom_in: [f32; 4],
+    pub zoom_out: [f32; 4],
     pub grenade_type: [f32; 4],
 }
 
@@ -141,6 +144,9 @@ impl AtlasRects {
             ButtonGlyph::Reload => self.reload,
             ButtonGlyph::AmmoType => self.ammo_type,
             ButtonGlyph::Throw => self.throw,
+            ButtonGlyph::Aim => self.aim,
+            ButtonGlyph::ZoomIn => self.zoom_in,
+            ButtonGlyph::ZoomOut => self.zoom_out,
             ButtonGlyph::GrenadeType => self.grenade_type,
         }
     }
@@ -614,6 +620,9 @@ fn pack_atlas(
     let reload = p.push(rasterize_vector_glyph(VectorGlyph::Reload), true);
     let ammo_type = p.push(rasterize_vector_glyph(VectorGlyph::AmmoType), true);
     let throw = p.push(rasterize_vector_glyph(VectorGlyph::Throw), true);
+    let aim = p.push(rasterize_vector_glyph(VectorGlyph::Aim), true);
+    let zoom_in = p.push(rasterize_vector_glyph(VectorGlyph::ZoomIn), true);
+    let zoom_out = p.push(rasterize_vector_glyph(VectorGlyph::ZoomOut), true);
     let grenade_type = p.push(rasterize_vector_glyph(VectorGlyph::GrenadeType), true);
 
     let atlas = p.finish();
@@ -644,6 +653,9 @@ fn pack_atlas(
             reload,
             ammo_type,
             throw,
+            aim,
+            zoom_in,
+            zoom_out,
             grenade_type,
         },
     )
@@ -748,6 +760,9 @@ enum VectorGlyph {
     AmmoType,
     Throw,
     GrenadeType,
+    Aim,
+    ZoomIn,
+    ZoomOut,
 }
 
 /// The slot buttons' labels: the numbers of the keys `wpn_1` … `wpn_6`.
@@ -864,6 +879,23 @@ fn rasterize_vector_glyph(glyph: VectorGlyph) -> Rgba {
                 let d = (p[0] - 16.0).hypot(p[1] - 22.0);
                 let arc = (d - 11.5).abs() <= 1.1 && p[0] < 13.0 && p[1] < 19.0;
                 ball || arc
+            }
+            // A scope's view: a ring with a cross inside it.
+            VectorGlyph::Aim => {
+                let d = (p[0] - 12.0).hypot(p[1] - 12.0);
+                let ring = (d - 8.5).abs() <= 1.1;
+                let cross = d <= 7.4
+                    && (in_rect(p, [11.2, 0.0, 1.6, 24.0]) || in_rect(p, [0.0, 11.2, 24.0, 1.6]));
+                ring || cross
+            }
+            // A magnifier with a plus, and with a minus.
+            VectorGlyph::ZoomIn | VectorGlyph::ZoomOut => {
+                let d = (p[0] - 10.0).hypot(p[1] - 10.0);
+                let lens = (d - 6.5).abs() <= 1.1;
+                let handle = in_polyline_round(p, &[[15.0, 15.0], [20.5, 20.5]], 2.6);
+                let minus = in_rect(p, [6.5, 9.0, 7.0, 2.0]);
+                let plus = matches!(glyph, VectorGlyph::ZoomIn) && in_rect(p, [9.0, 6.5, 2.0, 7.0]);
+                lens || handle || minus || plus
             }
             // Two chevrons: the next type.
             VectorGlyph::GrenadeType => [5.0, 12.0].iter().any(|&x| {
