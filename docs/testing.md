@@ -30,6 +30,12 @@ Behavior every backend must share is written once in Rust and run on each backen
 
 ### Game data
 
+Tests don't read the game data; they test each rule on synthetic inputs. Only the tests allowlisted here may read it, and adding one needs the user's explicit approval:
+
+- the installer's extraction (`tools/gog-extract`).
+
+Every other test that reads it today is being moved to synthetic inputs (#1539).
+
 Tests that need real game data (BYOA, never committed) read its location from an environment variable and skip, saying so, when it is unset (under Bazel, set it once in the main checkout's `user.bazelrc` as `common --repo_env=VOLYA_GOG_INSTALLER=<dir>`; `tools/bazel` keys the game data on the installer, so a replaced installer is picked up by itself; docs/architecture/build.md, Game data):
 
 | Variable | Points to |
