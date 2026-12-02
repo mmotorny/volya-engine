@@ -29,7 +29,7 @@ use std::io;
 use std::rc::Rc;
 
 use volya_engine_core::config::Config;
-use volya_engine_core::simulation::{NO_ID, Simulation};
+use volya_engine_core::simulation::{NO_ID, Simulation, server_objects};
 use volya_engine_core::switching::SwitchDistances;
 use volya_engine_formats::cp1251;
 use volya_engine_formats::object::{Kind, Object, ObjectRecord};
@@ -38,7 +38,7 @@ use crate::classes::{EngineClass, Objects, Operand};
 use crate::entry_points::lua_text;
 use crate::files::FileSystem;
 use crate::game_object::GameObjects;
-use crate::loader::Scripts;
+use crate::loader::{Scripts, Trees};
 use crate::services::{EngineServices, Fatal, report_fatal};
 use crate::story::Story;
 use crate::values::{Vector, to_f32};
@@ -79,15 +79,48 @@ use crate::simulation_objects::SimulationObjects;
 struct AlifePart;
 
 /// Where `create` gets a new object's record (7.1 step 1, 7.2 step 1):
-/// the engine's server objects of a section and of a spawn file record.
+/// the engine's server objects of a section and of a spawn file record
+/// ([`volya_engine_core::simulation::server_objects`]). A kind whose
+/// state at creation no spec gives is [`io::ErrorKind::Unsupported`] (a
+/// script error); any other error is fatal.
 pub trait ServerObjects {
-    /// The server object of configuration section `section` (spec C
-    /// section 6) as a record with its configuration's values; `None`
-    /// when no class makes one.
-    fn of_section(&mut self, section: &str) -> io::Result<Option<ObjectRecord>>;
-    /// The object of the spawn file's record `spawn_id` (`OS` 8.1);
-    /// `None` when the spawn file has no such record.
-    fn of_spawn_record(&mut self, spawn_id: u16) -> io::Result<Option<ObjectRecord>>;
+    /// The server object of configuration section `section` of `system`
+    /// (spec C section 6) as a record with its configuration's values;
+    /// `None` when no class makes one.
+    fn of_section(&mut self, system: &Config, section: &str) -> io::Result<Option<ObjectRecord>> {
+        server_objects::of_section(system, section)
+    }
+    /// The object of the spawn file's record `spawn_id` (`OS` 8.1), its
+    /// class from `system`; `None` when the spawn file has no such record.
+    fn of_spawn_record(
+        &mut self,
+        system: &Config,
+        spawn_id: u16,
+    ) -> io::Result<Option<ObjectRecord>>;
+}
+
+/// The engine's server objects of a game: sections' from the system
+/// configuration, spawn records' from the game's spawn file, the file at
+/// `spawn_path` of the trees' archive tree, opened for each `create`.
+pub struct GameServerObjects {
+    pub trees: Rc<dyn Trees>,
+    pub spawn_path: String,
+}
+
+impl ServerObjects for GameServerObjects {
+    fn of_spawn_record(
+        &mut self,
+        system: &Config,
+        spawn_id: u16,
+    ) -> io::Result<Option<ObjectRecord>> {
+        let mut made = Err(io::Error::other("the game's files are unavailable"));
+        self.trees.with_trees(&mut |tree, _| {
+            made = tree
+                .open(&self.spawn_path)
+                .and_then(|mut file| server_objects::of_spawn_record(&mut file, spawn_id, system));
+        })?;
+        made
+    }
 }
 
 /// What the members ask of the engine, in order
@@ -556,11 +589,11 @@ fn create(ctx: &Context, name: &str, o: &Objects, args: &[Value]) -> Results {
         }
     };
     // Step 1: the server object of the section.
-    // TODO(#1119): the engine's server objects of a section.
     let made = match state.server_objects.as_mut() {
-        Some(source) => source.of_section(&section).map_err(|e| e.to_string())?,
-        None => return Err(format!("{name}: the engine makes no server objects yet")),
+        Some(source) => source.of_section(&system, &section),
+        None => server_objects::of_section(&system, &section),
     };
+    let made = made.map_err(|e| made_error(ctx, name, e))?;
     let Some(mut record) = made else {
         return Err(ctx.failed_check(name, "Cannot find item with section", &[&section]));
     };
@@ -594,6 +627,17 @@ fn create(ctx: &Context, name: &str, o: &Objects, args: &[Value]) -> Results {
     one(object_value(ctx, o, sim, Some(id)))
 }
 
+/// A failure to make a server object (7.1 step 1, 7.2 step 1): a kind
+/// whose state at creation no spec gives is a script error; the rest
+/// (the configuration reader's, the record's) are fatal.
+fn made_error(ctx: &Context, function: &str, e: io::Error) -> String {
+    if e.kind() == io::ErrorKind::Unsupported {
+        format!("{function}: {e}")
+    } else {
+        ctx.failed_check(function, &e.to_string(), &[])
+    }
+}
+
 /// `create(spawn_id)` (7.2).
 fn create_from_spawn(ctx: &Context, o: &Objects, spawn_id: u16) -> Results {
     let what = "create";
@@ -603,13 +647,11 @@ fn create_from_spawn(ctx: &Context, o: &Objects, spawn_id: u16) -> Results {
     if state.simulation.is_none() {
         return Err(ctx.no_object(what, "there is no simulation"));
     }
-    // TODO(#1119): the engine's objects of the spawn file's records.
     let made = match state.server_objects.as_mut() {
-        Some(source) => source
-            .of_spawn_record(spawn_id)
-            .map_err(|e| e.to_string())?,
-        None => return Err(format!("{what}: the engine makes no server objects yet")),
+        Some(source) => source.of_spawn_record(&system, spawn_id),
+        None => return Err(format!("{what}: the game has no spawn file")),
     };
+    let made = made.map_err(|e| made_error(ctx, what, e))?;
     let Some(mut record) = made else {
         return Err(ctx.no_object(what, &format!("no spawn record {spawn_id}")));
     };
@@ -622,6 +664,8 @@ fn create_from_spawn(ctx: &Context, o: &Objects, spawn_id: u16) -> Results {
         let name = record.header.name.to_string();
         return Err(ctx.failed_check(what, "Invalid vertex for object ", &[&name]));
     }
+    // TODO(#1035): a character record's object takes the identity choice
+    // made when the spawn file was read (character-identity.md 4.4).
     let player = record.kind() == Kind::Player;
     let id = if player && !sim.has_actor() {
         volya_engine_core::simulation::ACTOR_ID

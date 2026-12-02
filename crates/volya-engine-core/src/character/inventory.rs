@@ -14,9 +14,9 @@ use std::io;
 use volya_engine_formats::cp1251;
 use volya_engine_formats::ltx;
 use volya_engine_formats::object::{
-    self, Ammunition, ClassId, Item, ItemUpdate, Kind, Knife, MagazineWeapon, Object, ObjectBlock,
-    ObjectRecord, Outfit, Pda, PlainItem, Q8, Shotgun, SpawnHeader, Torch, Visual, WeaponState,
-    WeaponUpdate, WeaponWithGrenadeLauncher,
+    self, Ammunition, ClassId, Document, Item, ItemUpdate, Kind, Knife, MagazineWeapon, Object,
+    ObjectBlock, ObjectRecord, Outfit, Pda, PlainItem, Q8, Shotgun, SpawnHeader, Torch, Visual,
+    WeaponState, WeaponUpdate, WeaponWithGrenadeLauncher,
 };
 
 use super::condition::{DRINK_CLASS, Eatable};
@@ -369,6 +369,10 @@ pub enum ItemState {
         specific_character: String,
         info_portion: String,
     },
+    /// A document and its information portion.
+    Document {
+        info_portion: String,
+    },
     Outfit,
     /// Knives, magazine weapons, weapons with a grenade launcher and
     /// shotguns.
@@ -377,8 +381,8 @@ pub enum ItemState {
     Ammunition {
         rounds_left: u16,
     },
-    /// A kind whose created state the spec does not give (documents): held,
-    /// but no record is made for it.
+    /// A kind of no item state of the specs: held, but no record is made
+    /// for it.
     Undescribed,
 }
 
@@ -405,6 +409,9 @@ impl ItemState {
                 original_owner_id: p.original_owner_id,
                 specific_character: p.specific_character.to_string(),
                 info_portion: p.info_portion.to_string(),
+            },
+            Object::Document(d) => ItemState::Document {
+                info_portion: d.info_portion.to_string(),
             },
             Object::Outfit(_) => ItemState::Outfit,
             Object::Ammunition(a) => ItemState::Ammunition {
@@ -625,6 +632,10 @@ impl InventoryItem {
                 specific_character: specific_character.to_owned(),
                 info_portion: String::new(),
             },
+            // sav.md 10.3, State at creation: an empty information portion.
+            Kind::Document => ItemState::Document {
+                info_portion: String::new(),
+            },
             Kind::Outfit => ItemState::Outfit,
             // A created ammunition item holds a full box (script-api-inventory.md
             // 7.5, believed for supplies).
@@ -659,9 +670,8 @@ impl InventoryItem {
 
     /// The item a loaded save's record `record` holds (section 6): its id,
     /// its configuration by section, the condition of its Item block and
-    /// the weapon, torch, PDA and ammunition state of its kind's blocks;
-    /// not yet in a place. A kind whose state the spec does not give
-    /// (documents) is held without one, as [`ItemState::Undescribed`]. A
+    /// the weapon, torch, PDA, document and ammunition state of its kind's
+    /// blocks; not yet in a place. A
     /// record of no item kind is an error. An eatable's portions are not
     /// saved (sav.md 7.4.2): its section's, as at creation.
     pub fn of_record(record: &ObjectRecord, system: &Config) -> io::Result<Self> {
@@ -777,6 +787,11 @@ impl InventoryItem {
                 info_portion: info_portion.clone().into(),
                 update,
             })),
+            (ItemState::Document { info_portion }, Kind::Document) => Object::Document(Document {
+                item: item.clone(),
+                info_portion: info_portion.clone().into(),
+                update,
+            }),
             (ItemState::Outfit, Kind::Outfit) => Object::Outfit(Outfit {
                 item: item.clone(),
                 update,

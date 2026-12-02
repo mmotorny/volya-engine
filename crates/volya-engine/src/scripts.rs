@@ -54,6 +54,7 @@ use crate::script::loader::{Prefix, Trees};
 use crate::script::object_factory::{CreatedObject, GameTypeKind, Sides};
 use crate::script::services::{Camera as DeviceCamera, EngineServices};
 use crate::script::simulation::Event as SimulationEvent;
+use crate::script::simulation::GameServerObjects;
 use crate::script::simulation_objects::Creation;
 use crate::script::story::{Event as StoryEvent, Icon, SharedInfoPortions, Story};
 use crate::script::window_files::WindowFiles;
@@ -421,6 +422,12 @@ pub fn creating_new_game(
     creation: Creation,
 ) -> Result<(), Error> {
     loading.share_simulation(Rc::clone(scripts.simulation()));
+    // Script API K 7.1, 7.2: `create`'s server objects, a spawn record's
+    // from this game's spawn file.
+    scripts.simulation().borrow_mut().server_objects = Some(Box::new(GameServerObjects {
+        trees: Rc::clone(scripts.trees()),
+        spawn_path: loading.spawn_path().to_owned(),
+    }));
     // Script API N: the game's patrol paths, the simulation's from the
     // spawn file, which the registration calls read (`patrol`; our
     // placement, as at the level's spawning).
@@ -834,7 +841,7 @@ fn inventory_frame(scripts: &mut GameScripts, level: &mut LevelScreen) -> Result
                 let event = ObjectEvent::UseItem { item: Some(item) };
                 scripts.scripts().raise(player, &event)?;
             }
-            // TODO(#1119): `buy_supplies`' items are the simulation's to
+            // TODO(#1537): `buy_supplies`' items are the simulation's to
             // create, through the server objects.
             InventoryEvent::Create { .. } => {}
             // TODO(#1191): another character's eating on its conditions.

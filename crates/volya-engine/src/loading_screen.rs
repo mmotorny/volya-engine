@@ -639,6 +639,11 @@ impl Loading {
         self.load.share_simulation(shared);
     }
 
+    /// The game's spawn file ([`NewGameLoad::spawn_path`]).
+    pub fn spawn_path(&self) -> &str {
+        self.load.spawn_path()
+    }
+
     /// The caption shown.
     pub fn stage(&self) -> Stage {
         self.stages[self.current]

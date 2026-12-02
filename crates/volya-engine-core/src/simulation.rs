@@ -23,6 +23,7 @@ pub mod navigation;
 pub mod patrol_points;
 pub mod restrictions;
 pub mod saving;
+pub mod server_objects;
 pub mod supplies;
 mod travel;
 

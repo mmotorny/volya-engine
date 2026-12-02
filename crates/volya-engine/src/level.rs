@@ -2059,6 +2059,12 @@ impl NewGameLoad {
         self.simulation = shared;
     }
 
+    /// The path of the game's spawn file in the archive tree, once
+    /// `st_creating_new_game` has run (a load's the one its save names).
+    pub fn spawn_path(&self) -> &str {
+        &self.spawn_path
+    }
+
     /// The files the original has mapped and open under `stage`, once it
     /// has run, with their sizes in `tree` (docs/architecture/memory.md,
     /// File-backed data): `all.spawn` while `st_creating_new_game` reads

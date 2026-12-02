@@ -373,6 +373,11 @@ impl GameScripts {
         &self.startup.sounds
     }
 
+    /// The game's trees the scripts were started over.
+    pub fn trees(&self) -> &Rc<dyn Trees> {
+        &self.startup.trees
+    }
+
     /// The simulation as scripts reach it (script API K).
     pub fn simulation(&self) -> &Rc<RefCell<AlifeSimulator>> {
         &self.startup.simulation

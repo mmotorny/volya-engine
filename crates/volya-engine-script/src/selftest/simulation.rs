@@ -11,7 +11,7 @@ use std::io;
 use std::rc::Rc;
 use std::sync::Arc;
 
-use volya_engine_core::config::PathAliases;
+use volya_engine_core::config::{Config, PathAliases};
 use volya_engine_core::console::{Console, ConsoleFiles};
 use volya_engine_core::info_portions::{Declarations, InfoPortions};
 use volya_engine_core::simulation::graph::Graph;
@@ -314,16 +314,20 @@ fn restrictor() -> ObjectRecord {
     }
 }
 
-/// The engine's server objects of the test: bread of section `bread`, the
-/// box of spawn record 3.
+/// The engine's server objects of the test: bread of section `bread`, no
+/// state at creation for `stalker`, the box of spawn record 3.
 struct Objects;
 
 impl ServerObjects for Objects {
-    fn of_section(&mut self, section: &str) -> io::Result<Option<ObjectRecord>> {
-        Ok((section == "bread").then(|| bread(NO_ID, NO_ID)))
+    fn of_section(&mut self, _: &Config, section: &str) -> io::Result<Option<ObjectRecord>> {
+        match section {
+            // A kind without a state at creation: a script error.
+            "stalker" => Err(io::Error::new(io::ErrorKind::Unsupported, "no state")),
+            _ => Ok((section == "bread").then(|| bread(NO_ID, NO_ID))),
+        }
     }
 
-    fn of_spawn_record(&mut self, spawn_id: u16) -> io::Result<Option<ObjectRecord>> {
+    fn of_spawn_record(&mut self, _: &Config, spawn_id: u16) -> io::Result<Option<ObjectRecord>> {
         Ok((spawn_id == 3).then(|| {
             let mut r = inventory_box();
             r.object.object_block_mut().story_id = 8;
@@ -654,6 +658,9 @@ eq(type(b), "userdata", "created")
 eq(type(a:object("bread0005")), "userdata", "named by section and id")
 eq(type(a:create("bread", vector(), 5, 0, 1)), "userdata", "in a parent")
 eq(a:create("bread", vector(), 5, 0, 77), nil, "invalid parent")
+local made, e = pcall(function() return a:create("stalker", vector(), 5, 0) end)
+eq(made, false, "a kind without a state at creation raises")
+eq(string.find(e, "no state", 1, true) ~= nil, true, "its message")
 local box = a:create(3)
 eq(type(a:story_object(8)), "userdata", "create(spawn_id) registers its story id")
 a:release(a:object(1), true)
