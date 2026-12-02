@@ -32,7 +32,7 @@ use crate::climbing::{CLIMB_DRIVE, Climber, Drive, StepView, jump_velocity, yaw_
 use crate::collision::CollisionWorld;
 use crate::collision::body::{
     BodyConfig, MOVE_THRESHOLD, PlayerBody, STEP, STEP_ASSIST_FACTOR, StepContacts, StepInput,
-    drive_direction, side_force_coefficient, step_assisted_drive,
+    StepResult, drive_direction, side_force_coefficient, step_assisted_drive,
 };
 use crate::collision::geometry::{Vec3, add, cross, dot, length, normalize, scale, sub};
 use crate::config::{Config, Section, value};
@@ -499,6 +499,51 @@ pub struct PlayerState {
     pub pitch_limits: [f32; 2],
     /// The vertical field of view, degrees (view-projection.md 3.1).
     pub fov: f32,
+}
+
+/// 6.3 after a step with contacts `c` and result `r` of `body` (mass `m`,
+/// its position `before` at the step's start): the speed cap at
+/// `speed_limit` while moving on the ground, else [`FREE_SPEED`], then the
+/// drag.
+pub fn speed_cap_and_drag(
+    body: &mut PlayerBody,
+    c: &StepContacts,
+    r: &StepResult,
+    speed_limit: f32,
+    before: Vec3,
+    climbing: bool,
+    m: f32,
+) {
+    let moving = c.moving;
+    let limit = if moving && !r.airborne {
+        speed_limit
+    } else {
+        FREE_SPEED
+    };
+    let mut v = body.velocity();
+    let speed = length(v);
+    if speed > limit {
+        // Loose: airborne, or off walkable ground and not climbing.
+        let loose = r.airborne || (!c.walkable && !climbing);
+        if limit < TINY {
+            v = [0.0; 3];
+        } else if loose && v[1] < 0.0 && v[1] > -FREE_SPEED {
+            let k = limit / speed;
+            v = [v[0] * k, v[1], v[2] * k];
+        } else {
+            let limited = scale(v, limit / speed);
+            body.move_by(scale(sub(limited, v), STEP));
+            v = limited;
+        }
+        if moving && !r.airborne {
+            let target = add(before, scale(v, STEP));
+            body.move_by(sub(target, body.position()));
+        }
+    }
+    let speed = length(v);
+    let k = (DRAG * speed).min(m / STEP);
+    v = sub(v, scale(v, k * STEP / m));
+    body.set_velocity(v);
 }
 
 fn unit_or_tiny(v: Vec3) -> Vec3 {
@@ -1219,37 +1264,15 @@ impl Player {
         self.body.set_drive_force(drive);
         let r = self.body.finish_step(force, take_off.is_some());
 
-        // 6.3: the speed cap, then the drag.
-        let moving = c.moving;
-        let limit = if moving && !r.airborne {
-            self.speed_limit
-        } else {
-            FREE_SPEED
-        };
-        let mut v = self.body.velocity();
-        let speed = length(v);
-        if speed > limit {
-            // Loose: airborne, or off walkable ground and not climbing.
-            let loose = r.airborne || (!c.walkable && !climbing);
-            if limit < TINY {
-                v = [0.0; 3];
-            } else if loose && v[1] < 0.0 && v[1] > -FREE_SPEED {
-                let k = limit / speed;
-                v = [v[0] * k, v[1], v[2] * k];
-            } else {
-                let limited = scale(v, limit / speed);
-                self.body.move_by(scale(sub(limited, v), STEP));
-                v = limited;
-            }
-            if moving && !r.airborne {
-                let target = add(before, scale(v, STEP));
-                self.body.move_by(sub(target, self.body.position()));
-            }
-        }
-        let speed = length(v);
-        let k = (DRAG * speed).min(m / STEP);
-        v = sub(v, scale(v, k * STEP / m));
-        self.body.set_velocity(v);
+        speed_cap_and_drag(
+            &mut self.body,
+            &c,
+            &r,
+            self.speed_limit,
+            before,
+            climbing,
+            m,
+        );
 
         // 6.6: jump assistance ends on walkable ground or on a ladder.
         if take_off.is_none() && (c.walkable || climbing) {

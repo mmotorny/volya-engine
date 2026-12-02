@@ -37,7 +37,7 @@ use crate::core::physics::contact_events::{
     CollideVolume, ContactSound, PairLists, Queue, Queued, Routine, Strike, effects,
 };
 use crate::core::physics::contacts::level::LevelState;
-use crate::core::physics::contacts::{Bounds, Class};
+use crate::core::physics::contacts::{Bounds, Class, bounds, overlap, union};
 use crate::core::physics::ode::character::OdeCharacter;
 use crate::core::physics::ode::collide::{Draft, Geom};
 use crate::core::physics::ode::shell::OdeShell;
@@ -1034,6 +1034,36 @@ impl LevelPhysics {
         for s in &self.shells {
             self.shell_boxes(s, |b| visit(s.object, b));
         }
+    }
+
+    /// Whether any of `shapes` meets a geometry of a shell by the library's
+    /// colliders (character-bodies.md 3.3's joining test, the shells' part):
+    /// a pair of a shell whose box overlaps theirs.
+    pub fn meets_shells(&mut self, shapes: &[Shape]) -> bool {
+        let Some(reach) = shapes.iter().map(bounds).reduce(|a, b| union(&a, &b)) else {
+            return false;
+        };
+        let mut geoms = Vec::new();
+        for s in &self.shells {
+            if let Some(LevelBody::Shell(body)) = self.world.get(s.id)
+                && body.world_bounds().is_none_or(|w| overlap(&w, &reach))
+            {
+                body.geometries(self.world.solver(), &mut geoms);
+            }
+        }
+        let solver = self.world.solver_mut();
+        let mut out = Vec::new();
+        geoms.iter().any(|g| {
+            shapes.iter().any(|s| {
+                solver.pair_contacts(s, &g.shape, 1, &mut out);
+                !out.is_empty()
+            })
+        })
+    }
+
+    /// The world's solver, for tests of shapes against one another.
+    pub fn solver_mut(&mut self) -> &mut OdeSolver {
+        self.world.solver_mut()
     }
 
     /// Tests the crosshair ray (`origin`, `dir`) against the boxes of online

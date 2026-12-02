@@ -18,7 +18,8 @@
 //! planner's action 35 (CH-18), which doesn't exist yet, so it stays off;
 //! the script-control step (3.1 step 3) is CH-24's; the game and patrol
 //! path pipelines are CH-9's (4); the body that moves a walking stalker is
-//! PH-22's (6.1 step 3).
+//! PH-22's (6.1 step 3; [`crate::creature_body`]), [`Walk`] what a frame
+//! asks of it.
 
 pub mod detail_path;
 
@@ -47,6 +48,46 @@ pub const GAME_PATH: i32 = 0;
 pub const LEVEL_PATH: i32 = 1;
 pub const PATROL_PATH: i32 = 2;
 pub const NO_PATH: i32 = 3;
+
+/// What a frame's walk (6.1) asks of the stalker's body
+/// (docs/behavior/character-bodies.md 3).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Walk {
+    /// It does not walk (character-bodies.md 3.6).
+    Stand,
+    /// Put at a point of the path without its body (6.1 step 2's short hop).
+    Put([f32; 3]),
+    /// Moved toward `target` (6.1 step 3) at `velocity` (the limited unit
+    /// direction times the speed `speed`); `stop` when the path's last
+    /// point became current (6.1 step 2: the body's velocity zeroed after
+    /// the move).
+    Move {
+        target: [f32; 3],
+        velocity: [f32; 3],
+        speed: f32,
+        stop: bool,
+    },
+}
+
+impl Walk {
+    /// The position the walk plans, when it moves.
+    pub fn position(&self) -> Option<[f32; 3]> {
+        match *self {
+            Walk::Stand => None,
+            Walk::Put(p) | Walk::Move { target: p, .. } => Some(p),
+        }
+    }
+}
+
+/// The detail path's points a body's drive aims along
+/// (character-bodies.md 3.4): the current point, the next one (none when
+/// the current is the last) and how many points the path has.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Aim {
+    pub current: [f32; 3],
+    pub next: Option<[f32; 3]>,
+    pub points: usize,
+}
 
 /// The travel code bits (2).
 pub const CODE_STAND: u32 = 0x01;
@@ -1005,27 +1046,39 @@ impl Movement {
     }
 
     /// One frame of `dt` seconds (6.1, 6.4): walking along the detail path
-    /// from `position`, then the turning of body and head. The new
-    /// position when it walked. TODO(#1450): the stalker's body moves it
-    /// (6.1 step 3); until then its position moves by the planned
-    /// distance toward the next point.
-    pub fn frame(&mut self, dt: f32, position: [f32; 3], enabled: bool) -> Option<[f32; 3]> {
-        let moved = if enabled {
+    /// from `position`, then the turning of body and head. What the walk
+    /// asks of the stalker's body (character-bodies.md 3.2, 3.6).
+    pub fn frame(&mut self, dt: f32, position: [f32; 3], enabled: bool) -> Walk {
+        let walk = if enabled {
             self.walk(dt, position)
         } else {
-            None
+            Walk::Stand
         };
         self.turn(dt);
-        moved
+        walk
+    }
+
+    /// Where the detail path leads its body's drive (character-bodies.md
+    /// 3.4, 3.6): none without path points.
+    pub fn aim(&self) -> Option<Aim> {
+        let d = self.detail.as_ref().filter(|d| !d.points.is_empty())?;
+        let c = d.current.min(d.points.len() - 1);
+        Some(Aim {
+            current: d.points[c].position,
+            next: d.points.get(c + 1).map(|p| p.position),
+            points: d.points.len(),
+        })
     }
 
     /// 6.1.
-    fn walk(&mut self, dt: f32, position: [f32; 3]) -> Option<[f32; 3]> {
+    fn walk(&mut self, dt: f32, position: [f32; 3]) -> Walk {
         if dt < MIN_DT || self.speed == 0.0 || self.state != STATE_FOLLOW {
-            return None;
+            return Walk::Stand;
         }
         let v = self.speed;
-        let d = self.detail.as_mut().filter(|d| !d.finished())?;
+        let Some(d) = self.detail.as_mut().filter(|d| !d.finished()) else {
+            return Walk::Stand;
+        };
         let p = |d: &DetailPath, i: usize| d.points[i].position;
         // 1.
         while d.current + 1 < d.points.len() {
@@ -1057,7 +1110,13 @@ impl Movement {
         if hop_length < SHORT {
             d.current = d.points.len() - 1;
             self.speed = 0.0;
-            return (at != position).then_some(at);
+            // character-bodies.md's review gap (TODO(#1520)): put there
+            // without its body.
+            return if at != position {
+                Walk::Put(at)
+            } else {
+                Walk::Stand
+            };
         }
         // 3: toward the next point, or past the last along the hop.
         let toward = if d.finished() {
@@ -1066,6 +1125,7 @@ impl Movement {
             sub(p(d, d.current + 1), at)
         };
         let l = length(toward);
+        let mut velocity = [0.0; 3];
         if l > 0.0 {
             let mut u = [toward[0] / l, toward[1] / l, toward[2] / l];
             if u[1] > STEEP || u[1] < -STEEP {
@@ -1083,14 +1143,20 @@ impl Movement {
                 at[2] + u[2] * rest,
             ];
             self.last_move_heading = Some(heading(u[0], u[2]));
+            velocity = [u[0] * v, u[1] * v, u[2] * v];
         }
         // The last point reached: the stop comes in the same frame (6.1
-        // step 2). TODO(#1450): the body's velocity zeroed too, unless it is
-        // active in a state in which it keeps moving (unestablished).
-        if d.finished() {
+        // step 2), the body's velocity zeroed too.
+        let stop = d.finished();
+        if stop {
             self.speed = 0.0;
         }
-        Some(at)
+        Walk::Move {
+            target: at,
+            velocity,
+            speed: v,
+            stop,
+        }
     }
 
     /// 6.4.

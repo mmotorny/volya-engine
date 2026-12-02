@@ -79,6 +79,7 @@ use crate::core::weather::{Environment, Weather, texture_name as weather_texture
 use crate::core::zones::{
     AutosaveTask, Behaviour, SoundEvent, Target, ZoneRecord, ZoneSection, Zones,
 };
+use crate::creature_bodies::{CreatureBodies, FrameBodies, PlayerShapes};
 use crate::crosshair::{self, CrosshairRecord, PickShape};
 use crate::data::GameData;
 use crate::detector::{DetectorReport, DetectorSound, PlayerDetectors};
@@ -414,6 +415,8 @@ pub struct LevelScreen {
     sound_data: Option<LevelSoundData>,
     /// A fatal error met while the level ran, until the app takes it.
     fatal: Option<String>,
+    /// The stalkers' bodies (docs/behavior/character-bodies.md).
+    creature_bodies: CreatureBodies,
     /// What switched in the simulation since the scripts last took it
     /// ([`LevelScreen::take_script_changes`]).
     script_changes: Changes,
@@ -3243,6 +3246,7 @@ impl NewGameLoad {
             collision,
             sound_data: self.sound,
             fatal: None,
+            creature_bodies: CreatureBodies::default(),
             script_changes: Changes::default(),
             startup_animations: HashMap::new(),
             destroyed_shells: Vec::new(),
@@ -4108,6 +4112,29 @@ impl LevelScreen {
     pub fn set_physics_settings(&mut self, settings: PhysicsSettings) {
         let dt_f = self.player.frame_time();
         self.physics.borrow_mut().follow(settings, dt_f);
+    }
+
+    /// The stalkers' bodies of a frame of their movement
+    /// (character-bodies.md), the configuration `system`.
+    pub fn stalker_bodies<'a>(&'a mut self, system: &'a Config) -> FrameBodies<'a> {
+        let body = self.player.body();
+        let player = PlayerShapes {
+            feet: body.position(),
+            centre: body.centre(),
+            shapes: body.shapes(),
+        };
+        FrameBodies::new(
+            &mut self.creature_bodies,
+            system,
+            Arc::clone(&self.collision),
+            &self.physics,
+            Some(player),
+        )
+    }
+
+    /// The stalkers' bodies.
+    pub fn creature_bodies(&self) -> &CreatureBodies {
+        &self.creature_bodies
     }
 
     /// The physics world (physics-world.md).
@@ -6681,6 +6708,7 @@ impl LevelScreen {
             ),
             sound_data: None,
             fatal: None,
+            creature_bodies: CreatureBodies::default(),
             script_changes: Changes::default(),
             startup_animations: HashMap::new(),
             destroyed_shells: Vec::new(),

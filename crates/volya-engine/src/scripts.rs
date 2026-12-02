@@ -605,7 +605,12 @@ pub fn level_frame(
     if !paused {
         scheduled_updates(scripts, now as u32)?;
     }
-    scripts.scripts().stalker_movement_frame(now as u32, paused);
+    let mut bodies = level.stalker_bodies(&data.system);
+    let walked = (scripts.scripts()).stalker_movement_frame_with(now as u32, paused, &mut bodies);
+    walked.map_err(|message| Error {
+        kind: ErrorKind::Fatal,
+        message,
+    })?;
     let changes = level.take_script_changes();
     // The scripts' objects among them (one left out of the scripts' spawning
     // has none).

@@ -17,6 +17,7 @@ pub mod clock;
 pub mod collision;
 pub mod config;
 pub mod console;
+pub mod creature_body;
 pub mod cycles;
 pub mod details;
 pub mod detector;

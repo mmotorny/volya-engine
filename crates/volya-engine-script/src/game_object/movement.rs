@@ -36,8 +36,8 @@ use volya_engine_core::simulation::level_graph::{Accessibility, LevelGraph, Leve
 use volya_engine_core::simulation::{navigation, restrictions};
 use volya_engine_core::stalker_motions::{Outcome, StalkerModel, StalkerMotions, StalkerState};
 use volya_engine_core::stalker_movement::{
-    Ground, Movement, MovementConfig, MovementSpeeds, PathPoint, Paths, Request, Sight, Situation,
-    detail_path,
+    Aim, Ground, Movement, MovementConfig, MovementSpeeds, PathPoint, Paths, Request, Sight,
+    Situation, Walk, detail_path,
 };
 
 /// The largest 32-bit float (conventions).
@@ -1045,17 +1045,40 @@ impl GameObjects {
     }
 
     /// One frame of `dt` seconds of the living stalkers' movement (CH-10
-    /// 6.1, 6.4), in increasing id: each walks along its detail path and
-    /// turns, its placement set from its position and body heading (the
-    /// rotation by its body heading alone); one that moved has its level
-    /// vertex brought up to date (level-graph.md 2.3: the vertex search
-    /// from its vertex for its position's x and z and its centre's y).
-    /// TODO(#1536): its game vertex follows.
-    pub fn stalker_movement_frame(&mut self, dt: f32) {
+    /// 6.1, 6.4), in increasing id: the stalkers' bodies kept
+    /// ([`StalkerBodies::keep`]), then each walks along its detail path and
+    /// turns, its body moving it ([`StalkerBodies::walk`]), its placement
+    /// set from its position and body heading (the rotation by its body
+    /// heading alone); one that moved has its level vertex brought up to
+    /// date (level-graph.md 2.3: the vertex search from its vertex for its
+    /// position's x and z and its centre's y). TODO(#1536): its game vertex
+    /// follows.
+    pub fn stalker_movement_frame(
+        &mut self,
+        dt: f32,
+        bodies: &mut dyn StalkerBodies,
+    ) -> Result<(), String> {
+        let living = |o: &GameObject| {
+            let alive = o.entity.as_ref().is_none_or(|e| e.health > 0.0);
+            alive && !o.destroying && o.parent.is_none()
+        };
+        let creatures: Vec<Creature> = (self.objects.values())
+            .filter(|o| o.kinds.has(Kinds::STALKER) || o.kinds.has(Kinds::MONSTER))
+            .filter(|o| !o.destroying && o.parent.is_none())
+            .map(|o| {
+                let wounded = o.stalker.as_ref().is_some_and(|s| s.wounded);
+                let body = o.kinds.has(Kinds::STALKER) && living(o) && !wounded;
+                Creature {
+                    id: o.id,
+                    position: translation(&o.placement),
+                    body: body.then(|| o.section.clone()).flatten(),
+                }
+            })
+            .collect();
+        bodies.keep(&creatures)?;
         let vertices = self.level_graph.clone();
         for o in self.objects.values_mut() {
-            let alive = o.entity.as_ref().is_none_or(|e| e.health > 0.0);
-            if !alive || o.destroying || o.parent.is_some() {
+            if !living(o) {
                 continue;
             }
             let enabled =
@@ -1064,7 +1087,8 @@ impl GameObjects {
             let Some(s) = (o.movement.stalker.as_mut()).filter(|s| s.config.is_some()) else {
                 continue;
             };
-            let moved = s.movement.frame(dt, from, enabled);
+            let walk = s.movement.frame(dt, from, enabled);
+            let moved = bodies.walk(o.id, walk, s.movement.aim(), dt);
             let heading = s.movement.body.heading;
             let p = moved.unwrap_or(from);
             o.placement = model::transform(p, [0.0, -heading, 0.0]);
@@ -1086,6 +1110,43 @@ impl GameObjects {
             }
             sync_headings(o);
         }
+        Ok(())
+    }
+}
+
+/// An online creature as the stalkers' bodies see it: its id, its position
+/// (feet) and, for a living stalker that has a body (character-bodies.md
+/// 2.1, 2.2: alive, not attached, not wounded), its section.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Creature {
+    pub id: u16,
+    pub position: [f32; 3],
+    pub body: Option<Vec<u8>>,
+}
+
+/// The stalkers' bodies (docs/behavior/character-bodies.md), the level's.
+pub trait StalkerBodies {
+    /// The frame's online creatures (`creatures`): the bodies of those with
+    /// a section exist, made where missing (2.1); every other body is
+    /// removed (2.2). An error is fatal.
+    fn keep(&mut self, creatures: &[Creature]) -> Result<(), String>;
+    /// Stalker `id`'s walk of a frame of `dt` seconds (3.2, 3.6), `aim` its
+    /// path's points: its new position, none when it does not move.
+    fn walk(&mut self, id: u16, walk: Walk, aim: Option<Aim>, dt: f32) -> Option<[f32; 3]>;
+}
+
+/// Open ground, for runs without a level: no other object is ever near, so
+/// every walk places its stalker where it leads (character-bodies.md 3.2
+/// item 2) and none stands on an active body.
+pub struct OpenGround;
+
+impl StalkerBodies for OpenGround {
+    fn keep(&mut self, _: &[Creature]) -> Result<(), String> {
+        Ok(())
+    }
+
+    fn walk(&mut self, _: u16, walk: Walk, _: Option<Aim>, _: f32) -> Option<[f32; 3]> {
+        walk.position()
     }
 }
 
@@ -1110,18 +1171,32 @@ impl Scripts {
         }
     }
 
-    /// The stalkers' movement of a frame at `now` ms, unless the game is
-    /// `paused` ([`GameObjects::stalker_movement_frame`]), its duration
-    /// the time since the last frame (none at the first).
+    /// The stalkers' movement of a frame at `now` ms on open ground
+    /// ([`OpenGround`]; [`Scripts::stalker_movement_frame_with`]).
     pub fn stalker_movement_frame(&mut self, now: u32, paused: bool) {
+        let moved = self.stalker_movement_frame_with(now, paused, &mut OpenGround);
+        moved.expect("open ground keeps every body");
+    }
+
+    /// The stalkers' movement of a frame at `now` ms, their bodies
+    /// `bodies`, unless the game is `paused`
+    /// ([`GameObjects::stalker_movement_frame`]), its duration the time
+    /// since the last frame (none at the first). An error is fatal.
+    pub fn stalker_movement_frame_with(
+        &mut self,
+        now: u32,
+        paused: bool,
+        bodies: &mut dyn StalkerBodies,
+    ) -> Result<(), String> {
         if let Some(basics) = self.game_object_state.as_ref() {
             let mut objects = basics.objects.borrow_mut();
             let last = objects.movement_frame_at.replace(now);
             if let Some(last) = last.filter(|_| !paused) {
                 let dt = now.wrapping_sub(last) as f32 / 1000.0;
-                objects.stalker_movement_frame(dt);
+                return objects.stalker_movement_frame(dt, bodies);
             }
         }
+        Ok(())
     }
 }
 

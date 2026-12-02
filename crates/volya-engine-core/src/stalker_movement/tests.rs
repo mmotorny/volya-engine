@@ -338,7 +338,7 @@ fn walk_to(
             assert_eq!(m.state, STATE_TAKE, "the search stops at 5");
         }
         for _ in 0..5 {
-            if let Some(p) = m.frame(0.02, at.position, true) {
+            if let Some(p) = m.frame(0.02, at.position, true).position() {
                 at.position = p;
                 at.level_vertex = level.level_vertex_of(p).unwrap();
                 trail.push(p);
@@ -434,7 +434,7 @@ fn told_to_stand_it_stops_at_once() {
     m.update(&config, &mut request, None, at, &mut level);
     assert_eq!((m.speed, m.current.movement_type), (0.0, STAND));
     assert_eq!(m.body_turn_rate, PI / 2.0, "free, without a path");
-    assert_eq!(m.frame(0.1, at.position, true), None);
+    assert_eq!(m.frame(0.1, at.position, true), Walk::Stand);
 }
 
 #[test]

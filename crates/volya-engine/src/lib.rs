@@ -20,6 +20,7 @@ pub mod audio;
 pub mod characters;
 pub mod console_window;
 pub mod controls;
+pub mod creature_bodies;
 pub mod crosshair;
 pub mod custom_statics;
 pub mod data;
