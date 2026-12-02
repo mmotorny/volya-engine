@@ -14,14 +14,13 @@ use volya_engine_formats::model::transform;
 use volya_engine_formats::object::{
     ClassId, Creature, CreatureUpdate, FLAG_VERSION, Item, ItemUpdate, Monster, MonsterLike,
     MonsterLikeUpdate, MonsterState, Object, ObjectBlock, ObjectRecord, PlainItem, Restrictor,
-    SCRIPT_VERSION, Skeleton, SmartZone, SmartZoneScript, SpawnHeader, Trader, TraderLike, VERSION,
-    Visual,
+    SCRIPT_VERSION, Skeleton, SmartTerrain, SmartZone, SmartZoneScript, SpawnHeader, Trader,
+    TraderLike, VERSION, Visual,
 };
 
 use super::ensure;
 use super::files::{FSGAME, Tree};
 use super::services::run;
-use crate::Value;
 use crate::classes::EnginePart;
 use crate::files::FileSystem;
 use crate::game_object::{GameObjects, SpawnData};
@@ -29,6 +28,7 @@ use crate::loader::{Prefix, Scripts};
 use crate::object_factory::class_id;
 use crate::services::EngineServices;
 use crate::simulation_objects::{CLASSES, dispatched, engine_class_of};
+use crate::{ErrorKind, Value};
 
 /// A section's check: `Err` lists its failures.
 pub type Check = fn() -> Result<(), String>;
@@ -43,6 +43,7 @@ pub const SECTIONS: &[(&str, Check)] = &[
     ("3.5 to 3.11 kinds", kinds),
     ("4.1 dispatch", dispatch),
     ("4.2, 5 engine calls", engine_calls),
+    ("5.1 packets", packets),
     ("spawn data", spawn_data),
 ];
 
@@ -63,6 +64,7 @@ const SYSTEM: &str = "[flesh]\r\nclass = AI_FLESH\r\nrank = 7\r\n\
     [flesh_unranked]\r\nclass = AI_FLESH\r\n\
     [trader]\r\nclass = AI_TRADE\r\nrank = 9\r\n\
     [smart]\r\nclass = SMRTZONE\r\n\
+    [terrain]\r\nclass = SMRTTRRN\r\n\
     [medkit]\r\nclass = II_MEDKI\r\n\
     [switch]\r\nclass = O_SWITCH\r\n\
     [game_relations]\r\ncommunities = actor, 0, stalker, 5, trader, 15\r\n";
@@ -80,8 +82,9 @@ function flesh:__init(section) super(section) self.mine = 1 end
 function flesh:can_switch_online() note("can_switch_online") return switch_online end
 function flesh:on_register() cse_alife_monster_base.on_register(self) note("on_register") end
 function flesh:STATE_Write(packet)
-  note("STATE_Write")
+  note("STATE_Write " .. packet:w_tell())
   if write_base then cse_alife_monster_base.STATE_Write(self, packet) end
+  if write_extra then packet:w_u8(1) end
 end
 function flesh:STATE_Read(packet, size)
   cse_alife_monster_base.STATE_Read(self, packet, size)
@@ -110,6 +113,18 @@ function smart:enabled(obj) return obj:name() == "flesh" end
 function smart:suitable(obj) return 0.1 end
 function smart:task(obj) return "task" end
 function smart:update() note("smart update") cse_alife_smart_zone.update(self) end
+
+class "terrain" (cse_alife_smart_zone)
+function terrain:__init(section) super(section) end
+function terrain:STATE_Write(packet)
+  cse_alife_smart_zone.STATE_Write(self, packet)
+  packet:w_u8(0) packet:w_u8(0) packet:w_bool(true) packet:w_u8(5)
+end
+function terrain:STATE_Read(packet, size)
+  cse_alife_smart_zone.STATE_Read(self, packet, size)
+  note("terrain " .. packet:r_u8() .. " " .. packet:r_u8() .. " " .. tostring(packet:r_bool())
+    .. " " .. packet:r_u8() .. " " .. tostring(packet:r_eof()))
+end
 
 class "other" (cse_alife_object)
 function other:__init(section) super(section) end
@@ -324,6 +339,22 @@ fn smart_record(id: u16) -> Result<ObjectRecord, String> {
             script: SmartZoneScript::None,
         }),
     })
+}
+
+/// A smart terrain (`SMRTTRRN`), not working: its scripted additions two
+/// unset times and false (sav.md 7.5).
+fn terrain_record(id: u16) -> Result<ObjectRecord, String> {
+    let mut r = smart_record(id)?;
+    r.header = header(id, "terrain", "terrain");
+    r.class_id = ClassId::new("SMRTTRRN").map_err(|e| e.to_string())?;
+    if let Object::SmartZone(z) = &mut r.object {
+        z.script = SmartZoneScript::SmartTerrain(SmartTerrain {
+            duration_end: None,
+            idle_end: None,
+            working: None,
+        });
+    }
+    Ok(r)
 }
 
 fn medkit_record(id: u16) -> Result<ObjectRecord, String> {
@@ -730,20 +761,6 @@ pub fn engine_calls() -> Result<(), String> {
     t.s.read_state(flesh, flesh_record(7, 0.5)?)
         .map_err(|e| e.to_string())?;
     taken(&mut t)?;
-    // 5.1: STATE_Write's base call writes the engine's state.
-    let written =
-        t.s.write_state(flesh, Value::Nil)
-            .map_err(|e| e.to_string())?;
-    ensure(written.is_none(), || "no base call, no state".into())?;
-    t.s.exec("=w", b"write_base = true")
-        .map_err(|e| e.message)?;
-    let written =
-        t.s.write_state(flesh, Value::Nil)
-            .map_err(|e| e.to_string())?;
-    ensure(written.is_some_and(|r| r.header.id == 7), || {
-        "the base call writes it".into()
-    })?;
-    taken(&mut t)?;
     // 5.7: the override replaces the engine's update; the smart zone's
     // engine update does nothing.
     let ran =
@@ -818,6 +835,112 @@ pub fn engine_calls() -> Result<(), String> {
     ensure(!keep && interactive && uses, || {
         format!("keep {keep}, interactive {interactive}, used_ai_locations {uses}")
     })
+}
+
+/// 5.1 with spec I 3.1: `STATE_Write`, `UPDATE_Write` and `UPDATE_Read`
+/// over packets, the scripted additions reaching the record (sav.md 7.5).
+pub fn packets() -> Result<(), String> {
+    let mut t = state()?;
+    let flesh = make(&mut t, "flesh", "flesh")?;
+    t.s.read_state(flesh, flesh_record(7, 0.5)?)
+        .map_err(|e| e.to_string())?;
+    taken(&mut t)?;
+    // The base call writes the engine's state on a new packet; the record
+    // read back is the one held.
+    t.s.exec("=w", b"write_base = true")
+        .map_err(|e| e.message)?;
+    let written = t.s.write_state(flesh).map_err(|e| e.to_string())?;
+    ensure(written == flesh_record(7, 0.5)?, || {
+        format!("the engine's state written and read back: {written:?}")
+    })?;
+    ensure(taken(&mut t)? == "STATE_Write 0", || {
+        "a new packet, written from 0".into()
+    })?;
+    // Bytes no layout reads: an API error, the record kept.
+    t.s.exec("=w", b"write_extra = true")
+        .map_err(|e| e.message)?;
+    let r = t.s.write_state(flesh);
+    ensure(
+        matches!(&r, Err(f) if f.error.kind == ErrorKind::Api),
+        || format!("a byte after the state: {r:?}"),
+    )?;
+    let kept =
+        t.s.with_simulation_object(flesh, |o| o.record.clone())
+            .flatten();
+    ensure(kept == Some(flesh_record(7, 0.5)?), || {
+        "the record kept".into()
+    })?;
+    t.s.exec("=w", b"write_extra = nil")
+        .map_err(|e| e.message)?;
+    // A scripted class appends its fields: they reach the record and are
+    // read back by its STATE_Read.
+    let terrain = make(&mut t, "terrain", "terrain")?;
+    t.s.read_state(terrain, terrain_record(9)?)
+        .map_err(|e| e.to_string())?;
+    taken(&mut t)?;
+    let written = t.s.write_state(terrain).map_err(|e| e.to_string())?;
+    let working = match &written.object {
+        Object::SmartZone(z) => match &z.script {
+            SmartZoneScript::SmartTerrain(s) => s.working.clone(),
+            _ => None,
+        },
+        _ => None,
+    };
+    ensure(working == Some(vec![5]), || {
+        format!("the scripted additions: {working:?}")
+    })?;
+    t.s.read_state(terrain, written)
+        .map_err(|e| e.to_string())?;
+    let notes = taken(&mut t)?;
+    ensure(notes == "terrain 0 0 true 5 true", || {
+        format!("the additions read back: {notes}")
+    })?;
+    // UPDATE_Write writes the update data at the write position;
+    // UPDATE_Read reads it at the read position into another object.
+    let data = flesh_record(7, 0.5)?
+        .write_update_data()
+        .map_err(|e| e.to_string())?;
+    // The engine's own object: flesh's script class defines UPDATE_Read.
+    let other =
+        t.s.new_simulation_object("cse_alife_monster_base", b"flesh")
+            .map_err(|e| e.message)?;
+    t.s.read_state(other, flesh_record(8, 0.25)?)
+        .map_err(|e| e.to_string())?;
+    global(&mut t, "f", flesh)?;
+    global(&mut t, "g", other)?;
+    run(
+        &mut t.s,
+        "5.1 update",
+        &format!(
+            r#"
+local p = net_packet()
+p:w_u8(9)
+f:UPDATE_Write(p)
+eq(p:w_tell(), 1 + {n}, "the update data written")
+p:r_u8()
+g:UPDATE_Read(p)
+eq(p:r_tell(), 1 + {n}, "the update data read")
+eq(pcall(cse_alife_monster_base.STATE_Write, f, nil), false, "no packet")
+"#,
+            n = data.len()
+        ),
+    )?;
+    let health = t.s.with_simulation_object(other, |o| {
+        let r = o.record.as_ref()?;
+        Some((r.header.id, r.write_update_data().ok()?))
+    });
+    ensure(health.flatten() == Some((8, data)), || {
+        "the other object's update data read, its state kept".into()
+    })?;
+    // An empty state stops the game (sav.md 7.2).
+    t.s.exec("=w", b"write_base = false")
+        .map_err(|e| e.message)?;
+    let r = t.s.write_state(flesh);
+    ensure(
+        matches!(&r, Err(f) if f.error.kind == ErrorKind::Fatal
+            && f.error.message.contains("isn't successfully saved")),
+        || format!("an empty state: {r:?}"),
+    )
 }
 
 /// M 10.2's and L 5.1's `data` (#1029): the simulation object.

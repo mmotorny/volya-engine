@@ -2359,7 +2359,18 @@ impl App {
                         if step.is_ok() && ran == Some(Stage::CreatingNewGame) && !loads_save {
                             let name = (self.server_options.split('/').next()).unwrap_or_default();
                             self.services.console_mut().set_last_save(name);
-                            match loading.new_game_save().and_then(|s| s.write()) {
+                            // Its server objects write their spawn packets
+                            // first (script API J 5.1).
+                            let built =
+                                match self.scripts.as_mut().map(crate::scripts::writing_save) {
+                                    Some(Err(e)) if e.kind != crate::script::ErrorKind::Api => {
+                                        self.failed.get_or_insert(e.message);
+                                        return;
+                                    }
+                                    Some(Err(e)) => Err(std::io::Error::other(e.message)),
+                                    _ => loading.new_game_save(),
+                                };
+                            match built.and_then(|s| s.write()) {
                                 Ok(bytes) => {
                                     let path = save_path(name);
                                     self.screens.write_save(&path, bytes);

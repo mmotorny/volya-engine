@@ -152,6 +152,41 @@ impl Simulation {
         player.character.item_records(&owner)
     }
 
+    /// The ids of the objects a save writes, in the order it writes them
+    /// ([`Self::save`], sav.md 7.1): every object without a parent that can
+    /// be saved, in increasing id, each followed by its children
+    /// recursively in increasing id, each child only if it can be saved
+    /// too.
+    pub fn saved_order(&self) -> Vec<u16> {
+        let mut children: HashMap<u16, Vec<u16>> = HashMap::new();
+        for o in self.objects() {
+            let parent = o.parent();
+            if parent != NO_ID {
+                children.entry(parent).or_default().push(o.id);
+            }
+        }
+        let mut order = Vec::with_capacity(self.len());
+        let mut stack = Vec::new();
+        for root in self
+            .objects()
+            .filter(|o| o.parent() == NO_ID && o.record.can_be_saved())
+        {
+            stack.push(root.id);
+            while let Some(id) = stack.pop() {
+                order.push(id);
+                if let Some(c) = children.get(&id) {
+                    // Pushed last to first, so the first is written next.
+                    stack.extend(
+                        c.iter()
+                            .rev()
+                            .filter(|&&c| self.objects[&c].record.can_be_saved()),
+                    );
+                }
+            }
+        }
+        order
+    }
+
     /// [`Self::save`] with `held`, the player's items, written right after
     /// the player's record.
     fn save_with(
@@ -160,42 +195,20 @@ impl Simulation {
         spawn_binding: SpawnBinding,
         held: &[ObjectRecord],
     ) -> io::Result<Save> {
-        let mut children: HashMap<u16, Vec<u16>> = HashMap::new();
-        for o in self.objects() {
-            let parent = o.parent();
-            if parent != NO_ID {
-                children.entry(parent).or_default().push(o.id);
-            }
-        }
         let mut objects = Vec::with_capacity(self.len());
-        let mut stack = Vec::new();
-        for root in self
-            .objects()
-            .filter(|o| o.parent() == NO_ID && o.record.can_be_saved())
-        {
-            stack.push(root.id);
-            while let Some(id) = stack.pop() {
-                let record = &self.objects[&id].record;
-                let player = objects.is_empty();
-                if player && !is_actor(record) {
-                    return Err(invalid(format!(
-                        "the player's record must be the first of a save, not {}'s",
-                        record.header.name
-                    )));
-                }
-                objects.push(saved_record(record)?);
-                if player {
-                    for item in held {
-                        objects.push(saved_record(item)?);
-                    }
-                }
-                if let Some(c) = children.get(&id) {
-                    // Pushed last to first, so the first is written next.
-                    stack.extend(
-                        c.iter()
-                            .rev()
-                            .filter(|&&c| self.objects[&c].record.can_be_saved()),
-                    );
+        for id in self.saved_order() {
+            let record = &self.objects[&id].record;
+            let player = objects.is_empty();
+            if player && !is_actor(record) {
+                return Err(invalid(format!(
+                    "the player's record must be the first of a save, not {}'s",
+                    record.header.name
+                )));
+            }
+            objects.push(saved_record(record)?);
+            if player {
+                for item in held {
+                    objects.push(saved_record(item)?);
                 }
             }
         }

@@ -50,7 +50,6 @@ pub use classes::{CLASSES, Class, dispatched, engine_class, engine_class_of};
 /// effects that call the scripts again, or that are the simulation's.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 struct Ran {
-    state_write: bool,
     on_register: bool,
     on_unregister: bool,
     update: bool,
@@ -523,21 +522,70 @@ impl Scripts {
     }
 
     /// The engine writes the spawn packet of `part` (5.1): its
-    /// `STATE_Write`. The object's state if the engine's own implementation
-    /// wrote it (an override that skips its base call writes none of it);
-    /// `packet` as for [`Scripts::read_state`].
-    pub fn write_state(
-        &mut self,
-        part: EnginePart,
-        packet: Value,
-    ) -> Result<Option<ObjectRecord>, OverrideFailure> {
-        self.simulation_object(part, |o| o.ran.state_write = false)?;
-        self.simulation_call(part, "STATE_Write", &[packet], Conversion::Nothing)?;
-        Ok(self.simulation_object(part, |o| {
-            std::mem::take(&mut o.ran.state_write)
-                .then(|| o.record.clone())
-                .flatten()
-        })?)
+    /// `STATE_Write` with a new engine packet (spec I 3.1,
+    /// [`Scripts::new_packet`]), on which the engine's own implementation
+    /// writes the engine's part of the state and a script class's override
+    /// appends its own (sav.md 7.5). The bytes written are then the
+    /// object's state (the data size's `s − 2` bytes, 3.2), read into its
+    /// record in place of its object state: the object's own, or the
+    /// simulation's object's it stands for. The record as read is given.
+    /// An empty state stops the game as the original's writer does (sav.md
+    /// 7.2); bytes the record's layout can't read (sav.md 7.4, 7.5) are an
+    /// API error, the record left as it was. The packet is released once
+    /// the call returns.
+    pub fn write_state(&mut self, part: EnginePart) -> Result<ObjectRecord, OverrideFailure> {
+        let packet = self.new_packet(NetPacket::new())?;
+        let result = self.simulation_call(
+            part,
+            "STATE_Write",
+            &[Value::Object(packet)],
+            Conversion::Nothing,
+        );
+        let written = self.with_part(packet, |p: &mut NetPacket| p.written().to_vec());
+        self.release_stream(packet)?;
+        result?;
+        let state = written.ok_or_else(|| api("the packet was released"))?;
+        if state.is_empty() {
+            let message = "object isn't successfully saved, get your backup :(".to_owned();
+            *self.fatal.borrow_mut() = Some(message.clone());
+            return Err(Error {
+                kind: ErrorKind::Fatal,
+                message,
+            }
+            .into());
+        }
+        let record = self.simulation_object(part, |o| {
+            let mut record = o.state_mut()?;
+            record
+                .read_object_state(&state)
+                .map_err(|e| e.to_string())?;
+            Ok::<_, String>(record.clone())
+        })?;
+        Ok(record.map_err(api)?)
+    }
+
+    /// Before a save is written (sav.md 7.1, 11.3): each held server object
+    /// of an object the save writes, in the order it writes them
+    /// ([`volya_engine_core::simulation::Simulation::saved_order`]), writes
+    /// its spawn packet ([`Scripts::write_state`], 5.1), so its scripted
+    /// additions reach the record the save takes. Objects without a server
+    /// object keep their records. Without a simulation, nothing.
+    pub fn write_states(&mut self) -> Result<(), OverrideFailure> {
+        let ctx = self.simulation_context()?;
+        let Some(alife) = ctx.alife.clone() else {
+            return Ok(());
+        };
+        let order = {
+            let a = alife.borrow();
+            a.simulation.as_ref().map(|s| s.saved_order())
+        };
+        for id in order.unwrap_or_default() {
+            let held = ctx.state.borrow().held.get(&id).copied();
+            if let Some(h) = held {
+                self.write_state(h.part)?;
+            }
+        }
+        Ok(())
     }
 
     fn boolean_call(&mut self, part: EnginePart, method: &str) -> Result<bool, OverrideFailure> {

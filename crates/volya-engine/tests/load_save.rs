@@ -168,7 +168,7 @@ const YAW_ANGLE: f32 = 0.75;
 /// The running game's save (sav.md 11.3, the player's state collected),
 /// the player then hurt, paid and turned in it; with the player's feet.
 fn save_of(run: &mut Run) -> (Save, [f32; 3]) {
-    let mut save = run.app.level_mut().unwrap().save().unwrap();
+    let mut save = run.app.running_save().unwrap().unwrap();
     let data = run.app.data();
     let raw = &save.objects[0];
     let class = class_of(&data.system, &section(&raw.spawn).unwrap()).unwrap();

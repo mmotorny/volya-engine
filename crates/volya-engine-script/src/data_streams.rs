@@ -101,8 +101,17 @@ impl NetPacket {
         &self.buffer[..end]
     }
 
-    /// Stores `bytes` at the write position and advances it (3.2).
-    fn put(&mut self, bytes: &[u8]) -> Option<()> {
+    /// The buffer's bytes from the read position on (none if it is past
+    /// the buffer): what reads take next (3.3).
+    pub fn unread(&self) -> &[u8] {
+        self.buffer
+            .get(self.read_position as usize..)
+            .unwrap_or_default()
+    }
+
+    /// Stores `bytes` at the write position and advances it (3.2); `None`
+    /// if they reach past the buffer.
+    pub fn put(&mut self, bytes: &[u8]) -> Option<()> {
         let at = self.write_position as usize;
         let end = at.checked_add(bytes.len())?;
         self.buffer.get_mut(at..end)?.copy_from_slice(bytes);

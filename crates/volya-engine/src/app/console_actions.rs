@@ -8,6 +8,8 @@
 //! runs them in order once the frame's phase has run
 //! ([`App::run_console_actions`]).
 
+use std::io;
+
 use crate::audio::AudioOut;
 use crate::core::console::{ActionLine, DIFFICULTIES};
 use crate::core::diagnostics;
@@ -309,6 +311,32 @@ impl App {
         custom_statics::add(hud, custom_statics::GAME_SAVED, true, text, end);
     }
 
+    /// The save of the running game as `save` builds it (sav.md 11.3), or
+    /// `None` without a level: the scripts' server objects first write
+    /// their spawn packets ([`crate::scripts::writing_save`]), then the
+    /// level's save is built ([`crate::level::LevelScreen::save`]). A
+    /// script error ends the game and builds none (an error); a state no
+    /// record layout describes builds none either (an error), as a save
+    /// the engine cannot build. Without scripts, the records stand as they
+    /// are.
+    pub fn running_save(&mut self) -> Option<io::Result<sav::Save>> {
+        if !matches!(self.phase, Some(Phase::Level { .. })) {
+            return None;
+        }
+        if let Some(scripts) = self.scripts.as_mut()
+            && let Err(e) = crate::scripts::writing_save(scripts)
+        {
+            if e.kind != crate::script::ErrorKind::Api {
+                self.failed.get_or_insert(e.message.clone());
+            }
+            return Some(Err(io::Error::other(e.message)));
+        }
+        let Some(Phase::Level { level, .. }) = &mut self.phase else {
+            return None;
+        };
+        Some(level.save())
+    }
+
     /// The writer (sav.md 1.4) for save `name` of the running game: `name`
     /// is remembered as the last save first (step 3), a name too long for
     /// the original's path buffers ends the game ([`name_too_long`], step
@@ -329,10 +357,10 @@ impl App {
                 .get_or_insert("error handler is invoked!".to_owned());
             return;
         }
-        let Some(Phase::Level { level, .. }) = &mut self.phase else {
+        let Some(save) = self.running_save() else {
             return;
         };
-        let bytes = match level.save().and_then(|s| s.write()) {
+        let bytes = match save.and_then(|s| s.write()) {
             Ok(bytes) => bytes,
             Err(e) => {
                 tracing::error!(name, error = %e, "the save could not be built");

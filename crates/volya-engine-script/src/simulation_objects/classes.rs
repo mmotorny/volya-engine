@@ -717,6 +717,30 @@ fn pure_virtual(
     }
 }
 
+/// Runs `f` on the packet the first argument holds, in place (spec I 3.1:
+/// the script's own packet or the engine's). An argument that is no packet
+/// is an error (our wording: the original's use of it is not described).
+fn with_packet(
+    objects: &Objects,
+    args: &[Value],
+    f: impl FnOnce(&mut NetPacket) -> Result<()>,
+) -> Result<()> {
+    let value = args.first().unwrap_or(&Value::Nil);
+    let Some(Operand::Other(mut p)) = objects.get::<NetPacket>(value) else {
+        return Err("the argument is not a net_packet".to_owned());
+    };
+    f(&mut p)?;
+    objects.set(value, p);
+    Ok(())
+}
+
+/// Stores `bytes` at the packet's write position (spec I 3.2); a write past
+/// its buffer is an error, as spec I's writes make it (our choice there).
+fn put(p: &mut NetPacket, bytes: &[u8]) -> Result<()> {
+    p.put(bytes)
+        .ok_or_else(|| "a write past the packet's buffer".to_owned())
+}
+
 /// The community list's names in position order (identity 1.3).
 fn community_names(system: &volya_engine_core::config::Config) -> Vec<String> {
     system
@@ -847,21 +871,44 @@ fn add_member(
             }
         }
         "STATE_Write" => {
-            let write = |o: &mut SimulationObject, _: &[Value]| {
-                o.ran.state_write = true;
+            // The engine's own writes the engine's part of the state at the
+            // write position, for the script part to append to (sav.md
+            // 7.5).
+            let write = |o: &mut SimulationObject, objects: &Objects, args: &[Value]| {
+                let state = o.state()?.write_engine_state().map_err(|e| e.to_string())?;
+                with_packet(objects, args, |p| put(p, &state))?;
                 Ok(Vec::new())
             };
             if owner == "cse_abstract" {
-                c.method_with_default(name, write, pure_virtual(ctx, "STATE_Write"))
+                c.method_with_objects_and_default(name, write, pure_virtual(ctx, "STATE_Write"))
             } else {
-                c.overridable(name, write)
+                c.overridable_with_objects(name, write)
             }
         }
-        // The update data is part of the state the engine holds; reading
-        // and writing it through spec I's packets is TODO(#1246).
-        "UPDATE_Read" | "UPDATE_Write" => c.method_with_default(
+        // 3.2: the update data (sav.md 7.3) at the packet's positions; never
+        // dispatched (4.1).
+        "UPDATE_Write" => c.method_with_objects_and_default(
             name,
-            |_: &mut SimulationObject, _| Ok(Vec::new()),
+            |o: &mut SimulationObject, objects: &Objects, args: &[Value]| {
+                let data = o.state()?.write_update_data().map_err(|e| e.to_string())?;
+                with_packet(objects, args, |p| put(p, &data))?;
+                Ok(Vec::new())
+            },
+            pure_virtual(ctx, name),
+        ),
+        "UPDATE_Read" => c.method_with_objects_and_default(
+            name,
+            |o: &mut SimulationObject, objects: &Objects, args: &[Value]| {
+                let mut state = o.state_mut()?;
+                with_packet(objects, args, |p| {
+                    let read = state
+                        .read_update_data(p.unread())
+                        .map_err(|e| e.to_string())?;
+                    p.read_position = p.read_position.wrapping_add(read as u32);
+                    Ok(())
+                })?;
+                Ok(Vec::new())
+            },
             pure_virtual(ctx, name),
         ),
         // 3.1, 3.3: cse_alife_object.

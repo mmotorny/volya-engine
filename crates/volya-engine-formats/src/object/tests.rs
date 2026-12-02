@@ -588,6 +588,66 @@ fn spawn_packets_mark_the_object_state_and_the_scripted_additions() {
     assert_eq!(p.scripted_additions, zone.len());
 }
 
+/// The engine's part of the object state, the update data, and both read
+/// back in place (sections 7.2 to 7.5): the state's scripted additions
+/// read for the class id, the update data's trailing bytes left unread, a
+/// failed read leaving the record as it was.
+#[test]
+fn object_state_and_update_data_read_in_place() {
+    let restrictor = bytes(|w| {
+        object_block(w);
+        write_shapes(w, &[]).unwrap();
+        w.u8(3);
+    });
+    let empty = update(&[]);
+    let terrain = spawn("smart_terrain", 7, &[&restrictor[..], &[0, 0, 0]].concat());
+    let mut r = ObjectRecord::parse(&terrain, &empty, "SMRTTRRN", true).unwrap();
+    assert_eq!(r.write_engine_state().unwrap(), restrictor);
+    assert!(r.write_update_data().unwrap().is_empty());
+    // Working, with the rest of the state kept raw.
+    let working = [&restrictor[..], &[0, 0, 1, 9, 8]].concat();
+    r.read_object_state(&working).unwrap();
+    let Object::SmartZone(z) = &r.object else {
+        panic!()
+    };
+    let SmartZoneScript::SmartTerrain(t) = &z.script else {
+        panic!()
+    };
+    assert_eq!(t.working.as_deref(), Some(&[9, 8][..]));
+    assert_eq!(r.write().unwrap().0[terrain.len() - 3..], [0, 0, 1, 9, 8]);
+    let before = r.clone();
+    assert!(r.read_object_state(&[]).is_err());
+    assert!(r.read_object_state(&restrictor[..4]).is_err());
+    assert_eq!(r, before);
+
+    let monster = bytes(|w| {
+        monster_like(w);
+        skeleton(w);
+        w.u16(0xFFFF);
+    });
+    let data = bytes(monster_update);
+    let mut r = round_trip(
+        "AI_FLESH",
+        &spawn("flesh", 7, &monster),
+        &update(&data),
+        true,
+    );
+    assert_eq!(r.write_engine_state().unwrap(), monster);
+    assert_eq!(r.write_update_data().unwrap(), data);
+    // Trailing bytes stay unread; the state is kept.
+    let mut changed = data.clone();
+    changed[0] ^= 0x40;
+    let read = r
+        .read_update_data(&[&changed[..], &[0xAA; 5]].concat())
+        .unwrap();
+    assert_eq!(read, data.len());
+    assert_eq!(r.write_update_data().unwrap(), changed);
+    assert_eq!(r.write_engine_state().unwrap(), monster);
+    assert!(r.read_update_data(&changed[..2]).is_err());
+    // Extra state bytes are refused.
+    assert!(r.read_object_state(&[&monster[..], &[0]].concat()).is_err());
+}
+
 /// sav.md 7.4.2, Compressed direction: the encoding of the axes, the sign
 /// bits (−0 included), 0x0000 as (0, 0, 1), and the decoded directions of
 /// length 1 within 0.034 rad of the encoded ones.

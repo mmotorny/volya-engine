@@ -513,6 +513,83 @@ impl ObjectRecord {
         })
     }
 
+    /// The engine's part of the object state (section 7.2's object state
+    /// without the scripted additions of section 7.5), as
+    /// [`Self::write_spawn_packet`] writes it.
+    pub fn write_engine_state(&self) -> io::Result<Vec<u8>> {
+        let p = self.write_spawn_packet()?;
+        Ok(p.bytes[p.object_state..p.scripted_additions].to_vec())
+    }
+
+    /// The update data (section 7.3: the update packet after its message
+    /// type), as [`Self::write`] writes it.
+    pub fn write_update_data(&self) -> io::Result<Vec<u8>> {
+        let (_, update) = self.write()?;
+        Ok(update[2..].to_vec())
+    }
+
+    /// Reads `state` as the record's object state (section 7.2: the data
+    /// size's `s − 2` bytes, laid out as sections 7.4 and 7.5 give for its
+    /// class id and script version), its update data kept. Every byte must
+    /// be read, and an empty state is refused as the reader of 7.2 refuses
+    /// it. The record is unchanged on failure.
+    pub fn read_object_state(&mut self, state: &[u8]) -> io::Result<()> {
+        if state.is_empty() {
+            return Err(invalid(format!(
+                "{}: cannot read object, which is not successfully saved :(",
+                self.header.name
+            )));
+        }
+        let (_, update) = self.write()?;
+        let (object, s, _) = self.reread(state, &update[2..])?;
+        if s != state.len() {
+            return Err(invalid(format!(
+                "{} ({}): object state: {} bytes left after the last field",
+                self.header.name,
+                self.class_id.as_str(),
+                state.len() - s
+            )));
+        }
+        self.object = object;
+        Ok(())
+    }
+
+    /// Reads update data (section 7.3, after the message type) from the
+    /// start of `data` into the record, its object state kept; bytes after
+    /// the last field are not read. Gives how many bytes it read. The
+    /// record is unchanged on failure.
+    pub fn read_update_data(&mut self, data: &[u8]) -> io::Result<usize> {
+        let p = self.write_spawn_packet()?;
+        let (object, _, u) = self.reread(&p.bytes[p.object_state..], data)?;
+        self.object = object;
+        Ok(u)
+    }
+
+    /// The object read from object state `state` and update data `update`
+    /// for the record's class id, script version and game type, with how
+    /// many bytes of each it read.
+    fn reread(&self, state: &[u8], update: &[u8]) -> io::Result<(Object, usize, usize)> {
+        let cx = Context {
+            class_id: self.class_id.as_str(),
+            script_version: self.header.script_version,
+            single_player: self.single_player,
+        };
+        let mut s = Reader::new(state);
+        let mut u = Reader::new(update);
+        let object = Object::read(self.class_id.kind(), &mut s, &mut u, &cx).map_err(|e| {
+            invalid(format!(
+                "{} ({}): {e}",
+                self.header.name,
+                self.class_id.as_str()
+            ))
+        })?;
+        Ok((
+            object,
+            state.len() - s.rest().len(),
+            update.len() - u.rest().len(),
+        ))
+    }
+
     pub fn kind(&self) -> Kind {
         self.class_id.kind()
     }

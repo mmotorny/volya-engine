@@ -370,6 +370,17 @@ pub fn level_ended(scripts: &mut GameScripts) -> Result<(), Error> {
     scripts.scripts().destroy_default_trade()
 }
 
+/// A save is about to be written (sav.md 7.1, 11.3): the server objects of
+/// the objects it writes write their spawn packets (script API J 5.1,
+/// [`crate::script::loader::Scripts::write_states`]), so the records hold
+/// the scripts' state additions (sav.md 7.5). A script error is fatal; an
+/// error of kind [`ErrorKind::Api`] is a state no record layout describes,
+/// for which the save is not built.
+pub fn writing_save(scripts: &mut GameScripts) -> Result<(), Error> {
+    let written = scripts.scripts().write_states();
+    written.map_err(|f| override_fatal(scripts, f))
+}
+
 /// The New Game's load ended, with its level or not (3.3 step 12): the
 /// level start's loading phase closed, the last one, so the console runs
 /// `stat_memory` (spec B 4.1, console-diagnostics.md 2.4).
