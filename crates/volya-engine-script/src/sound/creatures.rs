@@ -13,7 +13,7 @@
 
 use std::collections::{BTreeMap, HashMap};
 
-use volya_engine_core::config::Section;
+use volya_engine_core::config::{Config, Section, value};
 use volya_engine_formats::cp1251;
 use volya_engine_formats::model::transform_point;
 
@@ -411,18 +411,40 @@ pub const PSEUDO_DOG_COLLECTIONS: [EngineCollection; 1] =
 
 /// The single kinds' own collections by class id (CH-25 5.1): the
 /// bloodsucker (`SM_BLOOD`), the burer (`SM_BURER`), the pseudo-dog
-/// (`SM_P_DOG`) and the kinds built on it, the psy dog (`SM_DOG_P`) and its
-/// phantom (`SM_DOG_F`; that both reach it is believed).
-pub fn kind_collections(class_id: &str) -> &'static [EngineCollection] {
+/// (`SM_P_DOG`) and the kinds whose engine reload is the pseudo-dog's, the
+/// psy dog (`SM_DOG_P`) and its phantom (`SM_DOG_F`); the pseudo-dog's only
+/// while the creature's old-corpse flag ([`old_corpse`]) is clear.
+pub fn kind_collections(class_id: &str, old_corpse: bool) -> &'static [EngineCollection] {
     match class_id {
         "SM_BLOOD" => &BLOODSUCKER_COLLECTIONS,
         "SM_BURER" => &BURER_COLLECTIONS,
-        // TODO(#1528): the pseudo-dog's collection is registered only
-        // while a flag of the object is clear, which state the flag marks
-        // being unestablished (CH-25 5.1): always (our choice).
-        "SM_P_DOG" | "SM_DOG_P" | "SM_DOG_F" => &PSEUDO_DOG_COLLECTIONS,
+        "SM_P_DOG" | "SM_DOG_P" | "SM_DOG_F" if !old_corpse => &PSEUDO_DOG_COLLECTIONS,
         _ => &[],
     }
+}
+
+/// A game hour in game milliseconds.
+const HOUR_MS: f64 = 3_600_000.0;
+
+/// `[monsters_common] corpse_remove_game_time_interval` of `system` (CH-25
+/// 5.1), game hours, in game milliseconds.
+///
+/// TODO(#1798): how the key is read is unestablished: a plain read as
+/// a float (ours), so a missing section or key is the configuration
+/// reader's fatal error (`ltx-config` 11).
+pub fn corpse_remove_interval(system: &Config) -> Result<u64, String> {
+    let text = (system.read("monsters_common", "corpse_remove_game_time_interval"))
+        .map_err(|e| e.to_string())?;
+    Ok((f64::from(value::float(text).max(0.0)) * HOUR_MS) as u64)
+}
+
+/// The creature's old-corpse flag as its model choice at spawning leaves
+/// it (CH-25 5.1): set only when it is spawned dead (`health` at or below
+/// 0) with a recorded game time of death (`death_time` not 0), its id
+/// field at −1 (`story_id`: believed the story id) and the game time `now`
+/// more than `interval` game ms after `death_time`.
+pub fn old_corpse(health: f32, death_time: u64, story_id: i32, now: u64, interval: u64) -> bool {
+    health <= 0.0 && death_time != 0 && story_id == -1 && now > death_time.saturating_add(interval)
 }
 
 /// A configuration value as the game's text.
@@ -472,17 +494,19 @@ impl super::ScriptSounds {
     /// then the kind's own ([`kind_collections`] of `class_id`), read
     /// unconditionally; [`MONSTER_ITEMS`] items each, the bone
     /// [`DEFAULT_BONE`] (a fixed text) and an empty sound prefix.
+    /// `old_corpse` is the creature's old-corpse flag ([`old_corpse`]).
     pub fn register_monster_collections(
         &mut self,
         id: u16,
         class_id: &str,
+        old_corpse: bool,
         section: Option<Section>,
     ) -> Result<(), String> {
         let optional = MONSTER_COLLECTIONS.iter().filter_map(|c| {
             let value = section.and_then(|s| s.get(c.key))?;
             Some(Ok((c, bytes(value.unwrap_or("")))))
         });
-        let own = kind_collections(class_id).iter().map(|c| {
+        let own = kind_collections(class_id, old_corpse).iter().map(|c| {
             let value = match section {
                 Some(s) => s.read(c.key).map_err(|e| e.to_string())?,
                 None => return Err(format!("no section for the key {}", c.key)),

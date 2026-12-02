@@ -1270,6 +1270,21 @@ mod sound {
     fn the_sound_players_life() {
         section(checks::sound_player);
     }
+
+    #[test]
+    fn the_stalkers_collections() {
+        section(checks::stalker_collections);
+    }
+
+    #[test]
+    fn the_monsters_collections() {
+        section(checks::monster_collections);
+    }
+
+    #[test]
+    fn the_pseudo_dogs_collection() {
+        section(checks::pseudo_dog_collection);
+    }
 }
 
 /// The simulation registry's checks, one test per section of

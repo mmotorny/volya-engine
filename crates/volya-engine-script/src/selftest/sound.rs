@@ -57,6 +57,10 @@ pub const SECTIONS: &[(&str, Check)] = &[
     ("CH-25 the sound player's life", sound_player),
     ("CH-25 4 the stalker's collections", stalker_collections),
     ("CH-25 5.1 the monster's collections", monster_collections),
+    (
+        "CH-25 5.1 the pseudo-dog's collection",
+        pseudo_dog_collection,
+    ),
 ];
 
 /// Runs every check; `Err` lists the failures.
@@ -1011,7 +1015,7 @@ pub fn monster_collections() -> Result<(), String> {
     let config = ltx::parse(text.as_bytes()).map_err(|e| e.to_string())?;
     let mut s = t.sounds.borrow_mut();
     s.creatures.players.entry(DOG).or_default().prefix = Some(b"talk\\".to_vec());
-    s.register_monster_collections(DOG, "SM_DOG_S", config.section("dog"))?;
+    s.register_monster_collections(DOG, "SM_DOG_S", false, config.section("dog"))?;
     let player = &s.creatures.players[&DOG];
     let ids: Vec<u32> = player.collections.keys().copied().collect();
     ensure(ids == [1, 7], || format!("ids {ids:?}"))?;
@@ -1024,13 +1028,95 @@ pub fn monster_collections() -> Result<(), String> {
             && die.sounds == [b"b1".to_vec()],
         || format!("sound_idle {idle:?}, sound_die {die:?}"),
     )?;
-    s.register_monster_collections(BOX, "SM_BURER", config.section("burer"))?;
+    s.register_monster_collections(BOX, "SM_BURER", false, config.section("burer"))?;
     let ids: Vec<u32> = (s.creatures.players[&BOX].collections.keys())
         .copied()
         .collect();
     ensure(ids == [16384, 16385], || format!("burer {ids:?}"))?;
-    let missing = s.register_monster_collections(PLAYER, "SM_BLOOD", config.section("bad"));
+    let missing = s.register_monster_collections(PLAYER, "SM_BLOOD", false, config.section("bad"));
     ensure(missing.is_err(), || {
         "a bloodsucker's missing key registers".into()
     })
+}
+
+/// CH-25 5.1: the pseudo-dog's collection, also the psy dog's and its
+/// phantom's, only while the old-corpse flag is clear; the flag set for a
+/// creature spawned dead, with a death time, story id −1 and more than
+/// `corpse_remove_game_time_interval` game hours past its death time.
+pub fn pseudo_dog_collection() -> Result<(), String> {
+    use crate::sound::creatures::{corpse_remove_interval, old_corpse};
+    let t = state()?;
+    let text = "[pseudo_dog]\r\nsound_idle = a\r\nsound_psy_attack = b\r\n";
+    let config = ltx::parse(text.as_bytes()).map_err(|e| e.to_string())?;
+    let mut s = t.sounds.borrow_mut();
+    let mut ids = Vec::new();
+    for (i, (class_id, old)) in [
+        ("SM_P_DOG", false),
+        ("SM_DOG_P", false),
+        ("SM_DOG_F", false),
+        ("SM_P_DOG", true),
+        ("SM_DOG_P", true),
+        ("SM_DOG_F", true),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let id = 100 + i as u16;
+        s.register_monster_collections(id, class_id, old, config.section("pseudo_dog"))?;
+        let got: Vec<u32> = (s.creatures.players[&id].collections.keys())
+            .copied()
+            .collect();
+        ids.push(got);
+    }
+    let alive = vec![1, 16384];
+    let corpse = vec![1];
+    ensure(
+        ids == [
+            alive.clone(),
+            alive.clone(),
+            alive,
+            corpse.clone(),
+            corpse.clone(),
+            corpse,
+        ],
+        || format!("collections {ids:?}"),
+    )?;
+    let attack = &s.creatures.players[&100].collections[&16384];
+    ensure(
+        (attack.ai_type, attack.priority, attack.mask) == (0x2000_2000, 11, 0x80),
+        || format!("sound_psy_attack {attack:?}"),
+    )?;
+    // The interval: the key's game hours; a missing key or section is the
+    // reader's fatal error.
+    let hour = 3_600_000;
+    let config = ltx::parse(b"[monsters_common]\r\ncorpse_remove_game_time_interval = 2.5\r\n")
+        .map_err(|e| e.to_string())?;
+    let no_key = ltx::parse(b"[monsters_common]\r\n").map_err(|e| e.to_string())?;
+    let no_section = ltx::parse(b"[other]\r\n").map_err(|e| e.to_string())?;
+    ensure(
+        corpse_remove_interval(&config) == Ok(5 * hour / 2)
+            && corpse_remove_interval(&no_key).is_err()
+            && corpse_remove_interval(&no_section).is_err(),
+        || "corpse_remove_game_time_interval".into(),
+    )?;
+    // The flag: each condition alone clears it; "more than" the interval.
+    let (death, interval) = (10 * hour, 2 * hour);
+    let after = death + interval + 1;
+    let cases = [
+        (old_corpse(0.0, death, -1, after, interval), true),
+        (old_corpse(-1.0, death, -1, after, interval), true),
+        (old_corpse(0.5, death, -1, after, interval), false),
+        (old_corpse(0.0, 0, -1, after, interval), false),
+        (old_corpse(0.0, death, 7, after, interval), false),
+        (
+            old_corpse(0.0, death, -1, death + interval, interval),
+            false,
+        ),
+        (old_corpse(0.0, death, -1, death, interval), false),
+    ];
+    let wrong: Vec<usize> = (cases.iter().enumerate())
+        .filter(|(_, (got, want))| got != want)
+        .map(|(i, _)| i)
+        .collect();
+    ensure(wrong.is_empty(), || format!("old corpse cases {wrong:?}"))
 }

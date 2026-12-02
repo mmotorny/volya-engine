@@ -57,6 +57,7 @@ use crate::script::services::{Camera as DeviceCamera, EngineServices};
 use crate::script::simulation::Event as SimulationEvent;
 use crate::script::simulation::GameServerObjects;
 use crate::script::simulation_objects::Creation;
+use crate::script::sound::creatures;
 use crate::script::story::{Event as StoryEvent, Icon, SharedInfoPortions, SharedNews, Story};
 use crate::script::window_files::WindowFiles;
 use crate::script::{Error, ErrorKind};
@@ -1330,7 +1331,27 @@ pub fn spawn_client_object(
         let registered = match object.record.kind() {
             Kind::Monster => {
                 let class_id = object.record.class_id.as_str();
-                sounds.register_monster_collections(object.id, class_id, section)
+                // Its old-corpse flag as its model choice set it, before
+                // the reload (5.1); the interval read only for a creature
+                // spawned dead with a death time (TODO(#1798): when it is
+                // read is unestablished).
+                let old_corpse = match object.record.object.creature() {
+                    Some(c) if c.health <= 0.0 && c.death_time != 0 => {
+                        creatures::corpse_remove_interval(system).map(|interval| {
+                            creatures::old_corpse(
+                                c.health,
+                                c.death_time,
+                                object.record.object.object_block().story_id,
+                                scripts.objects().borrow().game_time,
+                                interval,
+                            )
+                        })
+                    }
+                    _ => Ok(false),
+                };
+                old_corpse.and_then(|old| {
+                    sounds.register_monster_collections(object.id, class_id, old, section)
+                })
             }
             Kind::Stalker => {
                 let player = sounds.creatures.players.entry(object.id).or_default();
