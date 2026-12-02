@@ -22,6 +22,8 @@ Builds on (not repeated):
   collision passes, merged groups, the step and the list of active objects;
 - `docs/behavior/physics-scope.md` (cited as `scope`; terms *body*, *shell*, *step*);
 - `docs/behavior/climbing.md` (cited as `climbing`): the climbing states of a character body (2.2);
+- `docs/formats/ltx-config.md`: how an integer value is interpreted (7), the reader's fatal errors (11);
+- `docs/behavior/script-api-time.md`: the game clock `game.get_game_time()` reads (3.1);
 - `docs/behavior/object-visibility.md` (cited as `vis`): the engine's spatial index, the place update of a game
   object and which objects get a client update in a frame (2.1, 2.3);
 - not approved, cited by name: collision damage PH-12 (`collision-damage.md`: what a creature's crash speeds and kept
@@ -41,7 +43,8 @@ Conventions:
   marked **believed**; what could not be established is marked **unestablished**; **derived** marks a consequence of
   stated rules.
 - Bracketed ids are the checks reproducing a statement: functions of `checks.py` in the dirty workspace's
-  `checks/character-bodies/` (`python3 -I checks.py` runs them all).
+  `checks/character-bodies/` (`python3 -I checks.py` runs them all), and K1 – K5 of `r1798.py` there (`python3 -I
+  r1798.py`).
 
 ## 1. Configuration
 
@@ -131,6 +134,23 @@ The body is destroyed [M3]:
   (**believed**: these two events are attaching and detaching);
 - while a poltergeist is in its hidden state (on entering it; made again on leaving it, at the position kept for it);
 - when the creature goes offline (its object is destroyed).
+
+How the interval is read [K1–K5]:
+
+- `[monsters_common] corpse_remove_game_time_interval` is read at that model choice only, and only for a creature that
+  has passed the other three tests (dead, id field −1, death time non-zero); every such choice reads it afresh, no
+  value is kept, and nothing else reads the key [K1, K2].
+- It is read as an unsigned 32-bit integer (`ltx-config.md` 7, Integer: the `atoi` prefix of the value, so a
+  fraction is dropped and a negative value becomes 2³² plus it) [K4]. A missing `[monsters_common]` section or a
+  missing key is the configuration reader's fatal error (`ltx-config.md` 11); it is raised only when such a creature
+  is spawned, not at loading [K2, K4].
+- Its value N is in game hours. The creature is an old corpse when the game time (the clock `game.get_game_time()`
+  reads, `script-api-time.md` 3.1, in milliseconds) is greater than its death time plus N × 3,600,000, compared as
+  unsigned 64-bit numbers (the product exact, the sum taken mod 2⁶⁴); a game time equal to that sum is not old [K3].
+  No rounding takes place: both times are whole milliseconds. **Disputed in review:** the game time compared is the
+  client game clock's reading (`script-api-time.md` 3.2) in every case, not the clock `game.get_game_time()` reads:
+  that call reads the simulation clock whenever the simulation exists (3.1) and the client game clock only otherwise.
+- The data has N = 36: 129,600,000 game milliseconds [K5].
 
 ## 3. Moving a walking creature
 
@@ -567,7 +587,7 @@ A novice stalker of `l01_escape` walking to its seat (`walk` 7) at 1.8 m/s (**de
 
 - Date: 2026-12-02; revised 2026-12-02 (section 3.2: attached objects, the collidable mark of physics objects,
   vehicles, inventory boxes, items, weapons and artefacts, the ladder's shape, when the walking step runs; section
-  3.4: the kept travel point's memory).
+  3.4: the kept travel point's memory); revised 2026-12-02 (section 2.2: how the old-corpse interval is read).
 - Edition: S.T.A.L.K.E.R.: Shadow of Chernobyl, Russian edition (GOG), archives `gamedata.db0` … `gamedata.dbd`
   (merged view); binaries `bin\xrGame.dll`, `bin\XR_3DA.exe` and `bin\xrCore.dll`.
 - Data examined: the configuration tree from `config\system.ltx` (every creature section with its `material`, the
@@ -580,15 +600,15 @@ A novice stalker of `l01_escape` walking to its seat (`walk` 7) at 1.8 m/s (**de
   push, the common character step's flags, the other creatures' contact callback, the spacing type routines and their
   callers, the burer's and poltergeist's telekinesis gathering and key loading, the shell and element queries they
   use, the creatures' material keeper and their corpse rule, the travel-point searches and directions of the drive,
-  the contact callbacks' material tests, the making of the movement and every writer of its "placed" mark and kept
+  the contact callbacks' material tests, the reading of the old-corpse interval and its comparison, the making of the movement and every writer of its "placed" mark and kept
   travel point, the fallbacks of the travel-point searches, the object kinds' sphere reports, spawns and disabling
   calls, the ladder's radius, the object factory's class registrations, the enabling and disabling calls of every
   object class and the routines they belong to, the creatures' client update and the level's and game's frame steps;
   of `bin\XR_3DA.exe` the nearest-object
   query, the spatial index (insertion, moving, box query, bounds), the objects' spheres, their refresh in the common
   updates and their collidable mark, the shape form's bounds, attaching and detaching, the object list's per-frame
-  update and its requests, the frame steps' order; of `bin\xrCore.dll` the engine's allocator and pool; type
-  information of the binaries' classes; constants read from the binaries. No execution or debugging; the game was not
+  update and its requests, the frame steps' order; of `bin\xrCore.dll` the engine's allocator and pool, the configuration reader's integer read and its errors; type
+  information of the binaries' classes; constants read from the binaries; a search of every shipped binary in `bin\` for the old-corpse interval's key name. No execution or debugging; the game was not
   run. The checks in `checks/character-bodies/` reproduce every fact.
 - No leaked source code, derived projects or third-party documentation of the engine were used.
 
