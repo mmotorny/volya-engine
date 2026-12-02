@@ -4,9 +4,6 @@
 //! The offline simulation on a small synthetic world: two levels, a 7 m
 //! grid of level vertices on the first, and a handful of objects.
 
-use std::cell::RefCell;
-use std::rc::Rc;
-
 use super::*;
 use volya_engine_formats::cross_table::CrossTable;
 use volya_engine_formats::game_graph::{GameGraph, GraphEdge, GraphLevel, GraphVertex};
@@ -487,66 +484,39 @@ fn location_updates() {
     assert_eq!((b.game_graph_vertex, b.level_graph_node), (1, 5_000));
 }
 
-/// Scripts giving every object smart terrain `terrain` and path `path`,
-/// counting looks.
-struct Fixed {
-    accept: bool,
-    path: &'static str,
-    looks: Rc<RefCell<u32>>,
+/// The target a task naming path `name` gives (7.3): its point 0.
+fn task_target(sim: &Simulation, name: &str) -> Target {
+    let p = &sim.paths.get(name).unwrap().points[0];
+    Target {
+        game_vertex: p.game_vertex,
+        level_vertex: p.level_vertex,
+        position: p.position,
+    }
 }
 
-impl SmartTerrains for Fixed {
-    fn suitability(&mut self, _: u16, _: u16) -> Option<f32> {
-        *self.looks.borrow_mut() += 1;
-        self.accept.then_some(1.0)
-    }
+/// Object `id` with smart terrain `terrain` and the target of path `path`,
+/// the scheduled updates the test's to run ([`step`]).
+fn travelling(sim: &mut Simulation, id: u16, terrain: u16, path: &str) {
+    let target = task_target(sim, path);
+    let o = sim.object_mut(id).unwrap();
+    o.record.object.monster_like_mut().unwrap().smart_terrain_id = terrain;
+    o.travel.as_mut().unwrap().target = target;
+    sim.schedule_by_scripts();
+}
 
-    fn join(&mut self, _: u16, _: u16) {}
-
-    fn task(&mut self, _: u16, _: u16) -> Option<String> {
-        Some(self.path.into())
+/// A simulation update at `now`, each scheduled update due a movement
+/// update (7.1 step 3, the task's target already set).
+fn step(sim: &mut Simulation, now: u64) {
+    sim.update(now, 10.0, 5).unwrap();
+    for id in sim.take_scheduled() {
+        if sim.scheduled_update_applies(id) {
+            sim.movement_update(id, now, 10.0);
+        }
     }
 }
 
 #[test]
-fn smart_terrain_choice_and_its_interval() {
-    let records = vec![
-        actor([0.0, 0.0, 7.0], 2, 10),
-        flesh(1, 1, 110, [7.0, 0.0, 0.0]),
-        smart_terrain(2),
-    ];
-    let mut sim = simulation(records, config(0.5, 1.0));
-    let looks = Rc::new(RefCell::new(0));
-    sim.set_scripts(Box::new(Fixed {
-        accept: false,
-        path: "to_3",
-        looks: looks.clone(),
-    }));
-    sim.update(START, 10.0, 5).unwrap();
-    assert_eq!(*looks.borrow(), 1);
-    // Not before 15 game minutes have passed since the last look.
-    sim.update(START + 14 * 60 * SECOND, 10.0, 5).unwrap();
-    assert_eq!(*looks.borrow(), 1);
-    sim.update(START + 15 * 60 * SECOND, 10.0, 5).unwrap();
-    assert_eq!(*looks.borrow(), 2);
-    // Accepted: it joins, and its first movement update only starts the
-    // clock.
-    sim.set_scripts(Box::new(Fixed {
-        accept: true,
-        path: "to_3",
-        looks: looks.clone(),
-    }));
-    sim.update(START + 30 * 60 * SECOND, 10.0, 5).unwrap();
-    let o = sim.object(1).unwrap();
-    assert_eq!(o.record.object.monster_like().unwrap().smart_terrain_id, 2);
-    let t = o.travel.as_ref().unwrap();
-    assert_eq!((t.last_look, t.clock), (0, START + 30 * 60 * SECOND));
-    assert_eq!(t.target.game_vertex, 3);
-    assert!(t.path.is_empty());
-}
-
-#[test]
-fn travel_over_game_time() {
+fn a_smart_terrain_without_scripts_gives_no_task() {
     let records = vec![actor([0.0, 0.0, 7.0], 2, 10), flesh(1, 0, 0, [0.0; 3])];
     let mut sim = simulation(records, config(0.5, 1.0));
     sim.object_mut(1)
@@ -556,12 +526,83 @@ fn travel_over_game_time() {
         .monster_like_mut()
         .unwrap()
         .smart_terrain_id = 9;
-    let looks = Rc::new(RefCell::new(0));
-    sim.set_scripts(Box::new(Fixed {
-        accept: false,
-        path: "to_3",
-        looks,
-    }));
+    assert!(sim.update(START, 10.0, 5).is_err());
+}
+
+#[test]
+fn smart_terrain_look_and_its_interval() {
+    let records = vec![
+        actor([0.0, 0.0, 7.0], 2, 10),
+        flesh(1, 1, 110, [7.0, 0.0, 0.0]),
+        smart_terrain(2),
+    ];
+    let mut sim = simulation(records, config(0.5, 1.0));
+    // Without scripts the scheduled update looks; none accepts.
+    sim.update(START, 10.0, 5).unwrap();
+    let last_look = |sim: &Simulation| sim.object(1).unwrap().travel.as_ref().unwrap().last_look;
+    assert_eq!(last_look(&sim), START);
+    // Not before 15 game minutes have passed since the last look.
+    assert_eq!(sim.smart_terrain_look(1, START + 14 * 60 * SECOND), None);
+    let later = START + 15 * 60 * SECOND;
+    assert_eq!(sim.smart_terrain_look(1, later), Some(vec![2]));
+    assert_eq!(last_look(&sim), later);
+    // Taking a smart terrain sets the id at once; the look's end resets
+    // the time of the last look; then it no longer looks.
+    sim.take_smart_terrain(1, 2);
+    let o = sim.object(1).unwrap();
+    assert_eq!(o.record.object.monster_like().unwrap().smart_terrain_id, 2);
+    assert_eq!(last_look(&sim), later);
+    assert!(sim.is_registered_smart_terrain(2) && !sim.is_registered_smart_terrain(1));
+    sim.joined_smart_terrain(1);
+    assert_eq!(last_look(&sim), 0);
+    assert_eq!(sim.smart_terrain_look(1, later + HOUR_MS), None);
+    // Scripts turned the choice off.
+    sim.object_mut(1)
+        .unwrap()
+        .record
+        .object
+        .monster_like_mut()
+        .unwrap()
+        .smart_terrain_id = NO_ID;
+    sim.object_mut(1)
+        .unwrap()
+        .travel
+        .as_mut()
+        .unwrap()
+        .can_choose = false;
+    assert_eq!(sim.smart_terrain_look(1, later + HOUR_MS), None);
+}
+
+#[test]
+fn scripts_take_the_scheduled_updates() {
+    let records = vec![
+        actor([0.0, 0.0, 7.0], 2, 10),
+        flesh(1, 1, 110, [7.0, 0.0, 0.0]),
+        smart_terrain(2),
+    ];
+    let mut sim = simulation(records, config(0.5, 1.0));
+    sim.schedule_by_scripts();
+    sim.update(START, 10.0, 5).unwrap();
+    sim.update(START + SECOND, 10.0, 5).unwrap();
+    // Due once per update; nothing of the update ran.
+    assert_eq!(sim.take_scheduled(), [1, 1]);
+    assert!(sim.take_scheduled().is_empty());
+    assert_eq!(sim.object(1).unwrap().travel.as_ref().unwrap().last_look, 0);
+    assert!(sim.scheduled_update_applies(1));
+    sim.object_mut(1)
+        .unwrap()
+        .record
+        .object
+        .object_block_mut()
+        .state_flags &= !0x10;
+    assert!(!sim.scheduled_update_applies(1));
+}
+
+#[test]
+fn travel_over_game_time() {
+    let records = vec![actor([0.0, 0.0, 7.0], 2, 10), flesh(1, 0, 0, [0.0; 3])];
+    let mut sim = simulation(records, config(0.5, 1.0));
+    travelling(&mut sim, 1, 9, "to_3");
     let at = |sim: &Simulation| {
         let o = sim.object(1).unwrap();
         let t = o.travel.as_ref().unwrap();
@@ -570,21 +611,21 @@ fn travel_over_game_time() {
         (o.record.object.object_block().game_graph_vertex, progress)
     };
     // The clock starts.
-    sim.update(START, 10.0, 5).unwrap();
+    step(&mut sim, START);
     assert_eq!(at(&sim), (0, 0.0));
     // 50 game seconds at ×10 and 1 m/s on the current level: 5 m of the
     // 7 m edge 0 → 1 (the search takes 0 → 1 → 3, 14 m, over 0 → 2 → 3).
-    sim.update(START + 50 * SECOND, 10.0, 5).unwrap();
+    step(&mut sim, START + 50 * SECOND);
     assert_eq!(
         sim.object(1).unwrap().travel.as_ref().unwrap().path,
         [0, 1, 3]
     );
     assert_eq!(at(&sim), (0, 5.0));
     // The same time again (paused or hidden): nothing.
-    sim.update(START + 50 * SECOND, 10.0, 5).unwrap();
+    step(&mut sim, START + 50 * SECOND);
     assert_eq!(at(&sim), (0, 5.0));
     // 30 s more: arrives at 1 after 2 m, the remaining 1 m on 1 → 3.
-    sim.update(START + 80 * SECOND, 10.0, 5).unwrap();
+    step(&mut sim, START + 80 * SECOND);
     let (v, p) = at(&sim);
     assert_eq!(v, 1);
     assert!((p - 1.0).abs() < 1e-4, "{p}");
@@ -593,12 +634,12 @@ fn travel_over_game_time() {
         [7.0, 0.0, 0.0]
     );
     // 60 s more: at the target's game vertex, at its level point.
-    sim.update(START + 140 * SECOND, 10.0, 5).unwrap();
+    step(&mut sim, START + 140 * SECOND);
     assert_eq!(at(&sim), (3, 0.0));
     let o = sim.object(1).unwrap();
     assert_eq!(o.record.header.position, [7.0, 0.0, 7.0]);
     // The next movement update takes the target's position (7.5 step 3).
-    sim.update(START + 141 * SECOND, 10.0, 5).unwrap();
+    step(&mut sim, START + 141 * SECOND);
     let o = sim.object(1).unwrap();
     assert_eq!(o.record.header.position, [7.0, 0.0, 6.3]);
     assert_eq!(o.record.object.object_block().level_graph_node, 119);
@@ -609,25 +650,14 @@ fn travel_off_the_current_level_uses_going_speed() {
     let records = vec![actor([0.0, 0.0, 7.0], 2, 10), flesh(1, 4, 0, [0.0; 3])];
     let mut sim = simulation(records, config(0.5, 1.0));
     sim.paths = PatrolPaths::from_paths(vec![path("far", 5, 1, [100.0, 0.0, 0.0])]);
-    sim.object_mut(1)
-        .unwrap()
-        .record
-        .object
-        .monster_like_mut()
-        .unwrap()
-        .smart_terrain_id = 9;
-    sim.set_scripts(Box::new(Fixed {
-        accept: false,
-        path: "far",
-        looks: Rc::new(RefCell::new(0)),
-    }));
-    sim.update(START, 10.0, 5).unwrap();
-    sim.update(START + 100 * SECOND, 10.0, 5).unwrap();
+    travelling(&mut sim, 1, 9, "far");
+    step(&mut sim, START);
+    step(&mut sim, START + 100 * SECOND);
     // 100 game s / 10 · 2 m/s.
     let t = sim.object(1).unwrap().travel.as_ref().unwrap().clone();
     assert!((t.progress - 20.0).abs() < 1e-4);
     // Arriving on another level: still not in the current level's list.
-    sim.update(START + 600 * SECOND, 10.0, 5).unwrap();
+    step(&mut sim, START + 600 * SECOND);
     assert_eq!(
         sim.object(1)
             .unwrap()

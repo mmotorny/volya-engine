@@ -13,9 +13,14 @@
 //! not saved (online state, travel state, the times of the last
 //! smart-terrain look) is kept beside it.
 //!
-//! The smart terrains' scripts (acceptance, suitability, joining, tasks,
-//! 7.2, 7.3) are behind [`SmartTerrains`]; without scripts no object joins
-//! one, so nothing travels.
+//! The smart terrains' answers (acceptance, suitability, joining, tasks,
+//! 7.2, 7.3) are their server objects' methods (script API J 3.8, 5.9),
+//! which the scripts' brains ask between this simulation's steps
+//! ([`Simulation::smart_terrain_look`], [`Simulation::take_smart_terrain`])
+//! once the scripts run its scheduled updates
+//! ([`Simulation::schedule_by_scripts`]). Without scripts the engine's own
+//! methods answer: no smart terrain accepts anyone (J 3.8), so nothing
+//! travels unless it has one already.
 
 pub mod graph;
 pub mod level_graph;
@@ -97,33 +102,10 @@ impl AlifeConfig {
     }
 }
 
-/// The smart terrains' scripts (7.2, 7.3; `scripts\smart_terrain.script`).
-pub trait SmartTerrains {
-    /// Whether smart terrain `terrain` accepts object `object`, and if so
-    /// how suitable it is.
-    fn suitability(&mut self, terrain: u16, object: u16) -> Option<f32>;
-    /// Object `object` joins smart terrain `terrain`.
-    fn join(&mut self, terrain: u16, object: u16);
-    /// The patrol path smart terrain `terrain` gives object `object` as its
-    /// task.
-    fn task(&mut self, terrain: u16, object: u16) -> Option<String>;
-}
-
-/// No scripts: no smart terrain accepts anyone.
-#[derive(Clone, Copy, Debug, Default)]
-pub struct NoScripts;
-
-impl SmartTerrains for NoScripts {
-    fn suitability(&mut self, _: u16, _: u16) -> Option<f32> {
-        None
-    }
-
-    fn join(&mut self, _: u16, _: u16) {}
-
-    fn task(&mut self, _: u16, _: u16) -> Option<String> {
-        None
-    }
-}
+/// The best suitability before a look asks any smart terrain (7.2): the
+/// most negative single-precision float; a smart terrain is taken when its
+/// suitability is strictly greater than the best so far.
+pub const LEAST_SUITABILITY: f32 = f32::MIN;
 
 /// An object of the simulation.
 #[derive(Clone, Debug)]
@@ -416,7 +398,11 @@ pub struct Simulation {
     actor_items: Range<u16>,
     /// The next id the pool hands out.
     next_id: u16,
-    scripts: Box<dyn SmartTerrains>,
+    /// Whether the scripts run the scheduled updates
+    /// ([`Simulation::schedule_by_scripts`]).
+    scheduled_by_scripts: bool,
+    /// The scheduled objects due since the scripts last took them.
+    scheduled: Vec<u16>,
     /// The specific characters taken (character-identity.md 2.1).
     in_use: InUse,
 }
@@ -458,14 +444,24 @@ impl Simulation {
             smart_terrains: BTreeSet::new(),
             actor_items: 0..0,
             next_id: 1,
-            scripts: Box::new(NoScripts),
+            scheduled_by_scripts: false,
+            scheduled: Vec::new(),
             in_use: InUse::default(),
         }
     }
 
-    /// Sets the smart terrains' scripts.
-    pub fn set_scripts(&mut self, scripts: Box<dyn SmartTerrains>) {
-        self.scripts = scripts;
+    /// The scripts run the scheduled updates from now on (script API J
+    /// 5.7: a scheduled object's update is its server object's `update()`):
+    /// each [`Simulation::update`] only selects the objects due (7.1), which
+    /// [`Simulation::take_scheduled`] hands over.
+    pub fn schedule_by_scripts(&mut self) {
+        self.scheduled_by_scripts = true;
+    }
+
+    /// The scheduled objects due since the last call, in the order their
+    /// updates are due (7.1), once [`Simulation::schedule_by_scripts`].
+    pub fn take_scheduled(&mut self) -> Vec<u16> {
+        std::mem::take(&mut self.scheduled)
     }
 
     /// A New Game (8.1) from spawn file `spawn_file`, class ids from
@@ -878,13 +874,14 @@ impl Simulation {
     }
 
     /// One simulation update at game time `now` (6.2): the switch pass,
-    /// then the scheduled updates. `normal_time_factor` is the game-time
-    /// chunk's second factor (7.5), `hour` the game hour (the scripts'
-    /// switch rules, 6.5.4).
-    pub fn update(&mut self, now: u64, normal_time_factor: f32, hour: u32) -> io::Result<Changes> {
+    /// then the scheduled updates. `hour` is the game hour (the scripts'
+    /// switch rules, 6.5.4). The game-time chunk's second factor, which
+    /// movement reads (7.5), goes unused here: only the scripts' brain
+    /// updates move objects ([`Simulation::schedule_by_scripts`]).
+    pub fn update(&mut self, now: u64, _normal_time_factor: f32, hour: u32) -> io::Result<Changes> {
         let mut changes = Changes::default();
         self.switch_pass(now, hour, &mut changes)?;
-        self.scheduled_updates(now, normal_time_factor);
+        self.scheduled_updates(now)?;
         Ok(changes)
     }
 
@@ -1206,8 +1203,9 @@ impl Simulation {
 
     /// The scheduled updates of one simulation update (7.1): at most
     /// `objects_per_update` scheduled objects in increasing id from after
-    /// the last one served, wrapping around, each once.
-    fn scheduled_updates(&mut self, now: u64, normal_time_factor: f32) {
+    /// the last one served, wrapping around, each once. Once the scripts
+    /// run them, the objects due are kept for [`Simulation::take_scheduled`].
+    fn scheduled_updates(&mut self, now: u64) -> io::Result<()> {
         let n = self.config.objects_per_update;
         let mut order = std::mem::take(&mut self.order);
         order.clear();
@@ -1219,39 +1217,48 @@ impl Simulation {
             ),
             None => order.extend(self.schedule.iter().take(n)),
         }
-        for &id in &order {
-            self.schedule_cursor = Some(id);
-            self.scheduled_update(id, now, normal_time_factor);
+        self.schedule_cursor = order.last().copied().or(self.schedule_cursor);
+        let mut result = Ok(());
+        if self.scheduled_by_scripts {
+            self.scheduled.extend_from_slice(&order);
+        } else {
+            for &id in &order {
+                result = self.scheduled_update(id, now);
+                if result.is_err() {
+                    break;
+                }
+            }
         }
         self.order = order;
+        result
     }
 
-    /// A stalker's or monster's scheduled update (7.1): with state flags
-    /// 0x08, 0x10 and 0x20 and health above 0.001, the smart-terrain
-    /// choice, then, with a smart terrain, its target and a movement update.
-    fn scheduled_update(&mut self, id: u16, now: u64, normal_time_factor: f32) {
-        let Some(o) = self.objects.get(&id) else {
-            return;
-        };
-        let flags = o.record.object.object_block().state_flags;
-        if flags & STATE_SCHEDULED != STATE_SCHEDULED
-            || !o.health().is_some_and(|h| h > SCHEDULE_HEALTH)
-        {
-            return;
+    /// Whether a stalker's or monster's scheduled update does anything
+    /// (7.1): its state flags have 0x08, 0x10 and 0x20 and its health is
+    /// above 0.001.
+    pub fn scheduled_update_applies(&self, id: u16) -> bool {
+        self.objects.get(&id).is_some_and(|o| {
+            o.record.object.object_block().state_flags & STATE_SCHEDULED == STATE_SCHEDULED
+                && o.health().is_some_and(|h| h > SCHEDULE_HEALTH)
+        })
+    }
+
+    /// A stalker's or monster's scheduled update (7.1) without scripts:
+    /// the smart terrains answer with the engine's own methods (script API
+    /// J 3.8), so the look (7.2) finds none that accepts, and an object
+    /// with a smart terrain gets no task, which taking the target reads
+    /// through (7.3: believed the program fails), an error.
+    fn scheduled_update(&mut self, id: u16, now: u64) -> io::Result<()> {
+        if !self.scheduled_update_applies(id) {
+            return Ok(());
         }
-        self.choose_smart_terrain(id, now);
-        let Some(terrain) = self.smart_terrain(id).filter(|&t| t != NO_ID) else {
-            return;
-        };
-        if let Some(target) = self
-            .scripts
-            .task(terrain, id)
-            .and_then(|name| self.path_target(&name))
-            && let Some(t) = self.objects.get_mut(&id).and_then(|o| o.travel.as_mut())
-        {
-            t.target = target;
+        self.smart_terrain_look(id, now);
+        match self.smart_terrain(id) {
+            Some(t) if t != NO_ID => Err(invalid(format!(
+                "object {id}: its smart terrain {t} gave no task"
+            ))),
+            _ => Ok(()),
         }
-        self.movement_update(id, now, normal_time_factor);
     }
 
     /// The smart-terrain id of `id`'s Monster-like block.
@@ -1266,58 +1273,47 @@ impl Simulation {
         )
     }
 
-    /// 7.2: without a smart terrain, allowed to and with
-    /// `smart_terrain_choose_interval` passed since the last look, the
-    /// object asks every smart terrain in increasing id and joins the most
-    /// suitable that accepts it (of equals the first).
-    pub fn choose_smart_terrain(&mut self, id: u16, now: u64) {
+    /// The look of 7.2: without a smart terrain, allowed to and with
+    /// `smart_terrain_choose_interval` passed since the last look, object
+    /// `id` records `now` as the time of its last look and asks every smart
+    /// terrain, whose ids this gives in increasing id; `None` when it does
+    /// not look. Each smart terrain more suitable than the best so far
+    /// (from [`LEAST_SUITABILITY`]) is taken at once
+    /// ([`Simulation::take_smart_terrain`]).
+    pub fn smart_terrain_look(&mut self, id: u16, now: u64) -> Option<Vec<u16>> {
         if self.smart_terrain(id) != Some(NO_ID) {
-            return;
+            return None;
         }
-        let Some(t) = self.objects.get_mut(&id).and_then(|o| o.travel.as_mut()) else {
-            return;
-        };
+        let t = self.objects.get_mut(&id)?.travel.as_mut()?;
         if !t.can_choose || now.saturating_sub(t.last_look) < t.config.choose_interval {
-            return;
+            return None;
         }
         t.last_look = now;
-        let mut best: Option<(f32, u16)> = None;
-        for &terrain in &self.smart_terrains {
-            if let Some(s) = self.scripts.suitability(terrain, id)
-                && best.is_none_or(|(b, _)| s > b)
-            {
-                best = Some((s, terrain));
-            }
-        }
-        if let Some((_, terrain)) = best {
-            let o = self.objects.get_mut(&id).expect("object");
-            if let Some(m) = o.record.object.monster_like_mut() {
-                m.smart_terrain_id = terrain;
-            }
-            if let Some(t) = o.travel.as_mut() {
-                t.last_look = 0;
-            }
-            self.scripts.join(terrain, id);
+        Some(self.smart_terrains.iter().copied().collect())
+    }
+
+    /// During a look (7.2), object `id` takes smart terrain `terrain`, more
+    /// suitable than the best so far: its smart-terrain id becomes
+    /// `terrain` at once, so the smart terrains asked after it see that id.
+    pub fn take_smart_terrain(&mut self, id: u16, terrain: u16) {
+        if let Some(m) =
+            (self.objects.get_mut(&id)).and_then(|o| o.record.object.monster_like_mut())
+        {
+            m.smart_terrain_id = terrain;
         }
     }
 
-    /// The patrol path smart terrain `terrain` gives object `id` as its
-    /// task (7.3).
-    pub fn smart_terrain_task(&mut self, terrain: u16, id: u16) -> Option<String> {
-        self.scripts.task(terrain, id)
+    /// The end of a look that took a smart terrain (7.2), after its
+    /// `register_npc`: the time of the last look is reset to 0.
+    pub fn joined_smart_terrain(&mut self, id: u16) {
+        if let Some(t) = self.objects.get_mut(&id).and_then(|o| o.travel.as_mut()) {
+            t.last_look = 0;
+        }
     }
 
-    /// The target of a task naming path `name` (7.3): its point 0. A
-    /// missing path or a point 0 with an invalid game vertex leaves the
-    /// target as it was (our choice: unestablished).
-    fn path_target(&self, name: &str) -> Option<Target> {
-        let p = self.paths.get(name)?.points.first()?;
-        self.graph.graph.vertex(p.game_vertex)?;
-        Some(Target {
-            game_vertex: p.game_vertex,
-            level_vertex: p.level_vertex,
-            position: p.position,
-        })
+    /// Whether `id` is in the smart-terrain registry (7.2, 7.3).
+    pub fn is_registered_smart_terrain(&self, id: u16) -> bool {
+        self.smart_terrains.contains(&id)
     }
 
     /// Whether `vertex` is on the current level.

@@ -6,16 +6,22 @@
 //! `CALifeHumanBrain`, `CALifeMonsterMovementManager`,
 //! `CALifeMonsterDetailPathManager` and `CALifeMonsterPatrolPathManager`
 //! over the simulation's travel state (`OS` 7).
+//!
+//! `brain:update()` asks the smart terrains' server objects (spec J 3.8,
+//! 5.9), whose methods are scripts, so it is the Lua side's (`brain.lua`)
+//! over [`brain_operation`], which holds the simulation only between
+//! those calls.
 
 use volya_engine_core::simulation::{NO_ID, Simulation, Target, Travel};
 use volya_engine_formats::patrol_path::PatrolPath;
 
 use super::{
-    AlifeSimulator, Context, Results, arg, new_vector, one, text, truth, u16_arg, u32_arg,
+    AlifeSimulator, Context, Results, arg, held_or_view, new_vector, one, text, truth, u16_arg,
+    u32_arg,
 };
 use crate::Value;
-use crate::classes::{EngineClass, Objects, Operand};
-use crate::values::{Vector, to_f32};
+use crate::classes::{EngineClass, ObjectMaker, Objects, Operand};
+use crate::values::{Vector, lua_number, to_f32};
 
 /// A smart-terrain task (11): the point it names, or none when the path
 /// has no such point.
@@ -255,25 +261,116 @@ fn movement_update(ctx: &Context, s: &mut AlifeSimulator, id: u16) -> Result<(),
     Ok(())
 }
 
-/// `brain:update()` (12.1).
-fn brain_update(ctx: &Context, s: &mut AlifeSimulator, id: u16) -> Result<(), String> {
-    let now = ctx.game_time();
-    let sim = s.simulation.as_mut().expect("checked");
-    sim.choose_smart_terrain(id, now);
-    let terrain = sim.smart_terrain(id).filter(|&t| t != NO_ID);
-    let Some(terrain) = terrain else {
-        s.brains.entry(id).or_default().path_type = PATH_NONE;
-        return movement_update(ctx, s, id);
-    };
-    // The task's point; a task naming no path or point leaves the target
-    // (our choice: the scripts' `task` gives a path name, `OS` 7.3).
-    let target =
-        (sim.smart_terrain_task(terrain, id)).and_then(|name| task_point(sim, &name, 0).flatten());
-    s.brains.entry(id).or_default().path_type = PATH_DETAIL;
-    if let Some(target) = target {
-        travel(s, id).target = target;
+/// The registry key of the Lua side's entry: the brain update of an
+/// object by id (12.1), for the engine's scheduled update (`OS` 7.1).
+pub(crate) const BRAIN_ENTRY: &str = "volya.brain";
+
+/// The Rust side of `brain.lua`'s `brain:update()` (12.1): `args[0]` names
+/// the operation.
+///
+/// - `id`, brain: the brain's object id (an object without a brain reads
+///   through no object);
+/// - `look`, id: `OS` 7.2's look ([`Simulation::smart_terrain_look`]): the
+///   object's server object, then each smart terrain's id and server object
+///   in increasing id; nothing when it does not look;
+/// - `take`, id, smart-terrain id, its `suitable` result, the best so far:
+///   the result kept as a single-precision float (J 3.8); when strictly
+///   greater than the best, the object takes the smart terrain at once
+///   ([`Simulation::take_smart_terrain`]) and it is the new best; the best;
+/// - `joined`, id: after the scan, when the object's smart-terrain id is no
+///   longer 0xFFFF, the object's and its smart terrain's server objects
+///   (for `register_npc`); nothing otherwise;
+/// - `looked`, id: the end of a look that took one: the time of the last
+///   look reset to 0 ([`Simulation::joined_smart_terrain`]);
+/// - `terrain`, id: the object's server object and its smart terrain's;
+///   nothing without a smart terrain;
+/// - `move`, id, whether it has a smart terrain, its task: without one,
+///   path type 3; with one, path type 0 and the task's point the detail
+///   path manager's target (11, 12.3); then the movement manager's update
+///   (12.2).
+///
+/// The object's smart terrain is looked up in the smart-terrain registry
+/// (`OS` 7.3); an id the registry lacks, a task that is not a task and a
+/// task without a point read through no object (7.3: believed the program
+/// fails; a userdata of another class is TODO(#1704)).
+pub(crate) fn brain_operation(ctx: &Context, maker: &ObjectMaker, args: &[Value]) -> Results {
+    const WHAT: &str = "update";
+    ctx.stopped()?;
+    let op = text(args, 0, WHAT)?;
+    if op == "id" {
+        let Some(brain) = maker.get::<Brain>(arg(args, 1)) else {
+            return Err(format!("{WHAT}: brain expected"));
+        };
+        with_travel(ctx, WHAT, brain.id, |_| Ok(()))?;
+        return one(number(f64::from(brain.id)));
     }
-    movement_update(ctx, s, id)
+    let id = u16_arg(args, 1, WHAT)?;
+    let now = ctx.game_time();
+    with_travel(ctx, WHAT, id, |s| {
+        let object = |sim: &Simulation, id: u16| {
+            held_or_view(ctx, sim, Some(id), |class, view| {
+                maker.new_object(class, view)
+            })
+        };
+        // The object and its smart terrain, found in the registry (7.3).
+        let with_terrain = |sim: &Simulation| -> Results {
+            let Some(terrain) = sim.smart_terrain(id).filter(|&t| t != NO_ID) else {
+                return Ok(Vec::new());
+            };
+            if !sim.is_registered_smart_terrain(terrain) {
+                let what = format!("no smart terrain {terrain} is registered");
+                return Err(ctx.no_object(WHAT, &what));
+            }
+            Ok(vec![object(sim, id), object(sim, terrain)])
+        };
+        match op.as_str() {
+            "look" => {
+                let sim = s.simulation.as_mut().expect("checked");
+                let Some(terrains) = sim.smart_terrain_look(id, now) else {
+                    return Ok(Vec::new());
+                };
+                let mut out = vec![object(sim, id)];
+                for terrain in terrains {
+                    out.push(number(f64::from(terrain)));
+                    out.push(object(sim, terrain));
+                }
+                Ok(out)
+            }
+            "take" => {
+                let sim = s.simulation.as_mut().expect("checked");
+                let terrain = u16_arg(args, 2, WHAT)?;
+                let suitability = to_f32(lua_number(arg(args, 3)));
+                let best = to_f32(lua_number(arg(args, 4)));
+                if suitability > best {
+                    sim.take_smart_terrain(id, terrain);
+                    return one(number(f64::from(suitability)));
+                }
+                one(number(f64::from(best)))
+            }
+            "joined" | "terrain" => with_terrain(s.simulation.as_ref().expect("checked")),
+            "looked" => {
+                let sim = s.simulation.as_mut().expect("checked");
+                sim.joined_smart_terrain(id);
+                Ok(Vec::new())
+            }
+            "move" => {
+                if !truth(args, 2) {
+                    s.brains.entry(id).or_default().path_type = PATH_NONE;
+                } else {
+                    let Some(task) = maker.get::<SmartTerrainTask>(arg(args, 3)) else {
+                        return Err(ctx.no_object(WHAT, "the smart terrain gave no task"));
+                    };
+                    let Some(point) = task.point else {
+                        return Err(ctx.no_object(WHAT, "the task has no point"));
+                    };
+                    s.brains.entry(id).or_default().path_type = PATH_DETAIL;
+                    travel(s, id).target = point;
+                }
+                movement_update(ctx, s, id).map(|()| Vec::new())
+            }
+            other => Err(format!("brain: unknown operation {other}")),
+        }
+    })
 }
 
 fn number(v: f64) -> Value {
@@ -349,12 +446,7 @@ fn brain_class(ctx: &Context) -> [EngineClass; 2] {
             Ok(Vec::new())
         })
     });
-    let c = ctx.clone();
-    let brain = brain.method("update", move |b: &mut Brain, _| {
-        c.stopped()?;
-        with_travel(&c, "update", b.id, |s| brain_update(&c, s, b.id))?;
-        Ok(Vec::new())
-    });
+    // `update` is the Lua side's (brain.lua, [`brain_operation`]).
     [
         brain,
         EngineClass::new("CALifeHumanBrain").base("CALifeMonsterBrain"),

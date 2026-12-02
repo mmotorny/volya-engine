@@ -639,6 +639,12 @@ impl Loading {
         self.load.share_simulation(shared);
     }
 
+    /// The game clock's time, once the New Game's or the save's simulation
+    /// is made ([`NewGameLoad::game_time`]).
+    pub fn game_time(&self) -> Option<u64> {
+        self.load.game_time()
+    }
+
     /// The game's spawn file ([`NewGameLoad::spawn_path`]).
     pub fn spawn_path(&self) -> &str {
         self.load.spawn_path()

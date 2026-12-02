@@ -22,7 +22,7 @@ use volya_engine_formats::ltx;
 use volya_engine_formats::object::{
     ClassId, Creature, CreatureUpdate, Item, ItemUpdate, Monster, MonsterLike, MonsterLikeUpdate,
     MonsterState, Object, ObjectBlock, ObjectRecord, PlainItem, PlainVisual, Restrictor, Skeleton,
-    SpawnHeader, Visual,
+    SmartTerrain, SmartZone, SmartZoneScript, SpawnHeader, Visual,
 };
 use volya_engine_formats::patrol_path::{PathLink, PathPoint, PatrolPath, PatrolPaths};
 use volya_engine_formats::xml;
@@ -56,6 +56,7 @@ pub const SECTIONS: &[(&str, Check)] = &[
     ("10 the game graph", game_graph),
     ("11 smart-terrain tasks", tasks),
     ("12 brains and movement", brains),
+    ("12 smart terrains", brain_smart_terrains),
     ("15 has_info", has_info),
 ];
 
@@ -86,7 +87,8 @@ const GAME: &str = "[story_ids]\r\n007 = \"esc_box\"\r\n3 = flesh_story\r\n65535
 const SYSTEM: &str = "[flesh]\r\nclass = AI_FLESH\r\ngoing_speed = 2\r\n\
 current_level_going_speed = 1\r\nsmart_terrain_choose_interval = 00:15:00\r\n\
 terrain = 255,255,255,255\r\n[bread]\r\nclass = II_FOOD\r\n[box]\r\nclass = O_INVBOX\r\n\
-[ammo_9x18_fmj]\r\nclass = AMMO\r\n[restrictor]\r\nclass = SPC_RS_S\r\n";
+[ammo_9x18_fmj]\r\nclass = AMMO\r\n[restrictor]\r\nclass = SPC_RS_S\r\n\
+[smart]\r\nclass = SMRTTRRN\r\n";
 
 const PORTIONS: &str =
     r#"<game_information_portions><info_portion id="known"/></game_information_portions>"#;
@@ -314,6 +316,26 @@ fn restrictor() -> ObjectRecord {
     }
 }
 
+fn smart_terrain(id: u16) -> ObjectRecord {
+    ObjectRecord {
+        header: header(id, "smart", NO_ID),
+        class_id: ClassId::new("SMRTTRRN").unwrap(),
+        single_player: true,
+        object: Object::SmartZone(SmartZone {
+            restrictor: Restrictor {
+                object: block(0, 5, -1),
+                shapes: Vec::new(),
+                restrictor_type: 0,
+            },
+            script: SmartZoneScript::SmartTerrain(SmartTerrain {
+                duration_end: None,
+                idle_end: None,
+                working: None,
+            }),
+        }),
+    }
+}
+
 /// The engine's server objects of the test: bread of section `bread`, an
 /// unestablished state at creation for `stalker`, the box of spawn record
 /// 3.
@@ -348,6 +370,7 @@ pub(super) struct State {
     pub(super) alife: Rc<RefCell<AlifeSimulator>>,
     services: Rc<RefCell<EngineServices>>,
     story: Rc<RefCell<Story>>,
+    objects: Rc<RefCell<GameObjects>>,
 }
 
 fn message(e: Error) -> String {
@@ -430,6 +453,7 @@ fn state_with(game: &str, running: bool) -> Result<State, String> {
         alife,
         services,
         story,
+        objects,
     })
 }
 
@@ -892,6 +916,182 @@ eq(u:position().x, 5, "position")
         r#"CALifeSmartTerrainTask("nowhere")"#,
         "no patrol path nowhere",
     )
+}
+
+/// The New Game's start, game ms (offline-simulation.md 8.3).
+const START: u64 = 63_471_533_400_000;
+
+/// 12.1 with offline-simulation.md 7.2 and 7.3: `brain:update()` asks the
+/// smart terrains' server objects. Their methods here are set on the
+/// engine class the simulation's views have, `cse_alife_smart_zone`.
+pub fn brain_smart_terrains() -> Result<(), String> {
+    let mut t = state(true)?;
+    let terrains = {
+        let mut a = t.alife.borrow_mut();
+        let sim = a.simulation.as_mut().unwrap();
+        let system = ltx::parse(SYSTEM.as_bytes()).map_err(|e| e.to_string())?;
+        let mut ids = Vec::new();
+        for _ in 0..2 {
+            let id = sim.take_id().map_err(|e| e.to_string())?;
+            sim.register_created(smart_terrain(id), None, &system)
+                .map_err(|e| e.to_string())?;
+            ids.push(id);
+        }
+        ids
+    };
+    let [first, second] = [terrains[0], terrains[1]];
+    t.objects.borrow_mut().game_time = START;
+    let brain = t.s.simulation_brain(FLESH).map_err(message)?;
+    (t.s.lua_mut())
+        .register("get_brain", move |_| Ok(vec![brain.clone()]))
+        .map_err(message)?;
+    lua(
+        &mut t,
+        "smart zones",
+        r#"
+calls = {}
+suitability = {}
+accepts = true
+task = function() return CALifeSmartTerrainTask("walk", 2) end
+local z = cse_alife_smart_zone
+z.enabled = function(self, obj)
+  table.insert(calls, "enabled " .. self.id .. " " .. obj:smart_terrain_id())
+  return accepts
+end
+z.suitable = function(self, obj) return suitability[self.id] end
+z.register_npc = function(self, obj)
+  table.insert(calls, "register_npc " .. self.id .. " " .. obj.id)
+end
+z.task = function(self, obj) return task() end
+function taken() local c = table.concat(calls, ", ") calls = {} return c end
+"#,
+    )?;
+    let flesh_state = |t: &State| {
+        let a = t.alife.borrow();
+        let sim = a.simulation.as_ref().unwrap();
+        let o = sim.object(FLESH).unwrap();
+        let tr = o.travel.as_ref().unwrap();
+        let path_type = a.brains.get(&FLESH).map(|b| b.path_type);
+        (
+            o.record.object.monster_like().unwrap().smart_terrain_id,
+            tr.last_look,
+            tr.target.game_vertex,
+            path_type,
+        )
+    };
+    let taken = |t: &mut State| -> Result<String, String> {
+        let r = t.s.exec("=taken", b"return taken()").map_err(message)?;
+        Ok(r.first()
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_owned())
+    };
+    // None accepts: the time of the look stays, path type 3.
+    lua(&mut t, "none", "accepts = false get_brain():update()")?;
+    ensure(flesh_state(&t) == (NO_ID, START, 0, Some(3)), || {
+        format!("none accepts: {:?}", flesh_state(&t))
+    })?;
+    ensure(
+        taken(&mut t)? == format!("enabled {first} 65535, enabled {second} 65535"),
+        || "asked in increasing id".into(),
+    )?;
+    // Equal suitabilities: the first is taken at once, so the second sees
+    // its id; it alone gets `register_npc`; the look's time is reset; the
+    // task's point is the target.
+    t.alife
+        .borrow_mut()
+        .simulation
+        .as_mut()
+        .unwrap()
+        .object_mut(FLESH)
+        .unwrap()
+        .travel
+        .as_mut()
+        .unwrap()
+        .last_look = 0;
+    let code = format!(
+        "accepts = true suitability = {{[{first}] = 0.5, [{second}] = 0.5}} get_brain():update()"
+    );
+    lua(&mut t, "equal", &code)?;
+    ensure(flesh_state(&t) == (first, 0, 3, Some(0)), || {
+        format!("equal suitabilities: {:?}", flesh_state(&t))
+    })?;
+    let calls = taken(&mut t)?;
+    ensure(
+        calls
+            == format!(
+                "enabled {first} 65535, enabled {second} {first}, register_npc {first} {FLESH}"
+            ),
+        || format!("joining: {calls}"),
+    )?;
+    // With a smart terrain no look: its task only.
+    lua(&mut t, "again", "get_brain():update()")?;
+    ensure(taken(&mut t)?.is_empty(), || {
+        "no look with a smart terrain".into()
+    })?;
+    // A more suitable later one replaces the first.
+    {
+        let mut a = t.alife.borrow_mut();
+        let o = a.simulation.as_mut().unwrap().object_mut(FLESH).unwrap();
+        o.record.object.monster_like_mut().unwrap().smart_terrain_id = NO_ID;
+    }
+    let code = format!("suitability = {{[{first}] = 0.5, [{second}] = 0.7}} get_brain():update()");
+    lua(&mut t, "more suitable", &code)?;
+    ensure(flesh_state(&t).0 == second, || {
+        format!("more suitable: {:?}", flesh_state(&t))
+    })?;
+    let calls = taken(&mut t)?;
+    ensure(
+        calls.ends_with(&format!("register_npc {second} {FLESH}")),
+        || format!("the second joined: {calls}"),
+    )?;
+    // No task: taking the target reads through no object.
+    fatal(
+        &mut t,
+        "task = function() end get_brain():update()",
+        "the smart terrain gave no task",
+    )?;
+    // A smart-terrain id the registry lacks.
+    let mut t2 = state(true)?;
+    {
+        let mut a = t2.alife.borrow_mut();
+        let o = a.simulation.as_mut().unwrap().object_mut(FLESH).unwrap();
+        o.record.object.monster_like_mut().unwrap().smart_terrain_id = BOX;
+    }
+    let brain = t2.s.simulation_brain(FLESH).map_err(message)?;
+    (t2.s.lua_mut())
+        .register("get_brain", move |_| Ok(vec![brain.clone()]))
+        .map_err(message)?;
+    fatal(
+        &mut t2,
+        "get_brain():update()",
+        "no smart terrain 3 is registered",
+    )?;
+    // The engine's scheduled update runs the same brain update.
+    let mut t3 = state(true)?;
+    t3.objects.borrow_mut().game_time = START;
+    t3.s.exec(
+        "=accept",
+        b"cse_alife_smart_zone.enabled = function() return true end",
+    )
+    .map_err(message)?;
+    t3.s.simulation_scheduled_update(FLESH)
+        .map_err(|e| e.to_string())?;
+    let look = (t3.alife.borrow().simulation.as_ref())
+        .and_then(|s| s.object(FLESH)?.travel.as_ref().map(|t| t.last_look));
+    ensure(look == Some(0), || {
+        format!("without state flags 0x38 no update: {look:?}")
+    })?;
+    {
+        let mut a = t3.alife.borrow_mut();
+        let o = a.simulation.as_mut().unwrap().object_mut(FLESH).unwrap();
+        o.record.object.object_block_mut().state_flags |= 0x38;
+    }
+    t3.s.simulation_scheduled_update(FLESH)
+        .map_err(|e| e.to_string())?;
+    let look = (t3.alife.borrow().simulation.as_ref())
+        .and_then(|s| s.object(FLESH)?.travel.as_ref().map(|t| t.last_look));
+    ensure(look == Some(START), || format!("scheduled look {look:?}"))
 }
 
 /// 12: brains, the movement manager and its path managers.

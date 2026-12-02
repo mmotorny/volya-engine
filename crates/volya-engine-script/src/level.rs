@@ -647,6 +647,22 @@ impl Scripts {
             .ok_or_else(|| api("the level isn't registered"))
     }
 
+    /// The level's data are loaded (offline-simulation.md 8.3: the level
+    /// object exists from before the simulation): `level` replaces what
+    /// the functions read, the spawn manager kept; without a level it is
+    /// started ([`Scripts::start_level`]).
+    pub fn load_level(&mut self, level: Level) -> Result<(), Error> {
+        let ctx = self.level_context()?;
+        if ctx.state.borrow().level.is_none() {
+            return self.start_level(level);
+        }
+        if let Ok(objects) = self.game_objects() {
+            objects.borrow_mut().level_graph = level.vertices.clone();
+        }
+        ctx.state.borrow_mut().level = Some(level);
+        Ok(())
+    }
+
     /// The level is created (conventions): the functions read `level`, and
     /// its client spawn manager is made with it (2.7). A level already
     /// there is ended first ([`Scripts::end_level`]).

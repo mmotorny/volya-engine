@@ -452,9 +452,31 @@ pub fn creating_new_game(
     // Script API N: the game's patrol paths, the simulation's from the
     // spawn file, which the registration calls read (`patrol`; our
     // placement, as at the level's spawning).
-    let paths =
-        (scripts.simulation().borrow().simulation.as_ref()).map(|s| Rc::new(s.paths.clone()));
+    let paths = {
+        let mut shared = scripts.simulation().borrow_mut();
+        let sim = shared.simulation.as_mut();
+        // Script API J 5.7: the scheduled updates are the server objects'
+        // `update()` from now on ([`simulation_scheduled_updates`]).
+        sim.map(|s| {
+            s.schedule_by_scripts();
+            Rc::new(s.paths.clone())
+        })
+    };
     scripts.level().borrow_mut().patrol_paths = paths;
+    // offline-simulation.md 8.3: the post-registration step's brain
+    // updates read the simulation clock (script API H 3.1), set before any
+    // object is made, and the level object exists, its data not loaded
+    // yet (TODO(#1705): what the level functions give then; its data are
+    // `st_client_spawning`'s, [`client_spawning`]).
+    if let Some(time) = loading.game_time() {
+        scripts.objects().borrow_mut().game_time = time;
+        scripts.times().borrow_mut().simulation_clock = Some(time);
+    }
+    scripts.scripts().start_level(Level {
+        name: None,
+        bounding_volume: ([0.0; 3], [0.0; 3]),
+        vertices: None,
+    })?;
     let created = (scripts.scripts()).create_simulation_objects(&data.system, creation);
     created.map_err(|f| override_fatal(scripts, f))
 }
@@ -512,7 +534,7 @@ pub fn client_spawning(
     }
     let name = spawning.level_name.map(|n| n.into_bytes());
     let bounding_volume = (spawning.collision.bbox_min, spawning.collision.bbox_max);
-    scripts.scripts().start_level(Level {
+    scripts.scripts().load_level(Level {
         name,
         bounding_volume,
         vertices: spawning.vertices,
@@ -528,8 +550,9 @@ pub fn client_spawning(
 /// The scripts' part of a level frame, after the level's update: the
 /// server and game times and the game clock (script API H); the player's placement, its feet and its body's
 /// heading (our reading of M 4); the player's inventory and money between
-/// the scripts and the character state ([`sync_player`]); unless the game
-/// is `paused`, each
+/// the scripts and the character state ([`sync_player`]); the offline
+/// simulation's scheduled updates ([`simulation_scheduled_updates`]);
+/// unless the game is `paused`, each
 /// object's scheduled update ([`scheduled_updates`]), then the stalkers'
 /// walking and turning (stalker-movement.md 6.1, 6.4); the objects that
 /// went offline or were removed released and destroyed (L 5.5), the
@@ -574,6 +597,7 @@ pub fn level_frame(
     // chunk's factor.
     scripts.simulation().borrow_mut().normal_time_factor = clock.game_time().normal_time_factor;
     let gone = sync_player(scripts, level, tree, data)?;
+    simulation_scheduled_updates(scripts)?;
     if !paused {
         scheduled_updates(scripts, now as u32)?;
     }
@@ -932,6 +956,27 @@ fn apply_level_events(scripts: &mut GameScripts) {
 /// maximum scheduling interval taken as 0 (so at most 1000 ms), and none
 /// while the game is paused. The engine's own updates are the level's. A
 /// script error is fatal.
+/// The offline simulation's scheduled updates due in its updates since the
+/// last frame (offline-simulation.md 7.1; the level's simulation update ran
+/// its switch pass, [`Simulation::schedule_by_scripts`]), each its server
+/// object's `update()` and its brain's update (script API J 5.7, K 12.1),
+/// in which the smart terrains answer (7.2, 7.3). Our placement: after the
+/// level's update, with the scripts' clocks of this frame. A script error
+/// is fatal.
+///
+/// [`Simulation::schedule_by_scripts`]: crate::core::simulation::Simulation::schedule_by_scripts
+fn simulation_scheduled_updates(scripts: &mut GameScripts) -> Result<(), Error> {
+    let due = {
+        let mut shared = scripts.simulation().borrow_mut();
+        (shared.simulation.as_mut()).map_or_else(Vec::new, |s| s.take_scheduled())
+    };
+    for id in due {
+        let updated = scripts.scripts().simulation_scheduled_update(id);
+        updated.map_err(|f| override_fatal(scripts, f))?;
+    }
+    Ok(())
+}
+
 fn scheduled_updates(scripts: &mut GameScripts, now: u32) -> Result<(), Error> {
     let due: Vec<(u16, u32)> = {
         let mut o = scripts.objects().borrow_mut();

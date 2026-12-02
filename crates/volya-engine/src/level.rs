@@ -2060,6 +2060,12 @@ fn earlier<T>(value: Option<T>, what: &str) -> io::Result<T> {
 }
 
 impl NewGameLoad {
+    /// The game clock's time (game ms), once `st_creating_new_game` made
+    /// it.
+    pub fn game_time(&self) -> Option<u64> {
+        self.clock.as_ref().map(GameClock::time)
+    }
+
     /// Shares the simulation with the scripts' `alife()` (script API K):
     /// it moves into `shared`, which the load and then the level hold.
     pub fn share_simulation(&mut self, shared: SharedSimulation) {

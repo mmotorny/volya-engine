@@ -1340,6 +1340,11 @@ mod simulation {
     }
 
     #[test]
+    fn brains_and_smart_terrains() {
+        section(checks::brain_smart_terrains);
+    }
+
+    #[test]
     fn has_info() {
         section(checks::has_info);
     }

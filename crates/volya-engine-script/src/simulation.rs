@@ -35,7 +35,7 @@ use volya_engine_core::switching::SwitchDistances;
 use volya_engine_formats::cp1251;
 use volya_engine_formats::object::{Kind, Object, ObjectRecord};
 
-use crate::classes::{EngineClass, Objects, Operand};
+use crate::classes::{EngineClass, NOT_LOGGED, Objects, Operand, OverrideFailure};
 use crate::entry_points::lua_text;
 use crate::files::{FileSystem, GAME_CONFIG};
 use crate::game_object::GameObjects;
@@ -399,13 +399,23 @@ pub(crate) fn new_vector(o: &Objects, v: [f32; 3]) -> Value {
 /// for one it holds none for, a new object of spec J's class of its kind;
 /// its state is the simulation's.
 fn object_value(ctx: &Context, o: &Objects, sim: &Simulation, id: Option<u16>) -> Value {
+    held_or_view(ctx, sim, id, |class, view| o.new_object(class, view))
+}
+
+/// [`object_value`], a view made by `new` (its class and part).
+pub(crate) fn held_or_view(
+    ctx: &Context,
+    sim: &Simulation,
+    id: Option<u16>,
+    new: impl FnOnce(&'static str, SimulationObject) -> Value,
+) -> Value {
     match id.and_then(|id| sim.object(id)) {
         Some(x) => match ctx.held.borrow().held(x.id) {
             Some(part) => Value::Object(part),
             None => {
                 let view =
                     SimulationObject::view(x.id, &x.record, Rc::clone(&ctx.state), &ctx.system());
-                o.new_object(view.class, view)
+                new(view.class, view)
             }
         },
         None => Value::Nil,
@@ -1062,8 +1072,54 @@ impl Scripts {
             c.stopped()?;
             Ok(Some(game_graph))
         })?;
+        let c = ctx.clone();
+        lua.register_with_objects("__volya_brain", move |maker, args| {
+            movement::brain_operation(&c, maker, args)
+        })?;
+        lua.exec_kept(
+            "=brain",
+            include_bytes!("simulation/brain.lua"),
+            movement::BRAIN_ENTRY,
+        )?;
         self.simulation_state = Some(Registered { ctx });
         Ok(())
+    }
+
+    /// The scheduled update of scheduled object `id` (`OS` 7.1, spec J
+    /// 5.7): its server object's `update()`; when the engine's own ran (or
+    /// the object has no server object), with its state flags and health
+    /// (7.1) its brain's update (12.1), which asks the smart terrains'
+    /// server objects (`OS` 7.2, 7.3). A script error is fatal (spec A
+    /// 5.3).
+    pub fn simulation_scheduled_update(&mut self, id: u16) -> Result<(), OverrideFailure> {
+        let ctx = (self.simulation_state.as_ref().map(|r| r.ctx.clone())).ok_or_else(|| Error {
+            kind: ErrorKind::Api,
+            message: "the simulation registry isn't registered".into(),
+        })?;
+        let part = (self.simulation_objects().ok()).and_then(|o| o.borrow().held(id));
+        if let Some(part) = part
+            && !self.scheduled_object_update(part)?
+        {
+            return Ok(());
+        }
+        let state = ctx.state.borrow();
+        let applies = (state.simulation.as_ref()).is_some_and(|s| s.scheduled_update_applies(id));
+        drop(state);
+        if !applies {
+            return Ok(());
+        }
+        let args = [Value::Number(f64::from(id))];
+        match self.guarded(|lua| lua.call_kept(movement::BRAIN_ENTRY, &args)) {
+            Ok(_) => Ok(()),
+            Err(e) if e.kind == ErrorKind::Fatal => Err(e.into()),
+            Err(e) => Err(OverrideFailure {
+                log: (e.message != NOT_LOGGED).then(|| e.message.clone()),
+                error: Error {
+                    kind: ErrorKind::Fatal,
+                    message: format!("LUA error: {}", e.message),
+                },
+            }),
+        }
     }
 
     /// The brain of simulation object `id` as scripts get it (12; spec J's
