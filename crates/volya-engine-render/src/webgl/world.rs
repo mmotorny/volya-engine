@@ -2309,6 +2309,33 @@ impl Renderer {
         }
     }
 
+    /// Gives object draw `draw` (its index among the draws `world` was
+    /// created with) the `L_dynamic_props` `props` (model-shading.md 6),
+    /// in its record's c_scale; for object draws only. A draw left out of
+    /// the world is ignored.
+    pub fn light_draw(&self, world: &World, draw: usize, props: [f32; 4]) {
+        let inner = &world.0;
+        let Some(Some(k)) = inner.kept_of.get(draw).copied() else {
+            return;
+        };
+        let mut bytes: Vec<u8> = props.iter().flat_map(|v| v.to_le_bytes()).collect();
+        self.gl.write_texture(
+            &inner.draw_texels,
+            0,
+            0,
+            k % DRAWS_PER_ROW * DRAW_TEXELS + 5,
+            k / DRAWS_PER_ROW,
+            1,
+            1,
+            &mut bytes,
+        );
+        for (i, d) in inner.strict.borrow_mut().iter_mut() {
+            if *i == k as usize {
+                d.object = Some(props);
+            }
+        }
+    }
+
     /// The objects' render matrices *K* this frame (model-shading.md 2),
     /// and the first of them each of `draws` (indices among the draws
     /// `world` was created with) is skinned with; `None` draws it at rest.

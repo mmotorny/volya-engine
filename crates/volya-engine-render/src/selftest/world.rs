@@ -1010,6 +1010,117 @@ pub async fn first_person_models_draw_first_in_their_depth_range(make: Make<'_>)
     Ok(String::new())
 }
 
+/// The first-person model lit as the player (hud-first-person-model.md
+/// 5.4): a first-person draw (white, its normal up) of the screen-covering
+/// triangle of [`object_geometry`] under ambient 0.1 and hemisphere 0.4.
+/// With element 1 (model-shading.md 7) its light is Q: 0.1 with the
+/// `L_dynamic_props` it was made with (0, 0, 0, 0), C = 0.2; the props
+/// the frame gives it ([`Renderer::light_draw`], the player's sky
+/// visibility 1: w = 0.5) make Q = 0.3, C = 0.6. With the player's slot it
+/// takes element 0: the cell of a half-green floor below it (the floor
+/// hidden from the camera), lerp 0, φ = (2 + 2)² / 100² ≈ 0: light ≈
+/// (0, 0.5, 0), C ≈ (0, 1, 0); without the slot again Q.
+pub async fn first_person_models_are_lit_as_the_player(make: Make<'_>) -> Outcome {
+    use crate::world::{ProjectedCell, ProjectedFrame, ProjectedReceiver, cell_view_projection};
+    let mut r = make();
+    let half_green = r.create_rgba_texture(1, 1, &[0, 128, 0, 0]);
+    let white = r.create_rgba_texture(1, 1, &[255; 4]);
+    // The floor at y = −1 over x in [−4, 4], z in [−2, 6] (clockwise seen
+    // from above by the cell's camera).
+    let floor: Vec<u8> = [
+        [-4.0, -1.0, -2.0],
+        [-4.0, -1.0, 6.0],
+        [4.0, -1.0, 6.0],
+        [4.0, -1.0, -2.0],
+    ]
+    .into_iter()
+    .flat_map(|p| vertex(p, 0, 0, [0xFF, 0xFF, 0xFF, 0xFF, 0, 0, 0, 0]))
+    .collect();
+    let g = LevelGeom {
+        header: None,
+        vertex_buffers: vec![VertexBuffer {
+            elements: Layout::VertexLit.elements(),
+            layout: Some(Layout::VertexLit),
+            stride: 32,
+            vertex_count: 4,
+            data: floor,
+        }],
+        index_buffers: vec![vec![0, 1, 2, 0, 2, 3]],
+        progressive_meshes: Vec::new(),
+    };
+    let surfaces = [
+        surface(Program::SelfLight, Some(half_green)),
+        surface(Program::Model, Some(white)),
+    ];
+    let draws = [
+        WorldDraw {
+            surface: 0,
+            index_count: 6,
+            sphere: [0.0, -1.0, 2.0, 6.0],
+            ..draw(0, None)
+        },
+        object_draw(1, [0.0; 4]),
+    ];
+    let world = r
+        .create_world_with(&g, &object_geometry(UP), &surfaces, &draws, None)
+        .map_err(fail("world"))?;
+    let (centre_p, h) = ([0.0, 0.0, 2.0], 2.2);
+    let cell = Arc::new(ProjectedCell {
+        version: 1,
+        slot: 0,
+        view_projection: cell_view_projection(centre_p, h),
+        clear: [128, 0, 0, 0],
+        draws: vec![0],
+    });
+    let lit = |world: World, receiver: bool| {
+        let mut f = frame(world, None);
+        f.light.ambient = [0.1; 3];
+        f.light.hemi = [0.4; 3];
+        f.first_person = Some(FirstPersonFrame {
+            projection: f.projection,
+            draws: vec![1],
+        });
+        f.drawn = Some(Arc::new(vec![false, true]));
+        f.projected = Some(ProjectedFrame {
+            cells: vec![cell.clone()],
+            receivers: if receiver {
+                vec![ProjectedReceiver {
+                    draw: 1,
+                    slot: 0,
+                    centre: centre_p,
+                    h,
+                }]
+            } else {
+                Vec::new()
+            },
+            lerp: 0.0,
+        });
+        f
+    };
+    expect_near(
+        centre(&mut r, lit(world.clone(), false)).await?,
+        [51, 51, 51],
+        "element 1, the props it was made with",
+    )?;
+    r.light_draw(&world, 1, [0.0, 0.0, 0.0, 0.5]);
+    expect_near(
+        centre(&mut r, lit(world.clone(), false)).await?,
+        [153, 153, 153],
+        "element 1, the frame's props",
+    )?;
+    expect_near(
+        centre(&mut r, lit(world.clone(), true)).await?,
+        [0, 255, 0],
+        "element 0, the player's cell",
+    )?;
+    expect_near(
+        centre(&mut r, lit(world, false)).await?,
+        [153, 153, 153],
+        "element 1 again without the slot",
+    )?;
+    Ok(String::new())
+}
+
 /// A cube map whose six 4 × 4 faces (+x, −x, +y, −y, +z, −z) each have
 /// one colour (BGRA), so filtering near a face's centre stays on it.
 fn faces_cube(r: &Renderer, faces: [[u8; 4]; 6]) -> Result<Texture, Problem> {

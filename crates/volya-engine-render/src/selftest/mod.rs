@@ -143,6 +143,9 @@ const CHECKS: &[(&str, Run)] = &[
             m,
         ))
     }),
+    ("first-person models are lit as the player", |m| {
+        Box::pin(world::first_person_models_are_lit_as_the_player(m))
+    }),
     ("environment-mapped models", |m| {
         Box::pin(world::environment_mapped_models(m))
     }),

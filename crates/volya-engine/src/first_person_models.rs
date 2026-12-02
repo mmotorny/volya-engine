@@ -126,12 +126,17 @@ impl FirstPersonModels {
 }
 
 /// The first-person model the frame draws (5.1, 5.2): its instance, its
-/// transform *H* and the first-person projection (view-projection.md 4).
+/// transform *H*, the first-person projection (view-projection.md 4) and
+/// its light, the player's (5.4): `L_dynamic_props` and, when the player
+/// is a receiver of the frame, its slot (element 0), else none (element
+/// 1).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct FirstPersonScene {
     pub instance: usize,
     pub transform: Mat4,
     pub projection: Mat4,
+    pub dynamic_props: [f32; 4],
+    pub slot: Option<crate::projected_light::ReceiverSlot>,
 }
 
 #[cfg(test)]

@@ -177,6 +177,92 @@ impl SkyVisibility {
     }
 }
 
+/// An object's sun visibility *s* followed over its full updates
+/// (object-projected-light.md 5.1 – 5.3): 0.2 initially; the target (1
+/// if the ray towards the sun is free, else 0) is taken at the first full
+/// update and again after a random 6 … 12 full updates, the rays at most
+/// once per frame; *s* ← *k* · target + (1 − *k*) · *s* with *k* =
+/// clamp(frame time, 0, 1) once per frame, by the update or by a read that
+/// comes first (unlike *h*, *s* is never set to its target directly).
+#[derive(Clone, Debug, PartialEq)]
+pub struct SunVisibility {
+    s: f32,
+    target: f32,
+    /// Full updates left until the ray is cast again; 0 casts it at the
+    /// next.
+    until: u32,
+    smoothed: Option<u64>,
+    cast: Option<u64>,
+}
+
+impl Default for SunVisibility {
+    fn default() -> Self {
+        Self {
+            s: 0.2,
+            target: 0.2,
+            until: 0,
+            smoothed: None,
+            cast: None,
+        }
+    }
+}
+
+/// The fewest and most full updates before the sun ray is cast again
+/// (object-projected-light.md 5.2 step 1).
+pub const SUN_RETEST: std::ops::RangeInclusive<u32> = 6..=12;
+
+impl SunVisibility {
+    /// *s* as last smoothed.
+    pub fn value(&self) -> f32 {
+        self.s
+    }
+
+    /// The target of the latest ray (0.2, the initial value, before any).
+    pub fn target(&self) -> f32 {
+        self.target
+    }
+
+    fn smooth(&mut self, frame: u64, frame_time: f32) {
+        // Before the first target there is nothing to follow.
+        if self.smoothed == Some(frame) || self.cast.is_none() {
+            return;
+        }
+        self.smoothed = Some(frame);
+        let k = frame_time.clamp(0.0, 1.0);
+        self.s = k * self.target + (1.0 - k) * self.s;
+    }
+
+    /// *s* read in `frame`: the frame's smoothing step applied if it has
+    /// not run yet, no ray cast.
+    pub fn read(&mut self, frame: u64, frame_time: f32) -> f32 {
+        self.smooth(frame, frame_time);
+        self.s
+    }
+
+    /// The full update of `frame`, `frame_time` seconds long; `free` tells
+    /// whether the ray towards the sun is free, `retest` gives the full
+    /// updates until the next ray (within [`SUN_RETEST`]). Nothing if
+    /// `frame` already had one.
+    pub fn update_with(
+        &mut self,
+        frame: u64,
+        frame_time: f32,
+        free: impl FnOnce() -> bool,
+        retest: impl FnOnce() -> u32,
+    ) {
+        if self.cast == Some(frame) {
+            return;
+        }
+        self.cast = Some(frame);
+        if self.until == 0 {
+            self.target = if free() { 1.0 } else { 0.0 };
+            self.until = retest().clamp(*SUN_RETEST.start(), *SUN_RETEST.end());
+        }
+        self.until -= 1;
+        self.smooth(frame, frame_time);
+    }
+}
+
 /// `L_dynamic_props` = (0.5 s, 0.5 s, 0.5 s, 0.5 h).
 pub fn dynamic_props(h: f32, s: f32) -> [f32; 4] {
     [0.5 * s, 0.5 * s, 0.5 * s, 0.5 * h]
@@ -231,6 +317,53 @@ mod tests {
             h.update(frame, &world, under, 0.5);
         }
         assert!((h.value() - 20.0 / 26.0).abs() < 1e-5, "{}", h.value());
+    }
+
+    #[test]
+    fn sun_visibility_follows_its_rays_over_full_updates() {
+        // 0.2 before anything; a read before the first update changes
+        // nothing.
+        let mut s = SunVisibility::default();
+        assert_eq!(s.read(0, 0.5), 0.2);
+        // The first update casts and smooths from 0.2 (not set directly).
+        let (mut rays, mut retests) = (0, 0);
+        let mut update = |s: &mut SunVisibility, frame, free: bool| {
+            s.update_with(
+                frame,
+                0.5,
+                || {
+                    rays += 1;
+                    free
+                },
+                || {
+                    retests += 1;
+                    7
+                },
+            );
+            (rays, retests)
+        };
+        assert_eq!(update(&mut s, 1, true), (1, 1));
+        assert!((s.value() - 0.6).abs() < 1e-6);
+        // Once per frame, a read of that frame not smoothing again.
+        assert_eq!(update(&mut s, 1, false), (1, 1));
+        assert!((s.read(1, 0.5) - 0.6).abs() < 1e-6);
+        // The next six updates keep the target (1) without a ray; the
+        // seventh casts again.
+        for frame in 2..8 {
+            assert_eq!(update(&mut s, frame, false), (1, 1));
+        }
+        assert_eq!(s.target(), 1.0);
+        assert_eq!(update(&mut s, 8, false), (2, 2));
+        assert_eq!(s.target(), 0.0);
+        // A read in a frame without an update smooths towards it.
+        let before = s.value();
+        assert!((s.read(9, 0.5) - before / 2.0).abs() < 1e-6);
+        // A retest outside 6 … 12 is held to it.
+        let mut s = SunVisibility::default();
+        s.update_with(0, 0.0, || true, || 100);
+        for frame in 1..12 {
+            s.update_with(frame, 0.0, || panic!("cast early"), || 0);
+        }
     }
 
     /// The pattern of free directions `free` as a ray test.

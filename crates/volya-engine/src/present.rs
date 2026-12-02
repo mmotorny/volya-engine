@@ -18,6 +18,7 @@ use crate::core::vfs::Vfs;
 use crate::core::vfs::read_ahead::ReadAhead;
 use crate::core::weapons::Tracer;
 use crate::core::weapons::tracers::{HEAD_UV, TRAIL_UV};
+use crate::first_person_models::FirstPersonScene;
 use crate::level::LevelWorld;
 use crate::level_visibility::Seen;
 use crate::particle_drawing::{ParticleDraw, ParticleShader};
@@ -366,6 +367,8 @@ pub struct Presenter {
     posed: Option<Arc<crate::level_motions::BonePoses>>,
     /// The first-person model last placed and its transform *H*.
     first_person_placed: Option<(usize, Mat4)>,
+    /// The first-person model last lit and its `L_dynamic_props`.
+    first_person_lit: Option<(usize, [f32; 4])>,
     /// The world's draw index of the first object draw.
     first_object_draw: usize,
     /// Each static draw item's world draw index (none: not drawn).
@@ -522,6 +525,7 @@ impl Presenter {
                 self.placed = None;
                 self.posed = None;
                 self.first_person_placed = None;
+                self.first_person_lit = None;
                 self.particle_shaders.clear();
                 self.glow_shaders.clear();
                 self.tracer_texture = None;
@@ -632,7 +636,8 @@ impl Presenter {
             filtering: Default::default(),
             geometry_lod: GEOMETRY_LOD,
             effects: None,
-            projected: scene.seen.as_ref().map(|s| self.projected(&scene.world, s)),
+            projected: (scene.seen.as_ref())
+                .map(|s| self.projected(&scene.world, s, scene.first_person.as_ref())),
             details: scene.details.as_ref().map(|d| DetailFrame {
                 instances: d.frame.instances.clone(),
                 draws: {
@@ -667,7 +672,15 @@ impl Presenter {
     /// The projected light texture's part of the frame
     /// (object-projected-light.md): the cells drawn, with their draws as
     /// the world's, and every object draw of each receiver.
-    fn projected(&mut self, level: &LevelWorld, seen: &Seen) -> ProjectedFrame {
+    /// The first-person model `first_person` draws, lit as the player
+    /// (hud-first-person-model.md 5.4), is a receiver with the player's
+    /// slot.
+    fn projected(
+        &mut self,
+        level: &LevelWorld,
+        seen: &Seen,
+        first_person: Option<&FirstPersonScene>,
+    ) -> ProjectedFrame {
         let mut cached = self.projected_cells.borrow_mut();
         let mut cells = std::mem::take(&mut self.spares.cells);
         cells.extend((seen.cells.iter()).map(|c| {
@@ -701,6 +714,20 @@ impl Presenter {
             for (j, d) in level.objects.draws.iter().enumerate() {
                 if let Some(&Some(k)) = slot_of.get(d.instance) {
                     let r = &seen.receivers[k as usize];
+                    receivers.push(ProjectedReceiver {
+                        draw: (self.first_object_draw + j) as u32,
+                        slot: r.slot,
+                        centre: r.centre,
+                        h: r.h,
+                    });
+                }
+            }
+        }
+        if let Some(f) = first_person
+            && let Some(r) = f.slot
+        {
+            for (j, d) in level.objects.draws.iter().enumerate() {
+                if d.instance == f.instance {
                     receivers.push(ProjectedReceiver {
                         draw: (self.first_object_draw + j) as u32,
                         slot: r.slot,
@@ -1038,6 +1065,16 @@ impl Presenter {
             }
         }
         self.first_person_placed = now;
+        // 5.4: its L_dynamic_props the player's of the frame.
+        let lit = scene.first_person.map(|f| (f.instance, f.dynamic_props));
+        if lit != self.first_person_lit
+            && let Some((k, props)) = lit
+        {
+            for (w, _) in draws_of(k) {
+                renderer.light_draw(world, w, props);
+            }
+        }
+        self.first_person_lit = lit;
         let f = scene.first_person?;
         Some(FirstPersonFrame {
             projection: f.projection,

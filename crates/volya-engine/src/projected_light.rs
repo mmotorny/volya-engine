@@ -85,6 +85,8 @@ pub struct ProjectedLight {
     version: u64,
     /// The objects' approximate colours (section 5).
     pub estimates: Estimates,
+    /// The player's light (hud-first-person-model.md 5.4).
+    pub player: PlayerLight,
 }
 
 impl Default for ProjectedLight {
@@ -96,6 +98,7 @@ impl Default for ProjectedLight {
             cells: vec![None; SLOTS],
             version: 0,
             estimates: Estimates::default(),
+            player: PlayerLight::default(),
         }
     }
 }
@@ -415,6 +418,48 @@ impl Estimates {
         }
         let o = &mut self.objects[instance];
         o.full_update(sphere, visibility, track_lights, inputs, &mut self.random);
+    }
+}
+
+/// The player's light inputs (hud-first-person-model.md 5.4): its sun
+/// visibility over its full updates (5.2, 5.3; its sky visibility is the
+/// level's, sound-weather-ambient.md 4.3), its `L_dynamic_props` and its
+/// slot in the latest frame. The player has no object instance: it is
+/// counted as instance number `instances`, one past the level's last, in
+/// the slots and the estimates.
+#[derive(Debug)]
+pub struct PlayerLight {
+    pub sun: crate::core::object_light::SunVisibility,
+    /// The sun ray's re-test intervals: a generator of our own (which of
+    /// the game's generators is not stated; our choice).
+    random: Generator,
+    /// `L_dynamic_props` of the latest frame (model-shading.md 6).
+    pub props: [f32; 4],
+    /// Its slot in the latest frame, if it was a receiver and got one.
+    pub slot: Option<ReceiverSlot>,
+}
+
+impl Default for PlayerLight {
+    fn default() -> Self {
+        Self {
+            sun: Default::default(),
+            random: Generator::new(2),
+            props: crate::core::object_light::dynamic_props(0.5, 0.2),
+            slot: None,
+        }
+    }
+}
+
+impl PlayerLight {
+    /// The sun visibility's full update of `frame`, `dt` seconds long,
+    /// `free` telling whether the ray towards the sun is free (5.2 step 1).
+    pub fn sun_update(&mut self, frame: u64, dt: f32, free: impl FnOnce() -> bool) {
+        let random = &mut self.random;
+        let retest = || {
+            let span = crate::core::object_light::SUN_RETEST;
+            span.start() + random.next_k() % (span.end() - span.start() + 1)
+        };
+        self.sun.update_with(frame, dt, free, retest);
     }
 }
 

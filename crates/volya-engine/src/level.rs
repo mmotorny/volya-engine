@@ -546,6 +546,8 @@ pub struct LevelScreen {
     /// the latest frame's time (s), for its once-per-frame steps.
     sky_visibility: SkyVisibility,
     player_sphere: ([f32; 3], f32),
+    /// The player's model's header box (object-projected-light.md 3.2).
+    player_box: (Vec3, Vec3),
     /// The player's model, not drawn, for its game object in the scripts
     /// ([`objects::undrawn_model`]); `None` only in the unit tests' empty
     /// level.
@@ -2200,8 +2202,10 @@ pub struct NewGameLoad {
     pairs: Option<Arc<MaterialPairs>>,
     /// The player's visual, from its record.
     player_visual: Option<String>,
-    /// Its model's header sphere (sound-weather-ambient.md 4.3).
+    /// Its model's header sphere (sound-weather-ambient.md 4.3) and box
+    /// (object-projected-light.md 3.2).
     player_sphere: Option<([f32; 3], f32)>,
+    player_box: Option<(Vec3, Vec3)>,
     /// Its model, not drawn, as its game object in the scripts carries it
     /// ([`objects::undrawn_model`]).
     player_model: Option<Rc<(LoadedModel, Names)>>,
@@ -2934,6 +2938,7 @@ impl NewGameLoad {
                     volya_engine_formats::model::skeleton(&vfs::read(tree, &path)?)
                         .map_err(|e| io::Error::new(e.kind(), format!("{path}: {e}")))?;
                 self.player_sphere = Some((header.sphere_centre, header.sphere_radius));
+                self.player_box = Some((header.box_min, header.box_max));
                 // Its game object in the scripts carries its visual (script
                 // API M 4), whether or not the first-person view draws it.
                 // TODO(#418): the model does not change with the worn
@@ -3504,6 +3509,7 @@ impl NewGameLoad {
         let info_portions = earlier(self.info_portions, "information portions")?;
         let footsteps = earlier(self.footsteps, "footsteps")?;
         let player_sphere = earlier(self.player_sphere, "player's model")?;
+        let player_box = earlier(self.player_box, "player's model")?;
         let torches = earlier(self.torches, "torches")?;
         let detectors = earlier(self.detectors, "detectors")?;
         let mut doors = earlier(self.doors, "objects")?;
@@ -3656,6 +3662,7 @@ impl NewGameLoad {
             footsteps: Some(footsteps),
             sky_visibility: SkyVisibility::default(),
             player_sphere,
+            player_box,
             player_model: self.player_model,
             frames: 0,
             frame_s: 0.0,
@@ -7094,6 +7101,7 @@ impl LevelScreen {
     fn dynamic_items(&mut self, dt: f32, frustum: &Frustum) {
         use DynamicItem as Kind;
         let eye = self.camera().view.eye;
+        let player = self.player_full_update(dt);
         let d2 = |c: Vec3| {
             let d = [c[0] - eye[0], c[1] - eye[1], c[2] - eye[2]];
             (d[0] * d[0] + d[1] * d[1]) + d[2] * d[2]
@@ -7205,6 +7213,16 @@ impl LevelScreen {
                 // without the stable sort's buffer.
                 items.sort_unstable_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
             });
+            // hud-first-person-model.md 5.4: the first-person step, ahead
+            // of the objects (light-shadows-projection.md 3.2), puts the
+            // player through the receiver test, the frame's one taking of
+            // it (object-projected-light.md 3.1: receivers.len() < 100
+            // holds, it being the first).
+            if let Some(r) = player
+                && let Some(sector) = visibility.sector_of(&self.collision, r.centre)
+            {
+                receivers.push((r, sector));
+            }
             let turn = self.projected.estimates.turn(items.len());
             let e = &self.environment;
             let env = crate::projected_light::LightEnvironment {
@@ -7377,7 +7395,73 @@ impl LevelScreen {
             });
         }
         seen.cells.extend(self.projected.cells().cloned());
+        let player = objects.instances.len();
+        self.projected.player.slot = (seen.receivers.iter())
+            .find(|r| r.instance == player)
+            .copied();
         self.listed_lights = listed;
+    }
+
+    /// The player's full update of the frame (object-projected-light.md
+    /// 5.2, 5.3: the view entity's, before the objects drawn,
+    /// sound-weather-ambient.md 4.3), `dt` the frame time in seconds: its
+    /// sun visibility, its approximate colour (its sky visibility is
+    /// updated with the frame's sky rays, [`Self::objects_gathered`]) and
+    /// its `L_dynamic_props` (model-shading.md 6). The player as a
+    /// receiver candidate (3.1) when the first-person step acts
+    /// (hud-first-person-model.md 5.1: `hud_weapon` on, the player the
+    /// view entity in first-person view, always here, TODO(#1057)),
+    /// receives shadows (3.1 rule 2) and is close enough (rule 4); its
+    /// sector (rule 5) is the caller's.
+    fn player_full_update(&mut self, dt: f32) -> Option<crate::projected_light::Receiver> {
+        let transform = self.player_transform();
+        let (c, radius) = self.player_sphere;
+        let centre = volya_engine_formats::model::transform_point(&transform, c);
+        let o = object_light::ray_origin(centre, radius);
+        let d_b = crate::core::lights::sun_b_direction(self.environment.sun_dir);
+        let collision = &self.collision;
+        let frame = self.frames;
+        (self.projected.player).sun_update(frame, dt, || {
+            object_light::sun_visibility(collision, o, d_b) > 0.0
+        });
+        let h = self.sky_visibility.read(frame, self.frame_s);
+        let s = self.projected.player.sun.read(frame, dt);
+        self.projected.player.props = object_light::dynamic_props(h, s);
+        let e = &self.environment;
+        let env = crate::projected_light::LightEnvironment {
+            ambient: e.ambient,
+            hemi: [e.hemi_color[0], e.hemi_color[1], e.hemi_color[2]],
+            sun_color: e.sun_color,
+        };
+        let inputs = crate::projected_light::UpdateInputs {
+            frame,
+            dt,
+            env: &env,
+            lights: &self.lights.lights,
+            collision,
+        };
+        let instance = self.world.objects.instances.len();
+        let shadows = crate::projected_light::receives_shadows("O_ACTOR");
+        (self.projected.estimates).full_update(
+            instance,
+            (centre, radius),
+            (h, s),
+            shadows,
+            &inputs,
+        );
+        let eye = self.camera().view.eye;
+        let acts = self.hud_weapon && self.character.is_some();
+        if !(acts && shadows && crate::projected_light::close_enough(eye, centre, radius)) {
+            return None;
+        }
+        let (min, max) = object_box(&transform, self.player_box.0, self.player_box.1);
+        Some(crate::projected_light::Receiver {
+            instance,
+            centre,
+            radius,
+            min,
+            max,
+        })
     }
 
     /// The camera pass (visibility-scope.md 1) of the latest frame's view
@@ -8038,7 +8122,8 @@ impl LevelScreen {
     /// and the player in first-person view (always, here: no holder,
     /// TODO(#1057)), the model of the item in the active slot when shown
     /// with its transform *H*, and the first-person projection
-    /// (view-projection.md 4).
+    /// (view-projection.md 4), lit as the player (5.4,
+    /// [`Self::player_full_update`]).
     fn first_person_scene(&self, width: u32, height: u32) -> Option<FirstPersonScene> {
         let (hud, section) = self.first_person_shown()?;
         let instance = self.first_person.instance(section)?;
@@ -8051,6 +8136,8 @@ impl LevelScreen {
                 camera::aspect_factor(width, height),
                 self.environment.far_plane,
             ),
+            dynamic_props: self.projected.player.props,
+            slot: self.projected.player.slot,
         })
     }
 
@@ -9007,6 +9094,7 @@ impl LevelScreen {
             footsteps: None,
             sky_visibility: SkyVisibility::default(),
             player_sphere: ([0.0; 3], 0.0),
+            player_box: ([0.0; 3], [0.0; 3]),
             player_model: None,
             frames: 0,
             frame_s: 0.0,
