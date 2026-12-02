@@ -38,6 +38,7 @@ use crate::custom_statics::{self, CustomStatics};
 use crate::data::{Assets, GameData};
 use crate::draw::Ctx;
 use crate::game_log::GameLog;
+use crate::hud_crosshair::HudCrosshair;
 use crate::inventory_screen::{self, InventoryScreen, InventoryState};
 use crate::level::{GeometryKeeper, LevelScreen, LevelState, LevelWorld};
 use crate::level_physics::PhysicsSettings;
@@ -993,6 +994,9 @@ pub struct App {
     /// The in-game interface (script-api-in-game-interface-hud.md), shared
     /// with the scripts: its game interface made with each level's HUD.
     hud: Rc<RefCell<Hud>>,
+    /// The HUD's crosshair (hud-crosshair.md), made with the level's HUD
+    /// on its first drawing, gone with it.
+    hud_crosshair: Option<HudCrosshair>,
     /// The custom statics' layout as drawn (3.4).
     custom_statics: CustomStatics,
     /// The HUD's game log (hud-game-log.md), made empty with each level.
@@ -1238,6 +1242,7 @@ impl App {
             quick_info: None,
             hint_line: HintLine::default(),
             hud: Rc::default(),
+            hud_crosshair: None,
             custom_statics: CustomStatics::default(),
             game_log: GameLog::default(),
             scripts: None,
@@ -2330,6 +2335,7 @@ impl App {
                     // The level's HUD goes with it
                     // (script-api-in-game-interface-hud.md 2).
                     self.hud.borrow_mut().unload();
+                    self.hud_crosshair = None;
                     crate::scripts::new_game(&self.services, &self.server_options);
                 }
             }
@@ -2532,6 +2538,7 @@ impl App {
                         // which `get_hud()` returns
                         // (script-api-in-game-interface-hud.md 2).
                         self.hud.borrow_mut().load();
+                        self.hud_crosshair = None;
                         if let Some(scripts) = &mut self.scripts
                             && let Err(e) = scripts.scripts().start_hud()
                         {
@@ -2681,6 +2688,7 @@ impl App {
                         self.failed.get_or_insert(e.message);
                     }
                     self.hud.borrow_mut().unload();
+                    self.hud_crosshair = None;
                     menu.stop(audio);
                     intro.stop(audio);
                     if let Some(o) = overlay.take() {
@@ -3559,6 +3567,37 @@ impl App {
                 let pda_shown = pda.as_ref().is_some_and(|p| p.is_open());
                 let animations = level.level_lights().animations();
                 (self.game_log).frame(&mut ctx, &mut scene, animations, !pda_shown)?;
+                // hud-crosshair.md 3: the crosshair, after the game
+                // interface (TODO(#169): the order of the HUD's parts).
+                // TODO(#1531): the inventory, PDA and talk windows save and
+                // may clear the crosshair switch once on the menu stack;
+                // until then not drawn while one shows, as the hint line.
+                if !windows {
+                    let switches = {
+                        let console = self.services.console();
+                        crate::hud_crosshair::Switches {
+                            game_interface: (hud.level_interface.as_ref())
+                                .is_some_and(|li| li.game_interface.is_some()),
+                            hud_crosshair: console.on("hud_crosshair"),
+                            crosshair: hud.crosshair(),
+                            hud_info: console.on("hud_info"),
+                        }
+                    };
+                    if self.hud_crosshair.is_none() {
+                        self.hud_crosshair = Some(HudCrosshair::new(&ctx.data.system)?);
+                    }
+                    let scripts = &mut self.scripts;
+                    let goodwill = |of: u16, towards: u16| {
+                        let Some(s) = scripts.as_mut() else {
+                            return Err(io::Error::other("no scripts for general_goodwill"));
+                        };
+                        (s.scripts().general_goodwill(of, towards))
+                            .map_err(|e| io::Error::other(e.message))
+                    };
+                    if let Some(c) = &mut self.hud_crosshair {
+                        c.frame(&mut ctx, &mut scene, level, switches, goodwill)?;
+                    }
+                }
                 // The gamepad's weapon wheel (#1834), while the level's
                 // controls are live.
                 if wheel_shown && let Some((wheel, slots)) = level.weapon_wheel() {
@@ -4723,6 +4762,55 @@ mod tests {
         assert_eq!(app.console().last_save(), None);
     }
 
+    /// hud-crosshair.md 2, 3, 6: with bread in the hands the crosshair is
+    /// the aim-point picture `ui\cursor`, white, centred on the screen;
+    /// `hud_crosshair off`, the crosshair switch off or an inventory screen
+    /// hide it.
+    #[test]
+    fn the_crosshair_shows_the_aim_point_picture_unless_hidden() {
+        use crate::hud_crosshair::{AIM_POINT_LAYER, CROSS_LAYER, WHITE};
+        let (tree, mut app, mut input, mut audio) = in_level_with_inventory();
+        let xga = Resolution::new(1024, 768);
+        let aim = |app: &mut App| {
+            let scene = app.scene(&tree, xga).unwrap();
+            assert_eq!(scene.layer(CROSS_LAYER).count(), 0);
+            scene.first(AIM_POINT_LAYER).cloned()
+        };
+        let sprite = aim(&mut app).expect("the aim-point picture");
+        assert_eq!(
+            sprite.texture,
+            TextureId::Image {
+                path: "gamedata\\textures\\ui\\cursor.dds".into()
+            }
+        );
+        assert_eq!(sprite.color, WHITE);
+        let b = sprite.bounds();
+        let centre = [(b[0] + b[2]) * 0.5, (b[1] + b[3]) * 0.5];
+        assert!((centre[0] - 512.0).abs() < 0.01 && (centre[1] - 384.0).abs() < 0.01);
+        app.exec("hud_crosshair off");
+        assert_eq!(aim(&mut app), None);
+        app.exec("hud_crosshair on");
+        assert!(aim(&mut app).is_some());
+        app.hud
+            .borrow_mut()
+            .level_interface
+            .as_mut()
+            .unwrap()
+            .crosshair = false;
+        assert_eq!(aim(&mut app), None);
+        app.hud
+            .borrow_mut()
+            .level_interface
+            .as_mut()
+            .unwrap()
+            .crosshair = true;
+        assert!(aim(&mut app).is_some());
+        press(&mut input, Key::I);
+        app.update(&tree, 32.0, &mut input, &mut audio);
+        assert!(app.inventory_open());
+        assert_eq!(aim(&mut app), None);
+    }
+
     /// The text of the save's HUD message while it shows.
     fn game_saved(app: &App) -> Option<String> {
         (custom_statics::entries(&mut app.hud.borrow_mut()).into_iter())
@@ -5053,6 +5141,9 @@ mod tests {
                 .collect::<Vec<_>>()
         };
         let mut want = layers(&level);
+        // The HUD as drawn (save-picture.md 3): the crosshair
+        // (hud-crosshair.md), then the menu's cursor.
+        want.push(crate::hud_crosshair::AIM_POINT_LAYER.into());
         want.push("cursor".into());
         assert_eq!(layers(&shown), want);
         give_frame(&mut app);

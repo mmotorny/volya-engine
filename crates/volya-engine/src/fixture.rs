@@ -352,11 +352,13 @@ pub fn tree() -> MemVfs {
     add(
         &format!("{c}system.ltx"),
         // The inventory screen's item sections (it reads their panel keys)
-        // and the autosave schedule (autosave-timing.md 2.1).
+        // and the autosave schedule (autosave-timing.md 2.1), the HUD's
+        // crosshair (hud-crosshair.md 1.1).
         format!(
             "[texture_desc]\nfiles = ui_mainmenu, ui_asus_intro, ui_common, ui_inventory, ui_pda, ui_old_textures, ui_numpad, ui_inventory2\n\
              [evaluation]\nline1 = \"\"\nline2 = \"\"\nline3 = \"\"\n\
-             [alife]\nautosave_interval = 01:05:00\ndelay_autosave_interval = 00:00:30\n{}{}",
+             [alife]\nautosave_interval = 01:05:00\ndelay_autosave_interval = 00:00:30\n\
+             [hud_cursor]\ncross_length = 0.015\nmin_radius = 0.0\nmax_radius = 1.0\nradius_lerp_speed = 0.08\n{}{}",
             crate::inventory_screen::tests::ITEMS,
             crate::talk_window::tests::SECTIONS
         )
@@ -566,6 +568,8 @@ pub fn tree() -> MemVfs {
     add(&format!("{t}ui/font.dds"), dds(256, 256));
     add(&format!("{t}ui/ui_mainmenu.dds"), dds(1024, 1024));
     add(&format!("{t}ui/ui_common.dds"), dds(1024, 1024));
+    // The crosshair's aim-point picture (hud-crosshair.md 1.3).
+    add(&format!("{t}ui/cursor.dds"), dds(64, 64));
     // The inventory screen (inventory-screen.md section 9).
     add(&format!("{t}ui/ui_inventory.dds"), dds(1024, 1024));
     add(&format!("{t}ui/ui_icon_equipment.dds"), dds(1024, 2048));

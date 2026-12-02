@@ -514,6 +514,10 @@ pub struct LevelScreen {
     /// The crosshair record from this frame's pick (use-action.md 2.1,
     /// 2.2).
     crosshair: CrosshairRecord,
+    /// This frame's pick (use-action.md 2.1) and the ray it was made
+    /// along, for the HUD's crosshair (hud-crosshair.md 4, 6); none before
+    /// the first.
+    crosshair_pick: Option<crosshair::PickRay>,
     /// `[inventory] take_dist` (use-action.md 2.2).
     take_dist: f32,
     /// The usable parts' hint texts (hud-pickup-hint.md 1.4), by object
@@ -3642,6 +3646,7 @@ impl NewGameLoad {
             time_delta: 0,
             log: Vec::new(),
             crosshair: CrosshairRecord::default(),
+            crosshair_pick: None,
             take_dist,
             tip_texts: BTreeMap::new(),
             hint_config,
@@ -4735,6 +4740,40 @@ impl LevelScreen {
         &self.crosshair
     }
 
+    /// This frame's pick and its ray (use-action.md 2.1); none before the
+    /// first.
+    pub fn crosshair_pick(&self) -> Option<&crosshair::PickRay> {
+        self.crosshair_pick.as_ref()
+    }
+
+    /// The character the HUD's crosshair takes its colour from
+    /// (hud-crosshair.md 4): the pick's object, at any distance, when it
+    /// is a stalker or a trader (living, not a monster, an inventory
+    /// owner) online with health above 0 (its record's; a trader's record
+    /// has none: alive, as the talk takes it).
+    pub fn crosshair_character(&self) -> Option<u16> {
+        let id = self.crosshair_pick.as_ref()?.pick.object?;
+        let &k = self.instances.get(&id)?;
+        let kind = self.world.objects.instances[k].kind;
+        if !matches!(kind, record::Kind::Stalker | record::Kind::Trader) {
+            return None;
+        }
+        let shared = self.simulation.borrow();
+        let o = shared
+            .simulation
+            .as_ref()?
+            .object(id)
+            .filter(|o| o.online)?;
+        let health = o.record.object.creature().map_or(1.0, |c| c.health);
+        (health > 0.0).then_some(id)
+    }
+
+    /// The display frame time `dt_f` of the latest frame, s
+    /// (player-movement.md 3.2).
+    pub fn display_frame_time(&self) -> f32 {
+        self.player.frame_time()
+    }
+
     /// The player's hint (hud-pickup-hint.md 1), as the player's update
     /// last chose it.
     pub fn hint(&self) -> Option<&PlayerHint> {
@@ -4840,6 +4879,11 @@ impl LevelScreen {
         }
         drop(shared);
         pick.distance = pick.distance.max(crosshair::NEAREST);
+        self.crosshair_pick = Some(crosshair::PickRay {
+            eye: view.eye,
+            direction: view.direction,
+            pick,
+        });
         let instances = &self.instances;
         let character =
             |id: u16| (instances.get(&id)).is_some_and(|&k| is_character(world.instances[k].kind));
@@ -8953,6 +8997,7 @@ impl LevelScreen {
             time_delta: 0,
             log: Vec::new(),
             crosshair: CrosshairRecord::default(),
+            crosshair_pick: None,
             take_dist: 2.0,
             tip_texts: BTreeMap::new(),
             hint_config: HintConfig::default(),

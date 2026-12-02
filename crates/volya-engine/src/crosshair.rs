@@ -229,6 +229,15 @@ pub struct Pick {
     pub distance: f32,
 }
 
+/// A pick (2.1) and the ray it was made along: from `eye` along the unit
+/// `direction`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PickRay {
+    pub eye: Vec3,
+    pub direction: Vec3,
+    pub pick: Pick,
+}
+
 /// The crosshair's pick (2.1) from `eye` along the unit `dir` for
 /// `length` metres against `level` (none: no level mesh) and `objects`
 /// (the controlled object left out by the caller): the nearest hit, a
