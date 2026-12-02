@@ -6,7 +6,8 @@ bodies, geometries, masses and frames), the build from a model's bone physics da
 without a used shape, which bodies a joint joins and the exact-solver request of fixed bones), the
 physics types 0 – 3 of physics objects and the record's mass, the simple shells (the box shells of type 0 and of items, the
 box-and-sphere shell), the shells of hanging lamps and breakables, fixed bones and the physics keys of a record's
-custom data and of a model's user data, the shells built at spawn and the startup animation's part, the bones'
+custom data and of a model's user data, the shells built at spawn and the startup animation's part, the deletion of
+a shell when its object is destroyed or goes offline (and what its record keeps), the bones'
 transforms and the object's transform taken from the bodies (what is drawn), and the fatal cases. It is PH-3 of
 `docs/behavior/physics-scope.md` (section 3). Section 10 states what the first shell the game needs, the trader's
 door at the Escape bunker, takes.
@@ -50,7 +51,7 @@ Conventions:
 - Bracketed ids are the checks reproducing a statement: functions of `checks.py` in the dirty workspace's
   `checks/physics-shells/` (`python3 checks.py` runs them all); ids `SR-…` are run by `shapeless_root.py` in
   the same folder (`python3 shapeless_root.py`); ids `TD-…` by `checks/trader-door-retire/run_all.py`
-  (`python3 run_all.py`).
+  (`python3 run_all.py`); ids `DS…` by `destroy.py` in `checks/physics-shells/` (`python3 destroy.py`).
 
 ## 1. Who builds a shell, and when
 
@@ -79,6 +80,65 @@ a type-3 physics object whose model's root has no used shape is built normally (
 `physic_object` records of type 3 have such a model (7 models: `physics\door\door_traders_box` 39,
 `codedoor_left` 8, `door_trader` 6, `door_prison_01` 4, `codedoor_right` 4, `physics\decor\rupor` 1,
 `krisagenerator` 1), and every one of the 63 names that root among its fixed bones [SR-D1].
+
+### 1.1 Deleting the shell: destroying and going offline
+
+What follows holds alike for physics objects (`O_PHYS_S`, `P_DSTRBL`), skeleton objects (`P_SKELET`) and hanging
+lamps (`O_HLAMP`) [DS1]. An object going offline is destroyed like any other: the simulation sends the destroy
+event, the object is marked for destruction and is destroyed through the level's queue
+(`script-api-object-binders.md` 5.5, 5.6; `offline-simulation.md` 6.3) [DS8, DS9].
+
+**Order.** Destroying such an object runs [DS2, DS3]:
+
+- physics objects and skeleton objects: the **holder's part** (below), then the **skeleton part's** reset; a
+  `P_DSTRBL` object then runs a reset of its own (what it covers is **unestablished**; PH-14);
+- hanging lamps: the lamp's lights and glow released, every bone of its model made visible, the skeleton part's
+  reset (only with a model), then the holder's part.
+
+The **holder's part**, in order [DS3]: the object's fast call is removed (`script-api-object-event-callbacks.md`
+5); the general destroying, which calls the binder's `net_destroy` (`script-api-object-binders.md` 5.6); then the
+object's shell, if it has one, is **deleted** (below) and the object is left without one. So for a lamp, as for
+a physics object, the shell is deleted after the binder's `net_destroy`. The **skeleton part's reset**
+deactivates and deletes every further shell the object still holds besides its own (**believed**: shells of parts
+broken off that have not yet become objects, PH-13) [DS7].
+
+**Deleting a shell** [DS4, DS5, DS6]:
+
+1. If the shell is active (activated and not yet taken out), it is taken out of the simulation by the procedure of
+   `world` 5, with its fatal checks: while the world is stepping ("can not deactivate physics shell during physics
+   processing!!!"), while it is frozen ("can not deactivate physics shell when ph world is freezed!!!") or while
+   the shell is set aside ("can not deactivate freezed !!!"); the case with a contacts-only pass is `world`'s. Taking
+   it out [DS5b]: the bone callbacks of the model (section 8.1) are removed from its root bone down; the shell
+   leaves the world's active objects and the list of resting shells (`world` 4.4); each element's body is removed
+   from the world and destroyed, its geometry destroyed and its bone's callback removed; each joint is destroyed;
+   the shell's own collision space is destroyed; the shell is no longer active.
+2. The shell is destroyed: its elements and joints are deleted, and, while the world exists, every per-step action
+   entry of the shell (`world` 4.3) is removed [DS6]. A shell that was never activated (4.3; 4.2 with a parent)
+   is only destroyed.
+
+Objects are destroyed in the level's frame after the objects' updates (`script-api-object-binders.md` 5.5), which
+runs before the frame's physics steps and outside the procedures that freeze the world (`world` 2.1, 5); so these
+fatal checks do not fire in play (**believed**).
+
+**What the record keeps.** Neither going offline nor destroying writes anything of the shell back into the
+object's record: not the object's transform, not the bodies' poses, not the bone state (`sav.md` 7.4.1, Skeleton) and
+not its skeleton flags [DS8, DS11]. The switch to offline sends only the destroy event and drops the client data
+unless the kind keeps it (`offline-simulation.md` 6.3; `sav.md` 8; the scripted class of `O_PHYS_S` changes only
+that answer) [DS8]; the objects of these classes send no
+update of their own while online (their update data is empty: `sav.md` 7.4.2) [DS10]. The record's bone state is
+written only when the game collects the state of the online objects (before a save, at the level-change save,
+and on the simulation's request message: `sav.md` 7.4.1, flag 0x04), and it is applied and dropped when the
+object next comes online.
+
+So when the object comes online again, its shell is built (section 7) at the transform of its record, which is
+its placement in `spawns\all.spawn` (or as last loaded) and not where it was left: the record's transform is not
+updated from the object (**believed**: beyond the paths above, no exhaustive search for writers of these records'
+transform was made). **Disputed in review:** "its placement in `spawns\all.spawn`" holds only for records that
+come from it; a record created while playing (a skeleton object made from a part broken off, `sav.md` 7.4.1,
+flag 0x02) has the transform it was created with (or as last loaded). If a collection took place while it was online (a save after it last came online), the
+stored element states of that collection are applied (`sav.md` 7.4.1), so its bodies take their poses as of that
+collection, not as of going offline. Otherwise its shell is built from the record as at its first spawn (section 7), with the record's client
+data, if non-empty, applied as `sav.md` 8 states.
 
 ## 2. The parts of a shell
 
@@ -429,6 +489,10 @@ What building it takes, in order:
 
 ## 12. Unestablished and believed
 
+- **Believed**: the further shells a skeleton part deletes at destroying are those of parts broken off and not
+  yet objects; the fatal checks of a shell's deletion do not fire in play; nothing else writes the record transform
+  of these kinds (section 1.1).
+- What the reset of its own that a `P_DSTRBL` object runs at destroying covers (section 1.1).
 - Two of the thirteen shell makers (section 1), and which object other than physics objects of type 0 uses the
   simple box shell (one other user was found); that no build other than the death shell and the breaking
   breakable uses the checking build (believed).
@@ -445,7 +509,7 @@ What building it takes, in order:
 
 ## 13. Provenance
 
-- Date: 2026-11-27.
+- Date: 2026-11-27; section 1.1 added 2026-12-02.
 - Edition: S.T.A.L.K.E.R.: Shadow of Chernobyl, Russian edition (GOG), archives `gamedata.db0` …
   `gamedata.dbd` (merged view); binary `bin\xrGame.dll`.
 - Data examined: `spawns\all.spawn` (every physics-object, hanging-lamp and other record's blocks of `sav.md`
@@ -463,6 +527,12 @@ What building it takes, in order:
   `checks/physics-shells/` reproduce every fact (the `SR-…` checks, moved here with sections 1, 2.1, 3.2, 3.3,
   3.5, 4.4, 4.5 and 5.1's facts from an earlier specification of the trader's door's shell, through
   `shapeless_root.py`).
+- Section 1.1: static analysis of `bin\xrGame.dll` (the same decompilation and listing) of the destroying of the
+  physics object, breakable physics object, skeleton object and hanging lamp, the shell holder's destroying, the
+  shell's deactivation and destruction, the skeleton part's reset, the client's destroy event and update export,
+  the simulation's switch to offline and its destroy message, and the collectors of object state; of
+  `bin\XR_3DA.exe` (Ghidra decompilation) for the engine's base update export. The checks in
+  `checks/physics-shells/destroy.py` reproduce every fact.
 - No leaked source code, derived projects or third-party documentation of the engine were used.
 
 ## Gaps found in review
