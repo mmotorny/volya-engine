@@ -50,8 +50,9 @@ Conventions:
 `checks/evaluation-functions/run_all.py` (`python3 -I run_all.py`), with `extract.py` (the data files, winning copies
 of the 14 archives), `efd.py` (the file reader of section 2), `ltx.py` (the configuration reader), `model.py` (the
 evaluation of section 4 as a program), `pe.py` (constants read from the game library's bytes) and `gh.py` (read-only
-headless static analysis evidence) beside it; `run_all.py` also runs `rev2.py` (checks E-20 … E-27). All checks pass
-(118 PASS lines, 0 failures).
+headless static analysis evidence) beside it; `run_all.py` also runs `rev2.py` (checks E-20 … E-27) and `rev3.py`
+(checks E-28 … E-31, with `rev3/rtti.py` and `rev3/alive_vt.py`, which read the game library's run-time type
+information from its bytes). All checks pass (132 PASS lines, 0 failures).
 
 ## 1. Names covered
 
@@ -132,9 +133,32 @@ So a file whose own number *N* (taken modulo 2³⁰, 3.1) is 128 … 182 replace
 a replaced reference whose setting comes later in the making (a primary function's before any file loads; a file
 function's right after its own file) is set again over the replacement; one set earlier stays replaced, and its
 users of section 8 then evaluate the replacing file's function. The replacing function itself takes no slot, so a
-lookup by name does not find it (unless another of its numbers put it in a slot). *N* of 2³⁰ − 9 … 2³⁰ − 1 (word
-0 … 8) replaces the store's own word or a parameter. Any other *N* from 183 to 2³⁰ − 10 writes outside the store: what it
-overwrites is **unestablished**.
+lookup by name does not find it (unless another of its numbers put it in a slot).
+
+*N* of 2³⁰ − 9 … 2³⁰ − 1 (words 0 … 8) likewise takes no slot, and replaces the store's own word or a parameter
+[E-22b, E-31]:
+
+- Word 0 (*N* = 2³⁰ − 9) is the store's reference to its own table of operations, whose one entry is the store's
+  destruction. Nothing else uses it: the store is destroyed with the AI services through it (a look-up of the
+  object's type through that reference, then a call of the table's entry) [E-31, E-31b], which with the file
+  function in its place reads the file function's data as that table (**believed**: a crash when the AI services are
+  destroyed; what exactly follows is **unestablished**).
+- Words 1 … 8 (*N* = 2³⁰ − 8 … 2³⁰ − 1) are the parameters of 4.1 in the order given above (online member, enemy,
+  member's item, enemy's item, then the simulation four). The making sets all eight to none before it loads the
+  files and does not set them again [E-31], so the parameter holds the file function instead of an object until a
+  user sets it. The users set [E-31c]: the enemy choice (function 66, 8.2) and the group strength (8.3) the four
+  online parameters; the enemy choice's use of function 68 (8.2) the online member and enemy; the best weapon (8.1)
+  the online member, enemy and member's item, and the four simulation parameters to none; item keeping (8.4) the
+  online member and member's item; the script forms (8.7) all eight. A function that reads such a parameter before a
+  user has set it reads the file function as an object (**unestablished**; **believed** a crash). For example, with
+  *N* = 2³⁰ − 5 (word 4, the online enemy's item), the best weapon run before any enemy choice, group strength or
+  script form evaluates function 43 (5.4), which reads that parameter as the enemy's item when the enemy is an
+  inventory owner (5.2, function 24).
+
+Any other *N* from 183 to 2³⁰ − 10 writes the file function's reference 36 + 4 · *N* bytes (modulo 2³²) after the
+store's start [E-22b], outside the store's 192 words; what is there depends on where the store and the game's other
+data lie in memory when the game runs, which static analysis does not establish: what it overwrites is
+**unestablished**.
 
 ### 3.3 Lookup by name (static)
 
@@ -172,10 +196,14 @@ A function's value *v* becomes an integer **class index** in 0 … *c* − 1 whe
 This rule serves all 24 file functions and every primary function except 0, 8, 31 and 48, which have their own
 (4.3) [E-8c, E-8d].
 
-**Intermediate precision.** The comparisons and the sum are done by the processor's x87 unit [E-20]: *v* enters
-as the function returned it (not rounded to single precision; only the comparison with *hi* uses the rounded
-value), *c* − 1 is loaded exactly, and *v* − *lo*, *hi* − *lo*, the quotient, the product and the addition of 0.5
-are each rounded at the x87 unit's precision setting; the result is then stored as single precision. The engine
+**Intermediate precision.** The comparison with *lo* and the sum are done by the processor's x87 unit [E-20,
+E-30]: *v* enters as the function returned it (not rounded to single precision). The comparison with *hi* is made by
+the processor's SSE unit on single-precision values, *v* rounded to single precision and *hi*; when *v* so rounded
+is *hi* or more the result is *c* − 1 as a 32-bit value (4,294,967,295 for *c* = 0) [E-30]. In the sum, *c* − 1 is
+loaded as a signed 32-bit integer, exactly; when that is negative (*c* = 0, or *c* above 2³¹) 4,294,967,296 is added,
+an addition rounded like the operations below [E-30b]. *v* − *lo*, *hi* − *lo*, the quotient, the product and the
+addition of 0.5 are each rounded at the x87 unit's precision setting; the result is then stored as single
+precision. The engine
 holds that setting at 24-bit precision with rounding to nearest on its main thread (reloaded at every frame) and
 on every thread it creates, and the game library changes the precision only around one timer conversion
 (`physics-library.md` 7.2) [E-20b]; its other control-word changes only switch rounding toward zero around a
@@ -184,12 +212,19 @@ significand, which equals rounding to single precision while the values stay in 
 (they do for every shipped range), and the final store changes nothing. That the 24-bit setting is in effect
 whenever a function is evaluated is **believed** (every user runs on the engine's threads, none inside the timer
 conversion). The worked examples of section 9 give the same class indices with or without this rounding [E-20d].
-**Disputed in review:** two details are wrong. The comparison with *hi* is made by the processor's SSE unit on
-single-precision values, not by the x87 unit (only the comparison with *lo* and the sum are x87). And *c* − 1 is
-loaded exactly only while it is below 2³¹: it is loaded as a signed integer and, when negative, 2³² is added, an
-addition rounded at the 24-bit setting; so for *c* = 0 (*c* − 1 read as unsigned 4,294,967,295) or *c* above 2³¹
-the factor is rounded (for *c* = 0 it becomes 4,294,967,296), while the result for *v* ≥ *hi* is *c* − 1 itself
-(4,294,967,295 for *c* = 0).
+
+So the factor is *c* − 1 exactly while *c* − 1 is below 2³¹; for *c* = 0 it is 4,294,967,296 (4,294,967,295 rounded
+to a 24-bit significand), and for *c* above 2³¹ it is *c* − 1 rounded to a 24-bit significand [E-30b]. The factor is
+at most 2³² and the quotient at most 1 (*v* − *lo* is below *hi* − *lo*, and each rounding keeps the order), so the
+sum is at most 2³².
+
+**The conversion to an integer** [E-30c]: the sum, stored as a single-precision value *s*, becomes the class index
+by truncation: for *s* below 2³² the index is the integer part of *s* as an unsigned 32-bit number (sums of 2³¹ or
+more are whole numbers in single precision and are kept exactly); *s* = 2³², which only the factor 2³² with a
+quotient rounded to 1 gives, becomes **1**. Examples [E-30d, E-30e]: range 0 … 100, *c* = 0: *v* = 50 gives
+2,147,483,648, *v* = 100 gives 4,294,967,295; *c* = 2³¹ + 1, *v* = 50 gives 1,073,741,824; range −100 … 100, *c* = 0,
+*v* = 99.999995 (below 100 in single precision, while *v* − *lo* rounds to 200, so the quotient is 1) gives 1 (with
+*c* = 21 the same *v* gives 20).
 
 ### 4.3 The special class indices (static)
 
@@ -310,10 +345,14 @@ reads through an empty reference (**believed**: it crashes); such cases are mark
   found writes it [E-24, E-24b]: its online value is 66. It is not the morale that scripts change through the
   `morale` property, which is a value of the object's condition. **Disputed in review:** unbacked, no check
   covers the `morale` property; the reviewer found that it reads and changes a value of another object the living
-  object refers to, not function 22's value, but that this object is the condition is not checked. Functions 25's and 26's are set by nothing the
-  game library does when the living object is made or loads its section, and by nothing else found [E-24c, E-24d]:
-  their online values are whatever the object's memory held (**unestablished**; the search for writers covers
-  direct stores at those places). Simulation: three values of the creature, set to 100, 25 and 25 when the
+  object refers to, not function 22's value, but that this object is the condition is not checked. Functions 25's and
+  26's are not set when the living object is made or loads its section [E-24c, E-24d]; both are set to **25** when
+  it is re-initialised, which its spawn does right after loading its section, for every kind of living object
+  (stalkers, the trader, the player and every monster kind: 24 kinds in the game library, counting the kinds they
+  share and the player's multiplayer kind); no configuration key is read for them, and
+  nothing else found writes them [E-28, E-28b, E-28c]: their online values are 25 (the search for writers covers
+  direct stores at those places in the whole game library, and stores through each of the living object's parts in
+  the living kinds' own operations). Simulation: three values of the creature, set to 100, 25 and 25 when the
   simulation object is made (whether anything changes them is **unestablished**) (none: crash) [E-12k, E-12t].
 - **23**: the member's creature type (online or simulation) [E-12l].
 - **24**: online: a member that is not an inventory owner gives its own weapon type. For an inventory owner: when
@@ -354,9 +393,23 @@ has no answer for fails a check with a log text naming the kind and answers 4,29
 creature has an anomaly-type answer of its own [E-14j], so function 49's simulation form on a creature enemy fails a
 check.
 
+Which simulation objects are asked which kind [E-29, E-29b, E-29c]. The simulation member and enemy are always
+objects the simulation schedules (`script-api-simulation-objects.md`: creatures, groups of monsters, smart zones
+`cse_alife_smart_zone` and online–offline groups `cse_alife_online_offline_group`; 8.7: the script forms take only
+these). They are asked the creature and anomaly types, and, when they answer for themselves rather than through an
+item (functions 9 and 24: monsters do, humans do not), the weapon and detector types, all through their scheduled
+answers. Smart zones and online–offline groups have no answer of their own for any of these four kinds and answer
+for themselves, so each such request fails a check with the simulation text below. The simulation items (member's
+item, enemy's item) may be any simulation objects; they are asked the equipment, main-weapon, weapon and detector
+types, never the creature or anomaly type. An item without its own
+weapon-type answer (for example a simulation outfit) answers **0** with no failed check; one without its own
+equipment, main-weapon or detector answer fails the check with the text below.
+
 The texts [E-25] (online: any online object without its own answer; simulation, for the creature, anomaly and
-weapon types: creatures and groups; for the equipment and main-weapon types: any simulation object; the detector
-type has the same text in both simulation cases):
+weapon types: the scheduled objects without their own answer (smart zones, online–offline groups); for the equipment
+and main-weapon types: any simulation object; the detector type has the same text in both simulation cases). **Disputed in review:** for the anomaly type the
+simulation text applies to every scheduled object, not only smart zones and online–offline groups: no scheduled
+object (creatures and groups of monsters included) has an anomaly-type answer of its own (above and [E-14j]):
 
 | Kind | Online | Simulation |
 |---|---|---|
@@ -485,8 +538,8 @@ The routine that a failed lookup and a parameter of the wrong kind would log thr
 
 `evaluate(name, o1[, o2[, o3[, o4]]])` [E-17, E-17b, E-11]: the online forms clear the simulation set, take *o1*'s and
 *o2*'s living-object parts as member and enemy and *o3*, *o4* as the items; the simulation forms clear the online set
-and take *o1*, *o2* as member and enemy (they must be objects the simulation schedules, **believed** creatures and
-groups) and *o3*, *o4* as the items. The function is looked up by name (3.3): an unknown name, or a given member or enemy of
+and take *o1*, *o2* as member and enemy (they must be objects the simulation schedules: creatures, groups of
+monsters, smart zones and online–offline groups, 5.3 [E-29, E-29c]) and *o3*, *o4* as the items. The function is looked up by name (3.3): an unknown name, or a given member or enemy of
 the wrong kind, returns 0. Otherwise the result is the function's value (not its class index).
 
 Eight forms are registered, online and simulation with one to four objects; a form with fewer objects passes
@@ -508,9 +561,9 @@ functions they take), and function 9 (8.4); files 69 … 84 (every `alife\` file
 
 A stalker (`ef_creature_type` 17) with a loaded `wpn_ak74` in a slot as online member and `dog_weak` as online enemy,
 both item parameters cleared as in 8.2, 10 m apart. Function 24 then gives the stalker the rifle's weapon type 6 and
-function 43 the dog's own 2 (5.2). Suppose further: both healths 1 of maximum 1, the stalker's morale 100, accuracy
-25 and intelligence 25 (supposed for the example; 5.2: the online morale is 66, and the online accuracy and
-intelligence are **unestablished**) [E-19b, E-19c]:
+function 43 the dog's own 2 (5.2). The stalker's accuracy and intelligence are 25, their online values (5.2).
+Suppose further: both healths 1 of maximum 1 and the stalker's morale 100 (supposed for the example; 5.2: the online
+morale is 66) [E-19b, E-19c]:
 
 1. Function 62 (inputs 23, 42 with 21 classes each): 17 → (20 · 16/20 + 0.5) = 16.5 → 16; 6 → 5.5 → 5; *k* = 16 ·
    21 + 5 = 341; value 69.9715.
@@ -531,7 +584,10 @@ the values 69.9724 at 10 m and 39.9842 at 2 m [E-19].
 |---|---|
 | A missing `.efd` file | log line, failed check (3.1) |
 | A file with version other than 1 | log line, failed check (3.1) |
-| A file whose own number is 128 or more | not checked (3.1); replaces a second reference or (≥ 183) memory outside the store (3.2) |
+| A file whose own number is 128 or more | not checked (3.1); replaces a second reference, the store's word 0 or a parameter, or (183 … 2³⁰ − 10, modulo 2³⁰) memory outside the store (3.2) |
+| A value count of 0 or above 2³¹ | factor rounded, class index up to 4,294,967,295 (4.2) |
+| A simulation smart zone or online–offline group asked a type | failed check (5.3) |
+| A simulation item without its own weapon-type answer | weapon type 0, no failed check (5.3) |
 | An input number of an empty slot | the input's class index is asked of no function (**believed**: crash) |
 | A name not in the store (scripts) | 0, no log line (8.6, 8.7) |
 | A parameter read but not set | (none: crash), 5.2 |
@@ -542,17 +598,17 @@ the values 69.9724 at 10 m and 39.9842 at 2 m [E-19].
 
 ## 11. Unestablished
 
-- The online values of functions 25 and 26 (nothing sets them; 5.2); whether the simulation creature's values
-  (100, 25, 25) change (5.2).
+- Whether the simulation creature's values (100, 25, 25) change (5.2).
 - What function 3's online item value and function 7's whole number are (believed condition and price), and
   function 45's inventory value (believed weight) (5.2).
 - The rule of the 2,000 ms strength comparison (8.3) and the rest of the enemy-choice score (8.2): CH-15, CH-17,
   CH-18.
-- What a file whose own number, modulo 2³⁰, is 183 … 2³⁰ − 10 overwrites (3.2).
+- What a file whose own number, modulo 2³⁰, is 183 … 2³⁰ − 10 overwrites (3.2); what exactly follows from one that
+  replaces the store's word 0, or a parameter that is read before a user sets it (3.2, believed a crash).
 
 ## 12. Verification facts
 
-All reproduced by `run_all.py` (118 PASS lines, no failure):
+All reproduced by `run_all.py` (132 PASS lines, no failure):
 
 - The binary [E-1]; the files, their names and sizes [E-2 – E-2c]; the format [E-3 – E-3f].
 - Loading [E-4 – E-4e]; the store, its slots, load order and lookup [E-5 – E-5e]; the primary functions' names and
@@ -566,6 +622,9 @@ All reproduced by `run_all.py` (118 PASS lines, no failure):
   large own numbers [E-22, E-22b]; function 3's simulation value [E-23 – E-23c]; the online values of 22, 25, 26
   [E-24 – E-24d]; the type answers' failed checks [E-25]; the script forms' missing objects [E-26, E-26b]; the
   shipped scripts [E-27].
+- The online values of 25 and 26 [E-28 – E-28c]; which simulation objects are asked which type [E-29 – E-29c]; the
+  class index for large value counts and the conversion to an integer [E-30 – E-30e]; own numbers in the store's
+  words 0 … 8 and the parameters the users set [E-31 – E-31c].
 
 ## Provenance
 
@@ -578,5 +637,8 @@ All reproduced by `run_all.py` (118 PASS lines, no failure):
   entry points); constants read from the file's bytes; a reader of the `.efd` layout run over all 24 files; a reader
   of the configuration as `ltx` describes; a program implementing the evaluation for the worked examples; searches
   of the game library's disassembly for stores at given places, control-word loads and imports; reading of the core
-  library's file look-up and failure routines; a text search of the shipped scripts. No binary was executed.
+  library's file look-up and failure routines; a text search of the shipped scripts; a reader of the game library's
+  run-time type information (classes, their parts and tables of operations) run over its bytes; the class index's
+  integer conversion interpreted instruction by instruction, and its arithmetic at 24-bit precision, as a program.
+  No binary was executed.
 - No leaked source code, derived engines, third-party engine documentation or recollection was used.
