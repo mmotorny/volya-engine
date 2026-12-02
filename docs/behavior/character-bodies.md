@@ -150,8 +150,9 @@ The walking step of `walk` 6.1, when its conditions hold (movement enabled, the 
 3. The objects near are gathered by the engine's query of nearest objects (the creature itself excluded), with radius
    **2 m**, **2.5 m** when the body is active or a push is pending (3.5), around the **query centre**: the creature's
    position at the start of the step or, when the step passed path points, the last point it passed. Then the new
-   position `p'` is the query centre moved by the rest of the step toward the next point (`walk` 6.1, step 3), and
-   its velocity `u` is the unit direction with the vertical part limited, times *v* [W1, W7].
+   position `p'` is the query centre moved by the rest of the step toward the next point (`walk` 6.1, step 3; when
+   the step reached the path's last point, past it along the last hop's direction, `walk` 6.1, step 2), and its
+   velocity `u` is the unit direction of that move with the vertical part limited, times *v* [W1, W7].
 4. **No object near**: the body is placed at `p'` (feet) and switched off; the creature's position is `p'`; the step is
    marked "placed" [W1, W4b].
    **Disputed in review:** the setting of the body's velocity to `u` described in item 5 (unless the body is active
@@ -168,14 +169,77 @@ The walking step of `walk` 6.1, when its conditions hold (movement enabled, the 
    (3.4) and the body's velocity are set to 0 and the reported speed to 0 [W7].
 
 **The query of nearest objects** [Q1, Q1b]: the candidates are the objects the engine's spatial index returns for
-the box centred at the query centre with half size the radius on each axis, among the objects marked collidable (an
-object is marked while it is enabled and has a collision form). A candidate other than the creature is gathered when
-the distance from the query centre to the centre of its **sphere** is less than the radius plus the sphere's radius
-(strictly). An object's sphere is the bounding sphere of its visual model, its centre placed by the object's
-transform; stalkers and the player add to the radius that of the item in their inventory's active slot
-(**believed**: the item in hand); monsters, physics objects, vehicles and breakable objects use the sphere
-unchanged; classes that report a sphere of their own (lamps, items, weapons among them) are not covered here. The
-sphere used is the one last recorded in the index; when the engine refreshes it is **unestablished** here.
+the box centred at the query centre with half size the radius on each axis, among the objects marked **collidable**
+(below). A candidate other than the creature is gathered when the distance from the query centre to the centre of
+its **sphere** (below) is less than the radius plus the sphere's radius (strictly). The sphere used is the one last
+recorded in the index (below).
+
+**The collidable mark** [Q4]. An object is marked collidable when it is made. Disabling it clears the mark; enabling
+it sets the mark only when the object has a collision form (without one the mark stays as it was). The anomalous
+zones also set the mark when their section is loaded. No other writer of the mark was found (**believed**: none
+exists). So, after each kind's spawn:
+
+- stalkers, monsters (the psy-dog phantom `SM_DOG_F` aside: it disables itself at its spawn; when it is enabled again
+  is **unestablished**), traders (`AI_TRD_S`, `AI_TRADE`), crows (`AI_CROW`), breakable objects (`O_BRKBL`), level
+  changers (`LVL_CHNG`) and team base zones (`Z_TEAMBS`) are enabled at their spawn, so they are marked; ladders
+  (`O_CLMBL`) keep the mark from their making; traders, crows, breakable objects, ladders, anomalous zones and level
+  changers are not disabled after their spawn (**believed**: no disabling call was found among their routines);
+- space restrictors (`SPACE_RS`, `SPC_RS_S`), smart zones (`SMRTZONE`) and script zones (`SCRIPTZN`) are disabled at
+  their spawn, after their collision form is made from their shapes, so they are not marked;
+- anomalous zones (the class ids `Z_*` other than `Z_TEAMBS`, and `ZS_*`) take the same spawn steps and then enable
+  themselves, so they are marked;
+- hanging lamps (`O_HLAMP`) are enabled at their spawn when they have a collision form and disabled when they have
+  none.
+
+**What the index returns** [Q3]. The index is a loose octree. Its top cell is the cube of half size 1024 m about the
+origin; a cell's children are its eight octants (half its half size); a cell's **loose box** is its cube with the half
+size doubled. The **cube** of an object is its recorded sphere's centre ± its recorded radius on each axis. An object
+whose cube lies in the top cell is put, going down from the top cell, into the octant of its sphere's centre for as long
+as the current cell's half size is above 8 m and the sphere's radius is below the octant's half size; it stays in its
+cell while that cell's loose box holds its cube (otherwise a refresh puts it in anew). Any other object is kept in the
+top cell. The box query visits every cell whose loose box meets the query box and returns every object with the asked
+mark whose cube meets the query box, borders included. So the candidates are exactly the marked objects whose cube meets
+the query box, which includes every marked object whose sphere meets the box; for an object whose cube does not lie in
+the top cell, only when the query box also meets the cube of half size 2048 m about the origin (**derived**). An object
+whose sphere passes the distance test has its cube meeting the query box (on each axis the centres differ by less than
+the sum of the radii), so the box drops none of them (**derived**).
+
+**The spheres** [Q1, Q1b, Q5, Q6]. An object's sphere is the one its kind reports:
+
+- every kind not named below (among them monsters, traders, crows, breakable objects, physics objects, vehicles,
+  items, weapons and artefacts): the bounding sphere of its visual model, its centre placed by the object's
+  transform;
+- stalkers and the player: the same, with the radius of the item in their inventory's active slot added
+  (**believed**: the item in hand);
+- anomalous zones other than the mincer kinds, space restrictors, smart zones, script zones, level changers and team
+  base zones: the sphere of their collision form, its centre placed by the object's transform. For the form these
+  kinds make from their shapes, that sphere is the **shape sphere** of `docs/behavior/zone-idle-effects.md` 6.2 (a
+  single sphere shape: that sphere; otherwise the sphere about the axis-aligned box, in the object's own space, of all
+  its shapes: centre the box's centre, radius half its diagonal);
+- the mincer kinds (`Z_MINCER`, `Z_GALANT`, `ZS_MINCE`, `ZS_GALAN`): centre the object's position, radius that of
+  the collision form's sphere;
+- ladders: centre the object's position; radius the largest of three entries of its record's first shape read as a
+  box (`docs/formats/sav.md` 7.4.1, Shape): the first axis's x, the second axis's y and the third axis's z
+  (**believed**: that the first shape is a box);
+- hanging lamps: the bounding sphere of their visual model placed by their transform; without a visual model, centre
+  the object's position and radius 10⁻⁵;
+- the spectator (`SPECT`): centre its position, radius 10⁻⁵.
+
+**When the sphere is refreshed** [Q2]. The index records an object's sphere (centre and radius taken anew, as above)
+when the object is registered at its spawn, and when one of its two common updates refreshes it: the update each
+frame, with the tolerance **0.25 m**, and its scheduled update, with the tolerance **0.05 m**. Each such update:
+
+1. when no position of the object has been recorded for this since its spawn: records its position and refreshes the
+   sphere;
+2. otherwise, when the object's position differs from the last recorded one on some axis by at least the tolerance:
+   records the position and refreshes the sphere;
+3. otherwise, for an object in the index: refreshes the sphere when its radius differs from the recorded radius by at
+   least the tolerance or its centre differs from the recorded centre on some axis by at least the tolerance.
+
+So right after such an update the recorded sphere differs from the object's by less than the tolerance in radius and on
+each axis of its centre (**derived**). Which objects get the update each frame, and the order of the objects' updates
+relative to a creature's walking step within a frame, are **unestablished**; that every kind's updates include these
+common ones is **believed**.
 
 ### 3.3 The try
 
@@ -216,7 +280,7 @@ When the try fails, the body is driven by the common step of character bodies (`
 - **acceleration** `a_k` = the horizontal unit direction (y = 0) toward the path, accepted without the player's filter
   of `movement` 6.1 (every value replaces `a_k`); a non-zero direction switches the body on [W4, W4c];
 - the direction [W4, W9]:
-  - with no path points: 0, and the speed limit 0;
+  - with no path points: 0, and the speed limit 0; the kept travel point is left as it was [P2];
   - when the previous step was "placed": toward the next point of the path from the current point (the last point:
     from the body's feet), horizontally; the kept travel point (below) becomes the body's feet and the kept index
     the path's current point;
@@ -226,11 +290,19 @@ When the try fails, the body is driven by the common step of character bodies (`
     is the kind's (below); when *v* is practically 0 (within 10⁻⁷) it is 0;
   - then its vertical part is dropped and it is made unit.
 
-**The travel-point search** [W9, W9a]. With `q` the body's feet, `k` the kept index (0 at first), `n` the number of points
-`P_0 … P_(n−1)`, segment `i` from `P_i` to `P_(i+1)` with unit direction `t_i`, and the reach `D` = 2 × the distance
-from `q` to the travel point kept by the previous drive; the best distance starts infinite, and a candidate is taken
-only when it is nearer to `q` than the best so far (strictly), its distance, point, index and kind then kept with the
-segment's `t` as the **path direction**:
+**"Placed" and the kept travel point at first** [P1, P2]. The movement is made with "placed" set. After that only the
+walking step sets it (3.2, items 4 and 5) and only the drive clears it, at its end, whichever branch above it took
+(3.6 included). The kept travel point is not set when the movement is made (its memory, taken from the engine's
+allocator, is not cleared); only the branches above that name it, and the travel-point search, set it. So a
+creature's first drive takes the "placed" branch, which sets the kept travel point, unless that drive has no path
+points: then "placed" is cleared and the kept travel point stays unset, and a travel-point search made before it is
+first set measures `D` from leftover memory, with an outcome that is **unestablished** (**derived**).
+
+**The travel-point search** [W9, W9a, F1]. With `q` the body's feet, `k` the kept index (0 at first), `n` the number
+of points `P_0 … P_(n−1)`, segment `i` from `P_i` to `P_(i+1)` with unit direction `t_i`, and the reach `D` = 2 × the
+distance from `q` to the travel point kept by the previous drive; the best distance starts infinite (once, before
+step 1: steps 1 and 2 share it), and a candidate is taken only when it is nearer to `q` than the best so far
+(strictly), its distance, point, index and kind then kept with the segment's `t` as the **path direction**:
 
 1. When `k < n`, **upward**: for `i = k, k + 1, …` while `i < n − 1`, with `s = (q − P_i)·t_i` and
    `e = (q − P_(i+1))·t_i`:
@@ -241,8 +313,9 @@ segment's `t` as the **path direction**:
    - `s < 0` (`q` before the segment): `P_i` is a candidate (index `i`, at a point) if *passed* is set; the search
      stops if `|q − P_i| > D`; *passed* is cleared.
 
-   *Passed* is set at the start. If the loop ran to its end and the best is still infinite, the travel point is
-   `P_(n−1)` (index `n − 1`, at a point).
+   *Passed* is set at the start. If the loop ran to its end (also when it does not run because `k = n − 1`) and the
+   best is still infinite, the travel point is `P_(n−1)` (index `n − 1`, at a point) and the best distance becomes
+   `|q − P_(n−1)|`.
 2. When `k < n`, **downward**: for `i = k, k − 1, …` while `i > 1`, segment `P_(i−1)` to `P_i` with unit direction
    `t`, `s' = (q − P_i)·t`, `e' = (q − P_(i−1))·t`:
    - `s' ≤ 0` and `e' ≤ 0` (`q` before the segment): *passed* is set; the search stops if `|q − P_(i−1)| > D`;
@@ -251,13 +324,16 @@ segment's `t` as the **path direction**:
    - `s' > 0` (`q` beyond the segment): `P_i` is a candidate (index `i`, at a point) if *passed* is set; the search
      stops if `|q − P_i| > D`; *passed* is cleared.
 
-   *Passed* is set at the start. If the loop ended at `i = 1` and the best is still infinite, the travel point is
-   `P_1` (index 1, at a point).
+   *Passed* is set at the start. If the loop ended at `i = 1` (also when it does not run because `k = 1`) and the best
+   is still infinite, the travel point is `P_1` (index 1, at a point) and the best distance becomes `|q − P_1|`.
 3. If the best distance is then above `D` (always when `k ≥ n`), the **whole path**: as the upward search for
    `i = 0 … n − 2`, without stopping and keeping the best found so far; if the best is still infinite, `P_(n−1)`
-   (index `n − 1`, at a point).
+   (index `n − 1`, at a point), the best distance becoming `|q − P_(n−1)|`.
 
-In a fallback the path direction is the `t` of the last segment examined, (0, 0, 1) if none was.
+In a fallback the path direction is the `t` of the last segment examined, (0, 0, 1) if none was. As a fallback sets
+the best distance, after the upward fallback a downward candidate is taken only when nearer to `q` than `P_(n−1)`,
+the downward fallback does not occur, and the whole path runs only when `|q − P_(n−1)|` (or the nearer downward
+candidate's distance) is above `D` (**derived**).
 
 **The direction by kind** [W9b], with `w` = travel point − `q`, `L = |w|`, `ŵ = w / L`, `r` the body radius, and
 `κ` = 0.5 when `L > r`, else 0.5 · `L`:
@@ -378,8 +454,7 @@ objects (lifting, holding, throwing: the other `Tele_*` keys) is not part of thi
 
 ## 6. Dependencies outside this specification
 
-- When the engine refreshes an object's sphere in its spatial index, and the spheres of classes that report their
-  own (3.2).
+- Which objects get the engine's per-frame update, and the order of objects' updates within a frame (3.2).
 - Which hits leave a push pending and how the body takes it (3.5; PH-9).
 - What the crash speeds and kept impact cause (PH-12); the death shell (PH-15).
 
@@ -423,9 +498,12 @@ A novice stalker of `l01_escape` walking to its seat (`walk` 7) at 1.8 m/s (**de
 - Any use of box 1 for these bodies (1.2).
 - That the field tested at making is the parent; that the attach events are attaching and detaching (2.1, 2.2).
 - That the id field tested for an old corpse is the story id (2.2).
-- When the engine refreshes an object's sphere; the spheres of classes that report their own; that the stalkers'
-  and player's addition is the item in hand (3.2).
-- The kept travel point before the first drive (3.4).
+- That the stalkers' and player's addition is the item in hand; that no other writer of the collidable mark exists and
+  that the listed kinds are not disabled after their spawn; when the psy-dog phantom is enabled again; that a ladder's
+  first shape is a box; which objects get the per-frame update, the order of updates relative to the walking step, and
+  that every kind's updates include the common ones (3.2).
+- What a travel-point search does when the kept travel point is still unset (after a first drive with no path
+  points) (3.4).
 - Which hits leave a push pending (3.5).
 - That no writer raises the count of the player's list; the fit test of the type routine (4.3).
 - That the burer's centre is its enemy; that the monster's list holds its telekinesis objects (5).
@@ -435,23 +513,30 @@ A novice stalker of `l01_escape` walking to its seat (`walk` 7) at 1.8 m/s (**de
 
 - Date: 2026-12-02.
 - Edition: S.T.A.L.K.E.R.: Shadow of Chernobyl, Russian edition (GOG), archives `gamedata.db0` … `gamedata.dbd`
-  (merged view); binaries `bin\xrGame.dll` and `bin\XR_3DA.exe`.
+  (merged view); binaries `bin\xrGame.dll`, `bin\XR_3DA.exe` and `bin\xrCore.dll`.
 - Data examined: the configuration tree from `config\system.ltx` (every creature section with its `material`, the
   burer and poltergeist sections' `Tele_*` keys, `[monsters_common]`), `gamemtl.xr` (material names),
-  `spawns\all.spawn` (every record's custom data), the class registrations of the scripts.
+  `spawns\all.spawn` (every record's custom data), the class registrations of the scripts (`class_registrator.script`).
 - Analysis: static analysis of `bin\xrGame.dll` (headless decompilation and instruction listings with Ghidra) of the
   creatures' section loading, the making, switching and destroying of their bodies and its callers, the walking step
   and its object gathering, the try of a move and the step of one object alone, the drive along a path and the pending
   push, the common character step's flags, the other creatures' contact callback, the spacing type routines and their
   callers, the burer's and poltergeist's telekinesis gathering and key loading, the shell and element queries they
   use, the creatures' material keeper and their corpse rule, the travel-point searches and directions of the drive,
-  the contact callbacks' material tests; of `bin\XR_3DA.exe` the nearest-object query, the objects' spheres and
-  their collidable mark; type information of the binaries' classes; constants read from the binaries. No execution
-  or debugging; the game was not run. The checks in `checks/character-bodies/` reproduce every fact.
+  the contact callbacks' material tests, the making of the movement and every writer of its "placed" mark and kept
+  travel point, the fallbacks of the travel-point searches, the object kinds' sphere reports, spawns and disabling
+  calls, the ladder's radius, the object factory's class registrations; of `bin\XR_3DA.exe` the nearest-object
+  query, the spatial index (insertion, moving, box query, bounds), the objects' spheres, their refresh in the common
+  updates and their collidable mark, the shape form's bounds; of `bin\xrCore.dll` the engine's allocator; type
+  information of the binaries' classes; constants read from the binaries. No execution or debugging; the game was not
+  run. The checks in `checks/character-bodies/` reproduce every fact.
 - No leaked source code, derived projects or third-party documentation of the engine were used.
 
 ## Gaps found in review
 
-- The movement is made with "placed" set, so a creature's first drive takes the "placed" branch of 3.4, which sets the
-  kept travel point (the body's feet) before any travel-point search uses it (**believed**: nothing else clears
-  "placed" before the first drive).
+- The nearest-object query (3.2): an object is taken out of the engine's spatial index when it is attached to a
+  parent object (an item put into an inventory, a weapon taken in hand) and put back, its sphere recorded anew, when
+  it becomes independent again; so an attached object is never a candidate.
+- The collidable mark (3.2) of physics objects, vehicles, inventory boxes, items, weapons and artefacts after their
+  spawn is not stated: they are marked when made, but several of these kinds enable or disable themselves in their own
+  routines (spawn, being taken, thrown or used); which of them are marked when a creature walks by is not covered.
