@@ -79,6 +79,7 @@ use crate::core::sound::player_body::{
 use crate::core::talk::TalkSides;
 use crate::core::vfs::{self, Vfs};
 use crate::core::visibility::{Frustum, Sectors};
+use crate::core::weapons::{self, WeaponMotions};
 use crate::core::weather::weathers::Weathers;
 use crate::core::weather::{Environment, texture_name as weather_texture_name};
 use crate::core::zones::{
@@ -443,6 +444,9 @@ pub struct LevelScreen {
     /// The items quick use used since last taken
     /// ([`LevelScreen::take_quick_used`]).
     quick_used: Vec<InventoryItem>,
+    /// The weapons' motion lists by weapon section, as loaded
+    /// ([`LevelScreen::load_weapon_motions`]).
+    weapon_motions: HashMap<String, Arc<WeaponMotions>>,
     /// The crosshair record from this frame's pick (use-action.md 2.1,
     /// 2.2).
     crosshair: CrosshairRecord,
@@ -3319,6 +3323,7 @@ impl NewGameLoad {
             inventory_screen_open: false,
             climbing: false,
             quick_used: Vec::new(),
+            weapon_motions: HashMap::new(),
             crosshair: CrosshairRecord::default(),
             take_dist,
             tip_texts: BTreeMap::new(),
@@ -3829,9 +3834,12 @@ impl LevelScreen {
         // player-state.md 4.3: the condition's limits for this frame's
         // movement; 4.4: a jump's cost; 4.1, 4.2: the conditions over the
         // game time this frame advanced, with the state the movement left.
+        // weapon-states.md 8: `c` of the look, the active item's factor.
         if let Some(c) = &mut self.character {
             self.player.limits = c.movement_limits();
+            self.player.control_inertia = c.control_inertion_factor();
         }
+        let sprinted = self.player.state().flags.sprint;
         // The climbing states' clock is the footsteps' step clock
         // (climbing.md, conventions): the global clock.
         self.player.set_step_clock(self.global_ms as u32);
@@ -3888,6 +3896,16 @@ impl LevelScreen {
                 self.fall_hit();
             });
         });
+        // weapon-states.md 5.1: after the player's movement update, a
+        // change of its sprint flag is told to the item in the active slot.
+        let sprint = self.player.state().flags.sprint;
+        let (time_global, random) = (self.global_ms as u32, &self.random);
+        if sprint != sprinted
+            && let Some(c) = &mut self.character
+        {
+            c.inventory
+                .sprint_changed(time_global, sprint, &mut || random.next_k());
+        }
         self.slot_frame(input);
         if let Some(c) = &mut self.character {
             if self.player.jump_started() {
@@ -3903,6 +3921,11 @@ impl LevelScreen {
                     sprints: f.sprint,
                 },
             );
+            // weapon-states.md 3.2: the client updates of the player's
+            // weapons, after its scheduled update (the pass over the game's
+            // objects; our order).
+            let random = &self.random;
+            (c.inventory).update_weapons(time_global, sprint, &mut || random.next_k());
             // The player dies (sound-player-body.md 6: believed once, as
             // health reaches 0); death itself is out of scope (#248).
             if was_alive && !c.conditions.alive() {
@@ -6571,6 +6594,34 @@ impl LevelScreen {
         }
     }
 
+    /// Loads the motion lists of the player's weapons that have none yet
+    /// (weapon-states.md 3.1: built when the weapon is loaded), each weapon
+    /// section's once: its hud section's first-person model's cycles read
+    /// from `tree`. A missing key or model, or an empty list, is an error,
+    /// fatal as in the original.
+    pub fn load_weapon_motions(&mut self, tree: &dyn Vfs, data: &GameData) -> io::Result<()> {
+        let Some(c) = &mut self.character else {
+            return Ok(());
+        };
+        for item in &mut c.inventory.items {
+            let Some(w) = item.weapon.as_mut().filter(|w| w.motions.is_none()) else {
+                continue;
+            };
+            let section = &item.config.section;
+            if !self.weapon_motions.contains_key(section) {
+                let visual = weapons::hud_visual(&data.system, section)?;
+                let path = crate::objects::locate_model(tree, data, &self.world.dir, &visual)?;
+                let cycles =
+                    crate::level_motions::model_cycles(tree, data, &self.world.dir, &path)?;
+                let motions = WeaponMotions::read(&data.system, section, w.kind, &cycles)?;
+                self.weapon_motions
+                    .insert(section.clone(), Arc::new(motions));
+            }
+            w.motions = self.weapon_motions.get(section).cloned();
+        }
+        Ok(())
+    }
+
     /// Event 40 through the player (docs/behavior/active-slot.md 6): the
     /// slots of `mask` blocked (`on`) or unblocked, sent only while the
     /// player is alive (and the level's controlled object, which it always
@@ -7195,6 +7246,7 @@ impl LevelScreen {
             inventory_screen_open: false,
             climbing: false,
             quick_used: Vec::new(),
+            weapon_motions: HashMap::new(),
             crosshair: CrosshairRecord::default(),
             take_dist: 2.0,
             tip_texts: BTreeMap::new(),
@@ -7358,6 +7410,163 @@ mod tests {
             [(owner, ObjectEvent::Death { killer: None }), left(6)]
         );
         assert_eq!(level.take_object_events(), []);
+    }
+
+    /// docs/behavior/weapon-states.md: the player's weapons run their
+    /// client updates each frame on the global clock, a sprint started or
+    /// stopped switches the idle at once (5.1), and the item in the hands
+    /// sets the sprint check and the look's factor (8).
+    #[test]
+    fn the_player_s_weapon_follows_its_states() {
+        use crate::controls::Bindings;
+        use crate::core::input::{Event, GamepadAxis, GamepadButton};
+        use crate::core::movement::Settings;
+        use crate::core::weapons::{Cycle, WeaponMotions, hand};
+        let mut level =
+            LevelScreen::empty(Controls::new(Bindings::default(), Settings::default()), 0);
+        level.collision = solid_floor_and_wall_world(50.0);
+        level.force_player_position([2.0, 0.0, 0.2]);
+        level.set_camera_angles([std::f32::consts::FRAC_PI_2, 0.0, 0.0]);
+        let mut character = crate::inventory_screen::tests::character(&[("wpn_ak74", 2, 0)]);
+        let cycle = |name: &str, stop_at_end, keys| Cycle {
+            name: name.to_owned(),
+            stop_at_end,
+            speed: 655,
+            keys,
+        };
+        let lists = [
+            (("anim_idle", false), vec![cycle("idle", false, 30)]),
+            (
+                ("anim_idle_sprint", false),
+                vec![cycle("idle_sprint", false, 30)],
+            ),
+            (("anim_draw", false), vec![cycle("draw", true, 3)]),
+        ];
+        let item = &mut character.inventory.items[0];
+        item.config.control_inertion_factor = 1.5;
+        item.weapon.as_mut().unwrap().motions =
+            Some(Arc::new(WeaponMotions::new(lists.into_iter().collect())));
+        let mut level = level.with_character(character);
+        let mut input = Input::new();
+        let mut t = 0;
+        let mut frames = |level: &mut LevelScreen, input: &mut Input, n: usize| {
+            for _ in 0..n {
+                t += 16;
+                level.set_global_clock(t);
+                level.update(t, input);
+                input.end_frame();
+            }
+        };
+        let weapon = |level: &LevelScreen| {
+            let inv = &level.character().unwrap().inventory;
+            let w = inv.weapon_in_hands().unwrap();
+            (w.state, w.played.as_ref().map(|p| p.motion.clone()))
+        };
+        // Taken out: showing for `draw`'s 100 ms, then idle.
+        frames(&mut level, &mut input, 3);
+        assert_eq!(weapon(&level), (hand::SHOWING, Some("draw".to_owned())));
+        frames(&mut level, &mut input, 8);
+        assert_eq!(weapon(&level), (hand::IDLE, Some("idle".to_owned())));
+        assert_eq!(level.player().control_inertia, 1.5);
+        // Running forward and sprinting: `idle_sprint` at once.
+        input.handle(Event::GamepadAxis {
+            axis: GamepadAxis::LeftY,
+            value: -1.0,
+        });
+        for pressed in [true, false] {
+            let button = GamepadButton::LeftStick;
+            input.handle(Event::GamepadButton { button, pressed });
+        }
+        frames(&mut level, &mut input, 10);
+        assert!(level.player().state().flags.sprint);
+        assert_eq!(weapon(&level).1.as_deref(), Some("idle_sprint"));
+        // `sprint_allowed = false` in the hands: no sprint, back to idle.
+        let item = &mut level.character_mut().unwrap().inventory.items[0];
+        item.config.sprint_allowed = false;
+        frames(&mut level, &mut input, 2);
+        assert!(!level.player().state().flags.sprint);
+        assert!(level.player().state().sprint_requested);
+        assert_eq!(weapon(&level).1.as_deref(), Some("idle"));
+    }
+
+    /// weapon-states.md 3.1: a player's weapon's lists are read from its
+    /// hud section and its first-person model's motions, once per section;
+    /// a list the model lacks fails.
+    #[test]
+    fn the_player_s_weapons_load_their_motion_lists() {
+        use crate::controls::Bindings;
+        use crate::core::movement::Settings;
+        let chunk = |id: u32, data: &[u8]| {
+            let mut b = id.to_le_bytes().to_vec();
+            b.extend((data.len() as u32).to_le_bytes());
+            b.extend(data);
+            b
+        };
+        // A model with embedded motions: chunk 15's definitions (name,
+        // flags, speed) and chunk 14's key counts.
+        let model = |motions: &[(&str, u32, u32)]| {
+            let mut params = 3u16.to_le_bytes().to_vec();
+            params.extend(0u16.to_le_bytes());
+            params.extend((motions.len() as u16).to_le_bytes());
+            let mut keys = chunk(0, &(motions.len() as u32).to_le_bytes());
+            for (k, &(name, flags, count)) in motions.iter().enumerate() {
+                params.extend(name.as_bytes());
+                params.push(0);
+                params.extend(flags.to_le_bytes());
+                params.extend(0xFFFFu16.to_le_bytes());
+                params.extend((k as u16).to_le_bytes());
+                for v in [1.0f32, 1.0, 2.0, 2.0] {
+                    params.extend(v.to_le_bytes());
+                }
+                let mut m = name.as_bytes().to_vec();
+                m.push(0);
+                m.extend(count.to_le_bytes());
+                keys.extend(chunk(k as u32 + 1, &m));
+            }
+            let mut file = chunk(14, &keys);
+            file.extend(chunk(15, &params));
+            file
+        };
+        let mut tree = crate::fixture::tree();
+        let mut data = crate::fixture::data(&tree);
+        data.system = volya_engine_formats::ltx::parse(
+            b"[wpn_ak74]\nclass = WP_AK74\nhud = wpn_ak74_hud\n\
+              [wpn_ak74_hud]\nvisual = weapons\\ak74_hud\nanim_idle = idle\nanim_reload = reload\n\
+              anim_draw = draw\nanim_holster = holster\nanim_shoot = shoot\n",
+        )
+        .unwrap();
+        let path = data
+            .aliases
+            .path("$game_meshes$", "weapons\\ak74_hud.ogf")
+            .unwrap();
+        let path = vfs::normalize(&path).unwrap();
+        let motions = [
+            ("idle", 0, 30),
+            ("reload", 2, 60),
+            ("draw", 2, 21),
+            ("draw1", 2, 36),
+            ("holster", 2, 10),
+        ];
+        tree.insert(&path, model(&motions));
+        let character =
+            crate::inventory_screen::tests::character(&[("wpn_ak74", 1, 0), ("wpn_ak74", 2, 0)]);
+        let controls = Controls::new(Bindings::default(), Settings::default());
+        let mut level = LevelScreen::empty(controls, 0).with_character(character);
+        // Without `anim_shoot`'s motion: an assertion failure.
+        let e = level.load_weapon_motions(&tree, &data).unwrap_err();
+        assert!(e.to_string().contains("anim_shoot"), "{e}");
+        let mut motions = motions.to_vec();
+        motions.push(("shoot", 2, 3));
+        tree.insert(&path, model(&motions));
+        level.load_weapon_motions(&tree, &data).unwrap();
+        let inv = &level.character().unwrap().inventory;
+        let lists: Vec<_> = (inv.items.iter())
+            .map(|i| i.weapon.as_ref().unwrap().motions.clone().unwrap())
+            .collect();
+        assert!(Arc::ptr_eq(&lists[0], &lists[1]), "once per section");
+        let draw = lists[0].list(("anim_draw", false)).unwrap();
+        let delays: Vec<_> = draw.iter().map(|c| (c.name.as_str(), c.delay())).collect();
+        assert_eq!(delays, [("draw", 700), ("draw1", 1201)]);
     }
 
     /// docs/behavior/active-slot.md: the slot keys, cycling (by keys, the

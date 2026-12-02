@@ -2162,6 +2162,11 @@ impl App {
         if let Some(Phase::Level { level, .. }) = &mut self.phase {
             // The lamps' clock (hanging-lamps.md 4.3).
             level.set_global_clock(self.global_clock.now());
+            // weapon-states.md 3.1: the motion lists of the player's
+            // weapons taken since the last frame; an error is fatal.
+            if let Err(e) = level.load_weapon_motions(tree, &self.data) {
+                self.failed.get_or_insert(e.to_string());
+            }
             // weather-ambient-effects.md 4.3: the wind as the sound rules
             // last updated it (without audio output they do not run, #352).
             level_settings(

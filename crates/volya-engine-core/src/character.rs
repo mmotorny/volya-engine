@@ -30,8 +30,8 @@ use active_slot::RequestKind;
 use condition::{Activity, ConditionConfig, Conditions, Load};
 use hits::{Hit, HitConfig, HitType};
 use inventory::{
-    BOLT_SECTION, IdPool, Inventory, InventoryConfig, InventoryItem, ItemConfig, ItemState, Owner,
-    PDA_SECTION, Place, Rand15, Supplies, SupplyEntry, read_supplies,
+    BOLT_SECTION, IdPool, Inventory, InventoryConfig, InventoryItem, ItemConfig, ItemState,
+    OUTFIT_SLOT, Owner, PDA_SECTION, Place, Rand15, Supplies, SupplyEntry, read_supplies,
 };
 
 fn invalid(message: impl Into<String>) -> io::Error {
@@ -454,8 +454,31 @@ impl CharacterState {
         Limits {
             limping: self.conditions.limping,
             cant_sprint: self.conditions.cant_sprint,
+            sprint_not_allowed: !self.sprint_allowed(),
             unable_to_move: self.conditions.cant_walk || load.weight > load.walk_limit,
         }
+    }
+
+    /// The check of player-movement.md 4.3 made by the character itself
+    /// (weapon-states.md 8): the item in the active slot, if any, and the
+    /// item in slot 6, if any, both have `sprint_allowed` true.
+    pub fn sprint_allowed(&self) -> bool {
+        let inv = &self.inventory;
+        [inv.in_hands(), inv.slots[usize::from(OUTFIT_SLOT)]]
+            .into_iter()
+            .flatten()
+            .filter_map(|id| inv.item(id))
+            .all(|i| i.config.sprint_allowed)
+    }
+
+    /// `c` of player-movement.md 8.1, 8.2 (weapon-states.md 8): the item in
+    /// the active slot's `control_inertion_factor`, else 1.
+    // TODO(#1057, #1762): a vehicle's or mounted weapon's factor while the
+    // player uses one.
+    pub fn control_inertion_factor(&self) -> f32 {
+        (self.inventory.in_hands())
+            .and_then(|id| self.inventory.item(id))
+            .map_or(1.0, |i| i.config.control_inertion_factor)
     }
 
     /// A jump started (4.4).

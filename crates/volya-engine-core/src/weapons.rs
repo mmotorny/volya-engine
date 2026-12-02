@@ -1,0 +1,777 @@
+// SPDX-FileCopyrightText: 2026 Maksym Motorny
+// SPDX-License-Identifier: BSD-3-Clause
+
+//! Weapon states in the hands (docs/behavior/weapon-states.md, WP-1, cited
+//! by section): the kinds (1), the hand states with their requests and
+//! event 19 (2), the motion lists of the hud section and the motion played
+//! with its timed end report (3), every kind's entries and end handler (4,
+//! 6), the idle choice and the other choices by kind (5) and the
+//! binoculars' and the RPG-7's additions (7). `sprint_allowed` and
+//! `control_inertion_factor` (8) are the items' configuration's
+//! ([`crate::character::inventory::ItemConfig`]).
+//!
+//! The holder here is always the player, the level's current view object,
+//! so a weapon's first-person model is always active (3.2 step 2): what it
+//! starts is kept as [`Played`] for the first-person view (HUD 26).
+//! Event 19 comes back at the weapon's next client update, in the order
+//! sent (our choice: the spec believes within the next frames, section 10).
+// TODO(#196): the first-person model's playback (3.2 step 2 starts the
+// motion on it; its tracks update follows the end report's check), its
+// hidden mark's effect and its no longer being animated when the weapon
+// leaves its holder.
+
+use std::collections::{BTreeMap, VecDeque};
+use std::io;
+use std::sync::Arc;
+
+use volya_engine_formats::skeletal_motions::{MotionSet, quantize};
+
+use crate::character::inventory::{Inventory, InventoryItem, ItemState};
+use crate::config::Config;
+use crate::motion_playback::{KEY_TIME, STOP_AT_END, speed_value};
+
+fn invalid(message: impl Into<String>) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, message.into())
+}
+
+/// The hand states (section 2).
+pub mod hand {
+    pub const IDLE: u8 = 0;
+    pub const FIRE: u8 = 1;
+    pub const SECOND_FIRE: u8 = 2;
+    pub const RELOAD: u8 = 3;
+    pub const SHOWING: u8 = 4;
+    pub const HIDING: u8 = 5;
+    pub const HIDDEN: u8 = 6;
+    pub const MISFIRE: u8 = 7;
+    pub const EMPTY: u8 = 8;
+    /// The launcher-capable rifles' switch to and from grenade mode.
+    pub const GRENADE_MODE_SWITCH: u8 = 9;
+}
+
+use hand::*;
+
+/// The eight kinds the 17 weapon class ids behave as (section 1).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WeaponKind {
+    Magazine,
+    Binoculars,
+    Rpg7,
+    Pistol,
+    LauncherCapableRifle,
+    DoubleBarrel,
+    Shotgun,
+    Knife,
+}
+
+impl WeaponKind {
+    /// The kind of weapon class id `class`; `None` for any other class.
+    pub fn of(class: &str) -> Option<Self> {
+        Some(match class {
+            "WP_LR300" | "WP_SVD" | "WP_SVU" | "WP_VAL" | "WP_VINT" => WeaponKind::Magazine,
+            "WP_BINOC" => WeaponKind::Binoculars,
+            "WP_RPG7" => WeaponKind::Rpg7,
+            "WP_PM" | "WP_HPSA" | "WP_USP45" | "WP_WALTH" => WeaponKind::Pistol,
+            "WP_AK74" | "WP_GROZA" => WeaponKind::LauncherCapableRifle,
+            "WP_BM16" => WeaponKind::DoubleBarrel,
+            "WP_SHOTG" | "WP_RG6" => WeaponKind::Shotgun,
+            "WP_KNIFE" => WeaponKind::Knife,
+            _ => return None,
+        })
+    }
+}
+
+/// A cycle of a first-person model (3.1, 3.2): its name, whether its
+/// definition stops at end (flags bit 1), its stored speed *q* and its key
+/// count *N*.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Cycle {
+    pub name: String,
+    pub stop_at_end: bool,
+    pub speed: u16,
+    pub keys: u32,
+}
+
+impl Cycle {
+    /// Its length *L* = *N* · f32(1/30) (skeletal-motions.md 5.1).
+    pub fn length(&self) -> f32 {
+        self.keys as f32 * KEY_TIME
+    }
+
+    /// Its **delay** in milliseconds (3.2 step 3): 0 when it does not stop
+    /// at end, else floor(*L* / *s* · 1000 + 0.5) with *s* =
+    /// f32(*q* · f32(0.0015259022)).
+    pub fn delay(&self) -> u32 {
+        if !self.stop_at_end {
+            return 0;
+        }
+        let s = speed_value(self.speed);
+        (self.length() / s * 1000.0 + 0.5).floor() as u32
+    }
+}
+
+/// The cycles of a first-person model, by motion set in the order of its
+/// motion files.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ModelCycles {
+    sets: Vec<Vec<Cycle>>,
+}
+
+impl ModelCycles {
+    pub fn new(sets: Vec<Vec<Cycle>>) -> Self {
+        Self { sets }
+    }
+
+    /// The cycles of motion sets `sets` (their definitions that are not fx
+    /// motions, with their key counts and stored speeds,
+    /// motion-playback.md 2.1).
+    pub fn of_sets(sets: &[MotionSet]) -> Self {
+        let set = |s: &MotionSet| {
+            (s.params.definitions.iter().zip(&s.key_counts))
+                .filter(|(d, _)| !d.is_fx())
+                .map(|(d, &keys)| Cycle {
+                    name: d.name.clone(),
+                    stop_at_end: d.flags & STOP_AT_END != 0,
+                    speed: quantize(d.speed),
+                    keys,
+                })
+                .collect()
+        };
+        Self::new(sets.iter().map(set).collect())
+    }
+
+    /// The cycle named exactly `name`, the last motion set first, within a
+    /// set its first (motion-playback.md 3.4).
+    pub fn cycle(&self, name: &str) -> Option<&Cycle> {
+        (self.sets.iter().rev()).find_map(|s| s.iter().find(|c| c.name == name))
+    }
+
+    /// The **motion list** of a key's value `value` (3.1): the cycles named
+    /// `value`, then `value` with 0 … 7 appended, those the model has.
+    pub fn list(&self, value: &str) -> Vec<Cycle> {
+        std::iter::once(value.to_owned())
+            .chain((0..8).map(|d| format!("{value}{d}")))
+            .filter_map(|n| self.cycle(&n).cloned())
+            .collect()
+    }
+}
+
+/// A list's key and whether it is a pistol's vehicle list (its value with
+/// `_r` appended, 3.1).
+pub type ListKey = (&'static str, bool);
+
+/// The lists every kind but the knife builds (3.1).
+const COMMON: [&str; 5] = [
+    "anim_idle",
+    "anim_reload",
+    "anim_draw",
+    "anim_holster",
+    "anim_shoot",
+];
+/// The pistols' further lists (3.1).
+const PISTOL: [&str; 5] = [
+    "anim_empty",
+    "anim_shot_last",
+    "anim_close",
+    "anim_draw_empty",
+    "anim_reload_empty",
+];
+/// The double-barrels' further lists (3.1).
+const DOUBLE_BARREL: [&str; 6] = [
+    "anim_reload_1",
+    "anim_shoot_1",
+    "anim_idle_1",
+    "anim_idle_2",
+    "anim_zoomed_idle_1",
+    "anim_zoomedidle_2",
+];
+/// The knife's lists (3.1).
+const KNIFE: [&str; 3] = ["anim_idle", "anim_hide", "anim_draw"];
+
+/// The motion lists a weapon section builds from its hud section and its
+/// first-person model (3.1), by key.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WeaponMotions {
+    lists: BTreeMap<ListKey, Vec<Cycle>>,
+}
+
+/// The weapon section `section`'s hud section's first-person model, its
+/// `visual` (conventions); a missing key or section is an error.
+pub fn hud_visual(system: &Config, section: &str) -> io::Result<String> {
+    let hud = system.read(section, "hud")?;
+    Ok(system.read(hud, "visual")?.to_owned())
+}
+
+impl WeaponMotions {
+    /// The lists weapon section `section` of kind `kind` builds (3.1) with
+    /// `cycles`, its first-person model's: a missing key is an error of
+    /// reading the configuration, an empty list an assertion failure. A
+    /// list built only when its key exists, or when `zoom_enabled` is true,
+    /// is absent otherwise.
+    // TODO(#1755): the launcher-capable rifles' launcher lists (WP-12).
+    // TODO(#1746): the shotguns' cartridge reload lists (WP-3).
+    // TODO(#1763): the knife's attack lists (WP-20).
+    pub fn read(
+        system: &Config,
+        section: &str,
+        kind: WeaponKind,
+        cycles: &ModelCycles,
+    ) -> io::Result<Self> {
+        let weapon =
+            (system.section(section)).ok_or_else(|| invalid(format!("no section [{section}]")))?;
+        let hud_name = weapon.read("hud")?;
+        let hud = (system.section(hud_name))
+            .ok_or_else(|| invalid(format!("no section [{hud_name}]")))?;
+        let mut lists = BTreeMap::new();
+        let mut add = |key: &'static str, vehicle: bool| -> io::Result<()> {
+            let value = hud.read(key)?;
+            let value = if vehicle {
+                format!("{value}_r")
+            } else {
+                value.to_owned()
+            };
+            let list = cycles.list(&value);
+            if list.is_empty() {
+                return Err(invalid(format!(
+                    "[{hud_name}] {key}: no motion '{value}' in its model (an assertion failure)"
+                )));
+            }
+            lists.insert((key, vehicle), list);
+            Ok(())
+        };
+        if kind == WeaponKind::Knife {
+            for key in KNIFE {
+                add(key, false)?;
+            }
+            return Ok(Self { lists });
+        }
+        let zoom = weapon
+            .get("zoom_enabled")
+            .flatten()
+            .is_some_and(crate::config::value::bool);
+        for key in COMMON {
+            add(key, false)?;
+        }
+        if hud.contains("anim_idle_sprint") {
+            add("anim_idle_sprint", false)?;
+        }
+        if zoom {
+            add("anim_idle_aim", false)?;
+        }
+        match kind {
+            WeaponKind::Pistol => {
+                for key in PISTOL {
+                    add(key, false)?;
+                }
+                for key in PISTOL.into_iter().chain(COMMON) {
+                    add(key, true)?;
+                }
+                if zoom {
+                    add("anim_idle_aim", true)?;
+                }
+            }
+            WeaponKind::DoubleBarrel => {
+                for key in DOUBLE_BARREL {
+                    add(key, false)?;
+                }
+            }
+            _ => {}
+        }
+        Ok(Self { lists })
+    }
+
+    /// Lists given directly (tests).
+    pub fn new(lists: BTreeMap<ListKey, Vec<Cycle>>) -> Self {
+        Self { lists }
+    }
+
+    /// The list of `key`, if built.
+    pub fn list(&self, key: ListKey) -> Option<&[Cycle]> {
+        self.lists.get(&key).map(Vec::as_slice)
+    }
+
+    fn has(&self, key: &'static str) -> bool {
+        self.list((key, false)).is_some_and(|l| !l.is_empty())
+    }
+}
+
+/// What a weapon last started on its first-person model (3.2 step 2): the
+/// motion and whether mixing.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Played {
+    pub motion: String,
+    pub mixing: bool,
+}
+
+/// The armed end report (3.2 step 4): due time, whether the weapon is told
+/// (the receiver) and the state recorded when the motion was played.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct EndReport {
+    due: u32,
+    receiver: bool,
+    state: u8,
+}
+
+/// The weapon actions the busy flag refuses (section 4).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WeaponAction {
+    /// A press of `wpn_next` (31).
+    NextPress,
+    FirePress,
+    FireRelease,
+    ZoomPress,
+    ZoomRelease,
+    /// Any `wpn_reload` (36), `wpn_firemode_prev` (38) or
+    /// `wpn_firemode_next` (39).
+    Reload,
+    FiremodePrev,
+    FiremodeNext,
+}
+
+/// What a weapon's update and entries read of its holder, the player, and
+/// of the engine.
+pub struct Holder<'a> {
+    /// `time_global()`, milliseconds (motion-playback.md 4).
+    pub now: u32,
+    /// The player's movement state's sprint flag, as the latest movement
+    /// update left it (5.1).
+    pub sprint: bool,
+    /// The player is in a vehicle (5.2: `use` 8).
+    pub in_vehicle: bool,
+    /// The rounds in the weapon's magazine (PS-7).
+    pub rounds: u16,
+    /// One draw of the shared generator (`original-determinism.md` 2.2).
+    pub draw: &'a mut dyn FnMut() -> u32,
+}
+
+/// A weapon held by the player: its hand state and the rest of its state
+/// in the hands.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Weapon {
+    pub kind: WeaponKind,
+    /// The hand state (section 2).
+    pub state: u8,
+    /// The next state, which a request records (section 2).
+    pub next: u8,
+    /// Event 19s sent and not yet come back, oldest first.
+    events: VecDeque<u8>,
+    /// The busy flag (section 4).
+    pub busy: bool,
+    report: Option<EndReport>,
+    /// A pistol's slide-open flag (5.2).
+    pub slide_open: bool,
+    /// Zoomed (WP-11). TODO(#1754): zooming in and out, and the idle played
+    /// again then (4.1).
+    pub zoomed: bool,
+    /// The first-person model's hidden mark (sections 2, 4.5).
+    pub model_hidden: bool,
+    /// What the first-person model last started.
+    pub played: Option<Played>,
+    /// The RPG-7's rocket bone shown in the first-person and the world
+    /// model (section 7), as of the last state switch.
+    pub rocket_shown: (bool, bool),
+    /// Its motion lists, once loaded; a weapon without them plays nothing.
+    pub motions: Option<Arc<WeaponMotions>>,
+}
+
+impl Weapon {
+    /// A weapon of kind `kind` online with weapon-state byte `byte` (`sav`
+    /// 7.4.1): its hand and next state (section 2; no entry runs).
+    pub fn new(kind: WeaponKind, byte: u8) -> Self {
+        Self {
+            kind,
+            state: byte,
+            next: byte,
+            events: VecDeque::new(),
+            busy: false,
+            report: None,
+            slide_open: false,
+            zoomed: false,
+            model_hidden: false,
+            played: None,
+            rocket_shown: (false, false),
+            motions: None,
+        }
+    }
+
+    /// A request (section 2): the next state recorded and event 19 sent.
+    pub fn request(&mut self, state: u8) {
+        self.next = state;
+        self.events.push_back(state);
+    }
+
+    /// The states requested and not yet come back, oldest first.
+    pub fn requested(&self) -> impl Iterator<Item = u8> + '_ {
+        self.events.iter().copied()
+    }
+
+    /// Whether an end report is armed, and when it is due.
+    pub fn report_due(&self) -> Option<u32> {
+        self.report.map(|r| r.due)
+    }
+
+    /// **Take out** (section 2): any armed end report is cancelled,
+    /// *showing* requested, the hand and next state set to idle at once,
+    /// the first-person model's hidden mark cleared.
+    // TODO(#253): first the addons' bones of the world model are updated
+    // (PS-15).
+    pub fn take_out(&mut self) {
+        self.report = None;
+        self.request(SHOWING);
+        self.state = IDLE;
+        self.next = IDLE;
+        self.model_hidden = false;
+    }
+
+    /// **Put away** (section 2, single play): *hiding* requested, the hand
+    /// and next state set to hidden at once, the first-person model marked
+    /// hidden.
+    // TODO(#1754): the weapon zooms out (WP-11).
+    pub fn put_away(&mut self) {
+        self.request(HIDING);
+        self.state = HIDDEN;
+        self.next = HIDDEN;
+        self.model_hidden = true;
+    }
+
+    /// **Leaving the holder** (section 2, dropped): the first-person model
+    /// marked hidden, the busy flag cleared, idle requested, not zoomed.
+    // TODO(#1745): firing stops (WP-2). TODO(#1748): the holder is told
+    // (4.5: the player's shot camera effect ends, WP-5).
+    pub fn leave_holder(&mut self) {
+        self.model_hidden = true;
+        self.busy = false;
+        self.request(IDLE);
+        self.zoomed = false;
+    }
+
+    /// Whether the busy flag refuses `action` (section 4): every listed
+    /// action but the releases of `wpn_fire` and `wpn_zoom`.
+    pub fn refuses(&self, action: WeaponAction) -> bool {
+        self.busy
+            && !matches!(
+                action,
+                WeaponAction::FireRelease | WeaponAction::ZoomRelease
+            )
+    }
+
+    /// The weapon's **client update** (3.2) at `holder.now`: first the event
+    /// 19s sent before it come back, each switching the hand state and
+    /// running its entry (section 2); then, with an end report armed and
+    /// `time_global()` above its due time (unsigned), it is disarmed and the
+    /// receiver's end handler gets the recorded state.
+    pub fn update(&mut self, holder: &mut Holder<'_>) {
+        for state in std::mem::take(&mut self.events) {
+            self.switch(state, holder);
+        }
+        if let Some(r) = self.report
+            && holder.now > r.due
+        {
+            self.report = None;
+            if r.receiver {
+                self.end(r.state, holder);
+            }
+        }
+    }
+
+    /// The player's sprint flag changed while this weapon is the item in
+    /// the active slot (5.1): any kind but the knife plays the idle choice
+    /// again when idle.
+    pub fn sprint_changed(&mut self, holder: &mut Holder<'_>) {
+        if self.kind != WeaponKind::Knife && self.state == IDLE {
+            self.idle(holder);
+        }
+    }
+
+    /// Event 19 comes back with `state` (section 2).
+    fn switch(&mut self, state: u8, holder: &mut Holder<'_>) {
+        self.state = state;
+        if self.kind == WeaponKind::Knife {
+            self.knife_entry(state, holder);
+        } else {
+            self.entry(state, holder);
+        }
+        if self.kind == WeaponKind::Rpg7 {
+            // Section 7: shown while the magazine is not empty, in the
+            // first-person model also in reload.
+            let loaded = holder.rounds > 0;
+            self.rocket_shown = (loaded || state == RELOAD, loaded);
+        }
+    }
+
+    /// The entries of every kind but the knife (section 4).
+    // TODO(#1745): firing stops in reload, hiding and hidden (WP-2).
+    // TODO(#1752): the fire points updated in reload, showing and hiding
+    // (WP-9). TODO(#142): `snd_reload`, `snd_draw`, `snd_holster` and the
+    // open pistol's `snd_close` (S19).
+    fn entry(&mut self, state: u8, holder: &mut Holder<'_>) {
+        match state {
+            IDLE => self.idle(holder),
+            RELOAD => {
+                let key = self.reload_list(holder);
+                self.play(key, true, true, holder);
+                self.busy = true;
+            }
+            SHOWING => {
+                if self.kind == WeaponKind::Pistol {
+                    self.slide_open = holder.rounds < 1;
+                }
+                let key = self.show_list(holder);
+                self.play(key, false, true, holder);
+                self.busy = true;
+            }
+            HIDING => {
+                let key = self.hide_list(holder);
+                self.play(key, true, true, holder);
+                self.busy = true;
+            }
+            HIDDEN => {
+                self.report = None;
+                self.busy = false;
+                self.model_hidden = true;
+                // TODO(#1761): the weapon made invisible with a holder.
+                // TODO(#1748): the holder told (the player's shot camera
+                // effect ends, WP-5).
+            }
+            // TODO(#1745, #1753, #1755): the entries of fire (1), misfire
+            // (7), empty (8; #1695) and the grenade-mode switch (9) are
+            // WP-2's, WP-10's and WP-12's.
+            _ => {}
+        }
+    }
+
+    /// The knife's entries (section 6): showing and hiding do not set the
+    /// busy flag.
+    fn knife_entry(&mut self, state: u8, holder: &mut Holder<'_>) {
+        match state {
+            IDLE => {
+                self.play(("anim_idle", false), true, true, holder);
+                self.busy = false;
+            }
+            SHOWING => self.play(("anim_draw", false), false, true, holder),
+            // TODO(#1763): the attack stops first (WP-20).
+            HIDING => self.play(("anim_hide", false), true, true, holder),
+            HIDDEN => {
+                self.busy = false;
+                self.model_hidden = true;
+                // TODO(#1761): made invisible with a holder.
+            }
+            // TODO(#1763): the attacks of fire (1) and second fire (2).
+            _ => {}
+        }
+    }
+
+    /// The end handler (4.6; the knife's, section 6) with the recorded
+    /// state.
+    fn end(&mut self, recorded: u8, holder: &mut Holder<'_>) {
+        if self.kind == WeaponKind::Knife {
+            match recorded {
+                IDLE | SHOWING => self.request(IDLE),
+                HIDING => self.request(HIDDEN),
+                // TODO(#1763): the attacks' ends (WP-20).
+                _ => {}
+            }
+            return;
+        }
+        match recorded {
+            IDLE => self.idle(holder),
+            RELOAD => {
+                // TODO(#1746): the magazine is filled first (WP-3); the
+                // shotgun kind handles reload's end itself.
+                if self.kind != WeaponKind::Shotgun {
+                    self.request(IDLE);
+                }
+            }
+            SHOWING => self.request(IDLE),
+            HIDING => {
+                if self.kind == WeaponKind::Pistol {
+                    self.slide_open = false;
+                }
+                self.request(HIDDEN);
+            }
+            GRENADE_MODE_SWITCH if self.kind == WeaponKind::LauncherCapableRifle => {
+                self.request(IDLE);
+            }
+            // TODO(#1745): the SVD kind's sections clear the busy flag
+            // after a shot's motion (WP-2).
+            _ => {}
+        }
+    }
+
+    /// The idle entry (4.1): the busy flag cleared and the idle choice
+    /// played, mixing, with no receiver.
+    fn idle(&mut self, holder: &mut Holder<'_>) {
+        self.busy = false;
+        if let Some(key) = self.idle_choice(holder) {
+            self.play(key, true, false, holder);
+        }
+    }
+
+    /// Step 2 of 5.1: the sprint list, when the player sprints and it is
+    /// not empty.
+    fn sprint_list(&self, holder: &Holder<'_>) -> Option<ListKey> {
+        let built = self
+            .motions
+            .as_ref()
+            .is_some_and(|m| m.has("anim_idle_sprint"));
+        (holder.sprint && built).then_some(("anim_idle_sprint", false))
+    }
+
+    /// The idle choice of 5.1.
+    fn idle_magazine(&self, holder: &Holder<'_>) -> ListKey {
+        if self.zoomed {
+            return ("anim_idle_aim", false);
+        }
+        self.sprint_list(holder).unwrap_or(("anim_idle", false))
+    }
+
+    /// The idle choice by kind (section 5); `None` plays nothing.
+    // TODO(#1755): a launcher-capable rifle with a grenade launcher plays
+    // WP-12's lists (5.4); the lists without one stand in.
+    fn idle_choice(&self, holder: &Holder<'_>) -> Option<ListKey> {
+        match self.kind {
+            WeaponKind::Pistol => Some(if self.slide_open {
+                ("anim_empty", holder.in_vehicle)
+            } else if holder.in_vehicle {
+                let key = if self.zoomed {
+                    "anim_idle_aim"
+                } else {
+                    "anim_idle"
+                };
+                (key, true)
+            } else {
+                self.idle_magazine(holder)
+            }),
+            WeaponKind::DoubleBarrel => {
+                if !self.zoomed
+                    && let Some(key) = self.sprint_list(holder)
+                {
+                    return Some(key);
+                }
+                let keys = if self.zoomed {
+                    ["anim_idle_aim", "anim_zoomed_idle_1", "anim_zoomedidle_2"]
+                } else {
+                    ["anim_idle", "anim_idle_1", "anim_idle_2"]
+                };
+                keys.get(usize::from(holder.rounds)).map(|&k| (k, false))
+            }
+            _ => Some(self.idle_magazine(holder)),
+        }
+    }
+
+    /// The show list (4.3; a pistol's by 5.2).
+    // TODO(#1755): a launcher-capable rifle with a grenade launcher shows
+    // with WP-12's list (5.4).
+    fn show_list(&self, holder: &Holder<'_>) -> ListKey {
+        match self.kind {
+            WeaponKind::Pistol if self.slide_open => ("anim_draw_empty", holder.in_vehicle),
+            WeaponKind::Pistol => ("anim_draw", holder.in_vehicle),
+            _ => ("anim_draw", false),
+        }
+    }
+
+    /// The hide list (4.4; a pistol's by 5.2: `anim_close` when open, its
+    /// vehicle list in a vehicle; closed, `anim_holster` in a vehicle too).
+    // TODO(#1755): with a grenade launcher, WP-12's list (5.4).
+    fn hide_list(&self, holder: &Holder<'_>) -> ListKey {
+        match self.kind {
+            WeaponKind::Pistol if self.slide_open => ("anim_close", holder.in_vehicle),
+            _ => ("anim_holster", false),
+        }
+    }
+
+    /// The reload list (4.2; a pistol's by 5.2).
+    // TODO(#1746): the list of WP-3's choice for the other kinds; TODO(#1755):
+    // with a grenade launcher, WP-12's (5.4).
+    fn reload_list(&self, holder: &Holder<'_>) -> ListKey {
+        match self.kind {
+            WeaponKind::Pistol if self.slide_open => ("anim_reload_empty", holder.in_vehicle),
+            WeaponKind::Pistol => ("anim_reload", holder.in_vehicle),
+            _ => ("anim_reload", false),
+        }
+    }
+
+    /// **Playing** a motion from list `key` (3.2), `mixing` or not, the
+    /// weapon the receiver or none: one of the list chosen by a draw, the
+    /// current hand state recorded, the motion started on the first-person
+    /// model, and the end report armed for its delay (none for delay 0).
+    /// Without its lists loaded, or with the list not built, nothing.
+    fn play(&mut self, key: ListKey, mixing: bool, receiver: bool, holder: &mut Holder<'_>) {
+        let Some(motions) = self.motions.clone() else {
+            return;
+        };
+        let Some(list) = motions.list(key).filter(|l| !l.is_empty()) else {
+            return;
+        };
+        let d = (holder.draw)();
+        let cycle = &list[d as usize % list.len()];
+        self.played = Some(Played {
+            motion: cycle.name.clone(),
+            mixing,
+        });
+        let delay = cycle.delay();
+        self.report = (delay > 0).then_some(EndReport {
+            due: holder.now.wrapping_add(delay),
+            receiver,
+            state: self.state,
+        });
+    }
+}
+
+/// The rounds in `item`'s magazine (PS-7), 0 for an item without them.
+fn rounds(item: &InventoryItem) -> u16 {
+    match &item.state {
+        ItemState::Weapon(w) => w.ammo_in_magazine,
+        _ => 0,
+    }
+}
+
+impl Inventory {
+    /// The client updates (3.2) of the player's weapons, every one in the
+    /// inventory, at `time_global()` `now`, the player's sprint flag
+    /// `sprint`, drawing from `draw`.
+    // TODO(#1057, #1762): the player in a vehicle (`use` 8).
+    pub fn update_weapons(&mut self, now: u32, sprint: bool, draw: &mut dyn FnMut() -> u32) {
+        for item in &mut self.items {
+            let rounds = rounds(item);
+            if let Some(w) = &mut item.weapon {
+                w.update(&mut Holder {
+                    now,
+                    sprint,
+                    in_vehicle: false,
+                    rounds,
+                    draw,
+                });
+            }
+        }
+    }
+
+    /// The player's sprint flag changed to `sprint` in a movement update
+    /// (5.1): the item in the active slot is told.
+    pub fn sprint_changed(&mut self, now: u32, sprint: bool, draw: &mut dyn FnMut() -> u32) {
+        let Some(id) = self.in_hands() else {
+            return;
+        };
+        let Some(item) = self.items.iter_mut().find(|i| i.id == id) else {
+            return;
+        };
+        let rounds = rounds(item);
+        if let Some(w) = &mut item.weapon {
+            w.sprint_changed(&mut Holder {
+                now,
+                sprint,
+                in_vehicle: false,
+                rounds,
+                draw,
+            });
+        }
+    }
+
+    /// The weapon in the hands, if the item in the active slot is one.
+    pub fn weapon_in_hands(&self) -> Option<&Weapon> {
+        self.item(self.in_hands()?)?.weapon.as_ref()
+    }
+}
+
+#[cfg(test)]
+mod tests;

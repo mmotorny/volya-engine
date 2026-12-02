@@ -13,6 +13,7 @@
 use super::inventory::{
     GRENADE_SLOT, INACTIVE_SLOTS, Inventory, InventoryItem, ItemConfig, Place, SLOT_COUNT,
 };
+use crate::weapons::hand;
 
 /// The cycle of `next_slot` and `prev_slot` (5.1): the knife, pistol,
 /// rifle, grenade, binocular and artefact slots.
@@ -53,7 +54,8 @@ pub struct SlotState {
     pub frame: u64,
 }
 
-/// The hand states items answer with (3.1; the names are believed).
+/// The hand states the grenades and the bolt answer with here (3.1; the
+/// names are believed); a weapon's are its own ([`crate::weapons::hand`]).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum HandState {
     #[default]
@@ -104,6 +106,10 @@ impl InventoryItem {
     /// Told to take itself out (3.1): a weapon or a grenade requests
     /// *showing* and is *idle* at once, the bolt requests *showing* only.
     pub fn take_out(&mut self) {
+        if let Some(w) = &mut self.weapon {
+            w.take_out();
+            return;
+        }
         match self.config.hand_kind() {
             HandKind::Weapon | HandKind::Grenade => {
                 self.hand_request(HandState::Showing);
@@ -119,6 +125,10 @@ impl InventoryItem {
     /// TODO(#1757): a grenade put away in the middle of a throw first runs
     /// further throw handling (3.1, unestablished here).
     pub fn put_away(&mut self) {
+        if let Some(w) = &mut self.weapon {
+            w.put_away();
+            return;
+        }
         match self.config.hand_kind() {
             HandKind::Weapon | HandKind::Grenade => {
                 self.hand_request(HandState::Hiding);
@@ -131,19 +141,27 @@ impl InventoryItem {
 
     /// Free (3.1): *hidden*; any other kind always.
     pub fn hand_free(&self) -> bool {
+        if let Some(w) = &self.weapon {
+            return w.state == hand::HIDDEN;
+        }
         self.config.hand_kind() == HandKind::Other || self.hand.state == HandState::Hidden
     }
 
     /// Putting away (3.1): *hiding*; any other kind never.
     pub fn putting_away(&self) -> bool {
+        if let Some(w) = &self.weapon {
+            return w.state == hand::HIDING;
+        }
         self.config.hand_kind() != HandKind::Other && self.hand.state == HandState::Hiding
     }
 
-    /// The item's hand-state request comes back (3.1: the state changes
-    /// then) and the motion of the state it enters ends at once.
-    /// TODO(#1744, #1757): the weapons', grenades' and bolt's hand states
-    /// with their motions, whose lengths time *showing* and *hiding*; until
-    /// then a request that comes back ends in *idle* (showing) or *hidden*
+    /// A grenade's or the bolt's hand-state request comes back (3.1: the
+    /// state changes then) and the motion of the state it enters ends at
+    /// once (a weapon's come back in its client update,
+    /// [`crate::weapons::Weapon::update`]).
+    /// TODO(#1757): the grenades' and bolt's hand states with their
+    /// motions, whose lengths time *showing* and *hiding*; until then a
+    /// request that comes back ends in *idle* (showing) or *hidden*
     /// (hiding) at the next update, so the bolt is free one update after it
     /// is told to put itself away.
     fn hand_request_back(&mut self) {
@@ -282,8 +300,9 @@ impl Inventory {
     /// **The update** (3), the first step of the player's scheduled
     /// update: once the item in the hands is free, the pending slot's item
     /// is told to take itself out and the pending slot becomes the active
-    /// one. Then the hand-state requests come back
-    /// ([`InventoryItem::hand_request_back`]'s stand-in).
+    /// one. Then the grenades' and the bolt's hand-state requests come back
+    /// ([`InventoryItem::hand_request_back`]'s stand-in; the weapons' come
+    /// back in their client updates, [`Inventory::update_weapons`]).
     pub fn update(&mut self) {
         let busy = (self.in_hands())
             .and_then(|id| self.item(id))

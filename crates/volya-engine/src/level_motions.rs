@@ -23,6 +23,7 @@ use crate::core::motion_playback::{AnimatedModel, Clock, Motions, Notified};
 use crate::core::physics::bone_callbacks::rigid_pose;
 use crate::core::physics::shell::inverse_rigid;
 use crate::core::vfs::Vfs;
+use crate::core::weapons::ModelCycles;
 use crate::data::GameData;
 use crate::objects::{LoadedModel, Names};
 use crate::render::world::{BoneMatrix, bone_matrix};
@@ -89,6 +90,34 @@ pub fn read_motion_sets(
         ModelMotions::Embedded(set) => Ok(vec![read(&mut file, path, set.params)?]),
         ModelMotions::None => Ok(Vec::new()),
     }
+}
+
+/// The cycles of the model file at `path` (its definitions, stored speeds
+/// and key counts, without decoding the motions' keys), by motion set in
+/// the order of its motion files (skeletal-motions 1): a weapon's
+/// first-person model's (weapon-states.md 3.1).
+pub fn model_cycles(
+    tree: &dyn Vfs,
+    data: &GameData,
+    dir: &str,
+    path: &str,
+) -> io::Result<ModelCycles> {
+    let mut file = tree.open(path).map_err(|e| context(path, e))?;
+    let sets = match skeletal_motions::read_model_motions(&mut file, path)
+        .map_err(|e| context(path, e))?
+    {
+        ModelMotions::Files(items) => items
+            .iter()
+            .map(|item| {
+                let p = locate_motion_file(tree, data, dir, item)?;
+                let mut f = tree.open(&p).map_err(|e| context(&p, e))?;
+                skeletal_motions::read_motion_file(&mut f, &p).map_err(|e| context(&p, e))
+            })
+            .collect::<io::Result<Vec<_>>>()?,
+        ModelMotions::Embedded(set) => vec![set],
+        ModelMotions::None => Vec::new(),
+    };
+    Ok(ModelCycles::of_sets(&sets))
 }
 
 /// `Read + Seek` as one object.

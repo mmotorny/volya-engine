@@ -347,6 +347,9 @@ pub struct Limits {
     pub limping: bool,
     /// The character's condition does not allow sprinting (4.3).
     pub cant_sprint: bool,
+    /// The check made by the character itself fails (4.3): an item it
+    /// holds has `sprint_allowed` false (weapon-states.md 8).
+    pub sprint_not_allowed: bool,
     /// Unable to move at all (5, item 4): too little power, too much
     /// weight, or in a conversation.
     pub unable_to_move: bool,
@@ -393,6 +396,9 @@ pub struct Player {
     pub settings: Settings,
     /// The condition's limits, set before each frame.
     pub limits: Limits,
+    /// `c` of 8.1 and 8.2, the control-inertia factor of the active item
+    /// (weapon-states.md 8), set before each frame; 1 at first.
+    pub control_inertia: f32,
     /// A jump started in the latest frame (4.4).
     jump_started: bool,
     body: PlayerBody,
@@ -569,6 +575,7 @@ impl Player {
             config,
             settings,
             limits: Limits::default(),
+            control_inertia: 1.0,
             jump_started: false,
             body: PlayerBody::new(config.body, position),
             angles,
@@ -877,16 +884,18 @@ impl Player {
         self.damage
     }
 
-    /// Section 8: mouse and keyboard look, pitch limited.
+    /// Section 8: mouse and keyboard look, pitch limited, each divided by
+    /// the control-inertia factor `c`.
     fn look(&mut self, request: &Request, dt_f: f32) {
-        let s = self.mouse_scale();
+        let c = self.control_inertia;
+        let s = self.mouse_scale() / c;
         let invert = if self.settings.mouse_invert {
             -1.0
         } else {
             1.0
         };
         let rot = self.config.rot_speed;
-        let turn = request.mouse[0] * s + request.turn[0] * rot[0] * dt_f;
+        let turn = request.mouse[0] * s + request.turn[0] * rot[0] * dt_f / c;
         self.angles.yaw += turn;
         // climbing.md 3.6: a change of yaw is then clamped into the limits.
         if let Some([lo, hi]) = self.yaw_limits
@@ -894,8 +903,8 @@ impl Player {
         {
             self.angles.yaw = self.angles.yaw.clamp(lo, hi);
         }
-        self.angles.pitch +=
-            request.mouse[1] * s * MOUSE_PITCH_FACTOR * invert + request.turn[1] * rot[1] * dt_f;
+        self.angles.pitch += request.mouse[1] * s * MOUSE_PITCH_FACTOR * invert
+            + request.turn[1] * rot[1] * dt_f / c;
         let [lo, hi] = self.config.lim_pitch;
         self.angles.pitch = self.angles.pitch.clamp(lo, hi);
     }
@@ -1045,7 +1054,8 @@ impl Player {
                     && !s.left
                     && !s.right
                     && !self.limits.limping
-                    && !self.limits.cant_sprint;
+                    && !self.limits.cant_sprint
+                    && !self.limits.sprint_not_allowed;
             }
             // 4.4: jump.
             self.cooldown -= dt_m;

@@ -610,6 +610,33 @@ fn looking_follows_the_mouse_and_keys_within_limits() {
     );
     let turned = p.angles().yaw - yaw;
     assert!((turned - 3.14).abs() < 0.05, "{turned}");
+    // 8.1, 8.2: the active item's control-inertia factor divides both
+    // (weapon-states.md 8: 2.2 for the SVD).
+    p.control_inertia = 2.2;
+    let yaw = p.angles().yaw;
+    run(
+        &mut p,
+        &world,
+        now + 1000,
+        &Request {
+            turn: [1.0, 0.0],
+            ..Request::default()
+        },
+        1.0,
+    );
+    let turned = p.angles().yaw - yaw;
+    assert!((turned - 3.14 / 2.2).abs() < 0.05, "{turned}");
+    let yaw = p.angles().yaw;
+    p.frame(
+        &world,
+        now + 2016,
+        &Request {
+            mouse: [10.0, 0.0],
+            ..Request::default()
+        },
+    );
+    let turned = p.angles().yaw - yaw;
+    assert!((turned - 0.024 / 2.2).abs() < 1e-6, "{turned}");
     // Moving follows the yaw: a quarter turn right walks along +x.
     let (mut p, now) = player(&world);
     p.angles.yaw = std::f32::consts::FRAC_PI_2;
@@ -782,6 +809,14 @@ fn the_condition_limits_running_sprinting_and_moving() {
     // The request stays: sprint resumes once the condition allows it.
     p.limits = Limits::default();
     let now = run(&mut p, &world, now, &FORWARD, 2.0);
+    assert!(p.state().flags.sprint);
+    // An item with `sprint_allowed = false` held (weapon-states.md 8):
+    // no sprint, the request kept.
+    p.limits.sprint_not_allowed = true;
+    let now = run(&mut p, &world, now, &FORWARD, 0.5);
+    assert!(!p.state().flags.sprint && p.state().sprint_requested);
+    p.limits = Limits::default();
+    let now = run(&mut p, &world, now, &FORWARD, 0.5);
     assert!(p.state().flags.sprint);
     p.limits.unable_to_move = true;
     let now = run(&mut p, &world, now, &FORWARD, 2.0);

@@ -51,6 +51,11 @@ fn state(inv: &Inventory) -> (Option<u8>, Option<u8>) {
     (inv.active_slot, inv.pending_slot())
 }
 
+/// Weapon `id`'s hand state (weapon-states.md 2).
+fn weapon_state(inv: &Inventory, id: u16) -> u8 {
+    inv.item(id).unwrap().weapon.as_ref().unwrap().state
+}
+
 #[test]
 fn item_kinds_answer_as_their_class() {
     let system = system();
@@ -64,11 +69,9 @@ fn item_kinds_answer_as_their_class() {
     // hiding request came back (3.1).
     let mut pm = item(&system, "wpn_pm", 1);
     pm.take_out();
-    let idle = Hand {
-        state: HandState::Idle,
-        requested: Some(HandState::Showing),
-    };
-    assert_eq!(pm.hand, idle);
+    let w = pm.weapon.as_ref().unwrap();
+    assert_eq!(w.state, hand::IDLE);
+    assert_eq!(w.requested().collect::<Vec<_>>(), [hand::SHOWING]);
     assert!(!pm.hand_free());
     pm.put_away();
     assert!(pm.hand_free() && !pm.putting_away());
@@ -91,7 +94,7 @@ fn slot_keys_switch_the_item_in_the_hands() {
     // wpn_5: "no slot" pending, the binoculars put away (free at once).
     inv.slot_key(5);
     assert_eq!(state(&inv), (Some(4), None));
-    assert_eq!(inv.item(1).unwrap().hand.state, HandState::Hidden);
+    assert_eq!(weapon_state(&inv, 1), hand::HIDDEN);
     inv.update();
     assert_eq!(state(&inv), (None, None));
     // wpn_5 again: taken out at the update.
@@ -99,7 +102,7 @@ fn slot_keys_switch_the_item_in_the_hands() {
     assert_eq!(inv.slot_state.request_kind, RequestKind::SlotKey);
     inv.update();
     assert_eq!(state(&inv), (Some(4), Some(4)));
-    assert_eq!(inv.item(1).unwrap().hand.state, HandState::Idle);
+    assert_eq!(weapon_state(&inv, 1), hand::IDLE);
     // wpn_6: the bolt.
     inv.slot_key(6);
     inv.update();
@@ -160,9 +163,9 @@ fn requests_follow_the_activation_steps() {
     assert!(!inv.request(Some(2), RequestKind::Other));
     inv.slot_state.blocks[2] = 0;
     // Step 4: the active slot again: taken out again, nothing else.
-    inv.item_mut(1).unwrap().hand.state = HandState::Hidden;
+    inv.item_mut(1).unwrap().weapon.as_mut().unwrap().state = hand::HIDDEN;
     assert!(!inv.request(Some(1), RequestKind::Other));
-    assert_eq!(inv.item(1).unwrap().hand.state, HandState::Idle);
+    assert_eq!(weapon_state(&inv, 1), hand::IDLE);
     // Two requests before the update: the last wins.
     assert!(inv.request(Some(2), RequestKind::Other));
     assert!(inv.request(None, RequestKind::Other));

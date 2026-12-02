@@ -525,6 +525,7 @@ fn limits_movement_and_jumps() {
         Limits {
             limping: false,
             cant_sprint: true,
+            sprint_not_allowed: false,
             unable_to_move: false
         }
     );
@@ -534,6 +535,7 @@ fn limits_movement_and_jumps() {
         Limits {
             limping: true,
             cant_sprint: true,
+            sprint_not_allowed: false,
             unable_to_move: true
         }
     );
@@ -547,6 +549,38 @@ fn limits_movement_and_jumps() {
         "actor",
     ));
     assert!(s.movement_limits().unable_to_move);
+}
+
+/// weapon-states.md 8: the item in the active slot and the worn outfit
+/// allow the sprint; the active item's control-inertia factor.
+#[test]
+fn held_items_allow_sprinting_and_slow_looking() {
+    let system = system();
+    let mut s = new_game(&record(), &system);
+    s.inventory.update();
+    assert_eq!(s.inventory.active_slot, Some(4), "the binoculars");
+    assert!(s.sprint_allowed() && !s.movement_limits().sprint_not_allowed);
+    assert_eq!(s.control_inertion_factor(), 1.0);
+    let set = |s: &mut CharacterState, id: u16, allowed: bool, c: f32| {
+        let i = s.inventory.items.iter_mut().find(|i| i.id == id).unwrap();
+        i.config.sprint_allowed = allowed;
+        i.config.control_inertion_factor = c;
+    };
+    set(&mut s, 4, false, 2.2);
+    assert!(s.movement_limits().sprint_not_allowed);
+    assert_eq!(s.control_inertion_factor(), 2.2);
+    // The worn outfit (slot 6) too.
+    set(&mut s, 4, true, 1.0);
+    set(&mut s, 3, false, 1.0);
+    assert!(!s.sprint_allowed());
+    // Nothing in the hands: only the outfit counts, and `c` is 1.
+    set(&mut s, 3, true, 1.0);
+    s.inventory.slot_key(5);
+    s.inventory.update();
+    assert_eq!(s.inventory.active_slot, None);
+    set(&mut s, 4, false, 2.2);
+    assert!(s.sprint_allowed());
+    assert_eq!(s.control_inertion_factor(), 1.0);
 }
 
 #[test]

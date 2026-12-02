@@ -24,6 +24,7 @@ use super::active_slot::{Hand, RequestKind, SlotState};
 use super::condition::{DRINK_CLASS, Eatable};
 use super::hits::OutfitProtection;
 use crate::config::{Config, Section, value};
+use crate::weapons::{Weapon, WeaponKind};
 
 fn invalid(message: impl Into<String>) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, message.into())
@@ -155,6 +156,10 @@ pub struct ItemConfig {
     pub quest_item: bool,
     /// `can_take`, true when absent: the take flag (active-slot.md 9).
     pub can_take: bool,
+    /// `sprint_allowed`, true when absent (weapon-states.md 8).
+    pub sprint_allowed: bool,
+    /// `control_inertion_factor`, 1 when absent (weapon-states.md 8).
+    pub control_inertion_factor: f32,
     /// An outfit's `nightvision_sect`, the section of its night-vision
     /// effect; `None` when absent or for other items (torch.md 15.1).
     pub nightvision_sect: Option<String>,
@@ -233,6 +238,8 @@ impl ItemConfig {
             inv_grid,
             quest_item: get("quest_item").is_some_and(value::bool),
             can_take: get("can_take").is_none_or(value::bool),
+            sprint_allowed: get("sprint_allowed").is_none_or(value::bool),
+            control_inertion_factor: get("control_inertion_factor").map_or(1.0, value::float),
             nightvision_sect: (get("nightvision_sect").filter(|_| outfit))
                 .map(|v| value::unquote(v).to_owned()),
             protection: if outfit {
@@ -445,8 +452,24 @@ pub struct InventoryItem {
     pub state: ItemState,
     /// An eatable's remaining portions (section 5 item 8).
     pub portions: Option<i32>,
-    /// Its hand state in the player's hands (active-slot.md 3.1).
+    /// Its hand state in the player's hands (active-slot.md 3.1), for the
+    /// kinds without states of their own here (grenades and the bolt).
     pub hand: Hand,
+    /// A weapon's states in the hands (weapon-states.md), for the 17
+    /// weapon class ids.
+    pub weapon: Option<Weapon>,
+}
+
+/// The states in the hands of an item of `config` with `state`
+/// (weapon-states.md 2): a weapon of the 17 class ids, online with its
+/// record's weapon-state byte.
+fn weapon_in_hands(config: &ItemConfig, state: &ItemState) -> Option<Weapon> {
+    let kind = WeaponKind::of(config.class_id.as_str())?;
+    let byte = match state {
+        ItemState::Weapon(w) => w.weapon_state,
+        _ => 0,
+    };
+    Some(Weapon::new(kind, byte))
 }
 
 /// One entry of a `[spawn]` supply section (3.1 item 1).
@@ -671,6 +694,7 @@ impl InventoryItem {
         Self {
             id,
             portions: config.eatable.map(|e| e.eat_portions_num),
+            weapon: weapon_in_hands(&config, &state),
             config,
             condition,
             place: Place::None,
@@ -707,6 +731,7 @@ impl InventoryItem {
         Ok(Self {
             id: h.id,
             portions: config.eatable.map(|e| e.eat_portions_num),
+            weapon: weapon_in_hands(&config, &state),
             config,
             condition: item.condition,
             place: Place::None,
@@ -765,13 +790,17 @@ impl InventoryItem {
             physics: None,
         };
         let q8 = Q8::quantise(self.condition, 0.0, 1.0);
+        // weapon-states.md 2: the Weapon update's byte is the hand state;
+        // the state block carries the same (believed: sav.md 10, the state
+        // the online object gave the record).
+        let hand_state = |w: &WeaponItem| self.weapon.as_ref().map_or(w.weapon_state, |h| h.state);
         let weapon = |w: &WeaponItem| {
             (
                 WeaponState {
                     item: item.clone(),
                     ammo_in_reserve: w.ammo_in_reserve,
                     ammo_in_magazine: w.ammo_in_magazine,
-                    weapon_state: w.weapon_state,
+                    weapon_state: hand_state(w),
                     installed_addons: w.installed_addons,
                     ammo_type: w.ammo_type,
                 },
@@ -782,7 +811,7 @@ impl InventoryItem {
                     ammo_in_magazine: w.ammo_in_magazine,
                     addons: w.installed_addons,
                     ammo_type: w.ammo_type,
-                    weapon_state: w.weapon_state,
+                    weapon_state: hand_state(w),
                     zoom: 0,
                 },
             )
@@ -1039,12 +1068,17 @@ impl Inventory {
     }
 
     /// Removes and returns item `id`: it leaves its place first (put away
-    /// if in the hands, active-slot.md 7), then the inventory.
+    /// if in the hands, active-slot.md 7), then the inventory; a weapon
+    /// leaves its holder (weapon-states.md 2).
     pub fn remove(&mut self, id: u16) -> Option<InventoryItem> {
         self.item(id)?;
         self.leave_place(id);
         let index = self.items.iter().position(|i| i.id == id)?;
-        Some(self.items.remove(index))
+        let mut item = self.items.remove(index);
+        if let Some(w) = &mut item.weapon {
+            w.leave_holder();
+        }
+        Some(item)
     }
 
     /// The carried weight `M` (3.4): every item's `inv_weight`, in any
