@@ -620,6 +620,19 @@ impl Call<'_> {
         Ok(terms.into_iter().fold(0i32, i32::wrapping_add))
     }
 
+    /// `obj:general_goodwill(other)` of object `id` (4.3): the attitude
+    /// of two inventory owners; any other object is a crash.
+    fn general_goodwill(&self, id: u16, other: u16) -> Result<i32, String> {
+        let owner = self.object(id)?.kinds.has(Kinds::INVENTORY_OWNER);
+        if !(owner && self.object(other)?.kinds.has(Kinds::INVENTORY_OWNER)) {
+            return Err(self.ctx.crash(
+                "general_goodwill",
+                "an object that is not an inventory owner",
+            ));
+        }
+        self.attitude(id, other)
+    }
+
     /// `obj:relation(other)` (4.1).
     fn relation(&self, a: u16, b: u16) -> Result<i32, String> {
         let (oa, ob) = (self.object(a)?, self.object(b)?);
@@ -803,11 +816,7 @@ fn raw(ctx: &Context, maker: &ObjectMaker, args: &[Value]) -> Results {
         // 4.3.
         "general_goodwill" => {
             let other = handle(maker, args, 0, op)?;
-            let owners = owner && c.object(other)?.kinds.has(Kinds::INVENTORY_OWNER);
-            if !owners {
-                return Err(c.ctx.crash(op, "an object that is not an inventory owner"));
-            }
-            whole(c.attitude(id, other)?)
+            whole(c.general_goodwill(id, other)?)
         }
         // 5.1.
         "rank" => {
@@ -1146,6 +1155,38 @@ impl Scripts {
         register(self, &ctx)?;
         self.relations_state = Some(Registered { ctx });
         Ok(())
+    }
+
+    /// `of:general_goodwill(towards)` (4.3), for the engine's own calls:
+    /// the attitude of `of` towards `towards` (4.4). Fails when the
+    /// relations aren't registered.
+    pub fn general_goodwill(&mut self, of: u16, towards: u16) -> Result<i32, Error> {
+        let Some(r) = &self.relations_state else {
+            return Err(Error {
+                kind: ErrorKind::Api,
+                message: "the relations aren't registered".into(),
+            });
+        };
+        let ctx = r.ctx.clone();
+        let result = ctx.stopped().and_then(|()| {
+            let mut objects =
+                (ctx.objects.try_borrow_mut()).map_err(|_| "the game objects are in use")?;
+            let mut alife = (ctx.alife.try_borrow_mut()).map_err(|_| "the simulation is in use")?;
+            let call = Call {
+                ctx: &ctx,
+                objects: &mut objects,
+                alife: &mut alife,
+            };
+            call.general_goodwill(of, towards)
+        });
+        result.map_err(|message| {
+            let kind = if self.fatal_flag().borrow().is_some() {
+                ErrorKind::Fatal
+            } else {
+                ErrorKind::Api
+            };
+            Error { kind, message }
+        })
     }
 
     /// Object `id` comes online (2.1): its values copied from its

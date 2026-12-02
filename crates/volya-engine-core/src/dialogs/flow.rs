@@ -13,7 +13,7 @@
 //! conditions and effects ([`DialogWorld`]), loading a dialog, the player
 //! character's dialog list (`IP` 6, built by its owner from
 //! [`crate::info_portions::InfoPortions::dialog_list`]), the shared
-//! generator, the partner's value *a* and the answer log. The questions are
+//! generator, the characters' attitudes (*a*) and the answer log. The questions are
 //! the flow's ([`DialogFlow::questions`]); the window draws them, scrolled
 //! to their beginning after each refill. How a talk starts and ends, which
 //! start dialog and actor dialogs a partner has, and which input makes a
@@ -51,11 +51,11 @@ pub trait TalkWorld: DialogWorld {
     /// 32767.
     fn draw(&mut self) -> u32;
 
-    /// The value *a* of character `of` for the pair with `towards` (4):
-    /// asked only when the choices' goodwills differ, which no phrase of
-    /// the edition does. Believed `of`'s attitude towards `towards`
-    /// (unestablished, 10).
-    fn attitude(&mut self, of: u16, towards: u16) -> i32;
+    /// The attitude of character `of` towards character `towards` (4: Q
+    /// 4.4), what `of:general_goodwill(towards)` returns (Q 4.3): asked
+    /// only when the choices' goodwills differ, which no phrase of the
+    /// edition does.
+    fn attitude(&mut self, of: u16, towards: u16) -> io::Result<i32>;
 
     /// Adds a phrase's line to the answer log (`window` 6.1): its text
     /// `text` (a string id or a literal, never empty) with `speaker` as
@@ -332,8 +332,9 @@ impl DialogFlow {
 
 /// The partner's choice (4) among the choices of `current`, in goodwill
 /// order: one of all of them, by one draw, when their goodwills are equal
-/// or its value *a* is less than the lowest; otherwise none qualifies and
-/// the division by their count, 0, fails.
+/// or the attitude *a* of the other speaker towards the answering one is
+/// less than the lowest; otherwise none qualifies and the division by
+/// their count, 0, fails.
 fn answer(current: &DialogInProgress, world: &mut dyn TalkWorld) -> io::Result<usize> {
     let phrases = current.dialog().phrases();
     let choices = current.sayable();
@@ -348,7 +349,7 @@ fn answer(current: &DialogInProgress, world: &mut dyn TalkWorld) -> io::Result<u
     } else {
         current.first_speaker()
     };
-    if equal || world.attitude(answering, other) < lowest {
+    if equal || world.attitude(other, answering)? < lowest {
         let r = world.draw() as usize;
         Ok(choices[r % choices.len()])
     } else {

@@ -92,6 +92,10 @@ pub trait DialogFunctions {
     /// The events of one transfer, in order (`IP` 3.3, 3.4): run before
     /// the next effect (4.2 step 2.1).
     fn portion_events(&mut self, events: Vec<Event>) -> io::Result<()>;
+
+    /// `of:general_goodwill(towards)` (script API Q 4.3): the attitude of
+    /// character `of` towards character `towards` (Q 4.4).
+    fn general_goodwill(&mut self, of: u16, towards: u16) -> io::Result<i32>;
 }
 
 /// A [`DialogWorld`] over a game's information portions at game time

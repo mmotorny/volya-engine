@@ -196,10 +196,9 @@ impl TalkWorld for Talking<'_, '_> {
         self.story.random.next_k()
     }
 
-    // TODO(#984): a character's attitude (CH-7); asked only when the
-    // choices' goodwills differ, which no phrase of the edition does.
-    fn attitude(&mut self, _: u16, _: u16) -> i32 {
-        0
+    /// Script API Q's (4.3, 4.4), as the scripts' `general_goodwill`.
+    fn attitude(&mut self, of: u16, towards: u16) -> io::Result<i32> {
+        self.story.functions.general_goodwill(of, towards)
     }
 
     fn add_line(&mut self, speaker: u16, text: &str) {

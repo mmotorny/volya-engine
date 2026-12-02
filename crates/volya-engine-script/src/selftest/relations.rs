@@ -642,6 +642,24 @@ pub fn attitude() -> Result<(), String> {
          eq(actor:general_goodwill(stalker), 20, 'rank 20')\n\
          raises(function() return dog:general_goodwill(actor) end, '#1198', 'a monster')",
     )?;
+    // The engine's own call (dialog-flow.md 4): the same values.
+    for (of, towards, want) in [(STALKER, PLAYER, 183), (PLAYER, STALKER, 20)] {
+        let got = t.s.general_goodwill(of, towards).map_err(|e| e.message)?;
+        if got != want {
+            return Err(format!(
+                "general_goodwill({of}, {towards}) {got}, want {want}"
+            ));
+        }
+    }
+    match t.s.general_goodwill(DOG, PLAYER) {
+        Err(e) if e.message.contains("#1198") => {}
+        other => return Err(format!("a monster: {other:?}")),
+    }
+    let mut t = state()?;
+    match t.s.general_goodwill(STALKER, ITEM) {
+        Err(e) if e.message.contains("not an inventory owner") => {}
+        other => return Err(format!("an item: {other:?}")),
+    }
     fatal(
         "return stalker:general_goodwill(item)",
         "not an inventory owner",

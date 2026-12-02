@@ -312,6 +312,10 @@ impl DialogFunctions for Functions {
         }
         Ok(())
     }
+
+    fn general_goodwill(&mut self, _: u16, _: u16) -> io::Result<i32> {
+        unreachable!("the conditions and effects never ask")
+    }
 }
 
 #[test]

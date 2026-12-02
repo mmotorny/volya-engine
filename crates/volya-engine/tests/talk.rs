@@ -47,6 +47,10 @@ impl DialogFunctions for NoScripts {
     fn portion_events(&mut self, _: Vec<Event>) -> io::Result<()> {
         Ok(())
     }
+
+    fn general_goodwill(&mut self, _: u16, _: u16) -> io::Result<i32> {
+        unreachable!("every goodwill is equal (dialog-flow.md 4)")
+    }
 }
 
 fn frames(level: &mut LevelScreen, input: &mut Input, now: &mut u64, n: u32) {

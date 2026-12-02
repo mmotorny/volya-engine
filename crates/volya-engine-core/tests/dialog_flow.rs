@@ -152,7 +152,7 @@ impl TalkWorld for World {
         12_345
     }
 
-    fn attitude(&mut self, _: u16, _: u16) -> i32 {
+    fn attitude(&mut self, _: u16, _: u16) -> io::Result<i32> {
         panic!("every goodwill is equal (4)")
     }
 

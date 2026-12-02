@@ -517,6 +517,13 @@ impl DialogFunctions for ScriptFunctions<'_> {
         s.portion_events(events)
             .map_err(|e| io::Error::other(e.message))
     }
+
+    fn general_goodwill(&mut self, of: u16, towards: u16) -> io::Result<i32> {
+        let Some(s) = &mut self.0 else {
+            return Err(io::Error::other("no scripts for general_goodwill"));
+        };
+        (s.general_goodwill(of, towards)).map_err(|e| io::Error::other(e.message))
+    }
 }
 
 /// The characters' talk sides as script API R keeps them (CH-7), borrowed

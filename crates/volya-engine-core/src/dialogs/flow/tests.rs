@@ -108,9 +108,9 @@ impl TalkWorld for World {
         self.draws.pop_front().expect("a draw")
     }
 
-    fn attitude(&mut self, of: u16, towards: u16) -> i32 {
+    fn attitude(&mut self, of: u16, towards: u16) -> io::Result<i32> {
         self.calls.push(format!("attitude({of}, {towards})"));
-        self.attitude
+        Ok(self.attitude)
     }
 
     fn add_line(&mut self, speaker: u16, text: &str) {
@@ -280,9 +280,10 @@ fn a_click_on_a_dialog_not_in_the_list_is_fatal() {
 }
 
 #[test]
-fn the_partner_chooses_by_goodwill_and_its_value() {
-    // 4: with goodwills that differ, one of all choices while a is less
-    // than the lowest; otherwise the division by zero.
+fn the_partner_chooses_by_goodwill_and_the_attitude_towards_it() {
+    // 4: with goodwills that differ, one of all choices while a, the
+    // player character's attitude towards the partner, is less than the
+    // lowest; otherwise the division by zero.
     let player_first = r#"<dialog id="ask"><caption>c</caption><phrase_list>
         <phrase id="0"><next>1</next><next>2</next></phrase>
         <phrase id="1"><goodwill>10</goodwill><text>one</text></phrase>
@@ -295,7 +296,7 @@ fn the_partner_chooses_by_goodwill_and_its_value() {
     flow.talk_start(&mut w, PLAYER, TRADER, None).unwrap();
     flow.update(&mut w).unwrap();
     flow.click(&mut w, "ask").unwrap();
-    assert_eq!(w.calls, ["attitude(7, 0)"]);
+    assert_eq!(w.calls, ["attitude(0, 7)"]);
     assert_eq!(w.take_lines(), [(TRADER, "two".to_owned())]);
     w.attitude = -3;
     flow.update(&mut w).unwrap();
