@@ -18,7 +18,7 @@ use volya_engine_formats::object::{
     section,
 };
 use volya_engine_formats::sav::{
-    GameTime, RawRecord, SIMULATION_VERSION, Save, SpawnBinding, empty_registries,
+    GameTime, RawRecord, Registries, SIMULATION_VERSION, Save, SpawnBinding, empty_registries,
 };
 use volya_engine_formats::spawn;
 
@@ -93,7 +93,8 @@ impl Simulation {
             game_time,
             spawn_binding,
             objects,
-            // TODO(#1402): chunk 9's parts from their systems.
+            // TODO(#75): chunk 9's parts from their systems (#1403, #1404,
+            // #1405, #1199, #1065); talk contacts stay empty (talk.md 7).
             registries: empty_registries(),
         })
     }
@@ -118,9 +119,8 @@ pub struct SavedGame {
     /// Chunk 2's records, typed by their sections' class ids, in stored
     /// order.
     pub records: Vec<ObjectRecord>,
-    /// Chunk 9 as stored.
-    // TODO(#1402): typed and handed to its parts.
-    pub registries: Vec<u8>,
+    /// Chunk 9 by part, for its systems.
+    pub registries: Registries,
 }
 
 /// Reads `save` for loading (sav.md 11.2 steps 3, 4): its spawn binding

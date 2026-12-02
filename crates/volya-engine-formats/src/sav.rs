@@ -5,13 +5,17 @@
 //! decompressed body's chunks (section 3), the simulation header (4), game
 //! time (5, 12), the spawn binding (6) and the object list (7.1), read and
 //! written. Object records are typed by [`crate::object`]; the registries of
-//! chunk 9 (section 9) are kept as stored.
+//! chunk 9 (section 9) by [`registries`].
 
 use std::io;
 
 use crate::chunks::Chunks;
 use crate::lzo1x;
 use crate::packet::{Reader, Writer, count, invalid, length16};
+
+pub mod registries;
+
+pub use registries::Registries;
 
 /// The container's marker (section 2).
 pub const MARKER: u32 = 0xFFFF_FFFF;
@@ -217,16 +221,11 @@ pub fn write_objects(records: &[RawRecord]) -> io::Result<Vec<u8>> {
     Ok(w.into_inner())
 }
 
-/// Chunk 9 with every count 0 and no active task (section 11.3): registries
-/// 1–8 empty, the active task empty with objective index 0xFFFF, statistics
+/// Chunk 9 with every count 0 and no active task (section 11.3): parts 1–8
+/// empty, the active task empty with objective index 0xFFFF, statistics
 /// empty.
-pub fn empty_registries() -> Vec<u8> {
-    let mut w = Writer::new();
-    (0..8).for_each(|_| w.u32(0));
-    w.u8(0);
-    w.u16(0xFFFF);
-    w.u32(0);
-    w.into_inner()
+pub fn empty_registries() -> Registries {
+    Registries::default()
 }
 
 /// The decompressed body of a save (section 3).
@@ -237,8 +236,8 @@ pub struct Save {
     pub game_time: GameTime,
     pub spawn_binding: SpawnBinding,
     pub objects: Vec<RawRecord>,
-    /// Chunk 9 as stored.
-    pub registries: Vec<u8>,
+    /// Chunk 9, read and written for [`Self::simulation_version`].
+    pub registries: Registries,
 }
 
 fn chunk_bytes(id: u32, payload: &[u8]) -> io::Result<Vec<u8>> {
@@ -328,7 +327,7 @@ impl Save {
             game_time,
             spawn_binding: SpawnBinding::read(get(SPAWN_BINDING_CHUNK)?)?,
             objects: read_objects(get(OBJECTS_CHUNK)?)?,
-            registries: get(REGISTRIES_CHUNK)?.to_vec(),
+            registries: Registries::read(get(REGISTRIES_CHUNK)?, simulation_version)?,
         })
     }
 
@@ -336,11 +335,6 @@ impl Save {
     /// The records are written as given (the simulation's save selects and
     /// orders them, sections 7.1 and 11.3).
     pub fn write_body(&self) -> io::Result<Vec<u8>> {
-        if self.registries.is_empty() {
-            return Err(invalid(
-                "registries chunk empty: a reader takes it as missing",
-            ));
-        }
         let mut time = Writer::new();
         time.u64(self.game_time.time);
         time.float(self.game_time.time_factor);
@@ -355,7 +349,10 @@ impl Save {
             &self.spawn_binding.write()?,
         )?);
         body.extend(chunk_bytes(OBJECTS_CHUNK, &write_objects(&self.objects)?)?);
-        body.extend(chunk_bytes(REGISTRIES_CHUNK, &self.registries)?);
+        body.extend(chunk_bytes(
+            REGISTRIES_CHUNK,
+            &self.registries.write(self.simulation_version)?,
+        )?);
         Ok(body)
     }
 
@@ -483,9 +480,6 @@ mod tests {
         empty.extend([9, 0, 0, 0, 0, 0, 0, 0]);
         let err = Save::read_body(&empty).unwrap_err();
         assert_eq!(err.to_string(), "Can't find chunk REGISTRY_CHUNK_DATA!");
-        let mut save = sample();
-        save.registries.clear();
-        assert!(save.write_body().is_err());
         // A huge declared body length: an error, without reserving it.
         let mut huge = file.clone();
         huge[8..12].copy_from_slice(&u32::MAX.to_le_bytes());
@@ -528,7 +522,7 @@ mod tests {
     }
 
     /// What the game does not check is accepted: bytes after the fields of
-    /// chunks 0, 5 and 2 and after the spawn binding's identifier, and
+    /// chunks 0, 5, 2 and 9 and after the spawn binding's identifier, and
     /// anything in the unread sub-chunk 1, or none (sections 3–7.1).
     #[test]
     fn accepts_what_the_game_does_not_check() {
@@ -540,7 +534,12 @@ mod tests {
             p.extend(extra);
             with_chunk(&save, id, &p)
         };
-        for id in [SIMULATION_HEADER_CHUNK, GAME_TIME_CHUNK, OBJECTS_CHUNK] {
+        for id in [
+            SIMULATION_HEADER_CHUNK,
+            GAME_TIME_CHUNK,
+            OBJECTS_CHUNK,
+            REGISTRIES_CHUNK,
+        ] {
             let read = Save::read_body(&extend(id, b"more")).unwrap();
             assert_eq!(read, save, "chunk {id}");
         }
