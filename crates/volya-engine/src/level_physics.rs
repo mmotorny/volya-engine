@@ -1406,13 +1406,13 @@ impl LevelPhysics {
     /// Every box of shell `k` (of [`LevelPhysics::shells_along`]) whose
     /// element a bone made, where its body holds it: the distance along
     /// the unit `dir` from `origin` where the ray enters it from outside,
-    /// with the bone and the material's index.
+    /// with the bone, the material's index and the box's centre.
     pub fn shell_entries(
         &self,
         k: usize,
         origin: Vec3,
         dir: Vec3,
-        mut visit: impl FnMut(f32, usize, u32),
+        mut visit: impl FnMut(f32, usize, u32, Vec3),
     ) {
         let Some(s) = self.shells.get(k) else {
             return;
@@ -1421,7 +1421,7 @@ impl LevelPhysics {
             if let Some(bone) = bone
                 && let Some(d) = b.ray(origin, dir).filter(|&d| d > 0.0)
             {
-                visit(d, bone, b.material);
+                visit(d, bone, b.material, b.centre);
             }
         });
     }

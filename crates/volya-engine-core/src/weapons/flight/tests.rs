@@ -37,6 +37,8 @@ fn bullet(speed: f32, distance: f32) -> Bullet {
         tracer: false,
         tracer_color: 0,
         explosive: false,
+        ricochets: true,
+        hit: true,
         holder: PLAYER,
         weapon: WEAPON,
         aimed: false,
@@ -91,6 +93,7 @@ impl FlightWorld for World {
                 out.push(ElementHit {
                     distance: t,
                     bone,
+                    centre: c,
                     material,
                 });
             }
@@ -109,7 +112,7 @@ impl FlightWorld for World {
         self.player
     }
 
-    fn respond(&mut self, contact: &Contact, bullet: &mut FlyingBullet) {
+    fn respond(&mut self, contact: &Contact, bullet: &mut FlyingBullet) -> Response {
         self.responses += 1;
         if Some(contact.material) == self.stop {
             bullet.speed = 0.0;
@@ -118,6 +121,10 @@ impl FlightWorld for World {
             bullet.ricochet = true;
             bullet.position = contact.point;
             bullet.direction = [-1.0, 0.0, 0.0];
+        }
+        Response {
+            power: self.responses as f32,
+            ..Response::default()
         }
     }
 }
@@ -442,6 +449,10 @@ fn objects_make_contacts_at_their_elements() {
     assert_eq!(contacts[0].material, 2);
     assert!(close(contacts[0].point[0], 1.7, 1e-5));
     assert!(close(f.bullets()[0].flown, 1.7, 1e-5));
+    // What the impact response needs and returned is kept.
+    assert!(close(contacts[0].distance, 1.7, 1e-5));
+    assert_eq!(contacts[0].centre, Some([2.0, 0.0, 0.0]));
+    assert_eq!(contacts[0].response.power, 1.0);
 }
 
 #[test]

@@ -47,6 +47,14 @@ pub enum PickShape {
 }
 
 impl PickShape {
+    /// The shape's centre.
+    pub fn centre(&self) -> Vec3 {
+        match self {
+            Self::Box(b) => b.centre,
+            Self::Sphere { centre, .. } | Self::Cylinder { centre, .. } => *centre,
+        }
+    }
+
     /// Bone shape `shape` (in its bone's own space) placed by the bone's
     /// model-space matrix `bone` and the model's world matrix `model`.
     pub fn of_bone(shape: &UsedShape, bone: &Mat4, model: &Mat4) -> Self {

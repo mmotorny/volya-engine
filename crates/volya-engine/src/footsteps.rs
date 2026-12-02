@@ -28,6 +28,7 @@ use crate::core::physics::contact_events::ContactSound;
 use crate::core::sound::Fatal;
 use crate::core::sound::system::{PlayFlags, Settings, SoundId, SoundSystem, Vec3};
 use crate::core::vfs::Vfs;
+use crate::core::weapons::impacts;
 use crate::data::GameData;
 use crate::objects;
 use volya_engine_formats::gamemtl::{self, GameMaterial, PairTable};
@@ -312,6 +313,19 @@ impl PairSounds {
             },
         );
     }
+    /// Plays a bullet's collide sound (bullet-impacts.md 4.5): the pair's
+    /// own sound, not a copy, played at the contact point (S2 3.2 "play at
+    /// position"), not looped, without delay, so a second impact on the
+    /// same sound while it plays restarts it at the new point.
+    /// TODO(#1811): the bullet's holder owns it for the reports to the AI.
+    /// TODO(#143): its volume and the rest of playing (S20).
+    pub fn play_impact(&self, system: &mut SoundSystem, sound: &impacts::Sound) {
+        let Some(&id) = (self.collide.get(sound.pair)).and_then(|l| l.get(sound.item)) else {
+            return;
+        };
+        system.play_at(id, sound.point, PlayFlags::default());
+    }
+
     /// Plays a collide sound (collision-damage.md 2.3): item `item` of the
     /// pair's collide list, played independently, 3D, not looped, without
     /// delay, at the contact point with the play volume; frequency and

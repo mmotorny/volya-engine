@@ -2035,6 +2035,14 @@ impl App {
                         level_sounds.pairs.play_collide(sounds, sound);
                     }
                 }
+                // The collide sounds of the bullets' contacts handed over
+                // this frame (bullet-impacts.md 4.5).
+                let impact_sounds = level.take_impact_sounds();
+                if let Some(level_sounds) = &self.level_sounds {
+                    for sound in &impact_sounds {
+                        level_sounds.pairs.play_impact(sounds, sound);
+                    }
+                }
                 // The torches' night-vision sounds of this frame (torch.md
                 // 14), made by its update.
                 for sound in level.take_torch_sounds() {

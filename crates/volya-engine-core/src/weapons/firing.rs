@@ -317,6 +317,11 @@ pub struct Bullet {
     pub tracer: bool,
     pub tracer_color: u8,
     pub explosive: bool,
+    /// May ricochet (bullet-impacts.md 1.2): always for a shot.
+    pub ricochets: bool,
+    /// The hit flag: a contact with an object makes a hit
+    /// (bullet-impacts.md 5.1).
+    pub hit: bool,
     pub holder: u16,
     pub weapon: u16,
     pub aimed: bool,
@@ -711,8 +716,6 @@ impl Weapon {
                     && t.last_bullet
                         .is_none_or(|last| now - last >= config.time_to_aim);
                 t.last_bullet = Some(now);
-                // TODO(#1750): the further flag decided from the game type
-                // and the holder (unestablished).
                 self.effects.push(FireEffect::Bullet(Bullet {
                     origin: o,
                     direction: dispersion::deviate(d, theta, holder.draw, holder.rand),
@@ -728,6 +731,10 @@ impl Weapon {
                     tracer,
                     tracer_color,
                     explosive: round.explosive,
+                    ricochets: true,
+                    // bullet-impacts.md 5.1: set in single play, which runs
+                    // a local server with a client.
+                    hit: true,
                     holder: holder.frame.holder,
                     weapon: holder.weapon,
                     aimed,

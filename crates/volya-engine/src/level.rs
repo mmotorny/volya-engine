@@ -65,7 +65,9 @@ use crate::core::particles::placed::{Origin, PlacedEffect, PlacedEffects, partic
 use crate::core::particles::random::{Generator, Shared};
 use crate::core::physics::Timers;
 use crate::core::physics::collision_damage::CollisionConstants;
-use crate::core::physics::contact_events::{CollideVolume, ContactSound};
+use crate::core::physics::contact_events::{
+    CollideVolume, ContactSound, PairLists as ContactPairLists,
+};
 use crate::core::physics::shell::ItemBuild;
 use crate::core::simulation::graph::Graph;
 use crate::core::simulation::navigation::Navigation;
@@ -82,8 +84,9 @@ use crate::core::visibility::{Frustum, Sectors};
 use crate::core::weapons::dispersion::{self, CameraSpeed};
 use crate::core::weapons::flight::{
     self, BulletFlight, Contact, ElementHit, FlightSettings, FlightWorld, FlyingBullet, Living,
-    Target as BulletTarget,
+    Struck, Target as BulletTarget,
 };
+use crate::core::weapons::impacts::{self, ImpactSettings, Response};
 use crate::core::weapons::throwing::{ThrowConfig, ThrowEvent, ThrowHolder};
 use crate::core::weapons::{
     self, DispersionConfig, FireConfig, FireEffect, FireFrame, PlayerAim, PlayerDispersion,
@@ -631,7 +634,7 @@ pub struct LevelScreen {
     geometry_lod: [f32; 3],
     /// Which effect objects are drawn, by origin (tests compare frames
     /// without them): placed, zones', weather's, artefacts'.
-    effects_drawn: [bool; 4],
+    effects_drawn: [bool; 5],
     /// The level's dynamic light records (docs/behavior/dynamic-lights.md):
     /// chunk 6's, the sun's and every source's; its glows and lamps.
     lights: LevelLights,
@@ -2086,6 +2089,9 @@ pub struct NewGameLoad {
     take_dist: Option<f32>,
     /// `[bullet_manager]` (bullet-flight.md 1.3), read with the objects.
     flight: Option<FlightSettings>,
+    /// `[bullet_manager]`'s impact keys (bullet-impacts.md 1.1), read with
+    /// the objects.
+    impacts: Option<ImpactSettings>,
     /// What the player's hint reads from the configuration
     /// (hud-pickup-hint.md 1.3), read with the objects.
     hint_config: Option<HintConfig>,
@@ -2883,6 +2889,7 @@ impl NewGameLoad {
                 // bullet-flight.md 1.3: at the end of the level's loading
                 // (ours: with the objects), the bullet list empty.
                 self.flight = Some(FlightSettings::read(&data.system)?);
+                self.impacts = Some(ImpactSettings::read(&data.system)?);
                 self.hint_config = Some(HintConfig::read(&data.system));
                 sound.check(tree, &data.aliases)?;
                 self.sound = Some(sound);
@@ -3321,6 +3328,8 @@ impl NewGameLoad {
         let mut doors = earlier(self.doors, "objects")?;
         let take_dist = earlier(self.take_dist, "objects")?;
         let flight = earlier(self.flight, "objects")?;
+        let impacts = earlier(self.impacts, "objects")?;
+        let impacts = LevelImpacts::new(impacts, footsteps.pairs().clone(), &collision);
         let hint_config = earlier(self.hint_config, "objects")?;
         let talk = earlier(self.talk, "objects")?;
         let physics = earlier(self.physics, "physics world")?;
@@ -3437,7 +3446,8 @@ impl NewGameLoad {
             dispersion: LevelDispersion::default(),
             bullets: LevelBullets {
                 flight: Some(BulletFlight::new(flight)),
-                clock: None,
+                impacts: Some(impacts),
+                ..LevelBullets::default()
             },
             frame_time: 0.0,
             throw_configs: HashMap::new(),
@@ -3497,7 +3507,7 @@ impl NewGameLoad {
             artefacts: self.artefacts,
             artefact_sections: self.artefact_sections,
             weather_effect: None,
-            effects_drawn: [true; 4],
+            effects_drawn: [true; 5],
             lights,
             global_ms: 0,
             torches: PlayerTorches::new(torches, &name_for_torches),
@@ -4637,14 +4647,146 @@ impl LevelScreen {
     }
 
     /// The bullets' hand-over (bullet-flight.md 2.1 step 1), at the start
-    /// of the level's frame update.
+    /// of the level's frame update: the contacts recorded by the previous
+    /// update, in the order recorded, make their effects and hits
+    /// (bullet-impacts.md 3).
     fn bullets_hand_over(&mut self) {
+        self.impact_effects_frame();
         let Some(flight) = &mut self.bullets.flight else {
             return;
         };
-        // TODO(#1750): the contacts' hits and effects (WP-7).
-        drop(flight.hand_over());
+        let contacts = flight.hand_over();
         // TODO(#1751): the copy of the bullets the tracers draw (WP-8).
+        for contact in &contacts {
+            self.bullet_contact(contact);
+        }
+    }
+
+    /// One handed-over contact (bullet-impacts.md 3): its effects (4),
+    /// then an object contact's hit (5). In single play every object
+    /// contact makes its own hit (2.10).
+    fn bullet_contact(&mut self, contact: &Contact) {
+        let Some(level) = &self.bullets.impacts else {
+            return;
+        };
+        let object = match contact.struck {
+            Struck::Object { id, .. } => Some(id),
+            Struck::Triangle(_) => None,
+        };
+        // TODO(#1727): a contact whose object no longer exists at the
+        // hand-over is not stated; ours makes nothing.
+        if let Some(id) = object {
+            let shared = self.simulation.borrow();
+            let sim = shared.simulation.as_ref();
+            if sim.is_some_and(|s| s.object(id).is_none()) {
+                return;
+            }
+        }
+        // 4.2: the object the level is controlled through, the player
+        // (believed), makes no effects. Its game record's flag that shows
+        // nothing (meaning unestablished) is believed never set in single
+        // play.
+        if object != Some(crate::core::simulation::ACTOR_ID) {
+            let materials = self.collision.materials();
+            let pair = match level.material {
+                Some(m) => match level.pairs.table.pair(m, contact.material) {
+                    Ok(pair) => pair,
+                    // material-pairs.md 5: an index past the materials is
+                    // fatal.
+                    Err(e) => {
+                        self.fatal.get_or_insert(e);
+                        return;
+                    }
+                },
+                None => None,
+            };
+            let pair = pair.and_then(|k| {
+                let lists = level.pairs.lists.get(k)?;
+                Some(impacts::Pair {
+                    index: k,
+                    lists: ContactPairLists {
+                        marks: lists.marks.len(),
+                        sounds: lists.collide.len(),
+                        particles: lists.particles.len(),
+                    },
+                    particles: &lists.particles,
+                })
+            });
+            let dynamic = (materials.get(contact.material as usize))
+                .is_some_and(|m| m.has(volya_engine_formats::gamemtl::DYNAMIC));
+            let random = &self.random;
+            let effects = impacts::effects(contact, pair, dynamic, &level.settings, &mut || {
+                random.next_k()
+            });
+            // TODO(#1509): the static surface mark on a level triangle;
+            // TODO(#1845): the mark on an object's skeletal model.
+            let _ = effects.mark;
+            self.bullets.sounds.extend(effects.sound);
+            (self.bullets.starting).extend(effects.particles.into_iter().chain(effects.explosion));
+        }
+        // 5.
+        let Some(hit) = impacts::hit(contact) else {
+            return;
+        };
+        if hit.target == crate::core::simulation::ACTOR_ID {
+            // player-hits.md: its type, power, bone and armour piercing; the
+            // player clears the aimed flag (bullet-flight.md 6). The hit
+            // event's round trip is unestablished (`env` 2): it arrives at
+            // once. TODO(#701): its direction, position and impulse act
+            // through the physics.
+            let Ok(kind) = HitType::new(u32::from(hit.hit_type)) else {
+                return;
+            };
+            let _ = self.hit(Hit {
+                kind,
+                power: hit.power,
+                bone: Some(hit.bone),
+                armour_piercing: hit.armour_piercing,
+            });
+        }
+        // TODO(#1848): the hit event (`env` 2) arriving at another creature
+        // is handed to its hit handling (creature-hits.md 3), with the
+        // position in the hit bone's frame (5.2) and the aimed flag
+        // (bullet-flight.md 6). TODO(#990): a hit's impulse on a physics
+        // shell (PH-9).
+    }
+
+    /// The impact particle effects (bullet-impacts.md 4.6, 4.7): those
+    /// handed over at the previous frame start; those that no longer play
+    /// are removed (believed). TODO(#1846): how they are updated is not
+    /// stated; they start as the placed effects do and run on the effect
+    /// objects' scheduler.
+    fn impact_effects_frame(&mut self) {
+        let bullets = &mut self.bullets;
+        let Some(effects) = &mut self.effects else {
+            bullets.starting.clear();
+            return;
+        };
+        bullets.playing.retain(|&i| {
+            let playing = effects.get(i).is_some_and(|p| p.instance.is_playing());
+            if !playing {
+                effects.remove(i);
+            }
+            playing
+        });
+        for p in bullets.starting.drain(..) {
+            match effects.add(&p.name, Origin::Impact) {
+                Ok(i) => {
+                    effects.start(i, &p.placement, [0.0; 3]);
+                    bullets.playing.push(i);
+                }
+                Err(e) => {
+                    self.fatal.get_or_insert(e);
+                }
+            }
+        }
+    }
+
+    /// The collide sounds the bullets' contacts played since last taken
+    /// (bullet-impacts.md 4.5; the app plays them on the level's pair
+    /// sounds).
+    pub fn take_impact_sounds(&mut self) -> Vec<impacts::Sound> {
+        std::mem::take(&mut self.bullets.sounds)
     }
 
     /// The bullet update (bullet-flight.md 2.1 step 2, 2.2) after the
@@ -4683,6 +4825,9 @@ impl LevelScreen {
             physics: &physics,
             online: &online,
             characters,
+            impacts: self.bullets.impacts.as_ref().map(|i| &i.settings),
+            random: &self.random,
+            crt: &mut self.dispersion.crt,
         };
         flight.update(advanced, self.frame, &mut world, &self.random);
         // TODO(#143): the whines' sounds (S20).
@@ -6666,7 +6811,7 @@ impl LevelScreen {
     /// Leaves the effects out of the frames drawn, or draws them again
     /// (tests compare frames with and without them).
     pub fn set_effects_drawn(&mut self, drawn: bool) {
-        self.effects_drawn = [drawn; 4];
+        self.effects_drawn = [drawn; 5];
     }
 
     /// Draws only the effect objects of `origins` (tests).
@@ -6676,6 +6821,7 @@ impl LevelScreen {
             Origin::Zone,
             Origin::Weather,
             Origin::Artefact,
+            Origin::Impact,
         ]
         .map(|o| origins.contains(&o));
     }
@@ -6706,6 +6852,7 @@ impl LevelScreen {
             Origin::Zone => 1,
             Origin::Weather => 2,
             Origin::Artefact => 3,
+            Origin::Impact => 4,
         };
         // Of the origins drawn (tests).
         let records = &mut lists.records;
@@ -7577,6 +7724,42 @@ struct LevelBullets {
     flight: Option<BulletFlight>,
     /// The global clock at the previous bullet update, ms.
     clock: Option<u64>,
+    impacts: Option<LevelImpacts>,
+    /// The impact particle effects handed to the game at the latest
+    /// hand-over, started at the next (bullet-impacts.md 4.6, believed).
+    starting: Vec<impacts::Particles>,
+    /// The impact particle effects started, removed once they no longer
+    /// play (4.6, believed).
+    playing: Vec<usize>,
+    /// The collide sounds the hand-overs played (4.5), for the app.
+    sounds: Vec<impacts::Sound>,
+}
+
+/// What the bullets' impacts read (bullet-impacts.md).
+struct LevelImpacts {
+    settings: ImpactSettings,
+    pairs: Arc<MaterialPairs>,
+    /// The bullet material's index in the game materials (1.2).
+    // TODO(#1846): a library without `objects\bullet` is not stated; ours
+    // finds no pair for it.
+    material: Option<u32>,
+}
+
+impl LevelImpacts {
+    fn new(
+        settings: ImpactSettings,
+        pairs: Arc<MaterialPairs>,
+        collision: &CollisionWorld,
+    ) -> Self {
+        let material = (collision.materials().iter())
+            .position(|m| m.name.eq_ignore_ascii_case(impacts::BULLET_MATERIAL))
+            .map(|i| i as u32);
+        Self {
+            settings,
+            pairs,
+            material,
+        }
+    }
 }
 
 /// The shells' keys in [`BulletTargets`] start here; the characters' are
@@ -7599,6 +7782,11 @@ struct BulletTargets<'a> {
     /// The online characters' instance indices, and whether each is a
     /// living stalker.
     characters: Vec<(usize, bool)>,
+    impacts: Option<&'a ImpactSettings>,
+    /// The shared generator and the C runtime `rand` the impact response
+    /// draws from (bullet-impacts.md 2.9).
+    random: &'a Shared,
+    crt: &'a mut Generator,
 }
 
 impl BulletTargets<'_> {
@@ -7648,11 +7836,12 @@ impl FlightWorld for BulletTargets<'_> {
     }
 
     fn elements(&self, target: &BulletTarget, o: Vec3, d: Vec3, s: f32, out: &mut Vec<ElementHit>) {
-        let mut push = |distance: f32, bone: usize, material: u32| {
+        let mut push = |distance: f32, bone: usize, material: u32, centre: Vec3| {
             if distance <= s {
                 out.push(ElementHit {
                     distance,
                     bone: bone as u16,
+                    centre,
                     material,
                 });
             }
@@ -7677,11 +7866,11 @@ impl FlightWorld for BulletTargets<'_> {
             let bone = bone.unwrap_or_else(|| model.bind(b));
             // Entered from outside: a ray starting inside a shape does not
             // hit it (particle-collision.md 3.3).
-            let entry = PickShape::of_bone(shape, &bone, &placement).ray(o, d);
-            if let Some(at) = entry.filter(|&at| at > 0.0)
+            let shape = PickShape::of_bone(shape, &bone, &placement);
+            if let Some(at) = shape.ray(o, d).filter(|&at| at > 0.0)
                 && let Some(material) = self.bone_material(model, b)
             {
-                push(at, b, material);
+                push(at, b, material, shape.centre());
             }
         }
     }
@@ -7701,8 +7890,36 @@ impl FlightWorld for BulletTargets<'_> {
         1.0
     }
 
-    // TODO(#1750): the impact response (WP-7).
-    fn respond(&mut self, _: &Contact, _: &mut FlyingBullet) {}
+    /// bullet-impacts.md 2: the surface normal from the triangle's
+    /// vertices or the element's centre, factor 0 of the contact's
+    /// material.
+    fn respond(&mut self, contact: &Contact, bullet: &mut FlyingBullet) -> Response {
+        let Some(settings) = self.impacts else {
+            return Response::default();
+        };
+        let normal = match contact.struck {
+            Struck::Triangle(t) => impacts::triangle_normal(self.collision.corners(t)),
+            Struck::Object { .. } => {
+                impacts::element_normal(contact.point, contact.centre, bullet.direction)
+            }
+        };
+        let materials = self.collision.materials();
+        let factor = materials
+            .get(contact.material as usize)
+            .map_or(1.0, |m| m.factors[0]);
+        let (random, crt) = (self.random, &mut *self.crt);
+        // TODO(#1727): the C runtime state of the cone's sign draw; the
+        // main thread's stands in.
+        impacts::respond(
+            bullet,
+            contact.point,
+            normal,
+            factor,
+            settings,
+            &mut || random.next_k(),
+            &mut || crt.next_k(),
+        )
+    }
 }
 
 fn is_character(kind: record::Kind) -> bool {
@@ -7921,7 +8138,7 @@ impl LevelScreen {
             artefacts: Artefacts::default(),
             artefact_sections: HashMap::new(),
             weather_effect: None,
-            effects_drawn: [true; 4],
+            effects_drawn: [true; 5],
             lights: LevelLights::default(),
             torches: PlayerTorches::default(),
             details: None,
@@ -8233,6 +8450,121 @@ mod tests {
         assert_eq!(rounds(&level), 24);
         let inv = &level.character().unwrap().inventory;
         assert_eq!(inv.weapon_in_hands().unwrap().state, hand::IDLE);
+    }
+
+    /// bullet-impacts.md 2, 3, 4.5: a bullet meeting a concrete wall head
+    /// on stops there, and the hand-over at the next frame plays a collide
+    /// sound of the pair of `objects\bullet` and the wall's material at
+    /// the contact point.
+    #[test]
+    fn a_bullet_stopped_by_a_wall_plays_its_pairs_collide_sound() {
+        use crate::controls::Bindings;
+        use crate::core::movement::Settings;
+        use crate::core::weapons::{Bullet, BulletFlight, FlightSettings};
+        use crate::footsteps::PairLists;
+        use volya_engine_formats::gamemtl::{GameMaterial, MaterialPair, NO_LINK, PairTable};
+        use volya_engine_formats::level_cform::{Cform, CformTriangle};
+        let material = |id: u32, name: &str| GameMaterial {
+            id,
+            name: name.into(),
+            ..GameMaterial::default()
+        };
+        let materials = vec![
+            material(0, "materials\\concrete"),
+            material(1, "objects\\bullet"),
+        ];
+        let mut triangles = [[0, 1, 2], [0, 2, 3]].map(|v| CformTriangle {
+            vertices: v,
+            attributes: 0,
+        });
+        crate::core::collision::map_materials(&mut triangles, &materials).unwrap();
+        let cform = Cform {
+            bbox_min: [-20.0, -1.0, -20.0],
+            bbox_max: [20.0, 5.0, 20.0],
+            vertices: vec![
+                [-5.0, 0.0, 10.0],
+                [-5.0, 4.0, 10.0],
+                [5.0, 4.0, 10.0],
+                [5.0, 0.0, 10.0],
+            ],
+            triangles: triangles.to_vec(),
+        };
+        let collision = CollisionWorld::new(cform, materials.clone()).unwrap();
+        let pair = MaterialPair {
+            first: 1,
+            second: 0,
+            id: 72,
+            link: NO_LINK,
+            fifth_word: 0,
+            breaking: String::new(),
+            step: String::new(),
+            collide: "a,b".into(),
+            particles: String::new(),
+            marks: String::new(),
+        };
+        let pairs = MaterialPairs {
+            lists: vec![PairLists {
+                collide: vec!["a".into(), "b".into()],
+                ..PairLists::default()
+            }],
+            table: PairTable::build(&materials, &[pair]).unwrap(),
+        };
+        let settings = ImpactSettings {
+            energy_factor: 0.8,
+            energy_limit: 0.5,
+            explode_particles: Vec::new(),
+        };
+        let mut level =
+            LevelScreen::empty(Controls::new(Bindings::default(), Settings::default()), 0);
+        level.bullets.impacts = Some(LevelImpacts::new(settings, Arc::new(pairs), &collision));
+        level.collision = Arc::new(collision);
+        let mut flight = BulletFlight::new(FlightSettings {
+            time_step: 33,
+            gravity: 9.81,
+            air_resistance: 0.4,
+            min_speed: 3.0,
+            hit_probability_max_dist: 10.0,
+        });
+        flight.fire(
+            Bullet {
+                origin: [0.0, 1.0, 0.0],
+                direction: [0.0, 0.0, 1.0],
+                speed: 400.0,
+                power: 0.5,
+                impulse: 50.0,
+                distance: 1000.0,
+                hit_type: 8,
+                k_pierce: 1.0,
+                k_ap: 0.0,
+                air_resistance: 0.4,
+                wm_size: 0.05,
+                tracer: false,
+                tracer_color: 0,
+                explosive: false,
+                ricochets: true,
+                hit: true,
+                holder: 0,
+                weapon: 20,
+                aimed: false,
+            },
+            level.frame + 1,
+        );
+        level.bullets.flight = Some(flight);
+        let input = Input::new();
+        let mut sounds = Vec::new();
+        for t in [16, 32, 48] {
+            level.set_global_clock(t);
+            level.update(t, &input);
+            sounds.extend(level.take_impact_sounds());
+        }
+        assert_eq!(sounds.len(), 1, "{sounds:?}");
+        let s = sounds[0];
+        assert_eq!((s.pair, s.holder), (0, 0));
+        assert!(s.item < 2);
+        assert!((s.point[2] - 10.0).abs() < 1e-4, "{s:?}");
+        // Stopped: factor 0 of 0 gives no piercing, and head on no
+        // ricochet.
+        assert!(level.bullets.flight.as_ref().unwrap().bullets().is_empty());
     }
 
     /// weapon-reloading.md 4.3: the boxes returned rounds ask for are made

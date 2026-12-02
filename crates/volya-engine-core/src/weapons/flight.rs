@@ -23,6 +23,7 @@ use crate::particles::collision::front_hit;
 use crate::particles::random::Shared;
 
 use super::Bullet;
+use super::impacts::Response;
 
 /// `[bullet_manager]`'s keys (1.3).
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -121,11 +122,18 @@ pub enum Struck {
 #[derive(Clone, Debug, PartialEq)]
 pub struct Contact {
     pub point: Vec3,
+    /// The distance along the bullet's ray to the point (5.1).
+    pub distance: f32,
     pub struck: Struck,
     /// The material's index in the game materials (`gamemtl.xr`).
     pub material: u32,
+    /// For an object, the centre of the struck bone element's shape as
+    /// placed (bullet-impacts.md 2.1).
+    pub centre: Option<Vec3>,
     /// The bullet as it reached the contact.
     pub bullet: FlyingBullet,
+    /// What the impact response kept (bullet-impacts.md 2).
+    pub response: Response,
 }
 
 /// A whine requested (4.6): played by S20's rules (TODO(#143)).
@@ -163,6 +171,8 @@ pub struct Target {
 pub struct ElementHit {
     pub distance: f32,
     pub bone: u16,
+    /// The centre of the element's shape as placed.
+    pub centre: Vec3,
     /// The bone's material's index in the game materials (5.3).
     pub material: u32,
 }
@@ -187,8 +197,8 @@ pub trait FlightWorld {
     fn player_hit_probability(&self) -> f32;
     /// WP-7's impact response at recorded `contact`, applied at once: it
     /// may change the bullet's speed, direction and position, stop it or
-    /// set its ricochet mark (5.4).
-    fn respond(&mut self, contact: &Contact, bullet: &mut FlyingBullet);
+    /// set its ricochet mark (5.4). What it returns is kept in the record.
+    fn respond(&mut self, contact: &Contact, bullet: &mut FlyingBullet) -> Response;
 }
 
 /// 1/32767 as the nearest `f32` (4.4 step 3).
@@ -210,6 +220,8 @@ struct Hit {
     struck: Struck,
     /// An object element's material; a triangle's is the level's.
     material: u32,
+    /// An object element's centre.
+    centre: Option<Vec3>,
 }
 
 /// The bullets with the contacts and removals their update recorded
@@ -327,6 +339,7 @@ impl BulletFlight {
                         distance: at,
                         struck: Struck::Triangle(t),
                         material: level.material_index(t),
+                        centre: None,
                     });
                 }
                 None
@@ -348,6 +361,7 @@ impl BulletFlight {
                         bone: e.bone,
                     },
                     material: e.material,
+                    centre: Some(e.centre),
                 });
             }
         }
@@ -493,13 +507,16 @@ impl BulletFlight {
             return true;
         }
         // 5.4.
-        let contact = Contact {
+        let mut contact = Contact {
             point,
+            distance: hit.distance,
             struck: hit.struck,
             material: hit.material,
+            centre: hit.centre,
             bullet: b.clone(),
+            response: Response::default(),
         };
-        world.respond(&contact, b);
+        contact.response = world.respond(&contact, b);
         self.contacts.push(contact);
         false
     }

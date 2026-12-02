@@ -142,21 +142,8 @@ impl Random {
 
     /// The normal deviate g(σ) (P2 2.2).
     pub fn normal(&mut self, sigma: f32) -> f32 {
-        if sigma == 0.0 {
-            return 0.0;
-        }
-        let y = loop {
-            let y = -self.u().ln();
-            let u2 = self.u();
-            let d = y - 1.0;
-            // Repeated while U₂ > exp(−(y − 1)²/2).
-            let repeat = u2 > (-(d * d) / 2.0).exp();
-            if !repeat {
-                break y;
-            }
-        };
-        let g = 1.253_918_5 * sigma * y;
-        if self.crt.next_k() & 1 == 1 { g } else { -g }
+        let (uniform, crt) = (&self.uniform, &mut self.crt);
+        normal_deviate(sigma, &mut || uniform.next_k(), &mut || crt.next_k())
     }
 
     /// The noise tables, built at the first evaluation (P3 4.1): the C
@@ -168,6 +155,30 @@ impl Random {
         }
         self.noise.as_deref().unwrap()
     }
+}
+
+/// The normal deviate g(σ) (P2 2.2): its uniforms *U* = *k* · (1/32767)
+/// from `draw`'s *k*, its sign from the C runtime's `rand`.
+pub fn normal_deviate(
+    sigma: f32,
+    draw: &mut dyn FnMut() -> u32,
+    rand: &mut dyn FnMut() -> u32,
+) -> f32 {
+    if sigma == 0.0 {
+        return 0.0;
+    }
+    let y = loop {
+        let y = -(draw() as f32 * UNIT).ln();
+        let u2 = draw() as f32 * UNIT;
+        let d = y - 1.0;
+        // Repeated while U₂ > exp(−(y − 1)²/2).
+        let repeat = u2 > (-(d * d) / 2.0).exp();
+        if !repeat {
+            break y;
+        }
+    };
+    let g = 1.253_918_5 * sigma * y;
+    if rand() & 1 == 1 { g } else { -g }
 }
 
 #[cfg(test)]

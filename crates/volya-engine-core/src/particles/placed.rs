@@ -179,6 +179,8 @@ pub enum Origin {
     Weather,
     /// An artefact's idle effect (P10 4).
     Artefact,
+    /// A bullet impact's effect (bullet-impacts.md 4.6, 4.7).
+    Impact,
 }
 
 /// One particle object: its instance with its update times.
