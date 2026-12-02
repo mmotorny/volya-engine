@@ -421,6 +421,11 @@ mod story {
     }
 
     #[test]
+    fn a_phrases_transfers() {
+        section(checks::phrase_transfers);
+    }
+
+    #[test]
     fn objective_states() {
         section(checks::states);
     }

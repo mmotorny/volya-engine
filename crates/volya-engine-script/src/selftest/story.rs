@@ -11,7 +11,9 @@ use std::sync::Arc;
 
 use volya_engine_core::config::PathAliases;
 use volya_engine_core::console::{Console, ConsoleFiles};
+use volya_engine_core::dialogs::conditions::DialogInProgress;
 use volya_engine_core::info_portions::{self, Declarations, InfoPortions};
+use volya_engine_formats::dialog_files::Dialog;
 use volya_engine_formats::ltx;
 use volya_engine_formats::model::transform;
 use volya_engine_formats::xml;
@@ -44,6 +46,7 @@ pub const SECTIONS: &[(&str, Check)] = &[
     ("10 game difficulty", difficulty),
     ("11 tutorials", tutorials),
     ("callbacks raised (spec O)", callbacks),
+    ("a phrase's transfers (DG-2 4.2 step 2.1)", phrase_transfers),
 ];
 
 /// Runs every check; `Err` lists the failures.
@@ -893,5 +896,50 @@ eq(got[3], "info {PLAYER} talked", "inventory_info, raised by a callback")
             .map_err(|e| e.message)?
             .is_empty(),
         || "the events taken".into(),
+    )
+}
+
+/// A phrase said through the scripts as the dialogs' world
+/// (docs/behavior/dialog-conditions.md 4.2 step 2.1 with
+/// docs/behavior/info-portions.md 3.4): each portion it gives raises its
+/// callbacks on the player's object before the next give, and the last
+/// give's before the phrase's action.
+pub fn phrase_transfers() -> Result<(), String> {
+    let mut t = state()?;
+    crate::entry_points::install(t.s.lua_mut()).map_err(|e| e.message)?;
+    check_lua(
+        &mut t,
+        "phrase callbacks",
+        r#"
+got = {}
+local function note(text) table.insert(got, text) end
+local function second() return tostring(actor:has_info("gives_task")) end
+actor:set_callback(callback.task_state, function(task, objective)
+  note("task " .. task:get_id() .. " " .. objective:get_idx())
+end)
+actor:set_callback(callback.inventory_info, function(who, portion)
+  note("info " .. who:id() .. " " .. portion .. " " .. second())
+end)
+function phrase_action() note("action " .. second()) end
+"#,
+    )?;
+    let text = r#"<dialog id="talk_dialog"><phrase_list>
+    <phrase id="0"><give_info>talked</give_info><give_info>gives_task</give_info><action>_G.phrase_action</action></phrase>
+</phrase_list></dialog>"#;
+    let doc = parse(text)?;
+    let root = doc.root().ok_or("the dialog has no root")?;
+    let dialog = Dialog::read(root, "talk_dialog").map_err(|e| e.to_string())?;
+    let mut talk = DialogInProgress::start(Arc::new(dialog), TRADER, PLAYER);
+    talk.say(0, &mut t.s).map_err(|e| e.to_string())?;
+    check_lua(
+        &mut t,
+        "phrase callbacks raised",
+        &format!(
+            r#"
+local all = table.concat(got, ", ")
+eq(all, "info {PLAYER} talked false, task flash_task 0, info {PLAYER} gives_task true, action true",
+  "each give's callbacks before the next effect")
+"#
+        ),
     )
 }
