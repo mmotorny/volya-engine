@@ -96,7 +96,7 @@ pub fn grid() -> LevelVertices {
 }
 
 /// The patrol path of 8.2, and a path without points.
-fn paths() -> PatrolPaths {
+pub(super) fn paths() -> PatrolPaths {
     let point = |name: &str, position, level_vertex| PathPoint {
         name: name.into(),
         position,

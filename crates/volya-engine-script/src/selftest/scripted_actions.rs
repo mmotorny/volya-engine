@@ -21,10 +21,11 @@ use super::services::run;
 use crate::dialogs::DialogsAndTrade;
 use crate::files::FileSystem;
 use crate::game_object::{GameObjects, ObjectClass};
+use crate::level::{LevelState, Patrol};
 use crate::loader::{Prefix, Scripts};
 use crate::object_factory::class_id;
 use crate::scripted_actions::{
-    ACT_CONSTANTS, ANIM_CONSTANTS, COND_CONSTANTS, LOOK_CONSTANTS, MOVE_CONSTANTS,
+    ACT_CONSTANTS, ANIM_CONSTANTS, COND_CONSTANTS, LOOK_CONSTANTS, MOVE_CONSTANTS, MoveTarget,
     OBJECT_CONSTANTS, SOUND_CONSTANTS,
 };
 use crate::services::EngineServices;
@@ -157,6 +158,9 @@ fn state() -> Result<State, String> {
     s.register_sound(Rc::clone(&sounds), tree)
         .map_err(message)?;
     s.register_scripted_actions().map_err(message)?;
+    let level = Rc::new(RefCell::new(LevelState::new()));
+    level.borrow_mut().patrol_paths = Some(Rc::new(super::level::paths()));
+    s.register_level(level).map_err(message)?;
     let shared = Rc::clone(&objects);
     s.lua_mut()
         .register_object_function("obj", move |args| {
@@ -506,13 +510,16 @@ pub fn movement() -> Result<(), String> {
         "4",
         r#"
         local v = vector():set(1, 2, 3)
+        local p = patrol("mil_actor_path")
         eq(move():completed(), true, "default done")
         for i, m in ipairs({ move(move.fwd), move(move.fwd, 2), move(move.standing, move.walk,
           move.line, dog), move(move.crouch, move.run, move.line, nil, 1),
           move(move.standing, move.walk, move.line, v), move(move.standing, move.walk, move.line, v, 1),
           move(v, 3), move(move.walk_fwd, v), move(move.walk_fwd, dog), move(move.run_fwd, v, 2),
           move(move.run_fwd, dog, 2), move(move.drag, 5, v), move(move.drag, 5, v, 1),
-          move(move.steal, v, 1, move.force), move(move.steal, dog, 1, move.force) }) do
+          move(move.steal, v, 1, move.force), move(move.steal, dog, 1, move.force),
+          move(move.standing, move.walk, move.line, p), move(move.standing, move.walk, move.line, p, 1),
+          move(move.walk_fwd, p), move(move.walk_fwd, p, 2), move(move.walk_fwd, p, 2, move.force) }) do
           eq(m:completed(), false, "form " .. i)
         end
         for _, s in ipairs({ "body", "move", "path", "input" }) do
@@ -538,6 +545,65 @@ pub fn movement() -> Result<(), String> {
         eq(stalker:action():move(), true, "stalker: input keys done")
         eq(trader:action():move(), false, "trader: never done")
         "#,
+    )?;
+    // 4.2: a patrol form's target is the patrol path with the patrol's
+    // further values; a name the store lacks gives a patrol with no path.
+    let mut t = state()?;
+    check_lua(
+        &mut t,
+        "4.2 patrol",
+        r#"
+        dog:script(true, "m") stalker:script(true, "m")
+        local a = entity_action()
+        a:set_action(move(move.run_fwd, patrol("mil_actor_path", patrol.start, patrol.stop, false, 1),
+          2, move.force))
+        dog:command(a, false)
+        a = entity_action()
+        a:set_action(move(move.crouch, move.run, move.line, patrol("missing"), 3))
+        stalker:command(a, false)
+        "#,
+    )?;
+    let objects = t.objects.borrow();
+    let target = |id: u16| {
+        let o = objects.get(id)?;
+        let control = o.scripted.as_ref()?;
+        let action = control.queue.front()?.borrow();
+        Some((action.movement.clone(), action.movement.target.clone()))
+    };
+    let Some((dog_move, MoveTarget::Patrol(dog_patrol))) = target(DOG) else {
+        return Err(format!("dog's target: {:?}", target(DOG)));
+    };
+    ensure(
+        dog_patrol
+            .path()
+            .is_some_and(|p| p.name == "mil_actor_path")
+            && (
+                dog_patrol.start,
+                dog_patrol.route,
+                dog_patrol.random,
+                dog_patrol.index,
+            ) == (0, 0, false, 1)
+            && dog_move.monster_move == Some(2)
+            && dog_move.monster_distance == Some(2.0)
+            && dog_move.monster_speed == Some(1)
+            && !dog_move.done,
+        || format!("dog: {dog_move:?}"),
+    )?;
+    let Some((stalker_move, MoveTarget::Patrol(stalker_patrol))) = target(STALKER) else {
+        return Err(format!("stalker's target: {:?}", target(STALKER)));
+    };
+    ensure(
+        stalker_patrol
+            == Patrol {
+                path: None,
+                start: 2,
+                route: 1,
+                random: true,
+                index: -1,
+            }
+            && (stalker_move.body, stalker_move.movement, stalker_move.path) == (0, 1, 0)
+            && stalker_move.number == 3.0,
+        || format!("stalker: {stalker_move:?}"),
     )
 }
 

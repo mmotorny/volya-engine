@@ -125,18 +125,22 @@ pub struct ObjectParams {
 /// A patrol object (4.2): the path looked up when it was made, and the
 /// four values stored as given, for the members receiving a patrol object
 /// (specs V and X).
-#[allow(dead_code)]
-struct Patrol {
+#[derive(Clone, Debug, PartialEq)]
+pub struct Patrol {
     /// The store and the path's name, when the store had it.
-    path: Option<(Rc<PatrolPaths>, String)>,
-    start: i32,
-    route: i32,
-    random: bool,
-    index: i32,
+    pub path: Option<(Rc<PatrolPaths>, String)>,
+    /// The start type (4.3).
+    pub start: i32,
+    /// The route type (4.3).
+    pub route: i32,
+    pub random: bool,
+    /// The point index.
+    pub index: i32,
 }
 
 impl Patrol {
-    fn path(&self) -> Option<&PatrolPath> {
+    /// The kept path; none for no path.
+    pub fn path(&self) -> Option<&PatrolPath> {
         let (paths, name) = self.path.as_ref()?;
         paths.get(name)
     }

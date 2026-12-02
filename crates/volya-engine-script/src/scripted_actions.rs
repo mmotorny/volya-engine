@@ -30,6 +30,7 @@ use crate::classes::{EngineClass, ObjectMaker, Objects, Operand};
 use crate::game_object::callbacks::{ActionPart, ObjectEvent, raise_inside};
 use crate::game_object::members::Handle;
 use crate::game_object::{CREATURE_CLASSES, GameObject, GameObjects, ObjectClass};
+use crate::level::Patrol;
 use crate::loader::Scripts;
 use crate::object_factory::class_id;
 use crate::services::EngineServices;
@@ -168,6 +169,10 @@ pub enum MoveTarget {
     None,
     /// An object (none for a nil handle).
     Object(Option<u16>),
+    /// A patrol path with the patrol object's further values (4.2,
+    /// believed: its start type, route type, flag and point index): a
+    /// copy of the patrol object (spec N 4.2), its path as kept there.
+    Patrol(Patrol),
     Position([f32; 3]),
     /// A position with a level vertex.
     LevelVertex([f32; 3], u32),
@@ -603,6 +608,8 @@ enum K {
     H,
     /// A `sound_object`.
     So,
+    /// A `patrol` object (spec N 4.2).
+    P,
 }
 
 fn arg(args: &[Value], i: usize) -> &Value {
@@ -618,6 +625,7 @@ fn fits(m: &ObjectMaker, args: &[Value], kinds: &[K]) -> bool {
             K::V => m.get::<Vector>(v).is_some(),
             K::H => matches!(v, Value::Nil) || m.get::<Handle>(v).is_some(),
             K::So => m.is::<SoundObject>(v),
+            K::P => m.is::<Patrol>(v),
         })
 }
 
@@ -666,6 +674,12 @@ fn boolean(args: &[Value], i: usize) -> bool {
 fn vector(m: &ObjectMaker, args: &[Value], i: usize) -> [f32; 3] {
     m.get::<Vector>(arg(args, i))
         .map_or([0.0; 3], |v| [v.x, v.y, v.z])
+}
+
+/// A matched patrol argument as a patrol path target.
+fn patrol(m: &ObjectMaker, args: &[Value], i: usize) -> MoveTarget {
+    m.get::<Patrol>(arg(args, i))
+        .map_or(MoveTarget::None, MoveTarget::Patrol)
 }
 
 /// A matched handle argument's object; none for nil.
@@ -725,7 +739,7 @@ fn constants(class: EngineClass, list: &[(&str, i32)]) -> EngineClass {
 
 /// `move` (4): the 21 forms, the setters and `completed`.
 fn move_class() -> EngineClass {
-    use K::{H, N, V};
+    use K::{H, N, P, V};
     let class = EngineClass::new("move").constructible();
     let class = form(class, &[], |_, _| Ok(MovePart::default()));
     // A form with arguments is not done (4.2).
@@ -863,7 +877,7 @@ fn move_class() -> EngineClass {
             p.monster_speed = Some(int(a, 3));
         }),
     );
-    let mut class = form(
+    let class = form(
         class,
         &[N, H, N, N],
         made(|m, a, p| {
@@ -873,8 +887,52 @@ fn move_class() -> EngineClass {
             p.monster_speed = Some(int(a, 3));
         }),
     );
-    // TODO(#1143): the six forms taking a `patrol` (spec N) match nothing
-    // until it is registered.
+    // The five forms taking a `patrol` (spec N): the stalkers' and the
+    // monsters', with the patrol path where the forms above have an
+    // object.
+    let class = form(
+        class,
+        &[N, N, N, P],
+        made(|m, a, p| {
+            stalker(p, a);
+            p.target = patrol(m, a, 3);
+        }),
+    );
+    let class = form(
+        class,
+        &[N, N, N, P, N],
+        made(|m, a, p| {
+            stalker(p, a);
+            p.target = patrol(m, a, 3);
+        }),
+    );
+    let class = form(
+        class,
+        &[N, P],
+        made(|m, a, p| {
+            p.monster_move = Some(int(a, 0));
+            p.target = patrol(m, a, 1);
+        }),
+    );
+    let class = form(
+        class,
+        &[N, P, N],
+        made(|m, a, p| {
+            p.monster_move = Some(int(a, 0));
+            p.target = patrol(m, a, 1);
+            p.monster_distance = Some(float(a, 2));
+        }),
+    );
+    let mut class = form(
+        class,
+        &[N, P, N, N],
+        made(|m, a, p| {
+            p.monster_move = Some(int(a, 0));
+            p.target = patrol(m, a, 1);
+            p.monster_distance = Some(float(a, 2));
+            p.monster_speed = Some(int(a, 3));
+        }),
+    );
 
     // 4.3: each setter clears the done flag.
     type Set = fn(&mut MovePart, i32);
@@ -904,8 +962,8 @@ fn move_class() -> EngineClass {
             Ok(Vec::new())
         })
         .method("patrol", |_: &mut MovePart, _| {
-            // TODO(#1143): spec N's patrol path.
-            Err("move:patrol: patrol paths aren't available".into())
+            // TODO(#1801): what its arguments are is unstated.
+            Err("move:patrol: its arguments are unestablished (#1801)".into())
         })
         .method("completed", |p: &mut MovePart, _| done_result(p.done))
 }
