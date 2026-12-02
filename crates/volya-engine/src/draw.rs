@@ -81,6 +81,43 @@ impl Ctx<'_> {
         if let Some(color) = color {
             placement.color = color;
         }
+        self.push_picture(scene, layer, desc, id, &placement, angle);
+        Ok(())
+    }
+
+    /// As [`Ctx::picture`] for a static drawn, screen-aligned, with texture
+    /// `id` of size `size` (pixels) in place of its own texture's: the
+    /// static's texture rectangle and colour still apply. Nothing is added
+    /// for a static without a texture.
+    pub fn picture_with(
+        &mut self,
+        scene: &mut Scene,
+        layer: &str,
+        desc: &StaticDesc,
+        absolute: Rect,
+        id: TextureId,
+        size: (u32, u32),
+    ) {
+        let Some(texture) = &desc.texture else {
+            return;
+        };
+        let picture = Picture {
+            texture: String::new(),
+            rect: texture.rect,
+        };
+        let placement = PicturePlacement::new(desc, absolute, &picture, size);
+        self.push_picture(scene, layer, desc, id, &placement, 0.0);
+    }
+
+    fn push_picture(
+        &self,
+        scene: &mut Scene,
+        layer: &str,
+        desc: &StaticDesc,
+        id: TextureId,
+        placement: &PicturePlacement,
+        angle: f32,
+    ) {
         let scale = self.surface.scale();
         let mut sprite = if desc.heading {
             let q = placement.rotated(scale, angle, None, self.resolution.is_wide());
@@ -90,7 +127,6 @@ impl Ctx<'_> {
         };
         sprite.corners = sprite.corners.map(|c| self.to_screen(c));
         scene.sprites.push(sprite);
-        Ok(())
     }
 
     /// The texture of static `desc` and its picture placed at `absolute`

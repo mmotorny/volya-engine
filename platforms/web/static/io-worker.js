@@ -8,7 +8,8 @@
 // Three channels share one worker:
 // 1. Synchronous hot path (`serviceLoop`, parked in `Atomics.wait` on
 //    `WAKE_SEQ`): `OP_READ` (mounted game files via `handle.read`),
-//    `OP_READ_SNAPSHOT` (`.sav` byte snapshots captured during async listing),
+//    `OP_READ_SNAPSHOT` (`.sav` and `.dds` byte snapshots captured during async
+//    listing),
 //    and `OP_WRITE` / `OP_APPEND` / `OP_READ_WRITABLE` (`user.ltx` and
 //    `logs/xray_player.log` mirrored in worker memory). In WebKit (measured on
 //    the iOS Simulator), async OPFS Promises, `FileReaderSync` on OPFS `File`
@@ -620,10 +621,14 @@ async function collectSavedGames() {
       const date = new Date(modifiedMs);
       let head = [];
       let snapshotId = 0;
-      if (path === "" && name.toLowerCase().endsWith(".sav")) {
+      // Saves and their pictures directly in the folder are snapshotted;
+      // only a save's first bytes are listed.
+      const lower = name.toLowerCase();
+      const isSave = lower.endsWith(".sav");
+      if (path === "" && (isSave || lower.endsWith(".dds"))) {
         try {
           const bytes = new Uint8Array(await blob.arrayBuffer());
-          head = Array.from(bytes.subarray(0, SAVE_HEAD_BYTES));
+          if (isSave) head = Array.from(bytes.subarray(0, SAVE_HEAD_BYTES));
           snapshotId = nextSnapshotId++;
           snapshots.set(snapshotId, bytes);
           snapshotIdsByPath.set(child, snapshotId);

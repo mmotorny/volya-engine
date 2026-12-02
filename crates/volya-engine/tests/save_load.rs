@@ -5,7 +5,8 @@
 //! Russian edition (BYOA), checked against docs/behavior/title-menu.md
 //! (section 4.1) and docs/behavior/save-load-screens.md (sections 3–6,
 //! 13): the in-game list's captions, the screens' and boxes' layouts,
-//! strings and textures resolve, and the screens' scenes. Their drawing is
+//! strings and textures resolve, and the screens' scenes; the load
+//! screen's picture (save-picture.md 6). Their drawing is
 //! the render-screens suite's (`selftest::save_load`). Skips when
 //! `VOLYA_GOG_INSTALLER` is unset.
 
@@ -13,6 +14,11 @@
 
 #[path = "../../volya-engine-formats/tests/support/gog_archives.rs"]
 mod gog_archives;
+
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::io;
+use std::rc::Rc;
 
 use volya_engine::audio::Silent;
 use volya_engine::core::input::{Event, GamepadButton, Input, Key, MouseButton};
@@ -23,8 +29,10 @@ use volya_engine::data::{Assets, GameData};
 use volya_engine::draw::Ctx;
 use volya_engine::menu_screens::{Frame, MenuScreens, MenuState};
 use volya_engine::save_load::{SaveInfo, SaveLoadData, display_time};
-use volya_engine::scene::Scene;
+use volya_engine::saved_games::{LocalTime, SaveFiles, SavedFile, SavedGames};
+use volya_engine::scene::{Scene, TextureId};
 use volya_engine::title_menu::{Opening, TitleMenu};
+use volya_engine_formats::dds::build::{PixelFormat, file};
 use volya_engine_formats::ui::Resolution;
 
 const XGA: Resolution = Resolution::new(1024, 768);
@@ -336,4 +344,151 @@ fn in_game_menu_and_save_load_screens_from_game_data() {
     );
     let scene = draw(&menu, &screens);
     assert!(scene.first("message").is_some());
+}
+
+/// Files of a saved-games folder held in memory, rewritable.
+#[derive(Clone, Default)]
+struct MemFiles(Rc<RefCell<HashMap<String, Vec<u8>>>>);
+
+impl SaveFiles for MemFiles {
+    fn read(&self, path: &str) -> io::Result<Vec<u8>> {
+        self.0
+            .borrow()
+            .get(path)
+            .cloned()
+            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, path.to_owned()))
+    }
+}
+
+/// Save-picture.md 6 and save-load-screens.md 5.2: a clicked row shows
+/// `<N>` when `<N>.dds` exists in the saved-games folder, else
+/// `ui\ui_noise`; the picture's file is read when the element selects
+/// `<N>` while it doesn't hold it, so a picture rewritten meanwhile shows
+/// the old one until another row was shown (the worked example of 6).
+#[test]
+fn the_load_screen_shows_a_save_s_picture() {
+    let Some(archives) = gog_archives::archives() else {
+        return;
+    };
+    let cache = archives[0].file.parent().unwrap();
+    let root = StdVfs::new(cache);
+    let tree = DbVfs::open_game(&root, Some("mods")).unwrap();
+    let data = GameData::read(&tree, None, XGA).unwrap();
+    // One-colour 128 × 128 pictures, one level.
+    let picture = |v: u8| file(128, 128, 0, false, PixelFormat::BGRA8, &[v; 4 * 128 * 128]);
+    let files = MemFiles::default();
+    files.0.borrow_mut().extend([
+        ("moy_sejv.sav".to_owned(), b"not a save".to_vec()),
+        ("Moy_Sejv.dds".to_owned(), picture(1)),
+        ("plain.sav".to_owned(), b"not a save".to_vec()),
+    ]);
+    let saved = |path: &str, ms: f64| SavedFile {
+        path: path.into(),
+        modified_ms: ms,
+        modified: LocalTime::default(),
+        head: Vec::new(),
+    };
+    let mut screens = MenuScreens::default();
+    screens.set_saves(SavedGames::new(
+        vec![
+            saved("moy_sejv.sav", 2.0),
+            saved("Moy_Sejv.dds", 2.0),
+            saved("plain.sav", 1.0),
+        ],
+        Some(Rc::new(files.clone())),
+    ));
+    let mut console = data.console();
+    let mut input = Input::new();
+    let opening = Opening {
+        in_game: true,
+        last_save: false,
+    };
+    let mut menu = TitleMenu::open(&data, 0, &input, &mut Silent, opening);
+    let mut now = 0;
+    let mut frame = |input: &mut Input, menu: &mut TitleMenu, screens: &mut MenuScreens| {
+        now += 16;
+        screens.update(
+            menu,
+            Frame {
+                tree: &tree,
+                data: &data,
+                console: &mut console,
+                native: XGA,
+                video: XGA,
+                now,
+                input,
+                audio: &mut Silent,
+                field_font: None,
+            },
+        );
+        input.end_frame();
+        screens.state(menu, &data, now)
+    };
+    for key in [Key::Down, Key::Down, Key::Enter] {
+        for pressed in [true, false] {
+            input.handle(Event::Key { key, pressed });
+        }
+        frame(&mut input, &mut menu, &mut screens);
+    }
+    let mut t = 0.0;
+    let mut click =
+        |row: f32, input: &mut Input, menu: &mut TitleMenu, screens: &mut MenuScreens| {
+            // Clicks seconds apart, never a double click.
+            t += 10_000.0;
+            let at = [700.0, 399.0 + 18.0 * row + 9.0];
+            input.handle(Event::PointerMoved { at });
+            frame(input, menu, screens);
+            for pressed in [true, false] {
+                input.handle(Event::PointerButton {
+                    at: Some(at),
+                    button: MouseButton::Left,
+                    pressed,
+                    time: t,
+                });
+            }
+            let s = frame(input, menu, screens)
+                .load_screen
+                .expect("the load screen");
+            (s.file_caption, s.picture)
+        };
+    let mut assets = Assets::default();
+    let mut shown = |menu: &TitleMenu, screens: &MenuScreens| -> TextureId {
+        let mut ctx = Ctx {
+            tree: &tree,
+            data: &data,
+            assets: &mut assets,
+            resolution: XGA,
+            surface: volya_engine::draw::Surface::screen(XGA),
+            clock_ms: 1000,
+        };
+        let scene = screens.scene(menu, &mut ctx).unwrap();
+        scene.first("picture").expect("the picture").texture.clone()
+    };
+    let saves_picture = |v: u8| TextureId::SavePicture {
+        path: data.aliases.path("$game_saves$", "Moy_Sejv.dds").unwrap(),
+        bytes: picture(v).into(),
+    };
+    // Nothing selected: the noise.
+    assert!(matches!(shown(&menu, &screens), TextureId::Image { .. }));
+    let pic = Some("moy_sejv".to_owned());
+    assert_eq!(
+        click(0.0, &mut input, &mut menu, &mut screens),
+        ("moy_sejv".into(), pic.clone())
+    );
+    assert_eq!(shown(&menu, &screens), saves_picture(1));
+    // Rewritten while the element holds it: the old picture.
+    files
+        .0
+        .borrow_mut()
+        .insert("Moy_Sejv.dds".into(), picture(2));
+    assert_eq!(click(0.0, &mut input, &mut menu, &mut screens).1, pic);
+    assert_eq!(shown(&menu, &screens), saves_picture(1));
+    // Another row first releases it; the new picture shows.
+    assert_eq!(
+        click(1.0, &mut input, &mut menu, &mut screens),
+        ("plain".into(), None)
+    );
+    assert!(matches!(shown(&menu, &screens), TextureId::Image { .. }));
+    assert_eq!(click(0.0, &mut input, &mut menu, &mut screens).1, pic);
+    assert_eq!(shown(&menu, &screens), saves_picture(2));
 }

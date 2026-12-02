@@ -12,9 +12,8 @@
 //! (sections 5.3, 9.3) do nothing ([`Stubbed`]). The save list comes from
 //! the platform's saved-games folder ([`SavedGames`]).
 //!
-//! Volya Engine shows no save picture yet: the load screen's picture is
-//! always `ui\ui_noise` (the saved-games folder is not a texture source
-//! here).
+//! The load screen's picture is the save's, `<N>.dds` of the saved-games
+//! folder, or `ui\ui_noise` (save-picture.md 6).
 
 use std::io;
 
@@ -33,7 +32,8 @@ use crate::dialog::{
 use crate::draw::Ctx;
 use crate::on_screen_keyboard::{KeyboardState, OnScreenKeyboard, Press};
 use crate::saved_games::{SaveRow, SavedGames};
-use crate::scene::Scene;
+use crate::scene::{Scene, TextureId};
+use volya_engine_formats::dds::Dds;
 use volya_engine_formats::game_graph::GameGraph;
 use volya_engine_formats::object::{self, Object, ObjectRecord};
 use volya_engine_formats::sav::{self, MenuData};
@@ -1604,6 +1604,43 @@ pub struct LoadScreen {
     in_game: bool,
     caption: String,
     data_text: String,
+    /// The picture element's texture (section 5.2); `None`: `ui\ui_noise`.
+    picture: Option<SavePicture>,
+}
+
+/// A save's picture as the load screen's picture element holds it
+/// (save-picture.md 6).
+#[derive(Clone, Debug)]
+struct SavePicture {
+    /// The texture's name, `<N>`.
+    name: String,
+    /// The texture: its file's bytes and size (pixels); `None` when the
+    /// file can't be loaded as a texture.
+    texture: Option<(TextureId, (u32, u32))>,
+}
+
+impl SavePicture {
+    /// The picture of save `row`, read from file `file` of `saves`
+    /// (`<N>.dds`), keyed by its full path under `$game_saves$`.
+    fn read(data: &GameData, saves: &SavedGames, row: &SaveRow, file: &str) -> Self {
+        let texture = (|| {
+            let bytes = saves.read(file)?.ok()?;
+            let dds = Dds::parse(&bytes).ok()?;
+            let size = (dds.width, dds.height);
+            let path = data.aliases.path("$game_saves$", file).ok()?;
+            Some((
+                TextureId::SavePicture {
+                    path,
+                    bytes: bytes.into(),
+                },
+                size,
+            ))
+        })();
+        Self {
+            name: row.name.clone(),
+            texture,
+        }
+    }
 }
 
 impl LoadScreen {
@@ -1618,6 +1655,7 @@ impl LoadScreen {
             in_game,
             caption: String::new(),
             data_text: String::new(),
+            picture: None,
         }
     }
 
@@ -1729,13 +1767,36 @@ impl LoadScreen {
                     Ok(info) => self.data_text = info.text(data),
                     Err(e) => self.screen.fatal = Some(e.to_string()),
                 }
+                self.select_picture(data, saves);
             }
         }
+    }
+
+    /// Sets the picture element's texture for the selected row (section
+    /// 5.2, save-picture.md 6): `<N>` when `<N>.dds` exists in the
+    /// saved-games folder, else `ui\ui_noise`. Textures are shared by
+    /// name: while the element holds `<N>`, selecting `<N>` again doesn't
+    /// read the file again, so a picture rewritten meanwhile shows the old
+    /// one.
+    // TODO(#1428): `<N>.dds` of the current level's folder comes first
+    // (ui-layout.md 6.3).
+    fn select_picture(&mut self, data: &GameData, saves: &SavedGames) {
+        let Some(row) = self.screen.list.selected_row() else {
+            return;
+        };
+        self.picture = match saves.picture(row) {
+            None => None,
+            Some(_) if self.picture.as_ref().is_some_and(|p| p.name == row.name) => {
+                self.picture.take()
+            }
+            Some(file) => Some(SavePicture::read(data, saves, row, file)),
+        };
     }
 
     fn clear(&mut self) {
         self.caption.clear();
         self.data_text.clear();
+        self.picture = None;
     }
 
     fn load_pressed(&mut self, data: &GameData, sl: &SaveLoadData, saves: &SavedGames) {
@@ -1769,16 +1830,25 @@ impl LoadScreen {
         let info = d.info.as_ref().expect("load screen");
         let pr = d.abs(&info.picture);
         let start = s.sprites.len();
-        ctx.picture(
-            s,
-            "picture",
-            &info.picture,
-            pr,
-            0.0,
-            self.screen.opened,
-            true,
-            None,
-        )?;
+        match &self.picture {
+            Some(SavePicture {
+                texture: Some((id, size)),
+                ..
+            }) => ctx.picture_with(s, "picture", &info.picture, pr, id.clone(), *size),
+            // TODO(#1423): what the element shows for a picture that can't
+            // be loaded is not established; nothing is drawn.
+            Some(SavePicture { texture: None, .. }) => {}
+            None => ctx.picture(
+                s,
+                "picture",
+                &info.picture,
+                pr,
+                0.0,
+                self.screen.opened,
+                true,
+                None,
+            )?,
+        }
         if info.picture.clipper {
             s.clip_from(start, pixels(pr, ctx.scale()));
         }
@@ -1809,6 +1879,7 @@ impl LoadScreen {
             screen: self.screen.state(),
             file_caption: self.caption.clone(),
             file_data: self.data_text.clone(),
+            picture: self.picture.as_ref().map(|p| p.name.clone()),
         }
     }
 }
@@ -1869,6 +1940,9 @@ pub struct LoadScreenState {
     pub screen: ScreenState,
     pub file_caption: String,
     pub file_data: String,
+    /// The save whose picture the picture element shows, `<N>`; `None`:
+    /// `ui\ui_noise`.
+    pub picture: Option<String>,
 }
 
 #[cfg(test)]

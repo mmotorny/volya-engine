@@ -487,8 +487,8 @@ pub fn write_user_config_sync(bytes: &[u8]) {
 /// creates it yet: saves are not written (#75).
 pub const SAVED_GAMES: &str = "savedgames";
 
-/// Lists `savedgames/`, capturing `.sav` snapshots in `io-worker.js` so the
-/// load screen reads them synchronously over [`IoRing`] without holding OPFS
+/// Lists `savedgames/`, capturing `.sav` and `.dds` snapshots in
+/// `io-worker.js` so the load screen reads them synchronously over [`IoRing`] without holding OPFS
 /// file locks. Empty without the folder.
 pub async fn saved_games() -> Result<SavedGames, JsValue> {
     let Some(ring) = crate::io_ring() else {

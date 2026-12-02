@@ -5,10 +5,15 @@
 //! during a game (once `tests/save_load.rs`'s drawing;
 //! docs/behavior/save-load-screens.md, title-menu.md 4.5), each drawn
 //! without errors: the save screen, the save screen with the on-screen
-//! keyboard (#94), the load screen and the quit box over the menu. Frames
-//! `save`, `keyboard`, `load` and `quit`.
+//! keyboard (#94), the load screen, the load screen showing a save's
+//! picture (save-picture.md 6) and the quit box over the menu. Frames
+//! `save`, `keyboard`, `load`, `load picture` and `quit`.
 
-use super::{Context, Outcome, Run, capture, ensure};
+use std::collections::HashMap;
+use std::io;
+use std::rc::Rc;
+
+use super::{Context, Outcome, Problem, Run, capture, ensure};
 use crate::audio::Silent;
 use crate::core::console::Console;
 use crate::core::input::{Event, GamepadButton, Input, Key, MouseButton};
@@ -16,7 +21,10 @@ use crate::data::{Assets, GameData};
 use crate::draw::Ctx;
 use crate::menu_screens::{Frame, MenuScreens, MenuState};
 use crate::present::Presenter;
+use crate::saved_games::{LocalTime, SaveFiles, SavedFile, SavedGames};
+use crate::scene::{Scene, TextureId};
 use crate::title_menu::{Opening, TitleMenu};
+use volya_engine_formats::dds::build::{PixelFormat, file};
 use volya_engine_formats::ui::Resolution;
 
 pub const CHECKS: &[(&str, Run)] = &[
@@ -25,6 +33,9 @@ pub const CHECKS: &[(&str, Run)] = &[
         Box::pin(draws(c, Stage::Keyboard))
     }),
     ("load screen draws", |c| Box::pin(draws(c, Stage::Load))),
+    ("load screen shows a save's picture", |c| {
+        Box::pin(shows_picture(c))
+    }),
     ("quit box draws", |c| Box::pin(draws(c, Stage::Quit))),
 ];
 
@@ -88,6 +99,11 @@ impl Walk<'_> {
 
     /// The screens' scene drawn without errors, kept as frame `name`.
     async fn draw(&self, name: &str) -> Outcome {
+        self.pixels(name).await.map(|_| String::new())
+    }
+
+    /// As [`Walk::draw`], returning the scene and the frame's RGBA pixels.
+    async fn pixels(&self, name: &str) -> Result<(Scene, Vec<u8>), Problem> {
         let mut assets = Assets::default();
         let mut ctx = Ctx {
             tree: self.cx.tree,
@@ -108,29 +124,169 @@ impl Walk<'_> {
         ensure!(errors.is_empty(), "{errors:?}");
         let pixels = capture(&mut r, &list, XGA.width, XGA.height).await?;
         self.cx.dump(name, XGA.width, XGA.height, &pixels);
-        Ok(String::new())
+        Ok((scene, pixels))
     }
+
+    /// Clicks UI point `at`, the cursor moved there first.
+    fn click(&mut self, at: [f32; 2]) -> MenuState {
+        self.input.handle(Event::PointerMoved { at });
+        self.frame(&[]);
+        for pressed in [true, false] {
+            self.input.handle(Event::PointerButton {
+                at: Some(at),
+                button: MouseButton::Left,
+                pressed,
+                time: self.now as f64 * 1000.0,
+            });
+        }
+        self.frame(&[])
+    }
+}
+
+/// Files of a saved-games folder held in memory.
+struct MemFiles(HashMap<String, Vec<u8>>);
+
+impl SaveFiles for MemFiles {
+    fn read(&self, path: &str) -> io::Result<Vec<u8>> {
+        self.0
+            .get(path)
+            .cloned()
+            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, path.to_owned()))
+    }
+}
+
+/// The test picture's colour, RGB.
+const PICTURE: [u8; 3] = [40, 200, 90];
+
+/// The menu during a game.
+fn walk<'a>(cx: &'a Context<'a>, data: &'a GameData) -> Walk<'a> {
+    let input = Input::new();
+    let opening = Opening {
+        in_game: true,
+        last_save: false,
+    };
+    let menu = TitleMenu::open(data, 0, &input, &mut Silent, opening);
+    Walk {
+        cx,
+        data,
+        console: data.console(),
+        screens: MenuScreens::default(),
+        input,
+        menu,
+        now: 0,
+    }
+}
+
+/// Save-picture.md 6, save-load-screens.md 5.2: a row whose `<N>.dds`
+/// exists in the saved-games folder shows that picture, 128 × 128 at pixel
+/// size filling the element (520, 239); a row without one shows
+/// `ui\ui_noise`. The saves are not valid ones (their information area
+/// shows the defaults); the picture is a test one, one colour.
+async fn shows_picture(cx: &Context<'_>) -> Outcome {
+    let data = GameData::read(cx.tree, None, XGA).map_err(|e| format!("game data: {e}"))?;
+    let mut walk = walk(cx, &data);
+    let [r, g, b] = PICTURE;
+    let texels: Vec<u8> = [b, g, r, 255].repeat(128 * 128);
+    let picture = file(128, 128, 0, false, PixelFormat::BGRA8, &texels);
+    let saved = |path: &str, ms: f64| SavedFile {
+        path: path.into(),
+        modified_ms: ms,
+        modified: LocalTime::default(),
+        head: Vec::new(),
+    };
+    let files = HashMap::from([
+        ("Pic.sav".to_owned(), b"not a save".to_vec()),
+        ("Pic.dds".to_owned(), picture),
+        ("plain.sav".to_owned(), b"not a save".to_vec()),
+    ]);
+    walk.screens.set_saves(SavedGames::new(
+        vec![
+            saved("Pic.sav", 2.0),
+            saved("Pic.dds", 2.0),
+            saved("plain.sav", 1.0),
+        ],
+        Some(Rc::new(MemFiles(files))),
+    ));
+    walk.frame(&[Key::Down, Key::Down]);
+    let s = walk.frame(&[Key::Enter]);
+    let load = s.load_screen.ok_or("the load screen")?;
+    let [x, y, w, _] = load.screen.list.rect;
+    let row = |i: f32| [x + w / 2.0, y + 18.0 * i + 9.0];
+    let s = walk.click(row(0.0));
+    let load = s.load_screen.ok_or("the load screen")?;
+    ensure!(load.screen.message.is_none(), "{:?}", load.screen.message);
+    ensure!(
+        load.file_caption == "pic" && load.picture.as_deref() == Some("pic"),
+        "{} {:?}",
+        load.file_caption,
+        load.picture
+    );
+    let (scene, pixels) = walk.pixels("load picture").await?;
+    let sprite = scene.first("picture").ok_or("the picture")?;
+    ensure!(
+        matches!(sprite.texture, TextureId::SavePicture { .. }),
+        "{:?}",
+        sprite.texture
+    );
+    let at = |x: usize, y: usize| -> [u8; 3] {
+        let p = &pixels[(y * 1024 + x) * 4..][..3];
+        [p[0], p[1], p[2]]
+    };
+    // 128 × 128 pixels from the element's top-left (pixel centres at whole
+    // numbers). `file_info`'s frame is drawn over it, its window
+    // transparent (table 5.1): the picture shows there, around the centre,
+    // and nowhere outside the element.
+    let [x0, y0] = sprite.corners[0].map(|c| (c + 0.5) as usize);
+    ensure!(
+        sprite.corners[2] == [x0 as f32 + 127.5, y0 as f32 + 127.5],
+        "corners {:?}",
+        sprite.corners
+    );
+    let c = at(x0 + 64, y0 + 64);
+    ensure!(c == PICTURE, "the element's centre: {c:?}");
+    let inside = |x: usize, y: usize| (x0..x0 + 128).contains(&x) && (y0..y0 + 128).contains(&y);
+    let (mut shown, mut outside) = (0, 0);
+    for y in y0 - 32..y0 + 160 {
+        for x in x0 - 32..x0 + 160 {
+            if at(x, y) == PICTURE {
+                if inside(x, y) {
+                    shown += 1;
+                } else {
+                    outside += 1;
+                }
+            }
+        }
+    }
+    ensure!(
+        shown >= 64 * 64 && outside == 0,
+        "{shown} pixels of the picture shown, {outside} outside"
+    );
+    // The row without a picture shows the noise again.
+    let s = walk.click(row(1.0));
+    let load = s.load_screen.ok_or("the load screen")?;
+    ensure!(
+        load.file_caption == "plain" && load.picture.is_none(),
+        "{} {:?}",
+        load.file_caption,
+        load.picture
+    );
+    let (scene, pixels) = walk.pixels("load noise").await?;
+    let sprite = scene.first("picture").ok_or("the picture")?;
+    ensure!(
+        matches!(sprite.texture, TextureId::Image { .. }),
+        "{:?}",
+        sprite.texture
+    );
+    let c = &pixels[((y0 + 64) * 1024 + x0 + 64) * 4..][..3];
+    ensure!(c != PICTURE, "noise at the centre: {c:?}");
+    Ok(format!("{shown} pixels of the picture shown"))
 }
 
 /// The screens through the menu during a game: Save (item 3), its
 /// keyboard, then Load (item 2), then the quit box; `stage` drawn.
 async fn draws(cx: &Context<'_>, stage: Stage) -> Outcome {
     let data = GameData::read(cx.tree, None, XGA).map_err(|e| format!("game data: {e}"))?;
-    let input = Input::new();
-    let opening = Opening {
-        in_game: true,
-        last_save: false,
-    };
-    let menu = TitleMenu::open(&data, 0, &input, &mut Silent, opening);
-    let mut walk = Walk {
-        cx,
-        data: &data,
-        console: data.console(),
-        screens: MenuScreens::default(),
-        input,
-        menu,
-        now: 0,
-    };
+    let mut walk = walk(cx, &data);
     walk.frame(&[Key::Down, Key::Down, Key::Down]);
     let s = walk.frame(&[Key::Enter]);
     let save = s.save_screen.ok_or("the save screen")?;

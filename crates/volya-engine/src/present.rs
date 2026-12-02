@@ -7,6 +7,7 @@
 //! splash picture.
 
 use std::collections::HashMap;
+use std::io;
 use std::sync::Arc;
 
 use crate::core::camera::Mat4;
@@ -418,18 +419,27 @@ impl Presenter {
     }
 
     fn image(&mut self, renderer: &Renderer, tree: &dyn Vfs, path: &str) -> Option<Texture> {
+        self.image_of(renderer, path, || file_cache::read(tree, path))
+    }
+
+    /// The texture of the image keyed `path`, read with `read` unless held.
+    fn image_of<B: AsRef<[u8]>>(
+        &mut self,
+        renderer: &Renderer,
+        path: &str,
+        read: impl FnOnce() -> io::Result<B>,
+    ) -> Option<Texture> {
         if let Some(t) = self.images.get(path) {
             return t.clone();
         }
-        let loaded = file_cache::read(tree, path)
-            .map_err(|e| e.to_string())
-            .and_then(|bytes| {
-                let dds = Dds::parse(&bytes).map_err(|e| e.to_string())?;
-                let dds = self.quality.apply(path, &dds);
-                renderer
-                    .owning(Owner::Images, || renderer.create_texture(path, &dds))
-                    .map_err(|e| e.to_string())
-            });
+        let loaded = read().map_err(|e| e.to_string()).and_then(|bytes| {
+            let bytes = bytes.as_ref();
+            let dds = Dds::parse(bytes).map_err(|e| e.to_string())?;
+            let dds = self.quality.apply(path, &dds);
+            renderer
+                .owning(Owner::Images, || renderer.create_texture(path, &dds))
+                .map_err(|e| e.to_string())
+        });
         let texture = loaded
             .map_err(|e| self.errors.push(format!("{path}: {e}")))
             .ok();
@@ -1222,6 +1232,9 @@ impl Presenter {
             }
             let texture = match &sprite.texture {
                 TextureId::Image { path } => self.image(renderer, tree, path),
+                TextureId::SavePicture { path, bytes } => {
+                    self.image_of(renderer, path, || Ok::<_, io::Error>(bytes.clone()))
+                }
                 TextureId::Video {
                     path,
                     start_ms,
@@ -1279,7 +1292,9 @@ impl Presenter {
         // step 6).
         let lens = scene.lens.as_ref().map(|l| &l.texture);
         self.images.retain(|path, _| {
-            let drawn = |t: &TextureId| matches!(t, TextureId::Image { path: p } if p == path);
+            let drawn = |t: &TextureId| {
+                matches!(t, TextureId::Image { path: p } | TextureId::SavePicture { path: p, .. } if p == path)
+            };
             scene.sprites.iter().any(|s| drawn(&s.texture)) || lens.is_some_and(drawn)
         });
         self.videos.retain(|path, _| {

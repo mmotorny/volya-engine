@@ -164,6 +164,30 @@ impl SavedGames {
         })
     }
 
+    /// The picture of save `row`, `<N>.dds` directly in the folder
+    /// (save-picture.md 6): its path as stored. Names compare
+    /// case-insensitively; among files differing only in case, the one
+    /// whose name matches the save's file exactly is taken, else the first
+    /// listed (our choice).
+    pub fn picture(&self, row: &SaveRow) -> Option<&str> {
+        let stem = row.path.get(..row.path.len().checked_sub(SAV.len())?)?;
+        let exact = format!("{stem}{DDS}");
+        let wanted = normal(&format!("{}{DDS}", row.name));
+        let mut found = self
+            .files
+            .iter()
+            .filter(|f| !f.path.contains(['\\', '/']) && normal(&f.path) == wanted);
+        let first = found.next()?;
+        Some(
+            std::iter::once(first)
+                .chain(found)
+                .find(|f| f.path == exact)
+                .unwrap_or(first)
+                .path
+                .as_str(),
+        )
+    }
+
     /// Deletes the save at `path` and its picture, the `.dds` of the same
     /// name (section 3.6); returns the paths removed. Only that save's
     /// files go: a picture differing in case is taken when no exact one
@@ -313,5 +337,26 @@ pub mod tests {
         // A picture differing in case, with no save of its exact name.
         assert_eq!(saves.delete("b.sav"), ["b.sav", "b.DDS"]);
         assert!(saves.files().is_empty());
+    }
+
+    #[test]
+    fn a_save_s_picture_is_its_dds_directly_in_the_folder() {
+        let saves = SavedGames::new(
+            vec![
+                file("Moy.sav", 1.0, &VALID),
+                file("moy.DDS", 1.0, &[]),
+                file("Moy.dds", 1.0, &[]),
+                file("other.sav", 1.0, &VALID),
+                file("sub\\other.dds", 1.0, &[]),
+                file("third.sav", 1.0, &VALID),
+                file("THIRD.dds", 1.0, &[]),
+            ],
+            None,
+        );
+        let rows = saves.rows(false);
+        let picture = |name: &str| saves.picture(rows.iter().find(|r| r.name == name).unwrap());
+        assert_eq!(picture("moy"), Some("Moy.dds"));
+        assert_eq!(picture("other"), None, "only directly in the folder");
+        assert_eq!(picture("third"), Some("THIRD.dds"));
     }
 }

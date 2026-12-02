@@ -38,6 +38,14 @@ pub enum TextureId {
         start_ms: u64,
         looping: bool,
     },
+    /// A save's picture, a `.dds` file of the saved-games folder
+    /// (save-picture.md 6), which the game tree lacks: its path (the
+    /// texture's key) and the file's bytes.
+    SavePicture {
+        path: String,
+        #[serde(skip)]
+        bytes: Arc<[u8]>,
+    },
     /// The splash picture (docs/behavior/startup.md section 3).
     Splash,
     /// A white texel (flat-coloured shapes).
