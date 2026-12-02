@@ -556,8 +556,9 @@ pub fn client_spawning(
 /// heading (our reading of M 4); the player's inventory and money between
 /// the scripts and the character state ([`sync_player`]); the offline
 /// simulation's scheduled updates ([`simulation_scheduled_updates`]);
-/// unless the game is `paused`, each
-/// object's scheduled update ([`scheduled_updates`]), then the stalkers'
+/// unless the game is `paused`, each object's client update (its place
+/// update, object-visibility.md 2.3) and scheduled update
+/// ([`scheduled_updates`]), then the stalkers'
 /// walking and turning (stalker-movement.md 6.1, 6.4); the objects that
 /// went offline or were removed released and destroyed (L 5.5), the
 /// removed ones' server objects released (script API J), those
@@ -603,6 +604,10 @@ pub fn level_frame(
     let gone = sync_player(scripts, level, tree, data)?;
     simulation_scheduled_updates(scripts)?;
     if !paused {
+        // Object-visibility.md 2.3: the object list's per-frame update,
+        // each object's client update, before the scheduled updates (our
+        // order).
+        scripts.objects().borrow_mut().client_updates();
         scheduled_updates(scripts, now as u32)?;
     }
     let mut bodies = level.stalker_bodies(&data.system);
@@ -1428,7 +1433,14 @@ pub fn engine_state(
     };
     let visual = object.model.map(|(m, names)| visual_of(m, names));
     let collision = collision_of(&object.record, visual.as_ref(), cform);
+    // SZ 5.2: an empty visual name makes no model (object-visual-and-
+    // transform.md 2, 3: the kinds without a Visual block answer without
+    // one; the player's model is the level's).
+    let model_less = object.record.kind() != Kind::Player
+        && (object.record.object.visual()).is_some_and(|v| v.model.is_empty());
     Ok(EngineState {
+        model_less,
+        local: object.record.header.flags & 0x01 != 0,
         out_restrictions,
         in_restrictions,
         enabled_at_spawning: enabled_at_spawning(&object.record, collision.is_some(), game_type),
@@ -1785,8 +1797,8 @@ fn enabled_by_kind(
 ) -> Option<bool> {
     let enabled = match class.kind() {
         Kind::Player => header.flags & 0x01 != 0 || !matches!(game_type, 0 | 1),
-        // Psy-dog phantoms are disabled again. TODO(#1732): the condition
-        // under which their own update enables them.
+        // Psy-dog phantoms are disabled again, enabled when they appear
+        // (TODO(#1770): their decision step and appearing).
         Kind::Monster if class.as_str() == "AI_DOG_F" => return Some(false),
         Kind::Stalker | Kind::Monster | Kind::Trader | Kind::CrowOrPhantom => true,
         // Script objects, projectors, inventory boxes, mounted and
@@ -1855,7 +1867,29 @@ fn restrictor_of(record: &ObjectRecord) -> Option<Restrictor> {
     })
 }
 
-/// `shapes` placed by `x` as [`restrictor_of`] places them.
+/// The cross product `a` × `b`.
+fn cross(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
+    [
+        a[1] * b[2] - a[2] * b[1],
+        a[2] * b[0] - a[0] * b[2],
+        a[0] * b[1] - a[1] * b[0],
+    ]
+}
+
+/// `v` scaled by the square root of 1 / (its squared length), the
+/// quotient in single precision (SZ 5.4): for the zero vector the quotient
+/// is +∞ and the components are not numbers.
+fn unit(v: [f32; 3]) -> [f32; 3] {
+    let scale = (1.0 / (v[0] * v[0] + v[1] * v[1] + v[2] * v[2])).sqrt();
+    v.map(|c| c * scale)
+}
+
+/// `shapes` placed by `x` as [`restrictor_of`] places them. A box's face
+/// planes are as the engine forms them (SZ 5.4): each face's direction is
+/// the unit cross product of two of its edges, taken so that the six point
+/// out of a right-handed box (positive triple product of its mapped axes)
+/// and into a mirrored one; a face of a flat box whose edges' cross
+/// product is zero has a direction that is not a number.
 fn placed(shapes: &[Shape], x: &model::Mat4) -> Restrictor {
     let point = |p: [f32; 3]| model::transform_point(x, p);
     let direction = |d: [f32; 3]| -> [f32; 3] {
@@ -1872,26 +1906,19 @@ fn placed(shapes: &[Shape], x: &model::Mat4) -> Restrictor {
             Shape::Sphere { centre, radius } => r.spheres.push((point(centre), radius)),
             Shape::Box([a, b, c, o]) => {
                 let o = point(o);
-                let [i, j, k] = [a, b, c].map(direction);
+                let axes = [a, b, c].map(direction);
                 let mut planes = [([0.0; 3], 0.0); 6];
-                for (e, u) in [i, j, k].into_iter().enumerate() {
-                    let l = dot(u, u).sqrt();
-                    let n = if l > 0.0 { u.map(|v| v / l) } else { [0.0; 3] };
-                    let m = dot(n, o);
-                    planes[2 * e] = (n, -m - l * 0.5);
-                    planes[2 * e + 1] = (n.map(|v| -v), m - l * 0.5);
-                }
-                // SZ 5.4: the planes' directions point out of a
-                // right-handed box (positive triple product of its mapped
-                // axes) and into a mirrored one. TODO(#1732): a flat box
-                // (zero triple product), taken as right-handed.
-                let cross = [
-                    i[1] * j[2] - i[2] * j[1],
-                    i[2] * j[0] - i[0] * j[2],
-                    i[0] * j[1] - i[1] * j[0],
-                ];
-                if dot(cross, k) < 0.0 {
-                    planes = planes.map(|(n, d)| (n.map(|v| -v), -d));
+                for e in 0..3 {
+                    let (u, v, w) = (axes[e], axes[(e + 1) % 3], axes[(e + 2) % 3]);
+                    // The face at +½ u spans v and w, the face at −½ u
+                    // spans them the other way round.
+                    for (f, side, cross) in
+                        [(2 * e, 0.5, cross(v, w)), (2 * e + 1, -0.5, cross(w, v))]
+                    {
+                        let n = unit(cross);
+                        let corner = std::array::from_fn(|k| o[k] + side * u[k]);
+                        planes[f] = (n, -dot(n, corner));
+                    }
                 }
                 r.boxes.push(planes);
             }
@@ -2067,6 +2094,32 @@ mod tests {
         assert!(in_contact(&mirrored, [0.5, -0.5, 0.5], 1.5));
         assert!(!in_contact(&mirrored, [0.6, 0.0, 0.0], 1.5));
         assert!(!in_contact(&mirrored, [1.4, 0.0, 0.0], 0.5));
+    }
+
+    #[test]
+    fn a_flat_box_passes_its_faces_without_a_direction() {
+        use crate::script::game_object::script_zones::in_contact;
+        let flat = |i: [f32; 3], j: [f32; 3], k: [f32; 3]| {
+            let shapes = [Shape::Box([i, j, k, [0.0; 3]])];
+            placed(&shapes, &model::transform([0.0; 3], [0.0; 3]))
+        };
+        // SZ 5.4: all three axes zero: every face passed, every object in
+        // contact.
+        let point = flat([0.0; 3], [0.0; 3], [0.0; 3]);
+        assert!(in_contact(&point, [0.0; 3], 0.1));
+        assert!(in_contact(&point, [500.0, -20.0, 3.0], 0.1));
+        // The third axis zero: the faces along the first two span it and
+        // have no direction; the two along the third (spanning the first
+        // two) coincide at z = 0 and are tested.
+        let square = flat([2.0, 0.0, 0.0], [0.0, 2.0, 0.0], [0.0; 3]);
+        assert!(
+            square.boxes[0][..4]
+                .iter()
+                .all(|(n, d)| n[0].is_nan() && d.is_nan())
+        );
+        assert!(in_contact(&square, [50.0, 50.0, 0.4], 0.5));
+        assert!(!in_contact(&square, [0.0, 0.0, 0.6], 0.5));
+        assert!(!in_contact(&square, [0.0, 0.0, -0.6], 0.5));
     }
 
     #[test]

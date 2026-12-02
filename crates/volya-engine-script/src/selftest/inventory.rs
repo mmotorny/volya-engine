@@ -46,6 +46,7 @@ pub const SECTIONS: &[(&str, Check)] = &[
     ("7 ammunition", ammunition),
     ("8 other item members", other_items),
     ("8.4 best_weapon", best_weapon),
+    ("SZ 5.2.1 a dropped item's enabling", dropped_enabling),
     ("9 worked example", worked_example),
 ];
 
@@ -851,6 +852,61 @@ pub fn ammunition() -> Result<(), String> {
         "above",
         "eq(obj(107):get_ammo_total(), 30, 'at most the box size')",
     )
+}
+
+/// script-api-script-and-smart-zones.md 5.2.1: a dropped item is enabled
+/// again unless it is not useful as it is dropped: an eaten-up eatable
+/// item stays disabled and invisible, an empty local ammunition box asks
+/// for its own destruction.
+pub fn dropped_enabling() -> Result<(), String> {
+    let mut t = state()?;
+    let shown = |t: &State, id: u16| {
+        let o = t.objects.borrow();
+        let o = o.get(id).expect("listed");
+        (
+            o.enabled,
+            o.visible,
+            t.inventories().borrow().marks(id).kept_disabled,
+        )
+    };
+    // A useful medkit: enabled again.
+    t.take(STALKER, 100)?;
+    ensure(shown(&t, 100) == (false, true, false), || {
+        "attached: disabled".into()
+    })?;
+    t.lua("medkit", "stalker:drop_item(obj(100))")?;
+    t.serve()?;
+    ensure(shown(&t, 100) == (true, true, false), || {
+        format!("a useful item dropped: {:?}", shown(&t, 100))
+    })?;
+    // Bread of two portions eaten up: dropped not useful.
+    t.take(PLAYER, 101)?;
+    t.lua("bread", "actor:eat(obj(101)) actor:eat(obj(101))")?;
+    t.serve()?;
+    ensure(shown(&t, 101) == (false, false, true), || {
+        format!("an eaten-up item dropped: {:?}", shown(&t, 101))
+    })?;
+    // An empty ammunition box, local or not.
+    t.s.spawn_ammunition(109, 0).map_err(message)?;
+    t.take(STALKER, 109)?;
+    t.lua("box", "stalker:drop_item(obj(109))")?;
+    t.serve()?;
+    let others = t.serve()?;
+    ensure(
+        shown(&t, 109) == (false, true, true) && others.is_empty(),
+        || format!("an empty box dropped: {:?} {others:?}", shown(&t, 109)),
+    )?;
+    if let Some(o) = t.objects.borrow_mut().get_mut(109) {
+        o.local = true;
+    }
+    t.take(STALKER, 109)?;
+    t.lua("local box", "stalker:drop_item(obj(109))")?;
+    t.serve()?;
+    let others = t.serve()?;
+    ensure(others == [Event::Destroy { object: 109 }], || {
+        format!("a local empty box asks for its destruction: {others:?}")
+    })?;
+    ensure(!shown(&t, 109).0, || "the box stays disabled".into())
 }
 
 /// 8.4: with no enemy, the carried weapons by type, kept while usable.

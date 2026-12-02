@@ -17,12 +17,18 @@ use crate::object_factory::{class_id, id_text};
 use volya_engine_formats::model::transform_point;
 use volya_engine_formats::object::Kind;
 
-/// The tolerance of an object's update each frame for its index sphere,
-/// m (character-bodies.md 3.2).
+/// The place update's threshold in a client update, m
+/// (object-visibility.md 2.3; character-bodies.md 3.2).
 pub const FRAME_TOLERANCE: f32 = 0.25;
-/// The tolerance of an object's scheduled update for its index sphere, m
-/// (character-bodies.md 3.2).
+/// The place update's threshold in a scheduled update, m.
 pub const SCHEDULED_TOLERANCE: f32 = 0.05;
+/// The positions a place update keeps.
+const RECORDED_POSITIONS: usize = 4;
+
+/// Object `o`'s position: its transform's origin.
+fn position(o: &GameObject) -> [f32; 3] {
+    transform_point(&o.placement, [0.0; 3])
+}
 
 /// The distance of two points.
 fn distance(a: [f32; 3], b: [f32; 3]) -> f32 {
@@ -33,13 +39,17 @@ fn distance(a: [f32; 3], b: [f32; 3]) -> f32 {
 /// The contact test's shape test (5.4): whether any shape of `shape` (in
 /// level space) meets the sphere (`centre`, `radius`). Each box's face
 /// planes are as the engine forms them: their directions point out of a
-/// right-handed box and into a mirrored one.
+/// right-handed box and into a mirrored one, and a face of a flat box
+/// without a direction has a signed distance that is not a number. A face
+/// ends the box's test only when the distance is greater than the radius,
+/// an ordered comparison, so such a face is passed.
 pub fn in_contact(shape: &Restrictor, centre: [f32; 3], radius: f32) -> bool {
     (shape.spheres.iter()).any(|&(c, r)| distance(c, centre) < r + radius)
         || shape.boxes.iter().any(|planes| {
-            planes
-                .iter()
-                .all(|(n, d)| n[0] * centre[0] + n[1] * centre[1] + n[2] * centre[2] + d <= radius)
+            planes.iter().all(|(n, d)| {
+                let distance = n[0] * centre[0] + n[1] * centre[1] + n[2] * centre[2] + d;
+                distance.partial_cmp(&radius) != Some(std::cmp::Ordering::Greater)
+            })
         })
 }
 
@@ -117,7 +127,8 @@ enum Answer {
     Ladder,
 }
 
-/// The class ids of the mincer kinds (character-bodies.md 3.2).
+/// The class ids of the mincer kinds, the further anomaly kind's client
+/// class (character-bodies.md 3.2; 5.4).
 const MINCERS: [&[u8]; 4] = [b"Z_MINCER", b"Z_GALANT", b"ZS_MINCE", b"ZS_GALAN"];
 
 /// Object `o`'s kind of answer, by its class id's kind (sav.md 7.4). The
@@ -149,13 +160,22 @@ fn answer(o: &GameObject) -> Answer {
 }
 
 impl GameObjects {
+    /// Whether object `o` is of a kind whose answers read its model with
+    /// no test that it has one (5.2): every kind but the restrictor kinds,
+    /// the further anomaly kind (the mincer kinds), ladders and hanging
+    /// lamps (the human characters included).
+    pub fn reads_model(o: &GameObject) -> bool {
+        matches!(answer(o), Answer::Model | Answer::Human)
+    }
+
     /// Object `o`'s own centre and radius (5.4), which are also its index
     /// sphere (5.2; object-visibility.md 2.2). `None` for an object of a
-    /// kind answering by its model that has none, which isn't in the
-    /// index: TODO(#1732), the spec believes reading the missing model
-    /// ends the game, and for the human characters that is disputed. A
-    /// ladder whose first shape isn't a box has none (character-bodies.md
-    /// 3.2 believes it always is).
+    /// kind answering by its model whose model the engine didn't load
+    /// (our engine's gap: one with no model at all ends the game as it
+    /// spawns, [`GameObject::model_less`]); such an object isn't in the
+    /// index.
+    /// A ladder whose first shape isn't a box has none
+    /// (character-bodies.md 3.2 believes it always is).
     pub fn answered_sphere(&self, o: &GameObject) -> Option<Sphere> {
         let model =
             || (o.visual.as_ref()).map(|v| (transform_point(&o.placement, v.centre), v.radius));
@@ -215,54 +235,66 @@ impl GameObjects {
         }
     }
 
-    /// Object `id`'s index sphere as one of its common updates refreshes it
-    /// (character-bodies.md 3.2), `tolerance` the update's
-    /// ([`FRAME_TOLERANCE`], [`SCHEDULED_TOLERANCE`]): with no position
-    /// recorded since its spawn, or its position moved from the recorded
-    /// one by at least the tolerance on some axis, the position is recorded
-    /// and the sphere refreshed; otherwise an object in the index has its
-    /// sphere refreshed when its radius, or its centre on some axis,
-    /// differs from the recorded one by at least the tolerance.
-    pub(super) fn common_update(&mut self, id: u16, tolerance: f32) {
-        let Some(o) = self.get(id) else {
+    /// Object `id`'s place update (object-visibility.md 2.3; 5.2), in its
+    /// client update (threshold [`FRAME_TOLERANCE`]) or its
+    /// scheduled update ([`SCHEDULED_TOLERANCE`]) at the server
+    /// time: with no position recorded, or its position at least the
+    /// threshold from the last recorded on some axis, the position is
+    /// recorded (up to 4 kept, each with the time) and the place updated;
+    /// otherwise the last record takes the time, and an object in the
+    /// index has its place updated when its radius answer, or its centre
+    /// answer on some axis, is at least the threshold from its entry's.
+    pub fn place_update(&mut self, id: u16, threshold: f32) {
+        let time = self.server_time;
+        let Some(o) = self.get_mut(id) else {
             return;
         };
-        let position = transform_point(&o.placement, [0.0; 3]);
-        let apart = |a: [f32; 3], b: [f32; 3]| (0..3).any(|k| (a[k] - b[k]).abs() >= tolerance);
-        let moved = o.index_position.is_none_or(|p| apart(p, position));
-        if moved {
-            if let Some(o) = self.get_mut(id) {
-                o.index_position = Some(position);
+        let p = position(o);
+        let records = &mut o.recorded_positions;
+        let far = |last: &[f32; 3]| (0..3).any(|k| (p[k] - last[k]).abs() >= threshold);
+        if records.last().is_none_or(|(last, _)| far(last)) {
+            if records.len() == RECORDED_POSITIONS {
+                records.remove(0);
             }
+            records.push((p, time));
             self.update_index_entry(id);
             return;
         }
-        let Some((c, r)) = self.index.sphere(id) else {
-            return;
-        };
-        let stale = self
-            .answered_sphere(o)
-            .is_none_or(|(c2, r2)| (r2 - r).abs() >= tolerance || apart(c, c2));
-        if stale {
+        if let Some(last) = records.last_mut() {
+            last.1 = time;
+        }
+        let entry = self.index.sphere(id);
+        let answered = self.get(id).and_then(|o| self.answered_sphere(o));
+        if let (Some((ec, er)), Some((c, r))) = (entry, answered)
+            && ((r - er).abs() >= threshold || (0..3).any(|k| (c[k] - ec[k]).abs() >= threshold))
+        {
             self.update_index_entry(id);
         }
     }
 
-    /// Drops the entries of objects no longer listed, then gives every
-    /// object, in id order, the index refresh of its update each frame
-    /// ([`GameObjects::common_update`]): before each query (our choice of
-    /// when, which objects get that update and in what order being
-    /// unestablished).
-    pub(super) fn refresh_index(&mut self) {
-        let gone: Vec<u16> = (self.index.ids())
-            .filter(|&id| self.get(id).is_none())
-            .collect();
-        for id in gone {
-            self.index.remove(id);
+    /// Object `id`'s sphere in the spatial index, when it is placed.
+    pub fn index_sphere(&self, id: u16) -> Option<Sphere> {
+        self.index.sphere(id)
+    }
+
+    /// The object list's per-frame update (object-visibility.md 2.3):
+    /// every object's client update, an object's parent first, of which
+    /// the engine's part here is its place update.
+    pub fn client_updates(&mut self) {
+        let mut order: Vec<u16> = Vec::new();
+        let mut done = std::collections::BTreeSet::new();
+        for id in self.iter().map(|o| o.id).collect::<Vec<_>>() {
+            // Its parents not yet updated, nearest first.
+            let mut chain = Vec::new();
+            let mut next = Some(id);
+            while let Some(k) = next.filter(|k| self.get(*k).is_some() && done.insert(*k)) {
+                chain.push(k);
+                next = self.get(k).and_then(|o| o.parent);
+            }
+            order.extend(chain.into_iter().rev());
         }
-        let ids: Vec<u16> = self.iter().map(|o| o.id).collect();
-        for id in ids {
-            self.common_update(id, FRAME_TOLERANCE);
+        for id in order {
+            self.place_update(id, FRAME_TOLERANCE);
         }
     }
 
@@ -280,7 +312,6 @@ impl GameObjects {
         else {
             return Vec::new();
         };
-        self.refresh_index();
         let kind_value_4 = |id: u16| self.get(id).is_some_and(|o| o.kind_value_4);
         (self.index.query(c, r, kind_value_4).into_iter())
             .filter(|&(_, (p, s))| distance(c, p) < r + s)
@@ -525,33 +556,33 @@ mod tests {
     }
 
     #[test]
-    fn the_common_updates_refresh_the_sphere_by_their_tolerance() {
+    fn the_place_updates_refresh_the_sphere_by_their_tolerance() {
         let mut objects = GameObjects::new();
         objects.insert(with_model(object(1, b"O_PHYSIC", [0.0; 3]), 0.5));
         // Registered at its spawn: no position recorded for this yet.
         objects.update_index_entry(1);
         move_to(&mut objects, 1, [0.1, 0.0, 0.0]);
-        objects.common_update(1, FRAME_TOLERANCE);
+        objects.place_update(1, FRAME_TOLERANCE);
         assert_eq!(objects.index.sphere(1), Some(([0.1, 1.0, 0.0], 0.5)));
         // Moved less than 0.25 m from the recorded position: kept.
         move_to(&mut objects, 1, [0.3, 0.0, 0.0]);
-        objects.common_update(1, FRAME_TOLERANCE);
+        objects.place_update(1, FRAME_TOLERANCE);
         assert_eq!(objects.index.sphere(1), Some(([0.1, 1.0, 0.0], 0.5)));
         // The scheduled update's 0.05 m.
-        objects.common_update(1, SCHEDULED_TOLERANCE);
+        objects.place_update(1, SCHEDULED_TOLERANCE);
         assert_eq!(objects.index.sphere(1), Some(([0.3, 1.0, 0.0], 0.5)));
         // Not moved: the sphere itself compared with the recorded one.
         fn visual(o: &mut GameObjects) -> &mut Visual {
             o.get_mut(1).unwrap().visual.as_mut().unwrap()
         }
         visual(&mut objects).radius = 0.7;
-        objects.common_update(1, FRAME_TOLERANCE);
+        objects.place_update(1, FRAME_TOLERANCE);
         assert_eq!(objects.index.sphere(1), Some(([0.3, 1.0, 0.0], 0.5)));
         visual(&mut objects).radius = 0.75;
-        objects.common_update(1, FRAME_TOLERANCE);
+        objects.place_update(1, FRAME_TOLERANCE);
         assert_eq!(objects.index.sphere(1), Some(([0.3, 1.0, 0.0], 0.75)));
         visual(&mut objects).centre = [0.0, 1.25, 0.0];
-        objects.common_update(1, FRAME_TOLERANCE);
+        objects.place_update(1, FRAME_TOLERANCE);
         assert_eq!(objects.index.sphere(1), Some(([0.3, 1.25, 0.0], 0.75)));
     }
 
@@ -589,6 +620,7 @@ mod tests {
         // Without a sphere: not in the index.
         objects.insert(object(5, b"O_PHYSIC", [0.0; 3]));
         let mut bodies = Recorded::default();
+        objects.client_updates();
         objects.stalker_movement_frame(0.02, &mut bodies).unwrap();
         let expected = |x: f32| {
             vec![
@@ -607,9 +639,11 @@ mod tests {
         assert_eq!(bodies.0, expected(0.0));
         // Its update each frame keeps the recorded sphere within 0.25 m.
         move_to(&mut objects, 1, [0.2, 0.0, 0.0]);
+        objects.client_updates();
         objects.stalker_movement_frame(0.02, &mut bodies).unwrap();
         assert_eq!(bodies.0, expected(0.0));
         move_to(&mut objects, 1, [0.25, 0.0, 0.0]);
+        objects.client_updates();
         objects.stalker_movement_frame(0.02, &mut bodies).unwrap();
         assert_eq!(bodies.0, expected(0.25));
     }

@@ -9,7 +9,9 @@ use std::rc::Rc;
 
 use super::callbacks::{self, ObjectEvent};
 use super::members::Handle;
-use super::{CLIENT_BASE, Context, Event, ObjectClass, SCRIPT_ZONE_CLASSES, client_classes};
+use super::{
+    AbsentModel, CLIENT_BASE, Context, Event, ObjectClass, SCRIPT_ZONE_CLASSES, client_classes,
+};
 use crate::Value;
 use crate::classes::{EngineClass, EnginePart, Objects, Operand};
 use crate::values::{Vector, lua_number, to_bits32, to_f32};
@@ -216,6 +218,8 @@ fn engine_spawn(
             &spawn.factory,
             Some(c.part),
         );
+        let spawned = spawned
+            .map_err(|_| spawn.fatal("spawning", line!(), "<no expression>", AbsentModel::TEXT))?;
         if spawned.is_some() {
             c.object = spawned;
         }

@@ -18,6 +18,7 @@
 use volya_engine_formats::cp1251;
 
 use super::members::Handle;
+use super::script_zones::SCHEDULED_TOLERANCE;
 use super::{Context, ObjectClass, SCRIPT_ZONE};
 use crate::classes::{
     Conversion, EngineClass, EnginePart, NOT_LOGGED, ObjectMaker, OverrideFailure,
@@ -297,14 +298,14 @@ impl Scripts {
             .is_none_or(|v| truth(&v)))
     }
 
-    /// Object `id`'s scheduled update (5.2): the engine's own, its index
-    /// sphere's refresh (character-bodies.md 3.2), then its binder's
-    /// `update(delta)` ([`update_delta`]); a script zone's then its contact
-    /// update (script-api-script-and-smart-zones.md 4.2). Whether an object
-    /// is scheduled is its class's ([`ObjectClass::scheduled`]).
+    /// Object `id`'s scheduled update (5.2): the engine's own place update
+    /// (object-visibility.md 2.3; where in the update it runs is
+    /// unestablished, here first), then its binder's `update(delta)`
+    /// ([`update_delta`]); a script zone's then its contact update
+    /// (script-api-script-and-smart-zones.md 4.2). Whether an object is
+    /// scheduled is its class's ([`ObjectClass::scheduled`]).
     pub fn scheduled_update(&mut self, id: u16, delta: u32) -> Result<(), OverrideFailure> {
-        (self.game_objects()?.borrow_mut())
-            .common_update(id, super::script_zones::SCHEDULED_TOLERANCE);
+        (self.game_objects()?.borrow_mut()).place_update(id, SCHEDULED_TOLERANCE);
         self.call_binder(
             id,
             "update",

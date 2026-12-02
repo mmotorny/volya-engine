@@ -24,6 +24,8 @@ pub const SECTIONS: &[(&str, Check)] = &[
     ("2 spawning", spawning),
     ("3, 4 scheduling and update", scheduling),
     ("5.2 candidates", candidates),
+    ("5.2 an absent model", absent_model),
+    ("5.2 place updates", place_updates),
     ("5.3, 5.4 the contact update and test", contacts),
     ("5.5, 6 release notices and destroying", release),
 ];
@@ -317,6 +319,16 @@ pub fn candidates() -> Result<(), String> {
             ),
             Some(([1.0, 0.0, 5.0], 2.0)),
         ),
+        // The further anomaly kind: its position, with its shape's radius.
+        (
+            object(
+                b"ZS_MINCE",
+                [0.0, 0.0, 5.0],
+                model([0.0; 3], 9.0),
+                Some(([1.0, 0.0, 0.0], 2.0)),
+            ),
+            Some(([0.0, 0.0, 5.0], 2.0)),
+        ),
         // A hanging lamp without a model: its position, radius 10⁻⁵.
         (
             object(b"O_HLAMP", [0.0, 3.0, 0.0], None, None),
@@ -399,6 +411,112 @@ obj(1):set_callback(callback.zone_enter, function(z, o) binders.note("enter", z:
     )
 }
 
+/// Section 5.2: an object of a kind that reads its model, without one, is
+/// an access violation as it is placed at its spawning; a kind that
+/// answers without a model spawns.
+pub fn absent_model() -> Result<(), String> {
+    let model_less = EngineState {
+        visual: None,
+        model_less: true,
+        ..physic_object()
+    };
+    let mut t = state()?;
+    let spawned = add(&mut t, 2, [0.0; 3], model_less.clone());
+    ensure(
+        matches!(&spawned, Err(e) if e.contains("access violation")),
+        || format!("a physic object without a model: {spawned:?}"),
+    )?;
+    ensure(t.objects.borrow().get(2).is_none(), || "not spawned".into())?;
+    // A model the engine didn't load: not in the index.
+    let mut t = state()?;
+    let unloaded = EngineState {
+        visual: None,
+        ..physic_object()
+    };
+    add(&mut t, 2, [0.0; 3], unloaded)?;
+    ensure(t.objects.borrow().index_sphere(2).is_none(), || {
+        "an unloaded model: no index entry".into()
+    })?;
+    // A hanging lamp: its position, radius 10⁻⁵.
+    let mut t = state()?;
+    t.objects.borrow_mut().prepare(3, model_less);
+    let spawned = t.s.spawn_engine_object(
+        ObjectClass::Unnamed(class_id(b"O_HLAMP")),
+        SpawnData {
+            placement: transform([0.0, 3.0, 0.0], [0.0; 3]),
+            class_id: class_id(b"O_HLAMP"),
+            ..data(3, "unbound")
+        },
+    );
+    spawned.map_err(|e| e.to_string())?;
+    let sphere = t.objects.borrow().index_sphere(3);
+    ensure(sphere == Some(([0.0, 3.0, 0.0], 1e-5)), || {
+        format!("a hanging lamp without a model: {sphere:?}")
+    })
+}
+
+/// Section 5.2 (object-visibility.md 2.3): places are updated only by the
+/// objects' place updates, with their thresholds.
+pub fn place_updates() -> Result<(), String> {
+    let mut t = state()?;
+    add_object(&mut t, 2, [0.0; 3])?;
+    let sphere = |t: &State| t.objects.borrow().index_sphere(2);
+    let records = |t: &State| {
+        (t.objects.borrow().get(2))
+            .map(|o| o.recorded_positions.clone())
+            .unwrap_or_default()
+    };
+    // Placed at spawning; moving it changes nothing until an update.
+    move_object(&t, 2, [5.0, 0.0, 0.0]);
+    ensure(sphere(&t) == Some(([0.0; 3], 0.5)), || {
+        format!("only an update moves it: {:?}", sphere(&t))
+    })?;
+    // Step 1: the first update records the position and updates the place.
+    t.objects.borrow_mut().server_time = 100;
+    t.objects.borrow_mut().client_updates();
+    ensure(
+        sphere(&t) == Some(([5.0, 0.0, 0.0], 0.5)) && records(&t) == [([5.0, 0.0, 0.0], 100)],
+        || format!("step 1: {:?} {:?}", sphere(&t), records(&t)),
+    )?;
+    // Step 3: under the client threshold (0.25), the time only.
+    move_object(&t, 2, [5.2, 0.0, 0.0]);
+    t.objects.borrow_mut().server_time = 120;
+    t.objects.borrow_mut().client_updates();
+    ensure(
+        sphere(&t) == Some(([5.0, 0.0, 0.0], 0.5)) && records(&t) == [([5.0, 0.0, 0.0], 120)],
+        || format!("step 3: {:?} {:?}", sphere(&t), records(&t)),
+    )?;
+    // Step 2: over the scheduled update's (0.05).
+    t.objects
+        .borrow_mut()
+        .place_update(2, crate::game_object::script_zones::SCHEDULED_TOLERANCE);
+    ensure(
+        sphere(&t) == Some(([5.2, 0.0, 0.0], 0.5)) && records(&t).len() == 2,
+        || format!("step 2: {:?} {:?}", sphere(&t), records(&t)),
+    )?;
+    // Step 3: a radius answer at least the threshold from the entry's.
+    if let Some(v) = t
+        .objects
+        .borrow_mut()
+        .get_mut(2)
+        .and_then(|o| o.visual.as_mut())
+    {
+        v.radius = 0.75;
+    }
+    t.objects.borrow_mut().client_updates();
+    ensure(
+        sphere(&t) == Some(([5.2, 0.0, 0.0], 0.75)) && records(&t).len() == 2,
+        || format!("step 3, the radius: {:?} {:?}", sphere(&t), records(&t)),
+    )?;
+    // At most 4 positions, the oldest dropped.
+    for x in [6.0, 7.0, 8.0, 9.0] {
+        move_object(&t, 2, [x, 0.0, 0.0]);
+        t.objects.borrow_mut().client_updates();
+    }
+    let xs: Vec<f32> = records(&t).iter().map(|(p, _)| p[0]).collect();
+    ensure(xs == [6.0, 7.0, 8.0, 9.0], || format!("records {xs:?}"))
+}
+
 fn move_object(t: &State, id: u16, at: [f32; 3]) {
     if let Some(o) = t.objects.borrow_mut().get_mut(id) {
         o.placement = transform(at, [0.0; 3]);
@@ -454,7 +572,12 @@ obj(1):set_callback(callback.zone_enter, note("enter"))
 obj(1):set_callback(callback.zone_exit, note("exit"))
 "#,
     )?;
-    let update = |t: &mut State| t.s.scheduled_update(1, 10).map_err(|e| e.to_string());
+    // A frame: the objects' client updates, then the zone's scheduled
+    // update.
+    let update = |t: &mut State| {
+        t.objects.borrow_mut().client_updates();
+        t.s.scheduled_update(1, 10).map_err(|e| e.to_string())
+    };
     update(&mut t)?;
     move_object(&t, 3, [2.6, 0.0, 0.0]);
     move_object(&t, 4, [0.0, 0.0, 0.0]);

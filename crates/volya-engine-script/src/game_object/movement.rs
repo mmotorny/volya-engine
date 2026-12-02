@@ -1045,10 +1045,10 @@ impl GameObjects {
     }
 
     /// One frame of `dt` seconds of the living stalkers' movement (CH-10
-    /// 6.1, 6.4), in increasing id: every object's index sphere given the
-    /// refresh of its update each frame (character-bodies.md 3.2; our
-    /// choice: every object, before the walks), the stalkers' bodies kept
-    /// with the objects their query can gather by those spheres
+    /// 6.1, 6.4), in increasing id: the stalkers' bodies kept with the
+    /// objects their query can gather by the spheres the spatial index
+    /// recorded (character-bodies.md 3.2; only the objects' place updates
+    /// set them, object-visibility.md 2.3, [`GameObjects::client_updates`])
     /// ([`StalkerBodies::keep`]), then each
     /// walks along its detail path and turns, its body moving it and its
     /// drive setting the path's current point ([`StalkerBodies::walk`]),
@@ -1080,7 +1080,6 @@ impl GameObjects {
                 }
             })
             .collect();
-        self.refresh_index();
         let spheres: Vec<Sphere> = (self.objects.values())
             .filter(|o| collidable(o))
             .filter_map(|o| {

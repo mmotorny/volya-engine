@@ -600,9 +600,15 @@ pub struct GameObject {
     /// A ladder's radius (CB 3.2): the largest of its record's first shape's
     /// first axis's x, second axis's y and third axis's z.
     pub ladder_radius: Option<f32>,
-    /// The position its common updates last recorded for its index sphere
-    /// (CB 3.2), none since its spawn.
-    pub index_position: Option<[f32; 3]>,
+    /// The positions its place updates recorded, each with the server
+    /// time, the last the latest (object-visibility.md 2.3).
+    pub recorded_positions: Vec<([f32; 3], u32)>,
+    /// Whether it has no model at all: its visual name is empty (SZ 5.2),
+    /// as the engine gives it ([`EngineState::model_less`]).
+    pub model_less: bool,
+    /// Bit 0x01 of its spawn data's flags, "local" (sav.md 7.2), as the
+    /// engine gives it ([`EngineState::local`]).
+    pub local: bool,
     /// A bloodsucker's invisibility flag (6.5).
     pub invisible: Option<bool>,
     /// A scripted object's script control (script API V 2.1).
@@ -675,7 +681,9 @@ impl GameObject {
             kind_value_4: false,
             collidable: true,
             ladder_radius: None,
-            index_position: None,
+            recorded_positions: Vec::new(),
+            model_less: false,
+            local: false,
             invisible: class.is(BLOODSUCKER).then_some(false),
             scripted: is_scripted(class).then(ScriptControl::new),
             relations: Default::default(),
@@ -837,6 +845,11 @@ pub struct EngineState {
     /// (character-paths.md 2.3), which a fighter takes as its own.
     pub out_restrictions: Vec<u8>,
     pub in_restrictions: Vec<u8>,
+    /// Whether its visual name is empty, so that it has no model (SZ 5.2):
+    /// `false` where it has a model the engine didn't load.
+    pub model_less: bool,
+    /// Bit 0x01 of its spawn data's flags (sav.md 7.2).
+    pub local: bool,
 }
 
 impl GameObjects {
@@ -917,18 +930,21 @@ impl GameObjects {
     }
 
     /// Spawns the object of `class` from the pending data `token` (10.1,
-    /// `net_Spawn`): `false` when there is no such data, or (our choice)
-    /// an object of its id exists.
+    /// `net_Spawn`): `None` when there is no such data, or (our choice)
+    /// an object of its id exists; [`AbsentModel`] when placing it in the
+    /// spatial index reads a model it doesn't have.
     pub(crate) fn spawn_pending(
         &mut self,
         token: u32,
         class: ObjectClass,
         factory: &RefCell<Option<ObjectFactory>>,
         client: Option<EnginePart>,
-    ) -> Option<u16> {
-        let (data, spawned) = self.pending.get_mut(&token)?;
+    ) -> Result<Option<u16>, AbsentModel> {
+        let Some((data, spawned)) = self.pending.get_mut(&token) else {
+            return Ok(None);
+        };
         if spawned.is_some() || self.objects.contains_key(&data.id) {
-            return None;
+            return Ok(None);
         }
         let clsid = factory
             .borrow_mut()
@@ -942,6 +958,8 @@ impl GameObjects {
         if let Some(state) = self.prepared.remove(&data.id) {
             stalker_model = (state.stalker_model, state.crouch_type);
             object.visual = state.visual;
+            object.model_less = state.model_less;
+            object.local = state.local;
             object.collision = state.collision;
             object.ladder_radius = state.ladder_radius;
             enabled_at_spawning = state.enabled_at_spawning;
@@ -978,13 +996,28 @@ impl GameObjects {
         if object.anomaly.is_some() {
             object.collidable = true;
         }
+        // SZ 5.2: placed in the spatial index as it spawns, which reads its
+        // centre: through the absent model of a kind that reads one.
+        if object.model_less && GameObjects::reads_model(&object) {
+            return Err(AbsentModel);
+        }
         let id = object.id;
         *spawned = Some(id);
         self.objects.insert(id, object);
-        // SZ 5.2: placed in the spatial index as it spawns.
         self.update_index_entry(id);
-        Some(id)
+        Ok(Some(id))
     }
+}
+
+/// A spawning that read the model of an object without one (SZ 5.2): an
+/// access violation, which no handler takes, so the game does not go on
+/// (believed: it ends), a fatal error here (our wording).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct AbsentModel;
+
+impl AbsentModel {
+    /// The fatal error's argument.
+    pub const TEXT: &'static str = "access violation";
 }
 
 /// What the members share: the engine objects, the services (whose console
@@ -1279,6 +1312,25 @@ impl Scripts {
             let id = o.spawn_pending(token, class, &self.factory, None);
             o.pending.remove(&token);
             id
+        };
+        let id = match id {
+            Ok(id) => id,
+            Err(AbsentModel) => {
+                let services = Rc::clone(&self.registered()?.services);
+                let message = report_fatal(
+                    &services,
+                    &self.fatal_flag(),
+                    Fatal {
+                        function: "spawning",
+                        file: file!(),
+                        line: line!(),
+                        expression: "fatal error",
+                        description: "<no expression>",
+                        arguments: &[AbsentModel::TEXT],
+                    },
+                );
+                return Err(fatal_error(message).into());
+            }
         };
         let Some(id) = id else {
             return Err(Error {

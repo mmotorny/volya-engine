@@ -117,6 +117,10 @@ pub struct Marks {
     pub dropped: bool,
     /// The attachable item's enabled flag (8.1).
     pub enabled: bool,
+    /// The item's own flag that keeps it disabled when it is made
+    /// independent (script-api-script-and-smart-zones.md 5.2.1): clear at
+    /// spawning, set as it is made independent while not useful.
+    pub kept_disabled: bool,
 }
 
 /// The inventories scripts see, and what their members ask of the server
@@ -544,8 +548,47 @@ fn take(
     Ok(())
 }
 
-/// Item `item` leaves its holder's inventory and lies in the world.
-fn release(objects: &mut GameObjects, state: &mut Inventories, item: u16) {
+/// The class ids of the eatable items (script-api-script-and-smart-zones.md
+/// 5.2.1).
+const EATABLE_ITEMS: [&str; 5] = ["II_FOOD", "II_BOTTL", "II_MEDKI", "II_BANDG", "II_ANTIR"];
+/// The class ids of the ammunition boxes (5.2.1).
+const AMMUNITION_BOXES: [&str; 4] = ["AMMO", "A_VOG25", "A_OG7B", "A_M209"];
+
+/// Whether item `i`'s section's class is one of `ids`.
+fn of_class(i: &InventoryItem, ids: &[&str]) -> bool {
+    ids.contains(&i.config.class_id.as_str())
+}
+
+/// Whether loose item `i` is useful as it is made independent
+/// (script-api-script-and-smart-zones.md 5.2.1): an eatable item while its
+/// section's `can_take` is true (true when absent) and its portions left
+/// are not 0, an ammunition box while it holds rounds; any other item.
+fn useful(system: &Config, state: &Inventories, i: &InventoryItem) -> bool {
+    if of_class(i, &EATABLE_ITEMS) {
+        let can_take =
+            (system.get(&i.config.section, "can_take").flatten()).is_none_or(value::bool);
+        // Set from the section's `eat_portions_num` at spawning.
+        let portions = i.portions.or(i.config.eatable.map(|e| e.eat_portions_num));
+        can_take && portions != Some(0)
+    } else if of_class(i, &AMMUNITION_BOXES) {
+        state
+            .rounds
+            .get(&i.id)
+            .copied()
+            .unwrap_or(i.config.box_size)
+            != 0
+    } else {
+        true
+    }
+}
+
+/// Item `item` leaves its holder's inventory and lies in the world: made
+/// independent, it is enabled again unless its own flag is set
+/// (script-api-script-and-smart-zones.md 5.2.1), which it gets now when it
+/// is not useful ([`useful`]): a not useful eatable item is also made
+/// invisible and disabled; a not useful ammunition box, when it is local
+/// and not being destroyed, asks for its own destruction.
+fn release(objects: &mut GameObjects, state: &mut Inventories, system: &Config, item: u16) {
     if let Some(holder) = state.holder(item)
         && let Some(i) = state
             .owners
@@ -556,11 +599,23 @@ fn release(objects: &mut GameObjects, state: &mut Inventories, item: u16) {
         i.place = Place::None;
         state.loose.insert(item, i);
     }
-    if let Some(o) = objects.get_mut(item) {
-        o.parent = None;
-        // Made independent: enabled again
-        // (script-api-script-and-smart-zones.md 5.2.1). TODO(#1732): unless
-        // the item's own flag is set, which nothing known sets.
+    let Some(o) = objects.get_mut(item) else {
+        return;
+    };
+    o.parent = None;
+    let not_useful = (state.loose.get(&item))
+        .filter(|i| !useful(system, state, i))
+        .map(|i| of_class(i, &AMMUNITION_BOXES));
+    if let Some(ammunition_box) = not_useful {
+        state.marks.entry(item).or_default().kept_disabled = true;
+        if !ammunition_box {
+            o.visible = false;
+            o.set_enabled(false);
+        } else if o.local && !o.destroying {
+            state.events.push(Event::Destroy { object: item });
+        }
+    }
+    if !state.marks(item).kept_disabled {
         o.set_enabled(true);
     }
 }
@@ -1493,7 +1548,7 @@ impl Scripts {
             .map(|i| i.id)
             .collect();
         for &id in &gone {
-            release(&mut objects, state, id);
+            release(&mut objects, state, &system, id);
         }
         let new: Vec<u16> = (inventory.items.iter())
             .filter(|i| had.iter().all(|h| h.id != i.id))
@@ -1628,7 +1683,7 @@ fn serve_drop(ctx: &Context, holder: u16, item: u16) -> Result<(), String> {
             "the item's parent is another object",
         ));
     }
-    release(&mut objects, &mut state, item);
+    release(&mut objects, &mut state, &ctx.system(), item);
     Ok(())
 }
 
