@@ -669,6 +669,9 @@ pub struct LevelScreen {
     physics: Rc<RefCell<LevelPhysics>>,
     /// The characters' talks (docs/behavior/talk.md).
     talk: LevelTalk,
+    /// The smart terrain whose stalkers' binders run
+    /// ([`crate::scripts::bound_terrain`], TODO(#1077)).
+    bound_terrain: Option<u16>,
 }
 
 /// What the engine interface reports.
@@ -2014,6 +2017,9 @@ pub struct NewGameLoad {
     /// the scripts.
     physics: Option<Rc<RefCell<LevelPhysics>>>,
     startup_animations: StartupAnimations,
+    /// The smart terrain whose stalkers' binders run, chosen as the
+    /// objects spawn ([`crate::scripts::bound_terrain`], TODO(#1077)).
+    bound_terrain: Option<u16>,
 }
 
 /// The startup animations of the physics objects with a shell whose model
@@ -2273,6 +2279,8 @@ impl NewGameLoad {
             .map(|n| std::mem::take(&mut n.vertex_lights))
             .unwrap_or_default();
         let sim = &*sim;
+        let bound_terrain = crate::scripts::bound_terrain(sim);
+        self.bound_terrain = bound_terrain;
         let vertices = (sim.navigation()).and_then(|n| {
             let links = n.links.as_ref()?;
             Some(LevelVertices {
@@ -2320,6 +2328,7 @@ impl NewGameLoad {
                 physics: physics.script_physics(o.id),
                 shell: physics.script_shell(o.id),
                 door: doors.holds(o.id),
+                bound_terrain,
             })
             .collect();
         Ok(ClientSpawning {
@@ -3420,6 +3429,7 @@ impl NewGameLoad {
             doors,
             physics,
             talk,
+            bound_terrain: self.bound_terrain,
         };
         screen.torches_frame(0.0);
         screen.update_view();
@@ -6806,6 +6816,7 @@ impl LevelScreen {
             physics: self.physics.borrow().script_physics(id),
             shell: self.physics.borrow().script_shell(id),
             door: self.doors.holds(id),
+            bound_terrain: self.bound_terrain,
         })
     }
 
@@ -7434,6 +7445,7 @@ impl LevelScreen {
                 0.0,
             ))),
             talk: LevelTalk::default(),
+            bound_terrain: None,
         }
     }
 }

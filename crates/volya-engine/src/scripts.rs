@@ -9,7 +9,7 @@
 //! See docs/architecture/scripts.md, Entry points.
 
 use std::cell::{Ref, RefCell, RefMut};
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::io;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -32,7 +32,7 @@ use crate::core::particles::collision::front_hit;
 use crate::core::pause::Pause;
 use crate::core::scripted_motion_channels::{ChannelCall, ChannelEvent, ChannelSounds};
 use crate::core::simulation::restrictions::RestrictorShape;
-use crate::core::simulation::{ACTOR_ID, NO_ID};
+use crate::core::simulation::{ACTOR_ID, NO_ID, Simulation};
 use crate::core::vfs::Vfs;
 use crate::core::zones;
 use crate::data::GameData;
@@ -406,6 +406,9 @@ pub struct ClientObject<'a> {
     pub physics: Option<Physics>,
     pub shell: Option<Rc<PhysicsShell>>,
     pub door: bool,
+    /// The smart terrain whose stalkers' binders run ([`bound_terrain`],
+    /// TODO(#1077)).
+    pub bound_terrain: Option<u16>,
 }
 
 /// What the level's spawning gives the scripts (3.3 step 11.4): the
@@ -865,6 +868,7 @@ fn sync_player(
                 physics: None,
                 shell: None,
                 door: false,
+                bound_terrain: None,
             };
             spawn_client_object(scripts, &data.system, &mut characters, object)?;
         }
@@ -1623,9 +1627,10 @@ pub fn stalker_motions_frame(
 /// whose binder (`bind_physic_object.init`, L 8) runs on the script
 /// interface implemented so far, the trader, whose binder
 /// (`bind_monster.bind`) runs his scheme `mob_trader`, the smart terrains
-/// and respawners ([`SMART_ZONE_CLASS_IDS`]), or the player, under the fake
-/// of its binding (TODO(#1120)). TODO(#1077): every object, once the
-/// interface the other binders call is implemented.
+/// and respawners ([`SMART_ZONE_CLASS_IDS`]), a stalker held by the
+/// object's [`bound_terrain`] (a fake, TODO(#1077)), or the player, under
+/// the fake of its binding (TODO(#1120)). TODO(#1077): every object, once
+/// the interface the other binders call is implemented.
 fn binding_runs(system: &Config, object: &ClientObject) -> bool {
     let section = object.record.header.section.as_str();
     match system.get(section, "script_binding") {
@@ -1636,8 +1641,60 @@ fn binding_runs(system: &Config, object: &ClientObject) -> bool {
                 || object.id == ACTOR_ID
                 || object.record.kind() == Kind::Trader
                 || SMART_ZONE_CLASS_IDS.contains(&object.record.class_id.as_str())
+                || held_by_bound_terrain(object)
         }
     }
+}
+
+/// Whether `object` is a stalker its [`ClientObject::bound_terrain`]
+/// holds (its smart-terrain id, smart-terrains.md 8).
+fn held_by_bound_terrain(object: &ClientObject) -> bool {
+    let record = &object.record;
+    record.kind() == Kind::Stalker
+        && (object.bound_terrain).is_some_and(|t| {
+            (record.object.monster_like()).is_some_and(|m| m.smart_terrain_id == t)
+        })
+}
+
+/// The fake of #1220, until every object's binder runs (TODO(#1077)): the
+/// binders of one smart terrain's stalkers run, so that camp lives while
+/// the level's other characters, whose binders call names of specs not
+/// implemented yet, stay unbound. It is, of the smart terrains of the
+/// player's level holding a stalker (its smart-terrain id,
+/// smart-terrains.md 8), the one nearest the player (the first in id of
+/// equals) as the level's objects spawn; `None` without a player or such a
+/// smart terrain. Chosen once per level, so the camp stays the same as the
+/// player moves.
+pub fn bound_terrain(sim: &Simulation) -> Option<u16> {
+    let player = sim.object(ACTOR_ID)?.record.header.position;
+    let held = (sim.level_list())
+        .filter_map(|id| sim.object(id))
+        .filter(|o| o.record.kind() == Kind::Stalker)
+        .filter_map(|o| o.record.object.monster_like())
+        .map(|m| m.smart_terrain_id);
+    nearest_terrain(player, held, |t| {
+        sim.object(t).map(|o| o.record.header.position)
+    })
+}
+
+/// Of the smart-terrain ids `held` (`NO_ID` none), the one whose object,
+/// at `position`, is nearest `player`; the first in id of equals.
+fn nearest_terrain(
+    player: Vec3,
+    held: impl IntoIterator<Item = u16>,
+    position: impl Fn(u16) -> Option<Vec3>,
+) -> Option<u16> {
+    let held: BTreeSet<u16> = held.into_iter().filter(|&t| t != NO_ID).collect();
+    let mut nearest: Option<(u16, f32)> = None;
+    for t in held {
+        if let Some(p) = position(t) {
+            let d = geometry::length(geometry::sub(p, player));
+            if nearest.is_none_or(|(_, n)| d < n) {
+                nearest = Some((t, d));
+            }
+        }
+    }
+    nearest.map(|(t, _)| t)
 }
 
 /// The class ids whose client side is `ce_smart_zone` (script API C, class
@@ -2106,6 +2163,26 @@ mod tests {
                 b.iter()
                     .all(|(n, o)| n[0] * p[0] + n[1] * p[1] + n[2] * p[2] + o <= radius)
             })
+    }
+
+    /// #1220's fake (TODO(#1077)): the smart terrain nearest the player of
+    /// those the stalkers hold, the first in id of equals; none held, or
+    /// none with an object, gives none.
+    #[test]
+    fn the_bound_terrain_is_the_held_one_nearest_the_player() {
+        let at = |t: u16| match t {
+            5 => Some([10.0, 0.0, 0.0]),
+            7 => Some([0.0, 0.0, 4.0]),
+            9 => Some([0.0, 4.0, 0.0]),
+            _ => None,
+        };
+        let player = [0.0; 3];
+        assert_eq!(nearest_terrain(player, [5, NO_ID, 7, 5], at), Some(7));
+        assert_eq!(nearest_terrain(player, [9, 7], at), Some(7), "equals");
+        assert_eq!(nearest_terrain(player, [5, 3], at), Some(5));
+        assert_eq!(nearest_terrain([10.0, 0.0, 1.0], [5, 7, 9], at), Some(5));
+        assert_eq!(nearest_terrain(player, [NO_ID], at), None);
+        assert_eq!(nearest_terrain(player, [3], at), None);
     }
 
     #[test]

@@ -91,7 +91,12 @@ struct Run {
 impl Run {
     fn frames(&mut self, n: u32) {
         for _ in 0..n {
-            self.t += 16.0;
+            // A load's frames half a second apart, as a level's load takes
+            // seconds of real time, counted on the engine's clock: past
+            // 3,000 ms at the stalkers' first think steps, below which their
+            // enemy rule holds (stalker-planner.md 1.2).
+            let loading = matches!(self.app.state(), AppState::Loading { .. });
+            self.t += if loading { 500.0 } else { 16.0 };
             self.app
                 .update(&self.trees.tree, self.t, &mut self.input, &mut Silent);
             self.input.end_frame();

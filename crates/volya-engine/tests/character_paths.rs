@@ -84,7 +84,15 @@ fn the_campfire_novice_walks_to_its_seat_under_its_jobs_restrictions() {
     let (mut input, mut audio, mut t) = (Input::new(), Silent, 0.0);
     let mut frames = |app: &mut App, input: &mut Input, n: u32| {
         for _ in 0..n {
-            t += 16.0;
+            // A load's frames half a second apart, as a level's load takes
+            // seconds of real time, counted on the engine's clock: past
+            // 3,000 ms at the stalkers' first think steps, below which their
+            // enemy rule holds (stalker-planner.md 1.2).
+            t += if matches!(app.state(), AppState::Loading { .. }) {
+                500.0
+            } else {
+                16.0
+            };
             app.update(&trees.tree, t, input, &mut audio);
             input.end_frame();
         }
@@ -125,8 +133,10 @@ fn the_campfire_novice_walks_to_its_seat_under_its_jobs_restrictions() {
     drop(sim);
 
     // Spawned in the scripts unbound (TODO(#1077)), as in
-    // character_placement.rs.
+    // character_placement.rs: the app binds the camp's stalkers (#1220),
+    // so the test releases him from the scripts first.
     let scripts = app.game_scripts().unwrap();
+    scripts.scripts().release_destroyed(&[id]).unwrap();
     let shared = Rc::clone(scripts.objects());
     assert!(shared.borrow().get(id).is_none());
     {

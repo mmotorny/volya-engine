@@ -63,7 +63,15 @@ fn a_stalker_the_scripts_move_is_drawn_where_his_engine_object_is() {
     let (mut input, mut audio, mut t) = (Input::new(), Silent, 0.0);
     let mut frames = |app: &mut App, input: &mut Input, n: u32| {
         for _ in 0..n {
-            t += 16.0;
+            // A load's frames half a second apart, as a level's load takes
+            // seconds of real time, counted on the engine's clock: past
+            // 3,000 ms at the stalkers' first think steps, below which their
+            // enemy rule holds (stalker-planner.md 1.2).
+            t += if matches!(app.state(), AppState::Loading { .. }) {
+                500.0
+            } else {
+                16.0
+            };
             app.update(&trees.tree, t, input, &mut audio);
             input.end_frame();
         }
@@ -116,10 +124,16 @@ fn a_stalker_the_scripts_move_is_drawn_where_his_engine_object_is() {
     let trader_at = record_transform(trader);
     drop(sim);
 
-    // Spawned in the scripts unbound: the engine spawns no stalker in the
-    // scripts yet (TODO(#1077)), so his root holds no scheme's actions and
-    // its own would steer him. The scripts send him to the campfire seat
-    // under script control (stalker-movement.md 7), and he walks there.
+    // Spawned in the scripts unbound, so his root holds no scheme's actions
+    // and its own would steer him: the app binds the camp's stalkers
+    // (#1220, TODO(#1077)), so the test releases him from the scripts
+    // first. The scripts send him to the campfire seat under script
+    // control (stalker-movement.md 7), and he walks there.
+    // A frame after his release drops his body (character-bodies.md 2.2).
+    let scripts = app.game_scripts().unwrap();
+    scripts.scripts().release_destroyed(&[stalker]).unwrap();
+    frames(&mut app, &mut input, 1);
+    let drawn = app.level().unwrap().placement(k).unwrap();
     let scripts = app.game_scripts().unwrap();
     let spawned_already = scripts.objects().borrow().get(stalker).is_some();
     assert!(!spawned_already, "spawned in the scripts already");
@@ -152,8 +166,8 @@ fn a_stalker_the_scripts_move_is_drawn_where_his_engine_object_is() {
     // doesn't run it): the level path, then the detail path.
     s.stalker_movement_update(stalker);
     s.stalker_movement_update(stalker);
-    // Drawn where he spawned until the frame.
-    assert_eq!(app.level().unwrap().placement(k), Some(spawned));
+    // Drawn where his first engine object left him until the frame.
+    assert_eq!(app.level().unwrap().placement(k), Some(drawn));
     let shared = std::rc::Rc::clone(app.game_scripts().unwrap().objects());
     let finished = || {
         let objects = shared.borrow();

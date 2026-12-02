@@ -143,6 +143,12 @@ fn a_new_games_calls_into_scripts_before_the_first_frame() {
     let mut caption = String::new();
     let mut script_ms = 0.0;
     let mut spawning = (0.0, 0);
+    // The load's captions half a second apart, as a level's load takes
+    // seconds of real time, all counted on the engine's clock (no pause):
+    // it reads past 3,000 ms at the stalkers' first think steps, below
+    // which their enemy rule is true (stalker-planner.md 1.2, believed
+    // never so at a New Game's).
+    frame.set(500.0);
     loop {
         let calls = app.script_calls().len();
         let before = GAME_SCRIPTS.in_use_bytes();
@@ -164,6 +170,7 @@ fn a_new_games_calls_into_scripts_before_the_first_frame() {
             other => panic!("left the load: {other:?}"),
         }
     }
+    frame.set(16.0);
     let new_game_pool = GAME_SCRIPTS.in_use_bytes() - pool;
     let game_type = |server: bool, result: &str| EngineCall::GameType {
         function: "game_registrator.get_game_clsid".into(),
@@ -197,7 +204,11 @@ fn a_new_games_calls_into_scripts_before_the_first_frame() {
     for _ in 0..40 {
         step(&mut app, &mut input);
     }
-    assert!(matches!(app.state(), AppState::Level { .. }));
+    assert!(
+        matches!(app.state(), AppState::Level { .. }),
+        "the level runs: {:?}",
+        app.state()
+    );
     assert_eq!(app.script_calls().len(), calls);
 
     // 3.3 step 11.4: the level's client objects online at the start are in
@@ -228,6 +239,23 @@ fn a_new_games_calls_into_scripts_before_the_first_frame() {
     );
     assert!(shustryi.online, "esc_shustryi online by its job");
     assert!(!by_name("esc_vagon_wounded").online);
+    // #1220 (TODO(#1077)): the stalkers of the smart terrain nearest the
+    // player run their binders: the Rookie Village's, `esc_lager`.
+    let camp = volya_engine::scripts::bound_terrain(&sim).expect("a bound smart terrain");
+    assert_eq!(
+        sim.object(camp).unwrap().record.header.name.as_str(),
+        "esc_lager",
+        "the bound smart terrain"
+    );
+    let held = |o: &volya_engine::core::simulation::SimObject| {
+        o.record.kind() == volya_engine_formats::object::Kind::Stalker
+            && (o.record.object.monster_like()).is_some_and(|m| m.smart_terrain_id == camp)
+    };
+    let campers: Vec<(u16, String)> = (sim.level_list())
+        .filter_map(|id| sim.object(id))
+        .filter(|o| o.online && held(o))
+        .map(|o| (o.id, o.record.header.name.as_str().to_owned()))
+        .collect();
     let online: Vec<(u16, Option<String>)> = (sim.level_list())
         .filter_map(|id| sim.object(id))
         .filter(|o| o.online && o.record.header.parent_id == NO_ID)
@@ -235,12 +263,13 @@ fn a_new_games_calls_into_scripts_before_the_first_frame() {
             let binding = system.get(o.record.header.section.as_str(), "script_binding");
             let binding = binding.flatten().map(|b| b.trim().to_owned());
             // The doors, the player under the fake of its binding (#1120),
-            // the trader, whose binder runs his scheme, and the smart
-            // terrains and respawners (#1688).
+            // the trader, whose binder runs his scheme, the smart
+            // terrains and respawners (#1688) and the stalkers of the
+            // bound smart terrain (#1220).
             let trader = o.record.kind() == volya_engine_formats::object::Kind::Trader;
             let smart_zone =
                 volya_engine::scripts::SMART_ZONE_CLASS_IDS.contains(&o.record.class_id.as_str());
-            let runs = level.doors().holds(o.id) || o.id == 0 || trader || smart_zone;
+            let runs = level.doors().holds(o.id) || o.id == 0 || trader || smart_zone || held(o);
             (o.id, binding.filter(|b| !b.is_empty() && !runs))
         })
         .collect();
@@ -271,7 +300,8 @@ fn a_new_games_calls_into_scripts_before_the_first_frame() {
     let scripts = app.game_scripts().unwrap();
     // TODO(#1077): every one, once the interface their binders call is
     // implemented; now those without a binding function, the doors, the
-    // trader and the player.
+    // trader, the smart terrains and respawners, the stalkers of the
+    // bound smart terrain and the player.
     let expected: Vec<u16> = (online.iter())
         .filter(|(_, b)| b.is_none())
         .map(|&(id, _)| id)
@@ -330,6 +360,14 @@ fn a_new_games_calls_into_scripts_before_the_first_frame() {
         );
     }
     eprintln!("{} smart terrains and respawners bound", smart_zones.len());
+    eprintln!("esc_lager's stalkers online: {campers:?}");
+    assert!(!campers.is_empty(), "esc_lager's stalkers online");
+    for (id, name) in &campers {
+        assert!(
+            scripts.scripts().attached_binder(*id).is_some(),
+            "{name}'s binder"
+        );
+    }
     // Script API S 2.2: an item an inventory owner in the scripts carries
     // is in its inventory, so `npc:object` finds it; one whose carrier is
     // left out isn't in the scripts.
@@ -484,6 +522,32 @@ end
     assert!(
         scripts.scripts().player_holds("esc_trader_hello_played"),
         "intro1 gave esc_trader_hello_played"
+    );
+    // #1220: some 30 s in, the bound stalkers took their jobs' logic
+    // (smart-terrain-jobs.md 4.5, 6; smart-terrains.md 10.2): those of
+    // `logic@esc_lager_kamp1` are at the campfire under the camp scheme.
+    let mut sections = Vec::new();
+    for (id, name) in &campers {
+        let active = scripts.scripts().exec(
+            "=camper",
+            format!("local st = db.storage[{id}] return st ~= nil and st.active_section or nil")
+                .as_bytes(),
+        );
+        let active = match active.unwrap().as_slice() {
+            [Value::String(s)] => String::from_utf8_lossy(s).into_owned(),
+            other => format!("{other:?}"),
+        };
+        sections.push((name.as_str(), active));
+    }
+    eprintln!("esc_lager's stalkers' active sections: {sections:?}");
+    let at_campfire: Vec<&str> = (sections.iter())
+        .filter(|(_, s)| s == "kamp1@esc_lager")
+        .map(|&(n, _)| n)
+        .collect();
+    assert_eq!(
+        at_campfire,
+        ["esc_lager5", "esc_lager6", "esc_lager7"],
+        "the campfire's stalkers under the camp scheme"
     );
 
     // Script API Q 2.1, 5, 8.1: the trader came online with his New Game

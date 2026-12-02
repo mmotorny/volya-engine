@@ -72,6 +72,7 @@ fn the_characters_talk_state_after_a_new_game() {
                 physics: None,
                 shell: None,
                 door: false,
+                bound_terrain: None,
             };
             let state = engine_state(&mut characters, &object, false, 1).unwrap();
             let id = t.specific_character.to_string();
@@ -91,6 +92,7 @@ fn the_characters_talk_state_after_a_new_game() {
             physics: None,
             shell: None,
             door: false,
+            bound_terrain: None,
         };
         let state = engine_state(&mut characters, &object, false, 1).unwrap();
         assert_eq!(state.start_dialog, b"escape_trader_start_dialog");

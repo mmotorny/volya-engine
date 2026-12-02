@@ -194,7 +194,15 @@ fn the_trader_shows_no_item_a_script_enables() {
     let (mut input, mut audio, mut t) = (Input::new(), Silent, 0.0);
     let mut frames = |app: &mut App, input: &mut Input, n: u32| {
         for _ in 0..n {
-            t += 16.0;
+            // A load's frames half a second apart, as a level's load takes
+            // seconds of real time, counted on the engine's clock: past
+            // 3,000 ms at the stalkers' first think steps, below which their
+            // enemy rule holds (stalker-planner.md 1.2).
+            t += if matches!(app.state(), AppState::Loading { .. }) {
+                500.0
+            } else {
+                16.0
+            };
             app.update(&trees.tree, t, input, &mut audio);
             input.end_frame();
         }
