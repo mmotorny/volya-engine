@@ -21,8 +21,8 @@ bazel_dep(name = "bazel_skylib", version = "1.9.2")
 bazel_dep(name = "platforms", version = "1.1.0")
 # Native C tests (tools/wincapture:detheap_test).
 bazel_dep(name = "rules_cc", version = "0.2.29")
-# Node.js for the log relay (tools/log-worker): its test and Wrangler, which
-# deploys it. The release is rules_nodejs' default (its active LTS line).
+# Node.js for the log relay's test (tools/log-worker:worker_test). The
+# release is rules_nodejs' default (its active LTS line).
 bazel_dep(name = "rules_nodejs", version = "6.7.7")
 bazel_dep(name = "rules_rust", version = "0.75.0")
 
@@ -73,7 +73,6 @@ crate.from_cargo(
         "//tools/frames-receive:Cargo.toml",
         "//tools/gc:Cargo.toml",
         "//tools/gog-extract:Cargo.toml",
-        "//tools/log-worker:Cargo.toml",
         "//tools/logs:Cargo.toml",
         "//tools/measure:Cargo.toml",
         "//tools/parity:Cargo.toml",
