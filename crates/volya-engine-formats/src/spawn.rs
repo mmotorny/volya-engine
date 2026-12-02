@@ -18,6 +18,8 @@ use crate::packet::Reader;
 const HEADER_CHUNK: u32 = 0;
 /// Top-level chunk holding the objects.
 const OBJECTS_CHUNK: u32 = 1;
+/// Sub-chunk of [`OBJECTS_CHUNK`] holding the object count.
+const OBJECT_COUNT_CHUNK: u32 = 0;
 /// Sub-chunk of [`OBJECTS_CHUNK`] holding one sub-chunk per object.
 const OBJECT_LIST_CHUNK: u32 = 1;
 /// Chunk of an object holding its two packets.
@@ -258,6 +260,18 @@ pub fn identifier(file: &[u8]) -> io::Result<[u8; 16]> {
         .get(4..20)
         .map(|b| b.try_into().unwrap())
         .ok_or_else(|| invalid("spawn file: header shorter than 20 bytes"))
+}
+
+/// The spawn file's object count: chunk 1's sub-chunk 0, a `u32`
+/// (docs/formats/sav.md, section 10.1).
+pub fn object_count(file: &[u8]) -> io::Result<u32> {
+    let top = Chunks::parse(file)?;
+    let objects = top.require(OBJECTS_CHUNK, "spawn file")?.content()?;
+    let objects = Chunks::parse(&objects)?;
+    let count = objects
+        .require(OBJECT_COUNT_CHUNK, "spawn objects")?
+        .content()?;
+    Reader::new(&count).u32()
 }
 
 /// The actor's start: the first object whose section is `actor` (the spec

@@ -832,3 +832,102 @@ fn the_level_vertex_for_a_point() {
     // Off the grid: the nearest outline of all.
     assert_eq!(nav.vertex_for_point(none, [x, 4.8, 3.0]), Some(3));
 }
+
+/// sav.md 7.1, 7.2, 11.3: a save's records, which objects and in which
+/// order, as written; and read back for loading (11.2).
+#[test]
+fn a_save_of_the_simulation_and_reading_it_back() {
+    use saving::read_save;
+    use volya_engine_formats::sav::{GameTime, Save, SpawnBinding};
+
+    let saved = |mut r: ObjectRecord, flags: u32| {
+        r.object.object_block_mut().state_flags = flags;
+        r
+    };
+    let records = vec![
+        actor([0.35, 0.0, 0.35], 0, 0),
+        saved(bread(1, 3), 0x207),
+        // Not saved, so its child is not either.
+        inventory_box(2, 0, 0, [0.0; 3]),
+        saved(inventory_box(3, 0, 0, [0.0; 3]), 0x207),
+        saved(bread(4, 2), 0x207),
+        // A child that cannot be saved.
+        bread(5, 3),
+        saved(bread(6, 1), 0x207),
+        smart_terrain(7),
+        flesh(8, 4, 0, [0.0; 3]),
+    ];
+    let sim = simulation(records, config(3.0, 5.0));
+    let time = GameTime {
+        time: START,
+        time_factor: 10.0,
+        normal_time_factor: 10.0,
+    };
+    let binding = SpawnBinding::new("all", [5; 16], 9);
+    let save = sim.save(time, binding.clone()).unwrap();
+    assert_eq!(save.simulation_version, 3);
+    assert_eq!(save.game_time, time);
+    assert_eq!(save.spawn_binding, binding);
+
+    let file = save.write().unwrap();
+    let read = Save::read(&file).unwrap();
+    assert_eq!(read, save);
+    let system = ltx::parse(
+        format!("{SYSTEM}[actor]\nclass = O_ACTOR\n[spectator]\nclass = SPECT\n").as_bytes(),
+    )
+    .unwrap();
+    let loaded = read_save(&read, [5; 16], &system).unwrap();
+    assert_eq!(loaded.game_time, time);
+    assert_eq!(loaded.registries, read.registries);
+    // The parentless objects that can be saved in increasing id, each
+    // followed by its children that can be saved, recursively.
+    let ids: Vec<u16> = loaded.records.iter().map(|r| r.header.id).collect();
+    assert_eq!(ids, [0, 3, 1, 6, 8]);
+    for r in &loaded.records {
+        let mut expected = sim.object(r.header.id).unwrap().record.clone();
+        // Flags bits 0x20 and 0x01 set, the others kept; script version 7.
+        expected.header.flags |= 0x21;
+        expected.header.script_version = 7;
+        assert_eq!(*r, expected);
+    }
+    // The player keeps bit 0x08; client data as each record holds it (the
+    // object of level two lost its on registration, sav.md 8).
+    assert_eq!(loaded.records[0].header.flags, 0x29);
+    let data = |i: usize| loaded.records[i].header.client_data.len();
+    assert_eq!((data(1), data(4)), (3, 0));
+
+    // The records load into a simulation that saves the same again.
+    let paths = PatrolPaths::from_paths(Vec::new());
+    let mut again = Simulation::new(Graph::new(world()), paths, config(3.0, 5.0));
+    again.load(loaded.records, &system).unwrap();
+    assert_eq!(again.save(time, binding.clone()).unwrap(), save);
+
+    // Another spawn file's identifier.
+    let err = read_save(&read, [6; 16], &system).unwrap_err();
+    assert_eq!(
+        err.to_string(),
+        "Saved game doesn't correspond to the spawn : DELETE SAVED GAME!"
+    );
+    // A record of a kind that is not a simulation object.
+    let mut spectator = read.clone();
+    let mut r = sim.object(3).unwrap().record.clone();
+    r.header.section = "spectator".into();
+    let (spawn, update) = r.write().unwrap();
+    spectator.objects[1] = volya_engine_formats::sav::RawRecord { spawn, update };
+    let err = read_save(&spectator, [5; 16], &system).unwrap_err();
+    assert_eq!(err.to_string(), "Non-ALife object in the saved game!");
+    // Another kind with spawn flags bit 0x08 and direct control 1.
+    let mut second_player = read.clone();
+    let mut r = sim.object(8).unwrap().record.clone();
+    r.header.flags |= 0x08;
+    let (spawn, update) = r.write().unwrap();
+    second_player.objects[4] = volya_engine_formats::sav::RawRecord { spawn, update };
+    assert!(read_save(&second_player, [5; 16], &system).is_err());
+
+    // Without the player first, nothing is saved.
+    let paths = PatrolPaths::from_paths(Vec::new());
+    let mut sim = Simulation::new(Graph::new(world()), paths, config(3.0, 5.0));
+    let boxed = saved(inventory_box(3, 0, 0, [0.0; 3]), 0x207);
+    sim.load(vec![boxed], &system).unwrap();
+    assert!(sim.save(time, binding).is_err());
+}

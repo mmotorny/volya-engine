@@ -49,7 +49,7 @@ Reference mobile device for real-device testing and performance and memory budge
 
 ## Saved games
 
-Volya Engine reads and writes the original game's saves. Saving and loading are built once every system whose state a save holds exists.
+Volya Engine reads and writes the original game's saves (docs/formats/sav.md), with no stand-in format. Saves needn't wait for every system (decided by the user, 2026-12-01): the sections of systems that exist carry their real state; those of systems not yet built are lightweight fakes holding the original's own values from the approved specs, each replaced when its system lands; loading restores the implemented sections and reads past the faked ones.
 
 ## Renderers
 

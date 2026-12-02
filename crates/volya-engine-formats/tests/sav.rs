@@ -262,6 +262,8 @@ fn object_records_and_saves_from_game_data() {
             0xd5, 0x44
         ]
     );
+    // Section 10.1: chunk 1's sub-chunk 0 holds the object count.
+    assert_eq!(spawn::object_count(&file).unwrap(), 8_641);
     let binding = SpawnBinding::new("all", identifier, records.len() as u32);
     let binding_bytes = binding.write().unwrap();
     assert_eq!(binding_bytes.len(), 69_164);

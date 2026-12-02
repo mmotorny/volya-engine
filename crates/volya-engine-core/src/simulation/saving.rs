@@ -1,0 +1,172 @@
+// SPDX-FileCopyrightText: 2026 Maksym Motorny
+// SPDX-License-Identifier: BSD-3-Clause
+
+//! Writing a save from the running simulation, and reading one back into
+//! the inputs of [`Simulation::load`] (docs/formats/sav.md, sections 6,
+//! 7.1, 11.2 and 11.3).
+//!
+//! Every record is written as the simulation holds it (each is changed in
+//! place, docs/architecture/simulation.md): the records of systems not
+//! built yet carry the original's values, all.spawn's or the last a built
+//! system applied.
+
+use std::collections::HashMap;
+use std::io;
+
+use volya_engine_formats::object::{
+    FLAG_LOCAL, FLAG_PLAYER, FLAG_VERSION, Kind, NOT_IN_SAVES, ObjectRecord, SCRIPT_VERSION,
+    section,
+};
+use volya_engine_formats::sav::{
+    GameTime, RawRecord, SIMULATION_VERSION, Save, SpawnBinding, empty_registries,
+};
+use volya_engine_formats::spawn;
+
+use super::{NO_ID, Simulation, class_of, invalid, is_actor};
+use crate::config::Config;
+
+/// The spawn binding (sav.md 6) of spawn file `spawn_file` named `name`:
+/// its first identifier and one spawn point per object of its object list
+/// (section 10.1's object count).
+pub fn spawn_binding(name: &str, spawn_file: &[u8]) -> io::Result<SpawnBinding> {
+    Ok(SpawnBinding::new(
+        name,
+        spawn::identifier(spawn_file)?,
+        spawn::object_count(spawn_file)?,
+    ))
+}
+
+impl Simulation {
+    /// The save of the simulation as it stands (sav.md 11.3): chunk 0 with
+    /// version 3, `game_time` as chunk 5, `spawn_binding` as chunk 1, and
+    /// chunk 2's records (7.1): every object without a parent that can be
+    /// saved, in increasing id, each followed by its children recursively,
+    /// each child only if it can be saved too. The player's record must be
+    /// the first (7.1), an error otherwise. Each record is written as it
+    /// stands, its client data as it holds it (section 8), with flags bits
+    /// 0x20 and 0x01 set, version 118 and script version 7 (7.2).
+    ///
+    /// A parent's children are written in increasing id: 7.1 writes them
+    /// in the order the parent lists them, which no spec gives beyond
+    /// creation order at a New Game (offline-simulation.md 8.1, where ids
+    /// follow it); the loader needs only that a child follows its parent
+    /// (11.3).
+    pub fn save(&self, game_time: GameTime, spawn_binding: SpawnBinding) -> io::Result<Save> {
+        let mut children: HashMap<u16, Vec<u16>> = HashMap::new();
+        for o in self.objects() {
+            let parent = o.parent();
+            if parent != NO_ID {
+                children.entry(parent).or_default().push(o.id);
+            }
+        }
+        let mut objects = Vec::with_capacity(self.len());
+        let mut stack = Vec::new();
+        for root in self
+            .objects()
+            .filter(|o| o.parent() == NO_ID && o.record.can_be_saved())
+        {
+            stack.push(root.id);
+            while let Some(id) = stack.pop() {
+                let record = &self.objects[&id].record;
+                if objects.is_empty() && !is_actor(record) {
+                    return Err(invalid(format!(
+                        "the player's record must be the first of a save, not {}'s",
+                        record.header.name
+                    )));
+                }
+                objects.push(saved_record(record)?);
+                if let Some(c) = children.get(&id) {
+                    // Pushed last to first, so the first is written next.
+                    stack.extend(
+                        c.iter()
+                            .rev()
+                            .filter(|&&c| self.objects[&c].record.can_be_saved()),
+                    );
+                }
+            }
+        }
+        if objects.is_empty() {
+            return Err(invalid("no player to save"));
+        }
+        Ok(Save {
+            simulation_version: SIMULATION_VERSION,
+            game_time,
+            spawn_binding,
+            objects,
+            // TODO(#1402): chunk 9's parts from their systems.
+            registries: empty_registries(),
+        })
+    }
+}
+
+/// `record` as a save writes it (7.2): flags bits 0x20 and 0x01 set, the
+/// other bits as it has them, script version 7.
+fn saved_record(record: &ObjectRecord) -> io::Result<RawRecord> {
+    let mut record = record.clone();
+    record.header.flags |= FLAG_VERSION | FLAG_LOCAL;
+    record.header.script_version = SCRIPT_VERSION;
+    let (spawn, update) = record.write()?;
+    Ok(RawRecord { spawn, update })
+}
+
+/// A save read for loading (sav.md 11.2): what [`Simulation::load`] and the
+/// game clock take, and chunk 9 for its parts.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SavedGame {
+    /// Chunk 5: the game time and both factors.
+    pub game_time: GameTime,
+    /// Chunk 2's records, typed by their sections' class ids, in stored
+    /// order.
+    pub records: Vec<ObjectRecord>,
+    /// Chunk 9 as stored.
+    // TODO(#1402): typed and handed to its parts.
+    pub registries: Vec<u8>,
+}
+
+/// Reads `save` for loading (sav.md 11.2 steps 3, 4): its spawn binding
+/// must name a spawn file with identifier `spawn_identifier` (sav.md 6;
+/// opening the file named is the caller's), and each record of chunk 2 is
+/// typed by the class id of its section in `system`, for a single-player
+/// game (7.1). A section whose class id is not a simulation object's, or a
+/// record other than the player's with spawn flags bit 0x08 and direct
+/// control 1, stops loading (7.1, 7.4.3).
+pub fn read_save(
+    save: &Save,
+    spawn_identifier: [u8; 16],
+    system: &Config,
+) -> io::Result<SavedGame> {
+    if save.spawn_binding.identifier != spawn_identifier {
+        return Err(invalid(
+            "Saved game doesn't correspond to the spawn : DELETE SAVED GAME!",
+        ));
+    }
+    let records = save
+        .objects
+        .iter()
+        .map(|r| {
+            let section = section(&r.spawn)?;
+            let class = class_of(system, &section)?;
+            if NOT_IN_SAVES.iter().any(|(c, _)| *c == class) {
+                return Err(invalid("Non-ALife object in the saved game!"));
+            }
+            let record = ObjectRecord::parse_allowing_trailing(&r.spawn, &r.update, class, true)?;
+            let h = &record.header;
+            if h.flags & FLAG_PLAYER != 0
+                && record.object.object_block().direct_control != 0
+                && record.kind() != Kind::Player
+            {
+                return Err(invalid(format!(
+                    "{}: a {} saved as the player",
+                    h.name,
+                    record.kind().name()
+                )));
+            }
+            Ok(record)
+        })
+        .collect::<io::Result<_>>()?;
+    Ok(SavedGame {
+        game_time: save.game_time,
+        records,
+        registries: save.registries.clone(),
+    })
+}

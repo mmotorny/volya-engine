@@ -333,9 +333,8 @@ impl Save {
     }
 
     /// Writes the body: the five chunks in the game's order (section 3).
-    /// The records are written as given.
-    // TODO(#75): the save builder: select, order and number the records
-    // (sections 7.1 and 11.3).
+    /// The records are written as given (the simulation's save selects and
+    /// orders them, sections 7.1 and 11.3).
     pub fn write_body(&self) -> io::Result<Vec<u8>> {
         if self.registries.is_empty() {
             return Err(invalid(

@@ -1,0 +1,138 @@
+// SPDX-FileCopyrightText: 2026 Maksym Motorny
+// SPDX-License-Identifier: BSD-3-Clause
+
+//! A New Game's simulation saved and read back on the Russian edition
+//! (BYOA): the invariants of any save the game writes (docs/formats/sav.md
+//! section 15), which objects in which order (7.1) and the records read
+//! back for loading (11.2). Skips when `VOLYA_GOG_INSTALLER` is unset.
+
+#![cfg(not(target_arch = "wasm32"))]
+
+#[path = "../../volya-engine-formats/tests/support/gog_archives.rs"]
+mod gog_archives;
+
+use std::collections::{HashMap, HashSet};
+use std::time::Instant;
+
+use volya_engine::core::clock::GameClock;
+use volya_engine::core::config;
+use volya_engine::core::particles::random::Shared;
+use volya_engine::core::simulation::saving::{read_save, spawn_binding};
+use volya_engine::core::simulation::{NO_ID, Simulation};
+use volya_engine::core::vfs::db::DbVfs;
+use volya_engine::core::vfs::{StdVfs, Vfs, read};
+use volya_engine::data::GameData;
+use volya_engine::level::new_game_offline_simulation;
+use volya_engine_formats::chunks::Chunks;
+use volya_engine_formats::object::ObjectRecord;
+use volya_engine_formats::sav::{MenuData, Save, read_container};
+use volya_engine_formats::ui::Resolution;
+
+fn with_game(test: impl FnOnce(&dyn Vfs, &GameData)) {
+    let Some(archives) = gog_archives::archives() else {
+        return;
+    };
+    let root = StdVfs::new(archives[0].file.parent().unwrap());
+    let tree = DbVfs::open_game(&root, Some("mods")).unwrap();
+    let data = GameData::read(&tree, None, Resolution::new(1024, 768)).unwrap();
+    test(&tree, &data);
+}
+
+/// The ids section 7.1 writes: an object that can be saved whose parent,
+/// if any, is written too.
+fn saved_ids(sim: &Simulation) -> HashSet<u16> {
+    fn saved(sim: &Simulation, id: u16, memo: &mut HashMap<u16, bool>) -> bool {
+        if let Some(&s) = memo.get(&id) {
+            return s;
+        }
+        let o = sim.object(id).unwrap();
+        let parent = o.record.header.parent_id;
+        let s = o.record.can_be_saved()
+            && (parent == NO_ID || sim.object(parent).is_some() && saved(sim, parent, memo));
+        memo.insert(id, s);
+        s
+    }
+    let mut memo = HashMap::new();
+    sim.objects()
+        .map(|o| o.id)
+        .filter(|&id| saved(sim, id, &mut memo))
+        .collect()
+}
+
+#[test]
+fn a_new_game_saved_and_read_back() {
+    with_game(|tree, data| {
+        let sim = new_game_offline_simulation(tree, data, &Shared::new(1)).unwrap();
+        let alife = config::load(tree, "gamedata/config/alife.ltx").unwrap();
+        let clock = GameClock::new_game(&alife).unwrap();
+        let spawn_file = read(tree, "gamedata/spawns/all.spawn").unwrap();
+        let binding = spawn_binding("all", &spawn_file).unwrap();
+
+        let start = Instant::now();
+        let save = sim.save(clock.game_time(), binding).unwrap();
+        let built = start.elapsed();
+        let start = Instant::now();
+        let file = save.write().unwrap();
+        eprintln!(
+            "{} records saved: built in {built:.1?}, written ({} bytes) in {:.1?}",
+            save.objects.len(),
+            file.len(),
+            start.elapsed()
+        );
+
+        // Section 15's invariants.
+        assert_eq!(file[..8], [0xff, 0xff, 0xff, 0xff, 3, 0, 0, 0]);
+        let body = read_container(&file).unwrap();
+        assert_eq!(file[8..12], (body.len() as u32).to_le_bytes());
+        let chunks = Chunks::parse(&body).unwrap();
+        let ids: Vec<u32> = chunks.iter().map(|c| c.id()).collect();
+        assert_eq!(ids, [0, 5, 1, 2, 9]);
+        assert_eq!(chunks.find(0).unwrap().payload, [3, 0, 0, 0]);
+        let time = chunks.find(5).unwrap().payload;
+        assert_eq!(time.len(), 16);
+        assert_eq!(time[..8], 63_471_533_400_000u64.to_le_bytes());
+        // The spawn binding of this edition (section 15): 69,164 bytes.
+        assert_eq!(chunks.find(1).unwrap().payload.len(), 69_164);
+
+        let read = Save::read(&file).unwrap();
+        assert_eq!(read, save);
+        let menu = MenuData::read(&file).unwrap();
+        assert_eq!(menu.first, read.objects[0]);
+        let identifier = read.spawn_binding.identifier;
+        let loaded = read_save(&read, identifier, &data.system).unwrap();
+        assert_eq!(loaded.game_time, clock.game_time());
+
+        let player = &loaded.records[0];
+        assert_eq!(player.header.section, "actor");
+        assert_eq!(player.header.flags & 0x09, 0x09);
+        assert_eq!(player.object.object_block().direct_control, 1);
+        let mut written = HashSet::new();
+        for r in &loaded.records {
+            let h = &r.header;
+            assert_eq!((h.version, h.script_version), (118, 7), "{}", h.name);
+            assert_eq!(h.flags & 0x21, 0x21, "{}", h.name);
+            assert_ne!(r.class_id.as_str(), "II_BOLT");
+            // Every child follows its parent; parentless ones in increasing id.
+            assert!(
+                h.parent_id == NO_ID || written.contains(&h.parent_id),
+                "{}",
+                h.name
+            );
+            assert!(written.insert(h.id), "{}: written twice", h.name);
+            // The same record the simulation holds, flags bits 0x20 and
+            // 0x01 set and script version 7.
+            let mut expected: ObjectRecord = sim.object(h.id).unwrap().record.clone();
+            expected.header.flags |= 0x21;
+            expected.header.script_version = 7;
+            assert_eq!(*r, expected);
+        }
+        let roots: Vec<u16> = loaded
+            .records
+            .iter()
+            .filter(|r| r.header.parent_id == NO_ID)
+            .map(|r| r.header.id)
+            .collect();
+        assert!(roots.is_sorted());
+        assert_eq!(written, saved_ids(&sim));
+    });
+}
