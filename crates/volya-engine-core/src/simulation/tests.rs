@@ -837,15 +837,50 @@ fn the_level_vertex_for_a_point() {
 /// order, as written; and read back for loading (11.2).
 #[test]
 fn a_save_of_the_simulation_and_reading_it_back() {
-    use saving::read_save;
+    use saving::{SpawnPlayerUpdate, read_save};
+    use volya_engine_formats::object::{CompressedVector, PlayerPhysics, PlayerUpdate};
     use volya_engine_formats::sav::{GameTime, Save, SpawnBinding};
 
     let saved = |mut r: ObjectRecord, flags: u32| {
         r.object.object_block_mut().state_flags = flags;
         r
     };
+    fn player_update(r: &mut ObjectRecord) -> &mut PlayerUpdate {
+        match &mut r.object {
+            Object::Player(p) => &mut p.update,
+            _ => unreachable!(),
+        }
+    }
+    // The player's update as the simulation holds it, and as all.spawn
+    // does (sav.md 7.4.2): the save takes the movement and physics fields
+    // from all.spawn, the Creature update and the radiation from the
+    // player.
+    let mut player = actor([0.35, 0.0, 0.35], 0, 0);
+    player_update(&mut player).radiation = 0.25;
+    let mut spawn_player = actor([0.0; 3], 0, 0);
+    let u = player_update(&mut spawn_player);
+    u.creature.health = 0.5;
+    u.radiation = 0.75;
+    u.movement_state = 0x0102;
+    u.acceleration = CompressedVector {
+        direction: 0x0304,
+        magnitude: 1.5,
+    };
+    u.velocity = CompressedVector {
+        direction: 0x0506,
+        magnitude: 2.5,
+    };
+    u.active_weapon = 3;
+    u.physics = PlayerPhysics::State {
+        enabled: 1,
+        vectors: [[1.0, 2.0, 3.0]; 5],
+        floats: [4.0; 4],
+    };
+    let spawn_update = u.clone();
+    let spawn_player = SpawnPlayerUpdate::new(&spawn_player).unwrap();
+    assert!(SpawnPlayerUpdate::new(&bread(1, 3)).is_err());
     let records = vec![
-        actor([0.35, 0.0, 0.35], 0, 0),
+        player,
         saved(bread(1, 3), 0x207),
         // Not saved, so its child is not either.
         inventory_box(2, 0, 0, [0.0; 3]),
@@ -864,7 +899,7 @@ fn a_save_of_the_simulation_and_reading_it_back() {
         normal_time_factor: 10.0,
     };
     let binding = SpawnBinding::new("all", [5; 16], 9);
-    let save = sim.save(time, binding.clone()).unwrap();
+    let save = sim.save(time, binding.clone(), &spawn_player).unwrap();
     assert_eq!(save.simulation_version, 3);
     assert_eq!(save.game_time, time);
     assert_eq!(save.spawn_binding, binding);
@@ -888,6 +923,14 @@ fn a_save_of_the_simulation_and_reading_it_back() {
         // Flags bits 0x20 and 0x01 set, the others kept; script version 7.
         expected.header.flags |= 0x21;
         expected.header.script_version = 7;
+        if r.header.id == ACTOR_ID {
+            let u = player_update(&mut expected);
+            *u = PlayerUpdate {
+                creature: u.creature.clone(),
+                radiation: 0.25,
+                ..spawn_update.clone()
+            };
+        }
         assert_eq!(*r, expected);
     }
     // The player keeps bit 0x08; client data as each record holds it (the
@@ -900,7 +943,10 @@ fn a_save_of_the_simulation_and_reading_it_back() {
     let paths = PatrolPaths::from_paths(Vec::new());
     let mut again = Simulation::new(Graph::new(world()), paths, config(3.0, 5.0));
     again.load(loaded.records, &system).unwrap();
-    assert_eq!(again.save(time, binding.clone()).unwrap(), save);
+    assert_eq!(
+        again.save(time, binding.clone(), &spawn_player).unwrap(),
+        save
+    );
 
     // Another spawn file's identifier.
     let err = read_save(&read, [6; 16], &system).unwrap_err();
@@ -929,5 +975,5 @@ fn a_save_of_the_simulation_and_reading_it_back() {
     let mut sim = Simulation::new(Graph::new(world()), paths, config(3.0, 5.0));
     let boxed = saved(inventory_box(3, 0, 0, [0.0; 3]), 0x207);
     sim.load(vec![boxed], &system).unwrap();
-    assert!(sim.save(time, binding).is_err());
+    assert!(sim.save(time, binding, &spawn_player).is_err());
 }

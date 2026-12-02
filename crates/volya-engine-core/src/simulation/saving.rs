@@ -8,14 +8,15 @@
 //! Every record is written as the simulation holds it (each is changed in
 //! place, docs/architecture/simulation.md): the records of systems not
 //! built yet carry the original's values, all.spawn's or the last a built
-//! system applied.
+//! system applied. The player update block's movement and physics fields
+//! are all.spawn's ([`SpawnPlayerUpdate`], a fake until #1409).
 
 use std::collections::HashMap;
 use std::io;
 
 use volya_engine_formats::object::{
-    FLAG_LOCAL, FLAG_PLAYER, FLAG_VERSION, Kind, NOT_IN_SAVES, ObjectRecord, SCRIPT_VERSION,
-    section,
+    FLAG_LOCAL, FLAG_PLAYER, FLAG_VERSION, Kind, NOT_IN_SAVES, Object, ObjectRecord, PlayerUpdate,
+    SCRIPT_VERSION, section,
 };
 use volya_engine_formats::sav::{
     GameTime, RawRecord, Registries, SIMULATION_VERSION, Save, SpawnBinding, empty_registries,
@@ -36,6 +37,42 @@ pub fn spawn_binding(name: &str, spawn_file: &[u8]) -> io::Result<SpawnBinding> 
     ))
 }
 
+/// The player update block as the player's record in all.spawn holds it
+/// (sav.md 7.4.2, 10.2), for the fields a save writes from it: the
+/// movement state, acceleration, velocity, active weapon, and the physics
+/// element count with what follows. The Creature update and the radiation
+/// are the player's own.
+// TODO(#1409): a lightweight fake of sav.md 7.4.2's player update block:
+// a save writes all.spawn's values for these fields instead of the
+// player's movement state, acceleration and velocity (compressed
+// direction), active slot and `m` = 0, which 7.4.2 states; loading reads
+// past them (7.4.2: the online player takes none of them on load).
+#[derive(Clone, Debug, PartialEq)]
+pub struct SpawnPlayerUpdate(PlayerUpdate);
+
+impl SpawnPlayerUpdate {
+    /// From the player's record in all.spawn.
+    pub fn new(spawn_player: &ObjectRecord) -> io::Result<Self> {
+        match &spawn_player.object {
+            Object::Player(p) => Ok(Self(p.update.clone())),
+            _ => Err(invalid(format!(
+                "{}: not the player's record",
+                spawn_player.header.name
+            ))),
+        }
+    }
+
+    /// `update` with all.spawn's movement and physics fields.
+    fn apply(&self, update: &mut PlayerUpdate) {
+        let s = &self.0;
+        update.movement_state = s.movement_state;
+        update.acceleration = s.acceleration;
+        update.velocity = s.velocity;
+        update.active_weapon = s.active_weapon;
+        update.physics = s.physics.clone();
+    }
+}
+
 impl Simulation {
     /// The save of the simulation as it stands (sav.md 11.3): chunk 0 with
     /// version 3, `game_time` as chunk 5, `spawn_binding` as chunk 1, and
@@ -44,14 +81,20 @@ impl Simulation {
     /// each child only if it can be saved too. The player's record must be
     /// the first (7.1), an error otherwise. Each record is written as it
     /// stands, its client data as it holds it (section 8), with flags bits
-    /// 0x20 and 0x01 set, version 118 and script version 7 (7.2).
+    /// 0x20 and 0x01 set, version 118 and script version 7 (7.2); the
+    /// player's update with `spawn_player`'s movement and physics fields.
     ///
     /// A parent's children are written in increasing id: 7.1 writes them
     /// in the order the parent lists them, which no spec gives beyond
     /// creation order at a New Game (offline-simulation.md 8.1, where ids
     /// follow it); the loader needs only that a child follows its parent
     /// (11.3).
-    pub fn save(&self, game_time: GameTime, spawn_binding: SpawnBinding) -> io::Result<Save> {
+    pub fn save(
+        &self,
+        game_time: GameTime,
+        spawn_binding: SpawnBinding,
+        spawn_player: &SpawnPlayerUpdate,
+    ) -> io::Result<Save> {
         let mut children: HashMap<u16, Vec<u16>> = HashMap::new();
         for o in self.objects() {
             let parent = o.parent();
@@ -68,13 +111,14 @@ impl Simulation {
             stack.push(root.id);
             while let Some(id) = stack.pop() {
                 let record = &self.objects[&id].record;
-                if objects.is_empty() && !is_actor(record) {
+                let player = objects.is_empty();
+                if player && !is_actor(record) {
                     return Err(invalid(format!(
                         "the player's record must be the first of a save, not {}'s",
                         record.header.name
                     )));
                 }
-                objects.push(saved_record(record)?);
+                objects.push(saved_record(record, player.then_some(spawn_player))?);
                 if let Some(c) = children.get(&id) {
                     // Pushed last to first, so the first is written next.
                     stack.extend(
@@ -101,9 +145,16 @@ impl Simulation {
 }
 
 /// `record` as a save writes it (7.2): flags bits 0x20 and 0x01 set, the
-/// other bits as it has them, script version 7.
-fn saved_record(record: &ObjectRecord) -> io::Result<RawRecord> {
+/// other bits as it has them, script version 7; the player's (with
+/// `spawn_player`) with all.spawn's movement and physics fields.
+fn saved_record(
+    record: &ObjectRecord,
+    spawn_player: Option<&SpawnPlayerUpdate>,
+) -> io::Result<RawRecord> {
     let mut record = record.clone();
+    if let (Some(s), Object::Player(p)) = (spawn_player, &mut record.object) {
+        s.apply(&mut p.update);
+    }
     record.header.flags |= FLAG_VERSION | FLAG_LOCAL;
     record.header.script_version = SCRIPT_VERSION;
     let (spawn, update) = record.write()?;

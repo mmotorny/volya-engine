@@ -12,8 +12,10 @@
 mod gog_archives;
 
 use std::collections::{HashMap, HashSet};
+use std::ops::ControlFlow;
 use std::time::Instant;
 
+use volya_engine::core::character::PLAYER_ID;
 use volya_engine::core::clock::GameClock;
 use volya_engine::core::config;
 use volya_engine::core::particles::random::Shared;
@@ -22,10 +24,11 @@ use volya_engine::core::simulation::{NO_ID, Simulation};
 use volya_engine::core::vfs::db::DbVfs;
 use volya_engine::core::vfs::{StdVfs, Vfs, read};
 use volya_engine::data::GameData;
-use volya_engine::level::new_game_offline_simulation;
+use volya_engine::level::{new_game_offline_simulation, spawn_player_update};
 use volya_engine_formats::chunks::Chunks;
-use volya_engine_formats::object::ObjectRecord;
+use volya_engine_formats::object::{Object, ObjectRecord};
 use volya_engine_formats::sav::{MenuData, Save, read_container};
+use volya_engine_formats::spawn;
 use volya_engine_formats::ui::Resolution;
 
 fn with_game(test: impl FnOnce(&dyn Vfs, &GameData)) {
@@ -62,14 +65,17 @@ fn saved_ids(sim: &Simulation) -> HashSet<u16> {
 #[test]
 fn a_new_game_saved_and_read_back() {
     with_game(|tree, data| {
-        let sim = new_game_offline_simulation(tree, data, &Shared::new(1)).unwrap();
+        let mut sim = new_game_offline_simulation(tree, data, &Shared::new(1)).unwrap();
         let alife = config::load(tree, "gamedata/config/alife.ltx").unwrap();
         let clock = GameClock::new_game(&alife).unwrap();
         let spawn_file = read(tree, "gamedata/spawns/all.spawn").unwrap();
         let binding = spawn_binding("all", &spawn_file).unwrap();
+        let spawn_player = spawn_player_update(&spawn_file, &data.system).unwrap();
 
         let start = Instant::now();
-        let save = sim.save(clock.game_time(), binding).unwrap();
+        let save = sim
+            .save(clock.game_time(), binding.clone(), &spawn_player)
+            .unwrap();
         let built = start.elapsed();
         let start = Instant::now();
         let file = save.write().unwrap();
@@ -134,5 +140,43 @@ fn a_new_game_saved_and_read_back() {
             .collect();
         assert!(roots.is_sorted());
         assert_eq!(written, saved_ids(&sim));
+
+        // The player's update as a save writes it (sav.md 7.4.2, a fake):
+        // all.spawn's bytes for the movement state, acceleration and
+        // velocity, the active weapon and the physics element count (0,
+        // sav.md 7.4.2) whatever the player's record holds; the Creature
+        // update and the radiation are the player's own.
+        let Object::Player(p) = &mut sim.object_mut(PLAYER_ID).unwrap().record.object else {
+            panic!("object 0 is not the player");
+        };
+        p.update.creature.health = 0.5;
+        p.update.radiation = 0.25;
+        p.update.movement_state ^= 0xFFFF;
+        p.update.acceleration.magnitude += 1.0;
+        p.update.velocity.direction ^= 0xFFFF;
+        p.update.active_weapon ^= 0xFF;
+        let moved = sim.save(clock.game_time(), binding, &spawn_player).unwrap();
+        let actor = spawn::actor_start(&spawn_file).unwrap();
+        let mut original = None;
+        spawn::for_each_record(&spawn_file, |r| {
+            if r.index != actor.index {
+                return Ok(ControlFlow::Continue(()));
+            }
+            original = Some(r.update.to_vec());
+            Ok(ControlFlow::Break(()))
+        })
+        .unwrap();
+        let original = original.unwrap();
+        let written = &moved.objects[0].update;
+        assert_eq!(written.len(), original.len());
+        let n = written.len();
+        // From the end: `u16` element count, `u8` active weapon, `float`
+        // radiation, then 14 bytes of movement state, acceleration and
+        // velocity.
+        assert_eq!(original[n - 2..], [0, 0]);
+        assert_eq!(written[n - 3..], original[n - 3..]);
+        assert_eq!(written[n - 7..n - 3], 0.25f32.to_le_bytes());
+        assert_eq!(written[n - 21..n - 7], original[n - 21..n - 7]);
+        assert_ne!(written[..n - 21], original[..n - 21]);
     });
 }
