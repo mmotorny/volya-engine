@@ -53,6 +53,9 @@ pub struct WebMixer {
 /// 4.5 (one run each).
 const PIECE: usize = 256 << 10;
 
+/// A file read taking this long (ms) is logged with its steps' times.
+const SLOW_READ_MS: f64 = 10.0;
+
 impl WebMixer {
     fn new(rate: u32) -> Self {
         Self {
@@ -71,22 +74,48 @@ impl WebMixer {
     /// `check`, `None` unless it is an Ogg Vorbis stream (its headers).
     fn read(&mut self, tree: &dyn Vfs, path: &str, check: bool) -> Option<js_sys::Uint8Array> {
         use std::io::{Read, Seek};
+        let started = crate::now();
         let mut file = tree.open(path).ok()?;
         if check {
             volya_engine::formats::audio::VorbisStream::open(&mut file).ok()?;
             file.rewind().ok()?;
         }
+        let opened = crate::now();
         let size = u32::try_from(file.size()).ok()?;
         let array = js_sys::Uint8Array::new_with_length(size);
         self.piece.resize(PIECE, 0);
+        let (mut read_ms, mut copy_ms, mut slowest_piece_ms) = (0.0, 0.0, 0.0f64);
         let mut at = 0;
         while at < size {
             let n = (PIECE as u32).min(size - at) as usize;
+            let t = crate::now();
             file.read_exact(&mut self.piece[..n]).ok()?;
+            let read = crate::now();
             array
                 .subarray(at, at + n as u32)
                 .copy_from(&self.piece[..n]);
+            copy_ms += crate::now() - read;
+            read_ms += read - t;
+            slowest_piece_ms = slowest_piece_ms.max(read - t);
             at += n as u32;
+        }
+        let total = crate::now() - started;
+        // A file read long enough to show in a frame (#1383): which file
+        // and which step, opening (with any decompression and the
+        // headers' check), reading through the game tree (and its slowest
+        // piece, telling one late I/O reply from slow reading throughout),
+        // or copying into JavaScript memory.
+        if total >= SLOW_READ_MS {
+            tracing::warn!(
+                path,
+                bytes = size,
+                ms = total,
+                open_ms = opened - started,
+                read_ms,
+                slowest_piece_ms,
+                copy_ms,
+                "slow sound read"
+            );
         }
         Some(array)
     }
