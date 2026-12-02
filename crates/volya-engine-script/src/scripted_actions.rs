@@ -1522,7 +1522,17 @@ fn apply(
     // 7.2, 7.3.
     if !a.sound.done {
         if body == Body::Monster && a.sound.monster_sound != NONE {
-            // TODO(#1139): the monster's own sound; not done by this.
+            // The monster's own sound (CH-25 5.2), each time the part is
+            // applied; not done by this.
+            let (id, kind, delay) = (o.id, a.sound.monster_sound, a.sound.delay);
+            let played = (ctx.sounds.borrow_mut()).monster_action_sound(
+                Some(&*o),
+                id,
+                kind,
+                delay,
+                ctx.now(),
+            );
+            played.map_err(|e| ctx.crash("sound", &e))?;
         } else {
             apply_sound(ctx, o, &mut a.sound, done)?;
         }

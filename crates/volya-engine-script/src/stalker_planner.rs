@@ -40,6 +40,8 @@ use crate::object_factory::class_id;
 use crate::services::EngineServices;
 use crate::simulation::AlifeSimulator;
 use crate::simulation::movement::BRAIN_ENTRY;
+use crate::sound::creatures::Times;
+use crate::sound::creatures::requests::{HUMMING, stalker as stalker_sounds};
 use crate::{Error, ErrorKind, Value, call_kept_within};
 use volya_engine_core::simulation::NO_ID;
 use volya_engine_core::simulation::restrictions;
@@ -193,6 +195,38 @@ impl Stalker {
                 arguments: &["access violation"],
             },
         )
+    }
+
+    /// Its sound player asked to play collection `collection` with `times`
+    /// and a drawn sound (CH-25 6, the engine's own request); nothing when
+    /// the sound isn't registered. A sound that can't be made is S1 5's
+    /// fatal error.
+    fn play_sound(&self, collection: u32, times: Times) -> Result<(), String> {
+        let Some(sounds) = &self.sounds else {
+            return Ok(());
+        };
+        let now = self.now();
+        let played = {
+            let objects = self.objects.borrow();
+            let o = objects.get(self.id);
+            sounds
+                .borrow_mut()
+                .request(o, self.id, collection, times, now)
+        };
+        played.map_err(|e| {
+            crate::services::report_fatal(
+                &self.services,
+                &self.fatal,
+                crate::services::Fatal {
+                    function: "play_sound",
+                    file: file!(),
+                    line: line!(),
+                    expression: "fatal error",
+                    description: "<no expression>",
+                    arguments: &[&e],
+                },
+            )
+        })
     }
 
     fn with<R>(&self, f: impl FnOnce(&GameObject) -> R) -> Result<R, String> {
@@ -1041,8 +1075,9 @@ fn build_alife_planner(b: &mut Builder, alife: EnginePart, stalker: &Stalker) ->
 /// control follows it); the hand idle with the best weapon unless it is
 /// strapped, idle without one first; one further movement setting cleared
 /// (TODO(#1795): which is unestablished). Each run: from 30,000 ms after
-/// the start the best weapon strapped; the humming sound (TODO(#1217): no
-/// engine sound requests yet); the task asked for, and the targets toward
+/// the start the best weapon strapped; the humming sound
+/// (`sound_humming` with a start delay of 10,000 … 59,999 ms, CH-25 6);
+/// the task asked for, and the targets toward
 /// its point ([`Stalker::go_to`]). Finishing: the script animations
 /// cleared, the setting set again (TODO(#1795)). The best weapon is CH-20's
 /// choice as `best_weapon()` renews it.
@@ -1074,6 +1109,7 @@ fn smart_terrain_task(st: &Stalker, start: &Cell<u32>, phase: Phase) -> Result<(
                 let best = st.renew_best_weapon()?;
                 st.set_item(OBJECT_STRAP, best)?;
             }
+            st.play_sound(stalker_sounds::HUMMING, HUMMING)?;
             let task = st.task()?;
             st.go_to(task)
         }
@@ -1086,7 +1122,7 @@ fn smart_terrain_task(st: &Stalker, start: &Cell<u32>, phase: Phase) -> Result<(
 /// walking, mental state free; `action_no_alife` also drops the desired
 /// position; the sight update of 3.3 (TODO(#1129)); the strap time
 /// recorded in `strap_time`. Each run: `action_no_alife` plays the humming
-/// sound kind (TODO(#1217): no engine sound requests yet); both ask the
+/// sound kind (as `action_smart_terrain_task`); both ask the
 /// item handler for `idle` with the best weapon, renewed while alive,
 /// before the strap time, and for `strap` or `idle` from it on
 /// (TODO(#1132): no item handler yet).
@@ -1117,6 +1153,9 @@ fn zone_puzzle(
             Ok(())
         }
         Phase::Execute => {
+            if no_alife {
+                st.play_sound(stalker_sounds::HUMMING, HUMMING)?;
+            }
             if st.now() < strap_time.get() && st.alive()? {
                 st.renew_best_weapon()?;
             }
@@ -1128,10 +1167,10 @@ fn zone_puzzle(
 
 /// 3.3, `action_gather_items`. Starting: no desired direction, level
 /// path, detail line, standing, walking, mental state danger; the sounds
-/// stopped (TODO(#1217)) and the item handler's request (TODO(#1132)).
+/// stopped (TODO(#1910)) and the item handler's request (TODO(#1132)).
 /// Each run: with a chosen item, its level vertex and position as the
 /// targets; the sight updated (TODO(#1129)). Finishing: the desired
-/// position dropped; the sounds reset if alive (TODO(#1217)).
+/// position dropped; the sounds reset if alive (TODO(#1910)).
 fn gather_items(st: &Stalker, phase: Phase) -> Result<(), String> {
     match phase {
         Phase::Initialize => st.start_targets(Some(LEVEL_PATH), MENTAL_DANGER),
@@ -1210,7 +1249,7 @@ fn build_anomaly_planner(
     )
 }
 
-/// 3.6, `detect_anomaly`. Starting: the sounds stopped (TODO(#1217)); its
+/// 3.6, `detect_anomaly`. Starting: the sounds stopped (TODO(#1910)); its
 /// duration's end recorded in `until`; the throw target set 10 m ahead
 /// (CH-20's throw; TODO(#1132): no item handler yet). Each run: while the
 /// duration has not passed and no enemy is chosen, the item handler's idle
@@ -1239,7 +1278,7 @@ fn detect_anomaly(
 }
 
 /// 3.5, `get_out_of_anomaly`. Starting: the sounds stopped
-/// (TODO(#1217)); the sight update of 3.3 (TODO(#1129)); level path,
+/// (TODO(#1910)); the sight update of 3.3 (TODO(#1129)); level path,
 /// detail line, standing, walking, mental state danger; the item handler's
 /// request (TODO(#1132)); anomaly = true stored in the anomaly planner's
 /// set. Each run: the same targets; every zone object it touches (1.2),

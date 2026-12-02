@@ -1300,6 +1300,21 @@ mod sound {
     fn the_pseudo_dogs_collection() {
         section(checks::pseudo_dog_collection);
     }
+
+    #[test]
+    fn the_draws() {
+        section(checks::draws);
+    }
+
+    #[test]
+    fn the_monsters_delays() {
+        section(checks::monster_delays);
+    }
+
+    #[test]
+    fn the_engines_requests() {
+        section(checks::deaths);
+    }
 }
 
 /// The simulation registry's checks, one test per section of

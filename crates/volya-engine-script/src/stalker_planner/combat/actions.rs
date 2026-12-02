@@ -4,8 +4,9 @@
 //! The combat planner's actions (docs/behavior/stalker-combat.md 2.1, 6).
 //! Every one begins its start with the engine start (stalker-planner.md
 //! 3.1, [`super::step`]) and the stalker's sounds stopped, and finishes
-//! with stalker-danger.md's common finish (5.1): the sounds and the motion
-//! request have no receiver yet (TODO(#1217), TODO(#1129)).
+//! with stalker-danger.md's common finish (5.1): the sounds stopped and
+//! reset and the motion request have no receiver yet (TODO(#1910),
+//! TODO(#1129)).
 
 use std::cell::Cell;
 use std::rc::Rc;
@@ -230,7 +231,7 @@ fn kill_enemy(c: &Combat, phase: Phase) -> Result<(), String> {
                 (POSITION_HOLDED, false),
                 (ENEMY_DETOURED, false),
             ]);
-            c.attack_sound();
+            c.attack_sound()?;
             c.st.set_in_cover(true)
         }
         Phase::Execute => {
@@ -269,7 +270,7 @@ fn take_cover(c: &Combat, phase: Phase) -> Result<(), String> {
                 && c.sees(enemy)
                 && c.coordinator_members() > 1
             {
-                c.play(Sound::Backup);
+                c.play(Sound::Backup)?;
             }
             Ok(())
         }
@@ -407,7 +408,7 @@ fn hold_position(c: &Combat, phase: Phase, timing: &Timing) -> Result<(), String
             // Step 4.
             if c.detour_marks() > 0 {
                 if c.can_fire()? {
-                    c.play(Sound::NeedBackup);
+                    c.play(Sound::NeedBackup)?;
                     c.fire_when_facing()?;
                 } else {
                     c.aim_by_distance()?;
@@ -448,7 +449,7 @@ fn detour(c: &Combat, phase: Phase) -> Result<(), String> {
                 c.me(|s| s.coordinator_cover = None)?;
             }
             if c.enemy()?.is_some_and(|e| c.human(e)) && c.coordinator_members() > 1 {
-                c.play(Sound::Detour);
+                c.play(Sound::Detour)?;
             }
             Ok(())
         }
@@ -510,7 +511,7 @@ fn search_enemy(c: &Combat, phase: Phase, timing: &Timing) -> Result<(), String>
             c.destination(record)?;
             if c.path_completed() {
                 if c.no_combat_member_talking() {
-                    c.play(Sound::Search);
+                    c.play(Sound::Search)?;
                 }
                 if timing.passed(c) {
                     c.group_mut(|g| g.memory.enable(enemy, false));
@@ -564,7 +565,7 @@ fn retreat(c: &Combat, phase: Phase) -> Result<(), String> {
                     }
                 },
             }
-            c.play(Sound::Panic);
+            c.play(Sound::Panic)?;
             Ok(())
         }
         _ => Ok(()),
@@ -692,7 +693,7 @@ fn kill_if_player_on_the_path(c: &Combat, phase: Phase) -> Result<(), String> {
                 (POSITION_HOLDED, false),
                 (ENEMY_DETOURED, false),
             ]);
-            c.attack_sound();
+            c.attack_sound()?;
             c.st.set_in_cover(true)
         }
         Phase::Execute => {
@@ -753,7 +754,7 @@ fn critically_wounded(c: &Combat, phase: Phase) -> Result<(), String> {
             };
             c.item(IDLE, c.best_weapon()?, rule)?;
             c.sight(SIGHT_CURRENT, None, None, (true, true), None)?;
-            c.play(Sound::Injuring);
+            c.play(Sound::Injuring)?;
             Ok(())
         }
         Phase::Execute => Ok(()),

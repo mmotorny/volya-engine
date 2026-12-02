@@ -16,9 +16,10 @@
 //!   (TODO(#1132));
 //! - the coordinator's wounded list and enemy list (TODO(#1856)).
 //!
-//! The sound kinds the actions play, the stalker's sounds stopped and reset
-//! and the sight's scripted looks have no receiver yet (TODO(#1217),
-//! TODO(#1129)).
+//! The sound kinds the actions play are the engine's own requests to the
+//! stalker's sound player (CH-25 6, `Combat::play`); the stalker's sounds
+//! stopped and reset (TODO(#1910)) and the sight's scripted looks
+//! (TODO(#1129)) have no receiver yet.
 
 mod actions;
 pub mod rating;
@@ -40,6 +41,7 @@ use crate::game_object::{GameObject, GameObjects, Kinds};
 use crate::inventory::{self, WeaponChoice};
 use crate::level::CoverPoint;
 use crate::level::cover_evaluators::{Kind, Threat};
+use crate::sound::creatures::Times;
 use crate::{Error, ErrorKind};
 use volya_engine_core::creature_memory::{Place, danger_type};
 
@@ -141,18 +143,33 @@ type Queue = ((i32, i32), (u32, u32));
 /// conventions).
 const NO_QUEUE: Queue = ((-1, -1), (300, 300));
 
-/// The sound kinds the actions play (5.5, `stalker_ids`).
+/// The sound kinds the actions play (2.3, 5.5, 6; `stalker_ids`).
 #[derive(Clone, Copy, Debug)]
 enum Sound {
-    Injuring = 2,
-    Alarm = 4,
-    Backup = 8,
-    Detour = 9,
-    Search = 10,
-    Panic = 13,
-    NeedBackup = 18,
-    KillWounded = 20,
+    /// `sound_injuring` (2), 6.14.
+    Injuring,
+    /// `sound_alarm` (4), 2.3.
+    Alarm,
+    /// `sound_backup` (8), 6.4.
+    Backup,
+    /// `sound_detour` (9), 6.7.
+    Detour,
+    /// The search sound (5.5): `sound_search1_with_allies` (10) or
+    /// `sound_search1_no_allies` (11).
+    Search,
+    /// The panic sound (5.5): `sound_panic_human` (13) or
+    /// `sound_panic_monster` (14).
+    Panic,
+    /// `sound_need_backup` (18), 6.6.
+    NeedBackup,
+    /// `sound_kill_wounded` (20), 7.
+    KillWounded,
 }
+
+/// The attack sound's kinds (5.5): `sound_attack_no_allies` (5) and its
+/// values.
+const ATTACK_NO_ALLIES: u32 = 5;
+const ATTACK_TIMES: Times = Times::of(0, 0, 6_000, 4_000);
 
 /// A cover search a combat action makes around the stalker's position
 /// (5.3, 6.5, 6.7, 6.9): its evaluator (5.6) with what it is given, the
@@ -418,13 +435,46 @@ impl Combat {
         !self.combat_members().iter().any(|&m| self.talking(m))
     }
 
-    /// Plays a sound kind (5.5). TODO(#1217): the engine's own creature
-    /// sound requests have no receiver yet.
-    fn play(&self, _sound: Sound) {}
+    /// Plays a sound kind with its five values (5.5; CH-25 6: the start
+    /// delay's maximum and minimum, the pause's, and the index −1, a drawn
+    /// sound).
+    fn play(&self, sound: Sound) -> Result<(), String> {
+        let (kind, times) = match sound {
+            Sound::Injuring => (2, Times::NONE),
+            Sound::Alarm => (4, Times::NONE),
+            Sound::Backup => (8, Times::of(0, 0, 6_000, 4_000)),
+            Sound::Detour => (9, Times::NONE),
+            Sound::Search => {
+                let kind = if self.combat_members().len() > 1 {
+                    10
+                } else {
+                    11
+                };
+                (kind, Times::of(0, 0, 10_000, 10_000))
+            }
+            Sound::Panic => {
+                let human = self.enemy()?.is_some_and(|e| self.human(e));
+                (if human { 13 } else { 14 }, Times::of(0, 0, 10_000, 0))
+            }
+            Sound::NeedBackup => (18, Times::of(3_000, 3_000, 10_000, 10_000)),
+            Sound::KillWounded => (20, Times::NONE),
+        };
+        self.st.play_sound(kind, times)
+    }
 
-    /// The attack sound (5.5). TODO(#1217): no receiver; which kind it is
-    /// reads the coordinator's enemy list (TODO(#1856)).
-    fn attack_sound(&self) {}
+    /// The attack sound (5.5): when the enemy is human and no combat member
+    /// is talking, `sound_attack_no_allies` with fewer than two combat
+    /// members. With more, which kind it is reads the coordinator's enemy
+    /// list (TODO(#1856)): nothing is played.
+    fn attack_sound(&self) -> Result<(), String> {
+        if !self.enemy()?.is_some_and(|e| self.human(e)) || !self.no_combat_member_talking() {
+            return Ok(());
+        }
+        if self.combat_members().len() < 2 {
+            return self.st.play_sound(ATTACK_NO_ALLIES, ATTACK_TIMES);
+        }
+        Ok(())
+    }
 
     // Movement (X 3).
 
@@ -1111,7 +1161,7 @@ impl Combat {
             && self.coordinator_members() > 1
             && !self.stored(USE_SUDDENNESS)
         {
-            self.play(Sound::Alarm);
+            self.play(Sound::Alarm)?;
         }
         // Step 7.
         let id = self.id();

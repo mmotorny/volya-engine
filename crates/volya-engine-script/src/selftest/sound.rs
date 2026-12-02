@@ -61,6 +61,9 @@ pub const SECTIONS: &[(&str, Check)] = &[
         "CH-25 5.1 the pseudo-dog's collection",
         pseudo_dog_collection,
     ),
+    ("CH-25 3 the draws", draws),
+    ("CH-25 5.2 the monsters' delays", monster_delays),
+    ("CH-25 6 the engine's requests", deaths),
 ];
 
 /// Runs every check; `Err` lists the failures.
@@ -1119,4 +1122,276 @@ pub fn pseudo_dog_collection() -> Result<(), String> {
         .map(|(i, _)| i)
         .collect();
     ensure(wrong.is_empty(), || format!("old corpse cases {wrong:?}"))
+}
+
+/// Object `id`'s queued sounds: (its sound's name, start, stop).
+fn queued_of(t: &State, id: u16) -> Vec<(String, u32, u32)> {
+    let s = t.sounds.borrow();
+    let queued = (s.creatures.players.get(&id)).map_or(Vec::new(), |p| p.queued.clone());
+    (queued.iter())
+        .map(|q| {
+            let name = s.sound(q.key).map_or(Vec::new(), |x| x.name.clone());
+            (String::from_utf8_lossy(&name).into_owned(), q.start, q.stop)
+        })
+        .collect()
+}
+
+/// Object `id`'s queued sounds removed and discarded.
+fn clear_queued(t: &State, id: u16) {
+    let mut s = t.sounds.borrow_mut();
+    let queued = (s.creatures.players.get_mut(&id)).map(|p| std::mem::take(&mut p.queued));
+    for q in queued.unwrap_or_default() {
+        s.discard(q.key);
+    }
+}
+
+/// The length of our sound file `name`, ms.
+fn length(name: &str) -> u32 {
+    FILES.iter().find(|f| f.0 == name).map_or(0, |f| f.1 as u32)
+}
+
+/// CH-25 3: with three or more sounds the pick never repeats the last
+/// index, drawn or given; the delays draw from the player's own state,
+/// which a request without delays leaves as it is.
+pub fn draws() -> Result<(), String> {
+    use crate::sound::creatures::Draw;
+    let mut t = state()?;
+    check_lua(
+        &mut t,
+        "CH-25 3",
+        r#"
+        stalker:sound_prefix("talk\\")
+        stalker:add_sound("hello", 2, 0, 2, 1, 7)
+        "#,
+    )?;
+    let mut picked = Vec::new();
+    for i in 0..24 {
+        let play = if i == 12 {
+            "stalker:play_sound(7, 0, 0, 0, 0, 1)"
+        } else {
+            "stalker:play_sound(7)"
+        };
+        check_lua(&mut t, "pick", play)?;
+        picked.push(queued_of(&t, STALKER).first().map(|q| q.0.clone()));
+        clear_queued(&t, STALKER);
+    }
+    // Only the given index (the 13th) may repeat the one before it.
+    let repeats = (picked.windows(2).enumerate()).any(|(i, w)| i + 1 != 12 && w[0] == w[1]);
+    ensure(
+        picked.iter().all(Option::is_some)
+            && !repeats
+            && picked[12].as_deref() == Some("talk\\hello0"),
+        || format!("picked {picked:?}"),
+    )?;
+    let player = |t: &State| t.sounds.borrow().creatures.players[&STALKER].draw;
+    ensure(player(&t) == Draw(0), || "no delays, no draw".into())?;
+    check_lua(&mut t, "delays", "stalker:play_sound(7, 1000, 0, 500, 0)")?;
+    let mut want = Draw(0);
+    let (d1, d2) = (want.between(0, 1000), want.between(0, 500));
+    let q = queued_of(&t, STALKER);
+    let ok = q.len() == 1 && (q[0].1, q[0].2) == (d1, d1 + length(&q[0].0) + d2);
+    ensure(ok && player(&t) == want, || {
+        format!("the player's draws: {q:?}, want {d1} and {d2}")
+    })
+}
+
+/// The dog's section for CH-25 5.2: collections and delays.
+const DOG_SOUNDS: &str = "[dog]\r\nsound_idle = a\r\nsound_distant_idle = talk\\bye\r\n\
+    sound_aggressive = talk\\hello\r\nsound_attack_hit = b1\r\nsound_take_damage = b1\r\n\
+    idle_sound_delay = 1000\r\ndistant_idle_sound_delay = 4000\r\nattack_sound_delay = 2000\r\n\
+    distant_idle_sound_range = 30\r\n";
+
+type Requested = Option<(String, u32)>;
+
+/// CH-25 5.2: the pause bound round(delay · √(1 + n)); a state sound's
+/// collection, bound and last kind; a script action's monster sound.
+pub fn monster_delays() -> Result<(), String> {
+    use crate::sound::creatures::Draw;
+    use crate::sound::creatures::requests::{monster, pause_bound};
+    let bounds = (
+        pause_bound(80_000, 0),
+        pause_bound(80_000, 3),
+        pause_bound(1000, 1),
+    );
+    ensure(bounds == (80_000, 160_000, 1414), || {
+        format!("pause_bound {bounds:?}")
+    })?;
+    let t = state()?;
+    t.services.borrow_mut().device.frame(100, 0.0, false);
+    let config = ltx::parse(DOG_SOUNDS.as_bytes()).map_err(|e| e.to_string())?;
+    let dog = config.section("dog");
+    (t.sounds.borrow_mut()).register_monster_collections(DOG, "SM_DOG_S", false, dog)?;
+    let seed = u32::MAX;
+    // Asks as `f` does with the draw state at `seed`: the queued sound's
+    // name and its pause (stop − start − length).
+    let request = |f: &dyn Fn(&mut ScriptSounds, &GameObjects) -> Result<(), String>| {
+        clear_queued(&t, DOG);
+        {
+            let mut s = t.sounds.borrow_mut();
+            if let Some(p) = s.creatures.players.get_mut(&DOG) {
+                p.draw = Draw(seed);
+            }
+            f(&mut s, &t.objects.borrow())?;
+        }
+        let q = queued_of(&t, DOG);
+        let got: Requested =
+            (q.first()).map(|(n, start, stop)| (n.clone(), stop - start - length(n)));
+        Ok::<_, String>(got)
+    };
+    let pause = |bound: u32| Draw(seed).between(0, bound);
+    let state = |kind: u32, no_delay: bool, group: usize, distance: f32| {
+        request(&|s, o| {
+            s.monster_state_sound(o.get(DOG), DOG, kind, no_delay, group, distance, 100)
+        })
+    };
+    let last = || t.sounds.borrow().creatures.monsters[&DOG].last;
+    // The first aggressive sound is the attack hit, without delays; the
+    // next the aggressive one, with the attack delay's bound.
+    let got = state(monster::AGGRESSIVE, false, 3, 10.0)?;
+    ensure(got == Some(("b1".into(), 0)) && last() == Some(3), || {
+        format!("attack hit {got:?}")
+    })?;
+    let got = state(monster::AGGRESSIVE, false, 3, 10.0)?;
+    let want = pause(pause_bound(2000, 3));
+    ensure(
+        got.as_ref()
+            .is_some_and(|(n, p)| n.starts_with("talk\\hello") && *p == want),
+        || format!("aggressive {got:?}, want a pause of {want}"),
+    )?;
+    // Idle within the range, distant idle beyond it, no delay.
+    let got = state(monster::IDLE, false, 0, 30.0)?;
+    ensure(
+        got.as_ref()
+            .is_some_and(|(n, p)| n.starts_with('a') && *p == pause(1000))
+            && last() == Some(1),
+        || format!("idle {got:?}"),
+    )?;
+    let got = state(monster::IDLE, false, 1, 30.5)?;
+    ensure(
+        got == Some(("talk\\bye".into(), pause(pause_bound(4000, 1)))) && last() == Some(12),
+        || format!("distant idle {got:?}"),
+    )?;
+    let got = state(monster::IDLE, true, 1, 30.5)?;
+    ensure(got == Some(("talk\\bye".into(), 0)), || {
+        format!("no delay {got:?}")
+    })?;
+    // A kind without a delay: no pause.
+    let got = state(monster::TAKE_DAMAGE, false, 0, 0.0)?;
+    ensure(got == Some(("b1".into(), 0)), || {
+        format!("take damage {got:?}")
+    })?;
+    // A script action's monster sound: its own delay, the kind's for −1,
+    // none for the attack hit; nothing for other kinds.
+    let action = |kind: i32, delay: i32| {
+        request(&|s, o| s.monster_action_sound(o.get(DOG), DOG, kind, delay, 100))
+    };
+    let got = action(1, 500)?;
+    ensure(got.as_ref().is_some_and(|(_, p)| *p == pause(500)), || {
+        format!("action idle {got:?}")
+    })?;
+    let got = action(1, -1)?;
+    ensure(got.as_ref().is_some_and(|(_, p)| *p == pause(1000)), || {
+        format!("action idle, its own delay {got:?}")
+    })?;
+    let got = action(4, 500)?;
+    ensure(got == Some(("b1".into(), 0)), || {
+        format!("action attack hit {got:?}")
+    })?;
+    let got = action(12, 500)?;
+    ensure(got.is_none(), || format!("action distant idle {got:?}"))
+}
+
+/// The stalker's section for CH-25 6: every collection key, the deaths'
+/// and the hit's own sounds.
+fn stalker_sounds() -> String {
+    use crate::sound::creatures::STALKER_COLLECTIONS;
+    let mut text = String::from("[stalker]\r\nbone_head = bip01_head\r\n");
+    for c in &STALKER_COLLECTIONS {
+        let value = match c.key {
+            "sound_death" => "a",
+            "sound_anomaly_death" => "b1",
+            "sound_hit" => "talk\\hello",
+            _ => "talk\\bye",
+        };
+        text.push_str(&format!("{} = {value}\r\n", c.key));
+    }
+    text
+}
+
+/// The hit state of a creature of `kind` whose `killer_clsids` is
+/// `ZS_MINCE`.
+fn hit_state(
+    kind: volya_engine_core::creature_hits::CreatureKind,
+) -> Result<volya_engine_core::creature_hits::CreatureHits, String> {
+    use volya_engine_core::creature_hits::{CreatureHitConfig, CreatureHits, ModelHits};
+    let text = b"[ones]\nburn_immunity = 1\nstrike_immunity = 1\nshock_immunity = 1\n\
+        wound_immunity = 1\nradiation_immunity = 1\ntelepatic_immunity = 1\n\
+        chemical_burn_immunity = 1\nexplosion_immunity = 1\nfire_wound_immunity = 1\n[c]\nimmunities_sect = ones\nhealth_hit_part = 1\n\
+        power_hit_part = 0.5\ncritical_wound_threshold = -1\ncritical_wound_decrease_quant = 0\n\
+        killer_clsids = ZS_MINCE\n";
+    let system = ltx::parse(text).map_err(|e| e.to_string())?;
+    let config = CreatureHitConfig::read(&system, "c", kind).map_err(|e| e.to_string())?;
+    CreatureHits::new(config, Vec::new(), ModelHits::default(), 1.0, 1.0, 1)
+        .map_err(|e| e.to_string())
+}
+
+/// CH-25 6: the humming's start delay; a stalker's death clears its mask,
+/// its death cry removing whatever was queued; the anomaly cry when the
+/// killer's class id is among the `killer_clsids`, for a monster too.
+pub fn deaths() -> Result<(), String> {
+    use crate::object_factory::class_id;
+    use crate::sound::creatures::requests::{HUMMING, stalker};
+    use volya_engine_core::creature_hits::CreatureKind;
+    let mut t = state()?;
+    t.services.borrow_mut().device.frame(100, 0.0, false);
+    let config = ltx::parse(stalker_sounds().as_bytes()).map_err(|e| e.to_string())?;
+    let section = config.section("stalker").ok_or("no section")?;
+    t.sounds
+        .borrow_mut()
+        .register_stalker_collections(STALKER, section)?;
+    let config = ltx::parse(b"[dog]\r\nsound_die = a\r\nsound_die_in_anomaly = b1\r\n")
+        .map_err(|e| e.to_string())?;
+    let dog = config.section("dog");
+    (t.sounds.borrow_mut()).register_monster_collections(DOG, "SM_DOG_S", false, dog)?;
+    {
+        let mut o = t.objects.borrow_mut();
+        for (id, kind) in [
+            (STALKER, CreatureKind::Stalker),
+            (DOG, CreatureKind::Monster),
+        ] {
+            if let Some(x) = o.get_mut(id) {
+                x.hits = Some(hit_state(kind)?);
+            }
+        }
+        if let Some(b) = o.get_mut(BOX) {
+            b.class_id = class_id(b"ZS_MINCE");
+        }
+    }
+    // The humming: 10,000 … 59,999 ms on, no pause.
+    {
+        let mut s = t.sounds.borrow_mut();
+        let o = t.objects.borrow();
+        s.request(o.get(STALKER), STALKER, stalker::HUMMING, HUMMING, 100)?;
+    }
+    let q = queued_of(&t, STALKER);
+    ensure(
+        q.len() == 1 && (10_100..60_100).contains(&q[0].1) && q[0].2 == q[0].1 + 900,
+        || format!("humming {q:?}"),
+    )?;
+    // A masked stalker killed by the trader: the mask cleared, the humming
+    // removed, the death cry at once.
+    check_lua(&mut t, "mask", "stalker:set_sound_mask(2)")?;
+    t.s.creature_dies(STALKER, TRADER).map_err(message)?;
+    let q = queued_of(&t, STALKER);
+    let mask = t.sounds.borrow().creatures.players[&STALKER].mask;
+    ensure(
+        mask == 0 && q.len() == 1 && q[0].0.starts_with('a') && q[0].1 == 100,
+        || format!("death {q:?}, mask {mask:x}"),
+    )?;
+    // The dog killed by an anomaly's class.
+    t.s.creature_dies(DOG, BOX).map_err(message)?;
+    let q = queued_of(&t, DOG);
+    ensure(q.len() == 1 && q[0].0 == "b1", || {
+        format!("anomaly death {q:?}")
+    })
 }

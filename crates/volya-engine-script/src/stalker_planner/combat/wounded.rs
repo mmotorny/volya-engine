@@ -98,7 +98,7 @@ fn prepare(w: &Wounded, phase: Phase) -> Result<(), String> {
         Phase::Initialize => {
             w.start(MENTAL_DANGER)?;
             w.c.movement(STAND)?;
-            w.c.play(Sound::KillWounded);
+            w.c.play(Sound::KillWounded)?;
             w.finishing(AIM)
         }
         Phase::Execute => {
@@ -107,7 +107,7 @@ fn prepare(w: &Wounded, phase: Phase) -> Result<(), String> {
             }
             wounded_list(w).map(drop)
         }
-        // TODO(#1217): the sound mask cleared.
+        // TODO(#1910): the sound mask cleared.
         Phase::Finalize => Ok(()),
     }
 }

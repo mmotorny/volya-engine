@@ -23,8 +23,10 @@
 //!   ([`volya_engine_core::creature_hits::monster_side`]), and a neutral
 //!   hitter entered as an enemy.
 //! - TODO(#1811): the sound a monster's hearing gets from its hitter (5.5).
-//! - TODO(#1217): the sounds of 3.5 item 3, 5.5 and 6.3 (the hit, death and
-//!   killer's sounds, the sound player's reset).
+//! - TODO(#1910): a monster's `sound_take_damage` (5.5 item 2), whose
+//!   delays CH-25 6 doesn't give: not played.
+//! - TODO(#1850): the killer's `sound_enemy_killed_or_wounded` (6.3),
+//!   whose combat-planner actions are unestablished.
 //! - TODO(#1851): the burn effect, blood drops and blood marks (5.1 steps
 //!   4, 5).
 //! - TODO(#1852): the hit's physics (5.1 step 9).
@@ -37,11 +39,38 @@ use volya_engine_core::creature_hits::{CreatureKind, HitContext, HitEvent, Hitte
 
 use super::callbacks::ObjectEvent;
 use super::{GameObject, Kinds};
-use crate::Error;
 use crate::loader::Scripts;
+use crate::object_factory::class_id;
+use crate::sound::ScriptSounds;
+use crate::sound::creatures::Times;
+use crate::sound::creatures::requests::stalker;
+use crate::{Error, ErrorKind};
 
 fn alive(o: &GameObject) -> bool {
     o.entity.as_ref().is_some_and(|e| e.health > 0.0)
+}
+
+/// A sound request's error: S1 5's fatal error.
+fn sound_error(message: String) -> Error {
+    Error {
+        kind: ErrorKind::Fatal,
+        message,
+    }
+}
+
+impl Scripts {
+    /// Runs `f` on the sounds and the objects, when the sound is
+    /// registered.
+    fn creature_sound(
+        &self,
+        f: impl FnOnce(&mut ScriptSounds, &super::GameObjects) -> Result<(), String>,
+    ) -> Result<(), Error> {
+        let (Some(sounds), Ok(objects)) = (self.script_sounds(), self.game_objects()) else {
+            return Ok(());
+        };
+        let objects = objects.borrow();
+        f(&mut sounds.borrow_mut(), &objects).map_err(sound_error)
+    }
 }
 
 /// The axes of `o`'s placement.
@@ -141,6 +170,12 @@ impl Scripts {
             let memory = kind == CreatureKind::Stalker && alive(t) && !t.destroying;
             (out, memory)
         };
+        // 3.5 item 3: `sound_hit`, with no delays (CH-25 6).
+        if out.hit_sound {
+            self.creature_sound(|s, o| {
+                s.request(o.get(target), target, stalker::HIT, Times::NONE, now)
+            })?;
+        }
         if let Some(signal) = out.signal
             && signal_to_memory
             && self.memory_hit(target, signal.hitter, signal.amount)?
@@ -185,10 +220,34 @@ impl Scripts {
     /// `killer`: without a death time it gets one; its health becomes −1;
     /// it leaves its group; script callback 8 `death` is raised with the
     /// killer (none when no object has its id). Nothing for an object that
-    /// is not a living one other than the player.
+    /// is not a living one other than the player. Before that, a stalker
+    /// or monster with a hit state plays its death sound (CH-25 6): the
+    /// anomaly one when its killer's class id is among its `killer_clsids`
+    /// (6.4). The monster's is at the same point (the spec gives it no
+    /// order: ours).
     pub fn creature_dies(&mut self, id: u16, killer: u16) -> Result<(), Error> {
         let objects = self.game_objects()?;
         let now = self.registered()?.services.borrow().device.time_global();
+        let death = {
+            let o = objects.borrow();
+            let killer_class = o.get(killer).map(|k| k.class_id);
+            (o.get(id))
+                .filter(|t| t.kinds.has(Kinds::LIVING) && !t.kinds.has(Kinds::PLAYER))
+                .and_then(|t| t.hits.as_ref())
+                .map(|h| {
+                    let counts = killer_class.is_some_and(|c| {
+                        (h.config.killers.iter()).any(|k| class_id(k.as_bytes()) == c)
+                    });
+                    (h.config.kind, counts)
+                })
+        };
+        if let Some((kind, in_anomaly)) = death {
+            self.creature_sound(|s, o| match kind {
+                CreatureKind::Stalker => s.stalker_death(o.get(id), id, in_anomaly, now),
+                CreatureKind::Monster => s.monster_death(o.get(id), id, in_anomaly, now),
+                CreatureKind::Trader => Ok(()),
+            })?;
+        }
         let killer = {
             let mut o = objects.borrow_mut();
             let game_time = o.game_time;

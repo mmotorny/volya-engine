@@ -9,7 +9,10 @@
 //! does over time (starting, following the bone, ending) is the creatures'
 //! (docs/behavior/creature-sounds.md, CH-25: [`update`] and
 //! [`ScriptSounds::forget_creature`](super::ScriptSounds::forget_creature));
-//! hearing is CH-14's, the remembered sounds CH-15's.
+//! hearing is CH-14's, the remembered sounds CH-15's. The engine's own
+//! requests to the player are [`requests`].
+
+pub mod requests;
 
 use std::collections::{BTreeMap, HashMap};
 
@@ -24,6 +27,7 @@ use crate::dialogs::Event as DialogEvent;
 use crate::game_object::members::Handle;
 use crate::game_object::{GameObject, GameObjects, Kinds, ObjectClass};
 use crate::values::to_f32;
+pub use requests::{MonsterDelays, MonsterSounds};
 
 /// The bone a collection plays at when `add_sound` names none (6.2).
 pub const DEFAULT_BONE: &[u8] = b"bip01_head";
@@ -69,11 +73,10 @@ pub struct Collection {
     pub bone: Vec<u8>,
     /// Its sounds' names.
     pub sounds: Vec<Vec<u8>>,
-    /// The sound the random pick gave last (6.3 step 4).
+    /// The index chosen last, drawn or given (CH-25 3).
     pub last: Option<usize>,
-    /// TODO(#1101): where the random state starts and whether the pick
-    /// and the time draws share it are review gaps: one state per
-    /// collection, from 0, for both (our choice).
+    /// The pick's draw state (CH-25 3): the original starts it from a
+    /// high-resolution time counter, so any start reproduces it; ours is 0.
     pub draw: Draw,
 }
 
@@ -103,6 +106,9 @@ pub struct SoundPlayer {
     pub queued: Vec<QueuedSound>,
     /// The sound prefix (6.5).
     pub prefix: Option<Vec<u8>>,
+    /// The delays' draw state (CH-25 1.1, 3), started as
+    /// [`Collection::draw`] is.
+    pub draw: Draw,
 }
 
 /// A fighter's hearing thresholds (7.1).
@@ -120,6 +126,8 @@ pub struct Creatures {
     /// The characters' `snd_config` texts (6.5), which the engine gives
     /// as they spawn.
     pub voice_prefixes: HashMap<u16, Vec<u8>>,
+    /// The monsters' sound delays and last state sound (CH-25 5.2).
+    pub monsters: HashMap<u16, MonsterSounds>,
 }
 
 impl Creatures {
@@ -128,6 +136,7 @@ impl Creatures {
         self.players.remove(&id);
         self.hearing.remove(&id);
         self.voice_prefixes.remove(&id);
+        self.monsters.remove(&id);
     }
 }
 
@@ -207,6 +216,140 @@ pub(crate) fn update(s: &mut super::ScriptSounds, objects: &GameObjects, id: u16
     if let Some(player) = s.creatures.players.get_mut(&id) {
         player.queued = queued;
     }
+}
+
+/// The four times of a play request (6.3 step 6), ms: the start delay
+/// *d*₁ drawn from `min_start` and `max_start`, the pause *d*₂ from
+/// `min_stop` and `max_stop`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Times {
+    pub max_start: u32,
+    pub min_start: u32,
+    pub max_stop: u32,
+    pub min_stop: u32,
+}
+
+impl Times {
+    /// No delays: played at once, no pause.
+    pub const NONE: Times = Times::of(0, 0, 0, 0);
+
+    /// `play_sound`'s order (6.3): the maximum and minimum start delay,
+    /// then the maximum and minimum pause.
+    pub const fn of(max_start: u32, min_start: u32, max_stop: u32, min_stop: u32) -> Times {
+        Times {
+            max_start,
+            min_start,
+            max_stop,
+            min_stop,
+        }
+    }
+
+    /// A pause bounded by `max_stop` (CH-25 5.2: `play_sound(id, 0, 0, P,
+    /// 0)`).
+    pub const fn pause(max_stop: u32) -> Times {
+        Times::of(0, 0, max_stop, 0)
+    }
+}
+
+/// Why a play request failed.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PlayError {
+    /// The index given is past the collection's end (unestablished, 6.3).
+    NoIndex,
+    /// The sound couldn't be made (S1 5's fatal error).
+    Failed(String),
+}
+
+impl From<PlayError> for String {
+    fn from(e: PlayError) -> String {
+        match e {
+            PlayError::NoIndex => "play_sound: no sound of that index".into(),
+            PlayError::Failed(e) => e,
+        }
+    }
+}
+
+/// `play_sound` (6.3) of collection `internal` on object `id`'s sound
+/// player at `now`, `o` the object (its bones place the sound), `index`
+/// the sound's index or −1 for a draw; the engine's own requests (CH-25
+/// 5.2, 6) are the same request. Refused (nothing happens) without a
+/// player, without the collection, without sounds, or when the player's
+/// mask or a queued sound of a priority number not above the collection's
+/// shares a bit with its mask (step 1). Otherwise the queued sounds
+/// sharing a bit with its mask, and the finished ones, are removed (step
+/// 3); the sound is chosen (step 4; CH-25 3: drawn again while it equals
+/// the last one when the collection has three or more, the chosen index
+/// becoming the last), made (step 5), its delays drawn from the player's
+/// draw state (step 6; CH-25 3: the start delay first) and queued, played
+/// at once when it has no start delay (step 7).
+pub(crate) fn play(
+    s: &mut super::ScriptSounds,
+    o: Option<&GameObject>,
+    id: u16,
+    internal: u32,
+    times: Times,
+    index: i32,
+    now: u32,
+) -> Result<(), PlayError> {
+    let Some(player) = s.creatures.players.get(&id) else {
+        return Ok(());
+    };
+    // Step 1.
+    let Some(c) = player.collections.get(&internal) else {
+        return Ok(());
+    };
+    let blocked = player.mask & c.mask != 0
+        || (player.queued.iter()).any(|q| q.mask & c.mask != 0 && q.priority <= c.priority);
+    // Step 2.
+    if blocked || c.sounds.is_empty() {
+        return Ok(());
+    }
+    let (mask, count) = (c.mask, c.sounds.len() as u32);
+    // Step 3.
+    remove_queued(s, id, mask, now);
+    let player = s.creatures.players.get_mut(&id).expect("kept above");
+    let c = player.collections.get_mut(&internal).expect("kept above");
+    // Step 4.
+    let chosen = if index != -1 {
+        index as usize
+    } else {
+        let mut i = c.draw.below(count) as usize;
+        while count >= 3 && c.last == Some(i) {
+            i = c.draw.below(count) as usize;
+        }
+        i
+    };
+    let Some(name) = c.sounds.get(chosen).cloned() else {
+        return Err(PlayError::NoIndex);
+    };
+    c.last = Some(chosen);
+    let (priority, bone) = (c.priority, c.bone.clone());
+    // Step 6's draws.
+    let d1 = player.draw.between(times.min_start, times.max_start);
+    let d2 = player.draw.between(times.min_stop, times.max_stop);
+    // Step 5: the file's own AI sound type, the object its owner.
+    let key = s.create(&name, FILE_TYPE).map_err(PlayError::Failed)?;
+    let duration = s.sound(key).map_or(0, |x| x.file.duration_ms) as u32;
+    let start = now.wrapping_add(d1);
+    let stop = start.wrapping_add(duration).wrapping_add(d2);
+    // Step 7.
+    if let Some(player) = s.creatures.players.get_mut(&id) {
+        player.queued.push(QueuedSound {
+            priority,
+            mask,
+            bone: bone.clone(),
+            key,
+            start,
+            stop,
+            started: d1 == 0,
+        });
+    }
+    // A later start time is the player's update's ([`update`]).
+    if d1 == 0 {
+        let position = o.map_or([0.0; 3], |o| bone_position(o, &bone));
+        s.play(key, super::play_flags(0, 0.0), Some(position), id);
+    }
+    Ok(())
 }
 
 /// What a collection is registered under and with (6.2): its internal
@@ -495,6 +638,7 @@ impl super::ScriptSounds {
     /// unconditionally; [`MONSTER_ITEMS`] items each, the bone
     /// [`DEFAULT_BONE`] (a fixed text) and an empty sound prefix.
     /// `old_corpse` is the creature's old-corpse flag ([`old_corpse`]).
+    /// Its sound delays ([`MonsterDelays`], 5.2) are read with them.
     pub fn register_monster_collections(
         &mut self,
         id: u16,
@@ -502,6 +646,11 @@ impl super::ScriptSounds {
         old_corpse: bool,
         section: Option<Section>,
     ) -> Result<(), String> {
+        let sounds = MonsterSounds {
+            delays: MonsterDelays::read(section),
+            last: None,
+        };
+        self.creatures.monsters.insert(id, sounds);
         let optional = MONSTER_COLLECTIONS.iter().filter_map(|c| {
             let value = section.and_then(|s| s.get(c.key))?;
             Some(Ok((c, bytes(value.unwrap_or("")))))
@@ -600,80 +749,20 @@ pub(crate) fn member(ctx: &Context, maker: &ObjectMaker, op: &str, args: &[Value
             if !fighter {
                 return none();
             }
-            let mut s = ctx.state.borrow_mut();
-            let Some(player) = s.creatures.players.get(&id) else {
-                return none();
-            };
-            // Step 1.
-            let Some(c) = player.collections.get(&internal) else {
-                return none();
-            };
-            let blocked = player.mask & c.mask != 0
-                || (player.queued.iter()).any(|q| q.mask & c.mask != 0 && q.priority <= c.priority);
-            // Step 2.
-            if blocked || c.sounds.is_empty() {
-                return none();
-            }
-            let (mask, count) = (c.mask, c.sounds.len());
-            // Step 3.
-            remove_queued(&mut s, id, mask, now);
-            let player = s.creatures.players.get_mut(&id).expect("kept above");
-            let c = player.collections.get_mut(&internal).expect("kept above");
-            // Step 4.
-            let chosen = if index != -1 {
-                index as usize
-            } else if count >= 3 {
-                // TODO(#1101): how the pick scales its draw is a review gap:
-                // uniform over the others (our choice).
-                let i = c.draw.below(count as u32 - 1) as usize;
-                let i = match c.last {
-                    Some(last) if i >= last => i + 1,
-                    _ => i,
-                };
-                c.last = Some(i);
-                i
-            } else {
-                let i = c.draw.below(count as u32) as usize;
-                c.last = Some(i);
-                i
-            };
-            let Some(name) = c.sounds.get(chosen).cloned() else {
-                drop(s);
-                // An index past the end is unestablished (6.3): fatal here.
-                return Err(ctx.fatal(op, line!(), "play_sound: no sound of that index"));
-            };
-            // Step 6's draws.
-            let d1 = c.draw.between(min_start, max_start);
-            let d2 = c.draw.between(min_stop, max_stop);
-            let (priority, bone) = (c.priority, c.bone.clone());
-            drop(s);
-            // Step 5: the file's own AI sound type, the object its owner.
-            let key = ctx.with_sounds(op, line!(), |s| s.create(&name, FILE_TYPE))?;
-            let mut s = ctx.state.borrow_mut();
-            let duration = s.sound(key).map_or(0, |x| x.file.duration_ms) as u32;
-            let start = now.wrapping_add(d1);
-            let stop = start.wrapping_add(duration).wrapping_add(d2);
-            // Step 7.
-            if let Some(player) = s.creatures.players.get_mut(&id) {
-                player.queued.push(QueuedSound {
-                    priority,
-                    mask,
-                    bone: bone.clone(),
-                    key,
-                    start,
-                    stop,
-                    started: d1 == 0,
-                });
-            }
-            // A later start time is the player's update's ([`update`]).
-            if d1 == 0 {
+            let times = Times::of(max_start, min_start, max_stop, min_stop);
+            let played = {
                 let objects = ctx.objects.borrow();
-                let position = objects
-                    .get(id)
-                    .map_or([0.0; 3], |o| bone_position(o, &bone));
-                s.play(key, super::play_flags(0, 0.0), Some(position), id);
+                let mut s = ctx.state.borrow_mut();
+                play(&mut s, objects.get(id), id, internal, times, index, now)
+            };
+            match played {
+                Ok(()) => none(),
+                // An index past the end is unestablished (6.3): fatal here.
+                Err(PlayError::NoIndex) => {
+                    Err(ctx.fatal(op, line!(), "play_sound: no sound of that index"))
+                }
+                Err(PlayError::Failed(e)) => Err(ctx.fatal(op, line!(), &e)),
             }
-            none()
         }
         // 6.4.
         "remove_sound" => {
