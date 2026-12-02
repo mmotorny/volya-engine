@@ -125,13 +125,12 @@ At each update of a stalker whose movement is enabled (X 4.2), in this order [SM
 4. Under the same condition: the travel masks (3.2), then the path pipeline (section 4) [SM-6, SM-6d].
 5. The current states and speeds (3.4), then the run test (3.5) [SM-6].
 
-The stand-path flag is off at reinitialisation and is switched only by one action, the combat planner's
+The stand-path flag is off when the stalker's movement is created; its reinitialisation leaves the flag as it is
+[SM-6h]. It is switched only by one action, the combat planner's
 (CH-18) `stalker_ids.action_kill_if_player_on_the_path` (35): when it starts, it requests movement type stand and
 mental state danger and switches the flag on; at each execution it sets the desired position and the destination
 vertex to a point it chooses, when it finds one (CH-18's; which point is unestablished here); when it finishes, it
-switches the flag off [SM-6e, SM-6f, SM-6g]. **Disputed in review:** the flag is not cleared at reinitialisation:
-the reinitialisation of the stalker's movement leaves it as it is; it is off only when the stalker's movement is
-first created, and afterwards only that action's finish switches it off. Meanwhile the path toward that position is built with the masks of a danger stand (3.2:
+switches the flag off [SM-6e, SM-6f, SM-6g]; nothing else switches it off [SM-6e, SM-6h]. Meanwhile the path toward that position is built with the masks of a danger stand (3.2:
 only the stand entry of the body state is a candidate), but the stalker does not walk it: with movement type stand
 its speed is 0 (3.4) [SM-6d, SM-7, SM-8].
 
@@ -302,10 +301,10 @@ and the speed *v* (3.4) not 0 [SM-12]:
    is current [SM-12, SM-12b]. If the last hop considered (from the position before it to the point it was heading
    for) is shorter than 0.001 m, the last point of the path becomes current, wherever the stalker is on the path, and
    its speed becomes 0 [SM-12b]. Otherwise step 3 follows; when the step has reached the last point, the rest of the
-   step continues past it along that hop's direction, and at the next frame the finished path stops the stalker
-   (speed 0) [SM-12b]. **Disputed in review:** the stop comes in the same frame: right after that move, with the
-   last point current, the reported speed is set to 0 and the body's velocity to zero, unless the stalker's body is
-   active in a state in which it keeps moving (which state is unestablished).
+   step continues past it along that hop's direction [SM-12b]. The stop comes in the same frame: right after that
+   move (step 3), with the last point current, the reported speed is set to 0 and the body's velocity to zero,
+   unless the stalker's body is active in a state in which it keeps moving (**unestablished**: which states those
+   are); from the next frame the finished path is not walked and the speed is 0 [SM-12b, SM-12d].
 3. Otherwise it moves toward the next point by the rest: its velocity is the unit direction to that point with the
    vertical part limited (above 0.9: 0.8, below −0.9: −0.8, renormalised), times *v*; the body (PH-22) moves it,
    considering objects within 2 m (2.5 m when its body is active), and its position is the body's [SM-12].
@@ -435,13 +434,14 @@ SM-18, SM-17e].
   corner position (5.2).
 - That the frame update runs every rendered frame (conventions); the spawn heading's source field (6.4).
 - Patrol paths' extrapolation flag and the game and patrol pipelines (CH-9).
+- The states of an active body in which a stalker that reached its path's last point keeps moving (6.1).
 - The point toward which `action_kill_if_player_on_the_path` builds its path (CH-18), and whether a build from a
   stand entry alone succeeds (3.1).
 - Everything here is static or read from the data: nothing was observed in the running game.
 
 ## Provenance
 
-- Date: 2026-11-28. Edition: S.T.A.L.K.E.R.: Shadow of Chernobyl, Russian edition (GOG); binary `bin\xrGame.dll`
+- Date: 2026-11-28, revised 2026-12-02. Edition: S.T.A.L.K.E.R.: Shadow of Chernobyl, Russian edition (GOG); binary `bin\xrGame.dll`
   (6,246,400 bytes).
 - Data examined: the winning copies of `config\`, `scripts\` and `spawns\all.spawn` as extracted for the approved
   `pda-scope` (`config\creatures\m_stalker.ltx`, `xr_kamp`, `state_lib`, `state_mgr_movement`, `state_mgr_bodystate`,
