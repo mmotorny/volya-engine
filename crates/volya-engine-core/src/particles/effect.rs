@@ -158,6 +158,11 @@ impl EffectInstance {
         self.sphere
     }
 
+    /// Its length (P2 7): −1 without a time limit, else the time limit.
+    pub fn length(&self) -> f32 {
+        if self.looped() { -1.0 } else { self.time_limit }
+    }
+
     /// Looped: its length is −1, no time limit (P2 7, P6 4).
     pub fn looped(&self) -> bool {
         self.flags & effect_flags::TIME_LIMIT == 0

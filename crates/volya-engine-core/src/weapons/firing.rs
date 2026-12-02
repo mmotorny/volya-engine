@@ -619,14 +619,16 @@ impl Weapon {
             MISFIRE => {}
             _ => {}
         }
-        // TODO(#142, #1752): the weapon's playing sounds moved to its fire
-        // point, at most once a frame.
+        // TODO(#142): the weapon's playing sounds moved to its fire point
+        // (shot-effects.md 3.2), at most once a frame.
     }
 
-    /// **Firing ends** (3.3).
-    // TODO(#1752): a looping muzzle flame is stopped (WP-9).
+    /// **Firing ends** (3.3): a looping muzzle flame is stopped
+    /// (shot-effects.md 5.2).
     fn firing_ends(&mut self) {
         self.busy = true;
+        self.shot_effects
+            .push(super::shot_effects::Step::FiringEnds);
         self.request(IDLE);
         self.trigger.held = false;
     }
@@ -666,8 +668,8 @@ impl Weapon {
         }
     }
 
-    /// **The shot** (4.1).
-    // TODO(#1752): the ejected shell, flame and smoke (WP-9).
+    /// **The shot** (4.1), its effects after the shoot motion
+    /// (shot-effects.md 5.1; the pistols' without the holder transform).
     fn shot(&mut self, holder: &mut Holder<'_>) {
         self.effects.push(FireEffect::Sound(if holder.silencer {
             "snd_silncer_shot"
@@ -689,12 +691,15 @@ impl Weapon {
             _ => (("anim_shoot", false), true),
         };
         self.play(key, mixing, true, holder);
+        self.shot_effects.push(super::shot_effects::Step::Shot {
+            pistol: self.kind == WeaponKind::Pistol,
+            direction: holder.frame.direction,
+        });
     }
 
     /// **The trace** (4.2) from `(o, d)`.
     // TODO(#1753): the condition falls by the wear times the round's
     // `impair` (step 3), and the misfire test (step 8; WP-10).
-    // TODO(#1752): the shot's particles and light (step 6).
     // TODO(#253): the silencer section's factors (6.3): `hit_power` ×
     // `bullet_hit_power_k`, `hit_impulse` and `bullet_speed` ×
     // `bullet_speed_k`.
@@ -757,6 +762,9 @@ impl Weapon {
                     aimed,
                 }));
             }
+            // Step 6: the shot's particle effect at the last bullet's
+            // origin and its light (shot-effects.md 5.1).
+            (self.shot_effects).push(super::shot_effects::Step::Trace { origin: o });
         }
         holder.rounds = holder.rounds.saturating_sub(1);
     }

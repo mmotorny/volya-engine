@@ -87,6 +87,7 @@ use crate::core::weapons::flight::{
     Struck, Target as BulletTarget,
 };
 use crate::core::weapons::impacts::{self, ImpactSettings, Response};
+use crate::core::weapons::shot_effects::{EffectKeys, Mount, Scene as ShotScene};
 use crate::core::weapons::throwing::{ThrowConfig, ThrowEvent, ThrowHolder};
 use crate::core::weapons::tracers::{self, Tracer, TracerBullet, TracerCamera, Tracers};
 use crate::core::weapons::zoom::{self, ZoomConfig, ZoomEvent, ZoomInertia};
@@ -479,6 +480,9 @@ pub struct LevelScreen {
     /// The weapons' zoom keys and the player's zoom state
     /// (weapon-zoom.md).
     zoom: LevelZoom,
+    /// The weapons' effect keys by weapon section, as loaded, with their
+    /// first-person model's fire bone matrix (shot-effects.md 2, 3.2).
+    weapon_effects: HashMap<String, (Arc<EffectKeys>, crate::core::particles::Matrix)>,
     /// The shot dispersion's keys and the player's state for it
     /// (weapon-dispersion.md).
     dispersion: LevelDispersion,
@@ -645,8 +649,9 @@ pub struct LevelScreen {
     /// (object-detail-level.md 1).
     geometry_lod: [f32; 3],
     /// Which effect objects are drawn, by origin (tests compare frames
-    /// without them): placed, zones', weather's, artefacts'.
-    effects_drawn: [bool; 5],
+    /// without them): placed, zones', weather's, artefacts', impacts',
+    /// weapons'.
+    effects_drawn: [bool; 6],
     /// The level's dynamic light records (docs/behavior/dynamic-lights.md):
     /// chunk 6's, the sun's and every source's; its glows and lamps.
     lights: LevelLights,
@@ -1716,6 +1721,71 @@ fn particle_shaders(
         }
     }
     Ok((shaders, not_drawn))
+}
+
+/// The camera's matrix (view-projection.md 1.1): rows right, up made
+/// perpendicular to the direction, direction, eye.
+fn camera_matrix(view: &crate::core::movement::View) -> crate::core::particles::Matrix {
+    let (d, u, e) = (view.direction, view.up, view.eye);
+    let ud = u[0] * d[0] + u[1] * d[1] + u[2] * d[2];
+    let u = [u[0] - d[0] * ud, u[1] - d[1] * ud, u[2] - d[2] * ud];
+    let l = (u[0] * u[0] + u[1] * u[1] + u[2] * u[2]).sqrt();
+    let u = u.map(|c| c / l);
+    let r = [
+        u[1] * d[2] - u[2] * d[1],
+        u[2] * d[0] - u[0] * d[2],
+        u[0] * d[1] - u[1] * d[0],
+    ];
+    [
+        [r[0], r[1], r[2], 0.0],
+        [u[0], u[1], u[2], 0.0],
+        [d[0], d[1], d[2], 0.0],
+        [e[0], e[1], e[2], 1.0],
+    ]
+}
+
+/// The bind matrix of bone `name` of the model file at `path`, the first-
+/// person model of weapon section `section`; a model without it is the
+/// fatal error of shot-effects.md 2.4.
+fn fire_bone(
+    tree: &dyn Vfs,
+    path: &str,
+    name: &str,
+    section: &str,
+) -> io::Result<crate::core::particles::Matrix> {
+    let file = vfs::read(tree, path)?;
+    let (_, bones) = volya_engine_formats::model::skeleton(&file)?;
+    let missing = || {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("There is no '{name}' bone for weapon '{section}'."),
+        )
+    };
+    let i = bones
+        .iter()
+        .position(|b| b.name == name)
+        .ok_or_else(missing)?;
+    let pose = volya_engine_formats::model::bind_pose(&bones)?;
+    Ok(pose[i])
+}
+
+/// The effect names weapon sections may show (shot-effects.md 2.1), for
+/// their shaders.
+fn weapon_effect_names(system: &Config) -> Vec<&str> {
+    const KEYS: [&str; 8] = [
+        "shell_particles",
+        "flame_particles",
+        "smoke_particles",
+        "shot_particles",
+        "flame_particles_2",
+        "silencer_flame_particles",
+        "silencer_smoke_particles",
+        "grenade_flame_particles",
+    ];
+    (system.sections())
+        .flat_map(|s| KEYS.iter().filter_map(move |k| s.get(k).flatten()))
+        .filter(|n| !n.is_empty())
+        .collect()
 }
 
 /// Every surface the level draws: the static world's and the objects'.
@@ -3235,8 +3305,10 @@ impl NewGameLoad {
                         .collect();
                     let artefacts =
                         (self.artefact_sections.values()).filter_map(|s| s.particles.as_deref());
+                    let weapons = weapon_effect_names(&data.system);
                     let names: Vec<&str> = (zones.chain(artefacts))
                         .chain(weather.iter().copied())
+                        .chain(weapons)
                         .collect();
                     let (shaders, not_drawn) =
                         particle_shaders(tree, data, &definitions, effects, &names, &mut locate)?;
@@ -3503,6 +3575,7 @@ impl NewGameLoad {
             weapon_motions: HashMap::new(),
             weapon_fire: HashMap::new(),
             zoom: LevelZoom::default(),
+            weapon_effects: HashMap::new(),
             dispersion: LevelDispersion::default(),
             bullets: LevelBullets {
                 flight: Some(BulletFlight::new(flight)),
@@ -3568,7 +3641,7 @@ impl NewGameLoad {
             artefacts: self.artefacts,
             artefact_sections: self.artefact_sections,
             weather_effect: None,
-            effects_drawn: [true; 5],
+            effects_drawn: [true; 6],
             lights,
             global_ms: 0,
             torches: PlayerTorches::new(torches, &name_for_torches),
@@ -4131,6 +4204,11 @@ impl LevelScreen {
             // weapon-states.md 3.2: the client updates of the player's
             // weapons, after its scheduled update (the pass over the game's
             // objects; our order).
+            // shot-effects.md 3.1: the player's scheduled update sets the
+            // first-person flag of the item in the active slot. The player
+            // is always the current view object, on its first-person
+            // camera. TODO(#1762): not while in a holder.
+            c.inventory.set_first_person(true);
             let (random, crt) = (&self.random, &mut self.dispersion.crt);
             (c.inventory).update_weapons(
                 time_global,
@@ -4202,6 +4280,7 @@ impl LevelScreen {
                 (self.object_events).push((c.owner.id, ObjectEvent::Death { killer: None }));
             }
         }
+        self.shot_effects_frame();
         self.back |= back;
         tracing::info_span!("engine.simulation").in_scope(|| self.simulate());
         // The player's torches (torch.md 4, 6, 8, 15.3) after the
@@ -4833,6 +4912,68 @@ impl LevelScreen {
                 armour_piercing: hit.armour_piercing,
                 aimed: hit.aimed,
             });
+        }
+    }
+
+    /// The player's weapons' shot effects (shot-effects.md): the steps
+    /// their client updates queued this frame, then the draw step of the
+    /// weapon in the hands, which the first-person step draws each frame
+    /// while its first-person flag is set (hud-first-person-model.md 5.1,
+    /// 5.2); the effects of weapons that left the inventory end as going
+    /// offline (8). An effect name the library lacks is fatal.
+    // TODO(#1858): the first-person model's transform *H* and its posed
+    // fire bone; the camera's matrix and the bone's bind matrix stand in.
+    // TODO(#1761): a weapon's own transform, for its world points; a
+    // dropped weapon's effects end with it here.
+    fn shot_effects_frame(&mut self) {
+        let view = self.camera().view;
+        let h = camera_matrix(&view);
+        let (frame, dt) = (self.frame, self.frame_time);
+        let Some(c) = &mut self.character else {
+            return;
+        };
+        let lights = &mut self.lights.lights;
+        let random = &self.random;
+        let in_hands = c.inventory.in_hands();
+        for item in &mut c.inventory.items {
+            let Some(w) = item.weapon.as_mut() else {
+                continue;
+            };
+            let (Some(effects), Some((keys, bone))) = (
+                self.effects.as_mut(),
+                self.weapon_effects.get(&item.config.section),
+            ) else {
+                w.shot_effects.clear_steps();
+                continue;
+            };
+            let mut draw = || random.next_k();
+            let mut scene = ShotScene {
+                effects,
+                lights: &mut *lights,
+                frame,
+                mount: Mount {
+                    hud: Some((*bone, h)),
+                    transform: None,
+                    held: true,
+                },
+                camera: view.eye,
+                dt,
+                // shot-effects.md 5.1: a held weapon has no physics body
+                // (believed).
+                velocity: [0.0; 3],
+                draw: &mut draw,
+            };
+            if let Err(e) = w.shot_effects.run(keys, &mut scene) {
+                self.fatal.get_or_insert(e);
+            }
+            if in_hands == Some(item.id) && w.shot_effects.first_person {
+                w.shot_effects.draw_step(keys, &mut scene);
+            }
+        }
+        for mut released in c.inventory.released_effects.drain(..) {
+            if let Some(effects) = self.effects.as_mut() {
+                released.offline(effects, lights);
+            }
         }
     }
 
@@ -6936,7 +7077,7 @@ impl LevelScreen {
     /// Leaves the effects out of the frames drawn, or draws them again
     /// (tests compare frames with and without them).
     pub fn set_effects_drawn(&mut self, drawn: bool) {
-        self.effects_drawn = [drawn; 5];
+        self.effects_drawn = [drawn; 6];
     }
 
     /// Draws only the effect objects of `origins` (tests).
@@ -6947,6 +7088,7 @@ impl LevelScreen {
             Origin::Weather,
             Origin::Artefact,
             Origin::Impact,
+            Origin::Weapon,
         ]
         .map(|o| origins.contains(&o));
     }
@@ -6978,6 +7120,7 @@ impl LevelScreen {
             Origin::Weather => 2,
             Origin::Artefact => 3,
             Origin::Impact => 4,
+            Origin::Weapon => 5,
         };
         // Of the origins drawn (tests).
         let records = &mut lists.records;
@@ -7359,6 +7502,17 @@ impl LevelScreen {
                 self.dispersion.weapons.insert(section.clone(), config);
             }
             w.dispersion = self.dispersion.weapons.get(section).cloned();
+            // shot-effects.md 2: the effect keys and the hud section's
+            // points, whose fire bone the first-person model must have
+            // (2.4).
+            if !self.weapon_effects.contains_key(section) {
+                let keys = EffectKeys::read(&data.system, section, w.kind)?;
+                let visual = weapons::hud_visual(&data.system, section)?;
+                let path = crate::objects::locate_model(tree, data, &self.world.dir, &visual)?;
+                let bone = fire_bone(tree, &path, &keys.hud.fire_bone, section)?;
+                (self.weapon_effects).insert(section.clone(), (Arc::new(keys), bone));
+            }
+            w.effect_keys = self.weapon_effects.get(section).map(|(k, _)| k.clone());
             if !self.weapon_motions.contains_key(section) {
                 let visual = weapons::hud_visual(&data.system, section)?;
                 let path = crate::objects::locate_model(tree, data, &self.world.dir, &visual)?;
@@ -8318,6 +8472,7 @@ impl LevelScreen {
             weapon_motions: HashMap::new(),
             weapon_fire: HashMap::new(),
             zoom: LevelZoom::default(),
+            weapon_effects: HashMap::new(),
             dispersion: LevelDispersion::default(),
             bullets: LevelBullets::default(),
             frame_time: 0.0,
@@ -8378,7 +8533,7 @@ impl LevelScreen {
             artefacts: Artefacts::default(),
             artefact_sections: HashMap::new(),
             weather_effect: None,
-            effects_drawn: [true; 5],
+            effects_drawn: [true; 6],
             lights: LevelLights::default(),
             torches: PlayerTorches::default(),
             details: None,
@@ -9121,6 +9276,20 @@ mod tests {
             }
             let mut file = chunk(14, &keys);
             file.extend(chunk(15, &params));
+            // An animated skeleton (type 3) with one bone, `wpn_body`, the
+            // hud section's fire bone (shot-effects.md 2.4).
+            let mut header = vec![4u8, 3, 0, 0];
+            header.extend([0u8; 40]);
+            file.extend(chunk(1, &header));
+            let mut names = 1u32.to_le_bytes().to_vec();
+            names.extend(b"wpn_body\0\0");
+            names.extend([0u8; 60]);
+            file.extend(chunk(13, &names));
+            let mut bone = 0u32.to_le_bytes().to_vec();
+            bone.extend(b"default\0");
+            bone.extend([0u8; 112 + 4 + 56 + 4 + 8 + 24]);
+            bone.extend([0u8; 16]);
+            file.extend(chunk(16, &bone));
             file
         };
         let mut tree = crate::fixture::tree();
@@ -9131,13 +9300,16 @@ mod tests {
               bullet_speed = 400\nuse_aim_bullet = false\nfire_dispersion_base = 0.5\n\
               fire_dispersion_condition_factor = 5\nmin_radius = 30\nmax_radius = 100\n\
               PDM_disp_base = 1.25\nzoom_enabled = false\n\
+              light_disabled = true\nshell_point = 0\nfire_point = 0\n\
+              grenade_flame_particles = weapons\\generic_weapon01\n\
               [actor]\ndisp_base = 0.8\ndisp_aim = 0.04\ndisp_vel_factor = 2\n\
               disp_accel_factor = 2\ndisp_crouch_factor = -0.2\ndisp_crouch_no_acc_factor = -0.4\n\
               [ammo]\nk_dist = 1\nk_disp = 1.5\nk_hit = 1\nk_impulse = 1\nk_pierce = 1\nbuck_shot = 1\n\
               impair = 1\nwm_size = 0.05\ntracer = off\nexplosive = off\nbox_size = 30\n\
               [bullet_manager]\nair_resistance_k = 0.4\n\
               [wpn_ak74_hud]\nvisual = weapons\\ak74_hud\nanim_idle = idle\nanim_reload = reload\n\
-              anim_draw = draw\nanim_holster = holster\nanim_shoot = shoot\n",
+              anim_draw = draw\nanim_holster = holster\nanim_shoot = shoot\n\
+              fire_bone = wpn_body\nfire_point = 0\n",
         )
         .unwrap();
         let path = data

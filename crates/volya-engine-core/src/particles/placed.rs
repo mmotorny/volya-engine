@@ -12,6 +12,11 @@
 //! by the ambient rule, removed once they no longer play) are particle
 //! objects of the same kind, scheduled and drawn as P8's (P9 4.5, P11 3.3).
 //!
+//! A weapon's shot effects (docs/behavior/shot-effects.md 4.1) are effect
+//! objects of the same kind with a life, an auto-remove switch and a
+//! transform of their own ([`PlacedEffects::add_with_life`],
+//! [`PlacedEffects::place_fixed`]).
+//!
 //! The drawing update of section 5.3 is [`PlacedEffects::draw_update`],
 //! which the level runs for the instances it draws. The scheduler's pass
 //! and its time budget are [`crate::scheduler`]'s (autosave-timing.md
@@ -23,7 +28,10 @@ use std::sync::Arc;
 use volya_engine_formats::particles::{Library, PlacedRecord};
 
 use super::random::Shared;
-use super::{EffectInstance, GroupInstance, Matrix, Mode, Random, STEP_MS, Sphere, Vec3, sub};
+use super::{
+    EffectInstance, GroupInstance, IDENTITY, Matrix, Mode, Random, STEP_MS, Sphere, Vec3,
+    place_point, sub,
+};
 use crate::collision::CollisionWorld;
 use crate::scheduler;
 
@@ -121,6 +129,14 @@ impl Instance {
         }
     }
 
+    /// Its length (P2 7; a group's, P6 4).
+    pub fn length(&self) -> f32 {
+        match self {
+            Instance::Effect(i) => i.length(),
+            Instance::Group(g) => g.length(),
+        }
+    }
+
     /// Every effect instance it holds.
     pub fn effects(&self) -> impl Iterator<Item = &EffectInstance> + '_ {
         // Not boxed: no allocation in a running frame.
@@ -181,6 +197,23 @@ pub enum Origin {
     Artefact,
     /// A bullet impact's effect (bullet-impacts.md 4.6, 4.7).
     Impact,
+    /// A weapon's shot effect (shot-effects.md 4).
+    Weapon,
+}
+
+/// The assertion failure of an auto-remove object whose effect has no
+/// length (shot-effects.md 4.1).
+pub const LOOPED_AUTO_REMOVE: &str = "Can't set auto-remove flag for looped particle system.";
+
+/// An effect object's life (shot-effects.md 4.1).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Life {
+    /// Milliseconds left; 0 for a looped object.
+    pub ms: i64,
+    /// Destroyed by its scheduled update once its life is below 1.
+    pub auto_remove: bool,
+    /// Its effect's length was 0 or less at its creation.
+    pub looped: bool,
 }
 
 /// One particle object: its instance with its update times.
@@ -199,6 +232,13 @@ pub struct PlacedEffect {
     registered: Option<Sphere>,
     /// Updates it has had.
     updates: u64,
+    /// Its life, for the objects made with one (shot-effects.md 4.1).
+    pub life: Option<Life>,
+    /// Its transform *T* (particle-drawing.md 7.1): the identity until a
+    /// local-mode placement sets it.
+    transform: Matrix,
+    /// When the scheduler last ran it, or its registration (clock, ms).
+    scheduled: u32,
 }
 
 impl PlacedEffect {
@@ -213,6 +253,11 @@ impl PlacedEffect {
 
     pub fn updates(&self) -> u64 {
         self.updates
+    }
+
+    /// Its transform *T* (particle-drawing.md 7.1).
+    pub fn transform(&self) -> &Matrix {
+        &self.transform
     }
 
     /// The elapsed-time update of section 5.1 at `clock`.
@@ -231,9 +276,11 @@ impl PlacedEffect {
         }
     }
 
-    /// The visibility sphere after an update (section 5.4).
+    /// The visibility sphere after an update (section 5.4), its centre
+    /// mapped by the object's transform (particle-drawing.md 7.1).
     fn register(&mut self) {
-        let s = self.instance.sphere();
+        let mut s = self.instance.sphere();
+        s.centre = place_point(s.centre, &self.transform);
         let fine = |v: f32| v.is_normal() || v == 0.0;
         if !(s.centre.iter().all(|&c| fine(c)) && fine(s.radius)) {
             return;
@@ -345,6 +392,9 @@ impl PlacedEffects {
             period: 0,
             registered: None,
             updates: 0,
+            life: None,
+            transform: IDENTITY,
+            scheduled: self.clock,
         };
         Ok(match self.effects.iter().position(Option::is_none) {
             Some(i) => {
@@ -356,6 +406,77 @@ impl PlacedEffects {
                 self.effects.len() - 1
             }
         })
+    }
+
+    /// Makes the object of `name` with a life and auto-remove switch
+    /// `auto_remove` (shot-effects.md 4.1): with *L* its effect's or
+    /// group's length, *L* ≤ 0 gives life 0 and the looped mark (with
+    /// auto-remove, the game's assertion failure: an error here),
+    /// otherwise a life of trunc(f32(*L* × 1000)) ms.
+    pub fn add_with_life(
+        &mut self,
+        name: &str,
+        origin: Origin,
+        auto_remove: bool,
+    ) -> Result<usize, String> {
+        let length = Instance::make(&self.library, name)?.length();
+        let life = if length <= 0.0 {
+            if auto_remove {
+                return Err(LOOPED_AUTO_REMOVE.to_owned());
+            }
+            Life {
+                ms: 0,
+                auto_remove,
+                looped: true,
+            }
+        } else {
+            Life {
+                ms: (length * 1000.0).trunc() as i64,
+                auto_remove,
+                looped: false,
+            }
+        };
+        let i = self.add(name, origin)?;
+        if let Some(Some(p)) = self.effects.get_mut(i) {
+            p.life = Some(life);
+        }
+        Ok(i)
+    }
+
+    /// Sets object `i`'s auto-remove switch (shot-effects.md 5.2).
+    pub fn set_auto_remove(&mut self, i: usize) {
+        if let Some(Some(p)) = self.effects.get_mut(i)
+            && let Some(life) = &mut p.life
+        {
+            life.auto_remove = true;
+        }
+    }
+
+    /// The **fixed placement** of object `i` by `m` (shot-effects.md 4.1):
+    /// its instance placed in local mode by `m` with velocity (0, 0, 0),
+    /// `m` kept as its transform, its visibility sphere renewed
+    /// (particle-drawing.md 7.1).
+    pub fn place_fixed(&mut self, i: usize, m: &Matrix) {
+        if let Some(Some(p)) = self.effects.get_mut(i) {
+            p.instance.place(m, [0.0; 3], Mode::Local);
+            p.transform = *m;
+            p.register();
+        }
+    }
+
+    /// The **moving placement** of object `i` by `m` with velocity `w`
+    /// (shot-effects.md 4.1): world mode; its visibility sphere renewed
+    /// (particle-drawing.md 7.1).
+    pub fn place_moving(&mut self, i: usize, m: &Matrix, w: Vec3) {
+        if let Some(Some(p)) = self.effects.get_mut(i) {
+            p.instance.place(m, w, Mode::World);
+            p.register();
+        }
+    }
+
+    /// Whether object `i` exists and is not asked to be destroyed.
+    pub fn is_live(&self, i: usize) -> bool {
+        self.get(i).is_some() && !self.queued.contains(&i)
     }
 
     /// Places object `i` by `m` with velocity `w` in world mode, plays it,
@@ -511,11 +632,25 @@ impl PlacedEffects {
     /// The scheduled run of object `i` (section 5.2) with the camera at
     /// `camera`: the period from the camera's distance, the update of 5.1,
     /// the visibility sphere, and the next due time.
+    ///
+    /// An object with a life has it lowered by the milliseconds since its
+    /// previous scheduled run (since its registration for the first), at
+    /// least 1 and at most 1000; an auto-remove one whose life is then
+    /// below 1 is destroyed (shot-effects.md 4.1).
     pub fn run_scheduled(&mut self, i: usize, camera: Vec3) {
         let clock = self.clock;
         let Some(Some(p)) = self.effects.get_mut(i) else {
             return;
         };
+        let elapsed = clock.wrapping_sub(p.scheduled).clamp(1, 1000);
+        p.scheduled = clock;
+        if let Some(life) = &mut p.life {
+            life.ms -= i64::from(elapsed);
+            if life.auto_remove && life.ms < 1 {
+                self.remove(i);
+                return;
+            }
+        }
         let c = p.instance.sphere().centre;
         let d = sub(c, camera).map(f64::from);
         p.period = period((d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt());
@@ -782,6 +917,37 @@ mod tests {
         p.set_perf_counter(|| 0.0);
         p.frame(16, [0.0, 0.01, 0.0]);
         assert_eq!(updates(&p), [2; 7]);
+    }
+
+    #[test]
+    fn a_fixed_placement_keeps_its_transform_for_the_culling_sphere() {
+        // particle-drawing.md 7.1: T becomes M at a local-mode placement;
+        // a world-mode one leaves it.
+        let library = Arc::new(Library::new(vec![muhi()], Vec::new()));
+        let mut p = PlacedEffects::new(library, &[], 0).unwrap();
+        let i = p
+            .add_with_life("tests\\muhi", Origin::Weapon, false)
+            .unwrap();
+        let mut m = super::super::IDENTITY;
+        m[3] = [5.0, 6.0, 7.0, 1.0];
+        p.place_fixed(i, &m);
+        p.play(i);
+        let o = p.get(i).unwrap();
+        assert_eq!(*o.transform(), m);
+        let local = o.instance.sphere().centre;
+        let s = o.registered().unwrap();
+        assert_eq!(s.centre, place_point(local, &m));
+        p.place_moving(i, &super::super::IDENTITY, [0.0; 3]);
+        assert_eq!(*p.get(i).unwrap().transform(), m);
+        // A looped effect: life 0 and the looped mark (shot-effects.md 4.1).
+        assert_eq!(
+            p.get(i).unwrap().life,
+            Some(Life {
+                ms: 0,
+                auto_remove: false,
+                looped: true
+            })
+        );
     }
 
     #[test]

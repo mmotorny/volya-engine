@@ -12,9 +12,9 @@
 
 use serde::Serialize;
 
+use crate::core::particles::place_point;
 use crate::core::particles::placed::PlacedEffects;
 use crate::core::particles::sprite::{self, Camera};
-use crate::core::particles::{IDENTITY, Matrix, place_point};
 use crate::render::particles::{
     ParticleBlend, ParticleCull, ParticleProgram, ParticleQueue, ParticleVertex,
 };
@@ -249,8 +249,8 @@ fn meets(planes: &[[f32; 4]; 6], centre: [f32; 3], radius: f32) -> bool {
 }
 
 /// The placed effects whose culling sphere (their registered visibility
-/// sphere, level-placed-effects.md 5.4, mapped by the identity object
-/// transform) meets the view of `view` and `projection` (7.1).
+/// sphere, level-placed-effects.md 5.4, its centre mapped by the
+/// object's transform) meets the view of `view` and `projection` (7.1).
 pub fn visible(effects: &PlacedEffects, view: &Mat4, projection: &Mat4) -> Vec<usize> {
     let mut out = Vec::new();
     visible_into(effects, view, projection, &mut out);
@@ -294,8 +294,6 @@ pub fn queue(
     let library = effects.library();
     out.clear();
     vertices.clear();
-    // The level's effect objects keep the identity transform (P8 3).
-    let t: Matrix = IDENTITY;
     for &r in records {
         let Some(object) = effects.get(r) else {
             continue;
@@ -310,7 +308,7 @@ pub fn queue(
                 continue;
             }
             let s = e.sphere();
-            let c = place_point(s.centre, &t);
+            let c = place_point(s.centre, object.transform());
             let d: f32 = (0..3).map(|k| (camera.eye[k] - c[k]).powi(2)).sum();
             let key = d + 1.0e-5;
             if s.radius / key <= ssa_min {

@@ -36,6 +36,7 @@ pub mod firing;
 pub mod flight;
 pub mod impacts;
 pub mod reloading;
+pub mod shot_effects;
 pub mod throwing;
 pub mod tracers;
 pub mod zoom;
@@ -44,6 +45,7 @@ pub use dispersion::{DispersionConfig, PdmFactors, PlayerAim, PlayerDispersion};
 pub use firing::{Bullet, FireConfig, FireEffect, FireFrame, FiringKind, Round, Trigger};
 pub use flight::{BulletFlight, FlightSettings, FlightWorld, FlyingBullet};
 pub use reloading::{AmmoBox, ShownAmmo, Step};
+pub use shot_effects::{EffectKeys, ShotEffects};
 pub use tracers::{Tracer, TracerBullet, TracerCamera, Tracers};
 pub use zoom::{ZoomConfig, ZoomEvent, ZoomInertia};
 
@@ -473,6 +475,12 @@ pub struct Weapon {
     /// The boxes returned rounds make, section and rounds, not yet made
     /// (weapon-reloading.md 4.3).
     boxes_made: Vec<(String, u16)>,
+    /// Its effect keys, once loaded (shot-effects.md 2); a weapon without
+    /// them shows no shot effects.
+    pub effect_keys: Option<Arc<EffectKeys>>,
+    /// Its shot effects with their queued steps and its first-person flag
+    /// (shot-effects.md 3.1).
+    pub shot_effects: ShotEffects,
 }
 
 impl Weapon {
@@ -513,6 +521,8 @@ impl Weapon {
             jammed: false,
             shown_ammo: None,
             boxes_made: Vec::new(),
+            effect_keys: None,
+            shot_effects: ShotEffects::default(),
         }
     }
 
@@ -564,10 +574,12 @@ impl Weapon {
 
     /// **Leaving the holder** (section 2, dropped): the first-person model
     /// marked hidden, firing stops (WP-2), the busy flag cleared, idle
-    /// requested, not zoomed.
+    /// requested, not zoomed; the first-person flag cleared
+    /// (hud-first-person-model.md 2).
     // TODO(#1748): the holder is told (4.5: the player's shot camera effect
     // ends, WP-5).
     pub fn leave_holder(&mut self) {
+        self.shot_effects.first_person = false;
         self.model_hidden = true;
         self.stop_firing();
         self.busy = false;
@@ -591,8 +603,10 @@ impl Weapon {
     /// state and running its entry (section 2); then, with an end report
     /// armed and
     /// `time_global()` above its due time (unsigned), it is disarmed and the
-    /// receiver's end handler gets the recorded state; then the fire step
-    /// (weapon-firing.md 3.2).
+    /// receiver's end handler gets the recorded state; then the shot
+    /// effects' steps (shot-effects.md 7), a weapon in its hidden state
+    /// first clearing its first-person flag (hud-first-person-model.md
+    /// 4.1 step 1); then the fire step (weapon-firing.md 3.2).
     pub fn update(&mut self, holder: &mut Holder<'_>) {
         self.sync_magazine(holder);
         if std::mem::take(&mut self.idle_owed) {
@@ -611,6 +625,11 @@ impl Weapon {
                 self.end(r.state, holder);
             }
         }
+        if self.state == HIDDEN {
+            self.shot_effects.first_person = false;
+        }
+        self.shot_effects.silencer = holder.silencer;
+        self.shot_effects.push(shot_effects::Step::ClientUpdate);
         if self.kind != WeaponKind::Knife {
             self.fire_update(holder);
         }
@@ -648,9 +667,10 @@ impl Weapon {
     /// The entries of every kind but the knife (section 4); fire (1) and
     /// empty (8) are weapon-firing.md's (3.1, 3.4); the
     /// cartridge-by-cartridge shotguns enter reload their own way
-    /// (weapon-reloading.md 6).
-    // TODO(#1752): the fire points updated in reload, showing and hiding
-    // (WP-9). TODO(#142): `snd_draw`, `snd_holster` and the open pistol's
+    /// (weapon-reloading.md 6). The fire points reload, showing and hiding
+    /// bring up to date are shot-effects.md 3.2's, which [`ShotEffects`]
+    /// brings up to date wherever they are needed, once a frame.
+    // TODO(#142): `snd_draw`, `snd_holster` and the open pistol's
     // `snd_close` (S19).
     fn entry(&mut self, state: u8, holder: &mut Holder<'_>) {
         match state {
@@ -1116,6 +1136,21 @@ impl Inventory {
     /// The weapon in the hands, if the item in the active slot is one.
     pub fn weapon_in_hands(&self) -> Option<&Weapon> {
         self.item(self.in_hands()?)?.weapon.as_ref()
+    }
+
+    /// The player's scheduled update (shot-effects.md 3.1): the first-person
+    /// flag of the item in the active slot, when a weapon, set to whether
+    /// the player is in first-person view.
+    pub fn set_first_person(&mut self, on: bool) {
+        let Some(id) = self.in_hands() else { return };
+        if let Some(w) = self
+            .items
+            .iter_mut()
+            .find(|i| i.id == id)
+            .and_then(|i| i.weapon.as_mut())
+        {
+            w.shot_effects.first_person = on;
+        }
     }
 }
 

@@ -91,6 +91,11 @@ impl GroupInstance {
         self.stopping
     }
 
+    /// Its length (P6 4): its time limit, 0 for none.
+    pub fn length(&self) -> f32 {
+        self.time_limit
+    }
+
     /// The group time, seconds.
     pub fn time(&self) -> f32 {
         self.time

@@ -1004,6 +1004,9 @@ pub struct Inventory {
     pub active_slot: Option<u8>,
     /// The pending slot and the rest of active-slot.md 2.
     pub slot_state: SlotState,
+    /// The shot effects of weapons that left the inventory, not yet ended
+    /// (shot-effects.md 8).
+    pub released_effects: Vec<crate::weapons::ShotEffects>,
 }
 
 impl Inventory {
@@ -1015,6 +1018,7 @@ impl Inventory {
             belt: Vec::new(),
             active_slot: None,
             slot_state: SlotState::default(),
+            released_effects: Vec::new(),
         }
     }
 
@@ -1095,6 +1099,7 @@ impl Inventory {
         let mut item = self.items.remove(index);
         if let Some(w) = &mut item.weapon {
             w.leave_holder();
+            (self.released_effects).push(std::mem::take(&mut w.shot_effects));
         }
         Some(item)
     }
