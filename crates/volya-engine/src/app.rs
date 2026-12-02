@@ -55,6 +55,7 @@ use crate::scene::{Scene, Sprite, TextureId};
 use crate::script::dialogs::Event as DialogEvent;
 use crate::script::entry_points::{EngineCall, GameScripts};
 use crate::script::loader::Trees;
+use crate::script::simulation_objects::Creation;
 use crate::startup::{MoviePlayer, MovieSequenceState, Startup};
 use crate::statistics_overlay::{FrameTimes, StatisticsOverlay};
 use crate::talk_window::TalkWindow;
@@ -105,10 +106,13 @@ pub fn splash_scene(resolution: Resolution, size: (u32, u32)) -> Scene {
 enum Phase {
     Startup(Startup),
     Menu(TitleMenu),
-    /// A New Game loading (docs/behavior/loading-screen.md section 2).
+    /// A New Game loading (docs/behavior/loading-screen.md section 2), or
+    /// a save's (sav.md 11.2).
     Loading {
         difficulty: &'static str,
         stages: NewGame,
+        /// The `.sav` file a load reads, until its stages begin.
+        save: Option<Vec<u8>>,
     },
     /// The level; for its first frames with the loading image over it,
     /// then with the intro over it.
@@ -819,6 +823,10 @@ pub struct App {
     /// The game type of the latest game started in this run
     /// (loading-screen.md section 5).
     game_type: Option<&'static str>,
+    /// The server options of the latest game started
+    /// (steering-the-original.md 3.2): `all/single/alife/new` for a New
+    /// Game, `<name>/single/alife/load` for a save's (sav.md 11.2).
+    server_options: String,
     /// The game type's prefetched models, made under its first New Game's
     /// `st_prefetching_objects` and kept while the game type stays
     /// (docs/architecture/memory.md, Lifetimes).
@@ -1116,6 +1124,12 @@ pub enum AppState {
     },
 }
 
+/// Whether server options `options` load a save: their fourth parameter is
+/// `load` (sav.md 11.2).
+fn loads_save(options: &str) -> bool {
+    options.split('/').nth(3) == Some("load")
+}
+
 /// Whole milliseconds since the phase timer last restarted, restarting it
 /// at `time_ms` (console-diagnostics.md 2.4).
 fn phase_ms(started: &mut Option<f64>, time_ms: f64) -> u64 {
@@ -1194,6 +1208,7 @@ impl App {
             error: None,
             failed: None,
             game_type: None,
+            server_options: crate::scripts::SERVER_OPTIONS.to_owned(),
             prefetched: None,
             load_started: None,
             phase_started: None,
@@ -2017,7 +2032,9 @@ impl App {
                     *phase = Phase::Loading {
                         difficulty,
                         stages: NewGame::Closing(Box::new(menu)),
+                        save: None,
                     };
+                    self.server_options = crate::scripts::SERVER_OPTIONS.to_owned();
                     // The device is reset as the menu goes, before the
                     // level is made (texture-quality-filtering.md 8.1).
                     self.samplers.reset(&self.console);
@@ -2027,11 +2044,12 @@ impl App {
                             self.failed.get_or_insert(e.message);
                             return;
                         }
-                        crate::scripts::new_game(scripts);
+                        crate::scripts::new_game(scripts, &self.server_options);
                     }
                 }
             }
-            Phase::Loading { stages, .. } => {
+            Phase::Loading { stages, save, .. } => {
+                let loads_save = loads_save(&self.server_options);
                 let step = match stages {
                     NewGame::Closing(_) => {
                         // Section 5: the first caption only when the game
@@ -2047,6 +2065,9 @@ impl App {
                             self.prefetched = None;
                         }
                         let mut loading = Loading::start(data, changed, self.prefetched.clone());
+                        if let Some(file) = save.take() {
+                            loading.load_save(file);
+                        }
                         loading.keep_geometry_with(self.geometry_keeper.clone());
                         // The first caption begins as the load does.
                         self.phase_started = Some(time_ms);
@@ -2071,7 +2092,12 @@ impl App {
                         // game.
                         if loading.runs_work()
                             && let Some(scripts) = self.scripts.as_mut()
-                            && let Err(e) = crate::scripts::stage(scripts, loading.stage(), data)
+                            && let Err(e) = crate::scripts::stage(
+                                scripts,
+                                loading.stage(),
+                                data,
+                                &self.server_options,
+                            )
                         {
                             self.failed.get_or_insert(e.message);
                             return;
@@ -2080,13 +2106,28 @@ impl App {
                         loading.set_physics_settings(PhysicsSettings::from_console(&self.console));
                         let ran = loading.runs_work().then(|| loading.stage());
                         let step = loading.step(tree, data, now);
+                        // Reading a save fails as the original's does: the
+                        // game ends (sav.md 3, 4, 6, 7.1).
+                        if let Err(e) = &step
+                            && loads_save
+                            && ran == Some(Stage::CreatingNewGame)
+                        {
+                            self.failed.get_or_insert(e.to_string());
+                            return;
+                        }
                         // The simulation's server objects in the scripts,
-                        // after the New Game caption's own work.
+                        // after the New Game caption's own work (a load's
+                        // from its records, offline-simulation.md 8.2).
+                        let creation = if loads_save {
+                            Creation::Load
+                        } else {
+                            Creation::NewGame
+                        };
                         if step.is_ok()
                             && ran == Some(Stage::CreatingNewGame)
                             && let Some(scripts) = self.scripts.as_mut()
                             && let Err(e) =
-                                crate::scripts::creating_new_game(scripts, loading, data)
+                                crate::scripts::creating_new_game(scripts, loading, data, creation)
                         {
                             self.failed.get_or_insert(e.message);
                             return;
@@ -2154,7 +2195,13 @@ impl App {
                                 *phase = Phase::Level {
                                     level: Box::new(level),
                                     overlay: Some(Overlay::new(screen, audio)),
-                                    intro: Intro::default(),
+                                    // A load's fourth server parameter is
+                                    // `load`, not `new`: no intro
+                                    // (loading-screen.md 7).
+                                    intro: Intro {
+                                        checked: loads_save,
+                                        ..Intro::default()
+                                    },
                                     menu: None,
                                     inventory: Some(Box::new(inventory)),
                                     pda: Some(Box::new(pda)),
@@ -3421,7 +3468,9 @@ impl App {
                     menu: Box::new(menu),
                 }
             }
-            Some(Phase::Loading { difficulty, stages }) => AppState::Loading {
+            Some(Phase::Loading {
+                difficulty, stages, ..
+            }) => AppState::Loading {
                 clock,
                 difficulty,
                 loading: match stages {
@@ -4180,6 +4229,91 @@ mod tests {
         };
         assert_eq!(difficulty, "gd_veteran");
         assert!(audio.playing.is_empty(), "the menu music stopped");
+    }
+
+    /// Sav.md 11.2 and 1.3, save-load-screens.md 9.3: `start` of a save
+    /// without its file ends the game, as does a file that isn't a valid
+    /// save (sav.md 2); `load` needs a running game; `load_last_save` with
+    /// no game starts the remembered save, which becomes the last save, and
+    /// a save that fails to read (no spawn file here) ends the game.
+    #[test]
+    fn start_of_a_save_loads_it_or_ends_the_game() {
+        let tree = fixture::tree();
+        let mut app = App::new(fixture::data(&tree)).unwrap();
+        app.assets = fixture::assets();
+        let (mut input, mut audio) = (Input::new(), FakeAudio::default());
+        app.update(&tree, 0.0, &mut input, &mut audio);
+        for _ in 0..5 {
+            press(&mut input, Key::Escape);
+            app.update(&tree, 10.0, &mut input, &mut audio);
+            input.end_frame();
+        }
+        let error = |app: &App| match app.state() {
+            AppState::Menu { menu, .. } => menu.error.clone(),
+            s => panic!("{s:?}"),
+        };
+        app.exec("start server(gone/single/alife/load) client(localhost)");
+        app.update(&tree, 20.0, &mut input, &mut audio);
+        assert_eq!(
+            error(&app).as_deref(),
+            Some("Cannot find the specified saved game")
+        );
+
+        use volya_engine_formats::sav;
+        let valid = sav::Save {
+            simulation_version: sav::SIMULATION_VERSION,
+            game_time: sav::GameTime {
+                time: 0,
+                time_factor: 10.0,
+                normal_time_factor: 10.0,
+            },
+            spawn_binding: sav::SpawnBinding::new("all", [0; 16], 0),
+            objects: Vec::new(),
+            registries: sav::empty_registries(),
+        }
+        .write()
+        .unwrap();
+        let files = std::collections::HashMap::from([
+            (
+                "Broken.sav".to_owned(),
+                vec![0xff, 0xff, 0xff, 0xff, 1, 0, 0, 0],
+            ),
+            ("Mine.sav".to_owned(), valid.clone()),
+        ]);
+        let listed = vec![
+            crate::saved_games::tests::file("Broken.sav", 1.0, &files["Broken.sav"]),
+            crate::saved_games::tests::file("Mine.sav", 2.0, &valid),
+        ];
+        let source = Rc::new(crate::saved_games::tests::MemFiles(files));
+        app.set_saved_games(SavedGames::new(listed, Some(source)));
+        app.exec("start server(broken/single/alife/load) client(localhost)");
+        app.update(&tree, 30.0, &mut input, &mut audio);
+        assert_eq!(
+            error(&app).as_deref(),
+            Some("Saved game version mismatch or saved game is corrupted")
+        );
+
+        // No game runs: `load` does nothing.
+        app.exec("load mine");
+        app.update(&tree, 40.0, &mut input, &mut audio);
+        assert!(matches!(app.state(), AppState::Menu { .. }));
+        assert_eq!(app.console().last_save(), None);
+
+        app.exec("load_last_save mine");
+        app.exec("load_last_save");
+        app.update(&tree, 50.0, &mut input, &mut audio);
+        assert!(matches!(app.state(), AppState::Loading { .. }));
+        assert_eq!(app.server_options, "mine/single/alife/load");
+        // The folder emptied, so the menu that opens has no last-save item
+        // (the fixture's menus lack it).
+        app.set_saved_games(SavedGames::default());
+        for t in 0..10 {
+            app.update(&tree, 60.0 + f64::from(t), &mut input, &mut audio);
+        }
+        // The fixture has no spawn file: reading the save ends the game.
+        let why = error(&app).unwrap();
+        assert!(why.starts_with("Can't find spawn file:"), "{why}");
+        assert_eq!(app.console().last_save(), Some("mine"));
     }
 
     /// Console-misc-settings.md 8: `check_for_updates` prints the

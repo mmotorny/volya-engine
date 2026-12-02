@@ -61,7 +61,7 @@ use crate::core::particles::random::Shared;
 use crate::core::physics::Timers;
 use crate::core::simulation::graph::Graph;
 use crate::core::simulation::navigation::Navigation;
-use crate::core::simulation::saving::spawn_binding;
+use crate::core::simulation::saving::{read_save, spawn_binding};
 use crate::core::simulation::{AlifeConfig, Changes, Simulation};
 use crate::core::sound::Fatal;
 use crate::core::sound::ambient::AmbientParticles;
@@ -116,6 +116,7 @@ use volya_engine_formats::object::{self as record, ObjectRecord};
 use volya_engine_formats::ogf::{TreeInstance, VisualType};
 use volya_engine_formats::particles as particle_records;
 use volya_engine_formats::patrol_path::PatrolPaths;
+use volya_engine_formats::sav::Save;
 use volya_engine_formats::shaders_xr;
 use volya_engine_formats::spawn;
 use volya_engine_formats::ui::Resolution;
@@ -1208,6 +1209,92 @@ fn new_game_simulation(
     Ok((sim, character))
 }
 
+/// What loading a save makes (sav.md 11.2): the level, the player's start
+/// (its saved record's), the spawn file's path and the spawn binding a
+/// save of this game writes (sav.md 6), the offline simulation, the player
+/// character and the game clock.
+pub struct LoadedGame {
+    pub level: String,
+    pub actor: spawn::ActorStart,
+    pub spawn_path: String,
+    pub spawn_binding: volya_engine_formats::sav::SpawnBinding,
+    pub simulation: Simulation,
+    pub character: CharacterState,
+    pub clock: GameClock,
+}
+
+/// Reads `.sav` file `file` (sav.md 11.2, "Reading the save", in its
+/// order): chunk 0's version and chunk 5's time (the game clock); chunk 1
+/// names the spawn file, `$game_spawn$` + name + `.spawn`, read as at a New
+/// Game, whose identifier must be the saved one (section 6); chunk 2's
+/// records ([`read_save`]) are registered in increasing id, then the
+/// post-registration step ([`Simulation::load`]); chunk 9 is read and
+/// checked. The player character is made from the records
+/// ([`CharacterState::loaded`]) and holds the player's items, as at a New
+/// Game: they are not the simulation's, their ids kept from its pool. The
+/// level is that of the player's game-graph vertex, the player at its
+/// record's position and angles (sav.md 7.2, 11.2).
+pub fn read_loaded_game(tree: &dyn Vfs, data: &GameData, file: &[u8]) -> io::Result<LoadedGame> {
+    let mut spawn = None;
+    let save = Save::read_binding(file, |binding| {
+        let path = data
+            .aliases
+            .path("$game_spawn$", &format!("{}.spawn", binding.spawn_name))?;
+        let file = read_spawn(tree, &path)?;
+        let identifier = spawn::identifier(&file)?;
+        spawn = Some((path, file, identifier, binding.spawn_name.clone()));
+        if binding.identifier != identifier {
+            return Err(invalid(
+                "Saved game doesn't correspond to the spawn : DELETE SAVED GAME!",
+            ));
+        }
+        Ok(())
+    })?;
+    let (spawn_path, spawn, identifier, spawn_name) = earlier(spawn, "spawn file")?;
+    let binding = spawn_binding(&spawn_name, &spawn)?;
+    let saved = read_save(&save, identifier, &data.system)?;
+    // TODO(#1403, #1404, #1405, #1199, #1065): chunk 9's parts to their
+    // systems, between the registration and the post-registration step
+    // (11.2 steps 5 to 7).
+    let graph = GameGraph::read(&mut tree.open(&data.aliases.path("$game_data$", "game.graph")?)?)?;
+    let character = CharacterState::loaded(&saved.records, &data.system)?;
+    let player = &saved.records[0];
+    let h = &player.header;
+    let block = player.object.object_block();
+    let actor = spawn::ActorStart {
+        index: u32::from(h.spawn_id),
+        name: h.name.to_string(),
+        position: h.position,
+        angles: h.angles,
+        game_graph_vertex: block.game_graph_vertex,
+        level_graph_node: block.level_graph_node,
+    };
+    let level = graph.vertex_level(actor.game_graph_vertex)?.name.clone();
+    let alife = alife(tree, data)?;
+    let paths = PatrolPaths::read(&mut io::Cursor::new(&*spawn))?;
+    let mut simulation = Simulation::new(
+        Graph::new(graph),
+        paths,
+        AlifeConfig::read(&alife, &data.system)?,
+    );
+    let owner = character.owner.id;
+    let (items, records): (Vec<_>, Vec<_>) = (saved.records.into_iter())
+        .partition(|r| r.header.parent_id == owner && r.header.id != owner);
+    simulation.load(records, &data.system)?;
+    for item in &items {
+        simulation.reserve_id(item.header.id);
+    }
+    Ok(LoadedGame {
+        level,
+        actor,
+        spawn_path,
+        spawn_binding: binding,
+        simulation,
+        character,
+        clock: GameClock::new(saved.game_time),
+    })
+}
+
 /// The current level's navigation data read from its directory `dir`
 /// (6.1; held in the file cache, docs/architecture/memory.md), and the
 /// first switch pass at `clock`'s time (6.2, offline-simulation.md 6.5.3: all
@@ -1710,6 +1797,9 @@ pub struct NewGameLoad {
     /// The spawn file's path, which `st_creating_new_game` reads.
     spawn_path: String,
     spawn_binding: Option<volya_engine_formats::sav::SpawnBinding>,
+    /// The `.sav` file a load reads under `st_creating_new_game`
+    /// ([`NewGameLoad::load_save`]); none for a New Game.
+    save: Option<Vec<u8>>,
     /// The game type's prefetched models, made under
     /// `st_prefetching_objects` or given by the game type
     /// ([`NewGameLoad::set_prefetched`]).
@@ -1975,6 +2065,12 @@ impl NewGameLoad {
         self.prefetched = prefetched;
     }
 
+    /// Loads `.sav` file `file` instead of a New Game (sav.md 11.2,
+    /// [`read_loaded_game`]).
+    pub fn load_save(&mut self, file: Vec<u8>) {
+        self.save = Some(file);
+    }
+
     /// The models made under `st_prefetching_objects`
     /// ([`objects::Prefetching`]), with their textures' files listed: the
     /// prefetched models it loads with.
@@ -2134,16 +2230,46 @@ impl NewGameLoad {
             // supplying the player (player-state.md sections 2, 3). Made
             // from the spawn file held in the file cache, which goes at the
             // stage's end (docs/architecture/memory.md, The original).
+            //
+            // A load reads its save here instead ([`read_loaded_game`]).
+            // TODO(#1434): a lightweight fake of the load's captions, not
+            // given (loading-screen.md covers a New Game): a load shows the
+            // New Game's.
             Stage::CreatingNewGame => {
-                let new = read_new_game(tree, data)?;
-                self.dir = data.aliases.path("$game_levels$", &new.level)?;
-                let clock = GameClock::new_game(&*alife(tree, data)?)?;
-                let (sim, character) =
-                    new_game_simulation(tree, data, &new.spawn, new.graph, &self.random)?;
-                self.spawn_binding = Some(spawn_binding(SPAWN_NAME, &new.spawn)?);
-                self.name = Some(new.level);
-                self.actor = Some(new.actor);
-                self.spawn_path = new.spawn_path;
+                let (level, actor, spawn_path, binding, clock, sim, character) =
+                    if let Some(save) = self.save.take() {
+                        let l = read_loaded_game(tree, data, &save)?;
+                        let (sim, character) = (l.simulation, l.character);
+                        (
+                            l.level,
+                            l.actor,
+                            l.spawn_path,
+                            l.spawn_binding,
+                            l.clock,
+                            sim,
+                            character,
+                        )
+                    } else {
+                        let new = read_new_game(tree, data)?;
+                        let clock = GameClock::new_game(&*alife(tree, data)?)?;
+                        let (sim, character) =
+                            new_game_simulation(tree, data, &new.spawn, new.graph, &self.random)?;
+                        let binding = spawn_binding(SPAWN_NAME, &new.spawn)?;
+                        (
+                            new.level,
+                            new.actor,
+                            new.spawn_path,
+                            binding,
+                            clock,
+                            sim,
+                            character,
+                        )
+                    };
+                self.spawn_binding = Some(binding);
+                self.dir = data.aliases.path("$game_levels$", &level)?;
+                self.name = Some(level);
+                self.actor = Some(actor);
+                self.spawn_path = spawn_path;
                 self.player_visual = sim
                     .object(character.owner.id)
                     .and_then(|o| o.record.object.visual())

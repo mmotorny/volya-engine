@@ -13,7 +13,9 @@ use crate::core::console::{ActionLine, DIFFICULTIES};
 use crate::core::diagnostics;
 use crate::core::input::Input;
 use crate::saved_games::{FORBIDDEN, quick_save_name, save_path};
+use crate::scripts::SERVER_OPTIONS;
 use crate::title_menu::TitleMenu;
+use volya_engine_formats::sav;
 
 use super::{App, NewGame, Phase, display_mode_request, supersample, video_mode};
 
@@ -61,11 +63,11 @@ const MULTIPLAYER: &[&str] = &[
 
 /// What `start`'s argument asks for (steering-the-original.md 3.2).
 #[derive(Debug, PartialEq, Eq)]
-enum Start {
+enum Start<'a> {
     /// `all/single/alife/new`: the New Game.
     NewGame,
-    /// `<save>/single/alife/load`.
-    Load,
+    /// `<save>/single/alife/load`: the save's name (sav.md 11.2).
+    Load(&'a str),
     /// No client options and no `single`: the line is logged.
     NoClient,
     /// Any other form (TODO(#657): unspecified; #658: multiplayer).
@@ -84,7 +86,7 @@ fn options<'a>(argument: &'a str, word: &str) -> &'a str {
 /// Steering-the-original.md 3.2: the server's options are `/`-separated
 /// fields; without client options a single-player server's become
 /// `localhost`.
-fn start(argument: &str) -> Start {
+fn start(argument: &str) -> Start<'_> {
     let server = options(argument, "server");
     let client = options(argument, "client");
     let fields: Vec<&str> = server.split('/').collect();
@@ -97,7 +99,7 @@ fn start(argument: &str) -> Start {
             return Start::NewGame;
         }
         if fields.contains(&"load") {
-            return Start::Load;
+            return Start::Load(fields[0]);
         }
     }
     Start::Other
@@ -150,8 +152,10 @@ impl App {
                 Start::NoClient => self.console.log_mut().message(&format!(
                     "! Can't start game without client. Arguments: '{argument}'."
                 )),
-                // TODO(#75): loading a save.
-                Start::Load => {}
+                Start::Load(name) => {
+                    let name = name.to_owned();
+                    self.start_load(&name, input, audio);
+                }
                 // TODO(#657, #658): the other forms.
                 Start::Other => {}
             },
@@ -167,8 +171,20 @@ impl App {
             // the sound system with `snd_targets`.
             "snd_restart" => self.sound_voices_set = false,
             "save" => self.save_game(argument),
-            // TODO(#75): loading games.
-            "load" | "load_last_save" => {}
+            "load" => self.load_save(argument, input, audio),
+            // Steering-the-original.md 3.2.1: a name is remembered (the
+            // console said so otherwise); a game running loads it with
+            // `load`, else the server starts from it.
+            "load_last_save" => {
+                let Some(name) = self.console.last_save().map(str::to_owned) else {
+                    return;
+                };
+                if matches!(self.phase, Some(Phase::Level { .. })) {
+                    self.load_save(&name, input, audio);
+                } else {
+                    self.start_load(&name, input, audio);
+                }
+            }
             // TODO(#660).
             "screenshot" => {}
             // TODO(#659).
@@ -311,6 +327,75 @@ impl App {
         else {
             return;
         };
+        self.begin_loading(difficulty, SERVER_OPTIONS.to_owned(), None, audio);
+    }
+
+    /// `start server(<name>/single/alife/load) …` (sav.md 11.2): the save
+    /// `<name>.sav` of the saved-games folder loads, a game running left
+    /// first, as for the New Game, and `<name>` is remembered as the last
+    /// save (1.3). Without the file the game ends ("Cannot find the
+    /// specified saved game"), as it does when the file cannot be read
+    /// (sav.md 2: "Saved game version mismatch or saved game is
+    /// corrupted"); the save itself is read under the loading screen.
+    fn start_load(&mut self, name: &str, input: &Input, audio: &mut dyn AudioOut) {
+        let saves = self.screens.saves();
+        let file = match saves.save_path(name).and_then(|p| saves.read(p)) {
+            None => Err("Cannot find the specified saved game".to_owned()),
+            Some(Err(e)) => Err(e.to_string()),
+            Some(Ok(file)) if !sav::is_valid(&file) => {
+                Err("Saved game version mismatch or saved game is corrupted".to_owned())
+            }
+            Some(Ok(file)) => Ok(file),
+        };
+        let file = match file {
+            Ok(file) => file,
+            Err(why) => {
+                self.failed.get_or_insert(why);
+                return;
+            }
+        };
+        self.console.set_last_save(name);
+        self.disconnect(input, audio);
+        // A save holds no difficulty (sav.md): the one set stays.
+        let status = self.console.status("g_game_difficulty");
+        let difficulty = DIFFICULTIES
+            .iter()
+            .find(|(n, _)| Some(*n) == status.as_deref())
+            .map_or("", |&(d, _)| d);
+        let options = format!("{name}/single/alife/load");
+        self.begin_loading(difficulty, options, Some(file), audio);
+    }
+
+    /// `load <name>` (save-load-screens.md 9.3): in a running single-player
+    /// game, with a non-empty name whose `<name>.sav` exists and is valid
+    /// (sav.md 2), the game is left, its menu closed and its pause
+    /// released with it, and the save loads as the server's start does
+    /// ([`App::start_load`]): the server options' game name becomes
+    /// `<name>` (sav.md 11.2). A save of the current level loads so too
+    /// (TODO(#1416): how the original's reload in place differs is not
+    /// established). Otherwise nothing happens (TODO(#1435): the line the
+    /// original logs is not given).
+    fn load_save(&mut self, name: &str, input: &Input, audio: &mut dyn AudioOut) {
+        let saves = self.screens.saves();
+        let valid = saves.save_path(name).is_some_and(|p| saves.is_valid(p));
+        if !matches!(self.phase, Some(Phase::Level { .. })) || name.is_empty() || !valid {
+            return;
+        }
+        self.start_load(name, input, audio);
+    }
+
+    /// The loading of a game with server options `options` (the New
+    /// Game's, or a save's with its `.sav` file `save`) begins from the
+    /// title menu, which closes (level-loading.md 2.1); without one shown
+    /// nothing happens. The scripts learn of the game as the menu's New
+    /// Game tells them ([`crate::scripts::new_game`]).
+    fn begin_loading(
+        &mut self,
+        difficulty: &'static str,
+        options: String,
+        save: Option<Vec<u8>>,
+        audio: &mut dyn AudioOut,
+    ) {
         let Some(Phase::Menu(menu)) = &mut self.phase else {
             return;
         };
@@ -321,11 +406,20 @@ impl App {
         self.phase = Some(Phase::Loading {
             difficulty,
             stages: NewGame::Closing(Box::new(menu)),
+            save,
         });
         // The device is reset as the menu goes (texture-quality-filtering.md
         // 8.1).
         self.samplers.reset(&self.console);
         self.loads += 1;
+        self.server_options = options;
+        if let Some(scripts) = &mut self.scripts {
+            if let Err(e) = crate::scripts::level_ended(scripts) {
+                self.failed.get_or_insert(e.message);
+                return;
+            }
+            crate::scripts::new_game(scripts, &self.server_options);
+        }
     }
 
     /// `vid_restart` (options-screens.md 5.4, display-mode.md A.9): the
@@ -368,7 +462,7 @@ mod tests {
         let new = "server(all/single/alife/new) client(localhost)";
         assert_eq!(start(new), Start::NewGame);
         assert_eq!(start("server(all/single/alife/new)"), Start::NewGame);
-        assert_eq!(start("server(x/single/alife/load)"), Start::Load);
+        assert_eq!(start("server(x/single/alife/load)"), Start::Load("x"));
         assert_eq!(start("server(all/alife/new)"), Start::NoClient);
         assert_eq!(start(""), Start::NoClient);
         assert_eq!(start("server(l01_escape/single)"), Start::Other);

@@ -465,6 +465,12 @@ impl Loading {
         self.prepare = true;
     }
 
+    /// Loads `.sav` file `file` instead of a New Game
+    /// ([`NewGameLoad::load_save`]).
+    pub fn load_save(&mut self, file: Vec<u8>) {
+        self.load.load_save(file);
+    }
+
     /// The game type's prefetched models, once made or given.
     pub fn prefetched(&self) -> Option<&Arc<Prefetched>> {
         self.load.prefetched()

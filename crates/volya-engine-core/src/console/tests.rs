@@ -132,6 +132,12 @@ fn load_last_save_without_a_name_says_so() {
     assert!(c.take_actions().is_empty());
     c.exec("load_last_save mysave");
     assert_eq!(c.exec("load_last_save"), Exec::Action);
+    // A game started from a save remembers it (sav.md 1.3), kept as the
+    // command keeps it: case as given, at most 519 characters.
+    c.set_last_save("Moy_Sejv");
+    assert_eq!(c.last_save(), Some("Moy_Sejv"));
+    c.set_last_save(&"x".repeat(600));
+    assert_eq!(c.last_save().map(str::len), Some(519));
 }
 
 #[test]

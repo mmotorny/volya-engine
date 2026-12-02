@@ -182,6 +182,22 @@ impl SavedGames {
         self.files.iter().any(|f| normal(&f.path) == file)
     }
 
+    /// The path of `<name>.sav` as stored (names compared
+    /// case-insensitively, as [`Self::exists`]; among files differing only
+    /// in case, the one named exactly so, else the first listed, our
+    /// choice as for [`Self::picture`]).
+    pub fn save_path(&self, name: &str) -> Option<&str> {
+        let exact = format!("{name}{SAV}");
+        let file = normal(&exact);
+        let mut found = self.files.iter().filter(|f| normal(&f.path) == file);
+        let first = found.next()?;
+        let f = std::iter::once(first)
+            .chain(found)
+            .find(|f| f.path == exact)
+            .unwrap_or(first);
+        Some(&f.path)
+    }
+
     /// Whether the file at `path` exists and is a valid save (sav.md
     /// section 2).
     pub fn is_valid(&self, path: &str) -> bool {
@@ -366,6 +382,15 @@ pub mod tests {
         };
         assert_eq!(row.time_text(), "[24:11:2026 14:05]");
         assert!(saves.exists("OLD") && saves.is_valid("Old.sav"));
+        assert_eq!(saves.save_path("OLD"), Some("Old.sav"));
+        assert_eq!(saves.save_path("sub\\deep"), Some("sub\\deep.sav"));
+        assert_eq!(saves.save_path("demo"), None);
+        let twins = SavedGames::new(
+            vec![file("a.SAV", 1.0, &VALID), file("A.sav", 1.0, &VALID)],
+            None,
+        );
+        assert_eq!(twins.save_path("A"), Some("A.sav"), "exactly so");
+        assert_eq!(twins.save_path("a"), Some("a.SAV"), "the first listed");
         assert!(!saves.is_valid("new.SAV"), "too short");
         assert!(saves.last_save_valid(Some("old")));
         assert!(!saves.last_save_valid(Some("new")));

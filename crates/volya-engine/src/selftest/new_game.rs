@@ -7,8 +7,9 @@
 //! loading screen's and the intro's frames (docs/behavior/loading-screen.md),
 //! the texture paths against each other, the loading taking prefetched and prepared
 //! textures (#113, #184), and the level's placed effect drawn
-//! (docs/behavior/particle-drawing.md). Frames `level`, `outdoor`,
-//! `loading`, `intro`, `effects` and `effects-off`.
+//! (docs/behavior/particle-drawing.md), and a saved game loaded and drawn
+//! (docs/formats/sav.md 11.2). Frames `level`, `outdoor`, `loading`,
+//! `intro`, `effects`, `effects-off` and `loaded`.
 
 use std::collections::BTreeSet;
 
@@ -18,14 +19,18 @@ use crate::audio::Silent;
 use crate::core::camera::Angles;
 use crate::core::input::{Event, Input, Key};
 use crate::core::particles::placed::Origin;
+use crate::core::simulation::class_of;
 use crate::core::vfs::{self, Vfs};
 use crate::data::GameData;
 use crate::level::LevelScreen;
 use crate::present::Presenter;
 use crate::render::gl::Owner;
 use crate::render::{Renderer, TexturePath};
+use crate::saved_games::{LocalTime, SaveFiles, SavedFile, SavedGames};
 use crate::scene::Scene;
 use volya_engine_formats::dds::Dds;
+use volya_engine_formats::object::{Object, ObjectRecord, section};
+use volya_engine_formats::sav::RawRecord;
 use volya_engine_formats::ui::Resolution;
 
 pub const CHECKS: &[(&str, Run)] = &[
@@ -39,6 +44,9 @@ pub const CHECKS: &[(&str, Run)] = &[
     }),
     ("placed effects are drawn", |c| {
         Box::pin(placed_effects_are_drawn(c))
+    }),
+    ("a saved game loads and is drawn", |c| {
+        Box::pin(a_saved_game_loads(c))
     }),
 ];
 
@@ -317,6 +325,106 @@ pub async fn loading_screen_frames(cx: &Context<'_>) -> Outcome {
     );
     cx.dump("intro", SIZE.width, SIZE.height, &pixels);
     Ok(String::new())
+}
+
+/// Saved-game files held in memory.
+struct MemFiles(std::collections::HashMap<String, Vec<u8>>);
+
+impl SaveFiles for MemFiles {
+    fn read(&self, path: &str) -> std::io::Result<Vec<u8>> {
+        (self.0.get(path).cloned()).ok_or_else(|| std::io::ErrorKind::NotFound.into())
+    }
+}
+
+/// docs/formats/sav.md 11.2: a New Game's level saved (11.3) with the
+/// player hurt, then `load <name>` in the running game (save-load-screens.md
+/// 9.3) loads the level again at the saved time, the player's health the
+/// save's, no intro (loading-screen.md 7), and it is drawn without errors.
+/// Frame `loaded`.
+pub async fn a_saved_game_loads(cx: &Context<'_>) -> Outcome {
+    let tree = cx.tree;
+    let mut data = game_data(tree)?;
+    data.measure_intro(tree)
+        .map_err(|e| format!("intro: {e}"))?;
+    data.intro_lengths = vec![0.0; data.intro.items.len()];
+    let mut game = new_game(tree, data, false)?;
+    for _ in 0..600 {
+        if matches!(game.app.state(), AppState::Level { .. }) {
+            break;
+        }
+        game.step(tree);
+    }
+    ensure!(matches!(game.app.state(), AppState::Level { .. }));
+    let file = {
+        let level = game.app.level_mut().ok_or("no level")?;
+        let mut save = level.save().map_err(|e| format!("save: {e}"))?;
+        let system = &game.app.data().system;
+        let raw = &save.objects[0];
+        let class = (section(&raw.spawn).and_then(|s| Ok(class_of(system, &s)?.to_owned())))
+            .map_err(|e| format!("class: {e}"))?;
+        let mut player = ObjectRecord::parse(&raw.spawn, &raw.update, &class, true)
+            .map_err(|e| format!("player record: {e}"))?;
+        let Object::Player(p) = &mut player.object else {
+            return Err("the first record is not the player's".into());
+        };
+        p.creature.health = 0.5;
+        let (spawn, update) = player.write().map_err(|e| format!("write: {e}"))?;
+        save.objects[0] = RawRecord { spawn, update };
+        save.write().map_err(|e| format!("write: {e}"))?
+    };
+    let time = game.app.level().ok_or("no level")?.clock().time();
+    let listed = vec![SavedFile {
+        path: "loaded.sav".into(),
+        modified_ms: 0.0,
+        modified: LocalTime::default(),
+        head: file[..8].to_vec(),
+    }];
+    let source = MemFiles([("loaded.sav".to_owned(), file)].into());
+    game.app
+        .set_saved_games(SavedGames::new(listed, Some(std::rc::Rc::new(source))));
+    game.app.exec("load loaded");
+    game.step(tree);
+    ensure!(
+        !matches!(game.app.state(), AppState::Level { .. }),
+        "the load began: {:?}",
+        game.app.state()
+    );
+    for _ in 0..600 {
+        if matches!(game.app.state(), AppState::Level { .. }) {
+            break;
+        }
+        game.step(tree);
+    }
+    // The loading image's frames, then the level.
+    for _ in 0..40 {
+        game.step(tree);
+    }
+    let AppState::Level { intro, .. } = game.app.state() else {
+        return Err(format!("no level: {:?}", game.app.state()).into());
+    };
+    ensure!(intro.is_none(), "an intro after a load");
+    let level = game.app.level().ok_or("no level")?;
+    // Health as saved, restoring since over the frames shown.
+    let health = level.character().ok_or("no player")?.conditions.health;
+    ensure!((0.5..0.51).contains(&health), "health {health}");
+    let now = level.clock().time();
+    ensure!(
+        (time..time + 60_000).contains(&now),
+        "game time {now}, saved {time}"
+    );
+    let scene = game
+        .app
+        .scene(tree, SIZE)
+        .map_err(|e| format!("scene: {e}"))?;
+    let mut gpu = cx.renderer();
+    let mut presenter = Presenter::new();
+    let pixels = draw(&mut gpu, &mut presenter, tree, &scene, game.app.clock()).await?;
+    let errors = presenter.take_errors();
+    ensure!(errors.is_empty(), "{errors:?}");
+    cx.dump("loaded", SIZE.width, SIZE.height, &pixels);
+    let distinct: BTreeSet<&[u8]> = pixels.chunks(4).collect();
+    ensure!(distinct.len() > 500, "{} colours", distinct.len());
+    Ok(format!("game time {now} against the save's {time}"))
 }
 
 /// The level's start view and an outdoor view, their pictures, texture

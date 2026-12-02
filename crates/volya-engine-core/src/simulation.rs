@@ -592,6 +592,13 @@ impl Simulation {
         take(&mut self.next_id, 1)
     }
 
+    /// Keeps `id`, a loaded object's held outside the simulation (the
+    /// player's items, its character state's as at a New Game, 8.1), from
+    /// the pool: fresh ids come after it, as after [`Self::load`]'s.
+    pub fn reserve_id(&mut self, id: u16) {
+        self.next_id = self.next_id.max(id.saturating_add(1));
+    }
+
     /// A load (8.2): `records` with their saved ids registered in
     /// increasing id, then the post-registration step.
     pub fn load(&mut self, mut records: Vec<ObjectRecord>, system: &Config) -> io::Result<()> {

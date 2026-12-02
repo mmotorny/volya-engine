@@ -313,6 +313,16 @@ impl Save {
     /// is found by id; a missing or empty one is an error (section 3). Bytes
     /// after a chunk's fields are not read.
     pub fn read_body(body: &[u8]) -> io::Result<Self> {
+        Self::read_body_binding(body, |_| Ok(()))
+    }
+
+    /// As [`Self::read_body`], `binding` checking chunk 1 as section 11.2
+    /// reads it: after chunks 0 and 5, before chunks 2 and 9, so its error
+    /// comes before theirs.
+    pub fn read_body_binding(
+        body: &[u8],
+        binding: impl FnOnce(&SpawnBinding) -> io::Result<()>,
+    ) -> io::Result<Self> {
         let chunks = Chunks::parse(body)?;
         let get = |id| body_chunk(&chunks, id);
         let simulation_version = Reader::new(get(SIMULATION_HEADER_CHUNK)?).u32()?;
@@ -322,10 +332,12 @@ impl Save {
             ));
         }
         let game_time = read_game_time(get(GAME_TIME_CHUNK)?)?;
+        let spawn_binding = SpawnBinding::read(get(SPAWN_BINDING_CHUNK)?)?;
+        binding(&spawn_binding)?;
         Ok(Self {
             simulation_version,
             game_time,
-            spawn_binding: SpawnBinding::read(get(SPAWN_BINDING_CHUNK)?)?,
+            spawn_binding,
             objects: read_objects(get(OBJECTS_CHUNK)?)?,
             registries: Registries::read(get(REGISTRIES_CHUNK)?, simulation_version)?,
         })
@@ -359,6 +371,15 @@ impl Save {
     /// Reads a `.sav` file.
     pub fn read(file: &[u8]) -> io::Result<Self> {
         Self::read_body(&read_container(file)?)
+    }
+
+    /// Reads a `.sav` file, checking its spawn binding in section 11.2's
+    /// order ([`Self::read_body_binding`]).
+    pub fn read_binding(
+        file: &[u8],
+        binding: impl FnOnce(&SpawnBinding) -> io::Result<()>,
+    ) -> io::Result<Self> {
+        Self::read_body_binding(&read_container(file)?, binding)
     }
 
     /// Writes a `.sav` file.
@@ -480,6 +501,25 @@ mod tests {
         empty.extend([9, 0, 0, 0, 0, 0, 0, 0]);
         let err = Save::read_body(&empty).unwrap_err();
         assert_eq!(err.to_string(), "Can't find chunk REGISTRY_CHUNK_DATA!");
+        // Section 11.2's order: chunk 1's check before chunk 9 is read,
+        // after chunks 0 and 5.
+        let refuse = |_: &SpawnBinding| Err(invalid("another spawn"));
+        let err = Save::read_body_binding(&body[..last], refuse).unwrap_err();
+        assert_eq!(err.to_string(), "another spawn");
+        let mut old_version = sample();
+        old_version.simulation_version = 1;
+        let err = Save::read_body_binding(&old_version.write_body().unwrap(), refuse);
+        assert_eq!(
+            err.unwrap_err().to_string(),
+            "ALife version mismatch! (Delete saved game and try again)"
+        );
+        let mut seen = None;
+        let read = Save::read_binding(&file, |b| {
+            seen = Some(b.clone());
+            Ok(())
+        });
+        assert_eq!(read.unwrap(), sample());
+        assert_eq!(seen, Some(sample().spawn_binding));
         // A huge declared body length: an error, without reserving it.
         let mut huge = file.clone();
         huge[8..12].copy_from_slice(&u32::MAX.to_le_bytes());

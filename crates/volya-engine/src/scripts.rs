@@ -176,8 +176,15 @@ pub fn fatal(e: Error) -> io::Error {
 /// - `st_client_synchronising` (11.6): the precache phase.
 ///
 /// Which caption each step shows under is our placement: the specs give
-/// the stages' order, not the captions' boundaries within them.
-pub fn stage(scripts: &mut GameScripts, stage: Stage, data: &GameData) -> Result<(), Error> {
+/// the stages' order, not the captions' boundaries within them. `options`
+/// are the game's server options ([`SERVER_OPTIONS`] for a New Game,
+/// `<name>/single/alife/load` for a save's, sav.md 11.2).
+pub fn stage(
+    scripts: &mut GameScripts,
+    stage: Stage,
+    data: &GameData,
+    options: &str,
+) -> Result<(), Error> {
     match stage {
         Stage::ServerStarting => {
             scripts.create_game_object(GAME_TYPE, true)?;
@@ -185,7 +192,7 @@ pub fn stage(scripts: &mut GameScripts, stage: Stage, data: &GameData) -> Result
             // as here (9.3), from `script.ltx [single] script`, empty in
             // this edition, so no coroutine.
         }
-        Stage::LoadingAlifeSimulator => scripts.create_simulation(SERVER_OPTIONS, &data.system)?,
+        Stage::LoadingAlifeSimulator => scripts.create_simulation(options, &data.system)?,
         // The New Game's records (offline 8.1) are the simulation's, their
         // server objects made after the caption's work
         // ([`creating_new_game`]).
@@ -202,11 +209,12 @@ pub fn stage(scripts: &mut GameScripts, stage: Stage, data: &GameData) -> Result
     Ok(())
 }
 
-/// A New Game starts (3.2 step 7): the game type the services report, and
-/// the level start's loading phase opened (spec B 4.1, 4.5).
-pub fn new_game(scripts: &GameScripts) {
+/// A New Game starts (3.2 step 7), or a save's load, with server options
+/// `options`: the game type the services report, and the level start's
+/// loading phase opened (spec B 4.1, 4.5).
+pub fn new_game(scripts: &GameScripts, options: &str) {
     let mut services = scripts.services().borrow_mut();
-    services.game_started(SERVER_OPTIONS);
+    services.game_started(options);
     services.open_loading_phase();
 }
 
@@ -310,11 +318,13 @@ pub struct ClientSpawning<'a> {
 /// registered and spawned, then each gets `on_register` (spec C 6.1,
 /// script API J 2.2, 5.1, 5.3, 5.4; our placement: the original makes each
 /// as it creates the object from its record, the simulation here creates
-/// them all first). A script error is fatal.
+/// them all first). A load's (`creation`) are its saved records'
+/// (offline-simulation.md 8.2). A script error is fatal.
 pub fn creating_new_game(
     scripts: &mut GameScripts,
     loading: &mut Loading,
     data: &GameData,
+    creation: Creation,
 ) -> Result<(), Error> {
     loading.share_simulation(Rc::clone(scripts.simulation()));
     // Script API N: the game's patrol paths, the simulation's from the
@@ -323,7 +333,7 @@ pub fn creating_new_game(
     let paths =
         (scripts.simulation().borrow().simulation.as_ref()).map(|s| Rc::new(s.paths.clone()));
     scripts.level().borrow_mut().patrol_paths = paths;
-    let created = (scripts.scripts()).create_simulation_objects(&data.system, Creation::NewGame);
+    let created = (scripts.scripts()).create_simulation_objects(&data.system, creation);
     created.map_err(|f| override_fatal(scripts, f))
 }
 
