@@ -62,7 +62,8 @@ Conventions:
   believed wherever it depends on the script runtime and on specifications of other systems.
 - **Checks**: every claim carries a label in brackets, an assertion of `checks/stalker-planner/checks.py` in the
   dirty workspace (`python3 -I checks.py`; `B`, `E`, `S`, `A`, `U`, `V`, `O` from the static analysis, `D`, `K`, `X`
-  from the data and scripts), or, for `R2`, `R3` and `K9`, of `checks/stalker-planner-r1255/checks.py`. All pass. Statements cited from an approved specification carry its checks.
+  from the data and scripts), or, for `R2`, `R3` and `K9`, of `checks/stalker-planner-r1255/checks.py`, or, for
+  `A2d` to `A2j`, of `checks/stalker-planner-r1859/checks.py`. All pass. Statements cited from an approved specification carry its checks.
 
 ## 1. The root
 
@@ -217,8 +218,8 @@ of the planner that added it [S5].
 
 ### 3.2 `action_dying` and `action_dead`
 
-`action_dying` [A2, A2b]: it drops the items in the stalker's inventory slots, never a bolt, and decides when by the
-**firing condition**, which holds when all of these do:
+`action_dying` [A2, A2b]: it deals with the items in the stalker's inventory slots, never a bolt, and decides when by
+the **firing condition**, which holds when all of these do:
 
 - the inventory's total weight (the sum of its items' weights, kept by the inventory) is above 0 (**believed** the
   meaning of that sum);
@@ -232,12 +233,38 @@ of the planner that added it [S5].
 - the clock is less than 501 ms past the stalker's death time (`death_time()`, `script-api-game-object-basics`).
 
 Starting: when the condition holds, the inventory is given the fire action (`wpn_fire`, 32) as pressed, which it
-passes to the item in the active slot (what the weapon then does is CH-6's and CH-20's), and every slot item but the
-active one is dropped. Each run: the stalker's movement is disabled as by `movement_enabled(false)` (`X`: its
-position is recorded when movement was enabled) [A2c]; then, only when the condition does not hold, every slot item
-but the active one is dropped, the active one is marked (**believed**: to fall with the body, CH-21) and dead = true
-is stored in the death planner's set [A2, S5]. So while the stalker goes on firing (up to 500 ms after its death)
-the action stays, and the first run after that drops, marks and stores. What dropping does is CH-6's and CH-21's.
+passes to the item in the active slot (what the weapon then does is CH-6's and CH-20's), and then every slot item
+but the active one is moved to the backpack [A2j]. Each run: the stalker's movement is disabled as by
+`movement_enabled(false)` (`X`: its position is recorded when movement was enabled) [A2c]; then, only when the
+condition does not hold, every slot item but the active one is moved to the backpack, the active one gets the
+dropped mark, and dead = true is stored in the death planner's set [A2, S5]. So while the stalker goes on firing (up
+to 500 ms after its death) the action stays, and the first run after that moves, marks and stores.
+
+The slots are visited in slot-number order, from slot 0 to slot 10; an empty slot and a slot holding a bolt (an item
+of the class id `II_BOLT`) are passed over [A2d]. At start the active slot is passed over before its item is looked
+at; in a run the bolt test comes first, so a bolt in the active slot is neither moved nor marked [A2d]. The items
+are dealt with one at a time in that order: each slot's item is moved (or marked) before the next slot is visited
+[A2d].
+
+- **Moved to the backpack** (every slot item but the active one): the inventory's own move, the one by which
+  `inventory-screen` 5.4 (**to backpack**) puts an item into the backpack (**believed** the same move, from what it
+  does): refused when an item with the same object id is already in the backpack; otherwise the item's slot is
+  emptied, the item is added at the end of the backpack and its place becomes the backpack (3, `player-state` 6), and
+  the carried weight is unchanged (it is the sum over the list of all items, which the move leaves as it is) [A2h].
+  The item stays in the stalker's inventory: this is not a drop. No event is sent, neither event 3 of
+  `script-api-inventory` 5.1 nor any other, so the server's record of the item's holder is not changed by it
+  (static for the move, the routines it calls and the owner's and the item's handlers it calls; **believed** for
+  what those reach only indirectly) [A2i].
+- **The dropped mark** (the active slot's item): the mark of `script-api-inventory` 5.4, the one `mark_item_dropped`
+  sets [A2e]. It is read by the inventory's update, which runs at the end of each scheduled update of the stalker,
+  alive or dead, after the think step that ran the action (5.1 step 4) [A2f]: that update clears the mark and, when
+  this side of the game runs the server (**believed** always in single-player), sends event 3 for the holder naming
+  the item, exactly as `drop_item` does, with the server's handling of `script-api-inventory` 5.1 [A2e]. So the
+  active item's drop is requested in the same scheduled update in which the action marked it; the item then leaves
+  the stalker as `script-api-inventory` 5.1 step 5 describes. The mark is also returned by `marked_dropped` (`script-api-inventory` 5.4), and
+  two more inventory routines pass marked items over: the owner's matching of its items to the items attached to its
+  body, and a search of the backpack for an item of a given section [A2g]; what calls them is not this
+  specification's. What the dropped item does in the world is CH-6's and CH-21's.
 
 `action_dead` is a plain action (3.1) [A1, S1].
 
@@ -442,6 +469,8 @@ campfire job.
 
 - That nothing but the multiplayer deathmatch server reseeds the sequence of the dying-fire flag's parity (3.4.1); the meaning of the
   inventory's weight sum and of the weapon view (3.2).
+- That the move of 3.2 is the one `inventory-screen` 5.4 calls **to backpack**; what becomes of the moved items when
+  the body is dealt with (CH-21); whether anything besides the routines of 3.2 reads the dropped mark (3.2).
 - What group rating 0 means for the anomaly rule (1.2; CH-18).
 - The sound and item-handler requests of the actions are believed from what they set (3.3–3.6; CH-20, CH-25).
 - That `Z_RADIO` is the radiation zone (1.2), that the task field of 2.2 is a smart terrain's job (CH-28), that the
@@ -467,7 +496,15 @@ campfire job.
   For the parity's sequence (3.4.1): the import and export tables, code bytes and run-time type information of
   `bin\xrCore.dll`, `bin\XR_3DA.exe`, `bin\xrParticles.dll`, `bin\xrRender_R1.dll`, `bin\xrRender_R2.dll`,
   `bin\xrSound.dll` and `bin\xrGame.dll`, and the full headless Ghidra decompilation of `bin\xrCore.dll`.
+  For the slot items of `action_dying` (3.2, revised 2026-12-02): read-only headless instruction listings of the
+  action's start and run and of the inventory's move to the backpack, the item and owner tables of `bin\xrGame.dll`
+  read from the file, and the routines of the decompilation that set, clear or read the dropped mark.
   No debugging or execution; the game was not run.
-- Checks: `checks/stalker-planner/checks.py` (with the `characters-scope` helpers), run with `python3 -I`; 57 pass; `checks/stalker-planner-r1255/checks.py` (the parity's sequence, the rest scheme's actions), run the same way.
+- Checks: `checks/stalker-planner/checks.py` (with the `characters-scope` helpers), run with `python3 -I`; 57 pass; `checks/stalker-planner-r1255/checks.py` (the parity's sequence, the rest scheme's actions), run the same way; `checks/stalker-planner-r1859/checks.py` (the slot items of `action_dying`), run the same way.
 - No leaked source code, derived projects or third-party documentation of the engine were used.
 
+## Gaps found in review
+
+- The move to the backpack of 3.2 also runs the owner's handler for the item's change of place, which takes the item
+  out of the items attached to the stalker's body, and, for an item that was in a slot, stops the item object's own
+  processing; neither effect is stated.
