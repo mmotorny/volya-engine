@@ -32,8 +32,9 @@ Conventions:
 - **Single-player** means the game type that the console command `save` accepts ("for single-mode only"
   otherwise, `sav` 1.1); the same test is used wherever this document says single-player [P1].
 - Bracketed ids name the checks that back the statement next to them. They are in the dirty workspace's
-  `checks/autosave-timing/`: `bin.py` and `budget.py` (static analysis of `bin\xrGame.dll`, `bin\XR_3DA.exe`,
-  `bin\xrCore.dll`), `data.py` (game data, after `extract.py`); `run.py` runs them all.
+  `checks/autosave-timing/`: `bin.py`, `budget.py` and `entry.py` (static analysis of `bin\xrGame.dll`,
+  `bin\XR_3DA.exe`, `bin\xrCore.dll` and the shipped C runtime `bin\msvcr80.dll`), `data.py` (game data, after
+  `extract.py`); `run.py` runs them all.
 - "Static" marks behaviour read from the program without running it; **believed** marks an inference
   the program does not show directly; **unestablished** marks what this investigation could not
   establish.
@@ -68,8 +69,43 @@ form `h:m:s`, three decimal integers separated by `:`. Each is converted to
 | `autosave_interval` | `01:05:00` | 3 900 000 |
 | `delay_autosave_interval` | `00:00:30` | 30 000 |
 
-[D1]. Both are read once, when the schedule of section 2.2 is created [A1]. What a value with fewer than
-three fields gives is **unestablished**.
+[D1]. Both are read once, when the schedule of section 2.2 is created, first `autosave_interval`, then
+`delay_autosave_interval`, each as the key's text (`docs/formats/ltx-config.md`) [A1, M5]. Nothing checks
+the values; none is rejected or replaced by a default [M1]:
+
+- An absent key (or section) is fatal, as every read of a missing key or section is (`ltx-config`) [M5].
+- A key with no value (`ltx-config`) gives no text. The text is then handed to the C runtime's reader,
+  which measures it before testing whether there is one, so the program ends with a memory access fault
+  [M5, M3] (believed: nothing on this path handles the fault; how the program reports it is the engine's
+  crash handling, not specified here).
+- Otherwise the text is read as by C `sscanf` with the format `%d:%d:%d` [A1, M5]. By the C standard's
+  rules for that format: each field is a decimal integer, optionally preceded by white space and by a
+  sign `+` or `-`; each `:` must come directly after the number before it (white space before a `:` ends
+  the reading); reading stops at the first field that does not match, and whatever follows the third
+  field is ignored. In the shipped C runtime a decimal integer is accumulated in 32 bits without any
+  overflow test (for each digit: value × 10 + digit, modulo 2^32) and then negated if a `-` preceded it
+  [M4].
+- A field that is not read keeps the value it had. The three fields are the same three variables for both
+  keys, and the program sets them in no other way [M1]: a field missing from `delay_autosave_interval`
+  takes the value of the same field (hours, minutes or seconds) as read for `autosave_interval`; a field
+  missing from `autosave_interval` has an undetermined value, left over in the memory those variables
+  occupy (what it is: **unestablished**).
+- The milliseconds are computed in 32-bit integer arithmetic, modulo 2^32 [M2], and used as unsigned
+  32-bit values by section 2.4, whose additions also wrap modulo 2^32.
+
+Test vectors (the milliseconds as unsigned 32-bit values; "residue" marks a field missing from
+`autosave_interval`) [M6]:
+
+| `autosave_interval` | `delay_autosave_interval` | Interval (ms) | Delay (ms) |
+|---|---|---|---|
+| `01:05:00` | `00:00:30` | 3 900 000 | 30 000 |
+| `1: 5: 0x` | `+0:0:30` | 3 900 000 | 30 000 |
+| `01:05:00` | `30` | 3 900 000 | 108 300 000 (30 h, 5 min, 0 s) |
+| `01:05:00` | `0:1` | 3 900 000 | 60 000 (0 h, 1 min, 0 s) |
+| `01:05:00` | `abc` | 3 900 000 | 3 900 000 (all three fields of the interval) |
+| `-1:00:00` | `00:00:30` | 4 291 367 296 (−3 600 000) | 30 000 |
+| `2000:00:00` | `00:00:30` | 2 905 032 704 (7 200 000 000 mod 2^32) | 30 000 |
+| `1 :05:00` | `00:00:30` | residue (1 h; minutes and seconds residue) | 30 000 |
 
 ### 2.2 The schedule and its lifetime
 
@@ -78,6 +114,23 @@ The periodic save is driven by one **schedule** per client level. It holds the i
 
 - It is created when the client's level is created, except on a dedicated server, and destroyed with the
   level [A2]. At creation the last-save time is set to now and the counter to 0 [A1].
+- Entering a level does, in this order: it closes the menu (with the effect on the pause given in
+  section 4), creates the client level, and with it the schedule, and only then starts loading the level
+  [N1, N2]. The loading then continues in steps over further passes of the engine's main loop; while any
+  step remains, a pass runs the next step and draws the loading screen but makes no frame update, so the
+  world clock takes no new value (section 1.1) [N3, K1]. The last-save time is therefore the world clock
+  value of the frame in which the level was entered, taken before any of its loading.
+- The timer behind the world clock runs on during loading (section 1.2): the first frame update after
+  loading takes a clock value that includes the whole loading time, less any time the pause of section 4
+  was on [N3, K1, K2]. None of the places that turn the pause on (section 4) is part of loading [P5]
+  (believed for the interface video and picture items, whose rules are unestablished). So the loading
+  time counts towards the first interval. The first check is due at creation (section 2.3); a check made
+  before the clock has advanced past the creation value finds nothing due (section 2.4), so the first
+  check that can find the save due is made at the first scheduler pass after loading that reaches it.
+  **Disputed in review:** "finds nothing due" holds only when last-save time + interval does not wrap modulo
+  2^32 (an interval of 2^32 − 1 ms, for instance, would be due at once); the conclusion stands regardless,
+  because a scheduler pass takes a task only once the clock is past its due time (section 2.3.2), so no
+  check runs before the clock has advanced past the creation value.
 - A new client level is created whenever a level is entered by starting or restarting the server: New
   Game, a load from outside a game, a load that restarts the server, a level change (`sav` 1.2, 11.2)
   (believed: [A2] shows only that the schedule is created with the level). Whether a load that reloads
@@ -174,8 +227,9 @@ The message "Автосохранение..." (`screens` 10) is shown until 3.0 
 seconds) after the check that requested the save; a value in the layout file does not change this, and
 the shipped `autosave` element of `config\ui\ui_custom_msgs.xml` has no `ttl` attribute [A5, D2].
 
-Example with the shipped values and no pauses: a level entered at world clock T is saved at the first
-check after T + 3 900 000 ms, i.e. about 65 minutes of unpaused play later; if the counter is not 0 then,
+Example with the shipped values and no pauses: a level entered at world clock T (section 2.2) is saved at
+the first check after T + 3 900 000 ms, i.e. about 65 minutes after it was entered, its loading time
+included; if the counter is not 0 then,
 the save is retried at the first check after each further 30 000 ms until it succeeds; the next interval
 counts from the successful save.
 
@@ -341,7 +395,9 @@ is valid, as in `screens` 9.2. The single-player game itself takes no key before
 ## 7. Unestablished
 
 - Whether anything in the shipped game turns on the fixed-step mode of the world clock (1.4).
-- What an `[alife]` time value with fewer than three fields gives (2.1).
+- The value of a field missing from `autosave_interval` (2.1; left over in memory).
+- That nothing handles the memory access fault of a key with no value in `[alife]` (2.1; believed).
+- That none of the interface video and picture items turns the pause on during loading (2.2; believed).
 - Whether a load that reloads the simulation in place keeps the schedule and its last-save time (2.2).
 - The exact condition on the level under which the scheduler's update is made, and that it is made once per frame
   (2.3.1; believed).
@@ -358,9 +414,10 @@ is valid, as in `screens` 9.2. The single-player game itself takes no key before
 
 ## Provenance
 
-- Date: 2026-11-24; section 2.3 revised 2026-12-01 (the scheduler's pass and its budget).
+- Date: 2026-11-24; section 2.3 revised 2026-12-01 (the scheduler's pass and its budget); sections 2.1 and
+  2.2 revised 2026-12-02 (reading the `[alife]` values; the schedule's creation relative to loading).
 - Edition: S.T.A.L.K.E.R.: Shadow of Chernobyl, Russian edition (GOG); archives `gamedata.db0` …
-  `gamedata.dbd`; binaries `bin\xrGame.dll`, `bin\XR_3DA.exe`, `bin\xrCore.dll`; all modules of `bin\`
+  `gamedata.dbd`; binaries `bin\xrGame.dll`, `bin\XR_3DA.exe`, `bin\xrCore.dll`, `bin\msvcr80.dll`; all modules of `bin\`
   scanned for imports.
 - Data examined: `config\alife.ltx`, `config\system.ltx`, `config\creatures\actor.ltx`,
   `config\ui\ui_custom_msgs.xml`, every `scripts\*.script` (winning copies).
@@ -368,7 +425,9 @@ is valid, as in `screens` 9.2. The single-player game itself takes no key before
   schedule, the engine clock, pause and scheduler (including its prioritised-queue pass, its time budget and the
   performance counter of the core library), the creatures' enemy choice as far as it changes the
   suppression counter, the level's input handling, the script functions `level.disable_input`,
-  `level.enable_input` and `wounded`, and every place the pause is changed; reading of the scripts. The
+  `level.enable_input` and `wounded`, and every place the pause is changed; the entry into a level and its
+  loading steps in the engine's main loop; the reading of the `[alife]` values, the configuration reader and
+  the shipped C runtime's `sscanf` and decimal-integer conversion; reading of the scripts. The
   original was not run. Every bracketed claim is reproduced by the checks named in the conventions.
 
 ## Gaps found in review
