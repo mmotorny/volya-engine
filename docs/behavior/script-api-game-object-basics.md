@@ -49,7 +49,7 @@ Conventions:
 **Checks.** Every claim carries a tag [GO-*n*]. The checks are one script in the dirty workspace,
 `checks/game-object-basics/run_all.py` (`python3 -I run_all.py`): it reads the binaries (bytes, run-time type
 information), the evidence of read-only headless static analysis of them (produced by `gh.py` beside it), the
-listing, the scoping spec's own scan and the shipped scripts and data. All checks pass (`ALL PASS 15`).
+listing, the scoping spec's own scan and the shipped scripts and data. All checks pass (`ALL PASS 16`).
 
 ## 1. What this spec owns
 
@@ -104,8 +104,8 @@ to it) [GO-5].
 Many members apply only to objects of a certain **kind**. The engine object answers a fixed set of kind
 queries, each "none" for a plain object and the object itself (or a part of it) for an object of that kind; a
 member asks one query and uses the answer [GO-4, GO-6]. The kinds, by the classes whose objects have them
-(the registered client classes of section 10.3, and the player's object, whose class scripts cannot name)
-[GO-6]:
+(the registered client classes of section 10.3, the player's object, and the destroyable physics object; scripts
+can name the class of neither) [GO-6, GO-16]:
 
 | Kind | Classes whose objects have it |
 |---|---|
@@ -116,7 +116,7 @@ member asks one query and uses the answer [GO-4, GO-6]. The kinds, by the classe
 | **stalker** | `CAI_Stalker` only |
 | **player** | the player's object only |
 | **item** | the 36 item classes: the weapons `CWeaponAK74`, `CWeaponBM16`, `CWeaponBinoculars`, `CWeaponFN2000`, `CWeaponFORT`, `CWeaponGroza`, `CWeaponHPSA`, `CWeaponKnife`, `CWeaponLR300`, `CWeaponPM`, `CWeaponRG6`, `CWeaponRPG7`, `CWeaponSVD`, `CWeaponSVU`, `CWeaponShotgun`, `CWeaponUSP45`, `CWeaponVal`, `CWeaponVintorez`, `CWeaponWalther`; the grenades `CF1`, `CRGD5`; `CScope`, `CStalkerOutfit`, `CTorch`; the artefacts `CBastArtefact`, `CBlackDrops`, `CBlackGraviArtefact`, `CDummyArtefact`, `CElectricBall`, `CFadedBall`, `CGalantineArtefact`, `CGraviArtefact`, `CMercuryBall`, `CRustyHairArtefact`, `CThornArtefact`, `CZudaArtefact` |
-| **physical** (has a physics part) | the creature classes, the item classes, the player, `CPhysicObject`; also `CCar`, `CHelicopter` and the hanging lamps of spec Y |
+| **physical** (has a physics part) | the creature classes, the item classes, the player, `CPhysicObject`, the destroyable physics object; also `CCar`, `CHelicopter` and the hanging lamps of spec Y |
 | **anomalous zone** | `CHairsZone`, `CMincer`, `CMosquitoBald` |
 | **restrictor** | `CSpaceRestrictor`, the three anomalous-zone classes, `ce_script_zone`, `ce_smart_zone` |
 
@@ -124,6 +124,15 @@ A `CPhysicObject` object has exactly one of these kinds, physical [GO-6]. The pl
 entity, living, inventory owner, player and physical [GO-6]. Two members test for one further class instead
 of a kind: `active_zone_contact` (`ce_script_zone`, 6.4) and `set_invisible`, `set_manual_invisibility`
 (`CAI_Bloodsucker`, 6.5) [GO-10].
+
+The **destroyable physics object** is the engine object the object factory makes for the class id `P_DSTRBL`
+(section `physic_destroyable_object`; spec C 2.2 and 5.3: an entry of the engine, client and server), of a client
+class that is registered for scripts under no name [GO-16]. It answers the kind queries exactly as a
+`CPhysicObject` object does: it has exactly one kind, physical, and that answer is the object itself, whose physics
+part is the one a `CPhysicObject` has [GO-16]. So the members of this spec that need no kind work on its handle,
+those that need another kind give their fallbacks (2.3), and `get_physics_shell()` gives its shell when it has one
+(spec Y 2) [GO-16]. Which kinds the other engine client classes that scripts cannot name answer (those of the
+engine entries of spec C 2.2 other than the player's and this one) is **unestablished** here.
 
 ### 2.3 A member on an object of the wrong kind (static)
 
@@ -459,6 +468,35 @@ physical only (2.2). The physics-object binder and the door scheme call, of this
 None of these needs a kind, so all work on a `CPhysicObject` handle. The scheme's other calls belong to other
 specs: `get_physics_shell` and the joint members (Y), `set_fastcall` (O), `set_tip_text` (P).
 
+**On a destroyable physics object (measured, static).** The section `physic_destroyable_object` of
+`config\system.ltx` has `class = P_DSTRBL` and `script_binding = bind_physic_object.init`, so these objects are
+bound by the same physics-object binder [GO-16]. Of the 1,420 records of that section in `spawns\all.spawn`, 195 on
+12 levels have a logic whose `active` section is a `ph_door` section [GO-16]. On `l01_escape` there are six:
+`level_prefix_physic_destroyable_object_0000` to `_0005`, each with the custom data `[collide]` `ignore_static` and
+`[logic]` `cfg = scripts\door_wood_large_unlocked.ltx` (whose `[logic]` has `active = ph_door@close`), physics type
+3, mass 10, fixed bone `link`, skeleton flags 0, no startup animation; three have the model
+`physics\door\cabinet_village_140x210_ph_door_l` and three `physics\door\cabinet_village_140x210_ph_door_r`
+[GO-16]. Both models have a root bone `link` with no shape and a bone `door` (parent `link`, a box shape, joint type
+2 with equal x limits and equal z limits, both 0, and y limits −1.9199 … 0: a hinge about the bone's y axis,
+`docs/formats/bone-physics.md` 3.2); the `_r` model also has a bone `lock` (parent `door`, a cylinder shape, joint
+type 0) [GO-16]. These are the record and the bone layout of the trader's door (`physics-shells.md` 10) with
+other models. **Disputed in review:** only partly. The record shares the trader's door's physics type, mass,
+fixed bone, skeleton flags, startup animation and `[collide]` `ignore_static`. It differs in section and class id
+(`physic_object`, `O_PHYS_S` there) and keeps its logic in a `cfg` file. The bones differ too. The trader's
+`lock` has no used shape (shape type 0, flag 4, no physics), the `_l` model has no `lock` bone, and the `_r`
+model's `lock` has a used shape (a cylinder, rigid), which joins the door's element (`physics-shells.md` 3.2).
+The `door` bone's mass is 20 in both models and 100 in the trader's. All three shells still have one joint, the
+`door` bone's hinge, which is the only joint the scheme takes.
+
+The object has the kind physical (above), and its shell is built at its spawn by its physics type, as for any
+physics object (`physics-shells.md` 1) [GO-16]. The binder starts the logic in its first update in which the
+player's script object exists (`script-api-object-binders.md` 8), after the spawn; so the scheme's
+`reset_scheme` finds the shell through `get_physics_shell()`, takes the joint of the bone `door` and sets
+`initialized` at its end, and the scheme's update, which calls the script's `abort` with
+`object '<name>': door failed to initialize` only when `initialized` is false, does not stop the game
+(**believed**: static; the game was not run) [GO-16]. From there the doors take the course spec Y 11 gives for
+the trader's door (**believed**: the same record fields and bone layout).
+
 ## 13. Use by the shipped scripts (measured)
 
 By the scoping spec's scan (names attributed to every class declaring them, so the counts are upper bounds):
@@ -468,14 +506,17 @@ loadable scripts), `name` (78), `position` (53), `alive` (31), `type` as a prope
 
 ## 14. Verification facts
 
-All reproduced by `run_all.py` (15 PASS lines, no failure):
+All reproduced by `run_all.py` (16 PASS lines, no failure):
 
 - Scope: 162 listed items (46 + 5 + 22 `game_object` members, 65 classes, 16 `hit` members, 7 `CGameObject`
   methods, `explode`), unlisted `CPhysicObject`, `actor_sleep`, 3 base calls, 3 absent names [GO-2].
 - `game_object`: no base, no constructor, exactly 5 properties; 2 listed function names unregistered, 1
   registered name unlisted [GO-3]; 47 members paired with their implementations [GO-4].
 - Kinds: 10 kind queries; 19 creature, 36 item, 3 anomalous-zone and 4 restrictor classes among the client
-  classes [GO-6].
+  classes [GO-6]; the destroyable physics object's client class (`P_DSTRBL`) answers only the physical query,
+  like `CPhysicObject` [GO-16].
+- Destroyable doors: 1,420 `physic_destroyable_object` records, 195 with a `ph_door` logic, six on `l01_escape`
+  with their models' bones [GO-16].
 - Constants: 22 of `game_object` as listed [GO-12]; 10 of `hit`, `dummy` 11 against the listing's 10 [GO-13].
 - `CGameObject`: 8 methods; the engine dispatches 4 named overrides (and construction) [GO-14]; 60 client
   classes with base and constructor [GO-14].
@@ -493,17 +534,22 @@ All reproduced by `run_all.py` (15 PASS lines, no failure):
 - `Visual`, `getEnabled`, `getVisible` result conversions (believed, 10.1).
 - Everything that depends on A (argument matching, calls of missing members, override lookup) and on F
   (`ini_file`).
+- The kinds of the engine client classes that scripts cannot name, other than the player's object and the
+  destroyable physics object (2.2).
+- Whether the six destroyable doors of `l01_escape` initialise their door scheme in a run of the game (believed, 12).
 
 ## Provenance
 
-- Date: 2026-11-28.
+- Date: 2026-11-28; revised 2026-12-02 (the destroyable physics object, 2.2 and 12).
 - Edition: S.T.A.L.K.E.R.: Shadow of Chernobyl, Russian edition (GOG build); the binaries identified above; the
   archive file tree of `gamedata.db0` … `gamedata.dbd` as extracted for earlier approved specs
-  (`scripts\*.script`, `config\misc\trigger.ltx`, `spawns\all.spawn`).
+  (`scripts\*.script`, `config\misc\trigger.ltx`, `config\system.ltx`, `config\scripts\*.ltx`,
+  `spawns\all.spawn`, `meshes\physics\door\cabinet_village_140x210_ph_door_l.ogf` and `_r.ogf`).
 - Analysis: static analysis with Ghidra (headless, read-only) of the script registration of `game_object`,
   `hit`, `CGameObject`, `explosive` and the client classes in the game library, of the member implementations
   and the engine routines they reach (spawning and destruction of game objects, the handle's creation, the kind
-  queries, restrictor shapes, the hit event, the player's use action, the override dispatch of script classes
+  queries (also of the destroyable physics object's client class, found through the object factory's entry
+  for `P_DSTRBL`), restrictor shapes, the hit event, the player's use action, the override dispatch of script classes
   deriving from `CGameObject`), and of the engine's object accessors; run-time type information and data
   values read from the file bytes by a throwaway reader; the scoping spec's script scan reused; the listing and
   the scripts read as text. No binary was executed.
@@ -514,3 +560,4 @@ All reproduced by `run_all.py` (15 PASS lines, no failure):
 1. The player's use action while the player is in a vehicle (or another holder) sends an event for the holder and returns at once: the targeted object's scripted use, the use flags and the engine's own handling are all skipped (static); 6.3 does not say so.
 2. Whether the script binding of `spawn_ini()` leaves the returned configuration object to the engine object (so the runtime never deletes it) is not shown; 3 states only that the engine deletes it when the engine object is destroyed.
 3. `obj:hit(h)` with a bone named in `h` on an object that has no visual: the bone is looked up in no visual (believed: a crash); not stated in 5.6.
+4. Section 12 does not say what becomes of the door scheme on a destroyable door once a hit destroys the door into its parts (PH-14). Its shell, joint and `initialized` flag after that point are not covered, so the course of spec Y 11 holds only while the door is intact.
