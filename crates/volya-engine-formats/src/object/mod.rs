@@ -431,7 +431,8 @@ impl ObjectRecord {
     /// length), field by field as read. Fails on a record [`Self::parse`]
     /// could not read back: an object of another kind than the class id's,
     /// or scripted additions the class id, script version and single-player
-    /// flag do not call for.
+    /// flag do not call for, or a header without a version (flags bit 0x20
+    /// and version 118).
     pub fn write(&self) -> io::Result<(Vec<u8>, Vec<u8>)> {
         let h = &self.header;
         if h.flags & FLAG_VERSION == 0 || h.version != VERSION {
@@ -440,6 +441,17 @@ impl ObjectRecord {
                 h.name
             )));
         }
+        self.packets()
+    }
+
+    /// The packets [`Self::write`] writes, whatever the header's flags and
+    /// version: the object's state and update are laid out by its class id,
+    /// script version and single-player flag alone (sections 7.2, 7.4,
+    /// 7.5), so a record not yet given a save's flags (an object created by
+    /// section has spawn flags 0; a save sets its own, section 7.2) still
+    /// has them for its server object's packets (script API J 5.1, 5.2).
+    fn packets(&self) -> io::Result<(Vec<u8>, Vec<u8>)> {
+        let h = &self.header;
         let class_id = self.class_id.as_str();
         if self.object.kind() != self.class_id.kind() {
             return Err(invalid(format!(
@@ -500,7 +512,7 @@ impl ObjectRecord {
     /// state additions start (section 7.5: appended after the engine's
     /// state, the object state ending the packet).
     pub fn write_spawn_packet(&self) -> io::Result<SpawnPacket> {
-        let (bytes, _) = self.write()?;
+        let (bytes, _) = self.packets()?;
         let mut state = Writer::new();
         self.object.write(&mut state, &mut Writer::new())?;
         let mut additions = Writer::new();
@@ -524,7 +536,7 @@ impl ObjectRecord {
     /// The update data (section 7.3: the update packet after its message
     /// type), as [`Self::write`] writes it.
     pub fn write_update_data(&self) -> io::Result<Vec<u8>> {
-        let (_, update) = self.write()?;
+        let (_, update) = self.packets()?;
         Ok(update[2..].to_vec())
     }
 
@@ -540,7 +552,7 @@ impl ObjectRecord {
                 self.header.name
             )));
         }
-        let (_, update) = self.write()?;
+        let (_, update) = self.packets()?;
         let (object, s, _) = self.reread(state, &update[2..])?;
         if s != state.len() {
             return Err(invalid(format!(

@@ -648,6 +648,37 @@ fn object_state_and_update_data_read_in_place() {
     assert!(r.read_object_state(&[&monster[..], &[0]].concat()).is_err());
 }
 
+/// A record with spawn flags 0, as an object created by section has until a
+/// save sets its own (section 7.2): the record writer refuses it, but
+/// its object state and update data are written and read in place as any
+/// record's, its server object's packets (#1860).
+#[test]
+fn a_record_without_a_saves_flags_still_has_its_packets() {
+    let monster = bytes(|w| {
+        monster_like(w);
+        skeleton(w);
+        w.u16(0xFFFF);
+    });
+    let data = bytes(monster_update);
+    let mut r = round_trip(
+        "AI_FLESH",
+        &spawn("flesh", 7, &monster),
+        &update(&data),
+        true,
+    );
+    r.header.flags = 0;
+    assert!(r.write().is_err());
+    assert_eq!(r.write_engine_state().unwrap(), monster);
+    assert_eq!(r.write_update_data().unwrap(), data);
+    let p = r.write_spawn_packet().unwrap();
+    assert_eq!(p.bytes[p.object_state..], monster);
+    r.read_object_state(&monster).unwrap();
+    assert_eq!(r.read_update_data(&data).unwrap(), data.len());
+    r.header.flags = FLAG_VERSION | FLAG_LOCAL;
+    let (spawn, _) = r.write().unwrap();
+    assert_eq!(spawn[spawn.len() - monster.len()..], monster);
+}
+
 /// sav.md 7.4.2, Compressed direction: the encoding of the axes, the sign
 /// bits (−0 included), 0x0000 as (0, 0, 1), and the decoded directions of
 /// length 1 within 0.034 rad of the encoded ones.

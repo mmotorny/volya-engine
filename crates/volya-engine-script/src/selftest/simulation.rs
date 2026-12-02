@@ -25,8 +25,8 @@ use volya_engine_formats::game_graph::{GameGraph, GraphEdge, GraphLevel, GraphVe
 use volya_engine_formats::ltx;
 use volya_engine_formats::object::{
     ClassId, Creature, CreatureUpdate, Item, ItemUpdate, Monster, MonsterLike, MonsterLikeUpdate,
-    MonsterState, Object, ObjectBlock, ObjectRecord, PlainItem, PlainVisual, Restrictor, Skeleton,
-    SmartTerrain, SmartZone, SmartZoneScript, SpawnHeader, Visual,
+    MonsterState, Object, ObjectBlock, ObjectRecord, PlainItem, PlainVisual, Restrictor,
+    STATE_CAN_BE_SAVED, Skeleton, SmartTerrain, SmartZone, SmartZoneScript, SpawnHeader, Visual,
 };
 use volya_engine_formats::patrol_path::{PathLink, PathPoint, PatrolPath, PatrolPaths};
 use volya_engine_formats::xml;
@@ -941,7 +941,8 @@ local c = alife():create("bread", vector(), 6, 1, 3)
 /// with `on_before_register` before the registries, `on_register` after
 /// them (the simulation running) and `on_spawn` last; a spawn record's
 /// object reads its packet first; an object created in an online parent
-/// gets no `on_spawn` from the call. A failing call is fatal.
+/// gets no `on_spawn` from the call. A failing call is fatal. Created by
+/// section, their server objects write their packets before a save.
 pub fn registration() -> Result<(), String> {
     let mut t = state(true)?;
     lua(
@@ -962,6 +963,17 @@ eq(a:object(b.id) == b, true, "an engine class's object, held")
 eq(objs.taken(), "", "no script calls")
 "#,
     )?;
+    // Before a save (sav.md 7.1, 11.3) the held server objects write their
+    // spawn packets, those of objects created by section too, whose spawn
+    // flags stay 0 until a save writes their records (7.2, #1860); made
+    // objects a save writes (7.1).
+    for id in [5, 7] {
+        let mut a = t.alife.borrow_mut();
+        let o = a.simulation.as_mut().unwrap().object_mut(id).unwrap();
+        ensure(o.record.header.flags == 0, || format!("{id}'s spawn flags"))?;
+        o.record.object.object_block_mut().state_flags |= STATE_CAN_BE_SAVED;
+    }
+    t.s.write_states().map_err(|e| e.to_string())?;
     // An online parent: registered, brought online, no `on_spawn`.
     t.alife
         .borrow_mut()
