@@ -40,17 +40,18 @@ const PATH = [
 
 const target = document.createElement("div");
 target.id = "wake-lock-target";
-target.style.cssText = "position:fixed;top:50%;margin-top:-24px;right:env(safe-area-inset-right, 0px);width:48px;height:48px;z-index:2147483647;touch-action:none";
+target.style.cssText = "position:fixed;top:50%;margin-top:-24px;right:env(safe-area-inset-right, 0px);width:48px;height:48px;z-index:2147483647";
 document.body.append(target);
 let lock = null;
 let error = null;
-for (const type of ["touchstart", "touchend", "touchmove", "pointerdown", "pointerup", "pointermove", "mousedown", "mouseup", "click"]) {
-  target.addEventListener(type, (event) => {
-    event.stopPropagation();
-    if (event.cancelable) event.preventDefault();
-  });
+// Only the tap's end has its default prevented: with its start's prevented
+// too, no tap took the lock (`NotAllowedError`; measured, iOS 27.2).
+for (const type of ["touchstart", "touchmove", "pointerdown", "pointerup", "pointermove", "mousedown", "mouseup", "click"]) {
+  target.addEventListener(type, (event) => event.stopPropagation());
 }
-target.addEventListener("touchend", () => {
+target.addEventListener("touchend", (event) => {
+  event.stopPropagation();
+  event.preventDefault();
   if (lock && !lock.released) return;
   navigator.wakeLock?.request("screen").then(
     (l) => {

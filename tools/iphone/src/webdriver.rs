@@ -83,7 +83,13 @@ pub struct Session {
 }
 
 impl Session {
-    fn call(&self, method: &str, path: &str, body: Option<&Value>, timeout: Duration) -> Result<Value> {
+    fn call(
+        &self,
+        method: &str,
+        path: &str,
+        body: Option<&Value>,
+        timeout: Duration,
+    ) -> Result<Value> {
         request(
             self.port,
             method,
@@ -95,8 +101,13 @@ impl Session {
 
     /// Opens `url` (returns once the page has loaded).
     pub fn open(&self, url: &str) -> Result {
-        self.call("POST", "/url", Some(&json!({ "url": url })), Duration::from_secs(120))
-            .map(drop)
+        self.call(
+            "POST",
+            "/url",
+            Some(&json!({ "url": url })),
+            Duration::from_secs(120),
+        )
+        .map(drop)
     }
 
     /// Runs `script` (a function body) on the page; its return value.
@@ -136,7 +147,13 @@ impl Drop for Session {
 
 /// Sends a request to the driver on `port`; the response's `value`, or its
 /// WebDriver error.
-fn request(port: u16, method: &str, path: &str, body: Option<&Value>, timeout: Duration) -> Result<Value> {
+fn request(
+    port: u16,
+    method: &str,
+    path: &str,
+    body: Option<&Value>,
+    timeout: Duration,
+) -> Result<Value> {
     let body = body.map(Value::to_string).unwrap_or_default();
     let mut stream = TcpStream::connect((Ipv4Addr::LOCALHOST, port))
         .map_err(|e| format!("{method} {path}: {e}"))?;
@@ -169,10 +186,10 @@ fn parse_response(response: &[u8]) -> Result<Value> {
         .nth(1)
         .and_then(|s| s.parse().ok())
         .ok_or("no status")?;
-    let body = if head
-        .lines()
-        .any(|l| l.to_ascii_lowercase().starts_with("transfer-encoding: chunked"))
-    {
+    let body = if head.lines().any(|l| {
+        l.to_ascii_lowercase()
+            .starts_with("transfer-encoding: chunked")
+    }) {
         dechunk(body)?
     } else {
         body.to_owned()
@@ -195,7 +212,8 @@ fn dechunk(mut body: &str) -> Result<String> {
     let mut out = String::new();
     loop {
         let (size, rest) = body.split_once("\r\n").ok_or("a truncated chunk")?;
-        let size = usize::from_str_radix(size.trim(), 16).map_err(|e| format!("chunk size: {e}"))?;
+        let size =
+            usize::from_str_radix(size.trim(), 16).map_err(|e| format!("chunk size: {e}"))?;
         if size == 0 {
             return Ok(out);
         }
@@ -215,6 +233,9 @@ mod tests {
         let chunked = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n4\r\n{\"va\r\n9\r\nlue\":null\r\n1\r\n}\r\n0\r\n\r\n";
         assert_eq!(parse_response(chunked).unwrap(), Value::Null);
         let error = b"HTTP/1.1 404 Not Found\r\n\r\n{\"value\":{\"error\":\"no such window\",\"message\":\"gone\"}}";
-        assert_eq!(parse_response(error).unwrap_err(), "HTTP 404: no such window gone");
+        assert_eq!(
+            parse_response(error).unwrap_err(),
+            "HTTP 404: no such window gone"
+        );
     }
 }

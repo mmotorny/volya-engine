@@ -79,8 +79,8 @@ fn run(args: &[&str]) -> Result {
     let tests = root().join("tests/browser");
     let tests = fs::canonicalize(&tests).map_err(|e| format!("{}: {e}", tests.display()))?;
     let (server, reports) = volya_engine_suite::server(&site, &next, &tests)?;
-    let listener = TcpListener::bind((IpAddr::V4(address), 0))
-        .map_err(|e| format!("bind {address}: {e}"))?;
+    let listener =
+        TcpListener::bind((IpAddr::V4(address), 0)).map_err(|e| format!("bind {address}: {e}"))?;
     let port = listener.local_addr().map_err(|e| e.to_string())?.port();
     let (config, _) = tls::self_signed()?;
     let server = Arc::new(server);
@@ -167,7 +167,10 @@ fn wait_unlocked(udid: &str) -> Result {
 
 /// `xcrun devicectl ARGS` with its JSON output.
 fn devicectl(args: &[&str]) -> Result<Value> {
-    let file = std::env::temp_dir().join(format!("volya-engine-devicectl-{}.json", std::process::id()));
+    let file = std::env::temp_dir().join(format!(
+        "volya-engine-devicectl-{}.json",
+        std::process::id()
+    ));
     let path = file.to_str().ok_or("a temporary path")?;
     let mut all = vec!["devicectl"];
     all.extend_from_slice(args);
@@ -217,7 +220,10 @@ fn usb_link_local(text: &str) -> Vec<(String, Ipv4Addr)> {
         if line == "type: USB Ethernet" {
             usb = true;
         } else if let Some(rest) = line.strip_prefix("inet ") {
-            let ip = rest.split_whitespace().next().and_then(|a| a.parse::<Ipv4Addr>().ok());
+            let ip = rest
+                .split_whitespace()
+                .next()
+                .and_then(|a| a.parse::<Ipv4Addr>().ok());
             if let Some(ip) = ip.filter(Ipv4Addr::is_link_local) {
                 address = Some(ip);
             }
@@ -229,7 +235,12 @@ fn usb_link_local(text: &str) -> Vec<(String, Ipv4Addr)> {
 
 /// Opens the suite page `url` of run `id` in `session` and keeps the
 /// screen's wake lock taken until its report arrives; the report.
-fn run_session(session: &Session, url: &str, id: &str, reports: &Receiver<String>) -> Result<String> {
+fn run_session(
+    session: &Session,
+    url: &str,
+    id: &str,
+    reports: &Receiver<String>,
+) -> Result<String> {
     let started = Instant::now();
     session.open(url)?;
     let header = format!("run {id}");
@@ -340,7 +351,10 @@ en10: flags=8863<UP> mtu 1500
 \tinet 169.254.1.2 netmask 0xffff0000 broadcast 169.254.255.255
 \ttype: USB Ethernet
 ";
-        assert_eq!(usb_link_local(text), [("en10".to_owned(), Ipv4Addr::new(169, 254, 1, 2))]);
+        assert_eq!(
+            usb_link_local(text),
+            [("en10".to_owned(), Ipv4Addr::new(169, 254, 1, 2))]
+        );
     }
 
     #[test]
