@@ -155,9 +155,10 @@ impl Looks {
     /// `None` with an empty list.
     ///
     /// Step 1 keeps a look while less than its kept time has passed since
-    /// its start time, which no routine sets (TODO(#1885): what it holds
-    /// is unestablished); 6.1 derives that it never keeps one unless that
-    /// time lies within the kept time before now, and here it never does.
+    /// its start time, which no routine sets: it is indeterminate, what the
+    /// allocator's block held before (6.1). Here it never lies within the
+    /// kept time before now, so step 1 never keeps a look, as 6.1 derives
+    /// for any such value.
     pub fn choose(&mut self, draw: impl FnOnce() -> u32) -> Option<SightRequest> {
         // Step 2.
         if self.list.len() > 1 {

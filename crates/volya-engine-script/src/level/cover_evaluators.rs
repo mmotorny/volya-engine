@@ -70,9 +70,8 @@ pub struct Evaluator {
     best: f32,
     /// The result's place in the level's cover data.
     result: Option<usize>,
-    /// The safe direction **D** and the greatest windowed cover its search
-    /// found.
-    safe: Option<(Vec3, f32)>,
+    /// The safe direction **D**.
+    safe: Option<Vec3>,
 }
 
 fn sub(a: Vec3, b: Vec3) -> Vec3 {
@@ -81,10 +80,6 @@ fn sub(a: Vec3, b: Vec3) -> Vec3 {
 
 fn length2(v: Vec3) -> f32 {
     v[0] * v[0] + v[1] * v[1] + v[2] * v[2]
-}
-
-fn unavailable(what: &str, issue: u32) -> String {
-    format!("the cover evaluators: {what} isn't established (TODO(#{issue}))")
 }
 
 impl Evaluator {
@@ -103,12 +98,13 @@ impl Evaluator {
 
     /// The safe evaluator of a new search around `centre`, given the cover
     /// values `cover` of the level vertex *V* (5.6): the safe direction is
-    /// found, and the best becomes −1 (steps 1 – 3).
+    /// found, and the best becomes −1 (steps 1 – 3): the covers are valued
+    /// against that −1, never against the greatest windowed cover.
     pub fn safe(threat: Threat, centre: Vec3, cover: [u8; 4]) -> Self {
         Evaluator {
             kind: Kind::Safe,
             best: -1.0,
-            safe: Some(safe_direction(cover)),
+            safe: Some(safe_direction(cover).0),
             ..Evaluator::new(Kind::Safe, threat, centre)
         }
     }
@@ -123,21 +119,9 @@ impl Evaluator {
     }
 
     /// The result so far: the taken cover's place in the level's cover
-    /// data. Whether the safe evaluator values the covers from the best −1
-    /// or from the greatest windowed cover is open (TODO(#1885)): when the
-    /// two readings would choose differently (its result's value is below
-    /// that greatest windowed cover) this raises.
-    pub fn result(&self) -> Result<Option<usize>, String> {
-        if let Some((_, greatest)) = self.safe
-            && self.result.is_some()
-            && self.best < greatest
-        {
-            return Err(unavailable(
-                "the best the safe evaluator values covers from",
-                1885,
-            ));
-        }
-        Ok(self.result)
+    /// data.
+    pub fn result(&self) -> Option<usize> {
+        self.result
     }
 
     /// The limits (5.6): whether cover `c` at squared distance `d2` from
@@ -151,7 +135,8 @@ impl Evaluator {
     }
 
     /// Whether cover `c` is skipped without a value: the limits, and for
-    /// the danger-cover evaluator a weight below 10⁻⁷.
+    /// the danger-cover evaluator only the weight test (a weight below
+    /// 10⁻⁷; the far, safe and best evaluators value such a cover).
     pub fn skips(&self, c: &Offer) -> bool {
         self.skipped(length2(sub(self.threat.point, c.position)))
             || (self.kind == Kind::DangerCover && c.weight.abs() < WEIGHT_EPSILON)
@@ -180,24 +165,11 @@ impl Evaluator {
                     ));
                 };
                 let value = value / c.weight;
-                let taken = if value < self.best {
-                    true
-                } else if value == self.best {
-                    // A tie is taken when the cover is listed no later
-                    // than the result (believed); with no result yet it is
-                    // a gap of the review.
-                    match self.result {
-                        Some(r) => c.index <= r,
-                        None => {
-                            return Err(unavailable(
-                                "a danger-cover value equal to the starting best with no result",
-                                1879,
-                            ));
-                        }
-                    }
-                } else {
-                    false
-                };
+                // A tie is taken when the cover is listed no later than
+                // the result (believed); with no result yet, a value equal
+                // to the starting best is not taken.
+                let taken = value < self.best
+                    || (value == self.best && self.result.is_some_and(|r| c.index <= r));
                 self.take(taken, c.index, value)
             }
             Kind::Far => {
@@ -209,7 +181,7 @@ impl Evaluator {
                 self.take(taken, c.index, -d)
             }
             Kind::Safe => {
-                let (direction, _) = self.safe.unwrap_or(([0.0, 0.0, 1.0], -1.0));
+                let direction = self.safe.unwrap_or([0.0, 0.0, 1.0]);
                 let mut v = sub(c.position, p);
                 let l2 = length2(v);
                 if l2 > TINY {
@@ -244,6 +216,24 @@ pub fn danger_cover_value(graph: &LevelGraph, vertex: u32, u: Vec3) -> Option<f3
         0.0
     };
     Some(cover_in_direction(cover, u) + bonus)
+}
+
+/// The cover values the safe evaluator reads for vertex `vertex` (5.6):
+/// a valid vertex's own; for −1 (a record without a level vertex), which
+/// nothing tests for, those of "vertex −1", the 21 bytes before vertex 0
+/// in `level.ai` read in place: its cover bytes are the eighth and ninth
+/// bytes of the header's level identifier (LG 1.2, OS 3). `None` for any
+/// other vertex beyond the level.
+pub fn safe_vertex_cover(graph: &LevelGraph, vertex: u32) -> Option<[u8; 4]> {
+    if vertex == volya_engine_core::creature_memory::NO_VERTEX {
+        let id = graph.ai.header.identifier;
+        let c = u16::from_le_bytes([id[7], id[8]]);
+        return Some(std::array::from_fn(|i| ((c >> (4 * i)) & 15) as u8));
+    }
+    graph
+        .valid(vertex)
+        .then(|| graph.links.cover(vertex))
+        .flatten()
 }
 
 /// The windowed cover *W*(*a*) of a vertex whose cover values divided by
@@ -375,16 +365,16 @@ mod tests {
         for (i, x) in [20.0, 6.0, 4.0, 4.0, 14.0].into_iter().enumerate() {
             far.offer(&offer(i, [x, 0.0, 0.0]), &g).unwrap();
         }
-        assert_eq!((far.result(), far.best()), (Ok(Some(2)), 4.0));
+        assert_eq!((far.result(), far.best()), (Some(2), 4.0));
         let mut best = Evaluator::new(Kind::Best, threat(0.0, 300.0, 0.0), [5.0, 0.0, 0.0]);
         for (i, x) in [4.0, 9.0, 9.0, 7.0].into_iter().enumerate() {
             best.offer(&offer(i, [x, 0.0, 0.0]), &g).unwrap();
         }
-        assert_eq!((best.result(), best.best()), (Ok(Some(1)), -9.0));
+        assert_eq!((best.result(), best.best()), (Some(1), -9.0));
         // Nothing beyond s − k: no result.
         let mut best = Evaluator::new(Kind::Best, threat(0.0, 300.0, 0.0), [5.0, 0.0, 0.0]);
         best.offer(&offer(0, [3.0, 0.0, 0.0]), &g).unwrap();
-        assert_eq!(best.result(), Ok(None));
+        assert_eq!(best.result(), None);
     }
 
     /// Danger-cover: (cover in direction + 10 with the step test) / w, the
@@ -447,7 +437,66 @@ mod tests {
         );
         // A larger value is not taken.
         assert_eq!(e.offer(&offer(4, [0.7, 0.0, 0.0]), &g), Ok(false));
-        assert_eq!(e.result(), Ok(Some(0)));
+        assert_eq!(e.result(), Some(0));
+    }
+
+    /// With no result yet, a danger-cover value equal to the starting
+    /// best is not taken; a later smaller one is.
+    #[test]
+    fn danger_cover_equal_to_the_start() {
+        let (ai, links) = level([0; 4]);
+        let a = Accessibility::default();
+        let g = LevelGraph {
+            ai: &ai,
+            links: &links,
+            accessibility: &a,
+        };
+        let mut e = Evaluator::new(
+            Kind::DangerCover,
+            Threat {
+                point: [-20.0, 0.0, 0.0],
+                ..threat(3.0, 170.0, 3.0)
+            },
+            [0.0; 3],
+        );
+        // Cover 0 and the step test toward −x: 10 / 0.01 = 1,000.
+        assert_eq!(10.0f32 / 0.01, START_BEST);
+        let at_start = Offer {
+            weight: 0.01,
+            ..offer(0, [0.7, 0.0, 0.0])
+        };
+        assert_eq!(e.offer(&at_start, &g), Ok(false));
+        assert_eq!((e.result(), e.best()), (None, START_BEST));
+        assert_eq!(e.offer(&offer(5, [0.7, 0.0, 0.0]), &g), Ok(true));
+        assert_eq!((e.result(), e.best()), (Some(5), 10.0));
+    }
+
+    /// The far, safe and best evaluators value a cover whose weight is
+    /// below 10⁻⁷; the danger-cover evaluator skips it.
+    #[test]
+    fn the_weight_test_is_danger_cover_only() {
+        let (ai, links) = level([0; 4]);
+        let a = Accessibility::default();
+        let g = LevelGraph {
+            ai: &ai,
+            links: &links,
+            accessibility: &a,
+        };
+        let light = Offer {
+            weight: 0.0,
+            ..offer(0, [0.0, 0.0, 5.0])
+        };
+        let t = threat(0.0, 170.0, 10.0);
+        for kind in [Kind::Far, Kind::Best] {
+            let mut e = Evaluator::new(kind, t, [0.0; 3]);
+            assert!(!e.skips(&light));
+            assert_eq!(e.offer(&light, &g), Ok(true), "{kind:?}");
+        }
+        let mut e = Evaluator::safe(t, [0.0; 3], [0; 4]);
+        assert_eq!(e.offer(&light, &g), Ok(true));
+        let mut e = Evaluator::new(Kind::DangerCover, t, [0.0; 3]);
+        assert!(e.skips(&light));
+        assert_eq!(e.offer(&light, &g), Ok(false));
     }
 
     /// The windowed cover of uniform cover 1 is half the integral of 1
@@ -476,11 +525,13 @@ mod tests {
         e.offer(&offer(1, [0.0, 0.0, 5.0]), &g).unwrap();
         e.offer(&offer(2, [0.0, 0.0, 7.0]), &g).unwrap();
         e.offer(&offer(3, [-5.0, 0.0, 0.0]), &g).unwrap();
-        assert_eq!(e.result(), Ok(Some(2)));
-        // Only covers whose value is below the greatest windowed cover:
-        // the readings differ.
+        assert_eq!(e.result(), Some(2));
+        // The covers are valued against the best of −1, not the greatest
+        // windowed cover (0 here): a cover whose value is below 0 is
+        // taken.
         let mut e = Evaluator::safe(threat(0.0, 170.0, 0.0), [0.0; 3], [0; 4]);
-        e.offer(&offer(0, [0.0, 0.0, -5.0]), &g).unwrap();
-        assert!(e.result().is_err_and(|m| m.contains("#1885")));
+        assert_eq!(e.best(), -1.0);
+        assert_eq!(e.offer(&offer(0, [3.0, 0.0, -4.0]), &g), Ok(true));
+        assert_eq!((e.result(), e.best()), (Some(0), -0.8));
     }
 }

@@ -14,9 +14,7 @@
 //! script error naming the issue:
 //! - the weapon's jam and hand state, and the line-of-fire test
 //!   (TODO(#1132));
-//! - the coordinator's wounded list and enemy list (TODO(#1856));
-//! - what the spec leaves open or the review disputes (TODO(#1885),
-//!   TODO(#1879)).
+//! - the coordinator's wounded list and enemy list (TODO(#1856)).
 //!
 //! The sound kinds the actions play, the stalker's sounds stopped and reset
 //! and the sight's scripted looks have no receiver yet (TODO(#1217),
@@ -105,6 +103,9 @@ const ENEMY_DELAY_MS: u32 = 3_000;
 /// How long after the fight the danger choice takes up no danger (2.3),
 /// ms.
 const DANGER_PAUSE_MS: u32 = 3_000;
+/// The best weapon's `ef_weapon_type` with which can fire holds for an
+/// enemy seen within 10,000 ms (6.4).
+const CAN_FIRE_WEAPON_TYPE: u32 = 6;
 
 /// The movement targets (X 3).
 const LEVEL_PATH: i32 = 1;
@@ -784,11 +785,17 @@ impl Combat {
         if self.sees(enemy) && time >= vision {
             return Ok(true);
         }
-        if self.now().wrapping_sub(time) <= 10_000 {
-            // Which weapon's type is tested is disputed in review.
-            return Err(unavailable("the weapon whose type can fire tests", "#1879"));
+        // Or seen within 10,000 ms with the best weapon (renewed while
+        // alive, none failing) of weapon type 6.
+        if self.now().wrapping_sub(time) > 10_000 {
+            return Ok(false);
         }
-        Ok(false)
+        Ok(match (self.best_weapon()?, &self.st.inventory) {
+            (Some(w), Some(ctx)) => {
+                inventory::weapon_parts(ctx, w).is_some_and(|(t, _, _)| t == CAN_FIRE_WEAPON_TYPE)
+            }
+            _ => false,
+        })
     }
 
     // The combat cover (5.3).

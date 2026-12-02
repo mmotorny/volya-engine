@@ -15,7 +15,7 @@
 use super::{GameObject, GameObjects};
 use crate::level::CoverPoint;
 use crate::level::cover_evaluators::{
-    Evaluator, Kind, Offer, START_BEST, Threat, danger_cover_value,
+    Evaluator, Kind, Offer, START_BEST, Threat, danger_cover_value, safe_vertex_cover,
 };
 use volya_engine_core::simulation::level_graph::{Accessibility, LevelGraph};
 
@@ -147,18 +147,16 @@ struct Valuing {
 
 impl Valuing {
     /// A new search's evaluator; the safe evaluator reads *V*'s cover
-    /// values in `g`.
+    /// values in `g` (those of "vertex −1" for a record without one).
     fn new(search: &Search, g: &LevelGraph) -> Result<Self, String> {
         let evaluator = match search.kind {
             Kind::Safe => {
-                let cover = (search.vertex)
-                    .filter(|&v| g.valid(v))
-                    .and_then(|v| g.links.cover(v))
-                    .ok_or_else(|| {
-                        "the safe cover evaluator: what it reads for a record without a level \
-                         vertex is not followed yet (TODO(#1895))"
-                            .to_owned()
-                    })?;
+                let vertex = search
+                    .vertex
+                    .ok_or("the safe cover evaluator: a search without a vertex")?;
+                let cover = safe_vertex_cover(g, vertex).ok_or_else(|| {
+                    format!("the safe cover evaluator: level vertex {vertex} is beyond the level")
+                })?;
                 Evaluator::safe(search.threat, search.centre, cover)
             }
             kind => Evaluator::new(kind, search.threat, search.centre),
@@ -176,9 +174,8 @@ impl Valuing {
         Ok(())
     }
 
-    fn result(&self) -> Result<Option<CoverPoint>, String> {
-        self.evaluator.result()?;
-        Ok(self.taken)
+    fn result(&self) -> Option<CoverPoint> {
+        self.taken
     }
 }
 
@@ -344,7 +341,7 @@ impl GameObjects {
                     }
                     valuing.offer(&g, c, weight(c))?;
                 }
-                valuing.result()?
+                valuing.result()
             }
         };
         let state = self.evaluator(id, search.kind)?;

@@ -33,6 +33,11 @@ pub const SECTIONS: &[(&str, Check)] = &[
     ("4.2 panic and the anomaly rule", panic),
     ("5.3 the combat cover", combat_cover),
     ("6.1 make item killing's looks", looks),
+    (
+        "6.1 make item killing without a chosen enemy",
+        item_killing_without_an_enemy,
+    ),
+    ("6.4 can fire", can_fire),
     ("6.5 the view ray", view_ray_check),
     ("6.11 sudden attack", sudden_attack),
     ("6.13 post-combat wait", post_combat_wait),
@@ -628,6 +633,58 @@ fn looks() -> Result<(), String> {
         one.as_ref().map(|q| q.sight_type) == Some(4) && !drawn,
         || format!("one look: {one:?}, drawn {drawn}"),
     )
+}
+
+/// Runs `method` of the combat planner's action `id` through the scripts.
+fn run_action(t: &mut State, id: u32, method: &str) -> Result<(), crate::Error> {
+    let code = format!(
+        "obj(10):motivation_action_manager():action({ACTION_COMBAT_PLANNER}):action({id}):{method}()"
+    );
+    t.s.exec("=action", code.as_bytes()).map(|_| ())
+}
+
+/// 6.1: without a chosen enemy (the enemy rule still counting the last
+/// one), make item killing's start reads the enemy's position through a
+/// null reference: an access violation, fatal.
+fn item_killing_without_an_enemy() -> Result<(), String> {
+    let mut t = at(10_000)?;
+    choose(&t, None, 8_000)?;
+    let got = run_action(&mut t, MAKE_ITEM_KILLING, "initialize");
+    ensure(matches!(&got, Err(e) if e.kind == ErrorKind::Fatal), || {
+        format!("{got:?}")
+    })?;
+    let log = t.services.borrow().console.log().join("\n");
+    ensure(log.contains("access violation"), || {
+        format!("no access violation in the log:\n{log}")
+    })?;
+    // The state is stopped.
+    let after = t.s.exec("=after", b"return 1");
+    ensure(after.is_err(), || format!("after: {after:?}"))
+}
+
+/// 6.4: an enemy not seen now, seen within 10,000 ms, with no best weapon
+/// (the stalker has no inventory): can fire fails, so take cover aims by
+/// distance (action 11) rather than firing.
+fn can_fire() -> Result<(), String> {
+    let mut t = at(10_000)?;
+    choose(&t, Some(RIFLE), 10_000)?;
+    let here = with_objects(&t, |o| {
+        let p = o.get(STALKER).unwrap().placement[3];
+        [p[0], p[1], p[2]]
+    })?;
+    with_objects(&t, |o| {
+        let r = o.get_mut(RIFLE).unwrap();
+        r.placement[3] = [here[0] + 5.0, here[1], here[2], 1.0];
+    })?;
+    remember(&t, RIFLE, [here[0] + 5.0, here[1], here[2]], 9_000)?;
+    run_action(&mut t, TAKE_COVER, "execute").map_err(|e| e.message)?;
+    let item = with_objects(&t, |o| {
+        let x = o.get(STALKER).unwrap();
+        x.movement.stalker.as_ref().unwrap().object_target.clone()
+    })?;
+    ensure(item.is_some_and(|i| i.action == 11), || {
+        "no aim by distance".into()
+    })
 }
 
 /// A ray: its start, direction and length.

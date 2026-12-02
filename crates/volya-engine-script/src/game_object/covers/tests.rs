@@ -34,13 +34,23 @@ fn level(cover: impl Fn(u32) -> [u8; 4], points: &[u32]) -> LevelVertices {
 
 /// [`level`] with cell size `cell`.
 fn level_of(cell: f32, cover: impl Fn(u32) -> [u8; 4], points: &[u32]) -> LevelVertices {
+    level_identified(cell, [0; 16], cover, points)
+}
+
+/// [`level_of`] with level identifier `identifier`.
+fn level_identified(
+    cell: f32,
+    identifier: [u8; 16],
+    cover: impl Fn(u32) -> [u8; 4],
+    points: &[u32],
+) -> LevelVertices {
     let header = LevelAiHeader {
         vertex_count: 25,
         cell_size: cell,
         height_range: 10.0,
         box_min: [0.0; 3],
         box_max: [4.0 * cell, 10.0, 4.0 * cell],
-        identifier: [0; 16],
+        identifier,
     };
     let vertices: Vec<(u32, u16)> = (0..25).map(|k| (k, 0)).collect();
     let links: Vec<([u32; 4], [u8; 4])> = (0..25)
@@ -357,10 +367,28 @@ fn safe_takes_the_cover_nearest_the_safe_direction() {
     let mut s = search(Kind::Safe, j, COMMON);
     s.vertex = Some(v);
     assert_eq!(found(&mut o, s, 0), Some(A));
-    // A record without a vertex: unestablished.
+}
+
+#[test]
+fn safe_without_a_vertex_reads_the_level_identifier() {
+    // "Vertex −1"'s cover values are the identifier's eighth and ninth
+    // bytes, four bits each from the lowest: 0x0F, 0x00 gives 15 toward
+    // −x and 0 elsewhere, so the safe direction is −x, as from a vertex
+    // covered toward −x: A wins.
+    let mut identifier = [0xAA; 16];
+    identifier[7] = 0x0F;
+    identifier[8] = 0x00;
+    let mut o = objects(level_identified(C, identifier, |_| [0; 4], &[CC, A]));
+    let mut j = threat(0.0, 170.0, 0.0);
+    j.point = [2.0 * C, 0.0, 2.0 * C];
+    let mut s = search(Kind::Safe, j, COMMON);
     s.vertex = Some(u32::MAX);
-    let got = o.cover_search(STALKER, s, 0);
-    assert!(matches!(&got, Err(e) if e.contains("#1895")), "{got:?}");
+    assert_eq!(found(&mut o, s, 0), Some(A));
+    // Covered toward +x instead (the third value): C wins.
+    identifier[8] = 0x0F;
+    identifier[7] = 0x00;
+    let mut o = objects(level_identified(C, identifier, |_| [0; 4], &[CC, A]));
+    assert_eq!(found(&mut o, s, 0), Some(CC));
 }
 
 #[test]

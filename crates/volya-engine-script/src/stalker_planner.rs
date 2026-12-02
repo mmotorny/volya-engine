@@ -164,11 +164,35 @@ struct Stalker {
     /// The physics state, whose level answers the view ray
     /// (stalker-combat.md 6.5), when registered.
     physics: Option<Rc<RefCell<crate::game_object::physics::PhysicsState>>>,
+    /// The state's fatal error, set by a fault the spec believes fatal.
+    fatal: Rc<RefCell<Option<String>>>,
 }
 
 impl Stalker {
     fn now(&self) -> u32 {
         self.services.borrow().device.time_global()
+    }
+
+    /// A memory access fault the spec believes fatal (`what` reads through
+    /// a null reference): a fatal error (our wording), the state stopped;
+    /// an earlier fatal error stands. The error to raise.
+    #[track_caller]
+    fn access_violation(&self, what: &str) -> String {
+        if let Some(earlier) = self.fatal.borrow().clone() {
+            return earlier;
+        }
+        crate::services::report_fatal(
+            &self.services,
+            &self.fatal,
+            crate::services::Fatal {
+                function: what,
+                file: file!(),
+                line: std::panic::Location::caller().line(),
+                expression: "fatal error",
+                description: "<no expression>",
+                arguments: &["access violation"],
+            },
+        )
     }
 
     fn with<R>(&self, f: impl FnOnce(&GameObject) -> R) -> Result<R, String> {
@@ -695,6 +719,7 @@ impl Scripts {
             relations: self.relations_context(),
             sounds: self.script_sounds(),
             physics: self.physics_state().ok(),
+            fatal: self.fatal_flag(),
         };
         let root = self.new_engine_planner(Some(handle))?;
         let mut b = Builder {

@@ -76,10 +76,16 @@ fn finish_item(c: &Combat) -> Result<(), String> {
 const LOOK_KEPT_MS: u32 = 3_000;
 
 /// The chosen enemy's own position (not its record's) for look 1 of make
-/// item killing (6.1); without a chosen enemy it is open (TODO(#1885)).
+/// item killing (6.1); without a chosen enemy the read goes through a null
+/// reference, a fault believed fatal.
 fn enemy_position(c: &Combat) -> Result<[f32; 3], String> {
-    (c.enemy()?.and_then(|e| c.position_of(e)))
-        .ok_or_else(|| unavailable("make item killing's look without a chosen enemy", "#1885"))
+    let Some(enemy) = c.enemy()? else {
+        return Err(c
+            .st
+            .access_violation("make item killing: the chosen enemy's position"));
+    };
+    c.position_of(enemy)
+        .ok_or_else(|| format!("the stalker's combat: the chosen enemy {enemy} is gone"))
 }
 
 /// 6.1, make item killing.
@@ -451,12 +457,8 @@ fn detour(c: &Combat, phase: Phase) -> Result<(), String> {
                 return Ok(());
             };
             if c.path_completed() {
-                if record.vertex == volya_engine_core::creature_memory::NO_VERTEX {
-                    return Err(unavailable(
-                        "the safe evaluator's vertex of a record without one",
-                        "#1885",
-                    ));
-                }
+                // A record without a vertex (−1) is not tested for: the
+                // safe evaluator reads "vertex −1" (5.6).
                 let eye_range = c.eye_range()?;
                 let safe = CoverSearch {
                     vertex: Some(record.vertex),
