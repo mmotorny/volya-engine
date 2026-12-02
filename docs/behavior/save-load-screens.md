@@ -569,6 +569,14 @@ with no name). It does nothing (only a console log line, nothing on screen) when
 
 Otherwise the game is saved under *N* (an empty *N* means the quick-save name, 9.1).
 
+*N* is the name as the command receives it from the console: the console lower-cases the argument of
+every command that does not keep case, `save` included (console-commands §2, step 5), and the save
+screen's Save runs the same console line (`save ` followed by the name field's text), so a given name
+reaches the command lower-cased (only `A` … `Z` change) whether it was typed in the console or in the
+save screen's name field. The command changes no case itself: the quick-save name, which it makes when
+*N* is empty, keeps the case of the user name. The message (8.3), the picture's file name (8.4) and the
+remembered last save (11) all use this *N*.
+
 ### 8.2 Files written
 
 - `<N>.sav` in the saved-games folder (sav §1.1), with the name **lower-cased** (the game lower-cases
@@ -582,7 +590,7 @@ Otherwise the game is saved under *N* (an empty *N* means the quick-save name, 9
 ### 8.3 Message
 
 After a manual save, the HUD shows the text `<translation of st_game_saved>: <N>` — "игра сохранена: "
-followed by the name as given (original case; for a quick save the quick-save name) — in the HUD
+followed by *N* as the command received it (lower-cased, 8.1; for a quick save the quick-save name in its own case) — in the HUD
 element `game_saved` of `config\ui\ui_custom_msgs.xml`: absolute (100, 730, 800, 30), font `graffiti22`,
 ARGB (255, 240, 217, 182), centred horizontally. It disappears 3 seconds later on the game clock, which
 does not advance while the game is paused; a save made from the menu therefore shows its message for
@@ -654,8 +662,9 @@ What the player sees of them:
 
 The remembered last save, when it is set, how `load_last_save` uses it and how it is persisted in
 `user.ltx` are those of sav §1.3 (every save of sections 8–10 and every start from a save sets it);
-title-menu §4.1 describes the menu item that uses it. Shown names keep the case in which the name was
-given (e.g. typed `Moy_Sejv` → last save `Moy_Sejv`, file `moy_sejv.sav`).
+title-menu §4.1 describes the menu item that uses it. A save remembers *N* as the `save` command received
+it (8.1): a given name lower-cased, the quick-save name in its own case (e.g. typed `Moy_Sejv` → last
+save `moy_sejv`, file `moy_sejv.sav`; user `Andy`, quick save → last save `Andy_quicksave`).
 
 ## 12. Lifetime of the screens within one menu opening
 
@@ -701,7 +710,8 @@ given (e.g. typed `Moy_Sejv` → last save `Moy_Sejv`, file `moy_sejv.sav`).
    05/01/2012", "Здоровье 85%"; game time 31.12.2012 00:00 (sav §12 value 63,492,595,200,000) →
    "Время: 00:00 01/01/2013"; 01.01.2014 00:00 (63,524,131,200,000) → "Время: 00:00 12/32/2013"; user `Andy` → quick save `Andy_quicksave`, files `andy_quicksave.sav`
    and `andy_quicksave.dds`; typed name `Moy_Sejv` → files `moy_sejv.sav`/`.dds`, list row `moy_sejv`,
-   last save `Moy_Sejv`, message "игра сохранена: Moy_Sejv".
+   last save `moy_sejv`, message "игра сохранена: moy_sejv" (the same when `Moy_Sejv` is typed in the
+   save screen's name field).
 8. Automatic-save interval 3 900 000 ms, retry delay 30 000 ms (sav §1.1); save picture 128 × 128 DXT1 (a DDS of 8 320
    bytes: 128-byte header + 8 192 bytes of blocks, *believed* from the format).
 9. A new game writes `all.sav` and no `all.dds`.
@@ -839,3 +849,17 @@ descriptions.
   section 13, the HUD message elements, the `alife.ltx` values and key bindings, and the test vectors
   of 13.7; all 150 comparisons with the values given here matched. Media facts were re-measured with
   ffprobe and the archive listings.
+- Revision 2026-12-02 (case of a given save name): static analysis with Ghidra 12.2 (headless,
+  read-only) of `XR_3DA.exe` (the script console's line execution and the line processor's
+  lower-casing flag and its default) and `xrGame.dll` (the script binding of the console's execute,
+  the `save` command's registration flags, how the command builds the name, the save request, the HUD
+  text and the picture name from it, and the server-side handler that writes the save and stores the
+  remembered last save), and of the save screen's script; sections 8.1, 8.3, 11 and fact 13.7 revised
+  (a given name is lower-cased by the console before the command receives it, so the message and the
+  last save show it lower-cased). Reproduced by the dirty-workspace check `i1469/checks/check_save_case.py`.
+
+## Gaps found in review
+
+- The case of a remembered quick-save name after it is persisted in `user.ltx` as `load_last_save <name>`
+  and that line is executed at the next start, where the console lower-cases `load_last_save`'s
+  argument (console-commands §2, step 5): section 11 states the case only within the session that saved.
