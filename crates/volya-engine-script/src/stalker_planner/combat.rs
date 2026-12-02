@@ -11,12 +11,14 @@
 //! What the combat asks of parts Volya Engine doesn't have yet raises a
 //! script error naming the issue:
 //! - the cover searches (TODO(#1869)) over the level's cover points
-//!   (#1867) with the cover evaluators' values (#1849);
+//!   (#1867), valued by the cover evaluators
+//!   ([`crate::level::cover_evaluators`]);
 //! - the weapon's jam and hand state, and the line-of-fire test
 //!   (TODO(#1132));
 //! - the player's sight watcher (TODO(#1819));
-//! - the view ray and make item killing's looks (TODO(#1855));
-//! - the coordinator's wounded list and enemy list (TODO(#1856)).
+//! - the coordinator's wounded list and enemy list (TODO(#1856));
+//! - what the spec leaves open or the review disputes (TODO(#1885),
+//!   TODO(#1879)).
 //!
 //! The sound kinds the actions play, the stalker's sounds stopped and reset
 //! and the sight's scripted looks have no receiver yet (TODO(#1217),
@@ -34,10 +36,13 @@ pub(super) use rating::group_rating;
 use super::{Builder, Pairs, Stalker, engine, engine_action, planner_step};
 use crate::action_planner::{EngineStep, Phase, Planner, PropertyStorage};
 use crate::classes::EnginePart;
-use crate::game_object::movement::{MovementRequest, ObjectTarget, SightRequest, StalkerParts};
+use crate::game_object::movement::{
+    Look, MovementRequest, ObjectTarget, SightRequest, StalkerParts,
+};
 use crate::game_object::{GameObject, GameObjects, Kinds};
 use crate::inventory::{self, WeaponChoice};
 use crate::level::CoverPoint;
+use crate::level::cover_evaluators::{Kind, Threat};
 use crate::{Error, ErrorKind};
 use volya_engine_core::creature_memory::{Place, danger_type};
 
@@ -149,14 +154,51 @@ enum Sound {
     KillWounded = 20,
 }
 
-/// The cover searches (5.3, 6.5, 6.7, 6.9).
+/// A cover search a combat action makes around the stalker's position
+/// (5.3, 6.5, 6.7, 6.9): its evaluator (5.6) with what it is given, the
+/// radius and the common search's flags (SD 5.2).
 #[derive(Clone, Copy, Debug)]
-enum Search {
-    DangerCover,
-    Far,
-    Safe,
-    Retreat,
+#[expect(dead_code, reason = "the common cover search reads them (TODO(#1869))")]
+struct CoverSearch {
+    kind: Kind,
+    threat: Threat,
+    /// The safe evaluator's level vertex *V* (5.6).
+    vertex: Option<u32>,
+    radius: f32,
+    enemy_test: bool,
+    reserve: bool,
+    /// A plain search (6.5): SD 5.2's steps 1 and 2 without the
+    /// reservation test, the enemy test, the weight and the reservation.
+    plain: bool,
 }
+
+impl CoverSearch {
+    /// A search with the enemy test and the reservation on.
+    fn new(kind: Kind, point: [f32; 3], (min, max, third): (f32, f32, f32), radius: f32) -> Self {
+        CoverSearch {
+            kind,
+            threat: Threat {
+                point,
+                min,
+                max,
+                third,
+            },
+            vertex: None,
+            radius,
+            enemy_test: true,
+            reserve: true,
+            plain: false,
+        }
+    }
+
+    fn radius(self, radius: f32) -> Self {
+        CoverSearch { radius, ..self }
+    }
+}
+
+/// The view ray's length and its result without a hit (6.5).
+const VIEW_RAY_LENGTH: f32 = 10.0;
+const VIEW_RAY_MISS: f32 = 100.0;
 
 /// The last player-on-the-path test (3.4).
 #[derive(Clone, Copy, Debug)]
@@ -746,19 +788,50 @@ impl Combat {
         }
         if self.now().wrapping_sub(time) <= 10_000 {
             // Which weapon's type is tested is disputed in review.
-            return Err(unavailable("the weapon type can fire tests", "#1849"));
+            return Err(unavailable("the weapon whose type can fire tests", "#1879"));
         }
         Ok(false)
     }
 
     // The combat cover (5.3).
 
-    /// A cover search (5.2 of stalker-danger.md) with its evaluator: the
-    /// level's cover points and the evaluators' values aren't available.
-    fn search(&self, search: Search) -> Result<Option<(CoverPoint, f32)>, String> {
+    /// A cover search (SD 5.2) around the stalker's position, valued by
+    /// its evaluator (5.6): the common search over the level's cover
+    /// points isn't available yet.
+    fn search(&self, search: CoverSearch) -> Result<Option<CoverPoint>, String> {
         Err(format!(
-            "the stalker's combat: the {search:?} cover search (TODO(#1869)) over the level's \
-             cover points (#1867) with the cover evaluators' values (#1849) isn't available yet"
+            "the stalker's combat: the {:?} cover search (TODO(#1869)) over the level's cover \
+             points (#1867) isn't available yet",
+            search.kind
+        ))
+    }
+
+    /// The value now of cover `c` against threat point `p` (5.3 step 1):
+    /// the danger-cover evaluator's for this one cover, with SD 5.2's
+    /// weight, leaving it as the evaluator's previous result (X 9), both
+    /// the common search's (TODO(#1869)). The value of a cover the
+    /// evaluator values above 1,000 is disputed in review (TODO(#1879)).
+    fn value_now(&self, c: CoverPoint, p: [f32; 3]) -> Result<f32, String> {
+        Err(format!(
+            "the stalker's combat: the value now of the cover at {:?} against {p:?} needs the \
+             common cover search's weight and previous result (TODO(#1869))",
+            c.position
+        ))
+    }
+
+    /// The danger-cover search of 5.3: *P*, 3, 170, 3 within 10 m, then
+    /// (unless `first_only`) *P*, 10, 170, 10 within 30 m.
+    fn danger_cover(&self, p: [f32; 3], first_only: bool) -> Result<Option<CoverPoint>, String> {
+        let near = CoverSearch::new(Kind::DangerCover, p, (3.0, 170.0, 3.0), 10.0);
+        let found = self.search(near)?;
+        if found.is_some() || first_only {
+            return Ok(found);
+        }
+        self.search(CoverSearch::new(
+            Kind::DangerCover,
+            p,
+            (10.0, 170.0, 10.0),
+            30.0,
         ))
     }
 
@@ -769,28 +842,17 @@ impl Combat {
         if cc.valid
             && let Some(c) = cc.cover
         {
-            if distance2(c.position, p) < 9.0 {
+            if distance2(c.position, p) < 9.0 || self.value_now(c, p)? >= cc.value + 1.0 {
                 cc.valid = false;
-            } else {
-                let value = self
-                    .search(Search::DangerCover)?
-                    .map_or(f32::MAX, |(_, v)| v);
-                if value >= cc.value + 1.0 {
-                    cc.valid = false;
-                } else if cc.change_request && cc.last_reached != Some(c) {
-                    cc.last_reached = Some(c);
-                    cc.change_request = false;
-                    // Without the cover-change callbacks.
-                    cc.cover = self.search(Search::DangerCover)?.map(|(c, _)| c);
-                }
+            } else if cc.change_request && cc.last_reached != Some(c) {
+                cc.last_reached = Some(c);
+                cc.change_request = false;
+                // Without the cover-change callbacks.
+                cc.cover = self.danger_cover(p, true)?;
             }
         }
         if !cc.valid {
-            let found = match self.search(Search::DangerCover)? {
-                Some(found) => Some(found),
-                None => self.search(Search::DangerCover)?,
-            };
-            let new = found.map(|(c, _)| c);
+            let new = self.danger_cover(p, false)?;
             cc.valid = true;
             if new != cc.cover {
                 self.cover_changed();
@@ -798,7 +860,10 @@ impl Combat {
                 cc.last_reached = None;
                 cc.change_request = false;
             }
-            cc.value = found.map_or(f32::MAX, |(_, v)| v);
+            cc.value = match new {
+                Some(c) => self.value_now(c, p)?,
+                None => f32::MAX,
+            };
         }
         let cover = cc.cover;
         self.me(|s| s.combat_cover = cc)?;
@@ -829,10 +894,11 @@ impl Combat {
         })
     }
 
-    /// The view ray (stalker-danger.md 4.4): which geometry it hits is
-    /// unestablished.
+    /// The view ray (6.5, SD 4.4).
     fn view_ray(&self) -> Result<f32, String> {
-        Err(unavailable("the view ray", "#1855"))
+        let physics = self.st.physics.as_ref().map(|p| p.borrow());
+        let level = physics.as_ref().and_then(|p| p.level.as_deref());
+        self.objects(|o| view_ray(o, level, self.id()))
     }
 
     // Evaluators (3).
@@ -1056,6 +1122,21 @@ impl Combat {
             Phase::Finalize => self.finish(),
         }
     }
+}
+
+/// The view ray of stalker `id` (6.5, SD 4.4): the engine's ray query
+/// with mask 2 from its sight eye along its direction (V 3.1) over 10 m,
+/// testing only the level's static collision mesh: the distance of the
+/// nearest hit, 100 without one (also without a level).
+pub(crate) fn view_ray(
+    objects: &GameObjects,
+    level: Option<&dyn crate::game_object::physics::LevelQueries>,
+    id: u16,
+) -> Result<f32, String> {
+    let (from, dir) = (objects.sight_eye(id))
+        .ok_or_else(|| format!("the stalker's combat: object {id} has no senses"))?;
+    let hit = level.and_then(|l| l.static_ray(from, dir, VIEW_RAY_LENGTH));
+    Ok(hit.unwrap_or(VIEW_RAY_MISS))
 }
 
 /// An evaluator closure over the combat planner.

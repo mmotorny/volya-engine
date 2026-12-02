@@ -50,7 +50,8 @@ pub type GroupKey = (u8, u8, u8);
 /// coordinator's member list (stalkers, in the order they joined), with
 /// the coordinator's combat set (CM 5.4; stalker-combat.md 8.1, in the
 /// order they joined), its danger locations (stalker-danger.md 5.3) and
-/// the group rating's kept time and value (stalker-combat.md 4.1).
+/// the group rating's kept time and value (stalker-combat.md 4.1: both 0
+/// when the group's entry is made).
 #[derive(Clone, Debug, Default)]
 pub struct Group {
     pub memory: GroupMemory,
@@ -58,7 +59,7 @@ pub struct Group {
     pub coordinator: Vec<u16>,
     pub combat: Vec<u16>,
     pub danger_locations: Vec<DangerLocation>,
-    pub rating: Option<(u32, u8)>,
+    pub rating: (u32, u8),
 }
 
 /// A danger location of a coordinator (stalker-danger.md 5.3).
@@ -299,6 +300,15 @@ impl GameObjects {
     fn valid_vertex(&self, id: u16) -> bool {
         let Some(o) = self.get(id) else { return false };
         (self.level_graph.as_ref()).is_some_and(|g| (o.level_vertex as usize) < g.ai.len())
+    }
+
+    /// Creature `id`'s sight eye (V 3.1): its position and direction, the
+    /// eye and yaw offsets being 0; `None` without its senses.
+    pub(crate) fn sight_eye(&self, id: u16) -> Option<([f32; 3], [f32; 3])> {
+        let o = self.get(id)?;
+        let senses = self.senses.creatures.get(&id)?;
+        let (eye, dir, _, _) = self.eye(o, &senses.bone_head);
+        Some((eye, dir))
     }
 
     /// The sight eye or the memory eye of creature `o` (V 3.1): position

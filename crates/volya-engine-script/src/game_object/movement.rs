@@ -126,6 +126,62 @@ impl Default for SightRequest {
     }
 }
 
+/// A look of the sight's own list (stalker-combat.md 6.1): a sight
+/// request with a weight and a kept time.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Look {
+    pub request: SightRequest,
+    pub weight: f32,
+    pub kept_ms: u32,
+}
+
+/// The sight's own list of looks and its current one (stalker-combat.md
+/// 6.1): while the list isn't empty, the current look is what the sight
+/// follows.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Looks {
+    pub list: Vec<Look>,
+    pub current: usize,
+}
+
+impl Looks {
+    /// The list emptied and filled with `list`, the first look current.
+    pub fn fill(&mut self, list: Vec<Look>) {
+        *self = Looks { list, current: 0 };
+    }
+
+    /// The current look chosen at a sight update (6.1 steps 1 – 3), `draw`
+    /// a draw of the core library's sequence (0 … 32,767): its request;
+    /// `None` with an empty list.
+    ///
+    /// Step 1 keeps a look while less than its kept time has passed since
+    /// its start time, which no routine sets (TODO(#1885): what it holds
+    /// is unestablished); 6.1 derives that it never keeps one unless that
+    /// time lies within the kept time before now, and here it never does.
+    pub fn choose(&mut self, draw: impl FnOnce() -> u32) -> Option<SightRequest> {
+        // Step 2.
+        if self.list.len() > 1 {
+            let others = || (self.list.iter().enumerate()).filter(|&(i, _)| i != self.current);
+            let sum: f32 = others().map(|(_, l)| l.weight).sum();
+            let mark = draw() as f32 * sum * (1.0f32 / 32_767.0);
+            let mut running = 0.0f32;
+            let mut chosen = None;
+            for (i, l) in others() {
+                running += l.weight;
+                if running > mark {
+                    chosen = Some(i);
+                    break;
+                }
+            }
+            // Step 3: starting a look records nothing we read.
+            if let Some(i) = chosen {
+                self.current = i;
+            }
+        }
+        self.list.get(self.current).map(|l| l.request.clone())
+    }
+}
+
 /// The object handler's target `set_item` gives (10.1).
 #[derive(Clone, Debug, PartialEq)]
 pub struct ObjectTarget {
@@ -156,6 +212,8 @@ pub struct StalkerParts {
     /// Whether the path is marked to be rebuilt (3, 4.1).
     pub path_outdated: bool,
     pub sight: SightRequest,
+    /// The sight's own list of looks (stalker-combat.md 6.1).
+    pub looks: Looks,
     /// Its motion state and script animation queue (10.3; CH-11).
     pub motions: StalkerMotions,
     pub ignore_monster_threshold: f32,
@@ -1199,7 +1257,15 @@ impl GameObjects {
             report: (name, [default_out, default_in, text(&out), text(&inside)]),
         };
         let mut request = core_request(&s.request);
-        let sight = core_sight(&s.sight);
+        // The looks are chosen at each sight update (stalker-combat.md 6.1,
+        // believed: at each update), here once per scheduled update.
+        let looked = match step {
+            MovementStep::Update => s.looks.choose(|| random.map_or(0, Shared::next_k)),
+            MovementStep::Resume(_) => {
+                (s.looks.list.get(s.looks.current)).map(|l| l.request.clone())
+            }
+        };
+        let sight = core_sight(looked.as_ref().unwrap_or(&s.sight));
         let patrol = &mut f.patrol;
         let pending = match step {
             MovementStep::Update => {

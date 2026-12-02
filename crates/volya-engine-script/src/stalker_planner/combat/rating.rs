@@ -78,17 +78,15 @@ pub(crate) fn members_win(
 }
 
 /// The group rating of stalker `st` (4.1): 0, 1 or 4 (the last three
-/// comparisons are the same), kept per group for 2,000 ms. Before its
-/// first renewal nothing is kept (TODO(#1855): the kept time and value
-/// before it are unestablished).
+/// comparisons are the same), kept per group for 2,000 ms. A group's kept
+/// time and rating are both 0 when its entry is made, so before 2,000 ms
+/// the rating is 0. A stalker without a group renews it at every ask.
 pub(in super::super) fn group_rating(st: &Stalker) -> Result<u8, String> {
     let now = st.now();
     let (key, kept) = {
         let o = st.objects.borrow();
         let key = o.senses.creatures.get(&st.id).and_then(|c| c.group);
-        let kept = key
-            .and_then(|k| o.senses.groups.get(&k))
-            .and_then(|g| g.rating);
+        let kept = key.and_then(|k| o.senses.groups.get(&k)).map(|g| g.rating);
         (key, kept)
     };
     if let Some((time, rating)) = kept
@@ -159,7 +157,7 @@ pub(in super::super) fn group_rating(st: &Stalker) -> Result<u8, String> {
     if let Some(k) = key
         && let Some(g) = st.objects.borrow_mut().senses.groups.get_mut(&k)
     {
-        g.rating = Some((now, rating));
+        g.rating = (now, rating);
     }
     Ok(rating)
 }

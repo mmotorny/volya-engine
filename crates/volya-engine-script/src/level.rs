@@ -17,6 +17,7 @@
 //! spawn manager's table holds script functions, so it is the Lua side's
 //! too. See docs/architecture/scripts.md, The level.
 
+pub mod cover_evaluators;
 pub mod vertices;
 
 use std::cell::RefCell;

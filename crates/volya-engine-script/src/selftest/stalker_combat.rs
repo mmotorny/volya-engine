@@ -26,10 +26,14 @@ pub const SECTIONS: &[(&str, Check)] = &[
     ("1.2 panic_threshold", panic_threshold),
     ("2.1 parts", parts),
     ("2.3 start and finish", start_and_finish),
+    ("2.5 get_enemy", get_enemy),
     ("3 evaluators", evaluators),
     ("4.1 the comparison", comparison),
+    ("4.1 the first renewal", first_renewal),
     ("4.2 panic and the anomaly rule", panic),
     ("5.3 the combat cover", combat_cover),
+    ("6.1 make item killing's looks", looks),
+    ("6.5 the view ray", view_ray_check),
     ("6.11 sudden attack", sudden_attack),
     ("6.13 post-combat wait", post_combat_wait),
     ("6.14 critically wounded", critically_wounded),
@@ -323,6 +327,7 @@ fn start_and_finish() -> Result<(), String> {
     with_objects(&t, |o| {
         o.senses.groups.get_mut(&GROUP).unwrap().combat.push(99)
     })?;
+    remember(&t, RIFLE, [20.0, 0.0, 0.0], 12_000)?;
     choose(&t, Some(RIFLE), 13_000)?;
     let got = update(&mut t);
     let (_, plan, stored) = seen(&t, c)?;
@@ -471,9 +476,9 @@ fn panic() -> Result<(), String> {
     let got = evaluate(&mut t, PANIC)?;
     ensure(got == Ok(false), || format!("17: {got:?}"))?;
     let kept = with_objects(&t, |o| o.senses.groups[&GROUP].rating)?;
-    ensure(kept == Some((10_000, 0)), || format!("kept {kept:?}"))?;
+    ensure(kept == (10_000, 0), || format!("kept {kept:?}"))?;
     with_objects(&t, |o| {
-        o.senses.groups.get_mut(&GROUP).unwrap().rating = Some((9_000, 4))
+        o.senses.groups.get_mut(&GROUP).unwrap().rating = (9_000, 4)
     })?;
     let got = evaluate(&mut t, PANIC)?;
     ensure(got == Ok(true), || format!("kept 4: {got:?}"))?;
@@ -484,6 +489,44 @@ fn panic() -> Result<(), String> {
     ensure(
         matches!(got.first(), Some(crate::Value::Boolean(false))),
         || format!("anomaly with a rating of 4: {got:?}"),
+    )
+}
+
+/// 4.1: a group's kept time and rating are 0 when its entry is made, so
+/// before 2,000 ms the rating is 0 without a renewal; the first ask at
+/// 2,000 ms renews it.
+fn first_renewal() -> Result<(), String> {
+    let mut t = at(1_000)?;
+    choose(&t, Some(RIFLE), 1_000)?;
+    let got = evaluate(&mut t, PANIC)?;
+    let kept = with_objects(&t, |o| o.senses.groups[&GROUP].rating)?;
+    ensure(got == Ok(false) && kept == (0, 0), || {
+        format!("at 1,000 ms: {got:?}, kept {kept:?}")
+    })?;
+    t.services.borrow_mut().device.frame(2_000, 0.0, false);
+    let got = evaluate(&mut t, PANIC)?;
+    let kept = with_objects(&t, |o| o.senses.groups[&GROUP].rating)?;
+    ensure(got == Ok(false) && kept == (2_000, 0), || {
+        format!("at 2,000 ms: {got:?}, kept {kept:?}")
+    })
+}
+
+/// 2.5: `get_enemy()` on a stalker is nil, also with a chosen enemy.
+fn get_enemy() -> Result<(), String> {
+    let mut t = at(10_000)?;
+    choose(&t, Some(RIFLE), 10_000)?;
+    let got =
+        t.s.exec(
+            "=get_enemy",
+            b"return obj(10):get_enemy(), obj(10):best_enemy() ~= nil",
+        )
+        .map_err(|e| e.message)?;
+    ensure(
+        matches!(
+            got.as_slice(),
+            [crate::Value::Nil, crate::Value::Boolean(true)]
+        ),
+        || format!("{got:?}"),
     )
 }
 
@@ -513,6 +556,100 @@ fn combat_cover() -> Result<(), String> {
         current == Some(HIDE_FROM_GRENADE) && stored.contains(&(USE_SUDDENNESS, false)),
         || format!("runs {current:?}, stored {stored:?}"),
     )
+}
+
+/// 6.1: the current look of two of weight 1 changes at every choice but
+/// one with the draw 32,767; one look is always current; the list empty
+/// gives nothing.
+fn looks() -> Result<(), String> {
+    use crate::game_object::movement::{Look, Looks, SightRequest};
+    let look = |sight_type: i32| Look {
+        request: SightRequest {
+            sight_type,
+            ..SightRequest::default()
+        },
+        weight: 1.0,
+        kept_ms: 3_000,
+    };
+    let mut looks = Looks::default();
+    ensure(looks.choose(|| 0).is_none(), || "an empty list".into())?;
+    looks.fill(vec![look(1), look(3)]);
+    let mut got = Vec::new();
+    for r in [0, 16_000, 32_767, 32_766] {
+        got.push(looks.choose(|| r).map(|q| q.sight_type));
+    }
+    ensure(got == [Some(3), Some(1), Some(1), Some(3)], || {
+        format!("two looks: {got:?}")
+    })?;
+    looks.fill(vec![look(4)]);
+    let mut drawn = false;
+    let one = looks.choose(|| {
+        drawn = true;
+        0
+    });
+    ensure(
+        one.as_ref().map(|q| q.sight_type) == Some(4) && !drawn,
+        || format!("one look: {one:?}, drawn {drawn}"),
+    )
+}
+
+/// A ray: its start, direction and length.
+type Ray = ([f32; 3], [f32; 3], f32);
+
+/// A level whose static mesh is hit at `hit` m, recording the rays.
+struct RayLevel {
+    hit: Option<f32>,
+    rays: std::cell::RefCell<Vec<Ray>>,
+}
+
+impl crate::game_object::physics::LevelQueries for RayLevel {
+    fn explosion_normal(&self, _: [f32; 3]) -> Option<[f32; 3]> {
+        None
+    }
+    fn ray_blocked(&self, _: [f32; 3], _: [f32; 3]) -> bool {
+        false
+    }
+    fn distance_below(&self, _: [f32; 3], _: f32) -> Option<f32> {
+        None
+    }
+    fn level_box_top(&self) -> f32 {
+        0.0
+    }
+    fn patrol_point(&self, _: &[u8], _: u32) -> Option<[f32; 3]> {
+        None
+    }
+    fn static_ray(&self, from: [f32; 3], dir: [f32; 3], length: f32) -> Option<f32> {
+        self.rays.borrow_mut().push((from, dir, length));
+        self.hit
+    }
+}
+
+/// 6.5: the view ray is the static mesh's ray query from the sight eye
+/// along the head's direction over 10 m: the hit's distance, 100 without
+/// one or without a level.
+fn view_ray_check() -> Result<(), String> {
+    let t = at(10_000)?;
+    with_stalker(&t, |o| {
+        let head = &mut o.movement.stalker.as_mut().unwrap().movement.head;
+        head.heading = std::f32::consts::FRAC_PI_2;
+        head.pitch = 0.0;
+    })?;
+    for hit in [Some(2.5), None] {
+        let level = RayLevel {
+            hit,
+            rays: Default::default(),
+        };
+        let got = with_objects(&t, |o| view_ray(o, Some(&level), STALKER))??;
+        ensure(got == hit.unwrap_or(100.0), || {
+            format!("hit {hit:?}: {got}")
+        })?;
+        let rays = level.rays.borrow();
+        let ok = matches!(rays.as_slice(), [(_, d, l)]
+            if *l == 10.0 && (d[0] - 1.0).abs() < 1e-6 && d[1].abs() < 1e-6 && d[2].abs() < 1e-6);
+        ensure(ok, || format!("rays {rays:?}"))?;
+    }
+    let got = with_objects(&t, |o| view_ray(o, None, STALKER))??;
+    ensure(got == 100.0, || format!("no level: {got}"))
 }
 
 /// 6.11: the body and movement by the distance to the record, the sight

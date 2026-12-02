@@ -28,7 +28,7 @@ use crate::core::config::{self, Config, PathAliases};
 use crate::core::console::Console;
 use crate::core::dialogs::Dialogs;
 use crate::core::movement::View;
-use crate::core::particles::collision::front_hit;
+use crate::core::particles::collision::{Hit as RayHit, MASK_STATIC, front_hit, ray};
 use crate::core::pause::Pause;
 use crate::core::scripted_motion_channels::{ChannelCall, ChannelEvent, ChannelSounds};
 use crate::core::simulation::restrictions::RestrictorShape;
@@ -1963,6 +1963,12 @@ impl LevelQueries for ScriptLevel {
             None
         });
         hits
+    }
+
+    fn static_ray(&self, from: Vec3, dir: Vec3, length: f32) -> Option<f32> {
+        match ray(&self.collision, from, dir, length, MASK_STATIC)? {
+            RayHit::Triangle { t, .. } | RayHit::Object { t } => Some(t),
+        }
     }
 }
 

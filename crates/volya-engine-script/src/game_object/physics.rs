@@ -122,6 +122,14 @@ pub trait LevelQueries {
     fn sight_hits(&self, _from: Vec3, _dir: Vec3, _length: f32) -> Vec<SightHit> {
         Vec::new()
     }
+    /// The engine's ray query with mask 2 (particle-collision.md 3.1,
+    /// 3.2): the distance of the nearest triangle of the level's static
+    /// collision mesh, whatever its material, that the ray from `from`
+    /// along the unit `dir` meets from its front side below `length`;
+    /// `None` without a hit.
+    fn static_ray(&self, _from: Vec3, _dir: Vec3, _length: f32) -> Option<f32> {
+        None
+    }
 }
 
 /// A triangle the sight's query meets (creature-vision.md 4.6).

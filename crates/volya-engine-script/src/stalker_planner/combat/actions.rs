@@ -61,16 +61,76 @@ fn get_item_to_kill(c: &Combat, phase: Phase) -> Result<(), String> {
             c.movement(WALK)?;
             c.idle_with_nothing()
         }
-        // TODO(#1129): the sight's own list of looks is emptied too.
-        Phase::Finalize => c.sight(SIGHT_PATH, None, None, (false, false), None),
+        Phase::Finalize => finish_item(c),
     }
 }
 
-/// 6.1, make item killing: what its two looks do is unestablished.
-fn make_item_killing(_c: &Combat, phase: Phase) -> Result<(), String> {
+/// 6.1's finish of both actions: the sight along the path, flags (0, 0),
+/// and the sight's own list of looks emptied.
+fn finish_item(c: &Combat) -> Result<(), String> {
+    c.sight(SIGHT_PATH, None, None, (false, false), None)?;
+    c.parts(|p| p.looks.fill(Vec::new()))
+}
+
+/// How long make item killing's looks are kept, ms (6.1).
+const LOOK_KEPT_MS: u32 = 3_000;
+
+/// The chosen enemy's own position (not its record's) for look 1 of make
+/// item killing (6.1); without a chosen enemy it is open (TODO(#1885)).
+fn enemy_position(c: &Combat) -> Result<[f32; 3], String> {
+    (c.enemy()?.and_then(|e| c.position_of(e)))
+        .ok_or_else(|| unavailable("make item killing's look without a chosen enemy", "#1885"))
+}
+
+/// 6.1, make item killing.
+fn make_item_killing(c: &Combat, phase: Phase) -> Result<(), String> {
+    let ammo = || -> Option<u16> {
+        let ctx = c.st.inventory.as_ref()?;
+        inventory::weapon_choice(ctx, c.id()).ammo_to_take
+    };
+    let look = |sight_type: i32, vector: Option<[f32; 3]>| Look {
+        request: SightRequest {
+            sight_type,
+            vector,
+            object: None,
+            a: false,
+            b: false,
+            c: None,
+        },
+        weight: 1.0,
+        kept_ms: LOOK_KEPT_MS,
+    };
     match phase {
-        Phase::Initialize => Err(unavailable("make item killing's two looks", "#1855")),
-        _ => Ok(()),
+        Phase::Initialize => {
+            let at = enemy_position(c)?;
+            c.parts(|p| {
+                p.looks
+                    .fill(vec![look(SIGHT_PATH, None), look(SIGHT_POSITION, Some(at))]);
+            })?;
+            c.mental(MENTAL_DANGER)
+        }
+        Phase::Execute => {
+            let Some(ammo) = ammo() else {
+                return Ok(());
+            };
+            let place = c.objects(|o| o.get(ammo).map(|x| (x.level_vertex, position(x))));
+            if let Some((vertex, at)) = place {
+                c.go_to_cover(CoverPoint {
+                    position: at,
+                    level_vertex: vertex,
+                })?;
+            }
+            c.body(STANDING)?;
+            c.movement(WALK)?;
+            let at = enemy_position(c)?;
+            c.parts(|p| {
+                if let Some(l) = p.looks.list.get_mut(1) {
+                    l.request.vector = Some(at);
+                }
+            })?;
+            c.idle_with_nothing()
+        }
+        Phase::Finalize => finish_item(c),
     }
 }
 
@@ -286,9 +346,15 @@ fn look_out(c: &Combat, phase: Phase, timing: &Timing) -> Result<(), String> {
             // completed.
             let me = c.my_position()?;
             let away = |p: [f32; 3]| (0..3).any(|i| (p[i] - me[i]).abs() > 0.001);
-            let cover = match c.search(Search::Far)? {
-                Some((cover, _)) if away(cover.position) || !c.path_completed() => Some(cover),
-                _ => c.search(Search::Far)?.map(|(cover, _)| cover),
+            let plain = CoverSearch {
+                enemy_test: false,
+                reserve: false,
+                plain: true,
+                ..CoverSearch::new(Kind::Far, record.position, (0.0, 170.0, 10.0), 10.0)
+            };
+            let cover = match c.search(plain)? {
+                Some(cover) if away(cover.position) || !c.path_completed() => Some(cover),
+                _ => c.search(plain.radius(30.0))?,
             };
             match cover {
                 Some(cover) => c.go_to_cover(cover)?,
@@ -385,12 +451,23 @@ fn detour(c: &Combat, phase: Phase) -> Result<(), String> {
                 return Ok(());
             };
             if c.path_completed() {
-                let found = match c.search(Search::Safe)? {
+                if record.vertex == volya_engine_core::creature_memory::NO_VERTEX {
+                    return Err(unavailable(
+                        "the safe evaluator's vertex of a record without one",
+                        "#1885",
+                    ));
+                }
+                let eye_range = c.eye_range()?;
+                let safe = CoverSearch {
+                    vertex: Some(record.vertex),
+                    ..CoverSearch::new(Kind::Safe, record.position, (10.0, eye_range, 0.0), 10.0)
+                };
+                let found = match c.search(safe)? {
                     Some(found) => Some(found),
-                    None => c.search(Search::Safe)?,
+                    None => c.search(safe.radius(30.0))?,
                 };
                 match found {
-                    Some((cover, _)) => c.go_to_cover(cover)?,
+                    Some(cover) => c.go_to_cover(cover)?,
                     None => c.stay()?,
                 }
                 if c.path_completed() {
@@ -457,12 +534,18 @@ fn retreat(c: &Combat, phase: Phase) -> Result<(), String> {
             })?;
             c.mental(MENTAL_PANIC)?;
             c.body(STANDING)?;
-            let found = match c.search(Search::Retreat)? {
+            // The retreat search: the best evaluator.
+            let threat = match c.enemy_record()? {
+                Some((_, record)) => record.position,
+                None => return Err("the stalker's combat: the enemy has no record".into()),
+            };
+            let best = CoverSearch::new(Kind::Best, threat, (0.0, 300.0, 0.0), 30.0);
+            let found = match c.search(best)? {
                 Some(found) => Some(found),
-                None => c.search(Search::Retreat)?,
+                None => c.search(best.radius(50.0))?,
             };
             match found {
-                Some((cover, _)) => {
+                Some(cover) => {
                     c.go_to_cover(cover)?;
                     c.idle_with_nothing()?;
                     c.sight(SIGHT_PATH, None, None, (false, false), None)?;
@@ -696,6 +779,21 @@ impl Combat {
     fn mostly_detouring(&self) -> bool {
         let n = self.detour_marks();
         n > 0 && n >= self.coordinator_members() / 2
+    }
+
+    /// The stalker's `eye_range` (6.7): its section's key as its vision
+    /// parameters read it (creature-vision.md 2.2).
+    fn eye_range(&self) -> Result<f32, String> {
+        let params =
+            self.objects(|o| (o.senses.creatures.get(&self.id())).map(|s| s.params.clone()));
+        match params {
+            Some(Ok(p)) => Ok(p.eye_range),
+            Some(Err(e)) => Err(e),
+            None => Err(format!(
+                "the stalker's combat: object {} has no senses",
+                self.id()
+            )),
+        }
     }
 
     /// The weapon in slot `slot` (believed: slot 1 the pistol's,

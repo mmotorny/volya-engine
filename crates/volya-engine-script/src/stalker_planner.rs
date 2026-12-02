@@ -162,6 +162,9 @@ struct Stalker {
     /// The sound players (stalker-combat.md conventions: talking), when
     /// registered.
     sounds: Option<Rc<RefCell<crate::sound::ScriptSounds>>>,
+    /// The physics state, whose level answers the view ray
+    /// (stalker-combat.md 6.5), when registered.
+    physics: Option<Rc<RefCell<crate::game_object::physics::PhysicsState>>>,
 }
 
 impl Stalker {
@@ -626,6 +629,7 @@ impl Scripts {
             evaluations,
             relations: self.relations_context(),
             sounds: self.script_sounds(),
+            physics: self.physics_state().ok(),
         };
         let root = self.new_engine_planner(Some(handle))?;
         let mut b = Builder {
