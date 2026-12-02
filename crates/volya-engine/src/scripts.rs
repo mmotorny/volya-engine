@@ -772,6 +772,7 @@ pub fn level_frame(
     scripts.scripts().update_level_calls()?;
     story_frame(scripts, level)?;
     apply_events(scripts, level);
+    crate::creature_hits::creature_hits_frame(scripts, level)?;
     apply_physics_events(scripts, level)?;
     apply_simulation_events(scripts, level);
     place_characters(scripts, level);
@@ -1451,7 +1452,25 @@ pub fn spawn_client_object(
     let cform =
         (system.section(&object.record.header.section)).is_some_and(|s| s.contains("cform"));
     let game_type = scripts.services().borrow().game_type as u32;
-    let state = engine_state(characters, &object, cform, game_type).map_err(io_fatal)?;
+    let mut state = engine_state(characters, &object, cform, game_type).map_err(io_fatal)?;
+    // creature-hits.md 2.2, 3.3, 4.1: a creature's hit state; 6.5: its
+    // Creature block's killer (its own id none) and death time.
+    let game_time = scripts.objects().borrow().game_time;
+    let model = object.model.map(|(m, names)| names.get(m.path).to_owned());
+    state.hits = crate::creature_hits::hit_state(
+        characters.tree(),
+        characters.data(),
+        &object.record,
+        state.visual.as_ref(),
+        model.as_deref(),
+        object.id,
+        game_time,
+    )
+    .map_err(io_fatal)?;
+    if let Some(c) = object.record.object.creature() {
+        state.killer = (c.killer_id != object.id && c.killer_id != NO_ID).then_some(c.killer_id);
+        state.death_game_time = c.death_time;
+    }
     scripts.objects().borrow_mut().prepare(object.id, state);
     // The character's voice prefix (script API T 6.5). Its sound player
     // as the engine's reload of its section leaves it, cleared
@@ -1772,8 +1791,10 @@ const SCRIPT_AND_SMART_ZONE_CLASS_IDS: [&str; 4] = ["SCRIPTZN", "SMRTZONE", "SMR
 
 /// Applies the events the scripts' members raised (spec M): the player's
 /// forced placement and camera angles (4), hits on the player (5.6,
-/// player-hits.md) and the visibility switch (6.5). A death event's
-/// handling (5.2) is the death's (#248); a stalker's wounded flag has no
+/// player-hits.md), hits and death events on other creatures queued for
+/// [`crate::creature_hits::creature_hits_frame`] (creature-hits.md) and
+/// the visibility switch (6.5). The player's death event's handling (5.2)
+/// is the death's (#248); a stalker's wounded flag has no
 /// behaviour to update, and an explosion is spec Y's
 /// ([`apply_physics_events`]). The dialogs and trade's events (script API
 /// R) are queued for the talk ([`LevelScreen::take_dialog_events`]), but
@@ -1810,6 +1831,16 @@ pub fn apply_events(scripts: &mut GameScripts, level: &mut LevelScreen) {
                     Err(_) => level
                         .record_fatal(format!("Unknown/unregistered hit type {}", hit.hit_type)),
                 }
+            }
+            // Another creature's hit and die events (creature-hits.md 3,
+            // 6.1), applied by [`crate::creature_hits::creature_hits_frame`].
+            Event::Hit(hit) => {
+                if let Err(e) = crate::creature_hits::queue_script_hit(level, &hit) {
+                    level.record_fatal(e.message);
+                }
+            }
+            Event::Death { object, killer } if object != ACTOR_ID => {
+                level.send_die_event(object, killer);
             }
             Event::Visibility { object, hidden } => level.set_object_hidden(object, hidden),
             // Script API X 10.4: event 40 for every slot

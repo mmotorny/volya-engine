@@ -189,10 +189,14 @@ const UNIT_SCALES: BoneScales = BoneScales {
 #[derive(Clone, Debug, PartialEq)]
 pub struct DamageTable {
     default: BoneScales,
-    /// The entries other than `default`, by bone name.
-    entries: Vec<(String, BoneScales)>,
-    /// Each bone's factors, by the model's bone number.
-    by_bone: Vec<BoneScales>,
+    /// The `default` entry's hit scale for an aimed hit (creature-hits.md
+    /// 5.2).
+    default_aimed: f32,
+    /// The entries other than `default`, by bone name, with their aimed
+    /// hit scale.
+    entries: Vec<(String, BoneScales, f32)>,
+    /// Each bone's factors and aimed hit scale, by the model's bone number.
+    by_bone: Vec<(BoneScales, f32)>,
 }
 
 impl Default for DamageTable {
@@ -200,6 +204,7 @@ impl Default for DamageTable {
     fn default() -> Self {
         Self {
             default: UNIT_SCALES,
+            default_aimed: 1.0,
             entries: Vec::new(),
             by_bone: Vec::new(),
         }
@@ -207,20 +212,26 @@ impl Default for DamageTable {
 }
 
 impl DamageTable {
-    /// Section `[name]`: `<bone> = <h>, <animation>, <w>` per bone and the
-    /// `default` entry (both 1.0 without one).
+    /// Section `[name]`: `<bone> = <h>, <animation>, <w>[, <aimed h>]` per
+    /// bone and the `default` entry (both 1.0 without one); an entry of
+    /// three numbers has its `h` as the aimed one (creature-hits.md 5.2).
     pub fn read(section: Section) -> Self {
         let scales = |v: &str| BoneScales {
             hit: item(v, 0),
             wound: item(v, 2),
+        };
+        let aimed = |v: &str| match value::list(v).nth(3) {
+            Some(s) => value::float(s.trim()),
+            None => item(v, 0),
         };
         let mut table = Self::default();
         for e in section.entries() {
             let v = e.value().unwrap_or("");
             if e.key() == "default" {
                 table.default = scales(v);
+                table.default_aimed = aimed(v);
             } else {
-                table.entries.push((e.key().to_lowercase(), scales(v)));
+                (table.entries).push((e.key().to_lowercase(), scales(v), aimed(v)));
             }
         }
         table
@@ -229,15 +240,15 @@ impl DamageTable {
     /// Resolves the table against the model's `bones` (4.3): a bone name
     /// the model lacks is an error, as is a first bone with `h` or `w` 0.
     pub fn set_model(&mut self, bones: &[String]) -> io::Result<()> {
-        let mut by_bone = vec![self.default; bones.len()];
-        for (name, s) in &self.entries {
+        let mut by_bone = vec![(self.default, self.default_aimed); bones.len()];
+        for (name, s, a) in &self.entries {
             let i = bones
                 .iter()
                 .position(|b| b == name)
                 .ok_or_else(|| invalid(format!("damage table: the model has no bone {name}")))?;
-            by_bone[i] = *s;
+            by_bone[i] = (*s, *a);
         }
-        if let Some(first) = by_bone.first()
+        if let Some((first, _)) = by_bone.first()
             && (first.hit == 0.0 || first.wound == 0.0)
         {
             return Err(invalid(format!(
@@ -251,8 +262,23 @@ impl DamageTable {
 
     /// The factors of `bone` (`None`: the `default` values).
     pub fn scales(&self, bone: Option<u16>) -> BoneScales {
-        bone.and_then(|b| self.by_bone.get(usize::from(b)).copied())
-            .unwrap_or(self.default)
+        self.scales_aimed(bone, false)
+    }
+
+    /// The factors of `bone` for a hit with the aimed flag `aimed`
+    /// (creature-hits.md 5.2): an aimed hit takes the entry's aimed `h`.
+    pub fn scales_aimed(&self, bone: Option<u16>, aimed: bool) -> BoneScales {
+        let (scales, aimed_hit) = bone
+            .and_then(|b| self.by_bone.get(usize::from(b)).copied())
+            .unwrap_or((self.default, self.default_aimed));
+        if aimed {
+            BoneScales {
+                hit: aimed_hit,
+                ..scales
+            }
+        } else {
+            scales
+        }
     }
 }
 

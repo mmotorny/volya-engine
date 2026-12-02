@@ -22,6 +22,7 @@
 //! objects.
 
 pub mod callbacks;
+pub mod creature_hits;
 mod engine_classes;
 pub mod evaluation_functions;
 pub mod members;
@@ -42,6 +43,7 @@ use std::io;
 use std::rc::{Rc, Weak};
 
 use volya_engine_core::config::Config;
+use volya_engine_core::creature_hits::CreatureHits;
 use volya_engine_core::physics::shell::Shell;
 use volya_engine_core::simulation::restrictions::RestrictorShape;
 use volya_engine_core::simulation::{NO_ID, class_of};
@@ -635,6 +637,9 @@ pub struct GameObject {
     pub model_box: Option<([f32; 3], [f32; 3])>,
     /// A scripted object's script control (script API V 2.1).
     pub scripted: Option<ScriptControl>,
+    /// A creature's hit state (creature-hits.md), as the engine gives it
+    /// at its spawn ([`EngineState::hits`]); its health is the entity's.
+    pub hits: Option<CreatureHits>,
     /// Script API Q's values: team, community, rank, reputation, relation
     /// flags, set as it comes online.
     pub relations: crate::relations::ObjectRelations,
@@ -711,6 +716,7 @@ impl GameObject {
             seen_by_creatures: kinds.has(Kinds::FIGHTER),
             model_box: None,
             scripted: is_scripted(class).then(ScriptControl::new),
+            hits: None,
             relations: Default::default(),
             handle: None,
             spawn_ini: None,
@@ -888,6 +894,13 @@ pub struct EngineState {
     pub seen_by_creatures: bool,
     /// Its model's bounding box ([`GameObject::model_box`]).
     pub model_box: Option<([f32; 3], [f32; 3])>,
+    /// A creature's hit state ([`GameObject::hits`]).
+    pub hits: Option<CreatureHits>,
+    /// A creature's Creature block's killer id, none for its own id
+    /// (creature-hits.md 6.5).
+    pub killer: Option<u16>,
+    /// A creature's Creature block's death time, game time.
+    pub death_game_time: u64,
 }
 
 impl GameObjects {
@@ -1002,6 +1015,19 @@ impl GameObjects {
             object.local = state.local;
             object.seen_by_creatures |= state.seen_by_creatures;
             object.model_box = state.model_box;
+            object.hits = state.hits;
+            // creature-hits.md 6.5: a creature coming online takes its
+            // killer from its Creature block, and dead, the block's death
+            // time as its game death time and the clock now as its death
+            // time.
+            let now = self.server_time;
+            if let Some(e) = object.entity.as_mut() {
+                e.killer = state.killer;
+                if e.health <= 0.0 {
+                    e.death_game_time = state.death_game_time;
+                    e.death_time = now;
+                }
+            }
             object.collision = state.collision;
             object.ladder_radius = state.ladder_radius;
             enabled_at_spawning = state.enabled_at_spawning;

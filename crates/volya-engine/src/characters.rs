@@ -186,6 +186,16 @@ impl<'a> Characters<'a> {
         self.read
     }
 
+    /// The game's file tree.
+    pub fn tree(&self) -> &'a dyn Vfs {
+        self.tree
+    }
+
+    /// The game data's parts it reads.
+    pub fn data(&self) -> CharacterData<'a> {
+        self.data
+    }
+
     fn registry(&self, list: List) -> &'a Registry {
         let files = &self.data.files;
         match list {

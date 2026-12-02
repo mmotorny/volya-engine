@@ -19,6 +19,7 @@ pub mod config;
 pub mod console;
 pub mod creature_body;
 pub mod creature_hearing;
+pub mod creature_hits;
 pub mod creature_memory;
 pub mod creature_vision;
 pub mod cycles;

@@ -392,6 +392,69 @@ fn api(message: String) -> Error {
 }
 
 impl Scripts {
+    /// A hit reaching stalker `id`'s memory (CM 3.4; creature-hits.md 5.5)
+    /// with `amount` from `hitter`: whether script callback 16 is raised.
+    /// The caller tests that it is alive and not being destroyed.
+    pub fn memory_hit(&mut self, id: u16, hitter: Option<u16>, amount: f32) -> Result<bool, Error> {
+        let objects = self.game_objects()?;
+        let now = self.registered()?.services.borrow().device.time_global();
+        let senses = objects.borrow_mut().senses.creatures.remove(&id);
+        let Some(mut senses) = senses else {
+            return Ok(false);
+        };
+        let (creature, key, hitter_place, own_place) = {
+            let o = objects.borrow();
+            let bit = o.senses.bit_of(id, &senses);
+            let x = o.get(id).ok_or_else(|| api(format!("no object {id}")))?;
+            let creature = Creature {
+                id,
+                bit,
+                monster: false,
+                human: true,
+                position: position(x),
+                vision: senses.visual.enabled,
+                // TODO(#1227): the combat set is joined as the combat
+                // planner starts.
+                combat: false,
+                ignore_threshold: 1.0,
+                ignore_distance: 0.0,
+            };
+            let hitter_place = hitter.map_or(Place::NONE, |h| o.place_of(h));
+            let own_place = o.place_of(id);
+            (creature, senses.group, hitter_place, own_place)
+        };
+        let mut group = {
+            let o = objects.borrow();
+            key.and_then(|k| o.senses.groups.get(&k))
+                .map_or_else(GroupMemory::default, |g| g.memory.clone())
+        };
+        let mut world = World { s: self, me: id };
+        let raised = senses.memory.hit(
+            &creature,
+            &mut group,
+            &mut world,
+            hitter,
+            amount,
+            now,
+            hitter_place,
+            own_place,
+        );
+        let mut o = objects.borrow_mut();
+        if let Some(g) = key.and_then(|k| o.senses.groups.get_mut(&k)) {
+            g.memory = group;
+        }
+        o.senses.creatures.insert(id, senses);
+        raised.map_err(api)
+    }
+
+    /// Creature `id` dies (creature-hits.md 6.3): it leaves its group (CM
+    /// 2.2).
+    pub(crate) fn senses_die(&mut self, id: u16) -> Result<(), Error> {
+        let objects = self.game_objects()?;
+        objects.borrow_mut().senses.leave(id);
+        Ok(())
+    }
+
     /// Creature `id`'s senses as it comes online: its vision parameters
     /// read from its section (V 2.2, our placement as for the other keys
     /// of script API X), its memory's counts (CM 2.1), and, alive, its

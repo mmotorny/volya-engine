@@ -48,6 +48,7 @@ macro_rules! stalker_section {
 pub mod action_planner;
 pub mod character_talk_state;
 pub mod classes;
+pub mod creature_hits;
 pub mod data_streams;
 pub mod dialogs;
 pub mod dialogs_and_trade;
@@ -128,6 +129,9 @@ pub fn check() -> Result<(), String> {
         fail(e);
     }
     if let Err(e) = object_callbacks::check() {
+        fail(e);
+    }
+    if let Err(e) = creature_hits::check() {
         fail(e);
     }
     if let Err(e) = physics::check() {

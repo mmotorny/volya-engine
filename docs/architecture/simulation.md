@@ -59,6 +59,11 @@ The level (`volya-engine::level::LevelScreen`) owns what runs while a game is pl
 - It holds what a save writes: it fills the player's record's conditions, builds its items' records and writes the client-data condition blocks. Its items are not simulation objects: a save of the running game (`Simulation::save_running`, `LevelScreen::save`) first writes the character's state and the player's feet and camera angles into the player's record in place, then writes the items' records, with their client data, right after it.
 - Its supplies (custom data, PDA, character supplies, player-state.md 3.1) take the ids after the objects of the records before it and theirs (new-game-supplies.md 3.2); the bolt, which the player receives on coming online (player-state.md 3.2), takes the next id once every New Game record exists.
 
+## Hits and deaths of other creatures
+
+- A stalker's, monster's or trader's hit state (`volya-engine-core::creature_hits`, docs/behavior/creature-hits.md) is made as it spawns in the scripts and held by its scripts' game object (`GameObject::hits`), whose entity holds its health, killer and death times; the rules are core's, the objects' state is the script crate's (`game_object::creature_hits`).
+- Every hit on such a creature is a hit event handed to the level (`LevelScreen::send_creature_hit`: the scripts' `hit`, the bullets' hits), as are the die events the scripts' `kill` sends; the scripts' part of the level frame applies them in order (`creature_hits::creature_hits_frame`), and a death's server records go into the creature's simulation record (`LevelScreen::record_death`).
+
 ## Particles
 
 The library (`volya-engine-formats::particles`, docs/formats/particles-xr.md) and the simulation (`volya-engine-core::particles`: effect instances, actions, regions, groups and the level's placed effects, `PlacedEffects`; docs/behavior/particle-lifecycle.md, particle-motion-actions.md, particle-appearance-actions.md, particle-groups.md, level-placed-effects.md, particle-collision.md).

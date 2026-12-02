@@ -901,6 +901,21 @@ mod object_callbacks {
     }
 }
 
+/// creature-hits.md's checks over the engine objects (all of them run in
+/// [`selftest`] too, on every target).
+mod creature_hits {
+    use crate::selftest::creature_hits::SECTIONS;
+
+    #[test]
+    fn every_section() {
+        let failures: Vec<String> = SECTIONS
+            .iter()
+            .filter_map(|(what, f)| f().err().map(|e| format!("{what}: {e}")))
+            .collect();
+        assert!(failures.is_empty(), "{}", failures.join("\n"));
+    }
+}
+
 /// Script API Y's checks, one test per section of
 /// docs/behavior/script-api-physics-vehicles-helicopter-and-lamps.md (all
 /// of them run in [`selftest`] too, on every target).

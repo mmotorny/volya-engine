@@ -688,6 +688,13 @@ pub struct LevelScreen {
     /// The events on the level's objects for the scripts since the last
     /// [`LevelScreen::take_object_events`] (script API O 4), by receiver.
     object_events: Vec<(u16, ObjectEvent)>,
+    /// The hit events handed to creatures other than the player
+    /// (creature-hits.md 3), for the scripts' part of the frame
+    /// ([`crate::creature_hits::creature_hits_frame`]).
+    creature_hits: Vec<crate::core::creature_hits::HitEvent>,
+    /// The die events (creature-hits.md 6.1) the scripts' `kill` sent: the
+    /// creature and the killer id.
+    die_events: Vec<(u16, u16)>,
     /// The player's item ids at the last [`LevelScreen::take_object_events`];
     /// `None` before the first.
     script_items: Option<Vec<u16>>,
@@ -3553,6 +3560,8 @@ impl NewGameLoad {
             hit_sound_lists: self.hit_sound_lists,
             body_events: Vec::new(),
             object_events: Vec::new(),
+            creature_hits: Vec::new(),
+            die_events: Vec::new(),
             script_items: None,
             script_player: None,
             difficulty: None,
@@ -4772,11 +4781,26 @@ impl LevelScreen {
                 armour_piercing: hit.armour_piercing,
             });
         }
-        // TODO(#1848): the hit event (`env` 2) arriving at another creature
-        // is handed to its hit handling (creature-hits.md 3), with the
-        // position in the hit bone's frame (5.2) and the aimed flag
-        // (bullet-flight.md 6). TODO(#990): a hit's impulse on a physics
-        // shell (PH-9).
+        // The hit event (`env` 2) arriving at another creature is handed to
+        // its hit handling (creature-hits.md 3) with the aimed flag
+        // (bullet-flight.md 6). TODO(#1852): the position in the hit bone's
+        // frame (5.2), which only the physics takes. TODO(#990): a hit's
+        // impulse on a physics shell (PH-9).
+        else if let Ok(kind) = HitType::new(u32::from(hit.hit_type)) {
+            self.send_creature_hit(crate::core::creature_hits::HitEvent {
+                target: hit.target,
+                hitter: hit.hitter,
+                weapon: hit.weapon,
+                kind,
+                power: hit.power,
+                bone: Some(hit.bone),
+                direction: hit.direction,
+                position: hit.point,
+                impulse: hit.impulse,
+                armour_piercing: hit.armour_piercing,
+                aimed: hit.aimed,
+            });
+        }
     }
 
     /// The impact particle effects (bullet-impacts.md 4.6, 4.7): those
@@ -5173,6 +5197,46 @@ impl LevelScreen {
     /// The simulation, shared with the scripts' `alife()` (script API K).
     pub fn shared_simulation(&self) -> &SharedSimulation {
         &self.simulation
+    }
+
+    /// The hit event `hit` handed to a creature other than the player
+    /// (`env` 2; creature-hits.md 3), applied in the scripts' part of the
+    /// frame.
+    pub fn send_creature_hit(&mut self, hit: crate::core::creature_hits::HitEvent) {
+        self.creature_hits.push(hit);
+    }
+
+    /// The hit events handed to creatures since the last call, in order.
+    pub fn take_creature_hits(&mut self) -> Vec<crate::core::creature_hits::HitEvent> {
+        std::mem::take(&mut self.creature_hits)
+    }
+
+    /// Creature `id`'s die event with killer id `killer` (creature-hits.md
+    /// 6.1), applied in the scripts' part of the frame.
+    pub fn send_die_event(&mut self, id: u16, killer: u16) {
+        self.die_events.push((id, killer));
+    }
+
+    /// The die events since the last call, in order.
+    pub fn take_die_events(&mut self) -> Vec<(u16, u16)> {
+        std::mem::take(&mut self.die_events)
+    }
+
+    /// The server's records of creature `id`'s death by killer id `killer`
+    /// (creature-hits.md 6.2, 6.6): its Creature block's killer id, its
+    /// death time the game time now and its health −1. TODO(#1850): a
+    /// stalker's release by its smart terrain (believed CH-28).
+    pub fn record_death(&mut self, id: u16, killer: u16) {
+        let now = self.clock().time();
+        let mut shared = self.simulation.borrow_mut();
+        let creature = (shared.simulation.as_mut())
+            .and_then(|s| s.object_mut(id))
+            .and_then(|o| o.record.object.creature_mut());
+        if let Some(c) = creature {
+            c.killer_id = killer;
+            c.death_time = now;
+            c.health = -1.0;
+        }
     }
 
     /// Releases online object `id` from the simulation, as the destroy
@@ -8218,6 +8282,8 @@ impl LevelScreen {
             hit_sound_lists: [0; TYPE_COUNT],
             body_events: Vec::new(),
             object_events: Vec::new(),
+            creature_hits: Vec::new(),
+            die_events: Vec::new(),
             script_items: None,
             script_player: None,
             difficulty: None,
