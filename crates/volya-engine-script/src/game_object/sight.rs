@@ -123,10 +123,6 @@ impl DangerObject {
     }
 }
 
-/// A `cef_storage`'s part: the store of evaluation functions (12).
-#[derive(Clone, Debug, Default, PartialEq)]
-pub struct EvaluationFunctions;
-
 fn handle_value(part: Option<EnginePart>) -> Value {
     part.map_or(Value::Nil, Value::Object)
 }
@@ -571,19 +567,12 @@ fn danger_class() -> EngineClass {
         .fold(class, |class, (name, value)| class.constant(name, value))
 }
 
-/// `cef_storage` (12): its 8 forms of `evaluate` (TODO(#1135)).
-fn cef_storage_class() -> EngineClass {
-    EngineClass::new("cef_storage").method("evaluate", |_: &mut EvaluationFunctions, _| {
-        Err("cef_storage:evaluate: not available yet (TODO(#1135))".into())
-    })
-}
-
 /// The classes of 6.3, 7.1, 8.2 and 12.
-pub(super) fn classes(_: &Context) -> Vec<EngineClass> {
+pub(super) fn classes(ctx: &Context) -> Vec<EngineClass> {
     let mut classes = vec![sight_params_class()];
     classes.extend(memory_classes());
     classes.push(danger_class());
-    classes.push(cef_storage_class());
+    classes.push(super::evaluation_functions::cef_storage_class(ctx));
     classes
 }
 

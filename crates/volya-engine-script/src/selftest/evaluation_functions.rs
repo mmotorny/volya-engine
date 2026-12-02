@@ -1,0 +1,234 @@
+// SPDX-FileCopyrightText: 2026 Maksym Motorny
+// SPDX-License-Identifier: BSD-3-Clause
+
+//! `cef_storage:evaluate` (script API X 12) over the evaluation functions
+//! (docs/behavior/evaluation-functions.md) on every target: the store of
+//! `ef_storage()` with 24 synthetic files, the online forms over a stalker,
+//! a rifle and a dog of our own, the simulation forms over monsters of our
+//! own.
+
+use std::cell::RefCell;
+use std::rc::Rc;
+
+use volya_engine_core::config::PathAliases;
+use volya_engine_core::console::{Console, ConsoleFiles};
+use volya_engine_core::evaluation_functions::FILES;
+use volya_engine_formats::evaluation_function::EvaluationFunctionFile;
+use volya_engine_formats::ltx;
+use volya_engine_formats::model::transform;
+
+use super::ensure;
+use super::files::{FSGAME, Tree};
+use super::game_object::data;
+use super::services::run;
+use crate::files::FileSystem;
+use crate::game_object::{GameObjects, ObjectClass};
+use crate::loader::{Prefix, Scripts};
+use crate::services::EngineServices;
+use crate::{ErrorKind, Value};
+
+/// The alias of the files (gog-install-additions.md 2).
+pub(super) const GAME_AI: &[u8] = b"$game_ai$ = true | false| $game_data$ | ai\\\r\n";
+
+/// The aliases of the test's `fsgame.ltx`, with [`GAME_AI`].
+pub(super) fn aliases() -> Result<PathAliases, String> {
+    PathAliases::parse(&[FSGAME, GAME_AI].concat(), "").map_err(|e| e.to_string())
+}
+
+/// The 24 files (6), in the tree: `WeaponEffectiveness` of its inputs
+/// (24, 43 with 12 classes, 0 with 3) whose value at index *k* is *k*;
+/// every other of one input, function 27 with 2 classes, both values its
+/// own number.
+pub(super) fn files() -> Vec<(String, Vec<u8>)> {
+    (FILES.iter().enumerate())
+        .map(|(k, name)| {
+            let own = 61 + k as u32;
+            let file = if k == 0 {
+                let values = (0..432).map(|i| i as f32).collect();
+                let inputs = [(12, 24), (12, 43), (3, 0)];
+                EvaluationFunctionFile::of_one_pattern(&inputs, own, (1.0, 100.0), values)
+            } else {
+                let values = vec![own as f32; 2];
+                EvaluationFunctionFile::of_one_pattern(&[(2, 27)], own, (0.0, 100.0), values)
+            };
+            let path = format!("gamedata/ai/{}", name.replace('\\', "/")).to_ascii_lowercase();
+            (path, file.to_bytes())
+        })
+        .collect()
+}
+
+const SYSTEM: &str = concat!(
+    "[stalker]\r\nef_creature_type = 17\r\nmovement_speeds = stalker_movement_speeds\r\n",
+    movement_speeds!(),
+    "[wpn_ak74]\r\nef_main_weapon_type = 2\r\nef_weapon_type = 6\r\n\
+    [dog]\r\nclass = AI_DOG_R\r\npanic_threshold = 0.1\r\nef_creature_type = 6\r\nef_weapon_type = 2\r\n\
+    ef_detector_type = 1\r\nMaxHealthValue = 40\r\neye_range = 30\r\n\
+    [medkit]\r\nclass = II_MEDKI\r\n"
+);
+
+const STALKER: u16 = 1;
+const RIFLE: u16 = 2;
+const DOG: u16 = 3;
+
+struct State {
+    s: Scripts,
+    services: Rc<RefCell<EngineServices>>,
+}
+
+/// A state with the action planner (`ef_storage()`) and the simulation
+/// objects registered over `tree`: a stalker with a rifle at the origin
+/// and a dog 10 m away, online, with health 1 of 1 and 0.5.
+fn state_over(tree: Tree) -> Result<State, String> {
+    let tree = Rc::new(tree);
+    let aliases = aliases()?;
+    let mut s = Scripts::new(tree.clone(), &aliases, Prefix::Default).map_err(|e| e.message)?;
+    let console = Console::new(ConsoleFiles {
+        default_controls: Vec::new(),
+        presets: Default::default(),
+    });
+    let system = ltx::parse(SYSTEM.as_bytes()).map_err(|e| e.to_string())?;
+    let services = Rc::new(RefCell::new(EngineServices::new(console, system.clone())));
+    s.register_engine_services(Rc::clone(&services))
+        .map_err(|e| e.message)?;
+    let files = Rc::new(RefCell::new(FileSystem::new(
+        tree,
+        aliases,
+        Rc::new(system.clone()),
+        Rc::new(system),
+    )));
+    s.register_configuration_and_files(Rc::clone(&files), Rc::clone(&services))
+        .map_err(|e| e.message)?;
+    let objects = Rc::new(RefCell::new(GameObjects::new()));
+    s.register_game_object_basics(Rc::clone(&objects), Rc::clone(&services), files)
+        .map_err(|e| e.message)?;
+    s.register_data_streams(Rc::clone(&services))
+        .map_err(|e| e.message)?;
+    s.register_simulation_objects().map_err(|e| e.message)?;
+    s.register_action_planner().map_err(|e| e.message)?;
+    let shared = Rc::clone(&objects);
+    s.lua_mut()
+        .register_object_function("obj", move |args| {
+            let Some(Value::Number(id)) = args.first() else {
+                return Ok(None);
+            };
+            Ok(shared.borrow().get(*id as u16).and_then(|o| o.handle()))
+        })
+        .map_err(|e| e.message)?;
+    s.load_globals().map_err(|e| e.message)?;
+    let mut dog = data(DOG, "dog", "dog", "AI_DOG_R");
+    dog.placement = transform([6.0, 0.0, 8.0], [0.0; 3]);
+    dog.health = Some(0.5);
+    let mut stalker = data(STALKER, "wolf", "stalker", "AI_STL_S");
+    stalker.health = Some(1.0);
+    let spawned = [
+        (ObjectClass::Named("CAI_Stalker"), stalker),
+        (
+            ObjectClass::Named("CWeaponAK74"),
+            data(RIFLE, "", "wpn_ak74", "WP_AK74"),
+        ),
+        (ObjectClass::Named("CAI_Dog"), dog),
+    ];
+    for (class, data) in spawned {
+        s.spawn_engine_object(class, data)
+            .map_err(|e| e.to_string())?;
+    }
+    Ok(State { s, services })
+}
+
+fn tree(files: Vec<(String, Vec<u8>)>) -> Tree {
+    let mut tree = Tree(Default::default());
+    tree.0
+        .insert("gamedata/scripts/_g.script".into(), Vec::new());
+    tree.0.extend(files);
+    tree
+}
+
+fn state() -> Result<State, String> {
+    state_over(tree(files()))
+}
+
+/// The online forms (8.7).
+pub(super) fn online() -> Result<(), String> {
+    let mut t = state()?;
+    run(
+        &mut t.s,
+        "8.7 online",
+        r#"
+local ef = ef_storage()
+local wolf, rifle, dog = obj(1), obj(2), obj(3)
+-- 24: the rifle's 6 → 5; 43: the dog's own 2 → 1; 10 m → 1.
+eq(ef:evaluate("WeaponEffectiveness", wolf, dog, rifle), (5 * 12 + 1) * 3 + 1, "61")
+eq(ef:evaluate("Distance", wolf, dog), 10, "0")
+eq(ef:evaluate("PersonalCreatureType", wolf), 17, "23")
+eq(ef:evaluate("PersonalWeaponType", wolf, dog, rifle), 6, "24 of the item")
+eq(ef:evaluate("PersonalHealth", dog), 0.5, "21")
+eq(ef:evaluate("PersonalRelation", wolf, dog), 0, "27")
+eq(ef:evaluate("CreatureEffectiveness", wolf), 62, "62")
+eq(ef:evaluate("BirthSpeed", wolf), 84, "84")
+eq(ef:evaluate("weaponeffectiveness", wolf, dog, rifle), 0, "letter case matters")
+eq(ef:evaluate("NoSuchFunction", wolf), 0, "an unknown name")
+eq(ef:evaluate("PersonalCreatureType", rifle), 0, "a member that is not living")
+eq(ef:evaluate("Distance", wolf, rifle), 0, "an enemy that is not living")
+eq(pcall(ef.evaluate, ef, "Distance"), false, "no member: no form")
+"#,
+    )?;
+    // Function 0 with no enemy reads through none: fatal.
+    let result =
+        t.s.exec("=fatal", b"ef_storage():evaluate(\"Distance\", obj(1))");
+    ensure(
+        matches!(&result, Err(e) if e.kind == ErrorKind::Fatal),
+        || format!("no enemy: {result:?}"),
+    )
+}
+
+/// The simulation forms (8.7) over monsters of our own.
+pub(super) fn simulation() -> Result<(), String> {
+    let mut t = state()?;
+    let made =
+        t.s.exec(
+            "=make",
+            b"dog = cse_alife_monster_base(\"dog\") medkit = cse_alife_item(\"medkit\") \
+              return dog",
+        )
+        .map_err(|e| e.message)?;
+    let Some(Value::Object(dog)) = made.first() else {
+        return Err(format!("made {made:?}"));
+    };
+    let record = super::simulation_objects::flesh_record(7, 0.25)?;
+    t.s.set_simulation_state(*dog, record)
+        .map_err(|e| e.message)?;
+    run(
+        &mut t.s,
+        "8.7 simulation",
+        r#"
+local ef = ef_storage()
+eq(ef:evaluate("PersonalCreatureType", dog), 6, "23")
+eq(ef:evaluate("PersonalHealth", dog), 0.25, "21: the creature's health")
+eq(ef:evaluate("PersonalMorale", dog), 100, "22")
+eq(ef:evaluate("PersonalAccuracy", dog), 25, "25")
+eq(ef:evaluate("PersonalEyeRange", dog), 30, "30")
+eq(ef:evaluate("PersonalMaxHealth", dog), 40, "31")
+eq(ef:evaluate("PersonalCreatureType", medkit), 0, "not scheduled")
+eq(pcall(ef.evaluate, ef, "Distance", dog, obj(3)), false, "mixed forms")
+"#,
+    )
+}
+
+/// A missing file writes its log line and is fatal at the first
+/// `ef_storage()` (3.1).
+pub(super) fn missing_file() -> Result<(), String> {
+    let mut files = files();
+    files.remove(5);
+    let mut t = state_over(tree(files))?;
+    let result = t.s.exec("=missing", b"ef_storage()");
+    ensure(
+        matches!(&result, Err(e) if e.kind == ErrorKind::Fatal),
+        || format!("missing file: {result:?}"),
+    )?;
+    let log = t.services.borrow().console.log().join("\n");
+    let line =
+        "! Evaluation function : File not found \"gamedata\\ai\\common\\victoryprobability.efd\"";
+    ensure(log.contains(line), || {
+        format!("no {line:?} in the log:\n{log}")
+    })
+}

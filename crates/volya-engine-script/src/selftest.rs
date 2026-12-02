@@ -53,6 +53,7 @@ pub mod dialogs;
 pub mod dialogs_and_trade;
 pub mod effects_and_weather;
 pub mod entry_points;
+pub mod evaluation_functions;
 pub mod files;
 pub mod game_object;
 pub mod hud;

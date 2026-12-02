@@ -24,6 +24,7 @@ pub mod detector;
 pub mod diagnostics;
 pub mod dialogs;
 pub mod display;
+pub mod evaluation_functions;
 pub mod file_cache;
 pub mod footsteps;
 pub mod glows;

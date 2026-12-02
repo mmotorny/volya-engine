@@ -1021,14 +1021,18 @@ obj({BLOODSUCKER}):set_alien_control(true)
     }
 }
 
-/// Section 12: `cef_storage`'s `evaluate`.
+/// Section 12: `cef_storage`'s `evaluate`, over the evaluation functions
+/// (evaluation-functions.md 3, 8.7).
 pub fn cef_storage() -> Result<(), String> {
     let mut t = state()?;
     run(
         &mut t.s,
         "12",
         r#"eq(type(cef_storage.evaluate), "function", "evaluate")"#,
-    )
+    )?;
+    super::evaluation_functions::online()?;
+    super::evaluation_functions::simulation()?;
+    super::evaluation_functions::missing_file()
 }
 
 /// Section 13: the absent names are no members.

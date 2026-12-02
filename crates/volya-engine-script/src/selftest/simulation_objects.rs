@@ -245,7 +245,7 @@ fn visual() -> Visual {
     }
 }
 
-fn flesh_record(id: u16, health: f32) -> Result<ObjectRecord, String> {
+pub(super) fn flesh_record(id: u16, health: f32) -> Result<ObjectRecord, String> {
     let creature = Creature {
         object: object_block(0x3E),
         visual: visual(),

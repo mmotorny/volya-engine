@@ -36,8 +36,9 @@ use std::rc::Rc;
 pub use world::{Beyond, PastEnd, PropertyStorage, WorldProperty, WorldState};
 
 use crate::classes::{EngineClass, EnginePart, NOT_LOGGED, ObjectMaker, Objects, Operand};
+use crate::files::FileSystem;
+use crate::game_object::evaluation_functions::{EvaluationFunctions, make_store};
 use crate::game_object::members::Handle;
-use crate::game_object::sight::EvaluationFunctions;
 use crate::game_object::{GameObjects, Kinds};
 use crate::loader::Scripts;
 use crate::services::{EngineServices, Fatal, report_fatal};
@@ -1554,8 +1555,13 @@ impl search::Planning for Planning<'_, '_> {
 }
 
 /// Registers this spec's classes and functions (1.2): after the game
-/// object basics (`game_object`, `cef_storage`).
-fn register(scripts: &mut Scripts, ctx: &Context) -> Result<(), Error> {
+/// object basics (`game_object`, `cef_storage`); `files` holds the
+/// evaluation functions' files.
+fn register(
+    scripts: &mut Scripts,
+    ctx: &Context,
+    files: Rc<RefCell<FileSystem>>,
+) -> Result<(), Error> {
     scripts.register_class(world_property_class())?;
     scripts.register_class(world_state_class(ctx))?;
     scripts.register_class(property_storage_class(ctx))?;
@@ -1569,10 +1575,15 @@ fn register(scripts: &mut Scripts, ctx: &Context) -> Result<(), Error> {
     scripts.register_class(stalker_ids_class())?;
     let lua = scripts.lua_mut();
     // 10: the store of evaluation functions, spec X 12's.
-    let storage = lua.new_engine_object("cef_storage", |_| EvaluationFunctions)?;
+    // The store is made with the AI services at the first call
+    // (evaluation-functions.md 3.2).
+    let part = EvaluationFunctions::default();
+    let store = Rc::clone(&part.store);
+    let storage = lua.new_engine_object("cef_storage", |_| part)?;
     let c = ctx.clone();
     lua.register_object_function("ef_storage", move |_| {
         c.stopped()?;
+        make_store(&store, &files, &c.services, &c.fatal)?;
         Ok(Some(storage))
     })?;
     let c = ctx.clone();
@@ -1604,7 +1615,8 @@ impl Scripts {
             fatal: self.fatal_flag(),
             roots: Rc::default(),
         };
-        register(self, &ctx)?;
+        let files = Rc::clone(&basics.files);
+        register(self, &ctx, files)?;
         self.action_planner_state = Some(Registered { ctx });
         Ok(())
     }

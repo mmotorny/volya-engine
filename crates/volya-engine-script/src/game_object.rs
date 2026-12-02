@@ -23,6 +23,7 @@
 
 pub mod callbacks;
 mod engine_classes;
+pub mod evaluation_functions;
 pub mod members;
 pub mod monsters;
 pub mod movement;

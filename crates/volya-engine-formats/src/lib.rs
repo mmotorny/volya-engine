@@ -16,6 +16,7 @@ pub mod dds;
 pub mod dialog_files;
 pub mod env_mod;
 pub mod etc2;
+pub mod evaluation_function;
 pub mod failed_check;
 pub mod game_graph;
 pub mod gamemtl;

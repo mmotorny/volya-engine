@@ -8,12 +8,11 @@
 use std::cell::RefCell;
 use std::rc::Rc;
 
-use volya_engine_core::config::PathAliases;
 use volya_engine_core::console::{Console, ConsoleFiles};
 use volya_engine_formats::ltx;
 
 use super::ensure;
-use super::files::{FSGAME, Tree};
+use super::files::Tree;
 use super::game_object::data;
 use super::services::run;
 use crate::action_planner::search::{self, Planning, Step};
@@ -70,13 +69,16 @@ pub(super) struct State {
 /// registered, `_G` loaded, a global `obj(id)` giving handles, a stalker
 /// and a rifle online, and the test classes of [`CLASSES`].
 pub(super) fn state() -> Result<State, String> {
-    let tree = Rc::new(Tree(
+    // With the evaluation functions' files for `ef_storage()` (10).
+    let mut tree = Tree(
         [("gamedata/scripts/_g.script", "")]
             .iter()
             .map(|(p, t)| ((*p).to_owned(), t.as_bytes().to_vec()))
             .collect(),
-    ));
-    let aliases = PathAliases::parse(FSGAME, "").map_err(|e| e.to_string())?;
+    );
+    tree.0.extend(super::evaluation_functions::files());
+    let tree = Rc::new(tree);
+    let aliases = super::evaluation_functions::aliases()?;
     let mut s = Scripts::new(tree.clone(), &aliases, Prefix::Default).map_err(|e| e.message)?;
     let console = Console::new(ConsoleFiles {
         default_controls: Vec::new(),
