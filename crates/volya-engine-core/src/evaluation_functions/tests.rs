@@ -133,37 +133,142 @@ fn a_file_takes_the_slot_of_its_own_number_and_its_name() {
 #[test]
 fn a_missing_file_and_another_version_log_a_line() {
     let mut store = Store::new();
-    let e = store
-        .load(FILES[0], "<game folder>\\ai\\common\\a.efd", None)
-        .unwrap_err();
+    let path = "<game folder>\\ai\\common\\a.efd";
+    let e = store.load(FILES[0], path, None).unwrap_err();
     assert_eq!(
-        e.log,
-        "! Evaluation function : File not found \"<game folder>\\ai\\common\\a.efd\""
+        e,
+        LoadError::Failed(LoadFailure {
+            log: "! Evaluation function : File not found \"<game folder>\\ai\\common\\a.efd\""
+                .into()
+        })
     );
     let mut bytes = file(&[(3, 0)], 61, (0.0, 10.0), &[]);
     bytes[0] = 2;
-    let e = store.load(FILES[0], "p", Some(&bytes)).unwrap_err();
-    assert!(
-        e.log
-            .ends_with(": Not supported version of the Evaluation Function Contructor")
+    let e = store.load(FILES[0], path, Some(&bytes)).unwrap_err();
+    assert_eq!(
+        e,
+        LoadError::Failed(LoadFailure {
+            log: "! Evaluation function (<game folder>\\ai\\common\\a.efd) : Not supported \
+                  version of the Evaluation Function Contructor"
+                .into()
+        })
     );
     assert!(!store.filled(61));
+}
+
+/// A store with file `k` of [`FILES`] of own number `own`, one input
+/// (function 27, 2 classes) and both values `value`.
+fn load_constant(store: &mut Store, k: usize, own: u32, value: f32) -> Result<(), LoadError> {
+    let bytes = file(&[(2, 27)], own, (0.0, 100.0), &[(0, value), (1, value)]);
+    store.load(FILES[k], "p", Some(&bytes))
+}
+
+#[test]
+fn own_numbers_wrap_at_2_to_the_30() {
+    let mut store = Store::new();
+    load_constant(&mut store, 0, (1 << 30) + 61, 7.0).unwrap();
+    assert_eq!(store.lookup(b"WeaponEffectiveness"), Some(61));
+    assert_eq!(store.value(61, &mut Fake::default()), Ok(7.0));
+}
+
+#[test]
+fn a_large_own_number_replaces_a_second_reference() {
+    let mut f = Fake::default();
+    let mut store = Store::new();
+    // 128 + 2: the second reference of primary function 2 (position 2),
+    // set before any file: it stays replaced.
+    load_constant(&mut store, 0, 130, 5.0).unwrap();
+    // The file takes no slot; its own second reference is set.
+    assert_eq!(store.lookup(b"WeaponEffectiveness"), None);
+    assert!(!store.filled(61));
+    assert_eq!(store.user_value(2, &mut f), Ok(5.0));
+    assert_eq!(store.user_value(61, &mut f), Ok(5.0));
+    store.parameters.simulation.member_item = Some(9);
+    f.answers
+        .insert((Set::Simulation, 9, TypeKind::Equipment), 3);
+    assert_eq!(store.value(2, &mut f), Ok(3.0));
+    // 159 + 1: file 62's reference, whose file loads later and sets it
+    // again.
+    load_constant(&mut store, 2, 160, 6.0).unwrap();
+    load_constant(&mut store, 1, 62, 8.0).unwrap();
+    assert_eq!(store.user_value(62, &mut f), Ok(8.0));
+    assert_eq!(store.user_value(63, &mut f), Ok(6.0));
+    // 159 + 1 again from a later file: 62's reference stays replaced.
+    load_constant(&mut store, 3, 160, 9.0).unwrap();
+    assert_eq!(store.user_value(62, &mut f), Ok(9.0));
+    assert_eq!(store.value(62, &mut f), Ok(8.0));
+    assert_eq!(
+        store.user_class_index(62, 10, &mut f),
+        Ok(1),
+        "9 of 0 … 100 with 10 classes: 9 · 0.09 + 0.5"
+    );
+    // A file not loaded has no reference.
+    assert_eq!(store.user_value(84, &mut f), Err(Error::EmptySlot(84)));
+}
+
+#[test]
+fn own_numbers_outside_the_known_words_are_unestablished() {
+    let mut store = Store::new();
+    for own in [183, (1 << 30) - 10, (1 << 30) - 1, (1 << 30) - 9] {
+        let e = load_constant(&mut store, 0, own, 1.0).unwrap_err();
+        assert!(
+            matches!(&e, LoadError::Other(t) if t.contains("#1824")),
+            "{own}: {e:?}"
+        );
+    }
+    assert!(!store.filled(61));
+    assert_eq!(
+        store.user_value(61, &mut Fake::default()),
+        Err(Error::EmptySlot(61))
+    );
+}
+
+#[test]
+fn class_indices_round_each_step_to_single_precision() {
+    // 1/3 one unit below: 3 · (v / 2) is 0.49999999 in double precision,
+    // 0.5 in single, so the class is 1, not 0.
+    let v = f64::from(f32::from_bits(0x3EAA_AAAA));
+    assert_eq!(range_class(v, 0.0, 2.0, 4), Ok(1));
+    // v − lo just below the midpoint 2²⁵ + 6 of two single-precision
+    // values rounds down to 2²⁵ + 4 (rounded through double precision it
+    // would tie to 2²⁵ + 8, giving 2²¹ + 1):
+    // 2²² · (2²⁵ + 4) / 2²⁶ + 0.5 = 2²¹ + 0.75.
+    let tiny = f32::from_bits(27 << 23);
+    let v = f64::from((1u32 << 25) + 6);
+    assert_eq!(
+        range_class(v, tiny, 67_108_864.0, (1 << 22) + 1),
+        Ok(1 << 21)
+    );
+}
+
+#[test]
+fn class_indices_of_wide_factors_are_unestablished() {
+    for classes in [0, (1 << 31) + 1, u32::MAX] {
+        assert!(matches!(
+            range_class(1.0, 0.0, 2.0, classes),
+            Err(Error::Unestablished(t)) if t.contains("#1824")
+        ));
+    }
+    // At either end the factor is not used.
+    assert_eq!(range_class(2.0, 0.0, 2.0, 0), Ok(u32::MAX));
+    assert_eq!(range_class(0.0, 0.0, 2.0, 0), Ok(0));
+    assert_eq!(range_class(1.0, 0.0, 2.0, 1 << 31), Ok(1 << 30));
 }
 
 #[test]
 fn class_indices_follow_the_range() {
     // Section 9's steps.
-    assert_eq!(range_class(17.0, 1.0, 21.0, 21), 16);
-    assert_eq!(range_class(6.0, 1.0, 21.0, 21), 5);
-    assert_eq!(range_class(f64::from(69.9715f32), 1.0, 100.0, 20), 13);
-    assert_eq!(range_class(25.0, 0.0, 100.0, 5), 1);
-    assert_eq!(range_class(6.0, 1.0, 12.0, 12), 5);
-    assert_eq!(range_class(2.0, 1.0, 12.0, 12), 1);
+    assert_eq!(range_class(17.0, 1.0, 21.0, 21), Ok(16));
+    assert_eq!(range_class(6.0, 1.0, 21.0, 21), Ok(5));
+    assert_eq!(range_class(f64::from(69.9715f32), 1.0, 100.0, 20), Ok(13));
+    assert_eq!(range_class(25.0, 0.0, 100.0, 5), Ok(1));
+    assert_eq!(range_class(6.0, 1.0, 12.0, 12), Ok(5));
+    assert_eq!(range_class(2.0, 1.0, 12.0, 12), Ok(1));
     // At or below the minimum, at or above the maximum.
-    assert_eq!(range_class(1.0, 1.0, 12.0, 12), 0);
-    assert_eq!(range_class(-5.0, 1.0, 12.0, 12), 0);
-    assert_eq!(range_class(12.0, 1.0, 12.0, 12), 11);
-    assert_eq!(range_class(f64::from(u32::MAX), 1.0, 12.0, 12), 11);
+    assert_eq!(range_class(1.0, 1.0, 12.0, 12), Ok(0));
+    assert_eq!(range_class(-5.0, 1.0, 12.0, 12), Ok(0));
+    assert_eq!(range_class(12.0, 1.0, 12.0, 12), Ok(11));
+    assert_eq!(range_class(f64::from(u32::MAX), 1.0, 12.0, 12), Ok(11));
 }
 
 #[test]

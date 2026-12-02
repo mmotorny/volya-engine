@@ -157,28 +157,69 @@ pub(super) fn online() -> Result<(), String> {
 local ef = ef_storage()
 local wolf, rifle, dog = obj(1), obj(2), obj(3)
 -- 24: the rifle's 6 → 5; 43: the dog's own 2 → 1; 10 m → 1.
-eq(ef:evaluate("WeaponEffectiveness", wolf, dog, rifle), (5 * 12 + 1) * 3 + 1, "61")
-eq(ef:evaluate("Distance", wolf, dog), 10, "0")
-eq(ef:evaluate("PersonalCreatureType", wolf), 17, "23")
-eq(ef:evaluate("PersonalWeaponType", wolf, dog, rifle), 6, "24 of the item")
-eq(ef:evaluate("PersonalHealth", dog), 0.5, "21")
-eq(ef:evaluate("PersonalRelation", wolf, dog), 0, "27")
-eq(ef:evaluate("CreatureEffectiveness", wolf), 62, "62")
-eq(ef:evaluate("BirthSpeed", wolf), 84, "84")
-eq(ef:evaluate("weaponeffectiveness", wolf, dog, rifle), 0, "letter case matters")
+eq(ef:evaluate("WeaponEffectiveness", wolf, dog, rifle, dog), (5 * 12 + 1) * 3 + 1, "61")
+eq(ef:evaluate("Distance", wolf, dog, rifle, rifle), 10, "0")
+eq(ef:evaluate("PersonalCreatureType", wolf, dog, rifle, rifle), 17, "23")
+eq(ef:evaluate("PersonalWeaponType", wolf, dog, rifle, rifle), 6, "24 of the item")
+eq(ef:evaluate("PersonalHealth", dog, wolf, rifle, rifle), 0.5, "21")
+eq(ef:evaluate("PersonalMorale", wolf, dog, rifle, rifle), 66, "22")
+local accuracy, e = pcall(ef.evaluate, ef, "PersonalAccuracy", wolf, dog, rifle, rifle)
+eq(accuracy, false, "25 online")
+eq(string.find(e, "(#1824)", 1, true) ~= nil, true, "25 online: " .. e)
+eq(ef:evaluate("PersonalRelation", wolf, dog, rifle, rifle), 0, "27")
+eq(ef:evaluate("CreatureEffectiveness", wolf, dog, rifle, rifle), 62, "62")
+eq(ef:evaluate("BirthSpeed", wolf, dog, rifle, rifle), 84, "84")
+eq(ef:evaluate("weaponeffectiveness", wolf, dog, rifle, rifle), 0, "letter case matters")
 eq(ef:evaluate("NoSuchFunction", wolf), 0, "an unknown name")
 eq(ef:evaluate("PersonalCreatureType", rifle), 0, "a member that is not living")
 eq(ef:evaluate("Distance", wolf, rifle), 0, "an enemy that is not living")
 eq(pcall(ef.evaluate, ef, "Distance"), false, "no member: no form")
 "#,
     )?;
-    // Function 0 with no enemy reads through none: fatal.
-    let result =
-        t.s.exec("=fatal", b"ef_storage():evaluate(\"Distance\", obj(1))");
+    // An online form with fewer than four objects reads through none
+    // (8.7): fatal.
+    let result = t.s.exec(
+        "=fatal",
+        b"ef_storage():evaluate(\"Distance\", obj(1), obj(3), obj(2))",
+    );
     ensure(
         matches!(&result, Err(e) if e.kind == ErrorKind::Fatal),
-        || format!("no enemy: {result:?}"),
+        || format!("no enemy's item: {result:?}"),
     )
+}
+
+/// An online object asked a kind it has no answer for fails a check with
+/// the kind's text and its class id (5.3).
+pub(super) fn online_no_answer() -> Result<(), String> {
+    let mut t = state()?;
+    let result = t.s.exec(
+        "=anomaly",
+        b"ef_storage():evaluate(\"EnemyAnomalyType\", obj(1), obj(3), obj(2), obj(2))",
+    );
+    ensure(
+        matches!(&result, Err(e) if e.kind == ErrorKind::Fatal),
+        || format!("no anomaly type: {result:?}"),
+    )?;
+    log_has(
+        &t,
+        &[
+            "[error]Expression    : false",
+            "[error]Description   : Invalid anomaly type request, virtual function is not \
+             properly overridden!",
+            "[error]Arguments     : AI_DOG_R",
+        ],
+    )
+}
+
+/// Each of `lines` is in the log.
+fn log_has(t: &State, lines: &[&str]) -> Result<(), String> {
+    let log = t.services.borrow().console.log().join("\n");
+    for line in lines {
+        ensure(log.contains(line), || {
+            format!("no {line:?} in the log:\n{log}")
+        })?;
+    }
+    Ok(())
 }
 
 /// The simulation forms (8.7) over monsters of our own.
@@ -206,11 +247,30 @@ eq(ef:evaluate("PersonalCreatureType", dog), 6, "23")
 eq(ef:evaluate("PersonalHealth", dog), 0.25, "21: the creature's health")
 eq(ef:evaluate("PersonalMorale", dog), 100, "22")
 eq(ef:evaluate("PersonalAccuracy", dog), 25, "25")
+eq(ef:evaluate("ItemDeterioration", dog, dog, medkit), 0, "3: the item's value 0")
 eq(ef:evaluate("PersonalEyeRange", dog), 30, "30")
 eq(ef:evaluate("PersonalMaxHealth", dog), 40, "31")
 eq(ef:evaluate("PersonalCreatureType", medkit), 0, "not scheduled")
 eq(pcall(ef.evaluate, ef, "Distance", dog, obj(3)), false, "mixed forms")
 "#,
+    )?;
+    // A creature asked its anomaly type (5.3).
+    let result = t.s.exec(
+        "=anomaly",
+        b"ef_storage():evaluate(\"EnemyAnomalyType\", dog, dog)",
+    );
+    ensure(
+        matches!(&result, Err(e) if e.kind == ErrorKind::Fatal),
+        || format!("no anomaly type: {result:?}"),
+    )?;
+    log_has(
+        &t,
+        &[
+            "[error]Expression    : false",
+            "[error]Description   : Invalid alife anomaly type request, virtual function is \
+             not properly overloaded!",
+            "[error]Arguments     : AI_DOG_R",
+        ],
     )
 }
 
@@ -225,10 +285,12 @@ pub(super) fn missing_file() -> Result<(), String> {
         matches!(&result, Err(e) if e.kind == ErrorKind::Fatal),
         || format!("missing file: {result:?}"),
     )?;
-    let log = t.services.borrow().console.log().join("\n");
-    let line =
-        "! Evaluation function : File not found \"gamedata\\ai\\common\\victoryprobability.efd\"";
-    ensure(log.contains(line), || {
-        format!("no {line:?} in the log:\n{log}")
-    })
+    log_has(
+        &t,
+        &[
+            "! Evaluation function : File not found \"gamedata\\ai\\common\\victoryprobability.efd\"",
+            "[error]Expression    : assertion failed",
+            "[error]Description   : false\n",
+        ],
+    )
 }

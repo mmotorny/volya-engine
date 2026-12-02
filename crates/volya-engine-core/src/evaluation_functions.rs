@@ -9,13 +9,14 @@
 //! functions' values (5.2) and the enemy functions (5.4).
 //!
 //! What the primary functions read from the objects is asked of
-//! [`Objects`], which the game's objects answer.
+//! [`Objects`], which the game's objects answer. The users of section 8
+//! reach their functions through the second references
+//! ([`Store::user_value`], 3.2), scripts and inputs through the slots.
 //!
 //! What is left to other issues:
-//! - TODO(#1791): the unestablished parts of the spec: the failed checks'
-//!   descriptions of 3.1, a file whose own number is 128 or more, the
-//!   class-index sum's intermediate precision (computed here in double
-//!   precision), function 3's simulation value.
+//! - TODO(#1824): the unestablished parts of the spec: what a file whose
+//!   word (3.2) is outside the slots and second references leads to, and
+//!   the class index with 0 or more than 2³¹ classes (4.2).
 
 use std::fmt;
 use std::rc::Rc;
@@ -203,7 +204,8 @@ pub trait Objects {
     /// object.
     fn vertex_type_t0(&mut self, id: u16) -> Result<u8, String>;
     /// Function 3's value of an item, none for one that is not an
-    /// inventory item: online, believed its condition (0 … 1).
+    /// inventory item: online, believed its condition (0 … 1); simulation,
+    /// the value the item sets to 0 when it is made (believed always 0).
     fn item_deterioration(&mut self, set: Set, id: u16) -> Result<Option<f64>, String>;
     /// Function 7's whole number of a simulation item, believed its price;
     /// none for one that is not an inventory item.
@@ -219,7 +221,8 @@ pub trait Objects {
     /// value scripts read as `health` and `max_health()`; simulation, the
     /// creature's health and its section's `MaxHealthValue`.
     fn health(&mut self, set: Set, id: u16) -> Result<(f32, f32), String>;
-    /// A living member's value of functions 22, 25 and 26.
+    /// A living member's value of functions 22, 25 and 26: online, 22's is
+    /// 66; simulation, 100, 25 and 25 (5.2).
     fn personal(&mut self, set: Set, id: u16, which: Personal) -> Result<f32, String>;
     /// The weapons in an online inventory owner's slots that have enough
     /// rounds (S 8.5's rule), by id (function 24).
@@ -252,6 +255,8 @@ pub enum Error {
     EmptySlot(usize),
     /// Objects' own error.
     Objects(String),
+    /// A case the spec leaves unestablished: our text naming its issue.
+    Unestablished(String),
 }
 
 impl fmt::Display for Error {
@@ -260,7 +265,7 @@ impl fmt::Display for Error {
             Error::FailedCheck(text) => f.write_str(text),
             Error::NotSet(what) => write!(f, "evaluation function: the {what} is not set"),
             Error::EmptySlot(n) => write!(f, "evaluation function: slot {n} is empty"),
-            Error::Objects(e) => f.write_str(e),
+            Error::Objects(e) | Error::Unestablished(e) => f.write_str(e),
         }
     }
 }
@@ -272,31 +277,51 @@ impl From<String> for Error {
 }
 
 /// Why a file does not load (3.1): the log line written, then a failed
-/// check.
+/// check without a message whose condition is `false`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LoadFailure {
     pub log: String,
 }
 
+/// Why [`Store::load`] did not load a file.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum LoadError {
+    /// The original's failure of 3.1.
+    Failed(LoadFailure),
+    /// Malformed contents (the original's handling is outside the spec)
+    /// or a case the spec leaves unestablished: our own error text.
+    Other(String),
+}
+
 #[derive(Clone, Debug)]
-enum Function {
-    Primary,
+enum Kind {
+    /// A primary function and its number (5.1).
+    Primary(usize),
     /// A file function and each pattern's start (3.1).
     File(Rc<(EvaluationFunctionFile, Vec<usize>)>),
 }
 
 #[derive(Clone, Debug)]
-struct Slot {
+struct Function {
     name: String,
     minimum: f32,
     maximum: f32,
-    function: Function,
+    kind: Kind,
 }
 
-/// The store (3.2): 128 slots and the eight parameters.
+/// The second references (3.2): one to each primary function in the
+/// order of [`PRIMARY`], then one to each file function in the order of
+/// [`FILES`].
+const REFERENCES: usize = PRIMARY.len() + FILES.len();
+
+/// The store (3.2): its 192 words are its own, the eight parameters, the
+/// 128 slots and the [`REFERENCES`] second references. A slot or a
+/// reference holds a function, by its index in `functions`.
 #[derive(Clone, Debug)]
 pub struct Store {
-    slots: Vec<Option<Slot>>,
+    functions: Vec<Function>,
+    slots: Vec<Option<usize>>,
+    references: Vec<Option<usize>>,
     pub parameters: Parameters,
 }
 
@@ -312,61 +337,86 @@ fn file_name(path: &str) -> &str {
     name.rsplit_once('.').map_or(name, |(stem, _)| stem)
 }
 
+/// The position of primary function `number` in [`PRIMARY`]'s order.
+fn primary_position(number: usize) -> Option<usize> {
+    PRIMARY.iter().position(|&(n, ..)| n == number)
+}
+
+/// The second reference of function `number` (3.2): a primary function's
+/// or one of the files' 61 … 84.
+fn reference_of(number: usize) -> Option<usize> {
+    match number {
+        61..=84 => Some(PRIMARY.len() + number - 61),
+        _ => primary_position(number),
+    }
+}
+
 impl Store {
-    /// The store with the 31 primary functions in their slots, the others
-    /// empty (3.2); [`Store::load`] adds the files.
+    /// The store with the 31 primary functions in their slots and second
+    /// references, the others empty (3.2); [`Store::load`] adds the files.
     pub fn new() -> Self {
         let mut slots = vec![None; SLOTS];
-        for (number, name, minimum, maximum) in PRIMARY {
-            slots[number] = Some(Slot {
+        let mut references = vec![None; REFERENCES];
+        let mut functions = Vec::with_capacity(REFERENCES);
+        for (position, (number, name, minimum, maximum)) in PRIMARY.into_iter().enumerate() {
+            functions.push(Function {
                 name: name.to_owned(),
                 minimum,
                 maximum,
-                function: Function::Primary,
+                kind: Kind::Primary(number),
             });
+            slots[number] = Some(position);
+            references[position] = Some(position);
         }
         Store {
+            functions,
             slots,
+            references,
             parameters: Parameters::default(),
         }
     }
 
     /// Loads the file `name` of [`FILES`] (3.1) whose full path is
-    /// `full_path`, from `bytes` (none when not found). Malformed contents
-    /// are a [`LoadFailure`] with the reader's text as its line (the
-    /// original's handling is outside the spec).
+    /// `full_path`, from `bytes` (none when not found): the function goes
+    /// to the store's word 9 + its own number (a slot, or a second
+    /// reference for 128 … 182), then the file's own second reference is
+    /// set to it (3.2).
     pub fn load(
         &mut self,
         name: &str,
         full_path: &str,
         bytes: Option<&[u8]>,
-    ) -> Result<(), LoadFailure> {
+    ) -> Result<(), LoadError> {
         let Some(bytes) = bytes else {
-            return Err(LoadFailure {
+            return Err(LoadError::Failed(LoadFailure {
                 log: format!("! Evaluation function : File not found \"{full_path}\""),
-            });
+            }));
         };
-        let version = evaluation_function::version_of(bytes)
-            .map_err(|e| LoadFailure { log: e.to_string() })?;
+        let version =
+            evaluation_function::version_of(bytes).map_err(|e| LoadError::Other(e.to_string()))?;
         if version != evaluation_function::VERSION {
-            // TODO(#1791): which text fills the line's %s (the full path
-            // here).
-            return Err(LoadFailure {
+            return Err(LoadError::Failed(LoadFailure {
                 log: format!(
                     "! Evaluation function ({full_path}) : Not supported version of the \
                      Evaluation Function Contructor"
                 ),
-            });
+            }));
         }
         let file =
-            EvaluationFunctionFile::read(bytes).map_err(|e| LoadFailure { log: e.to_string() })?;
-        let number = file.own_number as usize;
-        if number >= SLOTS {
-            // TODO(#1791): not checked in the original; what it overwrites
-            // is unestablished.
-            return Err(LoadFailure {
-                log: format!("evaluation function {name}: own number {number} out of the store"),
-            });
+            EvaluationFunctionFile::read(bytes).map_err(|e| LoadError::Other(e.to_string()))?;
+        // 32-bit address arithmetic: the word modulo 2³⁰ (3.1).
+        let word = (9 + u64::from(file.own_number)) % (1 << 30);
+        let index = self.functions.len();
+        match word {
+            9..=136 => self.slots[word as usize - 9] = Some(index),
+            137..=191 => self.references[word as usize - 137] = Some(index),
+            _ => {
+                return Err(LoadError::Other(format!(
+                    "evaluation function {name}: what own number {} leads to is unestablished \
+                     (TODO(#1824))",
+                    file.own_number
+                )));
+            }
         }
         let mut starts = Vec::with_capacity(file.patterns.len());
         let mut start = 0;
@@ -376,18 +426,22 @@ impl Store {
                 .map(|&q| file.inputs[q as usize].value_count as usize)
                 .product::<usize>();
         }
-        self.slots[number] = Some(Slot {
+        self.functions.push(Function {
             name: file_name(name).to_owned(),
             minimum: file.minimum,
             maximum: file.maximum,
-            function: Function::File(Rc::new((file, starts))),
+            kind: Kind::File(Rc::new((file, starts))),
         });
+        if let Some(position) = FILES.iter().position(|&f| f == name) {
+            self.references[PRIMARY.len() + position] = Some(index);
+        }
         Ok(())
     }
 
     /// The first filled slot whose name is `name`, byte for byte (3.3).
     pub fn lookup(&self, name: &[u8]) -> Option<usize> {
-        (self.slots.iter()).position(|s| s.as_ref().is_some_and(|s| s.name.as_bytes() == name))
+        (self.slots.iter())
+            .position(|s| s.is_some_and(|f| self.functions[f].name.as_bytes() == name))
     }
 
     /// Whether slot `number` holds a function.
@@ -395,48 +449,97 @@ impl Store {
         self.slots.get(number).is_some_and(Option::is_some)
     }
 
-    fn slot(&self, number: usize) -> Result<&Slot, Error> {
-        (self.slots.get(number))
-            .and_then(Option::as_ref)
-            .ok_or(Error::EmptySlot(number))
+    fn slot(&self, number: usize) -> Result<usize, Error> {
+        (self.slots.get(number).copied().flatten()).ok_or(Error::EmptySlot(number))
     }
 
-    /// Function `number`'s value for the parameters (4.4, 5.2).
+    /// The function the second reference of function `number` holds (3.2).
+    fn reference(&self, number: usize) -> Result<usize, Error> {
+        (reference_of(number).and_then(|r| self.references[r])).ok_or(Error::EmptySlot(number))
+    }
+
+    /// The value of the function in slot `number` (4.4, 5.2).
     pub fn value(&mut self, number: usize, objects: &mut dyn Objects) -> Result<f64, Error> {
-        if let Some(base) = enemy_base(number) {
-            return self.as_enemy(|s| s.value(base, objects));
-        }
-        match &self.slot(number)?.function {
-            Function::Primary => self.primary(number, objects),
-            Function::File(file) => {
-                let file = Rc::clone(file);
-                self.file_value(&file.0, &file.1, objects)
-            }
-        }
+        let f = self.slot(number)?;
+        self.function_value(f, objects)
     }
 
-    /// The class index of function `number`'s value with `classes` classes
-    /// (4.2, 4.3).
+    /// The class index with `classes` classes of the function in slot
+    /// `number` (4.2, 4.3).
     pub fn class_index(
         &mut self,
         number: usize,
         classes: u32,
         objects: &mut dyn Objects,
     ) -> Result<u32, Error> {
-        if let Some(base) = enemy_base(number) {
-            return self.as_enemy(|s| s.class_index(base, classes, objects));
-        }
-        self.slot(number)?;
-        let v = self.value(number, objects)?;
-        Ok(match number {
-            0 => distance_class(v, classes),
-            8 => self.ammo_count_class(v, classes, objects)?,
-            31 => max_health_class(v, classes),
-            _ => {
-                let slot = self.slot(number)?;
-                range_class(v, slot.minimum, slot.maximum, classes)
+        let f = self.slot(number)?;
+        self.function_class_index(f, classes, objects)
+    }
+
+    /// A user's value of function `number` (8): through its second
+    /// reference (3.2).
+    pub fn user_value(&mut self, number: usize, objects: &mut dyn Objects) -> Result<f64, Error> {
+        let f = self.reference(number)?;
+        self.function_value(f, objects)
+    }
+
+    /// A user's class index of function `number` with `classes` classes
+    /// (8): through its second reference (3.2).
+    pub fn user_class_index(
+        &mut self,
+        number: usize,
+        classes: u32,
+        objects: &mut dyn Objects,
+    ) -> Result<u32, Error> {
+        let f = self.reference(number)?;
+        self.function_class_index(f, classes, objects)
+    }
+
+    /// The index in `functions` of primary function `number`.
+    fn primary(number: usize) -> usize {
+        primary_position(number).expect("a primary function")
+    }
+
+    fn function_value(&mut self, f: usize, objects: &mut dyn Objects) -> Result<f64, Error> {
+        match &self.functions[f].kind {
+            Kind::Primary(number) => {
+                let number = *number;
+                match enemy_base(number) {
+                    Some(base) => self.as_enemy(|s| s.function_value(Self::primary(base), objects)),
+                    None => self.primary_value(number, objects),
+                }
             }
-        })
+            Kind::File(file) => {
+                let file = Rc::clone(file);
+                self.file_value(&file.0, &file.1, objects)
+            }
+        }
+    }
+
+    fn function_class_index(
+        &mut self,
+        f: usize,
+        classes: u32,
+        objects: &mut dyn Objects,
+    ) -> Result<u32, Error> {
+        let number = match self.functions[f].kind {
+            Kind::Primary(number) => Some(number),
+            Kind::File(_) => None,
+        };
+        if let Some(base) = number.and_then(enemy_base) {
+            return self
+                .as_enemy(|s| s.function_class_index(Self::primary(base), classes, objects));
+        }
+        let v = self.function_value(f, objects)?;
+        match number {
+            Some(0) => Ok(distance_class(v, classes)),
+            Some(8) => self.ammo_count_class(v, classes, objects),
+            Some(31) => Ok(max_health_class(v, classes)),
+            _ => {
+                let f = &self.functions[f];
+                range_class(v, f.minimum, f.maximum, classes)
+            }
+        }
     }
 
     /// `f` with the enemy in the member's place and the enemy's item in
@@ -536,7 +639,7 @@ impl Store {
     }
 
     /// A primary function's value (5.2).
-    fn primary(&mut self, number: usize, objects: &mut dyn Objects) -> Result<f64, Error> {
+    fn primary_value(&mut self, number: usize, objects: &mut dyn Objects) -> Result<f64, Error> {
         let set = self.parameters.current();
         let online = self.parameters.online;
         Ok(match number {
@@ -563,7 +666,7 @@ impl Store {
             4 => self.preference(Preferences::Equipment, 2, 2, objects)?,
             5 => self.item_answer(TypeKind::MainWeapon, objects)?,
             6 => {
-                let classes = (self.slot(5)?.maximum + 0.5) as u32;
+                let classes = (self.functions[self.slot(5)?].maximum + 0.5) as u32;
                 self.preference(Preferences::MainWeapon, 5, classes, objects)?
             }
             7 => {
@@ -599,9 +702,7 @@ impl Store {
             }
             21 => {
                 let (health, maximum) = objects.health(set, self.member(set)?)?;
-                if let Some(Some(slot)) = self.slots.get_mut(21) {
-                    slot.maximum = maximum;
-                }
+                self.functions[Self::primary(21)].maximum = maximum;
                 f64::from(health)
             }
             22 | 25 | 26 => {
@@ -715,17 +816,64 @@ fn scaled(factor: f32, classes: u32) -> u32 {
     (f64::from(factor) * f64::from(classes) + 0.5) as f32 as u32
 }
 
-/// The class index of 4.2.
-pub fn range_class(v: f64, minimum: f32, maximum: f32, classes: u32) -> u32 {
-    if v <= f64::from(minimum) {
-        return 0;
+/// The class index of 4.2: *v* − *lo*, *hi* − *lo*, the quotient, the
+/// product and the addition of 0.5 each rounded to single precision (the
+/// x87 unit's 24-bit precision; the values stay in the normal range).
+pub fn range_class(v: f64, minimum: f32, maximum: f32, classes: u32) -> Result<u32, Error> {
+    let (lo, hi) = (f64::from(minimum), f64::from(maximum));
+    if v <= lo {
+        return Ok(0);
     }
     if v as f32 >= maximum {
-        return classes.wrapping_sub(1);
+        return Ok(classes.wrapping_sub(1));
     }
-    // TODO(#1791): the sum's intermediate precision; double here.
-    let q = (v - f64::from(minimum)) / (f64::from(maximum) - f64::from(minimum));
-    (f64::from(classes.wrapping_sub(1)) * q + 0.5) as f32 as u32
+    let factor = classes.wrapping_sub(1);
+    if factor >= 1 << 31 {
+        return Err(Error::Unestablished(format!(
+            "evaluation function: the class index with {classes} classes is unestablished \
+             (TODO(#1824))"
+        )));
+    }
+    // Single-precision operands: an operation in double precision rounded
+    // to single is the single-precision operation, except where an
+    // operand is wider (v, the factor), whose exact result is kept.
+    let (d, error) = two_sum(v, -lo);
+    let difference = single(d, error);
+    let range = (hi - lo) as f32;
+    let quotient = (f64::from(difference) / f64::from(range)) as f32;
+    let p = f64::from(factor) * f64::from(quotient);
+    let product = single(p, f64::from(factor).mul_add(f64::from(quotient), -p));
+    let sum = (f64::from(product) + 0.5) as f32;
+    Ok(sum as u32)
+}
+
+/// `a` + `b` in double precision and its exact error (Knuth's two-sum).
+fn two_sum(a: f64, b: f64) -> (f64, f64) {
+    let s = a + b;
+    let bb = s - a;
+    (s, (a - (s - bb)) + (b - bb))
+}
+
+/// `high` + `low` (`low` within half a double-precision unit of `high`)
+/// rounded once to single precision, to nearest, ties to even.
+fn single(high: f64, low: f64) -> f32 {
+    let r = high as f32;
+    let rd = f64::from(r);
+    if low == 0.0 || rd == high {
+        return r;
+    }
+    let other = if high > rd {
+        r.next_up()
+    } else {
+        r.next_down()
+    };
+    let od = f64::from(other);
+    if (rd + od) / 2.0 != high {
+        return r;
+    }
+    // `high` is halfway between two single-precision values: the exact
+    // value lies on `low`'s side.
+    if (low > 0.0) == (od > rd) { other } else { r }
 }
 
 /// Function 0's class index (4.3).

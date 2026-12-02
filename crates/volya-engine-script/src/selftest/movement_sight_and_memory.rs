@@ -1146,6 +1146,7 @@ pub fn cef_storage() -> Result<(), String> {
         r#"eq(type(cef_storage.evaluate), "function", "evaluate")"#,
     )?;
     super::evaluation_functions::online()?;
+    super::evaluation_functions::online_no_answer()?;
     super::evaluation_functions::simulation()?;
     super::evaluation_functions::missing_file()
 }

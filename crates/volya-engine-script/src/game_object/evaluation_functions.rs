@@ -10,11 +10,10 @@
 //! the simulation objects' from the [`SimulationObject`]s given.
 //!
 //! What is left to other issues:
-//! - TODO(#1791): the spec's unestablished parts: what a missing optional
-//!   argument is set to (none here, as the spec believes), the log texts of
-//!   the kinds other than the weapon type, the failed checks'
-//!   descriptions of 3.1, the online values of functions 22, 25 and 26 and
-//!   function 3's simulation value.
+//! - TODO(#1824): the spec's unestablished parts: the online values of
+//!   functions 25 and 26, and the failed check of a simulation object
+//!   other than a creature or a group asked its creature, weapon or anomaly
+//!   type.
 //! - TODO(#1797): the answers this module doesn't hold yet (each raises
 //!   an error naming the issue).
 
@@ -34,6 +33,7 @@ use super::{Context, GameObject, GameObjects, Kinds, ObjectClass};
 use crate::Value;
 use crate::classes::{EngineClass, Objects as Parts, Operand};
 use crate::files::FileSystem;
+use crate::object_factory::id_text;
 use crate::services::{EngineServices, Fatal, report_fatal};
 use crate::simulation_objects::SimulationObject;
 use crate::simulation_objects::classes::derives;
@@ -54,6 +54,18 @@ fn fatal(
     description: &str,
     argument: &str,
 ) -> String {
+    failed_check(services, flag, "fatal error", description, argument)
+}
+
+/// A failed check's report (CL 3.8) with these rows; an empty `argument`
+/// has no row.
+fn failed_check(
+    services: &RefCell<EngineServices>,
+    flag: &RefCell<Option<String>>,
+    expression: &str,
+    description: &str,
+    argument: &str,
+) -> String {
     let arguments: &[&str] = if argument.is_empty() {
         &[]
     } else {
@@ -66,7 +78,7 @@ fn fatal(
             function: "evaluation functions",
             file: file!(),
             line: line!(),
-            expression: "fatal error",
+            expression,
             description,
             arguments,
         },
@@ -75,7 +87,8 @@ fn fatal(
 
 /// Makes the store in `store` if it isn't made yet (3.2): the primary
 /// functions, then the 24 files in load order. A file not found or of
-/// another version writes its log line and fails a check (3.1): fatal.
+/// another version writes its log line and fails a check without a
+/// message whose condition is `false` (3.1): fatal.
 pub(crate) fn make_store(
     store: &RefCell<Option<Store>>,
     files: &RefCell<FileSystem>,
@@ -96,9 +109,19 @@ pub(crate) fn make_store(
             let bytes = files.index.read(&path).ok();
             (path, bytes)
         };
-        if let Err(failure) = made.load(name, &path, bytes.as_deref()) {
-            services.borrow_mut().console.log_mut().write(&failure.log);
-            return Err(fatal(services, flag, &failure.log, ""));
+        match made.load(name, &path, bytes.as_deref()) {
+            Ok(()) => {}
+            Err(ef::LoadError::Failed(failure)) => {
+                services.borrow_mut().console.log_mut().write(&failure.log);
+                return Err(failed_check(
+                    services,
+                    flag,
+                    "assertion failed",
+                    "false",
+                    "",
+                ));
+            }
+            Err(ef::LoadError::Other(e)) => return Err(e),
         }
     }
     *store.borrow_mut() = Some(made);
@@ -127,7 +150,7 @@ enum Argument {
 
 fn argument(parts: &Parts, v: &Value) -> Option<Argument> {
     Some(match v {
-        // TODO(#1791): a missing optional argument, believed none.
+        // A form with fewer objects passes none for each missing one (8.7).
         Value::Nil => Argument::None,
         v => match parts.get::<Handle>(v) {
             Some(Operand::Other(h)) => Argument::Online(h.id),
@@ -211,6 +234,16 @@ fn evaluate(
     if !fits(0) || !fits(1) {
         return Ok(0.0);
     }
+    // The online forms read the items without testing that they were
+    // given: through none (8.7, believed a crash).
+    if online && (ids[2].is_none() || ids[3].is_none()) {
+        return Err(fatal(
+            &ctx.services,
+            &ctx.fatal,
+            "evaluation function: an online form without both items",
+            "",
+        ));
+    }
     let mut answers = Answers {
         ctx,
         objects: &objects,
@@ -218,14 +251,15 @@ fn evaluate(
         system: &system,
     };
     store.value(number, &mut answers).map_err(|e| match e {
-        ef::Error::Objects(e) => e,
+        ef::Error::Objects(e) | ef::Error::Unestablished(e) => e,
         e => fatal(&ctx.services, &ctx.fatal, &e.to_string(), ""),
     })
 }
 
 /// Function `number`'s value for the online member `member` and online
 /// enemy `enemy`, both items cleared, or with `classes` its class index
-/// (8.2: the enemy choice's use); the store made first.
+/// (8.2: the enemy choice's use), through its second reference (3.2); the
+/// store made first.
 pub(crate) fn online(
     ctx: &Context,
     store: &RefCell<Option<Store>>,
@@ -258,11 +292,11 @@ pub(crate) fn online(
         system: &system,
     };
     let v = match classes {
-        None => store.value(number, &mut answers),
-        Some(n) => store.class_index(number, n, &mut answers).map(f64::from),
+        None => store.user_value(number, &mut answers),
+        Some(n) => (store.user_class_index(number, n, &mut answers)).map(f64::from),
     };
     v.map_err(|e| match e {
-        ef::Error::Objects(e) => e,
+        ef::Error::Objects(e) | ef::Error::Unestablished(e) => e,
         e => fatal(&ctx.services, &ctx.fatal, &e.to_string(), ""),
     })
 }
@@ -355,21 +389,55 @@ impl Answers<'_> {
         }
     }
 
-    /// An object asked a kind it has no answer for (5.3).
-    fn no_answer(&self, set: Set, kind: TypeKind) -> String {
-        let text = match (set, kind) {
-            (Set::Online, TypeKind::Weapon) => {
-                "Invalid weapon type request, virtual function is not properly overridden!"
-                    .to_owned()
-            }
-            (Set::Simulation, TypeKind::Weapon) => {
-                "Invalid alife weapon type request, virtual function is not properly overloaded!"
-                    .to_owned()
-            }
-            // TODO(#1791): the other kinds' texts.
-            _ => format!("Invalid {kind:?} type request"),
+    /// An object asked a kind it has no answer for (5.3): a failed check
+    /// with the kind's text and the object's class id text.
+    fn no_answer(&self, set: Set, id: u16, kind: TypeKind) -> Result<u32, String> {
+        let name = match kind {
+            TypeKind::Creature => "creature",
+            TypeKind::Weapon => "weapon",
+            TypeKind::Detector => "detector",
+            TypeKind::Equipment => "equipment",
+            TypeKind::MainWeapon => "main weapon",
+            TypeKind::Anomaly => "anomaly",
         };
-        self.fatal(&text, "")
+        let (text, class_id) = match set {
+            Set::Online => (
+                format!(
+                    "Invalid {name} type request, virtual function is not properly overridden!"
+                ),
+                self.online(id)?.class_id,
+            ),
+            Set::Simulation => {
+                let o = self.simulation(id)?;
+                let creature_or_group = derives(o.class, "cse_alife_creature_abstract")
+                    || derives(o.class, "cse_alife_group_abstract");
+                let stated = matches!(
+                    kind,
+                    TypeKind::Detector | TypeKind::Equipment | TypeKind::MainWeapon
+                );
+                if !creature_or_group && !stated {
+                    return Err(format!(
+                        "evaluation functions: the {name} type of a simulation object that is \
+                         neither a creature nor a group is unestablished (TODO(#1824))"
+                    ));
+                }
+                (
+                    format!(
+                        "Invalid alife {name} type request, virtual function is not properly \
+                         overloaded!"
+                    ),
+                    o.class_id,
+                )
+            }
+        };
+        let class_id = cp1251::decode(&id_text(class_id));
+        Err(failed_check(
+            &self.ctx.services,
+            &self.ctx.fatal,
+            "false",
+            &text,
+            &class_id,
+        ))
     }
 }
 
@@ -407,7 +475,7 @@ impl Objects for Answers<'_> {
             {
                 Err(todo("the answers of an object of no class scripts name"))
             }
-            _ => Err(self.no_answer(set, kind)),
+            _ => self.no_answer(set, id, kind),
         }
     }
 
@@ -440,15 +508,10 @@ impl Objects for Answers<'_> {
                 Ok((o.kinds.has(Kinds::ITEM))
                     .then(|| o.item.as_ref().map_or(1.0, |i| f64::from(i.condition))))
             }
+            // The value the simulation item sets to 0 when it is made
+            // (5.2).
             Set::Simulation => {
-                if !derives(self.simulation(id)?.class, "cse_alife_inventory_item") {
-                    return Ok(None);
-                }
-                Err(
-                    "evaluation functions: a simulation item's deterioration is \
-                     unestablished (TODO(#1791))"
-                        .to_owned(),
-                )
+                Ok(derives(self.simulation(id)?.class, "cse_alife_inventory_item").then_some(0.0))
             }
         }
     }
@@ -511,11 +574,20 @@ impl Objects for Answers<'_> {
 
     fn personal(&mut self, set: Set, id: u16, which: Personal) -> Result<f32, String> {
         match set {
-            Set::Online => Err(
-                "evaluation functions: a living member's morale, accuracy and \
-                                intelligence are unestablished (TODO(#1791))"
-                    .to_owned(),
-            ),
+            Set::Online => {
+                if !self.online(id)?.kinds.has(Kinds::LIVING) {
+                    return Err(self.fatal("evaluation function: the member is not living", ""));
+                }
+                match which {
+                    // Set when the living object loads its section (5.2).
+                    Personal::Morale => Ok(66.0),
+                    Personal::Accuracy | Personal::Intelligence => Err(
+                        "evaluation functions: a living member's accuracy and intelligence \
+                         are unestablished (TODO(#1824))"
+                            .to_owned(),
+                    ),
+                }
+            }
             Set::Simulation => {
                 if !derives(self.simulation(id)?.class, "cse_alife_creature_abstract") {
                     return Err(self.fatal("evaluation function: the member is not a creature", ""));
