@@ -112,8 +112,8 @@ pub fn apply_motion([nx, ny]: [f32; 2], [dx, dy]: [f32; 2], [w, h]: [f32; 2], s:
 pub const PAD_CURSOR_DEAD_ZONE: f32 = 0.24;
 /// The gamepad cursor's speed at full deflection, UI units per second:
 /// about half a screen's width a second, reached linearly from the dead
-/// zone's edge (the user's choice, #856: the square curve before it was
-/// either too slow or overshot).
+/// zone's edge (#856: the square curve before it was either too slow or
+/// overshot).
 pub const PAD_CURSOR_MAX_SPEED: f32 = 500.0;
 /// The gamepad cursor's speed over a clickable element, as a fraction of
 /// its speed elsewhere: friction (our value; Roblox's and the Xbox

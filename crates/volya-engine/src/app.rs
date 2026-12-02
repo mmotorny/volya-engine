@@ -2862,7 +2862,7 @@ impl App {
 
     /// The page is in the browser's full screen (`on`) or not, or can't be
     /// (`supported` false). `rs_fullscreen` is the page's full screen
-    /// (a deviation decided by the user, docs/architecture/web-platform.md):
+    /// (a deviation, docs/architecture/web-platform.md):
     /// it follows the page, and a video restart asks the page for it
     /// ([`App::take_full_screen_request`]). Where the page can't be, the
     /// options screen's check box is disabled and the value kept.

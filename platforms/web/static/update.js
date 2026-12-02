@@ -19,8 +19,8 @@
 // Finishing an update in one copy of the app (a tab, a window, the installed
 // app) hands every other open copy the new worker too (Service Workers spec,
 // Activate; measured in Chrome, #445), leaving them old page code served by
-// the new build: they reload themselves at once, whatever they show (the
-// user's decision; docs/architecture/web-platform.md).
+// the new build: they reload themselves at once, whatever they show
+// (docs/architecture/web-platform.md).
 //
 // The setting lives in a cache, where sw.js reads it.
 

@@ -16,8 +16,8 @@
 
 /// The video mode both engines draw at: the original's `vid_mode`
 /// (steering-the-original.md section 3.1), full screen on a display of the
-/// same size, so the display is its frame. The largest the user chose to
-/// compare at (#561); the virtual display offers it, and in full screen the
+/// same size, so the display is its frame. The largest compared at
+/// (#561); the virtual display offers it, and in full screen the
 /// original keeps a `vid_mode` only when its resolution list has it
 /// (display-mode.md A.5), which its rewritten file shows.
 pub const WIDTH: u32 = 1920;
@@ -27,7 +27,7 @@ pub const HEIGHT: u32 = 1080;
 /// track does not change (steering-the-original.md section 4.2).
 pub const FOV_DEGREES: f32 = 67.5;
 
-/// The settings at their best-quality end (the user's decision, #561), each
+/// The settings at their best-quality end (#561), each
 /// written as its status (options-screens.md 7.1), so as the original
 /// rewrites it. Every control of the options screen's video tab and
 /// advanced page (options-screens.md, here OS, 6.1 and 6.2) and the first

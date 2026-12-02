@@ -34,8 +34,8 @@ async function args(view) {
  * not failing. An entry whose difference is gone fails, to be removed.
  */
 const KNOWN = [
-  // The computer name: ours empty and never saved until multiplayer (the
-  // user's decision, #618).
+  // The computer name: ours empty and never saved until multiplayer
+  // (#618).
   { command: "mm_net_srv_name", side: "original", issue: 618 },
   { command: "load_last_save", side: "original", issue: 777 },
 ];

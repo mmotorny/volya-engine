@@ -4,7 +4,7 @@
 
 ## Threads and workers
 
-User decision (#1259, #1263): the engine and the WebGL 2 renderer run directly on the page thread (`Window`), with OPFS storage served by a parked dedicated worker (`static/io-worker.js`). Four OS threads while a game runs (Blink and WebKit back each `DedicatedWorker` with one OS thread; documented in their sources):
+The engine and the WebGL 2 renderer run directly on the page thread (`Window`; #1259, #1263), with OPFS storage served by a parked dedicated worker (`static/io-worker.js`). Four OS threads while a game runs (Blink and WebKit back each `DedicatedWorker` with one OS thread; documented in their sources):
 
 | Where | Runs |
 |---|---|
@@ -66,7 +66,7 @@ Protocol (`platforms/web/src/io_ring.rs`, `static/io-worker.js`):
 
 ## A hidden page
 
-A Volya Engine addition, decided by the user (#93): every browser throttles or suspends hidden pages, so the engine stops while the page is hidden (another tab, a minimised window, a Home Screen app sent to the background).
+A Volya Engine addition (#93): every browser throttles or suspends hidden pages, so the engine stops while the page is hidden (another tab, a minimised window, a Home Screen app sent to the background).
 
 - `main.js` listens to `visibilitychange` and calls `engine.visibility(hidden)`. It is the one event for all of these (documented by MDN; measured in the iOS Simulator's Safari for an app switch; a Home Screen app believed the same). Chrome's `freeze` only ever follows hidden (documented, Page Lifecycle API), so it needs no handler. `pagehide` closes `io-worker.js` and `audio-worker.js` so a page held in the back/forward cache keeps no OPFS file locks, and a `pageshow` from the back/forward cache reloads.
 - Hidden, in the engine (`App::set_hidden`): in a level whose controls are live the menu opens, as a lost pointer lock opens it, guarded against an Escape closing it at once; the menu or one of its screens already open stays; during the loading and the intro nothing opens. Input focus counts as lost (the pause, [audio.md](audio.md#level-sounds)). No update runs, so the engine clock, game time, movement and movies stand still; the first update back takes the clock on from where it stopped.
@@ -75,7 +75,7 @@ A Volya Engine addition, decided by the user (#93): every browser throttles or s
 
 ## Browser zoom
 
-None on touch screens anywhere in the app, shell included (decided by the user, #345): once zoomed, the game takes every touch and the page can't be zoomed back out. Three layers, each of which alone stopped a real pinch in the iOS Simulator's Safari tab (measured, `cargo xtask sim` with `tests/browser/gestures.html`):
+None on touch screens anywhere in the app, shell included (#345): once zoomed, the game takes every touch and the page can't be zoomed back out. Three layers, each of which alone stopped a real pinch in the iOS Simulator's Safari tab (measured, `cargo xtask sim` with `tests/browser/gestures.html`):
 
 - The viewport meta adds `maximum-scale=1, user-scalable=no`. Safari ignores both in tabs since iOS 10 (documented: WebKit's "New Interaction Behaviors in iOS 10"; measured) and honours them in WKWebView apps that don't set `ignoresViewportScaleLimits` (documented); whether a Home Screen web app does is unknown. Kept for that and for other browsers.
 - `touch-action: pan-x pan-y` on every element (`style.css`), as WebKit resets an element's touch-action at scroll containers (its source, `Style::Adjuster`); `none` where the engine takes input, with `overflow: hidden` and `overscroll-behavior: none` on `html` and `body` while `data-engine-input` is set so no scroll container or rubber-band overscroll exists. WebKit's touch-action stops pinch zoom unless `pinch-zoom` or `manipulation` is given, and double-tap zoom only for `none` or `manipulation` (its source).
@@ -97,7 +97,7 @@ The OPFS I/O ring and the audio rings need `SharedArrayBuffer`, which needs cros
 
 - Every response the service worker serves carries `Cross-Origin-Opener-Policy: same-origin` and `Cross-Origin-Embedder-Policy: require-corp` (`sw.js` `ISOLATION`); `require-corp`, not `credentialless`, which Safari lacks (documented: MDN); everything the app loads is same-origin. A browser applies a navigation's headers as the service worker's response gives them (documented: the Fetch and HTML standards; the common coi-serviceworker method).
 - A page the service worker didn't serve (the first visit, a hard reload) reloads once as soon as it can (`static/isolation.js`: at once if a worker is active, else when it claims the page after installing), before anything shows; at most once a page session (sessionStorage), so a browser ignoring the headers isn't reloaded in a loop. Measured to end isolated in headless Chrome and the iOS Simulator's Safari tab; a Home Screen app believed the same.
-- Still not isolated, the app shows "This browser can't run the game" with why, before importing (UX audit board: `import-not-isolated`); there is no fallback path (decided by the user).
+- Still not isolated, the app shows "This browser can't run the game" with why, before importing (UX audit board: `import-not-isolated`); there is no fallback path.
 - Safari's module workers can fail to load when several load at once under service-worker-added COEP (WebKit bug 322883; documented there, not measured here), so ours start one at a time: `io-worker.js` mounts during `wasm.start`, and `audio-worker.js` starts only after `wasm.start` resolves.
 - The dev server (`tools/devserver`) sends the app's page without the headers, as GitHub Pages does, and every other response with them, so test pages, which run without the service worker, are isolated. The `smoke` suite checks the page is isolated, the service worker's responses carry the headers, and the reload's rules.
 

@@ -64,8 +64,8 @@ const SOUND_RESTART: &str = "snd_efx";
 /// 1, so every toggle of the box is applied.
 const MOUSE_INVERT_BACKUP: u8 = 0xcd;
 /// The renderer list's dynamic entries, `renderer_r2a` and `renderer_r2`:
-/// disabled while Volya Engine draws only the static renderer (decided by
-/// the user, a deviation). A stored value naming one is kept as written and
+/// disabled while Volya Engine draws only the static renderer (a
+/// deviation). A stored value naming one is kept as written and
 /// drawn as `renderer_r1`, which the list shows.
 // TODO(#385): enable them once the dynamic renderers exist.
 const DYNAMIC_RENDERERS: [usize; 2] = [1, 2];

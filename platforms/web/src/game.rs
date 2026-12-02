@@ -528,7 +528,7 @@ pub async fn forget_user_config() -> Result<(), JsValue> {
 /// `$app_data_root$\logs\`, docs/behavior/console-log.md 3.1).
 pub const LOGS_DIR: &str = "logs";
 /// The game's log file in `logs/`: `xray_<user>.log`, with a fixed user
-/// name, as a browser has no Windows account (decided by the user, #646).
+/// name, as a browser has no Windows account (#646).
 pub const LOG_FILE: &str = "xray_player.log";
 /// The game's log file path under the OPFS namespace.
 pub const LOG_REL_PATH: &str = "logs/xray_player.log";

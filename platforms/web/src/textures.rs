@@ -11,8 +11,8 @@
 //! ([`volya_engine::app::App::textures_to_prepare`]), each texture is
 //! uploaded (on a GPU without BC transcoded to ETC2 first), a frame's worth
 //! per task turn so frames run in between (the loading screen keeps
-//! drawing). Nothing is stored: every load transcodes again (decided by the
-//! user: a level's transcodings would take as much storage as its BC
+//! drawing). Nothing is stored: every load transcodes again: a level's
+//! transcodings would take as much storage as its BC
 //! textures, on top of the game). Then, while it waits under its last
 //! caption ([`volya_engine::app::App::world_to_prepare`]), its geometry is
 //! uploaded a few pieces per task turn (#184). The textures' writes are

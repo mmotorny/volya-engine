@@ -6,12 +6,12 @@
 - The audio worker (`static/audio-worker.js`) is the engine's wasm build in its own instance (`platforms/web/src/audio_host.rs`): it applies the commands to `volya-engine-core::audio::Mixer` through `remote::Host`, decodes Vorbis and mixes on the output's schedule, so a long engine frame never starves the output.
 - The page's AudioWorklet (`static/audio-worklet.js`, processor `volya-output`) plays what the audio worker mixed.
 - Audio is an output channel, not shared state: the engine learns only which voices ended, from the host's reports.
-- `main.js` connects audio (worklet, ring, audio worker over a `MessageChannel`) only after `wasm.start` finishes mounting `io-worker.js` (module workers start one at a time, [web-platform.md](web-platform.md#isolation)) and only on a cross-origin isolated page. Without isolation there is no audio path (no fallback, decided by the user), and the interface says so before anything else.
+- `main.js` connects audio (worklet, ring, audio worker over a `MessageChannel`) only after `wasm.start` finishes mounting `io-worker.js` (module workers start one at a time, [web-platform.md](web-platform.md#isolation)) and only on a cross-origin isolated page. Without isolation there is no audio path (no fallback), and the interface says so before anything else.
 - The page creates the AudioContext with `{ latencyHint: "interactive" }`, suspends it while hidden and resumes it on return and on any gesture while its state isn't `running`, which covers WebKit's non-standard `interrupted` (documented: MDN; WebKit bugs 263627 and 281955; not measured on a device).
 
 ## Transport
 
-`SharedArrayBuffer` for audio output (no wasm threads; decided by the user, #354): replies by message put latency and the garbage collector on the output's path, and long frames starved it.
+`SharedArrayBuffer` for audio output (no wasm threads; #354): replies by message put latency and the garbage collector on the output's path, and long frames starved it.
 
 - One `SharedArrayBuffer` per output. Its layout is defined twice and must match: `platforms/web/src/audio_ring.rs` and `static/audio-ring.js`. Control words, a 256 KiB ring of commands (page thread → audio worker) and a 4,096-frame ring of stereo `f32` frames (audio worker → worklet).
 - Each ring has one writer and one reader; positions only grow and are published with `Atomics.store` after the data.

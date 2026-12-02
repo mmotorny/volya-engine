@@ -1,8 +1,8 @@
 // SPDX-FileCopyrightText: 2026 Maksym Motorny
 // SPDX-License-Identifier: BSD-3-Clause
 
-// Full screen with Keyboard Lock while playing: a Volya Engine addition,
-// decided by the user (#85). The game crouches on Control, and outside
+// Full screen with Keyboard Lock while playing: a Volya Engine addition
+// (#85). The game crouches on Control, and outside
 // full screen with Keyboard Lock the browser keeps shortcuts such as
 // Ctrl+W (close the tab), Ctrl+T and Ctrl+N from the page (documented:
 // the Keyboard Lock specification, Chrome's Keyboard Lock article).
@@ -50,7 +50,7 @@ export const supported = () =>
 
 /** Whether the page can take the browser's full screen: the options
  * screen's "Полный экран" (`rs_fullscreen`) is the page's full screen, a
- * deviation decided by the user; where it can't (Safari on iPhone has no
+ * deviation; where it can't (Safari on iPhone has no
  * `requestFullscreen` for the page), the check box is disabled. */
 export const fullScreenSupported = () =>
   Boolean(document.documentElement.requestFullscreen) && document.fullscreenEnabled !== false;

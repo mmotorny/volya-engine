@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: BSD-3-Clause
 
 // The device's own keyboard for the save screen's name field on touch
-// screens: a Volya Engine addition, decided by the user (#94). The field
+// screens: a Volya Engine addition (#94). The field
 // takes only key presses (docs/behavior/save-load-screens.md section 4.4),
 // which a touch screen has none of.
 //

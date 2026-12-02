@@ -12,7 +12,7 @@ Priorities, in order. Work items are tracked in GitHub issues and milestones.
 
 Work that needs a large system not yet built waits until that system is implemented, rather than being stubbed piecemeal; its scope stays recorded in the specs and its issues are blocked by the system's.
 
-The large systems, in order (decided by the user):
+The large systems, in order:
 
 1. Physics.
 2. The script API (docs/behavior/script-api-scope.md): first the slice the trader's door runs on (its door scheme from the shipped scripts), each spec implemented as it's approved; then the rest in the scope's order.
@@ -21,11 +21,11 @@ The large systems, in order (decided by the user):
 
 ## Fidelity against the original
 
-Every system is built first; comparing the running game with the original (captures on Windows, frame, audio and walk comparisons) starts once they all exist (decided by the user): until then missing systems dominate every comparison, and a missing door or AI keeps a walk from getting anywhere. Until then no comparison runs against captures of the original; the capture tooling is kept working but not extended, and fidelity issues wait, blocked by the systems they need. Specs, unit tests and game-data tests still check each system as it's built.
+Every system is built first; comparing the running game with the original (captures on Windows, frame, audio and walk comparisons) starts once they all exist: until then missing systems dominate every comparison, and a missing door or AI keeps a walk from getting anywhere. Until then no comparison runs against captures of the original; the capture tooling is kept working but not extended, and fidelity issues wait, blocked by the systems they need. Specs, unit tests and game-data tests still check each system as it's built.
 
 ## Multiplayer
 
-Multiplayer comes after everything else in this roadmap (decided by the user). Until then the title menu's multiplayer item is disabled, and multiplayer-only settings are only stored.
+Multiplayer comes after everything else in this roadmap. Until then the title menu's multiplayer item is disabled, and multiplayer-only settings are only stored.
 
 ## Game language
 
@@ -49,10 +49,10 @@ Reference mobile device for real-device testing and performance and memory budge
 
 ## Saved games
 
-Volya Engine reads and writes the original game's saves (docs/formats/sav.md), with no stand-in format. Saves needn't wait for every system (decided by the user, 2026-12-01): the sections of systems that exist carry their real state; those of systems not yet built are lightweight fakes holding the original's own values from the approved specs, each replaced when its system lands; loading restores the implemented sections and reads past the faked ones.
+Volya Engine reads and writes the original game's saves (docs/formats/sav.md), with no stand-in format. Saves needn't wait for every system: the sections of systems that exist carry their real state; those of systems not yet built are lightweight fakes holding the original's own values from the approved specs, each replaced when its system lands; loading restores the implemented sections and reads past the faked ones.
 
 ## Renderers
 
-The browser renderer targets WebGL 2 only (decided by the user): WebGPU is reconsidered if the target platforms come to favor it.
+The browser renderer targets WebGL 2 only: WebGPU is reconsidered if the target platforms come to favor it.
 
 The first, static-lighting renderer is the one built. The dynamic renderers (`renderer_r2a`, `renderer_r2`; scoped in docs/behavior/r2-renderers-scope.md) wait until the game is more or less complete: a playable game comes before more graphics modes. Until then their entries in the options are disabled.

@@ -405,7 +405,7 @@ impl SprintLock {
 }
 
 /// The mouse counts a touch look drag turns per CSS pixel up to
-/// [`LOOK_PRECISE_SPEED`] (the user's choice, #747: a slow drag across the
+/// [`LOOK_PRECISE_SPEED`] (#747: a slow drag across the
 /// look half, about 400 px, turns about 180° at the default `mouse_sens`).
 pub const LOOK_BASE_GAIN: f32 = 3.25;
 /// Up to this speed of a touch look drag (CSS pixels per second) it turns
@@ -414,7 +414,7 @@ pub const LOOK_PRECISE_SPEED: f32 = 300.0;
 /// From this speed on a drag turns [`LOOK_MAX_GAIN`] counts a pixel (our
 /// choice: a quick flick across the look half, about 2,500 px/s, passes it).
 pub const LOOK_FAST_SPEED: f32 = 2000.0;
-/// The counts a fast drag turns per CSS pixel (the user's choice, #747:
+/// The counts a fast drag turns per CSS pixel (#747:
 /// the original's 1,000-DPI mouse at the default `mouse_sens`, about
 /// 137.5° per inch of thumb travel at about 153 CSS px an inch).
 pub const LOOK_MAX_GAIN: f32 = 6.5;

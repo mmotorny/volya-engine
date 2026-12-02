@@ -641,7 +641,7 @@ loading and namespaces. Missing:
 - the version of the C++ binding library the runtime exports (script-environment 1.2, unestablished
   [S38]), which decides how the binding's class system behaves for scripts: SE-9;
 - whether code is compiled to machine code at run time (script-environment 2.2, unestablished [S38]); the
-  user's runtime decision on #91 is the public release in interpreter mode [S39]: SE-12 states whether
+  runtime chosen on #91 is the public release in interpreter mode [S39]: SE-12 states whether
   compilation changes any observable result;
 - whether the embedded runtime differs from the public release anywhere else (script-environment 1.4
   [S47]): the libraries (SE-7) and the runtime core, by component (SE-8, SE-10, SE-11, SE-13);

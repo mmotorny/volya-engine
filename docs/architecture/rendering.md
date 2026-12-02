@@ -4,7 +4,7 @@
 
 ## WebGL 2
 
-The browser renderer draws through WebGL 2 only (decided by the user, #449), with its own GL layer ([The GL renderer](#the-gl-renderer)). Its drawing is tested in headless Chrome only (docs/testing.md).
+The browser renderer draws through WebGL 2 only (#449), with its own GL layer ([The GL renderer](#the-gl-renderer)). Its drawing is tested in headless Chrome only (docs/testing.md).
 
 - The page-thread engine draws directly on `<canvas id="view">` (`gpu.rs` `init`). The iOS Simulator's WebGL 2 has ETC2 and ASTC, no BC (measured).
 - `status().gpu` reports how BC textures reach the GPU (`bc`, `etc2`, `rgba8`). Without WebGL 2 the engine still starts, without graphics: `status().gpu.state` is `unavailable` with a `message`, and the page shows "This browser can't run the game" with it.
@@ -21,8 +21,8 @@ The browser renderer draws through WebGL 2 only (decided by the user, #449), wit
 - ETC2 over ASTC (#113): ETC2 takes BC's memory (127 MiB of textures for `l01_escape` either way, measured natively); ASTC 4×4 takes 64 % more (BC1's 4 bits a texel become 8) for a difference visible only magnified; ASTC 6×6 is worse than ETC2 and slower (measured with astcenc on the level's textures).
 - The encoder fits every texel's colour whatever its alpha: the game's alpha is often data (light maps keep a lighting term there). Method (#183): it works from a BC block's four colours, judges ETC1 tables and T/H candidates along the grey axis (as etcpak's table search), tries planar only where the best unquantized plane could win and T/H only where the error is large and the colours differ in hue, and walks T/H distances outwards while they improve (QuickETC2, Nah 2020). `volya-engine/tests/transcode.rs` holds its quality to floors per kind of block.
 - The release build compiles `volya-engine-formats` at `opt-level = 3`, about twice as fast as `"s"` for the encoder (measured natively).
-- Transcoding stays on the engine thread, decided by the user: transcode workers only if the encoder alone leaves a load well above a few seconds.
-- Nothing is stored: every load transcodes again, decided by the user, as stored transcodings would take as much storage as the BC textures (133 MB for the first level, 2.05 GB for all the game's BC textures; measured), too much on a phone on top of the game. Textures outside a level's preparation (the menus') are transcoded when first drawn.
+- Transcoding stays on the engine thread: transcode workers only if the encoder alone leaves a load well above a few seconds.
+- Nothing is stored: every load transcodes again, as stored transcodings would take as much storage as the BC textures (133 MB for the first level, 2.05 GB for all the game's BC textures; measured), too much on a phone on top of the game. Textures outside a level's preparation (the menus') are transcoded when first drawn.
 - Texture quality (docs/behavior/texture-quality-filtering.md part 1, `volya-engine-core::texture_quality`): a 2D texture loses its top levels by `texture_lod` and `[reduce_lod_texture_list]` as it is read, prepared or by the presenter (`Scene::texture_quality`), so a level's textures take the value at its load and the menus' keep theirs; a video restart reloads none. A block-compressed top level smaller than whole 4 × 4 blocks (a small file's lower levels) is decoded to RGBA8, the same texels: WebGL takes compressed textures only at multiples of 4. At `texture_lod` 4 the start view's textures take 34.7 MiB against 127.1 (headless Chrome, `render-level`, measured).
 - Texture filtering (part 2): the maximum anisotropy and mip bias in force, the settings after each execution of either and the engine's 4 and −0.5 after each device reset (an Apply or Cancel of the options, every level's start; `SamplerStates`), reach each frame (`Scene::filtering`, `WorldFrame::filtering`): the anisotropic samplers (the world's base and detail, the grass, the clouds, the particles') are taken at it from the sampler cache, and, WebGL 2's samplers having no level-of-detail bias, the programs sample every mipmapped texture with `textureSampleBias`. The options screen is written when it closes (our choice), which is not the original's status read at shutdown, so it applies neither variable.
 
@@ -129,7 +129,7 @@ The camera pass (docs/behavior/visibility-scope.md) runs on the CPU in the level
 
 ## The GL renderer
 
-There is no native GL path (the user: the Mac is not a target): the renderer talks only to WebGL 2, through web-sys's `WebGl2RenderingContext` (no glow, glutin, CGL, desktop GL or ANGLE of our own), and every test that draws runs in headless Chrome, whose WebGL 2 is ANGLE on Metal, as Safari's is. A frame can be drawn into a WebXR layer (`Renderer::render_xr`: an `XRWebGLLayer` framebuffer or an `XRProjectionLayer` texture array, [vr.md](vr.md)) as well as the canvas.
+There is no native GL path (the Mac is not a target): the renderer talks only to WebGL 2, through web-sys's `WebGl2RenderingContext` (no glow, glutin, CGL, desktop GL or ANGLE of our own), and every test that draws runs in headless Chrome, whose WebGL 2 is ANGLE on Metal, as Safari's is. A frame can be drawn into a WebXR layer (`Renderer::render_xr`: an `XRWebGLLayer` framebuffer or an `XRProjectionLayer` texture array, [vr.md](vr.md)) as well as the canvas.
 
 ### The GL layer
 
@@ -178,7 +178,7 @@ The WGSL is the source. A build script translates each program to GLSL ES 3.00 w
 
 ### Tests: drawing in the browser
 
-**Fidelity is judged screenshot first** (decided by the user, 2026-11-27): frames of the original captured on the Windows PC (real Direct3D 9 driver; docs/testing.md) are compared with ours frame by frame. A difference is localised to a hypothesis (fog, filtering, mip selection, blending, …) and established with targeted Direct3D 9 probes run on the PC and replayed by us; the fix follows the hardware result. Probe differences that no frame difference leads to are not pursued.
+**Fidelity is judged screenshot first**: frames of the original captured on the Windows PC (real Direct3D 9 driver; docs/testing.md) are compared with ours frame by frame. A difference is localised to a hypothesis (fog, filtering, mip selection, blending, …) and established with targeted Direct3D 9 probes run on the PC and replayed by us; the fix follows the hardware result. Probe differences that no frame difference leads to are not pursued.
 
 Drawing tests run in headless Chrome only; non-drawing checks stay native tests, each test file split so its loading, simulation and draw-list checks run without a GPU.
 

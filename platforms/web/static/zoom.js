@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Maksym Motorny
 // SPDX-License-Identifier: BSD-3-Clause
 
-// No browser zoom anywhere in the app (decided by the user, #345): once
+// No browser zoom anywhere in the app (#345): once
 // zoomed, the game takes every touch and the page can't be zoomed back out.
 // Three layers, each enough alone against a pinch in the iOS Simulator's
 // Safari (docs/architecture/web-platform.md, "Browser zoom"):

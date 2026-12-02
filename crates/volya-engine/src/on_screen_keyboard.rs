@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: BSD-3-Clause
 
 //! The on-screen keyboard: typing the save screen's name with a gamepad.
-//! A Volya Engine addition, decided by the user (#94): the original's name
+//! A Volya Engine addition (#94): the original's name
 //! field takes only a keyboard (docs/behavior/save-load-screens.md section
 //! 4.4) and its screens no gamepad (section 3.1).
 //!

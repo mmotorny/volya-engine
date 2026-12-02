@@ -544,9 +544,9 @@ fn options_screen_from_game_data() {
         "Menu is Escape"
     );
 
-    // The renderer list's dynamic entries are disabled (#364, a deviation
-    // decided by the user): no input chooses them, so the restart message
-    // (section 10) never opens.
+    // The renderer list's dynamic entries are disabled (#364, a
+    // deviation): no input chooses them, so the restart message (section
+    // 10) never opens.
     run.screen
         .open(run.data, &mut run.console, XGA, run.now, [512.0, 384.0]);
     run.click(run.button("tab 0"));
