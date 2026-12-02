@@ -18,6 +18,11 @@ struct Fake {
     gravity: bool,
     resting: bool,
     forces: Vec<Vec3>,
+    /// The rest-pass countdown each post-step work saw.
+    countdowns: Vec<u32>,
+    /// Times it joined and left the active objects.
+    joins: u32,
+    leaves: u32,
     log: Log,
 }
 
@@ -31,6 +36,9 @@ impl Fake {
             gravity: true,
             resting: false,
             forces: Vec::new(),
+            countdowns: Vec::new(),
+            joins: 0,
+            leaves: 0,
             log: log.clone(),
         }
     }
@@ -59,9 +67,16 @@ impl Object for Fake {
     fn pre_step(&mut self, _: &Params) {
         self.say("pre");
     }
-    fn post_step(&mut self, _: &Params) -> bool {
+    fn post_step(&mut self, p: &Params) -> bool {
         self.say("post");
+        self.countdowns.push(p.rest_countdown);
         self.resting
+    }
+    fn joined_active(&mut self) {
+        self.joins += 1;
+    }
+    fn left_active(&mut self) {
+        self.leaves += 1;
     }
     fn set_aside(&mut self) {
         self.say("aside");
@@ -297,8 +312,8 @@ fn a_resting_shell_is_handled_at_the_eleventh_rest_pass() {
     }
     assert_eq!(w.resting_count(id), Some(0));
     assert_eq!(clears(&log), 0);
-    // Awake from now on, so the next pass delists it for good.
-    w.get_mut(id).unwrap().resting = false;
+    // Resting, not stepped: the next pass delists it for good.
+    assert!(!w.is_active(id));
     for _ in 0..64 {
         w.step(0, 0);
     }
@@ -446,4 +461,75 @@ fn the_timers_measure_the_frame_and_its_steps() {
         (t.physics, t.collider, t.solver, t.steps),
         (0.0, 0.0, 0.0, 0)
     );
+}
+
+/// physics-resting.md 5.1: the countdown is 0 before the first step and
+/// 63 … 0 in the post-step work of the steps after each rest pass.
+#[test]
+fn the_rest_pass_countdown_resting_5_1() {
+    let log = Log::default();
+    let mut w = world(&log);
+    assert_eq!(w.params().rest_countdown, 0);
+    let id = w.add(Fake::new("a", Kind::Shell, &log));
+    w.activate(id).unwrap();
+    for _ in 0..130 {
+        w.step(0, 0);
+    }
+    let seen = &w.get(id).unwrap().countdowns;
+    let want: Vec<u32> = (0..130).map(|k| 63 - k % 64).collect();
+    assert_eq!(seen, &want);
+}
+
+/// physics-resting.md 6.1, 6.2, 7.1: a shell whose bodies are all off
+/// after a step leaves the active objects (and is no longer stepped),
+/// listed once; making it active again appends it and joins it; a shell set
+/// aside is only put back.
+#[test]
+fn coming_to_rest_and_waking_resting_6_1_7_1() {
+    let log = Log::default();
+    let mut w = world(&log);
+    let mut shell = Fake::new("a", Kind::Shell, &log);
+    shell.resting = true;
+    let a = w.add(shell);
+    let b = w.add(Fake::new("b", Kind::Shell, &log));
+    w.activate(a).unwrap();
+    w.activate(b).unwrap();
+    w.step(0, 0);
+    assert!(!w.is_active(a) && w.is_active(b));
+    assert_eq!(w.resting_count(a), Some(RESTING_COUNT));
+    log.borrow_mut().clear();
+    w.step(0, 0);
+    assert_eq!(
+        *log.borrow(),
+        ["collide 1", "b pre", "solve 20", "b post", "drop"]
+    );
+    let counts = |w: &World<Fake, FakeSolver>, id| {
+        let o = w.get(id).unwrap();
+        (o.joins, o.leaves)
+    };
+    assert_eq!(counts(&w, a), (1, 1));
+    // Woken: off the list, appended after `b`, joined once.
+    w.get_mut(a).unwrap().resting = false;
+    w.activate(a).unwrap();
+    w.activate(a).unwrap();
+    assert_eq!(counts(&w, a), (2, 1));
+    assert_eq!(w.resting_count(a), None);
+    log.borrow_mut().clear();
+    w.step(0, 0);
+    assert!(log.borrow().iter().any(|l| l == "a post"));
+    let order: Vec<_> = (log.borrow().iter())
+        .filter(|l| l.ends_with("pre"))
+        .cloned()
+        .collect();
+    assert_eq!(order, ["b pre", "a pre"]);
+    // Set aside and put back: neither left nor joined.
+    w.freeze().unwrap();
+    w.activate(a).unwrap();
+    w.unfreeze().unwrap();
+    assert_eq!((counts(&w, a), counts(&w, b)), ((2, 1), (1, 0)));
+    // Below the floor, and taken out: left.
+    w.get_mut(b).unwrap().height = -100.0;
+    w.step(0, 0);
+    w.deactivate(a).unwrap();
+    assert_eq!((counts(&w, a), counts(&w, b)), ((2, 2), (1, 1)));
 }

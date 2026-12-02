@@ -110,6 +110,13 @@ impl OdeWorld {
         }
     }
 
+    /// Makes the shell active when `on` (`resting` 7.1).
+    fn activate(&mut self, object: u16, on: bool) {
+        if let (true, Some(&id)) = (on, self.shells.get(&object)) {
+            self.world.activate(id).expect("the shell has geometry");
+        }
+    }
+
     fn hinge(&self, object: u16, joint: usize) -> Option<volya_engine_core::physics::ode::JointId> {
         self.shell(object)?
             .joints()
@@ -145,23 +152,25 @@ impl PhysicsWorld for SharedWorld {
     }
 
     fn apply_force(&mut self, object: u16, force: Vec3) {
-        self.0
-            .borrow_mut()
-            .with(object, |s, solver| s.apply_force(solver, force));
+        let mut w = self.0.borrow_mut();
+        let mut acted = false;
+        w.with(object, |s, solver| acted = s.apply_force(solver, force));
+        w.activate(object, acted);
     }
 
     fn apply_element_force(&mut self, object: u16, element: usize, force: Vec3) {
-        self.0.borrow_mut().with(object, |s, solver| {
-            s.apply_element_force(solver, element, force)
+        let mut w = self.0.borrow_mut();
+        let mut acted = false;
+        w.with(object, |s, solver| {
+            acted = s.apply_element_force(solver, element, force)
         });
+        w.activate(object, acted);
     }
 
     fn wake(&mut self, object: u16) {
         let mut w = self.0.borrow_mut();
         w.with(object, |s, solver| s.wake(solver));
-        if let Some(&id) = w.shells.get(&object) {
-            w.world.activate(id).expect("the shell has geometry");
-        }
+        w.activate(object, true);
     }
 
     fn fix(&mut self, object: u16, element: usize) {
@@ -661,7 +670,8 @@ s:apply_force(0, 0, 1e-8)
         "3.2 order",
     )?;
     // 3.1: a force of 400 N along z, all on the one free element (the
-    // fixed root has no mass of its own), wakes the shell.
+    // fixed root has no mass of its own), switches its body on and makes
+    // the shell active (`resting` 7.3).
     let mut t = state()?;
     t.s.exec(
         "=push",
@@ -674,8 +684,8 @@ s:apply_force(0, 0, 1e-8)
     let id = w.shells[&DOOR];
     let active = w.world.is_active(id);
     drop(w);
-    ensure(!active, || {
-        "3.1: woken, the shell is still not stepped (only the motor setter activates it)".into()
+    ensure(active, || {
+        "3.1: the shell made active (`resting` 7.3)".into()
     })
 }
 

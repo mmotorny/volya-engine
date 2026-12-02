@@ -21,6 +21,7 @@ use volya_engine_formats::ltx::Config;
 use volya_engine_formats::model::{Bone, Header, Mat4, multiply, transform, transform_point};
 
 use crate::collision::geometry::Vec3;
+use crate::physics::rest::RestValues;
 
 /// Skeleton flags bit 0x01: when clear, the shell is activated switched
 /// off (1, 4.4; `resting` 1).
@@ -232,6 +233,8 @@ pub struct Element {
     pub geometries: Vec<Geometry>,
     pub mass: Mass,
     pub motion: Motion,
+    /// Its rest values (`resting` 5.1), given after activation.
+    pub rest: RestValues,
 }
 
 impl Element {
@@ -244,6 +247,7 @@ impl Element {
             geometries: Vec::new(),
             mass: Mass::Parts(Vec::new()),
             motion: Motion::default(),
+            rest: RestValues::default(),
         }
     }
 
@@ -411,6 +415,17 @@ impl Shell {
 
     pub fn has_geometry(&self) -> bool {
         self.elements.iter().any(Element::has_geometry)
+    }
+
+    /// Gives every element the rest values of the model's `[disable]`
+    /// section, if it has one (`resting` 5.1).
+    fn set_rest_values(&mut self, model: &ShellModel) {
+        let Some(values) = model.user_data.as_ref().and_then(RestValues::of_user_data) else {
+            return;
+        };
+        for e in &mut self.elements {
+            e.rest = values;
+        }
     }
 
     /// Fixes an element after activation (once per naming).
@@ -680,10 +695,10 @@ pub fn physics_object(
         }
         _ => return Ok(None),
     };
-    // 4.1, whatever the type. The `[disable]` rest parameters are PH-5's
-    // (TODO(#946)).
+    // 4.1, whatever the type (its model a skeleton model).
     shell.transform = record.transform;
     shell.set_drags(OBJECT_DRAGS);
+    shell.set_rest_values(model);
     // 7: the startup animation of a model with motions, played at spawn
     // (`LevelScreen::spawn_shells`); one the model lacks is open
     // (TODO(#939)).
@@ -781,8 +796,8 @@ pub fn hanging_lamp(
     for b in named {
         s.fix(element_of(&ended, b)?);
     }
-    // The `[disable]` rest parameters are PH-5's (TODO(#946)).
     s.set_drags(OBJECT_DRAGS);
+    s.set_rest_values(model);
     if let Some(custom) = record.custom_data {
         apply_keys(
             &mut s,

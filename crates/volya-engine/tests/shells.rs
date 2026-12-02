@@ -4,8 +4,8 @@
 //! The shells of `l01_escape`'s objects at a New Game on the Russian
 //! edition's data (BYOA), against docs/behavior/physics-shells.md (10, the
 //! trader's door), physics-joints.md 3 and physics-resting.md 4: the door's two
-//! bodies, its hinge and masses, resting until its scheme's motor wakes it
-//! and held closed after. Measures the heap the level's shells take (the
+//! bodies, its hinge and masses, resting until its scheme's motor wakes it,
+//! held closed after and resting again. Measures the heap the level's shells take (the
 //! engine's and the library's) and the cost of a physics step with them.
 //! Its own test binary, so no other test allocates meanwhile. Skips when
 //! `VOLYA_GOG_INSTALLER` is unset.
@@ -192,7 +192,9 @@ fn the_bunkers_shells_and_the_trader_door() {
 
     // The door scheme's locked section's motor (script API Y 11 step 4;
     // the scheme is the scripts', which this level runs without) wakes it
-    // (physics-resting.md 2) and holds it closed.
+    // (physics-resting.md 2) and holds it closed; held on its stop, its
+    // bodies still, it comes to rest again (physics-resting.md 4: believed
+    // there, so here).
     let mut input = Input::new();
     let mut now = 0;
     let mut frames = |level: &mut LevelScreen, n: u32| {
@@ -212,7 +214,7 @@ fn the_bunkers_shells_and_the_trader_door() {
     let (shell, active) = physics.shell_of(door.id).unwrap();
     let solver = physics.world().solver();
     let joint = physics.joint_of(door.id, "door").unwrap();
-    assert!(active);
+    assert!(!active);
     assert_eq!(
         (
             solver.hinge_param(joint, param::F_MAX),
@@ -293,8 +295,7 @@ fn the_bunkers_shells_and_the_trader_door() {
     );
     // The two awake at the start are buckets: a body of three cylinders
     // (physics-contacts.md 4.3, 3.3 – 3.4) and a handle, a box on a hinge.
-    // They fall onto the floor, and the buckets' bodies rest there, still
-    // active (a woken shell does not rest again before PH-5, #946). A
+    // They fall onto the floor and settle there (physics-resting.md 8). A
     // handle lying on its hinge's stop keeps bouncing off it: the stop's
     // limit spring factor 1 and damping factor 0 give stop ERP 1 and CFM
     // 1 / (Ks · h) (physics-joints.md 3.1, bone-physics.md 3.3); the

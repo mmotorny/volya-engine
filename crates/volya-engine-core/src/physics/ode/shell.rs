@@ -7,8 +7,10 @@
 //! their masses (2.1, 2.3), the elements without geometry fixed (5.1), its
 //! joints made after them (3.3), its fixed bones fixed again (4.4), switched
 //! off when asked (`resting` 1), woken by a joint's motor (`resting` 2), and
-//! the elements' motion parameters at each step (2.4); forces, fixing and
-//! releasing as the scripts ask them (`script` is
+//! each element's post-step work: its motion parameters (2.4) and the rest
+//! test that switches it off (`resting` 5.5 – 5.7); its processing count
+//! (`resting` 6.2); forces, fixing and releasing as the scripts ask them
+//! (`script` is
 //! docs/behavior/script-api-physics-vehicles-helicopter-and-lamps.md).
 
 use std::ffi::c_int;
@@ -23,6 +25,7 @@ use crate::collision::body::{WORLD_DAMPING, WORLD_SPRING};
 use crate::collision::geometry::Vec3;
 use crate::physics::contacts::level::LevelState;
 use crate::physics::contacts::{self, Bounds, Class};
+use crate::physics::rest::{BodySample, RestState, RestValues};
 use crate::physics::shell::{IDENTITY, JointKind, MassPiece, Motion, Shape, Shell, turn};
 use crate::physics::{Kind, Object, Params};
 use volya_engine_formats::model::{Mat4, multiply, transform_point};
@@ -38,6 +41,8 @@ unsafe extern "C" {
     fn dBodySetTorque(b: *mut DxBody, x: Real, y: Real, z: Real);
     fn dBodyAddForce(b: *mut DxBody, x: Real, y: Real, z: Real);
     fn dBodyAddTorque(b: *mut DxBody, x: Real, y: Real, z: Real);
+    fn dBodyGetForce(b: *mut DxBody) -> *const Real;
+    fn dBodyGetTorque(b: *mut DxBody) -> *const Real;
     fn dBodyEnable(b: *mut DxBody);
     fn dBodyDisable(b: *mut DxBody);
     fn dBodyIsEnabled(b: *mut DxBody) -> c_int;
@@ -119,6 +124,106 @@ struct ElementBody {
     /// (8.2).
     steps: [Mat4; 2],
     stepped: bool,
+    /// Its rest values and rest state (`resting` 5.1, 5.2).
+    rest_values: RestValues,
+    rest: RestState,
+}
+
+impl ElementBody {
+    /// Its world frame (2.1): its body's pose moved back by the rotated
+    /// mass centre.
+    ///
+    /// # Safety
+    /// The body must live.
+    unsafe fn frame(&self) -> Mat4 {
+        // SAFETY: the caller's.
+        let (position, r) = unsafe {
+            (
+                vec(dBodyGetPosition(self.body)),
+                std::slice::from_raw_parts(dBodyGetRotation(self.body), 12),
+            )
+        };
+        let mut m = IDENTITY;
+        for i in 0..3 {
+            for j in 0..3 {
+                m[i][j] = r[j * 4 + i];
+            }
+        }
+        let off = turn(&m, self.centre);
+        for k in 0..3 {
+            m[3][k] = position[k] - off[k];
+        }
+        m
+    }
+
+    /// `resting` 5.6: its post-step work with step `h` and rest-pass
+    /// countdown `countdown`, while its body is switched on.
+    ///
+    /// # Safety
+    /// The body must live.
+    unsafe fn post_step(&mut self, h: f32, countdown: u32) {
+        let m = self.motion;
+        // SAFETY: the caller's.
+        unsafe {
+            if dBodyIsEnabled(self.body) == 0 {
+                return;
+            }
+            // 1. The velocities divided by their divisors.
+            let v = vec(dBodyGetLinearVel(self.body)).map(|v| v / m.linear_divisor);
+            let w = vec(dBodyGetAngularVel(self.body)).map(|w| w / m.angular_divisor);
+            dBodySetLinearVel(self.body, v[0], v[1], v[2]);
+            dBodySetAngularVel(self.body, w[0], w[1], w[2]);
+            // 2. Each speed above its limit limited: how is open
+            // (TODO(#947)).
+            // 3. The rest test, with the accumulators as they are (the
+            // steppers clear them, `resting` 3).
+            let squared = |p: *const Real| vec(p).iter().map(|c| c * c).sum::<f32>();
+            let accumulating =
+                squared(dBodyGetForce(self.body)) > 0.0 || squared(dBodyGetTorque(self.body)) > 0.0;
+            let sample = sample(self.body);
+            if (self.rest).test(&self.rest_values, &sample, accumulating, countdown) {
+                // 5.7: both step poses at its pose, then switched off.
+                let frame = self.frame();
+                self.steps = [frame; 2];
+                self.stepped = true;
+                dBodyDisable(self.body);
+                return;
+            }
+            // 4. The drags (2.4), for the next step: a torque
+            // −(angular drag) × ω and a force −k × v with
+            // k = (linear drag) × speed, at most mass / h; then its pose
+            // the latest of the two step poses (8.2).
+            let t = w.map(|w| -m.angular_drag * w);
+            dBodyAddTorque(self.body, t[0], t[1], t[2]);
+            let mut mass = DMass::default();
+            dBodyGetMass(self.body, &mut mass);
+            let speed = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt();
+            let k = (m.linear_drag * speed).min(mass.mass / h);
+            dBodyAddForce(self.body, -k * v[0], -k * v[1], -k * v[2]);
+            let frame = self.frame();
+            self.steps = [self.steps[1], frame];
+            self.stepped = true;
+        }
+    }
+}
+
+/// What the rest test reads of a body (`resting` 5.3).
+///
+/// # Safety
+/// The body must live.
+unsafe fn sample(body: *mut DxBody) -> BodySample {
+    // SAFETY: the caller's; a dMatrix3 is 12 reals.
+    unsafe {
+        BodySample {
+            position: vec(dBodyGetPosition(body)),
+            velocity: vec(dBodyGetLinearVel(body)),
+            orientation: BodySample::orientation_entries(std::slice::from_raw_parts(
+                dBodyGetRotation(body),
+                12,
+            )),
+            angular_velocity: vec(dBodyGetAngularVel(body)),
+        }
+    }
 }
 
 /// A shell in the world: its group, bodies and joints.
@@ -133,8 +238,10 @@ pub struct OdeShell {
     has_geometry: bool,
     /// The y of the first element's body, as last read (`world` 4.5).
     height: f32,
-    /// All its bodies switched off, as last read (`world` 4.4).
-    resting: bool,
+    /// Its processing count, and its owner object's processing references
+    /// when it has an owner (`resting` 6.2).
+    processing: i32,
+    owner: Option<i32>,
     /// A gravity switch for its next solving (`world` 1.4).
     gravity: Option<bool>,
     /// Its geometries (2.2): the element, the shape in the element's frame
@@ -187,6 +294,11 @@ impl OdeSolver {
                 }
                 body
             };
+            // `resting` 5.1, 5.2: made with the default values at N + W;
+            // activating it resets the samples alike.
+            let rest_values = RestValues::default();
+            // SAFETY: the body was just made.
+            let at_rest = unsafe { sample(body) };
             let mut element = ElementBody {
                 body,
                 centre,
@@ -200,6 +312,8 @@ impl OdeSolver {
                 own,
                 steps: [frame; 2],
                 stepped: false,
+                rest_values,
+                rest: RestState::new(&rest_values, &at_rest, params.rest_countdown),
             };
             if !e.has_geometry() {
                 fix(&mut element);
@@ -262,6 +376,11 @@ impl OdeSolver {
         for &e in &shell.fixed {
             fix(&mut elements[e]);
         }
+        // `resting` 5.1: the build gives the shell's rest values after
+        // activation, leaving the rest state.
+        for (element, e) in elements.iter_mut().zip(&shell.elements) {
+            element.rest_values = e.rest;
+        }
         let g = self.group_mut(group.0);
         g.own.extend(elements.iter().map(|e| e.body));
         g.bodies += elements.len();
@@ -280,7 +399,11 @@ impl OdeSolver {
             joints,
             has_geometry: shell.has_geometry(),
             height: 0.0,
-            resting: shell.switched_off,
+            // `resting` 6.2: 0 when made, lowered by the activation (only
+            // while a flag of the shell is clear, which flag is open,
+            // TODO(#1474)).
+            processing: -1,
+            owner: None,
             gravity: None,
             level: vec![LevelState::default(); geoms.len()],
             geoms,
@@ -463,22 +586,29 @@ impl OdeShell {
 
     /// Reads what the world needs of its bodies.
     fn read(&mut self, solver: &OdeSolver) {
-        if !solver.live(self.serial, self.group) {
-            return;
+        if solver.live(self.serial, self.group) {
+            // SAFETY: the bodies live while their group does.
+            unsafe { self.update() };
         }
-        // SAFETY: the bodies live while their group does.
+    }
+
+    /// Reads the first body's height and the box (`world` 4.5,
+    /// `contacts` 1.1).
+    ///
+    /// # Safety
+    /// The bodies must live.
+    unsafe fn update(&mut self) {
+        // SAFETY: the caller's.
         unsafe {
             self.height = self
                 .elements
                 .first()
                 .map_or(0.0, |e| vec(dBodyGetPosition(e.body))[1]);
-            self.resting = self.elements.iter().all(|e| dBodyIsEnabled(e.body) == 0);
         }
         let mut acc: Option<Bounds> = None;
         for &(e, shape, _) in &self.geoms {
-            let Some(frame) = self.frame(solver, e) else {
-                continue;
-            };
+            // SAFETY: the caller's.
+            let frame = unsafe { self.elements[e].frame() };
             let b = contacts::bounds(&shape.moved(&frame));
             acc = Some(match acc {
                 None => b,
@@ -561,24 +691,7 @@ impl OdeShell {
         }
         let e = self.elements.get(element)?;
         // SAFETY: the body lives while its group does.
-        let (position, r) = unsafe {
-            (
-                vec(dBodyGetPosition(e.body)),
-                std::slice::from_raw_parts(dBodyGetRotation(e.body), 12),
-            )
-        };
-        let c = e.centre;
-        let mut m = IDENTITY;
-        for i in 0..3 {
-            for j in 0..3 {
-                m[i][j] = r[j * 4 + i];
-            }
-        }
-        let off = turn(&m, c);
-        for k in 0..3 {
-            m[3][k] = position[k] - off[k];
-        }
-        Some(m)
+        Some(unsafe { e.frame() })
     }
 
     /// 8.2: an element's frame for drawing, brought up to date: blended
@@ -603,8 +716,15 @@ impl OdeShell {
 
     /// 8.1: an element's body re-placed at world frame `frame` (the bone
     /// callback's first call): its origin at the element's mass centre
-    /// carried by the frame, with the frame's rotation (2.1).
-    pub fn place_element(&mut self, solver: &OdeSolver, element: usize, frame: &Mat4) {
+    /// carried by the frame, with the frame's rotation (2.1); placing it
+    /// resets its rest samples at the countdown of `params` (`resting` 5.2).
+    pub fn place_element(
+        &mut self,
+        solver: &OdeSolver,
+        params: &Params,
+        element: usize,
+        frame: &Mat4,
+    ) {
         if !solver.live(self.serial, self.group) {
             return;
         }
@@ -617,14 +737,16 @@ impl OdeShell {
         unsafe {
             dBodySetPosition(e.body, at[0], at[1], at[2]);
             dBodySetRotation(e.body, r.as_ptr());
+            let at = sample(e.body);
+            e.rest.reset(&e.rest_values, &at, params.rest_countdown);
         }
         e.steps = [*frame; 2];
         self.dirty_draw = true;
         self.read(solver);
     }
 
-    /// Wakes it (`resting` 2): every body switched on. The world makes it
-    /// active.
+    /// Wakes it as a whole (`resting` 2, 7.4): every body switched on. The
+    /// world makes it active.
     pub fn wake(&mut self, solver: &OdeSolver) {
         if !solver.live(self.serial, self.group) {
             return;
@@ -633,51 +755,45 @@ impl OdeShell {
             // SAFETY: the body lives while its group does.
             unsafe { dBodyEnable(e.body) };
         }
-        self.resting = false;
         self.dirty_draw = true;
     }
 
-    /// `script` 4.1: a force on an element's body, only when it is not
-    /// fixed: a switched-off body is switched on, and the shell no longer
-    /// rests (believed), then the force is added to the body. How the
-    /// body's accumulated force and torque are then limited is open
-    /// (PH-9; TODO(#990)).
-    pub fn apply_element_force(&mut self, solver: &OdeSolver, element: usize, force: Vec3) {
-        if solver.live(self.serial, self.group) {
-            self.element_force(element, force);
-        }
+    /// `script` 4.1, `resting` 7.3: adding a force to an element, only when
+    /// it is not fixed: its body switched on, then the force added. Whether
+    /// it acted, so the world is to make the shell active. How the body's
+    /// accumulated force and torque are then limited is open (PH-9;
+    /// TODO(#990)).
+    pub fn apply_element_force(&mut self, solver: &OdeSolver, element: usize, force: Vec3) -> bool {
+        solver.live(self.serial, self.group) && self.element_force(element, force)
     }
 
     /// [`OdeShell::apply_element_force`] on a live shell.
-    fn element_force(&mut self, element: usize, force: Vec3) {
+    fn element_force(&mut self, element: usize, force: Vec3) -> bool {
         let Some(e) = self.elements.get(element).filter(|e| !e.fixed) else {
-            return;
+            return false;
         };
         // SAFETY: the caller checked the body lives.
         unsafe {
-            if dBodyIsEnabled(e.body) == 0 {
-                dBodyEnable(e.body);
-                self.resting = false;
-            }
+            dBodyEnable(e.body);
             dBodyAddForce(e.body, force[0], force[1], force[2]);
         }
         self.dirty_draw = true;
+        true
     }
 
-    /// `script` 3.1: a force shared over the elements in proportion to
-    /// their masses (as set, 2.3), each along its direction, then the shell
-    /// woken; nothing below a size of 10⁻⁷.
-    pub fn apply_force(&mut self, solver: &OdeSolver, force: Vec3) {
-        if solver.live(self.serial, self.group) {
-            self.shell_force(force);
-        }
+    /// `script` 3.1, `resting` 7.3: a force shared over the elements in
+    /// proportion to their masses (as set, 2.3), each along its direction
+    /// through the element's force setter; nothing below a size of 10⁻⁷.
+    /// Whether it acted, so the world is to make the shell active.
+    pub fn apply_force(&mut self, solver: &OdeSolver, force: Vec3) -> bool {
+        solver.live(self.serial, self.group) && self.shell_force(force)
     }
 
     /// [`OdeShell::apply_force`] on a live shell.
-    fn shell_force(&mut self, force: Vec3) {
+    fn shell_force(&mut self, force: Vec3) -> bool {
         let f = (force[0] * force[0] + force[1] * force[1] + force[2] * force[2]).sqrt();
         if f < 1e-7 {
-            return;
+            return false;
         }
         let total: f32 = self.elements.iter().map(|e| e.mass).sum();
         let direction = force.map(|c| c / f);
@@ -685,12 +801,7 @@ impl OdeShell {
             let size = f * self.elements[i].mass / total;
             self.element_force(i, direction.map(|d| d * size));
         }
-        for e in &self.elements {
-            // SAFETY: the caller checked the bodies live.
-            unsafe { dBodyEnable(e.body) };
-        }
-        self.resting = false;
-        self.dirty_draw = true;
+        true
     }
 
     /// `script` 4.3: fixes an element as 5.1 does.
@@ -719,33 +830,44 @@ impl OdeShell {
         }
     }
 
-    /// 2.4: a switched-on, unfixed body's velocities divided by their
-    /// divisors, then a torque −(angular drag) × ω and a force −k × v with
-    /// k = (linear drag) × speed, at most mass / h. That the division comes
-    /// before the drags is our reading; the speed limits are not enforced,
-    /// how being open (TODO(#947)).
-    fn damp(&self, h: f32) {
-        for e in self.elements.iter().filter(|e| !e.fixed) {
-            let m = e.motion;
-            // SAFETY: the body lives while its group does (checked by the
-            // caller).
-            unsafe {
-                if dBodyIsEnabled(e.body) == 0 {
-                    continue;
-                }
-                let v = vec(dBodyGetLinearVel(e.body)).map(|v| v / m.linear_divisor);
-                let w = vec(dBodyGetAngularVel(e.body)).map(|w| w / m.angular_divisor);
-                dBodySetLinearVel(e.body, v[0], v[1], v[2]);
-                dBodySetAngularVel(e.body, w[0], w[1], w[2]);
-                let t = w.map(|w| -m.angular_drag * w);
-                dBodyAddTorque(e.body, t[0], t[1], t[2]);
-                let mut mass = DMass::default();
-                dBodyGetMass(e.body, &mut mass);
-                let speed = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt();
-                let k = (m.linear_drag * speed).min(mass.mass / h);
-                dBodyAddForce(e.body, -k * v[0], -k * v[1], -k * v[2]);
-            }
+    /// `resting` 6.2: the shell has an owner object, whose spawn gave the
+    /// object's processing one reference.
+    pub fn set_owner(&mut self) {
+        self.owner = Some(1);
+    }
+
+    /// `resting` 6.2: the shell's transform taken for its object through
+    /// the full path (every element's frame brought up to date).
+    pub fn transform_taken(&mut self) {
+        if self.processing < 0
+            && let Some(refs) = &mut self.owner
+        {
+            *refs -= 1;
+            self.processing = 0;
         }
+    }
+
+    /// `resting` 6.2: whether its owner object is processed (its processing
+    /// references above 0); without an owner, true.
+    pub fn processed(&self) -> bool {
+        self.owner.is_none_or(|refs| refs > 0)
+    }
+
+    /// Its processing count (`resting` 6.2).
+    pub fn processing(&self) -> i32 {
+        self.processing
+    }
+
+    /// Whether any element's body is switched on (`resting` 3).
+    pub fn any_switched_on(&self, solver: &OdeSolver) -> bool {
+        solver.live(self.serial, self.group)
+            // SAFETY: the bodies live while their group does.
+            && self.elements.iter().any(|e| unsafe { dBodyIsEnabled(e.body) } != 0)
+    }
+
+    /// An element's rest state (`resting` 5.2).
+    pub fn rest_state(&self, element: usize) -> Option<&RestState> {
+        self.elements.get(element).map(|e| &e.rest)
     }
 }
 
@@ -861,7 +983,7 @@ impl Grouped for OdeShell {
         self.group
     }
 
-    fn before_solve(&mut self, solver: &mut OdeSolver, params: &Params) {
+    fn before_solve(&mut self, solver: &mut OdeSolver, _: &Params) {
         if !solver.live(self.serial, self.group) {
             return;
         }
@@ -871,20 +993,6 @@ impl Grouped for OdeShell {
                 unsafe { dBodySetGravityMode(e.body, c_int::from(on)) };
             }
         }
-        self.damp(params.step);
-    }
-
-    fn after_solve(&mut self, solver: &OdeSolver) {
-        self.read(solver);
-        // 8.2: the states of the last two steps, for drawing.
-        for e in 0..self.elements.len() {
-            if let Some(frame) = self.frame(solver, e) {
-                let el = &mut self.elements[e];
-                el.steps = [el.steps[1], frame];
-                el.stepped = true;
-            }
-        }
-        self.dirty_draw = true;
     }
 
     fn class(&self) -> Class {
@@ -934,14 +1042,45 @@ impl Object for OdeShell {
         self.shell_force(force);
     }
 
-    /// Its motion parameters act when the groups are solved
-    /// ([`Grouped::before_solve`]: "before solving", 2.4).
     fn pre_step(&mut self, _: &Params) {}
 
-    /// Once woken a shell does not rest again before PH-5 (TODO(#946)):
-    /// the steppers switch every stepped body on (`library` 4.1).
-    fn post_step(&mut self, _: &Params) -> bool {
-        self.resting
+    /// `resting` 5.6: every element's post-step work, in order (an active
+    /// shell's bodies live), then its box updated (`contacts` 1.5); whether
+    /// no body is left switched on, so the shell comes to rest
+    /// (`resting` 3, 6.1).
+    fn post_step(&mut self, params: &Params) -> bool {
+        // SAFETY: an active shell's group, and so its bodies, live.
+        unsafe {
+            for e in &mut self.elements {
+                e.post_step(params.step, params.rest_countdown);
+            }
+            self.update();
+        }
+        self.dirty_draw = true;
+        // SAFETY: as above.
+        self.elements
+            .iter()
+            .all(|e| unsafe { dBodyIsEnabled(e.body) } == 0)
+    }
+
+    /// `resting` 6.2: it grows by 1; at 1 or more with an owner it becomes 0
+    /// and the owner's processing gains a reference.
+    fn joined_active(&mut self) {
+        self.processing += 1;
+        if self.processing >= 1
+            && let Some(refs) = &mut self.owner
+        {
+            self.processing = 0;
+            *refs += 1;
+        }
+    }
+
+    /// `resting` 6.2: it drops by 1. Coming to rest tells the owner, which
+    /// does nothing in single play; the breaking check (PH-13) and the
+    /// "ignore characters once at rest" mark (none in the data,
+    /// `contacts` 1.3) are not made (`resting` 6.1).
+    fn left_active(&mut self) {
+        self.processing -= 1;
     }
 
     fn clear_level_contacts(&mut self) {

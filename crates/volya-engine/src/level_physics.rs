@@ -88,6 +88,12 @@ impl Object for LevelBody {
     fn post_step(&mut self, params: &Params) -> bool {
         each!(self, b => b.post_step(params))
     }
+    fn joined_active(&mut self) {
+        each!(self, b => b.joined_active())
+    }
+    fn left_active(&mut self) {
+        each!(self, b => b.left_active())
+    }
     fn clear_level_contacts(&mut self) {
         each!(self, b => b.clear_level_contacts())
     }
@@ -145,6 +151,10 @@ struct LevelShell {
     /// poses of the bones with a callback, by bone, as last updated.
     transform: Mat4,
     poses: Vec<(usize, Mat4)>,
+    /// Its object takes its transform through the full path in its client
+    /// update (physics-resting.md 6.2: a physics object of a physics type
+    /// other than 0), and so stops being processed once its shell rests.
+    full_transform: bool,
 }
 
 /// What is drawn of a level object's shell (`shells` 8): the object's
@@ -499,7 +509,9 @@ impl LevelPhysics {
             _ => shell::skeleton_object(&model, skeleton.flags, x, state, materials)
                 .map_err(named)?,
         };
-        self.add_shell(object, &shell, &model).map_err(named)?;
+        let full_transform =
+            matches!(&record.object, Record::PhysicsObject(p) if p.physics_type != 0);
+        (self.add_shell(object, &shell, &model, full_transform)).map_err(named)?;
         Ok(true)
     }
 
@@ -531,10 +543,19 @@ impl LevelPhysics {
     }
 
     /// Activates object `object`'s shell built from `model` (`shells` 2.1):
-    /// active unless switched off (physics-resting.md 1).
-    pub fn add_shell(&mut self, object: u16, shell: &Shell, model: &ShellModel) -> io::Result<()> {
+    /// active unless switched off (physics-resting.md 1), the object its
+    /// owner (6.2); `full_transform` when the object takes its transform
+    /// through the full path ([`LevelShell::full_transform`]).
+    pub fn add_shell(
+        &mut self,
+        object: u16,
+        shell: &Shell,
+        model: &ShellModel,
+        full_transform: bool,
+    ) -> io::Result<()> {
         let params = *self.world.params();
-        let body = self.world.solver_mut().activate_shell(&params, shell);
+        let mut body = self.world.solver_mut().activate_shell(&params, shell);
+        body.set_owner();
         let joints = body
             .joints()
             .map(|(j, id)| (model.bones[shell.joints[j].bone].name.clone(), id))
@@ -561,6 +582,7 @@ impl LevelPhysics {
             callbacks: BoneCallbacks::of(shell),
             transform: shell.transform,
             poses: Vec::new(),
+            full_transform,
         });
         Ok(())
     }
@@ -586,6 +608,7 @@ impl LevelPhysics {
         let Some(k) = self.shells.iter().position(|s| s.object == object) else {
             return;
         };
+        let params = *self.world.params();
         let s = &mut self.shells[k];
         let placed = s.callbacks.first_call(pose, &s.transform);
         let id = s.id;
@@ -594,7 +617,7 @@ impl LevelPhysics {
                 // A body already there is left (the bind pose of a rigid
                 // model: where activation placed it).
                 if body.frame(solver, e).is_some_and(|f| f != frame) {
-                    body.place_element(solver, e, &frame);
+                    body.place_element(solver, &params, e, &frame);
                 }
             }
         }
@@ -606,18 +629,35 @@ impl LevelPhysics {
     /// every shell's elements' frames brought up to date (blended by the
     /// world's accumulator over the step, `world` 2.2, believed), the
     /// object's transform from the root element and the bones with a
-    /// callback from their elements (8.1).
+    /// callback from their elements (8.1). An object taking its transform
+    /// through the full path does so while it is processed, which may end
+    /// its processing (physics-resting.md 6.2); the others' updates leave
+    /// what is drawn as it is while their shells rest.
     pub fn frame_update(&mut self) {
         for k in 0..self.shells.len() {
             let id = self.shells[k].id;
-            let dirty = match self.world.get(id) {
-                Some(LevelBody::Shell(body)) => body.dirty_draw(),
-                _ => false,
+            let (dirty, processed) = match self.world.get(id) {
+                Some(LevelBody::Shell(body)) => (body.dirty_draw(), body.processed()),
+                _ => (false, false),
             };
-            if dirty || self.world.is_active(id) {
+            if self.shells[k].full_transform {
+                if processed {
+                    self.update_shell(k, true);
+                    if let Some(LevelBody::Shell(body)) = self.world.get_mut(id) {
+                        body.transform_taken();
+                    }
+                }
+            } else if dirty || self.world.is_active(id) {
                 self.update_shell(k, true);
             }
         }
+    }
+
+    /// Whether object `object` is processed (physics-resting.md 6.2): its
+    /// shell's owner references; `None` without a shell.
+    pub fn processed(&self, object: u16) -> Option<bool> {
+        let (body, _) = self.ode_shell(object)?;
+        Some(body.processed())
     }
 
     /// Shell `k`'s elements' frames brought up to date and its bones with
@@ -885,6 +925,16 @@ impl LevelPhysics {
         }
     }
 
+    /// Makes object `object`'s shell active when `on` (physics-resting.md
+    /// 7.1).
+    fn activate_shell(&mut self, object: u16, on: bool) {
+        if let (true, Some((_, id))) = (on, self.ode_shell(object)) {
+            // A shell the level built has geometry (`shells` 2.1: one
+            // without is not made), so activating it can't fail.
+            let _ = self.world.activate(id);
+        }
+    }
+
     /// The library joint made for joint `joint` (its build index) of object
     /// `object`'s shell: only hinges are made (TODO(#1479)).
     fn made_joint(&self, object: u16, joint: usize) -> Option<JointId> {
@@ -915,24 +965,30 @@ impl PhysicsWorld for ScriptWorld {
         })
     }
 
+    /// physics-resting.md 7.3: the force given, then the shell made
+    /// active.
     fn apply_force(&mut self, object: u16, force: Vec3) {
-        (self.0.borrow_mut()).with_ode_shell(object, |s, solver| s.apply_force(solver, force));
+        let mut p = self.0.borrow_mut();
+        let mut acted = false;
+        p.with_ode_shell(object, |s, solver| acted = s.apply_force(solver, force));
+        p.activate_shell(object, acted);
     }
 
+    /// physics-resting.md 7.3: a not-fixed element's body switched on and
+    /// the shell made active, then the force given.
     fn apply_element_force(&mut self, object: u16, element: usize, force: Vec3) {
-        (self.0.borrow_mut()).with_ode_shell(object, |s, solver| {
-            s.apply_element_force(solver, element, force)
+        let mut p = self.0.borrow_mut();
+        let mut acted = false;
+        p.with_ode_shell(object, |s, solver| {
+            acted = s.apply_element_force(solver, element, force)
         });
+        p.activate_shell(object, acted);
     }
 
     fn wake(&mut self, object: u16) {
         let mut p = self.0.borrow_mut();
         p.with_ode_shell(object, |s, solver| s.wake(solver));
-        if let Some((_, id)) = p.ode_shell(object) {
-            // A shell the level built has geometry (`shells` 2.1: one
-            // without is not made), so activating it can't fail.
-            let _ = p.world.activate(id);
-        }
+        p.activate_shell(object, true);
     }
 
     fn fix(&mut self, object: u16, element: usize) {

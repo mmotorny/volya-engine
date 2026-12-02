@@ -70,9 +70,10 @@ pub trait PhysicsWorld {
     fn has_shell(&self, object: u16) -> bool;
     /// An element's body; `None` when the shell isn't active.
     fn body(&self, object: u16, element: usize) -> Option<Body>;
-    /// The shell's force application (3.1).
+    /// The shell's force application (3.1), which makes it active (`resting` 7.3).
     fn apply_force(&mut self, object: u16, force: Vec3);
-    /// An element's force application (4.1).
+    /// An element's force application (4.1), which makes the shell active
+    /// when the element is not fixed (`resting` 7.3).
     fn apply_element_force(&mut self, object: u16, element: usize, force: Vec3);
     /// The shell's waking (`resting` 2): every body switched on, the shell
     /// made active in the world.

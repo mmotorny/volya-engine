@@ -14,6 +14,7 @@ fn element(bone: Option<usize>) -> Element {
         geometries: Vec::new(),
         mass: Mass::Parts(Vec::new()),
         motion: Motion::default(),
+        rest: Default::default(),
     }
 }
 

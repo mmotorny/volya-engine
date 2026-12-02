@@ -60,7 +60,9 @@ fn activation_2_1_places_bodies_at_their_mass_centres() {
     assert_eq!((f.mass, f.gravity), (FIXED_MASS, false));
     assert!(leaf.gravity);
     // physics-resting.md 1: skeleton flags 0, switched off.
-    assert!(!leaf.enabled && !f.enabled && s.resting);
+    assert!(!leaf.enabled && !f.enabled && !s.any_switched_on(&solver));
+    // `resting` 5.1, 5.2: the default values, counter N + W (W = 0).
+    assert_eq!(s.rest_state(1).unwrap().counter, 64);
 }
 
 #[test]
@@ -122,7 +124,7 @@ fn waking_root_3_1_and_the_motor_root_2_2() {
             "{after:?} {before:?}"
         );
     }
-    assert!(s.body(solver, 1).unwrap().enabled && !s.resting);
+    assert!(world.resting_count(id).is_some() || s.any_switched_on(solver));
     // The frame's body does not move.
     let f = s.body(solver, 0).unwrap();
     assert_eq!(f.linear, [0.0; 3]);
@@ -159,10 +161,11 @@ fn motion_2_4_divisors_and_drags_slow_a_falling_shell() {
     let v = world.get(id).unwrap().body(solver, 1).unwrap().linear[1];
     let free = -19.62 * 0.01 * 10.0;
     assert!(v < 0.0 && v > free + 1e-3, "{v} vs {free}");
-    // Each step divides the last velocity by 1.01 before gravity's 0.1962.
+    // `resting` 5.6: after each step gravity's 0.1962 is added, the
+    // velocity divided by 1.01.
     let mut want = 0.0f32;
     for _ in 0..10 {
-        want = want / 1.01 - 0.1962;
+        want = (want - 0.1962) / 1.01;
     }
     assert!((v - want).abs() < 0.01, "{v} vs {want}");
 }
@@ -255,4 +258,105 @@ fn a_destroyed_objects_shell_is_deleted_with_its_actions() {
         (body.position, body.mass, body.enabled),
         (first.position, first.mass, first.enabled)
     );
+}
+
+/// A door awake from its spawn, its leaf hanging on its hinge.
+fn awake_door() -> (World<OdeShell, OdeSolver>, crate::physics::ObjectId) {
+    let shell = door_shell(SKELETON_ACTIVE);
+    let mut world: World<OdeShell, OdeSolver> =
+        World::new(OdeSolver::new(), INITIAL_STEP, LIBRARY_ITERATIONS, -100.0);
+    let params = *world.params();
+    let mut s = world.solver_mut().activate_shell(&params, &shell);
+    s.set_owner();
+    let id = world.add(s);
+    world.activate(id).unwrap();
+    (world, id)
+}
+
+/// Steps until the shell rests; the steps taken.
+fn until_rest(world: &mut World<OdeShell, OdeSolver>, id: crate::physics::ObjectId) -> u32 {
+    for k in 1..=2000 {
+        world.step(0, 0);
+        if !world.is_active(id) {
+            return k;
+        }
+    }
+    panic!("never at rest");
+}
+
+/// `resting` 3, 5.5 – 5.7, 6.1, 6.2: an awake shell whose bodies come to
+/// rest leaves the active objects, listed with 10; its bodies are off and
+/// drawn at their last poses; its object stops being processed at its next
+/// full transform.
+#[test]
+fn resting_6_1_a_still_shell_comes_to_rest() {
+    let (mut world, id) = awake_door();
+    let steps = until_rest(&mut world, id);
+    assert!(steps > 1, "{steps}");
+    assert_eq!(world.resting_count(id), Some(crate::physics::RESTING_COUNT));
+    let (s, solver) = world.with_solver(id);
+    let s = s.unwrap();
+    assert!(!s.any_switched_on(solver));
+    for e in 0..2 {
+        assert!(s.rest_state(e).unwrap().flag);
+        let body = s.frame(solver, e).unwrap();
+        let drawn = s.drawn_frame(solver, e, 0.3).unwrap();
+        assert!(
+            (0..4).all(|r| (0..4).all(|c| (drawn[r][c] - body[r][c]).abs() < 1e-5)),
+            "{drawn:?} {body:?}"
+        );
+    }
+    // 6.2: activation −1, joining +1, leaving −1; the owner still holds its
+    // reference until the transform is taken.
+    assert_eq!(s.processing(), -1);
+    assert!(s.processed());
+    s.transform_taken();
+    assert!(!s.processed() && s.processing() == 0);
+    // Not stepped: the counters stay.
+    let counter = s.rest_state(1).unwrap().counter;
+    world.step(0, 0);
+    let s = world.get(id).unwrap();
+    assert_eq!(s.rest_state(1).unwrap().counter, counter);
+}
+
+/// `resting` 7.1, 7.4: woken as a whole, its flags still set, a shell left
+/// still rests again after the next step; made active, its object is
+/// processed again.
+#[test]
+fn resting_7_1_woken_and_left_still_it_rests_after_one_step() {
+    let (mut world, id) = awake_door();
+    until_rest(&mut world, id);
+    let (s, solver) = world.with_solver(id);
+    let s = s.unwrap();
+    s.transform_taken();
+    s.wake(solver);
+    assert!(s.any_switched_on(solver));
+    world.activate(id).unwrap();
+    assert_eq!(world.resting_count(id), None);
+    let s = world.get(id).unwrap();
+    assert!(s.processed() && s.processing() == 0);
+    world.step(0, 0);
+    assert!(!world.is_active(id));
+    assert_eq!(world.resting_count(id), Some(crate::physics::RESTING_COUNT));
+}
+
+/// `resting` 7.3: a force on a resting shell switches the element's body
+/// on, and the shell is made active; a push too fast for the rest test
+/// keeps it awake. A fixed element takes no force.
+#[test]
+fn resting_7_3_a_force_wakes_the_shell() {
+    let (mut world, id) = awake_door();
+    until_rest(&mut world, id);
+    let (s, solver) = world.with_solver(id);
+    let s = s.unwrap();
+    assert!(!s.apply_element_force(solver, 0, [0.0, 0.0, 100.0]));
+    assert!(!s.any_switched_on(solver));
+    assert!(!s.apply_force(solver, [0.0, 0.0, 1e-8]));
+    assert!(s.apply_force(solver, [400.0, 0.0, 0.0]));
+    assert!(s.body(solver, 1).unwrap().enabled && !s.body(solver, 0).unwrap().enabled);
+    world.activate(id).unwrap();
+    for _ in 0..5 {
+        world.step(0, 0);
+        assert!(world.is_active(id));
+    }
 }

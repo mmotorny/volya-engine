@@ -480,3 +480,43 @@ fn inverse_rigid_undoes_a_transform() {
     let p = transform_point(&multiply(&m, &inverse_rigid(&m)), [4.0, 5.0, 6.0]);
     assert!(close(p, [4.0, 5.0, 6.0]), "{p:?}");
 }
+
+/// `resting` 5.1: the physics object's and the hanging lamp's builds give
+/// every element the `[disable]` rest values; the skeleton object's does
+/// not.
+#[test]
+fn rest_values_resting_5_1() {
+    let mut model = door();
+    let plain = physics_object(&model, &record(3, "", None), &materials())
+        .unwrap()
+        .unwrap();
+    assert!(
+        plain
+            .elements
+            .iter()
+            .all(|e| e.rest == RestValues::default())
+    );
+    model.user_data = Some(
+        ltx::parse(b"[disable]\nlinear_factor = 0.5\nangular_factor = 0.5\nchange_count = 1\n")
+            .unwrap(),
+    );
+    let want = RestValues::of_user_data(model.user_data.as_ref().unwrap()).unwrap();
+    assert_eq!((want.position, want.count), (0.0005, 128));
+    for t in [0, 3] {
+        let s = physics_object(&model, &record(t, "", None), &materials())
+            .unwrap()
+            .unwrap();
+        assert!(s.elements.iter().all(|e| e.rest == want), "type {t}");
+    }
+    let lamp = LampRecord {
+        light_flags: LAMP_PHYSICS,
+        fixed_bones: "",
+        custom_data: None,
+        transform: IDENTITY,
+        bone_state: BoneState::default(),
+    };
+    let s = hanging_lamp(&model, &lamp, &materials()).unwrap().unwrap();
+    assert!(s.elements.iter().all(|e| e.rest == want));
+    let s = skeleton_object(&model, 0, IDENTITY, BoneState::default(), &materials()).unwrap();
+    assert!(s.elements.iter().all(|e| e.rest == RestValues::default()));
+}

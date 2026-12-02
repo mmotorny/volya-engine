@@ -9,11 +9,15 @@
 //! accumulator (2.2) and `ph_frequency` (2.3), the order of one step (3), the
 //! per-step actions (4.3), the rest pass (4.4), the floor (4.5) and freezing
 //! (5). Contacts and solving go through [`Solver`]; what it steps through
-//! [`Object`] and [`Updater`].
+//! [`Object`] and [`Updater`]. A shell whose bodies are all switched off
+//! after a step comes to rest and leaves the active objects, and making it
+//! active again counts in its processing (docs/behavior/physics-resting.md
+//! 6, 7.1; the rest test is [`rest`]'s).
 
 pub mod bone_callbacks;
 pub mod contacts;
 pub mod ode;
+pub mod rest;
 pub mod shell;
 #[cfg(test)]
 mod tests;
@@ -78,6 +82,9 @@ pub struct Params {
     /// speed: none (1.3).
     pub surface_layer: f32,
     pub max_correcting_speed: f32,
+    /// The world's rest-pass countdown *W* (physics-resting.md 5.1): 0
+    /// before the first step; during a step's post-step work 0 … 63.
+    pub rest_countdown: u32,
 }
 
 impl Params {
@@ -94,6 +101,7 @@ impl Params {
             relaxation: RELAXATION,
             surface_layer: SURFACE_LAYER,
             max_correcting_speed: f32::INFINITY,
+            rest_countdown: 0,
         }
     }
 
@@ -131,8 +139,13 @@ pub trait Object {
     fn pre_step(&mut self, params: &Params);
     /// Step item 8, after its group is reset: reads the solved state and
     /// moves its bounds; returns whether all its bodies are switched off
-    /// (resting, 4.4).
+    /// (resting, 4.4): a shell then leaves the active objects.
     fn post_step(&mut self, params: &Params) -> bool;
+    /// It joined the active objects, or left them (physics-resting.md 6.2:
+    /// a shell's processing count follows); not when set aside or put
+    /// back (7.1).
+    fn joined_active(&mut self) {}
+    fn left_active(&mut self) {}
     /// Freezing set it aside, or unfreezing made it active again (5).
     fn set_aside(&mut self) {}
     fn restore(&mut self) {}
@@ -255,15 +268,18 @@ impl<O> Active<'_, O> {
             (&mut b[0].object, &mut a[j].object)
         }
     }
+}
 
-    /// Makes the object at `i` active (physics-contacts.md 1.2, 1.5): off
-    /// the resting list (physics-resting.md) and
-    /// appended to the end of the active objects. Returns its position.
+impl<O: Object> Active<'_, O> {
+    /// Makes the object at `i` active (physics-contacts.md 1.2, 1.5;
+    /// physics-resting.md 7.1, 7.2): off the resting list and appended to
+    /// the end of the active objects. Returns its position.
     pub fn wake(&mut self, i: usize) -> usize {
         let id = self.entries[i].id;
         self.resting.retain(|&(r, _)| r != id);
         let mut e = self.entries.remove(i);
         e.state = State::Active;
+        e.object.joined_active();
         self.entries.push(e);
         self.entries.len() - 1
     }
@@ -347,7 +363,6 @@ pub struct World<O, S> {
     /// The time factor `k`: always 1 (2.2).
     time_factor: f32,
     counter: u64,
-    rest_pass: u32,
     frozen: bool,
     stepping: bool,
     next_id: u32,
@@ -373,7 +388,6 @@ impl<O: Object, S: Solver<O>> World<O, S> {
             accumulator: 0.0,
             time_factor: 1.0,
             counter: 0,
-            rest_pass: 0,
             frozen: false,
             stepping: false,
             next_id: 0,
@@ -498,11 +512,11 @@ impl<O: Object, S: Solver<O>> World<O, S> {
         self.objects.iter().find(|e| e.id == id)
     }
 
-    /// Makes an object active, also one set aside while frozen (5); it
-    /// leaves the resting list (4.4). One not active is appended to the end
-    /// of the active objects, as a contact's wake is
-    /// (physics-contacts.md 1.2, 1.5; our reading for every
-    /// activation).
+    /// Makes an object active (physics-resting.md 7.1): one set aside while
+    /// frozen (5) is only put back; another not active leaves the resting
+    /// list (4.4), is appended to the end of the active objects, as a
+    /// contact's wake is (physics-contacts.md 1.2, 1.5), and joins them
+    /// ([`Object::joined_active`]).
     pub fn activate(&mut self, id: ObjectId) -> Result<(), Fatal> {
         let Some(i) = self.objects.iter().position(|e| e.id == id) else {
             return Ok(());
@@ -510,12 +524,17 @@ impl<O: Object, S: Solver<O>> World<O, S> {
         if !self.objects[i].object.has_geometry() {
             return Err(Fatal("trying to activate destroyed or not created object!"));
         }
-        if self.objects[i].state != State::Active {
-            let mut e = self.objects.remove(i);
-            e.state = State::Active;
-            self.objects.push(e);
+        match self.objects[i].state {
+            State::Active => {}
+            State::SetAside => self.objects[i].state = State::Active,
+            State::Idle | State::Inactive => {
+                let mut e = self.objects.remove(i);
+                e.state = State::Active;
+                e.object.joined_active();
+                self.objects.push(e);
+                self.resting.retain(|&(r, _)| r != id);
+            }
         }
-        self.resting.retain(|&(r, _)| r != id);
         Ok(())
     }
 
@@ -536,6 +555,9 @@ impl<O: Object, S: Solver<O>> World<O, S> {
         };
         if e.state == State::SetAside {
             return Err(Fatal("can not deactivate freezed !!!"));
+        }
+        if e.state == State::Active {
+            e.object.left_active();
         }
         e.state = State::Inactive;
         self.resting.retain(|&(r, _)| r != id);
@@ -652,10 +674,10 @@ impl<O: Object, S: Solver<O>> World<O, S> {
     /// frozen world for the objects it put back (5).
     pub fn step(&mut self, start_ms: u64, end_ms: u64) {
         self.stepping = true;
-        let params = self.params;
         // 1. The rest pass (4.4, as the review reads it: a count of 0 is
-        // handled, a higher one drops).
-        if self.rest_pass == 0 {
+        // handled, a higher one drops) when the countdown is 0; it then
+        // restarts at 64 and drops by 1 (physics-resting.md 5.1).
+        if self.params.rest_countdown == 0 {
             let objects = &mut self.objects;
             self.resting.retain_mut(|(id, count)| {
                 if *count > 0 {
@@ -667,8 +689,10 @@ impl<O: Object, S: Solver<O>> World<O, S> {
                 }
                 false
             });
+            self.params.rest_countdown = REST_PASS_PERIOD;
         }
-        self.rest_pass = (self.rest_pass + 1) % REST_PASS_PERIOD;
+        self.params.rest_countdown -= 1;
+        let params = self.params;
         // 2.
         self.counter += 1;
         // 3.
@@ -713,16 +737,26 @@ impl<O: Object, S: Solver<O>> World<O, S> {
         );
         self.timers.solver += (self.perf)() - solver;
         self.timers.steps += 1;
-        // 8, with the floor (4.5) and resting (4.4).
+        // 8, with resting (4.4; physics-resting.md 6.1: the shell leaves the
+        // active objects and is listed unless already) and the floor (4.5)
+        // for those still active.
         for e in self.objects.iter_mut().filter(|e| e.state == State::Active) {
             let resting = e.object.post_step(&params);
             let kind = e.object.kind();
-            if kind == Kind::Shell && resting && !self.resting.iter().any(|&(r, _)| r == e.id) {
-                self.resting.push((e.id, RESTING_COUNT));
+            if kind == Kind::Shell && resting {
+                e.state = State::Idle;
+                e.object.left_active();
+                if !self.resting.iter().any(|&(r, _)| r == e.id) {
+                    self.resting.push((e.id, RESTING_COUNT));
+                }
+                continue;
             }
             if e.object.height() < self.floor {
                 match kind {
-                    Kind::Shell => e.state = State::Inactive,
+                    Kind::Shell => {
+                        e.state = State::Inactive;
+                        e.object.left_active();
+                    }
                     Kind::Character => e.object.below_floor(),
                 }
             }
