@@ -71,7 +71,8 @@ and `bone_model = bip01` [SM-1, SM-1b]. `[stalker_movement_speeds]` (metres per 
 
 - When a stalker's section is loaded, the section named by its `movement_speeds` is read: all 19 keys above, each
   without a presence test (so a missing one is fatal, `ltx-config`) [SM-3]. The 19 values are read once per section
-  name and shared by every stalker naming it [SM-3].
+  name and shared by every stalker naming it [SM-3]. `movement_speeds` itself is read without a presence test too: a
+  stalker section without it is fatal (`ltx-config`) [SM-3b].
 - `max_left_torso_angle` and `max_right_torso_angle` are read in degrees, each only when present, else 90 and 60
   [SM-13d].
 - `bone_head`, `bone_shoulder` and `bone_spin` name the bones turned with the head (section 6) [SM-14].
@@ -167,8 +168,8 @@ detail path, let *e* be the entry of the stalker's current point [SM-8]:
 
 - *e* has speed 0 (a stand point): in free, the body and head targets become the heading of the current segment
   and the head turn rate becomes the body turn rate in force; if the body heading is then not within 0.001 of the
-  segment heading and the point is new, *e* is kept. Otherwise (and always in danger or panic) the entry of the
-  next point is used [SM-8, SM-8b].
+  segment heading and the point is **new** (below), *e* is kept. Otherwise (and always in danger or panic) the entry
+  of the next point is used [SM-8, SM-8b, SM-8d].
 - *e* moves, in panic: if the body heading is more than π/16 from the segment heading, the danger entry with the same
   other bits is used instead [SM-8].
 - *e* moves, in free: if the body heading is more than π/16 from the segment heading, the stalker stops to turn:
@@ -177,6 +178,15 @@ detail path, let *e* be the entry of the stalker's current point [SM-8]:
 - When a stand point's own entry would be replaced by the next point's but the point is the path's last, its own
   entry is kept, in every mental state [SM-8c].
 - in danger, *e* is used as it is [SM-8].
+
+The stalker remembers at most one point index; a stand point is new when its index is not the remembered one. The
+memory is cleared when the stalker's movement is reinitialised, and each time this step runs, at its start (before
+the movement type is tested), when the detail path has no points or the index of its current point is not the
+remembered one. It is set to the current point's index whenever a stand point's own entry is not kept by the free
+rule above: in danger and panic at once, in free once the body is aligned or the point is no longer new, whether or
+not a next point exists [SM-8d, SM-8c]. So after the stalker has left a stand point, the next time this step runs
+clears the memory. The memory holds an index, not a point: a newly built path (current from point 0, 5.4) whose
+current point has the remembered index counts that point as not new [SM-8d, SM-11e].
 
 The chosen entry gives the stalker's speed and body turn rate, and its code the **current** states: body standing if
 the code has 0x08 (else crouch), mental danger / free / panic from 0x40 / 0x80 / else, movement stand if the code's
@@ -224,8 +234,9 @@ SM-10].
 - **Candidates**: the travel entries whose code has no bit outside the wanted mask; of those whose code also has no
   bit outside the allowed mask, the fastest and the slowest are noted [SM-11]. For every departure, and for the arrival at each inner
   key point (5.2), every candidate is tried; for the arrival at the end, every candidate when the desired direction
-  is set, otherwise a single entry of speed 0 and turn rates 2π (the arrival direction then does not matter) [SM-11,
-  SM-11j]. With no candidate the build fails [SM-11].
+  is set, otherwise a single entry of speed 0, turn rates 2π and code 0xffffffff, a code no travel entry has (the
+  arrival direction then does not matter; **believed**: no point carries that code, 5.4) [SM-11, SM-11j, SM-11m].
+  With no candidate the build fails [SM-11].
 - The detail path type (X 3) is read but every value builds the same path [SM-11e].
 
 ### 5.2 Key points
@@ -269,13 +280,32 @@ would reverse the direction; no entry has one [SM-11c, SM-1].
 
 - An arc of length *L* above 0.1 m and angle *θ* is sampled at *n* = min(⌊10 *L* + 1.5⌋, ⌊10 |*θ*| / *w* + 1.5⌋)
   equal angular steps, each sample followed through the level graph from the previous one (the arc fails when a
-  sample leaves it); a shorter arc is a single point [SM-11d]. The straight piece is followed by the straight walk,
-  with a point where it crosses into each next vertex (**believed** from the walk's structure) [SM-11d].
+  sample leaves it) [SM-11d]. Samples start at the arc's state position: the first arc adds *n* + 1 points, from the
+  departure position to its tangent point; the second arc is sampled from the arrival position back toward its
+  tangent point, *n* points without the tangent point, added in reverse order, so that it ends at the arrival
+  position [SM-11n]. An arc of length at most 0.1 m is a single point at its state's position [SM-11o]. The straight
+  piece is followed by the straight walk, with a point where it crosses into each next vertex (**believed** from the
+  walk's structure) and a point at its end, the second circle's tangent point [SM-11d, SM-11p].
+- Points are added without testing whether they coincide with the point before, with one exception: the single point
+  of a short second arc is not added when the path has no point yet or its last point lies within 10⁻⁷ of it in x, in
+  z and in height (**believed**: every point's height is 0 while the path is built; each part writes height 0, and
+  heights are set afterwards) [SM-11o, SM-11p, SM-11g]. **Disputed in review:** the test is against the points of
+  the stretch being built (each departure–arrival attempt collects its own points before they join the path), not the
+  whole path; by then that list always holds the straight piece's end, so the "no point yet" case does not arise.
+  **Disputed in review:** not every part writes height 0: the samples of an arc longer than 0.1 m get no height
+  when built (unestablished until heights are set); the straight piece's end, the point the test meets, is written
+  with height 0, so the outcome stated here holds. An arrival entry of speed 0 has a turning circle of radius 0
+  centred on the arrival position, so its arc is short and the straight piece ends at the arrival position: that arc
+  adds no point (**believed**: the tangent point of a radius-0 circle is computed as exactly its centre) [SM-11o,
+  SM-11p].
 - After each stretch but the last is built, its last point is dropped when its x–z distance to the point before it
   is below 10⁻⁷; the x–z direction of the last segment that then remains becomes the next stretch's departure
   direction, and the stretch's last point is dropped (the next stretch starts there) [SM-11k].
-- Points of the first arc carry the departure entry's code, the straight piece the fastest allowed entry's, the second
-  arc the arrival entry's (**believed**: the code is the one passed while each part is built) [SM-11b].
+- Points of the first arc carry the departure entry's code, those of the straight piece the fastest allowed entry's,
+  those of the second arc the arrival entry's [SM-11b, SM-11b2]. So the code 0xffffffff of the end's speed-0 arrival
+  entry (5.1) is carried by no point (**believed**, as above): the path's last point is then the straight piece's,
+  with the fastest allowed entry's code [SM-11m, SM-11o, SM-11p]. **Disputed in review:** that holds with the
+  extrapolation flag off; with it on, the points the extension adds follow it.
 - Each point holds its position, its level vertex and its code; its height is the height of its level vertex's plane
   (CH-8) at the point's x and z [SM-11g]. The number X 4.2's `location_on_path` returns with each point is that
   point's level vertex (static: the value is the point's vertex field, and the one returned without a path is the
@@ -430,8 +460,8 @@ SM-18, SM-17e].
 - Which of the 0x4000… entries' bit means backward, and why they exist (2).
 - The look-around rules of the sight types 5, 6 and 8 (6.2); the state that suspends the per-frame turning (6.4); the
   extra aiming heading and pitch of the bones (6.5); the frame of the bone rotation (6.5).
-- The codes of straight-piece points and the point placement of the straight walk (5.4); the comparison choosing a
-  corner position (5.2).
+- The point placement of the straight walk (5.4); that points have height 0 while the path is built and that the
+  tangent point of a radius-0 circle is exactly its centre (5.4); the comparison choosing a corner position (5.2).
 - That the frame update runs every rendered frame (conventions); the spawn heading's source field (6.4).
 - Patrol paths' extrapolation flag and the game and patrol pipelines (CH-9).
 - The states of an active body in which a stalker that reached its path's last point keeps moving (6.1).
@@ -456,3 +486,7 @@ SM-18, SM-17e].
 - No leaked source code, derived projects or third-party documentation of the engine were used. The turn–straight–turn
   construction is the generic shortest-path curve for a vehicle with a minimum turning radius (Dubins, 1957), used
   here only to name what the binary computes.
+
+## Gaps found in review
+
+- The travel codes of the points the extrapolation adds past the built path's last point (5.4).
