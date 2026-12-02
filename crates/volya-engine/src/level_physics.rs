@@ -214,8 +214,9 @@ struct LevelShell {
     id: ObjectId,
     /// The joints made, by the name of the bone each was made from.
     joints: Vec<(String, JointId)>,
-    /// Its boxes in their elements' frames, with their materials.
-    boxes: Vec<(usize, Shape, u32)>,
+    /// Its boxes in their elements' frames, with their materials and the
+    /// bones that made their elements.
+    boxes: Vec<(usize, Shape, u32, Option<usize>)>,
     /// Its physics part as scripts read it (script API M 5.4, `mass`).
     physics: crate::script::game_object::Physics,
     /// The shell as script API Y's members see it (`PhysicsShell::of_shell`).
@@ -1043,7 +1044,7 @@ impl LevelPhysics {
             .flat_map(|(i, e)| {
                 (e.geometries.iter())
                     .filter(|g| matches!(g.shape, Shape::Box { .. }))
-                    .map(move |g| (i, g.shape, e.material))
+                    .map(move |g| (i, g.shape, e.material, e.bone))
             })
             .collect();
         let step = self.world.params().step;
@@ -1373,12 +1374,70 @@ impl LevelPhysics {
         }
     }
 
+    /// The shells whose world bounds the segment from `origin` along the
+    /// unit `dir` for `length` metres meets, of online objects
+    /// (`online(id)`): their objects' ids and their indices for
+    /// [`LevelPhysics::shell_entries`].
+    pub fn shells_along(
+        &self,
+        origin: Vec3,
+        dir: Vec3,
+        length: f32,
+        mut online: impl FnMut(u16) -> bool,
+        mut visit: impl FnMut(u16, usize),
+    ) {
+        let inv_dir = dir.map(|d| 1.0 / d);
+        for (k, s) in self.shells.iter().enumerate() {
+            if s.boxes.is_empty() || !online(s.object) {
+                continue;
+            }
+            let Some(LevelBody::Shell(body)) = self.world.get(s.id) else {
+                continue;
+            };
+            if let Some(bounds) = body.world_bounds()
+                && !crate::crosshair::ray_aabb(origin, dir, inv_dir, bounds, length, 1e-4)
+            {
+                continue;
+            }
+            visit(s.object, k);
+        }
+    }
+
+    /// Every box of shell `k` (of [`LevelPhysics::shells_along`]) whose
+    /// element a bone made, where its body holds it: the distance along
+    /// the unit `dir` from `origin` where the ray enters it from outside,
+    /// with the bone and the material's index.
+    pub fn shell_entries(
+        &self,
+        k: usize,
+        origin: Vec3,
+        dir: Vec3,
+        mut visit: impl FnMut(f32, usize, u32),
+    ) {
+        let Some(s) = self.shells.get(k) else {
+            return;
+        };
+        self.shell_boxes_of_bones(s, |b, bone| {
+            if let Some(bone) = bone
+                && let Some(d) = b.ray(origin, dir).filter(|&d| d > 0.0)
+            {
+                visit(d, bone, b.material);
+            }
+        });
+    }
+
     fn shell_boxes(&self, s: &LevelShell, mut visit: impl FnMut(BodyBox)) {
+        self.shell_boxes_of_bones(s, |b, _| visit(b));
+    }
+
+    /// [`LevelPhysics::shell_boxes`] with the bone that made each box's
+    /// element.
+    fn shell_boxes_of_bones(&self, s: &LevelShell, mut visit: impl FnMut(BodyBox, Option<usize>)) {
         let Some(LevelBody::Shell(body)) = self.world.get(s.id) else {
             return;
         };
         let solver = self.world.solver();
-        for &(e, shape, material) in &s.boxes {
+        for &(e, shape, material, bone) in &s.boxes {
             let Shape::Box {
                 axes,
                 centre,
@@ -1390,7 +1449,7 @@ impl LevelPhysics {
             let Some(frame) = body.frame(solver, e) else {
                 continue;
             };
-            visit(BodyBox {
+            let b = BodyBox {
                 centre: transform_point(&frame, centre),
                 axes: axes.map(|a| {
                     let w = turn(&frame, a);
@@ -1398,7 +1457,8 @@ impl LevelPhysics {
                 }),
                 half_size,
                 material,
-            });
+            };
+            visit(b, bone);
         }
     }
 }

@@ -268,6 +268,9 @@ pub struct LoadedModel {
     /// bone-physics.md 2.2), for the crosshair's pick; empty when not
     /// given.
     shapes: Box<[Option<UsedShape>]>,
+    /// Each bone's game material name as stored (bone-physics.md 6), for
+    /// the bullets' contacts (bullet-flight.md 5.3); empty when not given.
+    materials: Box<[Box<str>]>,
 }
 
 impl LoadedModel {
@@ -300,6 +303,7 @@ impl LoadedModel {
             binds,
             parents: Box::default(),
             shapes: Box::default(),
+            materials: Box::default(),
         }
     }
 
@@ -307,6 +311,17 @@ impl LoadedModel {
     pub fn with_shapes(mut self, shapes: Box<[Option<UsedShape>]>) -> Self {
         self.shapes = shapes;
         self
+    }
+
+    /// The model with its bones' game material names.
+    pub fn with_materials(mut self, materials: Box<[Box<str>]>) -> Self {
+        self.materials = materials;
+        self
+    }
+
+    /// Bone `i`'s game material name, if the names were given.
+    pub fn bone_material(&self, i: usize) -> Option<&str> {
+        self.materials.get(i).map(|m| &**m)
     }
 
     /// Bone `i`'s used shape, if it has one (and the shapes were given).
@@ -436,10 +451,14 @@ pub fn add_model(
     let shapes = (model.bones.iter())
         .map(|b| b.physics.shape.used())
         .collect();
+    let materials = (model.bones.iter())
+        .map(|b| b.physics.material.as_str().into())
+        .collect();
     Ok(
         LoadedModel::new(names.add(path), model.header, meshes.into(), &bones)
             .with_parents(parents)
-            .with_shapes(shapes),
+            .with_shapes(shapes)
+            .with_materials(materials),
     )
 }
 

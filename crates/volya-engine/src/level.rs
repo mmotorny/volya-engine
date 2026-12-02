@@ -80,6 +80,10 @@ use crate::core::talk::TalkSides;
 use crate::core::vfs::{self, Vfs};
 use crate::core::visibility::{Frustum, Sectors};
 use crate::core::weapons::dispersion::{self, CameraSpeed};
+use crate::core::weapons::flight::{
+    self, BulletFlight, Contact, ElementHit, FlightSettings, FlightWorld, FlyingBullet, Living,
+    Target as BulletTarget,
+};
 use crate::core::weapons::throwing::{ThrowConfig, ThrowEvent, ThrowHolder};
 use crate::core::weapons::{
     self, DispersionConfig, FireConfig, FireEffect, FireFrame, PlayerAim, PlayerDispersion,
@@ -463,6 +467,8 @@ pub struct LevelScreen {
     /// The shot dispersion's keys and the player's state for it
     /// (weapon-dispersion.md).
     dispersion: LevelDispersion,
+    /// The bullets in flight (bullet-flight.md).
+    bullets: LevelBullets,
     /// `f_time_delta` (script API B 3.3), seconds: the weapons' frame time
     /// (weapon-firing.md, conventions).
     frame_time: f32,
@@ -2078,6 +2084,8 @@ pub struct NewGameLoad {
     doors: Option<LevelDoors>,
     /// `[inventory] take_dist` (use-action.md 2.2), read with the objects.
     take_dist: Option<f32>,
+    /// `[bullet_manager]` (bullet-flight.md 1.3), read with the objects.
+    flight: Option<FlightSettings>,
     /// What the player's hint reads from the configuration
     /// (hud-pickup-hint.md 1.3), read with the objects.
     hint_config: Option<HintConfig>,
@@ -2872,6 +2880,9 @@ impl NewGameLoad {
                 self.talk = Some(LevelTalk::default());
                 let take_dist = data.system.read("inventory", "take_dist")?;
                 self.take_dist = Some(volya_engine_formats::ltx::value::float(take_dist));
+                // bullet-flight.md 1.3: at the end of the level's loading
+                // (ours: with the objects), the bullet list empty.
+                self.flight = Some(FlightSettings::read(&data.system)?);
                 self.hint_config = Some(HintConfig::read(&data.system));
                 sound.check(tree, &data.aliases)?;
                 self.sound = Some(sound);
@@ -3309,6 +3320,7 @@ impl NewGameLoad {
         let detectors = earlier(self.detectors, "detectors")?;
         let mut doors = earlier(self.doors, "objects")?;
         let take_dist = earlier(self.take_dist, "objects")?;
+        let flight = earlier(self.flight, "objects")?;
         let hint_config = earlier(self.hint_config, "objects")?;
         let talk = earlier(self.talk, "objects")?;
         let physics = earlier(self.physics, "physics world")?;
@@ -3423,6 +3435,10 @@ impl NewGameLoad {
             weapon_motions: HashMap::new(),
             weapon_fire: HashMap::new(),
             dispersion: LevelDispersion::default(),
+            bullets: LevelBullets {
+                flight: Some(BulletFlight::new(flight)),
+                clock: None,
+            },
             frame_time: 0.0,
             throw_configs: HashMap::new(),
             time_delta: 0,
@@ -3911,6 +3927,7 @@ impl LevelScreen {
         let elapsed = now.saturating_sub(self.last);
         let dt = (elapsed as f32 / 1000.0).min(MAX_STEP);
         self.last = now;
+        self.bullets_hand_over();
         // The previous frame's drawing gathers its objects after that
         // frame's sound rules (sound-weather-ambient.md 4.3): the player's
         // sky rays from where it ended, before this frame moves anything.
@@ -4088,8 +4105,12 @@ impl LevelScreen {
                     FireEffect::Sound(_) => {}
                     // TODO(#1748): the shot camera effect (WP-5).
                     FireEffect::Shot | FireEffect::FiringStopped => {}
-                    // TODO(#1749): bullet flight (WP-6).
-                    FireEffect::Bullet(_) => {}
+                    // bullet-flight.md 1.2: made in this frame.
+                    FireEffect::Bullet(b) => {
+                        if let Some(flight) = &mut self.bullets.flight {
+                            flight.fire(b, self.frame);
+                        }
+                    }
                 }
             }
             // The player dies (sound-player-body.md 6: believed once, as
@@ -4218,6 +4239,7 @@ impl LevelScreen {
         // The leaves where their shells now hold them, for the next
         // frame's pick.
         self.doors.sync(&self.physics.borrow());
+        self.bullets_frame();
     }
 
     /// The player's transform (sound-weather-ambient.md 4.3): at its feet,
@@ -4612,6 +4634,59 @@ impl LevelScreen {
         self.crosshair.update(&pick, self.take_dist, now, character);
         // hud-pickup-hint.md 1.2: right after the record.
         self.player_hint = self.choose_hint();
+    }
+
+    /// The bullets' hand-over (bullet-flight.md 2.1 step 1), at the start
+    /// of the level's frame update.
+    fn bullets_hand_over(&mut self) {
+        let Some(flight) = &mut self.bullets.flight else {
+            return;
+        };
+        // TODO(#1750): the contacts' hits and effects (WP-7).
+        drop(flight.hand_over());
+        // TODO(#1751): the copy of the bullets the tracers draw (WP-8).
+    }
+
+    /// The bullet update (bullet-flight.md 2.1 step 2, 2.2) after the
+    /// frame's update, in which the shots were made (believed, section 9),
+    /// on the milliseconds the global timer advanced since the previous
+    /// one.
+    fn bullets_frame(&mut self) {
+        let Some(flight) = &mut self.bullets.flight else {
+            return;
+        };
+        let last = self.bullets.clock.replace(self.global_ms);
+        let advanced = self
+            .global_ms
+            .saturating_sub(last.unwrap_or(self.global_ms)) as u32;
+        let shared = self.simulation.borrow();
+        let sim = shared.simulation.as_ref();
+        let record = |id: u16| sim.and_then(|s| s.object(id));
+        let online = |id: u16| record(id).is_none_or(|o| o.online);
+        // bullet-flight.md 4.2: a living stalker; another character passes
+        // at once.
+        let characters = (self.world.objects.instances.iter().enumerate())
+            .filter(|(_, i)| is_character(i.kind) && online(i.id))
+            .map(|(k, i)| {
+                let health = (record(i.id).and_then(|o| o.record.object.creature()))
+                    .map_or(1.0, |c| c.health);
+                let stalker = i.kind == record::Kind::Stalker && health > 0.0;
+                (k, stalker)
+            })
+            .collect();
+        let physics = self.physics.borrow();
+        let mut world = BulletTargets {
+            collision: &self.collision,
+            world: &self.world,
+            placements: &self.placements,
+            motions: &self.motions,
+            physics: &physics,
+            online: &online,
+            characters,
+        };
+        flight.update(advanced, self.frame, &mut world, &self.random);
+        // TODO(#143): the whines' sounds (S20).
+        drop(flight.take_whines());
     }
 
     pub fn detectors(&self) -> &PlayerDetectors {
@@ -7495,6 +7570,141 @@ impl LevelScreen {
 
 /// Whether an object of kind `kind` is a character (use-action.md
 /// conventions: it has an inventory of its own; the player aside).
+/// The level's bullets (bullet-flight.md): read with the objects; none in
+/// fixtures without a configuration.
+#[derive(Default)]
+struct LevelBullets {
+    flight: Option<BulletFlight>,
+    /// The global clock at the previous bullet update, ms.
+    clock: Option<u64>,
+}
+
+/// The shells' keys in [`BulletTargets`] start here; the characters' are
+/// their instance indices.
+const SHELL_KEYS: usize = 1 << 31;
+
+/// What a bullet's ray meets (bullet-flight.md 3.2): the level mesh and,
+/// of the objects with a skeleton collision form (particle-collision.md
+/// 3.3), those the crosshair's pick tests ([`crosshair`]): the online
+/// characters by their bones' shapes in their current poses and the
+/// shells by their boxes where their bodies hold them.
+// TODO(#1843): the player as a target, with the pre-test's values for it.
+struct BulletTargets<'a> {
+    collision: &'a CollisionWorld,
+    world: &'a LevelWorld,
+    placements: &'a [Option<Mat4>],
+    motions: &'a crate::level_motions::LevelMotions,
+    physics: &'a LevelPhysics,
+    online: &'a dyn Fn(u16) -> bool,
+    /// The online characters' instance indices, and whether each is a
+    /// living stalker.
+    characters: Vec<(usize, bool)>,
+}
+
+impl BulletTargets<'_> {
+    /// Bone `b`'s material index in the game materials (bone-physics.md
+    /// 6); a name the library lacks is the game's fatal error as the bone
+    /// data loads, never met here.
+    fn bone_material(&self, model: &LoadedModel, b: usize) -> Option<u32> {
+        let name = model.bone_material(b)?;
+        let i = volya_engine_formats::bone_physics::material(name, self.collision.materials());
+        i.ok().map(|i| i as u32)
+    }
+}
+
+impl FlightWorld for BulletTargets<'_> {
+    fn level(&self) -> Option<&CollisionWorld> {
+        Some(self.collision)
+    }
+
+    fn targets(&self, o: Vec3, d: Vec3, s: f32, out: &mut Vec<BulletTarget>) {
+        let objects = &self.world.objects;
+        for &(k, stalker) in &self.characters {
+            let i = &objects.instances[k];
+            let Some(placement) = self.placements[k] else {
+                continue;
+            };
+            let h = &objects.models[i.model].header;
+            let c = model_math::transform_point(&placement, h.sphere_centre);
+            // The bounding sphere gates the bones' shapes (particle-collision.md
+            // 3.3); the pre-test reads it for a living stalker (4.3).
+            let ahead = flight::sphere_distance(o, d, [c[0], c[1], c[2], h.sphere_radius], s);
+            if ahead.is_none() {
+                continue;
+            }
+            out.push(BulletTarget {
+                id: i.id,
+                key: k,
+                living: stalker.then_some((Living::Stalker, [c[0], c[1], c[2], h.sphere_radius])),
+            });
+        }
+        self.physics.shells_along(o, d, s, self.online, |id, k| {
+            out.push(BulletTarget {
+                id,
+                key: SHELL_KEYS + k,
+                living: None,
+            });
+        });
+    }
+
+    fn elements(&self, target: &BulletTarget, o: Vec3, d: Vec3, s: f32, out: &mut Vec<ElementHit>) {
+        let mut push = |distance: f32, bone: usize, material: u32| {
+            if distance <= s {
+                out.push(ElementHit {
+                    distance,
+                    bone: bone as u16,
+                    material,
+                });
+            }
+        };
+        if target.key >= SHELL_KEYS {
+            self.physics
+                .shell_entries(target.key - SHELL_KEYS, o, d, push);
+            return;
+        }
+        let k = target.key;
+        let objects = &self.world.objects;
+        let model = &objects.models[objects.instances[k].model];
+        let Some(placement) = self.placements[k] else {
+            return;
+        };
+        let poses = self.motions.bone_poses(k);
+        for b in 0..model.bone_count() {
+            let Some(shape) = model.bone_shape(b) else {
+                continue;
+            };
+            let bone = poses.and_then(|p| p.get(b).copied());
+            let bone = bone.unwrap_or_else(|| model.bind(b));
+            // Entered from outside: a ray starting inside a shape does not
+            // hit it (particle-collision.md 3.3).
+            let entry = PickShape::of_bone(shape, &bone, &placement).ray(o, d);
+            if let Some(at) = entry.filter(|&at| at > 0.0)
+                && let Some(material) = self.bone_material(model, b)
+            {
+                push(at, b, material);
+            }
+        }
+    }
+
+    // Only the player fires (TODO(#1777): a stalker holder's
+    // `hit_probability_factor`), and the player is no target yet
+    // (TODO(#1843)): the three values below are read for the player only.
+    fn holder_factor(&self, _: u16) -> f32 {
+        1.0
+    }
+
+    fn weapon_hit_probability(&self, _: u16) -> Option<f32> {
+        None
+    }
+
+    fn player_hit_probability(&self) -> f32 {
+        1.0
+    }
+
+    // TODO(#1750): the impact response (WP-7).
+    fn respond(&mut self, _: &Contact, _: &mut FlyingBullet) {}
+}
+
 fn is_character(kind: record::Kind) -> bool {
     matches!(
         kind,
@@ -7652,6 +7862,7 @@ impl LevelScreen {
             weapon_motions: HashMap::new(),
             weapon_fire: HashMap::new(),
             dispersion: LevelDispersion::default(),
+            bullets: LevelBullets::default(),
             frame_time: 0.0,
             throw_configs: HashMap::new(),
             time_delta: 0,
