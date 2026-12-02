@@ -55,7 +55,8 @@ The game writes a save in these situations; all use the same writer (sections 2�
 A name given to `save` is rejected ("invalid file name") if it contains any of `/ \ : * ? " < > |`.
 The `save` command does nothing outside single-player games ("for single-mode only") and refuses
 to save when the player character's health is not above 0 ("cannot make saved game because actor
-is dead :("). An existing file of the same name is overwritten (believed).
+is dead :("). An existing file of the same name is replaced: the file is opened for writing with
+truncation (section 1.4). What happens when a save cannot be made or written is in section 1.4.
 
 **Periodic automatic save.** `config\alife.ltx` section `[alife]` gives `autosave_interval =
 01:05:00` and `delay_autosave_interval = 00:00:30` (hours:minutes:seconds, converted to
@@ -102,6 +103,88 @@ without an argument loads it. It is persisted in the user configuration file (`$
 stored (at exit and by `cfg_save`) and only if a name is remembered; `load_last_save <name>` with an
 argument (as executed when that file is loaded) only sets the remembered name. The title-menu
 specification (section 4.1) describes how the menu uses it.
+
+### 1.4 When a save cannot be made or written
+
+All statements here are static (read from the program, not observed) and reproduced by the assertions of
+`checks/sav-save-failures/checks.py` of the dirty workspace (run as `python3 -I checks.py`). "Fatal
+error" is the fatal-error report and the end of the program of the console-log specification (`docs/behavior/console-log.md`, sections 3.8 and 3.10); the game shows no message box of its
+own on any of these paths, and what the console shows is the log (console-log specification). `L` is the
+length of the name in bytes, `P` the length of the saved-games folder's path (the resolved `$game_saves$`,
+counted with its final `\`).
+
+**The `save` command** (section 1.1; the save screen and quick save use it) works in two steps: the
+command checks its conditions and sends a save request to the game's own server, then, without
+learning whether the save was written, shows the HUD message with the name (save-and-load-screens
+specification, section 8.3) and requests the picture (section 13). The save itself is written while the server handles the request (believed: during
+the command, the client and server of a single-player game being directly connected; the order matters
+only for the order of log lines).
+
+1. Refusals of the command (section 1.1: not single-player, no player character (believed) or its
+   health not above 0, a forbidden character in the name): only the log line; nothing is written, the
+   HUD shows nothing, no picture is taken and the remembered last save (section 1.3) is unchanged. No length limit is
+   checked here. **Disputed in review:** the command copies the name into a 520-byte buffer with a
+   size-checked C runtime copy before the quick-save test and the forbidden-character check, so a name of
+   520 bytes or more (possible from the console) ends in the fatal error of step 4 in the command itself:
+   before any refusal for a forbidden character, before the save request, and with the remembered last
+   save unchanged.
+2. No simulation running: the server ignores the request; nothing is written, yet the HUD message and
+   the picture request follow (believed never reached in a single-player game).
+
+**The writer** (used by every situation of section 1.1):
+
+3. The remembered last save (section 1.3) is set to the name first, before anything else is checked or
+   written, so every later path leaves it naming this save, whether or not the file was written.
+4. **Name too long.** The name is copied into fixed 520-byte buffers, and `.sav` is appended and the
+   folder path prefixed by size-checked C runtime string functions that are given sizes shrunk by the
+   lengths already in the buffer. The C runtime then reports an invalid parameter when `L` ≥ 258 (appending
+   `.sav`) or when `L` + 4 > 519 − 2·`P` (prefixing the folder). The engine turns an invalid parameter
+   into a fatal error: a failed check with the message (console-log 3.8) whose checked condition is `error handler is invoked!` and whose message is empty
+   (the release C runtime passes no texts to the handler, per its public documentation). The file is not
+   opened, so nothing is written and an existing save of that name is untouched. The save screen's name
+   field (save-and-load-screens specification, section 4.4) is believed unable to hold such a name (it
+   accepts text only up to 256 units wide); the console can (lines of up to 1015 characters,
+   console-input specification, section 4).
+5. **The body cannot be built.** The whole body is built and compressed in memory before the file is
+   opened, so a failure here leaves the folder untouched. The checks found that stop the game:
+   - an object record whose object state is empty: fatal error, a failed check with the message
+     `object isn't successfully saved, get your backup :(` and the object's name as its argument
+     (believed never reached: every kind of section 7.4 writes a state);
+   - an error in a scripted state writer (section 7.5) or in a script binder's save (section 8): the
+     fatal `LUA error` of the scripting specifications (script classes deriving from engine classes;
+     object binders);
+   - memory exhaustion: the engine's general handling, two log lines
+     (`* [x-ray]: crt heap[<n> K], process heap[<n> K]`, `* [x-ray]: economy: strings[<n> K], smem[<n> K]`)
+     and the fatal error `Out of memory. Memory request: <n> K`.
+   The state and update writers of the other kinds hold no check that can fail. Nothing compares an
+   object record's length with the 8,192 bytes the writer holds a record in; what a longer record does
+   is **unestablished** (believed never reached).
+6. **The file cannot be created** (the folders of its path are created first, any failure ignored; then
+   the file is opened for writing with truncation): the log gets
+   `!Can't write file: '<path>'. Error: '<text>'.` (`<path>` the full lower-case path, `<text>` the C
+   runtime's message for the error, console-log 3.9). Not fatal: nothing is written, every following
+   write is skipped silently, and the writer still logs the success line
+   `* Game <name>.sav is successfully saved to file '<path>'`. The file index is not updated, so lists
+   created afterwards do not gain the name. An existing file that could not be opened is left as it was
+   (believed, e.g. a read-only file: the C runtime refuses the open). For the `save` command the HUD
+   message and the picture request still follow (the picture is written through the same file service,
+   so a folder that refuses the save also refuses the picture, believed).
+7. **A write fails once the file is open** (e.g. the disk is full): fatal error, a failed check with the
+   message `Can't write mem block to file. Disk maybe full.` and the C runtime's message for the error as
+   its argument (console-log 3.9). The 12-byte header is written as three 4-byte writes, then the
+   compressed body as one block (bodies over 16 MB in 16 MB parts). The file was truncated when it was
+   opened, so an earlier save of that name is lost; the file keeps whatever reached the disk before the
+   failure (**believed**: from nothing up to all but the end; which bytes is **unestablished**). A file
+   cut short after its first 8 bytes still passes the validity test of section 2; what loading it does is **unestablished**.
+8. **Closing the file** is not checked: bytes the C runtime still buffers are written when the file is
+   closed, and a failure then goes unnoticed (no log line; the success line follows). Whether part of a
+   save is still buffered at that point depends on the C runtime's buffering (**believed**: the end of the
+   body, fewer bytes than the runtime's buffer, can be), so a disk that fills at that moment would leave a
+   save cut short with no error.
+
+No path deletes a partial file or retries. Whether the remembered last save set in step 3 reaches the
+user configuration file after a fatal error is **unestablished** (believed not: it is stored at exit and by
+`cfg_save`, section 1.3, and console-log 3.10 lists no such step).
 
 ## 2. Container
 
@@ -1237,6 +1320,9 @@ a bolt.
   creations that copy it); the exact level-selection rule on load (believed:
   the player's game vertex); what the in-place reload of section 11.2 skips.
 - The inverse of the game-time conversion.
+- When a save fails (section 1.4): what a record longer than 8,192 bytes does; which bytes a file whose write
+  failed keeps and what loading such a file does; whether the last save set before a fatal error reaches the
+  user configuration file.
 
 ## 17. Provenance
 
@@ -1298,6 +1384,16 @@ a bolt.
   shell's activation and enabling, the online item's update writer, client-data writer and reader. The
   quaternion order of the physics library is from ODE's public documentation. Checks:
   `checks/sav-movable-bodies/checks.py` (30 assertions). No debugging or execution.
+- What happens when a save cannot be made or written (section 1.4) was established on 2026-12-02: static
+  analysis (the existing headless Ghidra decompilations of the whole of `bin\xrGame.dll` and `bin\xrCore.dll`,
+  instruction listings of both, their import tables and run-time type information) of the `save` console
+  command, the server's handling of the save request, the save writer and the record writer, the state and
+  update writers of every server object kind with the functions they call directly, the chunk writers, the
+  engine's file writer (open, block write, close, file index), the resolution of path aliases, the engine's
+  invalid-parameter and out-of-memory handlers, and the renderer's imports. The C runtime's behaviour (`wb`
+  truncation, size-checked string functions invoking the invalid-parameter handler, the release runtime
+  passing no texts to it) is from its public documentation. Checks: `checks/sav-save-failures/checks.py`
+  (36 assertions). No debugging or execution.
 - No leaked source code, derived projects or third-party documentation of the engine were used.
   LZO1X and DDS are public formats.
 
@@ -1307,3 +1403,5 @@ a bolt.
   `(0, 0, 1, 0)` is not given.
 - The player update's interpolation data (section 7.4.2, `m` > 1): the order of the four rotation
   components and which orientation they encode are not given.
+- When a save fails (section 1.4): what a failure to create or to write the picture file (section 13)
+  does is not given (only that a folder refusing the save is believed to refuse the picture too).
