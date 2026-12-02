@@ -46,6 +46,7 @@ pub const SECTIONS: &[(&str, Check)] = &[
     ("7 ammunition", ammunition),
     ("8 other item members", other_items),
     ("8.4 best_weapon", best_weapon),
+    ("8.6 the campfire novice", campfire_novice),
     ("SZ 5.2.1 a dropped item's enabling", dropped_enabling),
     ("9 worked example", worked_example),
 ];
@@ -145,6 +146,12 @@ silencer_status = 0\r\n\
 ef_weapon_type = 6\r\n\
 [wpn_knife]:weapon\r\nclass = W_KNIFE\r\nslot = 1\r\nef_weapon_type = 1\r\n\
 [ammo_545]\r\nclass = AMMO\r\ninv_weight = 0.2\r\nbox_size = 30\r\n\
+[wpn_pm]:weapon\r\nclass = WP_PM\r\nslot = 1\r\nammo_mag_size = 8\r\n\
+ammo_class = ammo_9x18_fmj, ammo_9x18_pmm\r\nef_weapon_type = 5\r\n\
+[wpn_bm16]:weapon\r\nclass = WP_BM16\r\nslot = 2\r\nammo_mag_size = 2\r\n\
+ammo_class = ammo_12x70_buck,ammo_12x76_zhekan,ammo_12x76_dart\r\nef_weapon_type = 7\r\n\
+[ammo_9x18_fmj]\r\nclass = AMMO\r\ninv_weight = 0.2\r\nbox_size = 20\r\n\
+[ammo_12x70_buck]\r\nclass = AMMO\r\ninv_weight = 0.2\r\nbox_size = 10\r\n\
 [grenade]\r\nclass = G_F1\r\ninv_weight = 0.3\r\nslot = 3\r\n\
 [artefact]\r\nclass = ARTEFACT\r\ninv_weight = 0.5\r\nbelt = true\r\ndefault_to_ruck = false\r\n\
 [outfit]\r\nclass = EQU_STLK\r\ninv_weight = 5\r\nslot = 6\r\n\
@@ -994,6 +1001,42 @@ pub fn best_weapon() -> Result<(), String> {
         e.health = 0.0;
     }
     u.lua("dead", "eq(stalker:best_weapon(), nil, 'health 0')")
+}
+
+/// 8.6 with no enemy: a novice's pistol with one full box counts its
+/// magazine and the box (7.2, 7.5) and becomes its best weapon; a shotgun
+/// with a buckshot box, of the greater type, is not chosen while the
+/// pistol stays usable (8.4 step 1).
+pub fn campfire_novice() -> Result<(), String> {
+    let mut t = state()?;
+    let ammo = ObjectClass::Unnamed(class_id(b"AMMO"));
+    let shotgun = ObjectClass::Named("CWeaponBM16");
+    let items = [
+        (120, ObjectClass::Named("CWeaponPM"), "wpn_pm", "WP_PM"),
+        (121, ammo, "ammo_9x18_fmj", "AMMO"),
+        (122, shotgun, "wpn_bm16", "WP_BM16"),
+        (123, ammo, "ammo_12x70_buck", "AMMO"),
+    ];
+    for (id, class, section, class_name) in items {
+        (t.s.spawn_engine_object(class, data(id, section, class_name)))
+            .map_err(|e| e.error.message)?;
+    }
+    t.take(STALKER, 120)?;
+    t.s.spawn_ammunition(121, 20).map_err(message)?;
+    t.take(STALKER, 121)?;
+    t.lua(
+        "pistol",
+        "eq(obj(120):get_ammo_total(), 28, '8 in the magazine, 20 in the box')\n\
+         eq(stalker:best_weapon():id(), 120, 'the pistol, type 5')",
+    )?;
+    t.take(STALKER, 122)?;
+    t.s.spawn_ammunition(123, 10).map_err(message)?;
+    t.take(STALKER, 123)?;
+    t.lua(
+        "shotgun",
+        "eq(obj(122):get_ammo_total(), 12, '2 in the magazine, 10 in the buckshot box')\n\
+         eq(stalker:best_weapon():id(), 120, 'kept while usable')",
+    )
 }
 
 /// 8.

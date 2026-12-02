@@ -69,7 +69,6 @@ TO_MIGRATE = {
     "crates/volya-engine-script/tests/gog_entry_points.rs": 1625,
     "crates/volya-engine-script/tests/gog_files.rs": 1626,
     "crates/volya-engine-script/tests/gog_game_object.rs": 1627,
-    "crates/volya-engine-script/tests/gog_inventory.rs": 1628,
     "crates/volya-engine-script/tests/gog_level.rs": 1629,
     "crates/volya-engine-script/tests/gog_movement_sight_and_memory.rs": 1630,
     "crates/volya-engine-script/tests/gog_object_binder.rs": 1631,

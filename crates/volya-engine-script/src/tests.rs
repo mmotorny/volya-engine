@@ -1745,6 +1745,11 @@ mod inventory {
     }
 
     #[test]
+    fn the_campfire_novice() {
+        section(checks::campfire_novice);
+    }
+
+    #[test]
     fn the_worked_example() {
         section(checks::worked_example);
     }
