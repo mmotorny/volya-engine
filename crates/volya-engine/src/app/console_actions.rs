@@ -348,6 +348,11 @@ impl App {
     /// or closes; asked to open under the loading image or the intro, it
     /// opens once the controls are live, as the quit key's (#96).
     fn main_menu(&mut self, open: Option<bool>, input: &Input, audio: &mut dyn AudioOut) {
+        // Opening or closing the menu is not possible while a save's picture
+        // is pending (save-load-screens.md 8.4).
+        if self.picture.is_some() {
+            return;
+        }
         let in_game = self.opening(true);
         match &mut self.phase {
             Some(Phase::Level {

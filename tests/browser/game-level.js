@@ -496,6 +496,11 @@ export const tests = {
       key("Enter");
       await until(saved, "the game_saved message");
       shown = performance.now();
+      // save-picture.md 3: the save's picture request hides the console and
+      // its capture, two frames on, shows it again; the menu (the Escape
+      // below with the console hidden) cannot open or close in between
+      // (save-load-screens.md 8.4).
+      await until((s) => s.console.open, "the console again after the picture");
       for (const deadline = performance.now() + 10000; performance.now() < deadline; await sleep(100)) {
         f = await volya.call("debug_saved_file", { path: "probe.sav" });
         if (f.stored) break;

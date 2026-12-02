@@ -2478,7 +2478,10 @@ impl App {
                 // frame or the next is the one the browser used to leave the
                 // lock (when it lets the press through as well): it does not
                 // close the menu the unlock opened (our choice).
-                let guarded = self.unlock_opened.is_some_and(|at| self.frames <= at + 1);
+                // Nor does it close while a save's picture is pending
+                // (save-load-screens.md 8.4).
+                let guarded = self.unlock_opened.is_some_and(|at| self.frames <= at + 1)
+                    || self.picture.is_some();
                 if out.return_to_game && !guarded {
                     // `main_menu off`: the menu screen is discarded, which
                     // stops its music; the pause is released.
@@ -2760,6 +2763,16 @@ impl App {
                 let unlocked = input.pointer_unlocked();
                 let asked =
                     level.take_back_requested() || quit_key_pressed(data, input) || unlocked;
+                // The menu cannot open while a save's picture is pending
+                // (save-load-screens.md 8.4): the press does nothing; a lost
+                // pointer lock opens it once the capture is made (our
+                // design).
+                let asked = if self.picture.is_some() {
+                    self.menu_asked |= unlocked;
+                    false
+                } else {
+                    asked
+                };
                 // The menu opens while the player's controls are live, not
                 // under the loading image (our choice). Asked for under the
                 // image, it is not dropped: it opens at the first frame the
@@ -2767,7 +2780,8 @@ impl App {
                 // design, #96; presses during the intro skip it instead).
                 if overlay.is_some() {
                     self.menu_asked |= asked;
-                } else if asked || std::mem::take(&mut self.menu_asked) {
+                } else if asked || (self.picture.is_none() && std::mem::take(&mut self.menu_asked))
+                {
                     *menu = Some(Box::new(TitleMenu::open(data, now, input, audio, in_game)));
                     self.screens.menu_opened();
                     self.unlock_opened = unlocked.then_some(self.frames);
@@ -4524,7 +4538,10 @@ mod tests {
         assert!((730.0..760.0).contains(&top), "{top}");
 
         // Under the menu the world clock stands still: still shown after
-        // returning to the game.
+        // returning to the game. The menu opens once the save's picture is
+        // taken (save-load-screens.md 8.4), two frames on.
+        app.update(&tree, 64.0, &mut input, &mut audio);
+        app.update(&tree, 80.0, &mut input, &mut audio);
         app.exec("main_menu on");
         app.update(&tree, 1048.0, &mut input, &mut audio);
         assert!(menu_open(&app));
@@ -4694,6 +4711,38 @@ mod tests {
         assert_eq!(pictures(&mut app).len(), 1);
         assert!(menu_open(&app));
         assert_eq!(layers(&app.scene(&tree, xga).unwrap()), layers(&menu));
+    }
+
+    /// Save-load-screens.md 8.4: the menu neither opens nor closes while a
+    /// save's picture is pending, by the quit key or `main_menu`; it does
+    /// once the picture is taken.
+    #[test]
+    fn the_menu_stays_as_it_is_while_a_save_picture_is_pending() {
+        let (tree, mut app, mut input, mut audio) = in_level_with_inventory();
+        let mut t = 32.0;
+        let mut frame = |app: &mut App, input: &mut Input| {
+            app.update(&tree, t, input, &mut audio);
+            input.end_frame();
+            t += 16.0;
+        };
+        frame(&mut app, &mut input);
+        // Frame F's request; the capture at the start of F + 2.
+        app.request_picture("closed");
+        press(&mut input, Key::Escape);
+        app.exec("main_menu on");
+        frame(&mut app, &mut input);
+        assert!(!menu_open(&app), "not opened while pending");
+        press(&mut input, Key::Escape);
+        frame(&mut app, &mut input);
+        assert!(menu_open(&app), "opened after the capture");
+        app.request_picture("open");
+        press(&mut input, Key::Escape);
+        app.exec("main_menu off");
+        frame(&mut app, &mut input);
+        assert!(menu_open(&app), "not closed while pending");
+        app.exec("main_menu off");
+        frame(&mut app, &mut input);
+        assert!(!menu_open(&app), "closed after the capture");
     }
 
     /// Console actions (console_actions.rs): a bound key's `main_menu`
