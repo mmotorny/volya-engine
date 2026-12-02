@@ -161,7 +161,9 @@ player acts on these actions [AS-3, AS-5d].
 
 ### 4.3 Example
 
-At a New Game the binoculars are in the hands (`pstate` 3.3: slot 4). `wpn_5` (k5): "no slot" becomes pending, the
+At a New Game the binoculars are in the hands (`pstate` 3.3: slot 4); at the start position the shipped scripts soon
+block all slots, which puts them away (`hud-first-person-model.md` 7.2), so this example is of a player who has
+left that place. `wpn_5` (k5): "no slot" becomes pending, the
 binoculars are put away (free at once), and at the next update the active slot is none. `wpn_5` again: slot 4 is
 requested; with no active slot it becomes pending, and at the next update the binoculars take themselves out.
 `wpn_6` (k6) then: the binoculars are put away, and at the next update slot 5 is active and the bolt takes itself
@@ -296,7 +298,8 @@ screen).
 - The player update's "active weapon" byte (`sav` 7.4.2) is applied, as a request of kind 2, only on a level that
   has no server of its own or whose server has no client, so **believed** never in single play (the game runs its
   own server for its one client); a kind-2 request is refused while a request of kind 1 is pending [AS-6, AS-6b].
-- **New Game**: `pstate` 3.3 (slot 4).
+- **New Game**: `pstate` 3.3 (slot 4); then the block of section 6 by the start position's script
+  (`hud-first-person-model.md` 7.2).
 
 ## 9. Quick use
 

@@ -26,8 +26,11 @@ Builds on (not repeated):
   `docs/behavior/object-detail-level.md` (`ODL`), `docs/behavior/static-shading.md` (`SS`),
   `docs/behavior/dynamic-lights.md` (`DL`), `docs/behavior/frame-presentation.md` (`FP`): how models are drawn and lit.
 - `docs/behavior/motion-playback.md` (`MP`): cycles and the update of a model's tracks (4).
-- `docs/behavior/active-slot.md` (`AS`): the active slot, the slot block (6);
-  `docs/behavior/script-api-movement-sight-and-memory.md` (`X`) 10.4: `hide_weapon`, `restore_weapon`.
+- `docs/behavior/active-slot.md` (`AS`): the active slot, the switch (3), the slot block (6);
+  `docs/behavior/script-api-movement-sight-and-memory.md` (`X`) 10.4: `hide_weapon`, `restore_weapon`;
+  `docs/behavior/script-api-object-binders.md` (`OB`) 5.2: the binder's update;
+  `docs/behavior/script-api-game-object-basics.md` (`GO`): `center()` (5), a restrictor's `inside` (6.2).
+- `docs/behavior/steering-the-original.md` (`ST`): camera tracks (4.2), the camera recorder's screenshot (5.1).
 - `docs/behavior/character-items.md` (`CI`) 8: attached items; `docs/behavior/weapon-attachment.md` (WP-18): the
   item's own (world) transform.
 - `docs/formats/ogf.md`, `docs/formats/skeleton-ogf.md`: model files; `docs/formats/ltx-config.md`: reading keys.
@@ -49,7 +52,8 @@ Conventions:
 - Statements are static (read from the shipped `bin\xrGame.dll`, `bin\xrRender_R1.dll`, `bin\XR_3DA.exe` and the game
   data); the game was not run. Inferred statements are marked **believed**; what could not be established is marked
   **unestablished**; **derived** marks a consequence of stated rules. Bracketed ids are checks in
-  `checks/hud-first-person-model/checks.py` of the dirty workspace (`python3 -I checks.py`).
+  `checks/hud-first-person-model/checks.py` of the dirty workspace (`python3 -I checks.py`); the N ids are in
+  `newgame.py` beside it (`python3 -I newgame.py`).
 
 ## 1. What is read
 
@@ -211,7 +215,10 @@ when all hold [R1]:
 Then the renderer is put in **first-person mode**, the entity's root object is made the **drawn object** (lighting,
 5.4), the entity draws its first-person part, and first-person mode is left. Only the player draws anything there;
 other entities draw nothing [R1b]. So with `hud_weapon` off nothing of this section is drawn (the placement and the
-animation still run; **derived**).
+animation still run; **derived**). Besides the console command, the flag 0x04 is cleared while a camera track plays
+(`ST` 4.2: `hud_weapon 0`) and, with the whole flag word, in the frame the camera recorder's screenshot is taken
+from (`ST` 5.1), so such a screenshot never shows the first-person model, whatever the item in the hands [N6]
+(**derived**).
 
 The player draws the item in its active slot when it is a hud item with a hud state and its first-person flag is set
 [R1c]; otherwise nothing. **Disputed in review:** the player's step tests only that the item answers a hud part
@@ -281,9 +288,34 @@ the hands is put away (`WS` 2: the hidden mark is set at once, so the model is n
 when unblocked (`WS` 2: the hidden mark is cleared; the showing motion plays) [S1]. The shipped callers are
 `bind_stalker`, `sr_no_weapon`, `xr_effects` and `zone_no_weapon` (`hud-scope` 1.7).
 
+While the slots stay blocked nothing is drawn, also after the hiding motion has cleared the hidden mark again (7.1):
+the put-away item is free at once, so at the next inventory update the active slot becomes none (`AS` 3, 6 step 4,
+the restore slot keeping the old one), and the player draws only the item in its active slot (5.1) and sets the
+first-person flag only for it (2) [N6] (**derived**). Requests for a blocked slot are refused (`AS` 6), so no slot key
+brings the model back. When the block ends, the restore slot is requested (`AS` 6 step 3); at the next inventory
+update its item takes itself out, its showing motion clears the hidden mark, and once the player's scheduled update
+has set its first-person flag it is drawn again (**derived**).
+
+**The shipped scripts' rule** [N3, N4, N5, N8]. The player's binder (`bind_stalker`) calls the two functions on the
+player, at most once per change, in its update (`OB` 5.2): `hide_weapon()` when its script flag is set or the
+player is talking, `restore_weapon()` when neither holds any more. The flag is false when the player comes online;
+the script functions `bind_stalker.hide_weapon()` and `bind_stalker.restore_weapon()` set and clear it. In the same
+update, after that test and at most once per 200 ms of global time (the first update included), the binder runs the
+update of every space restrictor whose custom data has a `[logic]` section (`script_binding = bind_restrictor.bind`;
+the first such update of a restrictor, once the player's script object exists, activates the section its `active`
+names). A restrictor whose active section is `sr_no_weapon` tests at activation and at each of these updates
+whether the player's centre (`GO` 5: `center()`) is inside it (`GO` 6.2); on entering (or found inside at
+activation) it calls `bind_stalker.hide_weapon()`, on leaving `bind_stalker.restore_weapon()`. So the item in the
+hands is put away when the event sent by the binder update after the one that found the player's centre inside such
+a restrictor comes back, and it comes back after the centre is found outside (and the player is not talking). Four spawn
+records have `active = sr_no_weapon`: `trader_zone` (`l01_escape`), `bar_no_weapon_zone`, `yan_no_weapon_restr` and
+`aes2_space_restrictor_no_weapon` [N7].
+
 ## 7. Example
 
-At a New Game the player holds `wpn_binoc` (`WS` 9); its hud section `wpn_binoc_hud` has a record whose model is
+### 7.1 Drawing the binoculars
+
+The player holds `wpn_binoc` (`WS` 9); its hud section `wpn_binoc_hud` has a record whose model is
 `weapons\binoculars\wpn_binoculars_hud.ogf` and offset *O* of 4.3. In each scheduled update of the player in
 first-person view its first-person flag is set. In each client update: the end report is checked, the tracks advance,
 then *C* is the player's camera matrix, the inertia step moves its position (the trailing direction catching up with
@@ -297,6 +329,33 @@ plays on the model and clears the hidden mark; whether it is then seen depends o
 the active slot's item and get the first-person flag again (`AS` 3, `SE` 3.1), which this specification leaves
 **unestablished** (the order of the events involved was not established).
 
+### 7.2 At a New Game
+
+The New Game's player record (`l01_escape`) spawns `wpn_binoc`, which goes to slot 4 and is taken out (`AS` 7,
+`pstate` 3.3), and stands at (−246.73, −24.79, −134.43) [N2]. The space restrictor
+`trader_zone`, 4.90 m away, has the custom data `[logic]` `active = sr_no_weapon` and one box: centre
+(−251.19, −22.78, −134.45), axes 14.858, 4.678 and 4.598 m along the level's x, y and z (turned 8.6e−6 rad; its corners at ±½ of each axis from the centre, `character-paths.md` 3.1) [N1].
+The player's model `actors\hero\stalker_novice` (also `novice_outfit`'s) has its
+bounding sphere's centre 0.949 m above its origin, and every point within 1 m horizontally and up to 2 m above the
+player's position lies in the box [N2]; the restrictor is **believed** online with the player (it is within the
+switch distance of 150 m, `offline-simulation.md`). So (**derived**, from 6):
+
+1. The binoculars are taken out at the first inventory update; the first binder update activates `trader_zone`'s
+   `sr_no_weapon`, which finds the player's centre inside and sets the binder's flag; the second binder update
+   calls `hide_weapon()`.
+2. When that event comes back the binoculars are put away (hidden mark set), and at the next inventory update the
+   active slot becomes none, the restore slot 4. From then on the first-person model is not drawn (6), with
+   `hud_weapon` on and whatever the hiding motion does to the hidden mark.
+3. It is drawn again only after the player's centre has left the box (with the player not talking): the
+   restrictor's update calls `bind_stalker.restore_weapon()`, the next binder update `restore_weapon()`, and the
+   binoculars are taken out as in 6. The box's faces are at x −258.62 and −243.76, y −25.11 and −20.44, z −136.75
+   and −132.15 (**derived**).
+
+A player who does not move after a New Game therefore never sees the first-person model after these first
+updates; in the frames before step 2 the binoculars are **believed** drawn (taken out, the showing motion having
+cleared the hidden mark), for a number of frames that is **unestablished** (the scheduled update's interval and
+the events' delays). A camera recorder's screenshot shows no first-person model at any time (5.1).
+
 ## 8. Unestablished and believed
 
 - Whether the client update runs every frame for the item in the player's hands (believed, `WS`).
@@ -306,8 +365,19 @@ the active slot's item and get the first-person flag again (`AS` 3, `SE` 3.1), w
 - That artefacts are never in the hands in single play (believed, 1.4).
 - That an assertion failure ends the game (believed).
 - Whether the first-person model's own model file can be missing and what happens then.
-- Whether the hiding motion of an item being put away is seen (7): the order of the hiding event, the change of the
-  active slot and the player's scheduled update.
+- Whether the hiding motion of an item being put away is seen (7.1): the order of the hiding event, the change of
+  the active slot and the player's scheduled update.
+- At a New Game (7.2): that the binoculars are taken (slot 4 pending) before the player's first scheduled update and
+  that `trader_zone` is online and its binder registered by the player's first binder update (believed; otherwise
+  the steps happen in later updates); that the player is then alive and the level's current controlled object, as
+  `X` 10.4 requires (believed); how many frames show the binoculars before they are put away (unestablished); that
+  the restrictor's bounding sphere (`GO` 6.2 step 1) encloses its box (believed; how it is derived is unestablished
+  in `GO`). **Disputed in review:** if the binoculars are taken later, the steps do not merely happen later: taken
+  after the first inventory update but before the blocking event has come back, slot 4 is still pending when that
+  event comes back (no active slot and no restore slot, so `AS` 6 steps 3 and 4 do nothing), and the next update
+  takes them out into the blocked slot (`AS` 3 does not test the block), so they are in the hands and drawn while the
+  slots stay blocked; taken after the blocking event has come back, their request is refused (`AS` 6), nothing is in
+  the hands, and the unblocking takes nothing out (the restore slot is none).
 
 ## Provenance
 
@@ -326,7 +396,12 @@ the active slot's item and get the first-person flag again (`AS` 3, `SE` 3.1), w
   routing and ordering, the first-person list's drawing (projection, depth range), the receiver test and the
   per-object constant, the light passes. The Direct3D 9 viewport call was identified by its place in a public
   interface header. No execution or debugging; the game was not run.
-- The checks in `checks/hud-first-person-model/` reproduce every fact (`checks.py`; `cfg.py`, `meshes.py`, `pex.py`).
+- Also for 6 and 7.2: the spawn records (`spawns\all.spawn`: `trader_zone` and the other `sr_no_weapon`
+  restrictors, the player's record), the scripts `bind_stalker`, `bind_restrictor`, `sr_no_weapon`, `xr_logic` and
+  `modules`, `config\system.ltx` (`space_restrictor`), `config\alife.ltx`, `config\misc\outfit.ltx` and the
+  player's model header; read against the approved `AS`, `X`, `OB`, `GO` and `ST`.
+- The checks in `checks/hud-first-person-model/` reproduce every fact (`checks.py`; `cfg.py`, `meshes.py`, `pex.py`;
+  `newgame.py` for the N ids).
 - No leaked source code, derived projects or third-party documentation of the engine were used.
 
 ## Gaps found in review
@@ -334,6 +409,9 @@ the active slot's item and get the first-person flag again (`AS` 3, `SE` 3.1), w
 - A first-person mesh is also queued to the frame's distortion list (`DL` 7) when the frame draws distortion and its
   shader's element 4 is a distortion element, whatever the first-person mode, with the transform *H*; how it is then
   drawn, and whether any first-person model's shader has such an element, is not stated.
+- The shipped `xr_effects` effects `disable_ui`, `enable_ui`, `disable_ui_elements` and `enable_ui_elements` call
+  `hide_weapon()` and `restore_weapon()` on the player directly, not through the binder's flag (6); how these calls
+  combine with the binder's (the block counts nest, `AS` 6) is not stated.
 - In a dynamic-light pass (5.4) the element a first-person mesh is drawn with (the light elements by the pass's
   kind, `DL` 5.5) is not stated, nor that the per-object constant and the projected light are set only outside the
   light passes.
