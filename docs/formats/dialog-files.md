@@ -26,9 +26,10 @@ Conventions:
   original program and carries nothing needed for compatibility.
 - "Player character" is the character the player controls.
 - Every fact carries its check, cited by label in brackets: `D`*n* are assertions of
-  `checks/dialog-files/c_data.py` (the game data), `B`*n* of `checks/dialog-files/c_bin.py` (static
-  analysis of the shipped binaries, read from the disassembly and decompilation that
-  `checks/dialog-files/ghidra.py` re-creates). `run_all.py` runs both; all pass. **Believed** marks a
+  `checks/dialog-files/c_data.py` (the game data), `B`*n* of `checks/dialog-files/c_bin.py` and, for
+  `B14` to `B17e`, `checks/dialog-files/c_absent.py` (static analysis of the shipped binaries, read from the
+  disassembly and decompilation that `checks/dialog-files/ghidra.py` re-creates). `run_all.py` runs all
+  three; all pass. **Believed** marks a
   reading not checked directly, with why; **unestablished** what could not be settled statically.
 
 ## 1. Which files are read, and when
@@ -214,8 +215,8 @@ Consequences:
 
 Dialogs and phrases carry the same six lists, read in this order: `precondition`, `action`, `has_info`,
 `dont_has_info`, `give_info`, `disable_info` [B6, B6c]. Each list is the values of all child elements of
-that name, in document order (an element without text gives an absent value) [B6b]; elements of different
-names may be interleaved, as only each name's own order is kept.
+that name, in document order (an element without text gives an absent value, below) [B6b]; elements of
+different names may be interleaved, as only each name's own order is kept.
 
 | Element | Value |
 |---|---|
@@ -231,6 +232,32 @@ names may be interleaved, as only each name's own order is kept.
   `dont_has_info`) or handed to the player character's giving and disabling of portions (`give_info`,
   `disable_info`) [B11d, B11e].
 - What the lists decide and do, their evaluation order and the functions' arguments are DG-2's.
+
+### 6.1 Absent values
+
+An element of the six lists without text (`<action/>`, `<has_info></has_info>`, or one whose first child is
+not text: section 2) gives an **absent value**. It is not the empty text: the program keeps each value as a
+shared string, and an absent value is kept as no string at all, while an empty text would be a string of
+length 0 [B14, B14b]. No list element of this edition is without text [D6]. When a list is used (which
+lists, when and in which order: DG-2), an absent value does the following.
+
+- **`precondition`, `action`:** the function lookup reads the name's first character with no test for an
+  absent name, so it reads through a null pointer, before any function of that item is looked up or called
+  [B15, B15b, B15c]. **Believed** an access fault (a crash) at that item, because the lowest page of a
+  Windows process's address space is never mapped; what follows is **unestablished**, as for a function that
+  does not exist (section 8). An empty name, by contrast, is "not found" (section 8) [B8].
+- **`has_info`, `dont_has_info`:** the value is compared by identity of the shared string, not by text, with
+  the ids the player character holds; a character without held portions holds none [B16, B16b]. So an absent
+  value is held only if an absent id is among the held ones. Giving a portion never adds one (next item)
+  [B17]. **Believed:** no other way of adding a held portion adds an absent id either, so an absent value is
+  never held: a `has_info` item with it is false, and a `dont_has_info` item with it does not stop the test;
+  the other ways of adding a held portion (outside the dialog files) were not checked for it.
+- **`give_info`, `disable_info`:** as an id no `[info_portions]` file declares (section 8): the portion is
+  loaded by the absent value before it is given or disabled [B17, B17b]. No declared portion has an absent
+  id, since an `info_portion` element without `id` is a fatal error when the program starts [B17c]; so the
+  load writes one log line `[`*n*`]=[`*id*`]` per declared portion and then is a fatal error with the
+  description `item not found, id` [B17c]. Its argument is absent, and the report then has no `Arguments`
+  row: it ends with the `Description` row (`console-log` 3.8) [B17d, B17e].
 
 ## 7. Texts
 
@@ -257,6 +284,7 @@ names may be interleaved, as only each name's own order is kept.
 | an information portion no `[info_portions]` file declares, in `has_info` or `dont_has_info` | silent: such a portion is never held [B11] | has_info 12 ids, dont_has_info 11 [D11] |
 | the same, in `give_info` or `disable_info` | when the effect runs: the portion is loaded by id first [B11b, B11c], so one log line `[`*n*`]=[`*id*`]` per declared portion, then a fatal error with the description `item not found, id` and the id [B3c] | give_info 8 ids, all in phrases reachable from phrase `0`: `bar_bar_kill_bloodsucker_done`, `bar_bar_kill_borov_done`, `bar_bar_kill_svoboda_leader_done`, `bar_bar_kill_veterans_done`, `bar_bar_yantar_off_done`, `bar_kill_borov_reward`, `bar_kill_svoboda_leader_reward`, `bar_volkodav_have_reward`; disable_info none [D11, D11b] |
 | a dialog id no listed file defines | when loaded: fatal error (3.2) | 8 named by characters [D12] |
+| an element of the six lists without text | when the list is used: section 6.1 | none [D6] |
 | an unreachable phrase | never read (5.2) | 213 [D8d] |
 
 The function-name rows hold for any name, also for a dialog with neither `phrase_list` nor `init_func`,
@@ -299,21 +327,26 @@ So every element and attribute this dialog uses is covered by sections 4 to 7.
 ## 11. Unestablished
 
 - What follows the call of a script function that does not exist (section 8): believed an access fault.
-- What an element of the six lists without text does when the list is used (section 6); none occurs.
+- What follows the read through a null pointer of an absent `precondition` or `action` value (section 6.1):
+  believed an access fault.
+- Whether a way of adding a held portion outside the dialog files can add an absent id (section 6.1); believed
+  not, so an absent `has_info` or `dont_has_info` value is believed never held.
 - What the program does with an information portion's `dialog` list (section 3.2).
 - Whether the dialog-level `action`, `give_info` and `disable_info` lists are ever run (section 4; DG-2).
 - That the start step runs before the title menu is shown (section 1; believed).
 
 ## Provenance
 
-- Date: 2026-11-27. Edition: S.T.A.L.K.E.R.: Shadow of Chernobyl, Russian edition (GOG), archives
-  `gamedata.db0` … `gamedata.dbd`; binaries `bin\xrGame.dll` and `bin\xrXMLParser.dll`.
+- Date: 2026-11-27; section 6.1 2026-12-02. Edition: S.T.A.L.K.E.R.: Shadow of Chernobyl, Russian edition
+  (GOG), archives `gamedata.db0` … `gamedata.dbd`; binaries `bin\xrGame.dll` and `bin\xrXMLParser.dll`, and
+  for section 6.1 also `bin\xrCore.dll` (its shared strings and its fatal-error report).
 - Data examined: the winning copies of `config\` and `scripts\` as extracted for the approved `pda-scope`;
   the dialog, character, information-portion and string-table files.
 - Analysis: static analysis (disassembly and decompilation with Ghidra, headless and read-only) of the
-  shipped game library and XML reader; reading constants from them; searches and a walk of each dialog's
+  shipped game library, XML reader and core library; reading constants from them; searches and a walk of each dialog's
   phrases in the data. No program was executed; the game was not run.
-- Checks: `checks/dialog-files/c_data.py` and `c_bin.py`, run with `python3 -I` (`run_all.py` runs both),
+- Checks: `checks/dialog-files/c_data.py`, `c_bin.py` and `c_absent.py`, run with `python3 -I` (`run_all.py`
+  runs all three),
   with the `dialogue-scope` and `pda-scope` helpers; all pass.
 - No leaked source code, derived projects or third-party documentation of the engine were used.
 
