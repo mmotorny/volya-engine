@@ -276,6 +276,8 @@ function syncCapture(afterFrame = false) {
     capture = on;
     diagnostics.setInputCapture(on);
     setCapture(on);
+    // The game runs while the engine has the input (#1442).
+    wakeLock.setPlaying(on);
   }
   const bits = e().level_controls();
   if (bits !== controls) {
@@ -667,7 +669,7 @@ try {
   if (isolated) output = await connectAudio(audio);
   const resume = () => document.visibilityState === "visible" && !xr?.isHidden() && audio.state !== "running" && audio.resume();
   for (const event of ["pointerdown", "keydown", "touchend"]) addEventListener(event, resume);
-  // Keep screen awake, where the player turned it on (#1437).
+  // Keep screen on while playing, where the player turned it on (#1437, #1442).
   wakeLock.startWakeLock();
   await import("./game-ui.js").then((ui) => ui.start(call, updates, { isolated }));
 } catch (error) {

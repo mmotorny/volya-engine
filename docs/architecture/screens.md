@@ -1,6 +1,6 @@
 # The game's screens
 
-The game's own interface, drawn by the engine (`crates/volya-engine`). The app's own interface (Home—with plain **Play**, or **Play** plus a **This screen** / **VR** launch-mode menu where `immersive-vr` is supported, [vr.md](vr.md)—import, and Settings, including **Keep screen awake** where the Screen Wake Lock API exists, and VR **Player height**, **Resolution scale** and **Foveated rendering** where `immersive-vr` is supported) is the page's: [web-platform.md](web-platform.md#the-page).
+The game's own interface, drawn by the engine (`crates/volya-engine`). The app's own interface (Home—with plain **Play**, or **Play** plus a **This screen** / **VR** launch-mode menu where `immersive-vr` is supported, [vr.md](vr.md)—import, and Settings, including **Keep screen on while playing** where the Screen Wake Lock API exists, and VR **Player height**, **Resolution scale** and **Foveated rendering** where `immersive-vr` is supported) is the page's: [web-platform.md](web-platform.md#the-page).
 
 ## Fatal errors
 

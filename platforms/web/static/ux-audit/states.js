@@ -127,8 +127,8 @@ export const SECTIONS = [
         screen: "settings",
         check: "failed",
       },
-      // Keep screen awake (#1437): off by default in the other states.
-      { id: "settings-keep-awake", name: "Keep screen awake on", game: imported, screen: "settings", keepAwake: true },
+      // Keep screen on while playing (#1437, #1442): off by default in the other states.
+      { id: "settings-keep-awake", name: "Keep screen on while playing: on", game: imported, screen: "settings", keepAwake: true },
       // VR player height, resolution scale and foveated rendering (#1308, #1310, #1319): shown only where `immersive-vr` is supported.
       {
         id: "settings-vr",

@@ -1014,11 +1014,12 @@ export const tests = {
     }
   },
 
-  "Settings offers Keep screen awake (off by default): on, it takes the wake lock and again at the next activation once lost; off, releases it": async () => {
+  "Settings offers Keep screen on while playing (off by default): on, it takes the wake lock while the game runs, again at the next activation once lost, and releases it on leaving the game or turning it off": async () => {
     localStorage.removeItem("volya-engine.keep-awake");
-    assertEqual(volya.wakeLock.keepAwakeEnabled(), false, "Keep screen awake should default to off");
+    assertEqual(volya.wakeLock.keepAwakeEnabled(), false, "Keep screen on while playing should default to off");
     // A stand-in lock: Safari's refusal without a gesture, and the browser's
-    // release when hidden, are the cases to see.
+    // release when hidden, are the cases to see. The game's running is
+    // stood in for too (main.js tells it from the engine's input capture).
     let grant = true;
     const requests = [];
     const sentinels = [];
@@ -1039,15 +1040,24 @@ export const tests = {
       const panel = [...document.querySelectorAll("#game .panel")].find((p) => p.querySelector(".label")?.textContent === "Screen");
       assert(panel, "no Screen panel");
       const toggle = panel.querySelector('.switch input[type="checkbox"]');
-      assertEqual(panel.querySelector(".switch strong")?.textContent, "Keep screen awake", "the option's name");
-      assertEqual(panel.querySelector(".note")?.textContent, "Stops the screen from dimming and locking while the app is open.", "the description");
+      assertEqual(panel.querySelector(".switch strong")?.textContent, "Keep screen on while playing", "the option's name");
+      assertEqual(panel.querySelector(".note"), null, "a note");
       assertEqual(toggle.checked, false, "unchecked by default");
+      volya.wakeLock.setPlaying(true);
       dispatchEvent(new Event("click"));
       assertEqual(requests.length, 0, "asked while off");
+      volya.wakeLock.setPlaying(false);
 
+      // On in Settings: kept, but no lock until the game runs.
       toggle.click();
-      await until(() => volya.wakeLock.wakeLockHeld(), "the lock taken when turned on");
-      assertEqual([requests, localStorage.getItem("volya-engine.keep-awake")], [["screen"], "1"], "turned on");
+      assertEqual(localStorage.getItem("volya-engine.keep-awake"), "1", "turned on");
+      dispatchEvent(new Event("click"));
+      await sleep(0);
+      assertEqual(requests.length, 0, "asked outside the game");
+
+      volya.wakeLock.setPlaying(true);
+      await until(() => volya.wakeLock.wakeLockHeld(), "the lock taken when the game starts");
+      assertEqual(requests, ["screen"], "asked once");
 
       // Lost (the page hidden): refused without a gesture, taken at the next one.
       sentinels[0].released = true;
@@ -1063,12 +1073,22 @@ export const tests = {
       await sleep(0);
       assertEqual(requests.length, 3, "asked while held");
 
-      toggle.click();
-      assertEqual([sentinels[1].released, localStorage.getItem("volya-engine.keep-awake"), volya.wakeLock.wakeLockHeld()], [true, "0", false], "turned off");
+      // Leaving the game releases it; nothing asks until it runs again.
+      volya.wakeLock.setPlaying(false);
+      assertEqual([sentinels[1].released, volya.wakeLock.wakeLockHeld()], [true, false], "left the game");
       dispatchEvent(new Event("click"));
       await sleep(0);
-      assertEqual(requests.length, 3, "asked after turned off");
+      assertEqual(requests.length, 3, "asked after leaving the game");
+
+      volya.wakeLock.setPlaying(true);
+      await until(() => volya.wakeLock.wakeLockHeld(), "the lock taken when the game starts again");
+      toggle.click();
+      assertEqual([sentinels[2].released, localStorage.getItem("volya-engine.keep-awake"), volya.wakeLock.wakeLockHeld()], [true, "0", false], "turned off");
+      dispatchEvent(new Event("click"));
+      await sleep(0);
+      assertEqual(requests.length, 4, "asked after turned off");
     } finally {
+      volya.wakeLock.setPlaying(false);
       delete navigator.wakeLock;
       localStorage.removeItem("volya-engine.keep-awake");
     }

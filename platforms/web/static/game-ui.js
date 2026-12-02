@@ -1089,8 +1089,8 @@ function vrPanel(onChanged = () => {}) {
 }
 
 /**
- * Screen (#1437): Keep screen awake, off by default, shown only where the
- * Screen Wake Lock API exists (wake-lock.js).
+ * Screen (#1437, #1442): Keep screen on while playing, off by default, shown
+ * only where the Screen Wake Lock API exists (wake-lock.js).
  */
 function screenPanel() {
   if (!wakeLockSupported()) return null;
@@ -1100,8 +1100,7 @@ function screenPanel() {
     "div",
     { className: "panel" },
     element("p", { className: "label", textContent: "Screen" }),
-    element("label", { className: "switch" }, toggleInput, element("span", {}, element("strong", { textContent: "Keep screen awake" }))),
-    element("p", { className: "note", textContent: "Stops the screen from dimming and locking while the app is open." }),
+    element("label", { className: "switch" }, toggleInput, element("span", {}, element("strong", { textContent: "Keep screen on while playing" }))),
   );
 }
 

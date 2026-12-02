@@ -64,7 +64,7 @@ if (state.logUpload) {
   delete globalThis.volyaUploadStatus;
 }
 
-// Keep screen awake (#1437): shown, off unless the state says; the board
+// Keep screen on while playing (#1437, #1442): shown, off unless the state says; the board
 // never takes the real lock.
 globalThis.volyaWakeLockSupported = true;
 globalThis.volyaKeepAwake = Boolean(state.keepAwake);
