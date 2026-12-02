@@ -55,6 +55,8 @@ pub fn check() -> Result<(), String> {
 
 /// The rifle of W's state, which serves as an enemy that sees nothing.
 const RIFLE: u16 = 20;
+/// The player, spawned by the checks that need it.
+const PLAYER: u16 = 0;
 /// The group the checks put the stalker in.
 const GROUP: (u8, u8, u8) = (1, 2, 3);
 
@@ -383,6 +385,28 @@ fn evaluators() -> Result<(), String> {
     // 3.2: a rifle sees nothing.
     let got = evaluate(&mut t, ENEMY_SEES_ME)?;
     ensure(got == Ok(false), || format!("16: {got:?}"))?;
+    // 3.2: the player sees the stalker by its sight watcher's records.
+    t.s.spawn_engine_object(
+        crate::game_object::ObjectClass::Player,
+        super::game_object::data(PLAYER, "actor", "actor", "O_ACTOR"),
+    )
+    .map_err(|e| e.to_string())?;
+    choose(&t, Some(PLAYER), 10_000)?;
+    let got = evaluate(&mut t, ENEMY_SEES_ME)?;
+    ensure(got == Ok(false), || {
+        format!("16, the player not seeing: {got:?}")
+    })?;
+    with_objects(&t, |o| {
+        let w = o.senses.watchers.get_mut(&PLAYER).unwrap();
+        let bit = crate::game_object::senses::WATCHER_BIT;
+        w.seen
+            .record_seen(STALKER, bit, 32, 10_000, Place::NONE, Place::NONE);
+    })?;
+    let got = evaluate(&mut t, ENEMY_SEES_ME)?;
+    ensure(got == Ok(true), || {
+        format!("16, the player seeing: {got:?}")
+    })?;
+    choose(&t, Some(RIFLE), 10_000)?;
     // 3.4: a grenade danger whose explosive exists.
     let grenade = Danger {
         object: Some(RIFLE),

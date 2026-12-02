@@ -14,7 +14,6 @@
 //! script error naming the issue:
 //! - the weapon's jam and hand state, and the line-of-fire test
 //!   (TODO(#1132));
-//! - the player's sight watcher (TODO(#1819));
 //! - the coordinator's wounded list and enemy list (TODO(#1856));
 //! - what the spec leaves open or the review disputes (TODO(#1885),
 //!   TODO(#1879)).
@@ -354,7 +353,7 @@ impl Combat {
             (player, o.senses.creatures.contains_key(&enemy))
         });
         if player {
-            return Err(unavailable("the player's sight watcher", "#1819"));
+            return Ok(self.objects(|o| o.senses.watcher_sees(enemy, self.id())));
         }
         Ok(creature && self.objects(|o| o.senses.sees(enemy, self.id())))
     }

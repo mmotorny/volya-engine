@@ -475,11 +475,13 @@ fn vision(class: EngineClass, ctx: &Context) -> EngineClass {
         if dead(c)? {
             return Ok(boolean(false));
         }
-        let fighter = c.object()?.kinds.has(Kinds::FIGHTER);
+        let kinds = c.object()?.kinds;
+        let fighter = kinds.has(Kinds::FIGHTER);
         let senses = &c.objects.senses;
         let seen = match (section, object) {
             (Some(section), _) => fighter && senses.sees_section(c.id, c.objects, &section),
-            // TODO(#1819): the player's and the vehicles' sight watchers.
+            // On the player, its sight watcher's records (V 7).
+            (None, Some(object)) if kinds.has(Kinds::PLAYER) => senses.watcher_sees(c.id, object),
             (None, Some(object)) => fighter && senses.sees(c.id, object),
             _ => false,
         };

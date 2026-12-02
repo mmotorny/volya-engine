@@ -42,6 +42,7 @@ pub const SECTIONS: &[(&str, Check)] = &[
     ("6 sight", sight),
     ("7 vision and memory", vision_and_memory),
     ("7 vision sees (CH-13)", vision_sees),
+    ("7 the player's sight watcher (CH-13 7)", watcher_sees),
     ("8 enemies and dangers chosen (CH-15)", choices),
     ("8 enemies and dangers", enemies),
     ("9 covers", covers),
@@ -87,7 +88,11 @@ transparency_threshold = 0.4\r\n\
 [vision_danger]\r\nmin_view_distance = 0.7\r\nmax_view_distance = 1.0\r\n\
 visibility_threshold = 120\r\nalways_visible_distance = 1000\r\ntime_quant = 0.001\r\n\
 decrease_value = 0.01\r\nvelocity_factor = 0.5\r\nluminocity_factor = 0.5\r\n\
-transparency_threshold = 0.4\r\n",
+transparency_threshold = 0.4\r\n\
+[actor]\r\nmin_view_distance = 1\r\nmax_view_distance = 1\r\nvisibility_threshold = 1\r\n\
+always_visible_distance = 1\r\ntime_quant = 0.005\r\ndecrease_value = 0.1\r\n\
+velocity_factor = 0.5\r\nluminocity_factor = 0.5\r\ntransparency_threshold = 0.4\r\n\
+still_visible_time = 5000\r\n",
     movement_speeds!(),
     "[dog]\r\npanic_threshold = 0.1\r\n[bloodsucker]\r\npanic_threshold = 0.2\r\n\
 [zombie]\r\npanic_threshold = 0.5\r\n[no_threshold]\r\n[no_speeds]\r\npanic_threshold = 0\r\n\
@@ -992,6 +997,74 @@ eq(s:memory_position(obj({RIFLE})).z, 5, "where it was seen")
 "#
         ),
     )
+}
+
+/// Section 7.4 over CH-13 7: the player's sight watcher looks through the
+/// camera the device keeps; after a query step and two trace steps (the
+/// first's interval 0) it records the stalker in front of the camera, and
+/// `see` on the player reads its records; with the camera turned away the
+/// record stays seen for `still_visible_time` (5000 ms) after its last
+/// update, then not. A dead player's watcher doesn't run.
+pub fn watcher_sees() -> Result<(), String> {
+    let mut t = sensing()?;
+    {
+        let mut o = t.objects.borrow_mut();
+        let stalker = o.get_mut(STALKER).ok_or("no stalker")?;
+        stalker.placement[3] = [0.0, 0.0, 10.0, 1.0];
+        stalker.visual = Some(crate::game_object::Visual::default());
+        stalker.model_box = Some(([-0.3, 0.0, -0.3], [0.3, 1.8, 0.3]));
+        o.place_update(STALKER, 0.05);
+    }
+    let camera = |dir: [f32; 3]| crate::services::Camera {
+        pos: [0.0, 1.7, 0.0],
+        dir,
+        top: [0.0, 1.0, 0.0],
+        right: [dir[2], 0.0, -dir[0]],
+        fov: 67.5,
+        aspect_ratio: 0.75,
+    };
+    let step = |t: &mut State, ms: u32, dir: [f32; 3]| -> Result<(), String> {
+        {
+            let mut services = t.services.borrow_mut();
+            services.device.frame(u64::from(ms), 0.1, false);
+            services.device.apply_camera(camera(dir));
+        }
+        t.objects.borrow_mut().server_time = ms;
+        t.s.sense_update(PLAYER, 100, 1000.0, 0.0)
+            .map_err(|e| e.message)
+    };
+    let sees = |t: &State| t.objects.borrow().senses.watcher_sees(PLAYER, STALKER);
+    for ms in [0, 100, 200, 300] {
+        step(&mut t, ms, [0.0, 0.0, 1.0])?;
+    }
+    run(
+        &mut t.s,
+        "7.4 the player sees",
+        &format!(
+            r#"
+local p = obj({PLAYER})
+eq(p:see(obj({STALKER})), true, "the stalker in front of the camera")
+eq(p:see(obj({DOG})), false, "the dog is not")
+eq(p:see("stalker"), false, "a section: the fallback")
+"#
+        ),
+    )?;
+    // The query step at 400 ms leaves the record to the next trace step,
+    // so the accumulation updates it then a last time.
+    for ms in [400, 500, 600, 5400] {
+        step(&mut t, ms, [0.0, 0.0, -1.0])?;
+        ensure(sees(&t), || format!("turned away at {ms} ms: still seen"))?;
+    }
+    step(&mut t, 5500, [0.0, 0.0, -1.0])?;
+    ensure(!sees(&t), || "5100 ms after its last update: seen".into())?;
+    // Dead, the watcher doesn't run: the stalker in front stays unseen.
+    if let Some(e) = (t.objects.borrow_mut().get_mut(PLAYER)).and_then(|o| o.entity.as_mut()) {
+        e.health = 0.0;
+    }
+    for ms in [5600, 5700, 5800, 5900] {
+        step(&mut t, ms, [0.0, 0.0, 1.0])?;
+    }
+    ensure(!sees(&t), || "a dead player's watcher ran".into())
 }
 
 /// Section 8 over CH-15: the members read the memory's choices.

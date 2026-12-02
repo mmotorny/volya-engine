@@ -9,6 +9,10 @@
 //! rules are core's [`volya_engine_core::creature_vision`] and
 //! [`volya_engine_core::creature_memory`]; here the objects answer them.
 //!
+//! The player's sight watcher (V 7, [`Watcher`]) runs the same sight pass
+//! and accumulation from the player's camera, into seen records of its own
+//! that `see` on the player reads.
+//!
 //! Left to other issues:
 //! - TODO(#1807): V's unestablished points: the player's light level (seen
 //!   here with ℓ = 1), the item-handling states that let a held item's
@@ -23,6 +27,8 @@
 //!   (V 4.4, CM 8).
 //! - TODO(#1811): the sounds reaching the hearers (CH-14) and the sound
 //!   records and heard-allies sharing that follow.
+//! - TODO(#1891): the vehicles' sight watchers (V 7).
+//! - TODO(#1890): the watchers' points V 7 leaves open.
 //! - TODO(#1133): a monster under a controller's control sees nothing
 //!   relevant (V 4.4); never controlled here.
 
@@ -32,7 +38,7 @@ use volya_engine_core::creature_memory::{
     self as cm, ALL_BITS, Creature, Danger, GroupMemory, Memory, Place,
 };
 use volya_engine_core::creature_vision::{
-    self as cv, InSight, NEW_SIGHT_VALUE, Sighted, VisionParams, VisualMemory,
+    self as cv, InSight, NEW_SIGHT_VALUE, Sighted, VisionParams, VisionSet, VisualMemory,
 };
 use volya_engine_formats::cp1251;
 use volya_engine_formats::model::transform_point;
@@ -114,6 +120,49 @@ pub struct SightRecord {
     blocker: Option<[[f32; 3]; 3]>,
 }
 
+/// The state of a sight pass (V 4): its sight records, the kept list of
+/// the last query step and the list the last trace step compared (4.5),
+/// the eye's position at the last query step, the step counter, the time
+/// of the last trace step and the point offsets' generator state.
+#[derive(Clone, Debug, Default)]
+pub struct SightPass {
+    pub records: Vec<SightRecord>,
+    kept: Vec<u16>,
+    compared: Vec<u16>,
+    eye: [f32; 3],
+    step: u64,
+    traced_at: Option<u32>,
+    random: u32,
+}
+
+impl SightPass {
+    /// A pass whose point offsets draw from a generator of state `seed`.
+    fn new(seed: u32) -> Self {
+        SightPass {
+            random: seed,
+            ..SightPass::default()
+        }
+    }
+}
+
+/// The member bit a sight watcher records with: its seen records are its
+/// own (V 7), not a group's, so any one bit gives the same answers (our
+/// choice).
+pub const WATCHER_BIT: u32 = ALL_BITS;
+
+/// A sight watcher of the player or a vehicle (V 7): its parameter set,
+/// read from its owner's section (the player's `[actor]`) or the read's
+/// failure, reported as fatal at first use (2.2's reading, ours for the
+/// watcher, TODO(#1890)), its not-yet records, its own seen records (their
+/// seer's place the owner's: ours, TODO(#1890)) and its sight pass.
+#[derive(Clone, Debug)]
+pub struct Watcher {
+    pub set: Result<VisionSet, String>,
+    pub visual: VisualMemory,
+    pub seen: GroupMemory,
+    pub sight: SightPass,
+}
+
 /// A creature's senses.
 #[derive(Clone, Debug)]
 pub struct CreatureSenses {
@@ -124,16 +173,7 @@ pub struct CreatureSenses {
     pub visual: VisualMemory,
     pub memory: Memory,
     pub group: Option<GroupKey>,
-    pub sight: Vec<SightRecord>,
-    /// The kept list of the last query step and the list the last trace
-    /// step compared (V 4.5).
-    kept: Vec<u16>,
-    compared: Vec<u16>,
-    /// The sight eye's position at the last query step.
-    eye: [f32; 3],
-    step: u64,
-    traced_at: Option<u32>,
-    random: u32,
+    pub sight: SightPass,
     /// The clock (`time_global()`) at its last vision update, 0 before the
     /// first (stalker-combat.md 6.4, believed: its sensing's).
     pub vision_at: u32,
@@ -149,13 +189,7 @@ impl CreatureSenses {
             visual: VisualMemory::new(),
             memory: Memory::new(None, None, None),
             group,
-            sight: Vec::new(),
-            kept: Vec::new(),
-            compared: Vec::new(),
-            eye: [0.0; 3],
-            step: 0,
-            traced_at: None,
-            random: 0,
+            sight: SightPass::new(0),
             vision_at: 0,
         }
     }
@@ -166,6 +200,8 @@ impl CreatureSenses {
 pub struct Senses {
     pub creatures: BTreeMap<u16, CreatureSenses>,
     pub groups: BTreeMap<GroupKey, Group>,
+    /// The sight watchers, by owner (V 7).
+    pub watchers: BTreeMap<u16, Watcher>,
 }
 
 impl Senses {
@@ -194,6 +230,12 @@ impl Senses {
         let bit = self.bit(id);
         self.group_of(id)
             .is_some_and(|g| g.memory.seen_now(object, bit))
+    }
+
+    /// Seen now by the sight watcher of `owner` (V 7: X 7.4's `see` on the
+    /// player reads its watcher's records).
+    pub fn watcher_sees(&self, owner: u16, object: u16) -> bool {
+        (self.watchers.get(&owner)).is_some_and(|w| w.seen.seen_now(object, WATCHER_BIT))
     }
 
     /// Whether creature `id`'s group holds a seen record of an object of
@@ -543,6 +585,7 @@ impl Scripts {
     /// registration in its group (CM 2.2; its team, squad and group as
     /// script API Q gives them).
     pub(crate) fn senses_come_online(&mut self, id: u16) -> Result<(), Error> {
+        self.watcher_comes_online(id)?;
         let objects = self.game_objects()?;
         let system = self.physics_state()?.borrow().system.clone();
         let mut objects = objects.borrow_mut();
@@ -592,13 +635,7 @@ impl Scripts {
                 count("DynamicHitCount"),
             ),
             group: None,
-            sight: Vec::new(),
-            kept: Vec::new(),
-            compared: Vec::new(),
-            eye: [0.0; 3],
-            step: 0,
-            traced_at: None,
-            random: u32::from(id),
+            sight: SightPass::new(u32::from(id)),
             vision_at: 0,
         };
         let all = &mut objects.senses;
@@ -617,7 +654,9 @@ impl Scripts {
     }
 
     /// Object `id` is destroyed: a creature leaves its group (CM 2.2), and
-    /// every live creature forgets the object (CM 3.5).
+    /// every live creature forgets the object (CM 3.5); its sight watcher
+    /// goes with it (a watcher's records of the object go at its next
+    /// update, V 5.2 step 6).
     pub(crate) fn senses_forget(&mut self, id: u16) -> Result<(), Error> {
         let objects = self.game_objects()?;
         let mut objects = objects.borrow_mut();
@@ -627,12 +666,13 @@ impl Scripts {
         let senses = &mut objects.senses;
         senses.leave(id);
         senses.creatures.remove(&id);
+        senses.watchers.remove(&id);
         for c in alive_ids {
             let Some(s) = senses.creatures.get_mut(&c) else {
                 continue;
             };
             s.memory.forget(id);
-            s.sight.retain(|r| r.object != id);
+            s.sight.records.retain(|r| r.object != id);
             if let Some(g) = s.group.and_then(|k| senses.groups.get_mut(&k)) {
                 g.memory.forget(id);
             }
@@ -646,6 +686,9 @@ impl Scripts {
     /// taking an enemy or danger from a group member (CM 5.5), then the
     /// memory update (CM 4). `far_plane` and `fog_density` are the
     /// current weather's (SS 9.2). A missing vision key is fatal (V 2.2).
+    /// The player's sight watcher, a scheduled object of its own (V 7),
+    /// updates here with its owner's `delta` (the scheduler is our choice,
+    /// as the objects', script API L 5.2).
     pub fn sense_update(
         &mut self,
         id: u16,
@@ -654,14 +697,22 @@ impl Scripts {
         fog_density: f32,
     ) -> Result<(), Error> {
         let objects = self.game_objects()?;
-        let senses = {
+        let (senses, watcher) = {
             let mut o = objects.borrow_mut();
             let live = o.get(id).is_some_and(|x| alive(x) && !x.destroying);
             if !live {
                 return Ok(());
             }
-            o.senses.creatures.remove(&id)
+            (
+                o.senses.creatures.remove(&id),
+                o.senses.watchers.remove(&id),
+            )
         };
+        if let Some(mut watcher) = watcher {
+            let result = self.watcher_update(id, &mut watcher, delta, far_plane);
+            objects.borrow_mut().senses.watchers.insert(id, watcher);
+            result?;
+        }
         let Some(mut senses) = senses else {
             return Ok(());
         };
@@ -706,12 +757,13 @@ impl Scripts {
         };
         let set = *params.in_force(mental_danger);
         // V 4: the sight pass's step, alternating.
-        if senses.step.is_multiple_of(2) {
+        if senses.sight.step.is_multiple_of(2) {
             self.query_step(id, senses, &params, &set, (eye_fov, eye_range), (far, fog))?;
         } else {
-            self.trace_step(senses, set.transparency)?;
+            let server = objects.borrow().server_time;
+            self.trace_step(&mut senses.sight, set.transparency, server)?;
         }
-        senses.step += 1;
+        senses.sight.step += 1;
         let bit;
         // V 5.2: the accumulation into the group's seen records.
         {
@@ -723,7 +775,12 @@ impl Scripts {
             let pair = params.effective(eye_range, eye_fov.to_radians(), None, far, fog);
             let mut in_sight = Vec::new();
             let mut histories = Vec::new();
-            for r in senses.sight.iter().filter(|r| cv::in_sight(r.value)) {
+            for r in senses
+                .sight
+                .records
+                .iter()
+                .filter(|r| cv::in_sight(r.value))
+            {
                 let Some(target) = o.get(r.object) else {
                     continue;
                 };
@@ -896,33 +953,19 @@ impl Scripts {
             let (r, fov) = params.effective(set.max * eye_range, eye_fov, None, far, fog);
             let half = (fov.to_radians() / 2.0).max(0.0);
             let up = [h.sin() * q.sin(), q.cos(), h.cos() * q.sin()];
-            let right = cross(up, dir);
-            let (c, s) = (half.cos(), half.sin());
-            let plane = |a: [f32; 3], k: f32| {
-                [
-                    a[0] * k + dir[0] * s,
-                    a[1] * k + dir[1] * s,
-                    a[2] * k + dir[2] * s,
-                ]
+            let frustum = Frustum {
+                eye,
+                dir,
+                up,
+                far: r,
+                half_width: half,
+                half_height: half,
             };
-            let sides = [
-                plane(right, c),
-                plane(right, -c),
-                plane(up, c),
-                plane(up, -c),
-            ];
-            let reach = r * (1.0 + 2.0 * half.tan().powi(2)).sqrt();
-            let found = o.index.query(eye, reach.max(0.0), |k| {
-                o.get(k).is_some_and(|x| x.seen_by_creatures)
-            });
-            let inside: Vec<u16> = (found.into_iter())
-                .filter(|&(_, (centre, radius))| {
-                    let d = sub(centre, eye);
-                    sides.iter().all(|n| dot(*n, d) >= -radius) && dot(dir, d) - r <= radius
-                })
-                .map(|(k, _)| k)
-                .collect();
-            (inside, eye, x.kinds.has(Kinds::STALKER))
+            (
+                o.frustum_entries(&frustum),
+                eye,
+                x.kinds.has(Kinds::STALKER),
+            )
         };
         let mut kept = Vec::new();
         for k in candidates {
@@ -931,8 +974,8 @@ impl Scripts {
             }
             kept.push(k);
         }
-        senses.kept = kept;
-        senses.eye = eye;
+        senses.sight.kept = kept;
+        senses.sight.eye = eye;
         Ok(())
     }
 
@@ -958,17 +1001,18 @@ impl Scripts {
         Ok(true)
     }
 
-    /// V 4.5: the trace step.
-    fn trace_step(&mut self, senses: &mut CreatureSenses, tau: f32) -> Result<(), Error> {
+    /// V 4.5: the trace step of `pass` at `now` (ms; the server clock for
+    /// a creature, the global clock for a sight watcher, V 7), with the
+    /// set's transparency `tau`.
+    fn trace_step(&mut self, pass: &mut SightPass, tau: f32, now: u32) -> Result<(), Error> {
         let objects = self.game_objects()?;
-        let now = objects.borrow().server_time;
-        let dt = senses
+        let dt = pass
             .traced_at
             .map_or(0.0, |t| now.wrapping_sub(t) as f32 * 0.001);
-        senses.traced_at = Some(now);
-        for &k in &senses.kept {
-            if !senses.compared.contains(&k) {
-                senses.sight.push(SightRecord {
+        pass.traced_at = Some(now);
+        for &k in &pass.kept {
+            if !pass.compared.contains(&k) {
+                pass.records.push(SightRecord {
                     object: k,
                     value: NEW_SIGHT_VALUE,
                     offset: [0.0; 3],
@@ -978,14 +1022,14 @@ impl Scripts {
                 });
             }
         }
-        let kept = senses.kept.clone();
-        senses.sight.retain(|r| kept.contains(&r.object));
-        senses.compared = kept;
+        let kept = pass.kept.clone();
+        pass.records.retain(|r| kept.contains(&r.object));
+        pass.compared = kept;
         let physics = self.physics_state()?;
         let physics = physics.borrow();
         let o = objects.borrow();
-        let eye = senses.eye;
-        for r in &mut senses.sight {
+        let eye = pass.eye;
+        for r in &mut pass.records {
             let Some(x) = o.get(r.object) else { continue };
             let Some((lo, hi)) = x.model_box.filter(|_| x.visual.is_some()) else {
                 r.value = -1.0;
@@ -1028,10 +1072,202 @@ impl Scripts {
                 r.value = cv::traced_value(r.value, true, dt);
             } else {
                 r.value = cv::traced_value(r.value, false, dt);
-                r.offset = cv::point_offset(&mut senses.random);
+                r.offset = cv::point_offset(&mut pass.random);
             }
         }
         Ok(())
+    }
+
+    /// The sight watcher of `owner` as it comes online (V 7): the player's,
+    /// with its section's set (`[actor]`'s keys, read as 2.2 reads a set:
+    /// our reading). A vehicle's watcher looks through the vehicle's own
+    /// camera, which Volya Engine doesn't have (TODO(#1891)).
+    pub(crate) fn watcher_comes_online(&mut self, owner: u16) -> Result<(), Error> {
+        let objects = self.game_objects()?;
+        let system = self.physics_state()?.borrow().system.clone();
+        let mut objects = objects.borrow_mut();
+        let Some(o) = objects.get(owner) else {
+            return Ok(());
+        };
+        if !o.kinds.has(Kinds::PLAYER) {
+            return Ok(());
+        }
+        let section = cp1251::decode(o.section.as_deref().unwrap_or_default());
+        let set = match system.as_deref() {
+            Some(s) => VisionSet::read(s, &section),
+            None => Err("no system configuration".into()),
+        };
+        let watcher = Watcher {
+            set,
+            visual: VisualMemory::new(),
+            seen: GroupMemory::default(),
+            sight: SightPass::new(u32::from(owner)),
+        };
+        objects.senses.watchers.insert(owner, watcher);
+        Ok(())
+    }
+
+    /// The sight watcher of `owner` at its scheduled update with `delta` ms
+    /// (V 7): the query step or the trace step of V 4 from the player's
+    /// active camera (the device's, script API B 3.2), the query's far
+    /// plane the weather's `far`, then the accumulation of V 5.2 with its
+    /// set, the camera's position and direction its eye and (`far`, the
+    /// camera's field of view) its effective pair.
+    fn watcher_update(
+        &mut self,
+        owner: u16,
+        watcher: &mut Watcher,
+        delta: u32,
+        far: f32,
+    ) -> Result<(), Error> {
+        let set = match &watcher.set {
+            Ok(s) => *s,
+            Err(e) => {
+                let ctx = self.object_context()?;
+                return Err(fatal(ctx.fatal("CInifile::r_float", line!(), e, "")));
+            }
+        };
+        let (now, camera) = {
+            let services = self.registered()?.services.borrow();
+            (services.device.time_global(), services.device.camera())
+        };
+        let objects = self.game_objects()?;
+        let fov = camera.fov.to_radians();
+        if watcher.sight.step.is_multiple_of(2) {
+            // V 4.2 over the camera's frustum: its vertical field of view
+            // and the aspect factor of its projection (horizontal scale
+            // over vertical, view-projection.md 2).
+            let half_height = (fov / 2.0).max(0.0);
+            let aspect = if camera.aspect_ratio > 0.0 {
+                camera.aspect_ratio
+            } else {
+                1.0
+            };
+            let half_width = (half_height.tan() / aspect).atan();
+            let frustum = Frustum {
+                eye: camera.pos,
+                dir: camera.dir,
+                up: camera.top,
+                far,
+                half_width,
+                half_height,
+            };
+            let o = objects.borrow();
+            let player = o.get(owner).is_some_and(|x| x.kinds.has(Kinds::PLAYER));
+            let mut kept = Vec::new();
+            for k in o.frustum_entries(&frustum) {
+                let Some(x) = o.get(k) else { continue };
+                // V 4.4: the player's watcher finds living entities
+                // relevant, a vehicle's only the player.
+                let relevant = if player {
+                    x.kinds.has(Kinds::LIVING)
+                } else {
+                    x.kinds.has(Kinds::PLAYER)
+                };
+                if relevant && !kept.contains(&k) {
+                    kept.push(k);
+                }
+            }
+            watcher.sight.kept = kept;
+            watcher.sight.eye = camera.pos;
+        } else {
+            self.trace_step(&mut watcher.sight, set.transparency, now)?;
+        }
+        watcher.sight.step += 1;
+        let o = objects.borrow();
+        let own = o.place_of(owner);
+        let mut in_sight = Vec::new();
+        let mut histories = Vec::new();
+        for r in watcher
+            .sight
+            .records
+            .iter()
+            .filter(|r| cv::in_sight(r.value))
+        {
+            let Some(target) = o.get(r.object) else {
+                continue;
+            };
+            let centre = (o.index_sphere(r.object)).map_or(position(target), |(c, _)| c);
+            let to = sub(centre, camera.pos);
+            let sighted = Sighted {
+                object: r.object,
+                distance: length(to),
+                angle: cv::angle_to(camera.dir, to),
+                // TODO(#1807): the player's ℓ; 1 here, so λ = 1.
+                light: 1.0,
+                destroying: target.destroying,
+            };
+            histories.push(target.recorded_positions.clone());
+            in_sight.push((sighted, o.place_of(r.object)));
+        }
+        let list: Vec<InSight> = (in_sight.iter().zip(&histories))
+            .map(|((s, place), h)| (*s, h.as_slice(), *place, own))
+            .collect();
+        // TODO(#1890): the capacity of a watcher's seen records isn't
+        // established; unbounded here.
+        cv::update(
+            &mut watcher.visual,
+            &mut watcher.seen,
+            WATCHER_BIT,
+            i32::MAX,
+            &set,
+            (far, fov),
+            &list,
+            delta as f32 * 0.001,
+            now,
+        );
+        // V 5.2 step 6; step 7 is a creature's only.
+        let gone = |id: u16| o.get(id).is_none_or(|x| x.destroying || x.parent.is_some());
+        (watcher.visual.not_yet).retain(|n| !gone(n.object));
+        (watcher.seen.seen).retain(|r| r.record.object.is_some_and(|i| !gone(i)));
+        Ok(())
+    }
+}
+
+/// A view frustum (V 4.2 step 3): from `eye` along the unit `dir` with the
+/// unit `up`, its far plane at `far` and the half angles of its width and
+/// height; its left, right, top, bottom and far planes are used.
+struct Frustum {
+    eye: [f32; 3],
+    dir: [f32; 3],
+    up: [f32; 3],
+    far: f32,
+    half_width: f32,
+    half_height: f32,
+}
+
+impl GameObjects {
+    /// V 4.2 step 4: the spatial index's entries of the seen-by-creatures
+    /// kind whose spheres are not outside `f`.
+    fn frustum_entries(&self, f: &Frustum) -> Vec<u16> {
+        let dir = f.dir;
+        let right = cross(f.up, dir);
+        let plane = |a: [f32; 3], half: f32, sign: f32| {
+            let (c, s) = (half.cos() * sign, half.sin());
+            [
+                a[0] * c + dir[0] * s,
+                a[1] * c + dir[1] * s,
+                a[2] * c + dir[2] * s,
+            ]
+        };
+        let sides = [
+            plane(right, f.half_width, 1.0),
+            plane(right, f.half_width, -1.0),
+            plane(f.up, f.half_height, 1.0),
+            plane(f.up, f.half_height, -1.0),
+        ];
+        let (tw, th) = (f.half_width.tan(), f.half_height.tan());
+        let reach = f.far * (1.0 + tw * tw + th * th).sqrt();
+        let found = self.index.query(f.eye, reach.max(0.0), |k| {
+            self.get(k).is_some_and(|x| x.seen_by_creatures)
+        });
+        (found.into_iter())
+            .filter(|&(_, (centre, radius))| {
+                let d = sub(centre, f.eye);
+                sides.iter().all(|n| dot(*n, d) >= -radius) && dot(dir, d) - f.far <= radius
+            })
+            .map(|(k, _)| k)
+            .collect()
     }
 }
 
