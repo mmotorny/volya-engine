@@ -224,9 +224,9 @@ http_archive(
 
 exports_files(["bin/i686-w64-mingw32-clang"], visibility = ["//visibility:public"])
 """,
-    sha256 = "98d340bbb8d46b09ad6886ffba88bd9d5415e131c316de48e6bd7647377446aa",
-    strip_prefix = "llvm-mingw-20261117-ucrt-macos-universal",
-    url = "https://github.com/mstorsjo/llvm-mingw/releases/download/20261117/llvm-mingw-20261117-ucrt-macos-universal.tar.xz",
+    sha256 = "cbf33e0d169989c45f250c01e22f6db85471def1c53474a9b408419de2f2e4fa",
+    strip_prefix = "llvm-mingw-20261202-ucrt-macos-universal",
+    url = "https://github.com/mstorsjo/llvm-mingw/releases/download/20261202/llvm-mingw-20261202-ucrt-macos-universal.tar.xz",
 )
 
 # DynamoRIO (BSD; License.txt), for the original's capture on Windows
