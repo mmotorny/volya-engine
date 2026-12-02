@@ -26,8 +26,7 @@
 //! with [`Scripts::update_motivation_manager`]. See
 //! docs/architecture/scripts.md, The action planner.
 
-pub mod search;
-pub mod world;
+pub use volya_engine_core::planning::{search, world};
 
 use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap};
