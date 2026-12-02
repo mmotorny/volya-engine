@@ -567,8 +567,9 @@ fn enemies(class: EngineClass, ctx: &Context) -> EngineClass {
     member(class, ctx, "restore_max_ignore_monster_distance", restore)
 }
 
-/// 9: no cover point is found (the evaluators and the level's cover points
-/// are CH-18's and spec N's, TODO(#1130)).
+/// 9: a stalker's search over the level's cover points raises
+/// (TODO(#1869): the cover points, #1867, and the evaluators' values,
+/// #1849, are unestablished); another object's gives the fallback nil.
 fn covers(class: EngineClass, ctx: &Context) -> EngineClass {
     let class = member(class, ctx, "best_cover", |c| {
         c.vector(0)?;
@@ -576,14 +577,21 @@ fn covers(class: EngineClass, ctx: &Context) -> EngineClass {
         for i in 2..5 {
             c.number(i)?;
         }
-        Ok(vec![Value::Nil])
+        cover_search(c)
     });
     member(class, ctx, "safe_cover", |c| {
         c.vector(0)?;
         c.number(1)?;
         c.number(2)?;
-        Ok(vec![Value::Nil])
+        cover_search(c)
     })
+}
+
+fn cover_search(c: &mut Call) -> Result<Vec<Value>, String> {
+    if c.object()?.movement.stalker.is_none() {
+        return Ok(vec![Value::Nil]);
+    }
+    Err(unavailable(c, 1869))
 }
 
 /// `CSightParams` (6.3).

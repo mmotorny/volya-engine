@@ -13,9 +13,7 @@
 //! behind them over time is the characters' (CH-9 … CH-24): the
 //! restrictions and level paths are CH-9's ([`super::restrictors`]); the
 //! rest Volya Engine doesn't run yet: the requests are kept and nothing
-//! follows them (TODO(#1129)), the straight walk under restrictions is
-//! outside the scripts (TODO(#1130)); the senses are
-//! [`super::senses`]'. A
+//! follows them (TODO(#1129)); the senses are [`super::senses`]'. A
 //! member whose answer needs such a part raises a script error naming its
 //! issue; one whose state the engine keeps answers from it. A stalker's
 //! movement (CH-10, `volya_engine_core::stalker_movement`) follows its
@@ -551,8 +549,8 @@ fn paths(class: EngineClass, ctx: &Context) -> EngineClass {
             .fighter
             .as_ref()
             .and_then(|f| f.patrol.name.clone());
-        // TODO(#1130): another scripted object's is its scripted part's
-        // (CH-24): "".
+        // Another scripted object's is its scripted part's, unestablished
+        // (CH-24, TODO(#974)): "".
         Ok(vec![Value::String(match name {
             Some(name) if stalker => name,
             _ => Vec::new(),
@@ -650,16 +648,40 @@ fn paths(class: EngineClass, ctx: &Context) -> EngineClass {
         set_movement_enabled(c.object()?, on);
         none()
     });
+    // 4.3: the walk toward a target with accessible only
+    // (level-graph.md 3.5) from a vertex accessible to the fighter
+    // (character-paths.md 3.3); the accessibility bits cleared are the
+    // fighter's border, as around its path searches (character-paths.md 5,
+    // level-graph.md 2.2: the only vertex list its restrictions give).
     member(class, ctx, "vertex_in_direction", |c| {
-        let _vertex = to_bits32(c.number(0)?);
-        c.vector(1)?;
-        c.number(2)?;
+        let vertex = to_bits32(c.number(0)?) as u32;
+        let d = c.vector(1)?;
+        let distance = to_f32(c.number(2)?);
         if fighter(c)?.is_none() {
             return Ok(number(-1));
         }
-        // The vertex's accessibility under restrictions and the level
-        // graph's straight walk (spec N) are outside the scripts.
-        Err(unavailable(c, 1130))
+        let id = c.id;
+        let found = c.objects.with_restrictions(id, |g, r, border| {
+            if !r.accessible_vertex(g, vertex) {
+                return None;
+            }
+            let mut bits = Accessibility::default();
+            bits.clear(border);
+            let d = [d.x, d.y, d.z];
+            let to = crate::level::vertices::vertex_in_direction(
+                g.ai,
+                g.links,
+                vertex,
+                d,
+                distance,
+                Some(&bits),
+            );
+            // A result that isn't a valid vertex gives `vertex` itself.
+            Some(to.filter(|&k| g.valid(k)).unwrap_or(vertex))
+        });
+        // Not accessible: a diagnostic (dropped) and −1. Without a level
+        // graph no vertex is the level's: −1 (our choice).
+        Ok(number(found.flatten().map_or(-1, |k| k as i32)))
     })
 }
 

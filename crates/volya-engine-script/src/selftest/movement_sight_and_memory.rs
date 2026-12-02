@@ -618,8 +618,7 @@ eq(s:movement_enabled(), false, "disabled")
 s:movement_enabled(true)
 eq(s:movement_enabled(), true, "enabled")
 s:patrol_path_make_inactual()
-raises(function() return s:vertex_in_direction(1, vector(), 2) end, "TODO(#1130)",
-  "the level graph's walk")
+eq(s:vertex_in_direction(1, vector(), 2), -1, "vertex_in_direction without a level graph")
 "#
         ),
     )?;
@@ -715,7 +714,14 @@ eq(s:in_restrictions(), "fire", "the default in-list")
 eq(s:out_restrictions(), "", "no out-restrictions")
 eq(s:accessible(0), false, "the fire's vertex")
 eq(s:accessible(6), true, "without out-restrictions")
+-- 4.3: the walk stops before the border (vertex 0, in the fire).
+eq(s:vertex_in_direction(0, vector():set(0, 0, 1), 1.4), -1, "from an inaccessible vertex")
+eq(s:vertex_in_direction(6, vector():set(-2, 0, 0), 1.4), 3, "stops before the fire's vertex")
+eq(s:vertex_in_direction(7, vector():set(-2, 0, 0), 1.4), 7, "no link toward -x")
+eq(s:vertex_in_direction(8, vector():set(-2, 0, 0), 1.4), 2, "to the target's vertex")
 s:add_restrictions("zone", "")
+eq(s:vertex_in_direction(6, vector():set(-1, 0, 0), 0.7), -1, "outside the zone")
+eq(s:vertex_in_direction(5, vector():set(0, 0, -1), 1.4), 3, "inside the zone")
 eq(s:out_restrictions(), "zone", "added")
 eq(s:base_in_restrictions(), "", "the defaults aren't its own")
 eq(s:accessible(6), false, "outside the zone")
@@ -954,7 +960,7 @@ obj({DOG}):skip_transfer_enemy(true)
     })
 }
 
-/// Section 9: no cover is found.
+/// Section 9: a stalker's search isn't available; the fallback nil.
 pub fn covers() -> Result<(), String> {
     let mut t = state()?;
     run(
@@ -963,8 +969,11 @@ pub fn covers() -> Result<(), String> {
         &format!(
             r#"
 local s = obj({STALKER})
-eq(s:best_cover(vector(), vector(), 10, 1, 20), nil, "best_cover")
-eq(s:safe_cover(vector(), 10, 1), nil, "safe_cover")
+raises(function() return s:best_cover(vector(), vector(), 10, 1, 20) end, "TODO(#1869)",
+  "best_cover")
+raises(function() return s:safe_cover(vector(), 10, 1) end, "TODO(#1869)", "safe_cover")
+eq(obj({DOG}):best_cover(vector(), vector(), 10, 1, 20), nil, "not a stalker")
+eq(obj({DOG}):safe_cover(vector(), 10, 1), nil, "not a stalker")
 "#
         ),
     )

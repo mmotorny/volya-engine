@@ -336,7 +336,7 @@ fn start_and_finish() -> Result<(), String> {
         format!("second plan {plan:?}")
     })?;
     ensure(
-        matches!(&got, Err(e) if e.message.contains("#1130")),
+        matches!(&got, Err(e) if e.message.contains("#1869")),
         || format!("the retreat: {got:?}"),
     )
 }
@@ -505,7 +505,7 @@ fn combat_cover() -> Result<(), String> {
     })?;
     let got = update(&mut t);
     ensure(
-        matches!(&got, Err(e) if e.message.contains("#1130")),
+        matches!(&got, Err(e) if e.message.contains("#1869")),
         || format!("{got:?}"),
     )?;
     let (current, _, stored) = seen(&t, combat(&t)?)?;

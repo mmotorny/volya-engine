@@ -10,8 +10,8 @@
 //!
 //! What the combat asks of parts Volya Engine doesn't have yet raises a
 //! script error naming the issue:
-//! - the cover searches over the level's cover points (TODO(#1130)) and
-//!   the cover evaluators' values (TODO(#1849));
+//! - the cover searches (TODO(#1869)) over the level's cover points
+//!   (#1867) with the cover evaluators' values (#1849);
 //! - the best weapon's rating against an enemy (TODO(#1211), raised by the
 //!   inventory);
 //! - the weapon's jam and hand state, and the line-of-fire test
@@ -759,8 +759,8 @@ impl Combat {
     /// level's cover points and the evaluators' values aren't available.
     fn search(&self, search: Search) -> Result<Option<(CoverPoint, f32)>, String> {
         Err(format!(
-            "the stalker's combat: the {search:?} cover search over the level's cover points \
-             (TODO(#1130)) with the cover evaluators' values (TODO(#1849)) isn't available yet"
+            "the stalker's combat: the {search:?} cover search (TODO(#1869)) over the level's \
+             cover points (#1867) with the cover evaluators' values (#1849) isn't available yet"
         ))
     }
 

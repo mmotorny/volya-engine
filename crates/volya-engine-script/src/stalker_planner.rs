@@ -47,8 +47,8 @@ use volya_engine_core::simulation::NO_ID;
 const DANGER: &str = "#1228";
 /// A stalker dying while firing (3.2).
 const FIRING: &str = "#1507";
-/// Paths and restrictions (CH-9): the position clear of the zones.
-const PATHS: &str = "#1130";
+/// The position clear of the zones, unestablished (3.5).
+const PATHS: &str = "#1868";
 
 /// The properties (conventions, `stalker_ids`).
 pub const ALIVE: u32 = 0;
@@ -1159,7 +1159,7 @@ fn get_out_of_anomaly(st: &Stalker, own: &PropertyStorage, phase: Phase) -> Resu
         Phase::Execute => {
             st.start_targets(Some(LEVEL_PATH), MENTAL_DANGER)?;
             Err(format!(
-                "get_out_of_anomaly: the position clear of the zones is CH-9's (TODO({PATHS}))"
+                "get_out_of_anomaly: the position clear of the zones is unestablished (TODO({PATHS}))"
             ))
         }
         Phase::Finalize => Ok(()),
