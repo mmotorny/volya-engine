@@ -49,5 +49,6 @@
 - Knowledge of the original game's formats and behavior enters only through docs/clean-room.md; never from memory.
 - Never ask the user what the original's binaries or data can establish: send it to a dirty investigator. The user decides only what they can't (deviations, design, priorities, outward-facing actions).
 - Name code after the approved specs' own words, never the original program's internal terms.
+- Systems are data-driven, as the original's engine is: no level, object, character, dialog or other asset name in engine code unless a spec says the engine itself names it. Game-data tests may name assets only as worked examples and expected values of a general behavior.
 - The orchestrating session and implementers stay clean: never read the dirty workspace (`volya-engine-dirty`, a sibling folder of the checkout, never committed) or dirty agents' findings; dirty agents report only a verdict and a path.
 - Never commit game assets, including test fixtures; tests needing game data skip when it's absent.
