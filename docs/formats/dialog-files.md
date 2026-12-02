@@ -28,15 +28,31 @@ Conventions:
 - Every fact carries its check, cited by label in brackets: `D`*n* are assertions of
   `checks/dialog-files/c_data.py` (the game data), `B`*n* of `checks/dialog-files/c_bin.py` and, for
   `B14` to `B17e`, `checks/dialog-files/c_absent.py` (static analysis of the shipped binaries, read from the
-  disassembly and decompilation that `checks/dialog-files/ghidra.py` re-creates). `run_all.py` runs all
-  three; all pass. **Believed** marks a
+  disassembly and decompilation that `checks/dialog-files/ghidra.py` re-creates); `B18` to `B23` and `D15`,
+  `D15b` are assertions of `checks/dialog-files/c_gaps.py`. `run_all.py` runs all four; all pass.
+  **Believed** marks a
   reading not checked directly, with why; **unestablished** what could not be settled statically.
 
 ## 1. Which files are read, and when
 
-- The list is `config\system.ltx`, section `[dialogs]`, key `files`: a comma-separated list (`ltx-config`)
-  whose items are trimmed of surrounding white space [B2]. In this edition it has 14 names, in this order
-  [D1]: `dialogs_test`, `dialogs`, `dialogs_escape`, `dialogs_garbage`, `dialogs_agroprom`,
+- The list is `config\system.ltx`, section `[dialogs]`, key `files`, split at commas into items [B2, B21].
+  The items are counted from the value's start: each comma counts one item, and the count stops after the
+  first comma that is directly followed by another comma; one more item counts when any character follows
+  the last comma counted (with no comma: when the value is not empty). Item *k* (from 0) is the text after
+  the *k*-th comma (item 0: from the start) up to the next comma or the end, with its leading and trailing
+  bytes 01h to 20h (space and control characters) removed [B21b, B21c]. So a final comma is ignored when
+  nothing follows it; a value that is only a comma is one empty item; at two commas in a row the empty item
+  between them is the last item read (`a,,b,c` is the items `a` and an empty one); an empty value has no
+  items [B21c].
+- A missing `[dialogs]` section is a fatal error of the kind "a fatal message" (`console-log` 3.8) with the
+  message `Can't open section 'dialogs'`; a missing `files` key, the same with `Can't find variable files
+  in [dialogs]` [B22] (as `ltx-config` 11).
+- An empty value reads no file and registers no dialog [B21b, B22, B22b]; loading any dialog is then the
+  fatal error of 3.2.
+- An empty item is not skipped: it names the file `config\gameplay\.xml` [B23]. None exists in this edition
+  [D15], so it is the fatal error for a file that cannot be opened (below), with the argument `.xml`.
+- In this edition the list has 14 names, in this order [D1, B21d]: `dialogs_test`, `dialogs`,
+  `dialogs_escape`, `dialogs_garbage`, `dialogs_agroprom`,
   `dialogs_deadcity`, `dialogs_darkvalley`, `dialogs_pripyat`, `dialogs_bar`, `dialogs_yantar`,
   `dialogs_military`, `dialogs_labx18`, `dialogs_radar`, `dialogs_aes`. The names are written without
   extension and with a space after each comma [D1b].
@@ -187,10 +203,13 @@ The phrases are read when the dialog is loaded (3.2), starting from phrase `0` a
    integer (default −10000) [B5]. If a phrase with this id was already read in this dialog, nothing more is
    read from it [B5c, B5d]; otherwise it becomes a phrase of the dialog with that id, text and goodwill
    [B5d], and its six lists (section 6) are read [B5b].
-3. Unless there is no previous phrase, a link from the previous phrase to this one is added; this happens
-   also when the phrase had been read before [B5d]. **Disputed in review:** the test is on the previous
-   phrase's id, not on its existence: no link is added when the previous phrase's id is empty, which is also
-   the case for a phrase without `id` reached through an empty `next` (5.1); none occurs in this edition.
+3. A link from the previous phrase to this one is added unless the previous phrase's id is the empty text;
+   this happens also when the phrase had been read before [B5d, B20]. The test is on that id's text, not on
+   whether there is a previous phrase [B20b]: phrase `0` is read with the empty text as the previous id, so
+   it gains no link at the start [B20c]. A phrase is read with the text of the `next` element that reached
+   it as its id (`0` for phrase `0`) [B20c], which equals its `id` attribute (5.1); a phrase without `id`
+   reached through an empty `next` has the empty id, so no link is added from it to its continuations
+   (they are still read). No `next` element of this edition is empty [D6].
 4. For a phrase read for the first time, each of its `next` elements in document order names the id of a
    continuation (default: empty), which is looked up (5.1) and read by steps 2 to 4 with this phrase as the
    previous one [B5b].
@@ -200,8 +219,10 @@ Consequences:
 - A phrase's continuations are its links, in the document order of its `next` elements; a phrase may be the
   continuation of several phrases, and links may form cycles back to an earlier phrase (a phrase met again
   gains only the link) [B5d]. In this edition: 2,196 `next` elements, none repeated within a phrase and none
-  naming its own phrase [D8]; 70 phrases are the continuation of more than one phrase of their dialog, and
-  10 dialogs have a cycle reachable from phrase `0` [D8b]. Which continuation is said, and in which order
+  naming its own phrase [D8]; counting the `next` elements of all phrases, read or not, 70 phrases are named
+  by more than one phrase of their dialog [D8b]; counting only the links that are added (among the phrases
+  read), 58 phrases are the continuation of more than one phrase [D15b]; 10 dialogs have a cycle reachable
+  from phrase `0` [D8b]. Which continuation is said, and in which order
   they are tried, is DG-4's.
 - **Phrases that cannot be reached from phrase `0` through `next` are never read**: their texts, lists and
   `next` elements have no effect, broken or not. 213 phrases of this edition are such [D8d].
@@ -223,11 +244,22 @@ different names may be interleaved, as only each name's own order is kept.
 | `precondition`, `action` | a script function name (below) |
 | `has_info`, `dont_has_info`, `give_info`, `disable_info` | an information-portion id (`[info_portions]` files) |
 
-- **Script function names** are written *script*`.`*function*; for a name with one dot the program splits
-  it into the namespace *script* and the function *function*, loads the namespace first unless it is `_G`
-  (as `script-loading` 2.2, occasion 4), and then looks the function up [B8]. Every name in this edition
-  has exactly one dot and is of lower-case letters, digits and `_` [D10]. `init_func` (section 4) takes the
-  same path.
+- **Script function names** are written *script*`.`*function*. The program splits a name at its **last**
+  dot: the part before it is the namespace, the part after it the function; a name without a dot has the
+  namespace `_G` and the whole name as the function [B18, B18b]. So `a.b` is the function `b` of the
+  namespace `a`, `a.b.c` the function `c` of the namespace `a.b`, and `f` the function `f` of `_G`.
+- Unless the namespace is exactly `_G`, the program loads it first, with its whole text (dots included) as
+  the script name (`script-loading` 2.2, occasion 4) [B8, B18b, B18c]. The function is then looked up in the
+  namespace's table, reached from the table the globals' entry `_G` holds through the namespace's
+  dot-separated parts (for `_G`, that table's own entry `_G`) [B19]; **believed** both are the globals,
+  as the Lua runtime's base library sets the entry `_G` to them. A part that is absent gives "not found"
+  (section 8); a part that is neither absent nor a table is the fatal error of `script-loading` 2.2 [B19].
+  The function is the table's entry of that name whose value is a function; any other value is "not found"
+  [B19b]. Both the walk and the function lookup read the tables' own entries only; no metatable is
+  consulted [B19, B19b]. An empty name is "not found" [B18b]. What a name whose namespace is empty or has an empty part
+  (a dot at the start, two dots in a row) does is **unestablished** [B19b].
+- Every name in this edition has exactly one dot and is of lower-case letters, digits and `_` [D10].
+  `init_func` (section 4) takes the same path.
 - **Information-portion ids** are compared exactly with the ids the player character holds (`has_info`,
   `dont_has_info`) or handed to the player character's giving and disabling of portions (`give_info`,
   `disable_info`) [B11d, B11e].
@@ -334,25 +366,27 @@ So every element and attribute this dialog uses is covered by sections 4 to 7.
 - What the program does with an information portion's `dialog` list (section 3.2).
 - Whether the dialog-level `action`, `give_info` and `disable_info` lists are ever run (section 4; DG-2).
 - That the start step runs before the title menu is shown (section 1; believed).
+- What a script function name whose namespace is empty or has an empty part does (section 6).
+- That the table the globals' entry `_G` holds is the globals (section 6; believed).
 
 ## Provenance
 
-- Date: 2026-11-27; section 6.1 2026-12-02. Edition: S.T.A.L.K.E.R.: Shadow of Chernobyl, Russian edition
+- Date: 2026-11-27; section 6.1, the list and empty-item rules of section 1, 5.2 step 3 and the name
+  split of section 6 2026-12-02. Edition: S.T.A.L.K.E.R.: Shadow of Chernobyl, Russian edition
   (GOG), archives `gamedata.db0` … `gamedata.dbd`; binaries `bin\xrGame.dll` and `bin\xrXMLParser.dll`, and
-  for section 6.1 also `bin\xrCore.dll` (its shared strings and its fatal-error report).
+  for section 6.1 and the list rules of section 1 also `bin\xrCore.dll` (its shared strings, its
+  fatal-error report, its configuration reader and its list helpers).
 - Data examined: the winning copies of `config\` and `scripts\` as extracted for the approved `pda-scope`;
   the dialog, character, information-portion and string-table files.
 - Analysis: static analysis (disassembly and decompilation with Ghidra, headless and read-only) of the
   shipped game library, XML reader and core library; reading constants from them; searches and a walk of each dialog's
   phrases in the data. No program was executed; the game was not run.
-- Checks: `checks/dialog-files/c_data.py`, `c_bin.py` and `c_absent.py`, run with `python3 -I` (`run_all.py`
-  runs all three),
+- Checks: `checks/dialog-files/c_data.py`, `c_bin.py`, `c_absent.py` and `c_gaps.py`, run with `python3 -I` (`run_all.py`
+  runs all four),
   with the `dialogue-scope` and `pda-scope` helpers; all pass.
 - No leaked source code, derived projects or third-party documentation of the engine were used.
 
 ## Gaps found in review
 
-- How a script function name with no dot, or with more than one dot, is split into namespace and function
-  (section 6 states only names with one dot).
-- What an empty item of `[dialogs] files` (two commas in a row, a trailing comma) does, and what a missing
-  `[dialogs]` section or `files` key does.
+- What the function lookup of section 6 does when the namespace table holds a function under a key that is
+  not a text (a number or another value), as it compares every function-valued entry's key with the name.
