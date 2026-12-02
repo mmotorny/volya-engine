@@ -2569,7 +2569,8 @@ impl Renderer {
         let projections = cams
             .each_ref()
             .map(|c| world::d3d9_pixel_centres(&c.projection, size));
-        let prepared = self.prepare_particles(frame, cams, &projections);
+        let prepared = tracing::info_span!("render.particles")
+            .in_scope(|| self.prepare_particles(frame, cams, &projections));
         let distorted = prepared
             .as_ref()
             .is_some_and(|p| p.has(particles::ParticleQueue::Distortion));

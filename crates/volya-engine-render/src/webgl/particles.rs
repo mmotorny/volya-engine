@@ -338,6 +338,7 @@ impl ParticlePrograms {
 
     fn grow(&mut self, gl: &Gl, bytes: u64) {
         if self.vertices.buffer.size() < bytes {
+            tracing::info!(bytes, "render.grow_particles");
             self.vertices = vertices(gl, bytes);
         }
     }

@@ -371,6 +371,7 @@ impl WorldPrograms {
                 .next_power_of_two()
                 .max(INITIAL_INSTANCE_RECORDS)
                 * 4;
+            tracing::info!(bytes = cap, "render.grow_instances");
             *self.instances.borrow_mut() =
                 gl.owning(Owner::Renderer, || gl.buffer(BufferKind::Dynamic, cap));
         }
@@ -2444,6 +2445,7 @@ impl Renderer {
         // The projected light texture's cells, then its receivers' records
         // (object-projected-light.md 4, 6), before the frame's geometry.
         if let Some(p) = &frame.projected {
+            let _span = tracing::info_span!("render.cells").entered();
             self.draw_cells(frame, p);
             self.place_receivers(&frame.world, p);
         }
@@ -2565,11 +2567,13 @@ impl Renderer {
         }
         sorted.sort_by(|a, b| b.0.total_cmp(&a.0));
 
-        let lights = if multiview {
-            self.prepare_lights(frame, &[&vp0, &vp1])
-        } else {
-            self.prepare_lights(frame, &[&vp0])
-        };
+        let lights = tracing::info_span!("render.lights").in_scope(|| {
+            if multiview {
+                self.prepare_lights(frame, &[&vp0, &vp1])
+            } else {
+                self.prepare_lights(frame, &[&vp0])
+            }
+        });
         let details = frame.details.as_ref().filter(|d| {
             let _span = tracing::info_span!("render.details").entered();
             if multiview {
@@ -2638,6 +2642,7 @@ impl Renderer {
         let bounds = detail_bounds(lod_size.0, lod_size.1, lod_fov, frame.geometry_lod);
         let mut strict_actions: Vec<StrictAction<'_>> = Vec::with_capacity(sorted.len());
         let instances_buf = {
+            let _span = tracing::info_span!("render.batches").entered();
             let spheres = inner.spheres.borrow();
             let mut last_window = inner.last_window.borrow_mut();
             let kept = prepared_world.kept.as_deref();
@@ -2837,6 +2842,8 @@ impl Renderer {
             programs.upload_instances(&gl, instances)
         };
 
+        // The pass's commands, to the end of the world (#1384).
+        let _pass = tracing::info_span!("render.pass").entered();
         let (viewport, depth_retain) = match target {
             WorldTarget::Offscreen {
                 framebuffer,

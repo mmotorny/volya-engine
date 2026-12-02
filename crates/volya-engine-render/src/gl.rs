@@ -1135,6 +1135,11 @@ impl Gl {
         unit: impl Fn((u32, u32)) -> u32,
         point: impl Fn((u32, u32)) -> u32,
     ) -> Result<Program, String> {
+        // Linking waits for the compile (`LINK_STATUS`): a span, and an
+        // instant naming the stages, so a slow frame shows a late link
+        // (#1384).
+        let _span = tracing::info_span!("render.link").entered();
+        tracing::info!(vs = vs.entry, fs = fs.entry, "render.link");
         if (vs.multiview || fs.multiview) && self.multiview().is_none() {
             return Err(format!(
                 "{} {} + {}: multiview shader requires OCULUS_multiview or OVR_multiview2",
