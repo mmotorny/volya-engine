@@ -11,14 +11,35 @@
 //! The platform lists the folder when the game starts
 //! ([`SavedGames::new`]); on the web it is the `savedgames` directory of
 //! Volya Engine's OPFS namespace, beside `user.ltx` (`$app_data_root$`).
-//! Nothing writes saves yet (#75), so the list changes only by deletions,
-//! which the app hands the platform ([`crate::app::App::take_deleted_saves`]).
+//! The list changes by the saves the game writes and the player's
+//! deletions, which the app hands the platform
+//! ([`crate::app::App::take_written_saves`],
+//! [`crate::app::App::take_deleted_saves`]); the files written are read
+//! from memory until the platform lists the folder again.
 
+use std::collections::HashMap;
 use std::fmt;
 use std::io;
 use std::rc::Rc;
 
 use volya_engine_formats::sav;
+use volya_engine_script::files::USER_NAME;
+
+/// The characters a save's name may not contain (sav.md 1.1,
+/// save-load-screens.md 8.1).
+pub const FORBIDDEN: &[char] = &['/', '\\', ':', '*', '?', '"', '<', '>', '|'];
+
+/// The quick-save name `<user>_quicksave` (save-load-screens.md 9.1), the
+/// user being the engine's fixed user name.
+pub fn quick_save_name() -> String {
+    format!("{USER_NAME}_quicksave")
+}
+
+/// The file of save `name` in the folder: `<name>.sav`, lower-cased
+/// (save-load-screens.md 8.2).
+pub fn save_path(name: &str) -> String {
+    format!("{name}{SAV}").to_lowercase()
+}
 
 /// Bytes of a `.sav` file kept from the listing: enough for the validity
 /// test (sav.md section 2).
@@ -51,6 +72,12 @@ pub struct SavedFile {
 /// Reads a file of the folder (relative path as listed).
 pub trait SaveFiles {
     fn read(&self, path: &str) -> io::Result<Vec<u8>>;
+
+    /// The modification time of a file written now: milliseconds since
+    /// the Unix epoch and local time. Without a clock, the epoch.
+    fn now(&self) -> (f64, LocalTime) {
+        (0.0, LocalTime::default())
+    }
 }
 
 /// A row of a save list (section 3.4).
@@ -79,6 +106,8 @@ impl SaveRow {
 pub struct SavedGames {
     files: Vec<SavedFile>,
     source: Option<Rc<dyn SaveFiles>>,
+    /// The contents of the files written since the folder was listed.
+    written: HashMap<String, Rc<Vec<u8>>>,
 }
 
 impl fmt::Debug for SavedGames {
@@ -105,7 +134,11 @@ fn normal(path: &str) -> String {
 impl SavedGames {
     /// The listed `files`, whose contents `source` reads.
     pub fn new(files: Vec<SavedFile>, source: Option<Rc<dyn SaveFiles>>) -> Self {
-        Self { files, source }
+        Self {
+            files,
+            source,
+            written: HashMap::new(),
+        }
     }
 
     pub fn files(&self) -> &[SavedFile] {
@@ -158,6 +191,9 @@ impl SavedGames {
     /// The contents of the file at `path`; `None` when it is not listed.
     pub fn read(&self, path: &str) -> Option<io::Result<Vec<u8>>> {
         self.file(path)?;
+        if let Some(bytes) = self.written.get(path) {
+            return Some(Ok(bytes.to_vec()));
+        }
         Some(match &self.source {
             Some(s) => s.read(path),
             None => Err(io::Error::new(io::ErrorKind::NotFound, path.to_owned())),
@@ -220,11 +256,36 @@ impl SavedGames {
             .map(|f| f.path.clone());
         let mut removed = Vec::new();
         for doomed in std::iter::once(path.to_owned()).chain(picture) {
+            self.written.remove(&doomed);
             if let Some(i) = self.files.iter().position(|f| f.path == doomed) {
                 removed.push(self.files.remove(i).path);
             }
         }
         removed
+    }
+
+    /// File `path` written with `bytes` now, replacing a file of that
+    /// path: listed at once (save-load-screens.md 8.2), modified at the
+    /// source's clock, its contents read from memory.
+    pub fn write(&mut self, path: &str, bytes: Rc<Vec<u8>>) {
+        let (modified_ms, modified) =
+            (self.source.as_ref()).map_or_else(|| (0.0, LocalTime::default()), |s| s.now());
+        let head = if has_ext(path, SAV) && !path.contains(['\\', '/']) {
+            bytes[..bytes.len().min(HEAD)].to_vec()
+        } else {
+            Vec::new()
+        };
+        let file = SavedFile {
+            path: path.to_owned(),
+            modified_ms,
+            modified,
+            head,
+        };
+        match self.files.iter_mut().find(|f| f.path == path) {
+            Some(f) => *f = file,
+            None => self.files.push(file),
+        }
+        self.written.insert(path.to_owned(), bytes);
     }
 
     /// The remembered last save is valid (title-menu.md section 4.1): the
@@ -315,6 +376,47 @@ pub mod tests {
         let source = MemFiles(HashMap::from([("Old.sav".to_owned(), VALID.to_vec())]));
         let saves = SavedGames::new(saves.files, Some(Rc::new(source)));
         assert_eq!(saves.read("Old.sav").unwrap().unwrap(), VALID);
+    }
+
+    /// Files held in memory, written at a fixed time.
+    struct Clocked(MemFiles);
+
+    impl SaveFiles for Clocked {
+        fn read(&self, path: &str) -> io::Result<Vec<u8>> {
+            self.0.read(path)
+        }
+
+        fn now(&self) -> (f64, LocalTime) {
+            (900_000.0, file("", 900_000.0, &[]).modified)
+        }
+    }
+
+    #[test]
+    fn a_written_save_is_listed_at_once_and_read_from_memory() {
+        let source = Clocked(MemFiles(HashMap::from([(
+            "old.sav".to_owned(),
+            vec![1, 2, 3],
+        )])));
+        let mut saves = SavedGames::new(
+            vec![file("old.sav", 60_000.0, &[1, 2, 3])],
+            Some(Rc::new(source)),
+        );
+        assert_eq!(quick_save_name(), "player_quicksave");
+        assert_eq!(save_path("My_Save"), "my_save.sav");
+        let mut bytes = VALID.to_vec();
+        bytes.extend([7; 20]);
+        saves.write("new.sav", Rc::new(bytes.clone()));
+        // Replacing a file keeps one entry, with the new contents and time.
+        saves.write("old.sav", Rc::new(bytes.clone()));
+        let rows = saves.rows(false);
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].modified.minute, 15);
+        assert!(saves.is_valid("new.sav") && saves.is_valid("old.sav"));
+        assert_eq!(saves.read("new.sav").unwrap().unwrap(), bytes);
+        assert_eq!(saves.read("old.sav").unwrap().unwrap(), bytes);
+        assert!(saves.last_save_valid(Some("new")));
+        assert_eq!(saves.delete("new.sav"), ["new.sav"]);
+        assert!(saves.read("new.sav").is_none());
     }
 
     #[test]

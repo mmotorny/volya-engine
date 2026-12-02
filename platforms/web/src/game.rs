@@ -483,8 +483,8 @@ pub fn write_user_config_sync(bytes: &[u8]) {
 }
 
 /// The saved-games folder (`$game_saves$`, docs/formats/sav.md section
-/// 1.1): Volya Engine's own, beside `user.ltx` (`$app_data_root$`). Nothing
-/// creates it yet: saves are not written (#75).
+/// 1.1): Volya Engine's own, beside `user.ltx` (`$app_data_root$`), made
+/// by the first save written.
 pub const SAVED_GAMES: &str = "savedgames";
 
 /// Lists `savedgames/`, capturing `.sav` and `.dds` snapshots in
@@ -513,6 +513,26 @@ pub async fn delete_saved_file(path: &str) -> Result<(), JsValue> {
         return Ok(());
     };
     ring.delete_saved_file(path).await
+}
+
+/// Writes file `path` (relative to the saved-games folder, `\` between
+/// folders) with `bytes`, replacing a file of that path.
+pub async fn write_saved_file(path: &str, bytes: &[u8]) -> Result<(), JsValue> {
+    let Some(ring) = crate::io_ring() else {
+        return Ok(());
+    };
+    ring.write_saved_file(path, bytes).await
+}
+
+/// Reads file `path` of the saved-games folder from OPFS (tests); `None`
+/// when it does not exist.
+#[cfg(feature = "test-ops")]
+pub async fn read_saved_file(path: &str) -> Result<Option<Vec<u8>>, JsValue> {
+    let Some(ring) = crate::io_ring() else {
+        return Ok(None);
+    };
+    ring.read_namespace_file(&format!("{SAVED_GAMES}/{path}"))
+        .await
 }
 
 /// Deletes the stored user configuration file (tests); the installer's copy

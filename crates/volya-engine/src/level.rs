@@ -61,6 +61,7 @@ use crate::core::particles::random::Shared;
 use crate::core::physics::Timers;
 use crate::core::simulation::graph::Graph;
 use crate::core::simulation::navigation::Navigation;
+use crate::core::simulation::saving::spawn_binding;
 use crate::core::simulation::{AlifeConfig, Changes, Simulation};
 use crate::core::sound::Fatal;
 use crate::core::sound::ambient::AmbientParticles;
@@ -444,6 +445,9 @@ pub struct LevelScreen {
     /// The player character's state (docs/behavior/player-state.md); `None`
     /// only in the unit tests' empty level.
     character: Option<CharacterState>,
+    /// The spawn binding of the spawn file the game started from (sav.md
+    /// 6), a save's chunk 1; `None` only in the unit tests' empty level.
+    spawn_binding: Option<volya_engine_formats::sav::SpawnBinding>,
     controls: Controls,
     /// The near plane of the current view (view-projection.md 3.1).
     near: f32,
@@ -1705,6 +1709,7 @@ pub struct NewGameLoad {
     flares: Vec<Flares>,
     /// The spawn file's path, which `st_creating_new_game` reads.
     spawn_path: String,
+    spawn_binding: Option<volya_engine_formats::sav::SpawnBinding>,
     /// The game type's prefetched models, made under
     /// `st_prefetching_objects` or given by the game type
     /// ([`NewGameLoad::set_prefetched`]).
@@ -2135,6 +2140,7 @@ impl NewGameLoad {
                 let clock = GameClock::new_game(&*alife(tree, data)?)?;
                 let (sim, character) =
                     new_game_simulation(tree, data, &new.spawn, new.graph, &self.random)?;
+                self.spawn_binding = Some(spawn_binding(SPAWN_NAME, &new.spawn)?);
                 self.name = Some(new.level);
                 self.actor = Some(new.actor);
                 self.spawn_path = new.spawn_path;
@@ -2863,6 +2869,7 @@ impl NewGameLoad {
         let sky = earlier(self.sky, "sky")?;
         let clock = earlier(self.clock, "game clock")?;
         let character = earlier(self.character, "player character")?;
+        let spawn_binding = earlier(self.spawn_binding, "spawn file")?;
         let spawned = earlier(self.spawned, "objects")?;
         let simulation = self.simulation;
         earlier(simulation.borrow().simulation.as_ref(), "simulation")?;
@@ -2984,6 +2991,7 @@ impl NewGameLoad {
             frame_s: 0.0,
             player,
             character: Some(character),
+            spawn_binding: Some(spawn_binding),
             controls,
             near: camera::NEAR,
             head_fade: 0.0,
@@ -4216,15 +4224,14 @@ impl LevelScreen {
     }
 
     /// The save of the running game (sav.md 11.3) at the clock's game
-    /// time, with `spawn_binding` as chunk 1: the player's state, its
-    /// feet, its camera and its movement collected into the records first
-    /// (sav.md 8, 1.2 step 1, 7.4.2; [`Simulation::save_running`]).
-    // TODO(#1413): the `save` command writes it to the saved-games folder.
-    pub fn save(
-        &mut self,
-        spawn_binding: volya_engine_formats::sav::SpawnBinding,
-    ) -> io::Result<volya_engine_formats::sav::Save> {
+    /// time, with the spawn file's binding as chunk 1: the player's
+    /// state, its feet, its camera and its movement collected into the
+    /// records first (sav.md 8, 1.2 step 1, 7.4.2;
+    /// [`Simulation::save_running`]).
+    pub fn save(&mut self) -> io::Result<volya_engine_formats::sav::Save> {
         let character = (self.character.as_ref()).ok_or_else(|| invalid("no player character"))?;
+        let spawn_binding =
+            (self.spawn_binding.as_ref()).ok_or_else(|| invalid("no spawn file"))?;
         let mut shared = self.simulation.borrow_mut();
         let sim = (shared.simulation.as_mut()).ok_or_else(|| invalid("no simulation"))?;
         let state = self.player.state();
@@ -4236,7 +4243,7 @@ impl LevelScreen {
             acceleration: self.player.acceleration(),
             velocity: state.velocity,
         };
-        sim.save_running(self.clock.game_time(), spawn_binding, &player)
+        sim.save_running(self.clock.game_time(), spawn_binding.clone(), &player)
     }
 
     /// The holders' information portions (info-portions.md), shared with
@@ -6246,6 +6253,7 @@ impl LevelScreen {
             frame_s: 0.0,
             player,
             character: None,
+            spawn_binding: None,
             controls,
             near: camera::NEAR,
             head_fade: 0.0,

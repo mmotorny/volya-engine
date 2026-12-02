@@ -6,7 +6,8 @@
 // collision world's rays, the zones' idle effects, frame and GPU times at a
 // few video modes (`level_stats`), transcoding costs where textures are
 // transcoded; a talk with the trader started and ended; the trader's locked
-// door stopping the player, its hint shown.
+// door stopping the player, its hint shown; the console's save written to
+// the saved-games folder.
 
 import { assert, assertEqual, skip } from "./harness.js";
 import {
@@ -14,6 +15,7 @@ import {
   byCaption,
   client,
   captionMs,
+  coarse,
   doorSound,
   glCalls,
   gpu,
@@ -475,6 +477,36 @@ export const tests = {
     s = await state();
     assert(!s.menu, "Escape opened no menu");
     return `talked with ${name} (object ${trader}), ${sweeps} sweeps to aim`;
+  },
+
+  "the console's save writes <name>.sav to the saved-games folder: listed at once, written to OPFS, read back as a save; the name remembered as the last save": async () => {
+    needsGame();
+    if (coarse()) skip("typed on the desktop keyboard: the touch screen's console has its own test");
+    await until((s) => s.phase === "level" && !s.intro && !s.menu && !s.talk, "the level's controls");
+    // docs/behavior/save-load-screens.md 8.1, 8.2; sav.md 1.1, 1.3.
+    key("Backquote");
+    await until((s) => s.console.open, "the console");
+    let f;
+    try {
+      for (const code of ["KeyS", "KeyA", "KeyV", "KeyE", "Space", "KeyP", "KeyR", "KeyO", "KeyB", "KeyE"]) key(code);
+      await until((s) => s.console.line === "save probe", "the typed line");
+      key("Enter");
+      for (const deadline = performance.now() + 10000; performance.now() < deadline; await sleep(100)) {
+        f = await volya.call("debug_saved_file", { path: "probe.sav" });
+        if (f.stored) break;
+      }
+    } finally {
+      key("Escape");
+      await until((s) => !s.console.open, "Escape to close the console");
+      // The kept profile as it was.
+      if (f?.stored) await volya.call("debug_delete_saved_file", { path: "probe.sav" });
+    }
+    assert(f.rows.includes("probe") && f.valid, `listed as a valid save: ${JSON.stringify(f)}`);
+    assertEqual(f.last_save, "probe", "the last save");
+    assert(f.stored > 0 && f.same, `in OPFS as the game reads it: ${f.stored} bytes, same ${f.same}`);
+    assertEqual(f.save.spawn, "all", "the spawn file");
+    assert(f.save.records > 1, `${f.save.records} records`);
+    return `probe.sav: ${f.stored} bytes, ${f.save.records} records, game time ${f.save.game_time_ms} ms`;
   },
 
   "the physics world: made with the level, stepped 100 times a second of play": async () => {

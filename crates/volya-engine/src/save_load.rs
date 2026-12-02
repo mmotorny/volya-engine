@@ -31,7 +31,7 @@ use crate::dialog::{
 };
 use crate::draw::Ctx;
 use crate::on_screen_keyboard::{KeyboardState, OnScreenKeyboard, Press};
-use crate::saved_games::{SaveRow, SavedGames};
+use crate::saved_games::{FORBIDDEN, SaveRow, SavedGames};
 use crate::scene::{Scene, TextureId};
 use volya_engine_formats::dds::Dds;
 use volya_engine_formats::game_graph::GameGraph;
@@ -79,8 +79,6 @@ const FIELD_MAX_WIDTH: f32 = 256.0;
 /// Key repeat of the name field, ms (section 4.4).
 const REPEAT_DELAY: u64 = 400;
 const REPEAT_PERIOD: u64 = 100;
-/// Characters a save name may not hold (section 8.1).
-const FORBIDDEN: &[char] = &['/', '\\', ':', '*', '?', '"', '<', '>', '|'];
 
 fn invalid(m: impl Into<String>) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, m.into())

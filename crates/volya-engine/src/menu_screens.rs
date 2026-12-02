@@ -12,6 +12,7 @@
 //! kept until the menu closes ([`MenuScreens::menu_opened`]).
 
 use std::io;
+use std::rc::Rc;
 
 use serde::Serialize;
 
@@ -99,6 +100,8 @@ pub struct MenuScreens {
     saves: SavedGames,
     /// Files deleted from the saved-games folder, for the platform.
     deleted: Vec<String>,
+    /// Files written to the saved-games folder, for the platform.
+    written: Vec<(String, Rc<Vec<u8>>)>,
     /// The time of the last hold step of any scroll bar, 0 at program
     /// start (save-load-screens.md section 3.5).
     last_hold: u64,
@@ -125,6 +128,21 @@ impl MenuScreens {
     /// The files deleted since the last call.
     pub fn take_deleted(&mut self) -> Vec<String> {
         std::mem::take(&mut self.deleted)
+    }
+
+    /// File `path` of the saved-games folder written with `bytes`
+    /// ([`SavedGames::write`]), for the platform too. A deletion of it not
+    /// yet handed over is dropped: the platform writes after deleting.
+    pub fn write_save(&mut self, path: &str, bytes: Vec<u8>) {
+        let bytes = Rc::new(bytes);
+        self.saves.write(path, Rc::clone(&bytes));
+        self.deleted.retain(|d| d != path);
+        self.written.push((path.to_owned(), bytes));
+    }
+
+    /// The files written since the last call, with their contents.
+    pub fn take_written(&mut self) -> Vec<(String, Rc<Vec<u8>>)> {
+        std::mem::take(&mut self.written)
     }
 
     /// Whether the page can take the browser's full screen.

@@ -965,6 +965,22 @@ impl<T: Transport> SaveFiles for SaveReader<T> {
         }
         Ok(out)
     }
+
+    /// The browser's clock, local time as the folder's listing gives it.
+    #[cfg(target_arch = "wasm32")]
+    fn now(&self) -> (f64, LocalTime) {
+        let d = js_sys::Date::new_0();
+        (
+            d.get_time(),
+            LocalTime {
+                year: d.get_full_year(),
+                month: d.get_month() + 1,
+                day: d.get_date(),
+                hour: d.get_hours(),
+                minute: d.get_minutes(),
+            },
+        )
+    }
 }
 
 /// Write-behind [`SegmentStore`] keeping the 6 diagnostic segments in wasm
@@ -1890,6 +1906,16 @@ mod wasm {
             )
             .await
             .map(drop)
+        }
+
+        /// Drops any held snapshot of file `path` (relative to
+        /// `savedgames/`, `\` between folders), whose contents change, and
+        /// writes it in OPFS with `bytes`, replacing it, the folder made
+        /// if missing.
+        pub async fn write_saved_file(&self, path: &str, bytes: &[u8]) -> Result<(), JsValue> {
+            self.forget_saved_snapshot(path);
+            self.write_namespace_file(&format!("savedgames/{path}"), bytes)
+                .await
         }
 
         /// Deletes `user.ltx`, `savedgames/` and `logs/` under the OPFS

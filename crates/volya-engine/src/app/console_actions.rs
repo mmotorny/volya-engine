@@ -12,6 +12,7 @@ use crate::audio::AudioOut;
 use crate::core::console::{ActionLine, DIFFICULTIES};
 use crate::core::diagnostics;
 use crate::core::input::Input;
+use crate::saved_games::{FORBIDDEN, quick_save_name, save_path};
 use crate::title_menu::TitleMenu;
 
 use super::{App, NewGame, Phase, display_mode_request, supersample, video_mode};
@@ -165,8 +166,9 @@ impl App {
             // Sound-positional.md section 2: the next sound frame restarts
             // the sound system with `snd_targets`.
             "snd_restart" => self.sound_voices_set = false,
-            // TODO(#75): saving and loading games.
-            "save" | "load" | "load_last_save" => {}
+            "save" => self.save_game(argument),
+            // TODO(#75): loading games.
+            "load" | "load_last_save" => {}
             // TODO(#660).
             "screenshot" => {}
             // TODO(#659).
@@ -210,6 +212,48 @@ impl App {
             &self.data, self.clock, input, audio, title,
         )));
         self.screens.menu_opened();
+    }
+
+    /// `save N` (save-load-screens.md 8.1, 8.2; sav.md 1.1, 1.3): refused
+    /// with only its log line outside a single-player game (without a
+    /// level, our reading: no game is running), when the player
+    /// character's health is not above 0, or for a name holding one of
+    /// [`FORBIDDEN`]. Otherwise the running game's save is written to
+    /// `<N>.sav` in the saved-games folder, an empty `N` being the
+    /// quick-save name, and `N` is remembered as the last save.
+    ///
+    /// A save the engine cannot build (a state no spec describes yet, e.g.
+    /// an item kind without a described record) writes nothing and is
+    /// reported in the diagnostics only: the original has no such case.
+    fn save_game(&mut self, argument: &str) {
+        let Some(Phase::Level { level, .. }) = &mut self.phase else {
+            self.console.log_mut().message("for single-mode only");
+            return;
+        };
+        if !(level.character()).is_some_and(|c| c.conditions.health > 0.0) {
+            (self.console.log_mut()).message("cannot make saved game because actor is dead :(");
+            return;
+        }
+        if argument.contains(FORBIDDEN) {
+            self.console.log_mut().message("invalid file name");
+            return;
+        }
+        // TODO(#931): whether a save can be made while a talk is open.
+        let name = match argument {
+            "" => quick_save_name(),
+            n => n.to_owned(),
+        };
+        let bytes = match level.save().and_then(|s| s.write()) {
+            Ok(bytes) => bytes,
+            Err(e) => {
+                tracing::error!(name, error = %e, "the save could not be built");
+                return;
+            }
+        };
+        self.screens.write_save(&save_path(&name), bytes);
+        self.console.set_last_save(&name);
+        // TODO(#1421): the picture `<N>.dds` (save-load-screens.md 8.4).
+        // TODO(#1436): the HUD message `game_saved` (8.3).
     }
 
     /// `main_menu` (title-menu.md 2, save-load-screens.md 2): `open`, or

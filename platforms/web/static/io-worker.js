@@ -919,6 +919,16 @@ async function handleAsyncRequest(req) {
         updateDirtyFlag();
         return {};
       }
+      // A saved game's snapshot no longer reads as the file.
+      const parts = normalizeParts(path);
+      if (parts[0] === SAVED_GAMES && parts.length > 1) {
+        const rel = parts.slice(1).join("\\");
+        const snapId = snapshotIdsByPath.get(rel);
+        if (snapId !== undefined) {
+          snapshots.delete(snapId);
+          snapshotIdsByPath.delete(rel);
+        }
+      }
       await withConfigRetry(async () => {
         const handle = await openReadWrite(namespaceDir, path);
         try {

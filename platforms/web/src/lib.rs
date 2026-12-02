@@ -1603,6 +1603,36 @@ mod runtime {
             }
             #[cfg(feature = "test-ops")]
             "debug_give_item" => to_json(&engine::give_item(text("section"))?),
+            // `{path}`: file `path` of the saved-games folder as the game
+            // lists and reads it, and as OPFS holds it once the I/O worker
+            // has written it (its requests run in order): `stored` the
+            // file's size, `same` whether the game reads the same bytes,
+            // `save` the save read from it (docs/formats/sav.md): its spawn
+            // file's name, game time and record count.
+            #[cfg(feature = "test-ops")]
+            "debug_saved_file" => {
+                let path = text("path");
+                let (mut view, listed) = engine::saved_file(path)?;
+                let stored = game::read_saved_file(path).await?;
+                view["stored"] = stored.as_ref().map(Vec::len).into();
+                view["same"] = (stored.is_some() && stored == listed).into();
+                if let Some(bytes) = &stored {
+                    let save = volya_engine::formats::sav::Save::read(bytes)
+                        .map_err(|e| JsValue::from_str(&e.to_string()))?;
+                    view["save"] = serde_json::json!({
+                        "spawn": save.spawn_binding.spawn_name,
+                        "game_time_ms": save.game_time.time as f64,
+                        "records": save.objects.len(),
+                    });
+                }
+                to_json(&view)
+            }
+            // `{path}`: file `path` deleted from the saved-games folder in
+            // OPFS only (tests leaving the kept profile as they found it).
+            #[cfg(feature = "test-ops")]
+            "debug_delete_saved_file" => game::delete_saved_file(text("path"))
+                .await
+                .map(|()| "null".into()),
             // `{type, power, bone, armour_piercing}`: a hit on the player
             // character (player-hits.md 2): `type` a hit type's name, `bone` a
             // bone of its model (none when absent).

@@ -627,6 +627,17 @@ pub fn frame(time: f64) {
                 }
             });
         }
+        // After the deletions: the I/O worker takes its requests in order.
+        for (path, bytes) in app.take_written_saves() {
+            if let Some(ring) = crate::io_ring() {
+                ring.forget_saved_snapshot(&path);
+            }
+            wasm_bindgen_futures::spawn_local(async move {
+                if let Err(e) = crate::game::write_saved_file(&path, &bytes).await {
+                    web_sys::console::error_1(&e);
+                }
+            });
+        }
         // A command took effect: the settings again where they changed,
         // unless only typed commands changed them, which the game's log
         // records (`~ <line>`, docs/architecture/diagnostics.md).
@@ -1183,6 +1194,26 @@ pub fn give_item(section: &str) -> Result<u16, JsValue> {
         let mut r = r.borrow_mut();
         let running = r.as_mut().ok_or_else(|| error("the game is not running"))?;
         running.app.give_item(section).map_err(error)
+    })
+}
+
+/// The `debug_saved_file` op's view of the running game (tests): the
+/// saved-games folder's rows and whether file `path` is a valid save in
+/// it, the remembered last save, and the file's contents as the game
+/// reads them.
+#[cfg(feature = "test-ops")]
+pub fn saved_file(path: &str) -> Result<(serde_json::Value, Option<Vec<u8>>), JsValue> {
+    RUNNING.with(|r| {
+        let r = r.borrow();
+        let running = r.as_ref().ok_or_else(|| error("the game is not running"))?;
+        let saves = running.app.saved_games();
+        let rows: Vec<String> = saves.rows(false).into_iter().map(|r| r.name).collect();
+        let view = json!({
+            "rows": rows,
+            "valid": saves.is_valid(path),
+            "last_save": running.app.console().last_save(),
+        });
+        Ok((view, saves.read(path).and_then(Result::ok)))
     })
 }
 

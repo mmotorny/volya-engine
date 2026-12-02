@@ -1373,6 +1373,19 @@ impl App {
         self.screens.take_deleted()
     }
 
+    /// Files of the saved-games folder the game wrote since the last call,
+    /// relative to the folder, with their contents, for the platform to
+    /// write (replacing a file of that path), before it removes
+    /// [`App::take_deleted_saves`].
+    pub fn take_written_saves(&mut self) -> Vec<(String, std::rc::Rc<Vec<u8>>)> {
+        self.screens.take_written()
+    }
+
+    /// The saved-games folder as the game sees it.
+    pub fn saved_games(&self) -> &SavedGames {
+        self.screens.saves()
+    }
+
     /// How the menu opens now (title-menu.md section 4.1).
     fn opening(&self, in_game: bool) -> Opening {
         let last = self.console.last_save();
@@ -4033,6 +4046,43 @@ mod tests {
     /// How many log lines are `line`.
     fn logged(app: &App, line: &str) -> usize {
         app.console().log().iter().filter(|l| *l == line).count()
+    }
+
+    /// save-load-screens.md 8.1: `save` refused with only its log line
+    /// without a game, for a name holding a forbidden character, and with
+    /// the player character dead; nothing written.
+    #[test]
+    fn save_is_refused_without_a_game_a_valid_name_or_a_live_player() {
+        let tree = fixture::tree();
+        let mut app = App::new(fixture::data(&tree)).unwrap();
+        app.assets = fixture::assets();
+        let (mut input, mut audio) = (Input::new(), FakeAudio::default());
+        app.update(&tree, 0.0, &mut input, &mut audio);
+        app.exec("save x");
+        app.update(&tree, 10.0, &mut input, &mut audio);
+        assert_eq!(logged(&app, "for single-mode only"), 1);
+
+        let (tree, mut app, mut input, mut audio) = in_level_with_inventory();
+        for name in [
+            "a/b", "a\\b", "a:b", "a*b", "a?b", "a\"b", "a<b", "a>b", "a|b",
+        ] {
+            app.exec(&format!("save {name}"));
+        }
+        app.update(&tree, 32.0, &mut input, &mut audio);
+        assert_eq!(logged(&app, "invalid file name"), 9);
+        let Some(Phase::Level { level, .. }) = &mut app.phase else {
+            panic!("not in a level")
+        };
+        level.character_mut().unwrap().conditions.health = 0.0;
+        app.exec("save x");
+        app.update(&tree, 48.0, &mut input, &mut audio);
+        assert_eq!(
+            logged(&app, "cannot make saved game because actor is dead :("),
+            1
+        );
+        assert!(app.take_written_saves().is_empty());
+        assert!(app.saved_games().files().is_empty());
+        assert_eq!(app.console().last_save(), None);
     }
 
     /// Console actions (console_actions.rs): a bound key's `main_menu`

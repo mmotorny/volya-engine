@@ -853,7 +853,7 @@ impl Console {
             // With a name it only remembers it (steering-the-original.md
             // 3.2.1); without one it loads, which is the caller's.
             "load_last_save" if !argument.is_empty() => {
-                self.last_save = Some(argument.chars().take(LAST_SAVE_LENGTH).collect());
+                self.set_last_save(argument);
                 Exec::Done
             }
             // Without a name remembered it only says so
@@ -972,6 +972,12 @@ impl Console {
     /// The name `load_last_save <name>` remembered.
     pub fn last_save(&self) -> Option<&str> {
         self.last_save.as_deref()
+    }
+
+    /// Remembers `name` as the last save, written or started from (sav.md
+    /// 1.3), as `load_last_save <name>` does.
+    pub fn set_last_save(&mut self, name: &str) {
+        self.last_save = Some(name.chars().take(LAST_SAVE_LENGTH).collect());
     }
 
     /// The line bound to the key with code `code` (console-key-bindings.md
