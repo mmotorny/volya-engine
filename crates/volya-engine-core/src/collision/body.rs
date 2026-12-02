@@ -36,6 +36,7 @@ use super::CollisionWorld;
 use super::geometry::{self, RawContact, Vec3, add, cross, dot, length, normalize, scale, sub};
 use crate::climbing::ClimbState;
 use crate::config::{Section, value};
+use crate::physics::contact_events::{Routine, Strike, strength};
 
 /// The physics step `h` of `ph_frequency = 100` (section 6.1; the shipped
 /// `user.ltx` and the game's own default agree). User settings are not
@@ -430,6 +431,9 @@ pub struct PlayerBody {
     step: StepContacts,
     scratch: Vec<u32>,
     rows: Vec<Row>,
+    /// The creature routine's strikes of its steps since last taken
+    /// (docs/behavior/collision-damage.md 2.1).
+    strikes: Vec<Strike>,
 }
 
 /// The contact rules' state while a step's contacts are processed.
@@ -483,6 +487,7 @@ impl PlayerBody {
             step: StepContacts::default(),
             scratch: Vec::new(),
             rows: Vec::new(),
+            strikes: Vec::new(),
         }
     }
 
@@ -550,6 +555,12 @@ impl PlayerBody {
 
     pub fn material(&self) -> u32 {
         self.material
+    }
+
+    /// The creature routine's strikes of the steps since last taken
+    /// (collision-damage.md 2.1).
+    pub fn take_strikes(&mut self) -> Vec<Strike> {
+        std::mem::take(&mut self.strikes)
     }
 
     /// What the physics world's step takes of the movement step just run
@@ -646,7 +657,15 @@ impl PlayerBody {
         };
         let mut contacts = std::mem::take(&mut self.contacts);
         let mut scratch = std::mem::take(&mut self.scratch);
-        let out = self.collide(world, &self.shapes, rules, &mut contacts, &mut scratch);
+        let mut strikes = std::mem::take(&mut self.strikes);
+        let out = self.collide(
+            world,
+            &self.shapes,
+            rules,
+            (&mut contacts, &mut scratch),
+            Some(&mut strikes),
+        );
+        self.strikes = strikes;
         self.contacts = contacts;
         self.scratch = scratch;
         self.contacts_blocked = out.blocked;
@@ -861,7 +880,13 @@ impl PlayerBody {
         // before growing, by shape and triangle, are subtracted. The bottom
         // sphere does not change with the box and is left out (our choice).
         let counted = |c: &Contact| c.shape != Shape::Bottom;
-        self.collide(world, &self.shapes, rules(), &mut contacts, &mut scratch);
+        self.collide(
+            world,
+            &self.shapes,
+            rules(),
+            (&mut contacts, &mut scratch),
+            None,
+        );
         let before: Vec<(Shape, u32, f32)> = contacts
             .iter()
             .filter(|c| counted(c))
@@ -872,7 +897,7 @@ impl PlayerBody {
             let f = k as f32 / POSTURE_GROWTH_STEPS as f32;
             let shapes = Shapes::of(add(from, scale(sub(to, from), f)));
             for settle in 0..=POSTURE_SETTLE_STEPS {
-                self.collide(world, &shapes, rules(), &mut contacts, &mut scratch);
+                self.collide(world, &shapes, rules(), (&mut contacts, &mut scratch), None);
                 if k == POSTURE_GROWTH_STEPS && settle == POSTURE_SETTLE_STEPS {
                     penetration = contacts
                         .iter()
@@ -974,14 +999,17 @@ impl PlayerBody {
     /// the rules of sections 4.1, 4.2, 5.4 and 6.3, in this order: head
     /// sphere, bottom sphere, torso cylinder, each by triangle index (our
     /// choice; the original's order is not specified, and head contacts
-    /// first make "no head contact so far" cover the whole step).
+    /// first make "no head contact so far" cover the whole step). The
+    /// creature routine of the three shapes (collision-damage.md 2.1)
+    /// appends its strikes to `strikes`, when given, for every contact
+    /// with the level's mesh as generated, before the rules handle it.
     fn collide(
         &self,
         world: &CollisionWorld,
         shapes: &Shapes,
         mut rules: Rules,
-        out: &mut Vec<Contact>,
-        found: &mut Vec<u32>,
+        (out, found): (&mut Vec<Contact>, &mut Vec<u32>),
+        mut strikes: Option<&mut Vec<Strike>>,
     ) -> Collided {
         out.clear();
         found.clear();
@@ -1063,6 +1091,23 @@ impl PlayerBody {
                 };
                 let m = &world.materials()[material as usize];
                 let pass = m.has(PASS_THROUGH);
+                // collision-damage.md 2.1: one contact per shape and
+                // triangle, the body the player's (no turn); the normal
+                // points out of the triangle, the reverse of the library's.
+                if let Some(strikes) = strikes.as_deref_mut()
+                    && !ladder
+                {
+                    strikes.push(Strike {
+                        routine: Routine::Creature,
+                        strength: strength(self.config.mass, normal, self.velocity),
+                        position: point,
+                        direction: normal,
+                        triangle: t,
+                        triangle_material: material,
+                        geometry_material: self.material,
+                        pass_through: pass,
+                    });
+                }
                 // 4.4: impact speed and the material touched, over the
                 // contacts kept (a dropped one is no contact; our reading).
                 let mut touch = |normal: Vec3| {
@@ -1800,6 +1845,21 @@ mod tests {
         // Factor 1 is 1 in the test library; the fall is ~6 m/s.
         assert!(impact > 5.0 && impact < 7.5, "{impact}");
         assert_eq!(body.ground_material(), Some(1));
+        // collision-damage.md 2.1: the creature routine's strikes, the
+        // strongest the landing's: √80 × about 6 m/s, the direction up.
+        let strikes = body.take_strikes();
+        let hardest = (strikes.iter())
+            .max_by(|a, b| a.strength.total_cmp(&b.strength))
+            .unwrap();
+        assert_eq!(hardest.routine, Routine::Creature);
+        let speed = hardest.strength / 80f32.sqrt();
+        assert!(speed > 5.0 && speed < 7.5, "{speed}");
+        assert_eq!(hardest.direction, [0.0, 1.0, 0.0]);
+        assert_eq!(
+            (hardest.triangle_material, hardest.geometry_material),
+            (1, PLAYER_MATERIAL)
+        );
+        assert!(body.take_strikes().is_empty());
     }
 
     #[test]

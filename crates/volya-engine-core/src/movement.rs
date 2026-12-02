@@ -820,6 +820,12 @@ impl Player {
         })
     }
 
+    /// The creature routine's strikes of the body's steps since last taken
+    /// (collision-damage.md 2.1).
+    pub fn take_strikes(&mut self) -> Vec<crate::physics::contact_events::Strike> {
+        self.body.take_strikes()
+    }
+
     /// The latest frame's damage fraction (environment-hits.md 3.1), for
     /// the fall hit (3.2).
     pub fn damage(&self) -> Option<FallDamage> {

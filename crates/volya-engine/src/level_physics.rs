@@ -24,10 +24,18 @@ use std::sync::Arc;
 use crate::core::collision::CollisionWorld;
 use crate::core::collision::body::BodyBox;
 use crate::core::collision::body::PlayerBody;
-use crate::core::collision::geometry::{Vec3, normalize};
+use crate::core::collision::geometry::{Vec3, dot, normalize, sub};
+use crate::core::config::{self, Config};
 use crate::core::console::{Console, Value};
 use crate::core::movement::StepHook;
+use crate::core::particles::random::Shared;
 use crate::core::physics::bone_callbacks::{BoneCallbacks, bone_pose};
+use crate::core::physics::collision_damage::{
+    CollisionConstants, CollisionHit, NO_OBJECT, Receiver,
+};
+use crate::core::physics::contact_events::{
+    CollideVolume, ContactSound, PairLists, Queue, Queued, Routine, Strike, effects,
+};
 use crate::core::physics::contacts::level::LevelState;
 use crate::core::physics::contacts::{Bounds, Class};
 use crate::core::physics::ode::character::OdeCharacter;
@@ -42,11 +50,12 @@ use crate::core::physics::{
 };
 use crate::core::vfs::{self, Vfs};
 use crate::data::GameData;
+use crate::footsteps::MaterialPairs;
 use crate::objects::{LevelObject, locate_model};
 use crate::script::game_object::physics::{Body, PhysicsShell, PhysicsWorld};
 use volya_engine_formats::gamemtl::GameMaterial;
 use volya_engine_formats::ltx;
-use volya_engine_formats::model::{Mat4, transform, transform_point};
+use volya_engine_formats::model::{self, Mat4, transform, transform_point};
 use volya_engine_formats::object::{Object as Record, ObjectRecord, Skeleton};
 
 /// What the level's world steps: shells and the player's body
@@ -129,6 +138,15 @@ impl Grouped for LevelBody {
     }
     fn wake(&mut self, solver: &OdeSolver) {
         each!(self, b => Grouped::wake(b, solver))
+    }
+    fn triangle_routine(&self, geom: usize) -> Option<Routine> {
+        each!(self, b => b.triangle_routine(geom))
+    }
+    fn receiver(&self, geom: usize) -> Option<(usize, f32)> {
+        each!(self, b => b.receiver(geom))
+    }
+    fn bonce_damage_factor(&self) -> Option<f32> {
+        each!(self, b => b.bonce_damage_factor())
     }
 }
 
@@ -238,6 +256,9 @@ pub struct LevelPhysics {
     /// The models the shells are built from, by object (read at loading,
     /// or why not), and the game materials (`shells` 1, 7).
     models: HashMap<u16, Result<Rc<ShellModel>, String>>,
+    /// The destroyable physics objects' model user data, includes
+    /// resolved (or why not), by object (collision-damage.md 4.2).
+    user_data: HashMap<u16, UserData>,
     materials: Vec<GameMaterial>,
     /// The next collision-group number (`shells` 5.2, `not_collide_parts`).
     collision_groups: u32,
@@ -252,6 +273,46 @@ pub struct LevelPhysics {
     /// of shells whose drawn pose updated since the last `take_changed_drawn`.
     scratch_frames: Vec<Option<Mat4>>,
     changed_shells: Vec<usize>,
+    /// What the contacts' events and damage read (collision-damage.md);
+    /// none in a level made without them (tests).
+    collisions: Option<Collisions>,
+    /// The camera's position the contact events measure from (2.1).
+    camera: Vec3,
+    /// The queued marks and particles (2.6), the collide sounds started
+    /// and the receivers' hits since last taken (2.3, 4.4).
+    queue: Queue,
+    sounds: Vec<ContactSound>,
+    hits: Vec<LevelHit>,
+    /// The player's object.
+    player_object: Option<u16>,
+}
+
+/// The physics class of a destroyable physics object
+/// (collision-damage.md 4.2).
+const DESTROYABLE: &str = "P_DSTRBL";
+
+/// A model's user data read with its includes, or why not.
+type UserData = Result<Option<Rc<Config>>, String>;
+
+/// What the contacts' events and collision damage read
+/// (docs/behavior/collision-damage.md, cited by section): the collide
+/// volumes and constants of `system.ltx` (1), the player's
+/// `bonce_damage_factor_for_objects` with its ragdoll values (4.3), the
+/// material pairs (`pairs`) and the engine's shared generator.
+pub struct Collisions {
+    pub volume: CollideVolume,
+    pub constants: CollisionConstants,
+    pub player_bonce: Option<f32>,
+    pub pairs: Arc<MaterialPairs>,
+    pub random: Shared,
+}
+
+/// A receiver's hit on a level object (collision-damage.md 4.4), its
+/// weapon the other object's id.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct LevelHit {
+    pub object: u16,
+    pub hit: CollisionHit,
 }
 
 impl LevelPhysics {
@@ -269,6 +330,7 @@ impl LevelPhysics {
             iterations_runs: settings.iterations_runs,
             shells: Vec::new(),
             models: HashMap::new(),
+            user_data: HashMap::new(),
             materials: Vec::new(),
             collision_groups: 0,
             player: None,
@@ -277,6 +339,107 @@ impl LevelPhysics {
             frame_ms: 0,
             scratch_frames: Vec::new(),
             changed_shells: Vec::new(),
+            collisions: None,
+            camera: [0.0; 3],
+            queue: Queue::default(),
+            sounds: Vec::new(),
+            hits: Vec::new(),
+            player_object: None,
+        }
+    }
+
+    /// What the contacts' events and collision damage read, read when the
+    /// level's client starts spawning (collision-damage.md 1, [D1]).
+    pub fn set_collisions(&mut self, collisions: Collisions) {
+        self.collisions = Some(collisions);
+    }
+
+    /// The camera's position for the contact events of the steps to come
+    /// (collision-damage.md 2.1, item 3).
+    pub fn set_camera(&mut self, eye: Vec3) {
+        self.camera = eye;
+    }
+
+    /// collision-damage.md 2.1 – 2.5: the effects of the triangle
+    /// routines' strikes, in order: the collide sounds start, the marks and
+    /// particles are queued (2.6).
+    fn contact_events(&mut self, strikes: impl IntoIterator<Item = Strike>) {
+        let Some(c) = &self.collisions else {
+            return;
+        };
+        for strike in strikes {
+            let d = sub(strike.position, self.camera);
+            let pair = (c.pairs.table)
+                .pair(strike.triangle_material, strike.geometry_material)
+                .ok()
+                .flatten()
+                .and_then(|k| {
+                    let l = c.pairs.lists.get(k)?;
+                    let lists = PairLists {
+                        marks: l.marks.len(),
+                        sounds: l.collide.len(),
+                        particles: l.particles.len(),
+                    };
+                    Some((k, lists))
+                });
+            let mut random = || c.random.next_k();
+            let e = effects(&strike, dot(d, d), pair, &c.volume, &mut random);
+            self.queue.extend(e.mark);
+            self.sounds.extend(e.sound);
+            self.queue.extend(e.particles);
+            // 2.4: shells have no contact-sound holder; the player's is
+            // unestablished (TODO(#1510)).
+        }
+    }
+
+    /// The level's frame update runs the queued marks and particles once
+    /// (collision-damage.md 2.6). TODO(#1509): a mark's drawing is
+    /// unestablished; TODO(#1508): so is a particle effect's placement by
+    /// its direction and its removal when finished.
+    pub fn run_queued(&mut self) -> Vec<Queued> {
+        self.queue.run().collect()
+    }
+
+    /// The marks and particles queued for the next frame update
+    /// (collision-damage.md 2.6).
+    pub fn queued(&self) -> usize {
+        self.queue.len()
+    }
+
+    /// The collide sounds started since last taken (collision-damage.md
+    /// 2.3).
+    pub fn take_contact_sounds(&mut self) -> Vec<ContactSound> {
+        std::mem::take(&mut self.sounds)
+    }
+
+    /// The receivers' hits since last taken (collision-damage.md 4.4).
+    /// TODO(#1511): what a hit does to a destroyable object is PH-14's.
+    pub fn take_collision_hits(&mut self) -> Vec<LevelHit> {
+        std::mem::take(&mut self.hits)
+    }
+
+    /// The step's strikes of the shells' geometries and the receivers'
+    /// hits, their objects named by id.
+    fn after_step(&mut self) {
+        let strikes = self.world.solver_mut().take_strikes();
+        self.contact_events(strikes.into_iter().map(|(_, s)| s));
+        for h in self.world.solver_mut().take_hits() {
+            let object = |id: ObjectId| {
+                if Some(id) == self.player {
+                    self.player_object
+                } else {
+                    self.shells.iter().find(|s| s.id == id).map(|s| s.object)
+                }
+            };
+            let Some(receiver) = object(h.object) else {
+                continue;
+            };
+            let mut hit = h.hit;
+            hit.weapon = h.other.and_then(object).unwrap_or(NO_OBJECT);
+            self.hits.push(LevelHit {
+                object: receiver,
+                hit,
+            });
         }
     }
 
@@ -287,9 +450,11 @@ impl LevelPhysics {
     }
 
     /// The player's body of mass `mass` enters the world, active
-    /// (physics-contacts.md 5).
-    pub fn add_player(&mut self, mass: f32) -> io::Result<()> {
-        let c = self.world.solver_mut().add_character(mass);
+    /// (physics-contacts.md 5); `object` the player's object.
+    pub fn add_player(&mut self, mass: f32, object: u16) -> io::Result<()> {
+        let mut c = self.world.solver_mut().add_character(mass);
+        c.set_bonce_damage_factor(self.collisions.as_ref().and_then(|c| c.player_bonce));
+        self.player_object = Some(object);
         let id = self.world.add(LevelBody::Character(c));
         self.world.activate(id).map_err(|e| invalid(e.0))?;
         self.player = Some(id);
@@ -310,6 +475,10 @@ impl LevelPhysics {
     /// the reaction of its contacts with movable bodies handed back
     /// (physics-contacts.md 5, 7).
     pub fn player_step(&mut self, body: &mut PlayerBody) {
+        // collision-damage.md 2.1: the creature routine of the player's
+        // shapes in the movement step just run.
+        let strikes = body.take_strikes();
+        self.contact_events(strikes);
         if self.pending == 0 {
             return;
         }
@@ -331,6 +500,7 @@ impl LevelPhysics {
         self.world.frame_step(self.frame_ms, self.next);
         self.next += 1;
         self.pending -= 1;
+        self.after_step();
     }
 
     /// The contacts of the player's body with movable bodies its rules
@@ -390,7 +560,9 @@ impl LevelPhysics {
     /// 2.2: the frame's steps, `dt_f` the display frame time and `now_ms`
     /// the millisecond clock at the frame's start; returns the steps run.
     pub fn frame(&mut self, dt_f: f32, now_ms: u64) -> u32 {
-        self.world.frame(dt_f, now_ms)
+        let n = self.world.frame(dt_f, now_ms);
+        self.after_step();
+        n
     }
 
     /// The statistics overlay's physics timers since last taken (6).
@@ -416,6 +588,7 @@ impl LevelPhysics {
     ) -> io::Result<()> {
         self.materials = materials.to_vec();
         let mut models: HashMap<String, Result<Rc<ShellModel>, String>> = HashMap::new();
+        let mut users: HashMap<String, UserData> = HashMap::new();
         for o in objects {
             let visual = match &o.record.object {
                 Record::PhysicsObject(p) => &p.visual,
@@ -434,11 +607,33 @@ impl LevelPhysics {
                         .and_then(|bytes| ShellModel::read(&bytes))
                         .map(Rc::new)
                         .map_err(|e| format!("{path}: {e}"));
-                    models.insert(path, m.clone());
+                    models.insert(path.clone(), m.clone());
                     m
                 }
             };
             self.models.insert(o.id, model);
+            // collision-damage.md 4.2: a destroyable physics object's model
+            // user data, its includes resolved against `config\`, for its
+            // receiver at spawn.
+            if o.record.class_id.as_str() == DESTROYABLE {
+                let user = match users.get(&path) {
+                    Some(u) => u.clone(),
+                    None => {
+                        let base = data.aliases.dir("$game_config$")?;
+                        let u = (vfs::read(tree, &path))
+                            .and_then(|bytes| model::user_data(&bytes))
+                            .and_then(|text| match text {
+                                Some(t) => config::parse_in(tree, &t, base).map(Some),
+                                None => Ok(None),
+                            })
+                            .map(|u| u.map(Rc::new))
+                            .map_err(|e| format!("{path}: {e}"));
+                        users.insert(path, u.clone());
+                        u
+                    }
+                };
+                self.user_data.insert(o.id, user);
+            }
         }
         for o in objects.iter().filter(|o| o.online) {
             self.spawn_shell(o.id, &o.record)?;
@@ -512,6 +707,19 @@ impl LevelPhysics {
         let full_transform =
             matches!(&record.object, Record::PhysicsObject(p) if p.physics_type != 0);
         (self.add_shell(object, &shell, &model, full_transform)).map_err(named)?;
+        // collision-damage.md 4.2: a destroyable physics object's receiver
+        // at its spawn; a fatal set-up error is an error.
+        let user = match self.user_data.get(&object) {
+            Some(u) => u.clone().map_err(invalid)?,
+            None => None,
+        };
+        if let Some(user) = user
+            && let Some(r) = Receiver::read(&model, &user).map_err(|e| named(invalid(e.0)))?
+            && let Some(s) = self.shells.last()
+            && let Some(LevelBody::Shell(body)) = self.world.get_mut(s.id)
+        {
+            body.set_receiver(&r, &shell);
+        }
         Ok(true)
     }
 
@@ -1113,6 +1321,95 @@ mod tests {
         s.iterations_runs = 2;
         p.follow(s, 0.0);
         assert_eq!(p.world().params().iterations, 30);
+    }
+
+    /// collision-damage.md 2.1 – 2.6: a strike of the pair's materials
+    /// starts a collide sound near the camera and queues the mark and the
+    /// particles, run once at the next frame update; without a pair,
+    /// nothing.
+    #[test]
+    fn strikes_make_contact_events() {
+        use crate::core::physics::contact_events::Routine;
+        use crate::footsteps::PairLists;
+        use volya_engine_formats::gamemtl::{MaterialPair, NO_LINK, PairTable};
+        let materials: Vec<GameMaterial> = (0..3)
+            .map(|id| GameMaterial {
+                id,
+                ..GameMaterial::default()
+            })
+            .collect();
+        let pair = MaterialPair {
+            first: 1,
+            second: 2,
+            id: 0,
+            link: NO_LINK,
+            fifth_word: 0,
+            breaking: String::new(),
+            step: String::new(),
+            collide: String::new(),
+            particles: String::new(),
+            marks: String::new(),
+        };
+        let names = |n: &str| vec![n.to_owned(), format!("{n}2")];
+        let pairs = MaterialPairs {
+            lists: vec![PairLists {
+                collide: names("hit"),
+                particles: names("dust"),
+                marks: names("mark"),
+                ..PairLists::default()
+            }],
+            table: PairTable::build(&materials, &[pair]).unwrap(),
+        };
+        let mut p = LevelPhysics::new(PhysicsSettings::default(), 0.0);
+        p.set_collisions(Collisions {
+            volume: CollideVolume {
+                min: 0.1,
+                max: 200.0,
+            },
+            constants: CollisionConstants {
+                object_damage_factor_squared: 1.44,
+                bonce_damage_factor_for_objects: 1.0,
+            },
+            player_bonce: Some(1.0),
+            pairs: Arc::new(pairs),
+            random: Shared::new(1),
+        });
+        p.set_camera([0.0, 0.0, 10.0]);
+        let strike = Strike {
+            routine: Routine::Shell,
+            strength: 70.7,
+            position: [0.0; 3],
+            direction: [0.0, 1.0, 0.0],
+            triangle: 3,
+            triangle_material: 1,
+            geometry_material: 2,
+            pass_through: false,
+        };
+        let unpaired = Strike {
+            geometry_material: 0,
+            ..strike
+        };
+        p.contact_events([strike, unpaired]);
+        let sounds = p.take_contact_sounds();
+        assert_eq!(sounds.len(), 1);
+        assert_eq!(sounds[0].pair, 0);
+        assert!((sounds[0].volume - 1.043).abs() < 1e-3, "{:?}", sounds[0]);
+        assert_eq!(p.queued(), 2);
+        let run = p.run_queued();
+        assert!(matches!(run[0], Queued::Mark { triangle: 3, .. }));
+        assert!(matches!(
+            run[1],
+            Queued::Particles {
+                direction: [0.0, 1.0, 0.0],
+                ..
+            }
+        ));
+        assert_eq!(p.queued(), 0);
+        // 70 m and more: the mark only.
+        p.set_camera([0.0, 0.0, 70.0]);
+        p.contact_events([strike]);
+        assert!(p.take_contact_sounds().is_empty());
+        assert_eq!(p.queued(), 1);
     }
 
     #[test]

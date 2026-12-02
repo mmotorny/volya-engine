@@ -1909,6 +1909,14 @@ impl App {
                         }
                     }
                 }
+                // The collide sounds the contacts of this frame's steps
+                // started (collision-damage.md 2.3).
+                let contact_sounds = level.take_contact_sounds();
+                if let Some(level_sounds) = &self.level_sounds {
+                    for sound in &contact_sounds {
+                        level_sounds.pairs.play_collide(sounds, sound);
+                    }
+                }
                 // The torches' night-vision sounds of this frame (torch.md
                 // 14), made by its update.
                 for sound in level.take_torch_sounds() {

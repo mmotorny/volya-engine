@@ -360,3 +360,61 @@ fn resting_7_3_a_force_wakes_the_shell() {
         assert!(world.is_active(id));
     }
 }
+
+/// collision-damage.md 2.1: the shell routine of a shell geometry meeting
+/// the level; 4.2 – 4.4: the receiver's hit by the level.
+#[test]
+fn a_falling_leaf_strikes_the_level_and_its_receiver_is_hit() {
+    use crate::collision::test_world::Builder;
+    use crate::physics::collision_damage::{NO_OBJECT, Receiver};
+    use crate::physics::contact_events::Routine;
+    let mut r = record(3, "", None);
+    r.skeleton_flags = SKELETON_ACTIVE;
+    let mut model = door();
+    model.bones[1].physics.joint = volya_engine_formats::bone_physics::JointType::None;
+    let shell = physics_object(&model, &r, &materials()).unwrap().unwrap();
+    let mut level = Builder::default();
+    level.floor([0.0, 20.0], [-5.0, 15.0], -2.0, true);
+    let mut world: World<OdeShell, OdeSolver> =
+        World::new(OdeSolver::new(), INITIAL_STEP, LIBRARY_ITERATIONS, -100.0);
+    world
+        .solver_mut()
+        .set_level(std::sync::Arc::new(level.world()));
+    let params = *world.params();
+    let mut s = world.solver_mut().activate_shell(&params, &shell);
+    let receiver = Receiver {
+        factors: vec![(1, 1.0)],
+    };
+    s.set_receiver(&receiver, &shell);
+    let id = world.add(s);
+    world.activate(id).unwrap();
+    let (mut strikes, mut hits) = (Vec::new(), Vec::new());
+    for _ in 0..100 {
+        world.step(0, 0);
+        strikes.extend(world.solver_mut().take_strikes());
+        hits.extend(world.solver_mut().take_hits());
+    }
+    let first = strikes.first().expect("a strike").1;
+    assert!(strikes.iter().all(|(o, _)| *o == id));
+    assert_eq!(first.routine, Routine::Shell);
+    // √50 × the leaf's speed of about 8 m/s; the particles' direction is
+    // the floor's up (the reverse of the library normal).
+    assert!(first.strength > 30.0, "{}", first.strength);
+    assert!(first.direction[1] > 0.99, "{:?}", first.direction);
+    assert!(!first.pass_through);
+    // A box: once per triangle that gave contacts.
+    let step: Vec<u32> = (strikes.iter())
+        .take_while(|(_, s)| s.strength == first.strength)
+        .map(|(_, s)| s.triangle)
+        .collect();
+    for (k, t) in step.iter().enumerate() {
+        assert!(!step[..k].contains(t), "{step:?}");
+    }
+    let h = hits.first().expect("a hit");
+    assert_eq!((h.object, h.other), (id, None));
+    assert_eq!(h.hit.bone, 1);
+    assert_eq!(h.hit.weapon, NO_OBJECT);
+    assert!(h.hit.power >= 5.0);
+    // The library normal: from the leaf towards the level.
+    assert!(h.hit.direction[1] < -0.99, "{:?}", h.hit.direction);
+}

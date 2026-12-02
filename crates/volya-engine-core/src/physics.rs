@@ -15,6 +15,8 @@
 //! 6, 7.1; the rest test is [`rest`]'s).
 
 pub mod bone_callbacks;
+pub mod collision_damage;
+pub mod contact_events;
 pub mod contacts;
 pub mod ode;
 pub mod rest;

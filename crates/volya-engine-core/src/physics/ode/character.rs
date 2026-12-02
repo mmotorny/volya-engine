@@ -64,6 +64,9 @@ pub struct OdeCharacter {
     reaction: Reaction,
     /// The contacts its rules kept, since it was made.
     kept: u64,
+    /// The creature's `bonce_damage_factor_for_objects` with its ragdoll
+    /// values (collision-damage.md 4.3, item 2).
+    bonce: Option<f32>,
 }
 
 impl OdeSolver {
@@ -96,11 +99,18 @@ impl OdeSolver {
             bounds: None,
             reaction: Reaction::default(),
             kept: 0,
+            bonce: None,
         }
     }
 }
 
 impl OdeCharacter {
+    /// The creature's `bonce_damage_factor_for_objects`, when it has its
+    /// ragdoll values (collision-damage.md 4.3, item 2).
+    pub fn set_bonce_damage_factor(&mut self, bonce: Option<f32>) {
+        self.bonce = bonce;
+    }
+
     pub fn body(&self) -> BodyId {
         self.body
     }
@@ -188,6 +198,10 @@ impl Grouped for OdeCharacter {
 
     fn class(&self) -> Class {
         Class::CHARACTER
+    }
+
+    fn bonce_damage_factor(&self) -> Option<f32> {
+        self.bonce
     }
 
     fn bounds(&self) -> Option<Bounds> {

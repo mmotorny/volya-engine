@@ -23,6 +23,8 @@ use super::{
 };
 use crate::collision::body::{WORLD_DAMPING, WORLD_SPRING};
 use crate::collision::geometry::Vec3;
+use crate::physics::collision_damage::Receiver;
+use crate::physics::contact_events::Routine;
 use crate::physics::contacts::level::LevelState;
 use crate::physics::contacts::{self, Bounds, Class};
 use crate::physics::rest::{BodySample, RestState, RestValues};
@@ -254,6 +256,9 @@ pub struct OdeShell {
     bounds: Option<Bounds>,
     /// Whether an element's pose changed since the last settled draw read.
     dirty_draw: bool,
+    /// Per geometry, the bone and factor of the collision-damage
+    /// receiver's callback it carries (collision-damage.md 4.2).
+    receivers: Vec<Option<(usize, f32)>>,
 }
 
 impl OdeSolver {
@@ -410,6 +415,7 @@ impl OdeSolver {
             class: Class::shell(shell),
             bounds: None,
             dirty_draw: true,
+            receivers: Vec::new(),
         };
         s.read(self);
         s
@@ -567,6 +573,12 @@ fn vec(p: *const Real) -> Vec3 {
 }
 
 impl OdeShell {
+    /// collision-damage.md 4.2: the receiver set up for `shell`, the shell
+    /// this one was activated from.
+    pub fn set_receiver(&mut self, receiver: &Receiver, shell: &Shell) {
+        self.receivers = receiver.geometries(shell);
+    }
+
     pub fn group(&self) -> GroupId {
         self.group
     }
@@ -1013,6 +1025,16 @@ impl Grouped for OdeShell {
 
     fn wake(&mut self, solver: &OdeSolver) {
         OdeShell::wake(self, solver);
+    }
+
+    /// collision-damage.md 2.1: every shell geometry carries the shell
+    /// routine.
+    fn triangle_routine(&self, _geom: usize) -> Option<Routine> {
+        Some(Routine::Shell)
+    }
+
+    fn receiver(&self, geom: usize) -> Option<(usize, f32)> {
+        self.receivers.get(geom).copied().flatten()
     }
 }
 

@@ -60,6 +60,8 @@ use crate::core::occlusion::{OcclusionMesh, View};
 use crate::core::particles::placed::{Origin, PlacedEffect, PlacedEffects, particle_capacity};
 use crate::core::particles::random::Shared;
 use crate::core::physics::Timers;
+use crate::core::physics::collision_damage::CollisionConstants;
+use crate::core::physics::contact_events::{CollideVolume, ContactSound};
 use crate::core::simulation::graph::Graph;
 use crate::core::simulation::navigation::Navigation;
 use crate::core::simulation::saving::{read_save, spawn_binding};
@@ -83,7 +85,7 @@ use crate::footsteps::{self, MaterialPairs, PlayerFootsteps};
 use crate::level_details::{self, DetailsScene, DetailsWorld, LevelDetailObjects};
 use crate::level_doors::{DoorReport, LevelDoors};
 use crate::level_lights::{self, GlowShader, LevelLights, LightCamera, LightsData};
-use crate::level_physics::{LevelPhysics, PhysicsReport, PhysicsSettings};
+use crate::level_physics::{Collisions, LevelPhysics, PhysicsReport, PhysicsSettings};
 use crate::level_sound::ZoneSoundNames;
 use crate::level_sound::{LevelSoundData, SoundInputs};
 use crate::level_talk::{self, Candidate, LevelTalk, TalkReport};
@@ -2529,10 +2531,21 @@ impl NewGameLoad {
                 // receives the level's objects, its floor below the lowest
                 // y of the level's extent (the collision mesh's box).
                 let lowest_y = earlier(self.collision.as_deref(), "level.cform")?.bbox_min[1];
-                self.physics = Some(Rc::new(RefCell::new(LevelPhysics::new(
-                    self.physics_settings,
-                    lowest_y,
-                ))));
+                let mut physics = LevelPhysics::new(self.physics_settings, lowest_y);
+                // collision-damage.md 1 [D1]: the collision constants, read
+                // as the client starts spawning, before the world is made;
+                // 4.3: the player's factor with its ragdoll values.
+                let constants = CollisionConstants::read(&data.system)?;
+                let actor_section = (data.system.section(spawn::ACTOR_SECTION))
+                    .ok_or_else(|| invalid("no actor section"))?;
+                physics.set_collisions(Collisions {
+                    volume: CollideVolume::read(&data.system)?,
+                    constants,
+                    player_bonce: constants.creature_bonce(actor_section),
+                    pairs: earlier(self.pairs.clone(), "gamemtl.xr")?,
+                    random: self.random.clone(),
+                });
+                self.physics = Some(Rc::new(RefCell::new(physics)));
                 // player-movement.md section 1: the actor's section is the
                 // one its spawn record names.
                 self.movement = Some(MovementConfig::read(&data.system, spawn::ACTOR_SECTION)?);
@@ -3141,7 +3154,7 @@ impl NewGameLoad {
         {
             let mut physics = physics.borrow_mut();
             physics.set_level(collision.clone());
-            physics.add_player(player.config.body.mass)?;
+            physics.add_player(player.config.body.mass, character.owner.id)?;
             doors.sync(&physics);
         }
         let eye = player.view().eye;
@@ -3693,6 +3706,15 @@ impl LevelScreen {
         // The shells of the objects destroyed last frame are gone before
         // this frame's physics.
         self.delete_destroyed_shells();
+        // collision-damage.md 2.6: the marks and particles the contacts
+        // queued run once, at this frame update (TODO(#1508, #1509): their
+        // effects are unestablished); 2.1: the contact events of this
+        // frame's steps measure from the camera as it stands.
+        {
+            let mut physics = self.physics.borrow_mut();
+            drop(physics.run_queued());
+            physics.set_camera(view_camera.view.eye);
+        }
         // physics-shells.md 8.2: the objects' frame updates read their
         // shells before the frame's steps (physics-world.md 2.1).
         tracing::info_span!("engine.physics").in_scope(|| {
@@ -4102,6 +4124,12 @@ impl LevelScreen {
     /// on the level's sounds, torch.md 14).
     pub fn take_torch_sounds(&mut self) -> Vec<TorchSound> {
         self.torches.take_sounds()
+    }
+
+    /// The collide sounds the contacts started this frame, taken (the app
+    /// plays them on the level's pair sounds, collision-damage.md 2.3).
+    pub fn take_contact_sounds(&mut self) -> Vec<ContactSound> {
+        self.physics.borrow_mut().take_contact_sounds()
     }
 
     /// The doors under the door scheme and the player's hint.

@@ -24,6 +24,7 @@ use crate::core::config::PathAliases;
 use crate::core::cycles::Cycles;
 use crate::core::footsteps::{Footsteps, LegState, Step, StepTable, leg_cycle, own_material};
 use crate::core::movement::Player;
+use crate::core::physics::contact_events::ContactSound;
 use crate::core::sound::Fatal;
 use crate::core::sound::system::{PlayFlags, Settings, SoundId, SoundSystem, Vec3};
 use crate::core::vfs::Vfs;
@@ -307,6 +308,24 @@ impl PairSounds {
             Settings {
                 position: Some(step.position),
                 volume: Some(step.volume),
+                ..Settings::default()
+            },
+        );
+    }
+    /// Plays a collide sound (collision-damage.md 2.3): item `item` of the
+    /// pair's collide list, played independently, 3D, not looped, without
+    /// delay, at the contact point with the play volume; frequency and
+    /// range the file's.
+    pub fn play_collide(&self, system: &mut SoundSystem, sound: &ContactSound) {
+        let Some(&id) = (self.collide.get(sound.pair)).and_then(|l| l.get(sound.item)) else {
+            return;
+        };
+        system.play_independent(
+            id,
+            PlayFlags::default(),
+            Settings {
+                position: Some(sound.position),
+                volume: Some(sound.volume),
                 ..Settings::default()
             },
         );

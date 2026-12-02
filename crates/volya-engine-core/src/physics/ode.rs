@@ -33,6 +33,8 @@ pub use volya_engine_ode::{Real, STEPPING, msvc_rand, x87};
 use std::collections::HashMap;
 use std::ffi::c_int;
 
+use super::collision_damage::CollisionHit;
+use super::contact_events::{Routine, Strike};
 use super::contacts::level::LevelState;
 use super::contacts::{Bounds, Class};
 use super::{
@@ -262,6 +264,22 @@ pub trait Grouped {
     fn object_contact(&mut self, _geom: usize, _first: bool, _: &mut Draft) {}
     /// A contact woke it (1.2): its bodies switched on.
     fn wake(&mut self, _: &OdeSolver) {}
+    /// Geometry `geom`'s triangle routine (collision-damage.md 2.1); none
+    /// for one without.
+    fn triangle_routine(&self, _geom: usize) -> Option<Routine> {
+        None
+    }
+    /// The bone and factor of the receiver's contact callback geometry
+    /// `geom` carries (collision-damage.md 4.2); none without.
+    fn receiver(&self, _geom: usize) -> Option<(usize, f32)> {
+        None
+    }
+    /// A creature's character body's `bonce_damage_factor_for_objects`,
+    /// when the creature has its ragdoll values (collision-damage.md 4.3,
+    /// item 2).
+    fn bonce_damage_factor(&self) -> Option<f32> {
+        None
+    }
 }
 
 /// A group: its list, its own bodies (in the order made) and, while the
@@ -313,6 +331,20 @@ pub struct OdeSolver {
     scratch_passed: Vec<super::ObjectId>,
     scratch_others: Vec<super::ObjectId>,
     scratch_level: Vec<super::contacts::level::LevelContact>,
+    /// The triangle routines' strikes and the receivers' hits since last
+    /// taken (collision-damage.md 2.1, 4.4).
+    strikes: Vec<(super::ObjectId, Strike)>,
+    hits: Vec<ReceivedHit>,
+}
+
+/// A receiver's hit (collision-damage.md 4.4) as the solver makes it: the
+/// receiver's object, the other geometry's object (none for the level) and
+/// the hit, its weapon left for the caller to name.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ReceivedHit {
+    pub object: super::ObjectId,
+    pub other: Option<super::ObjectId>,
+    pub hit: CollisionHit,
 }
 
 impl OdeSolver {
@@ -341,6 +373,8 @@ impl OdeSolver {
             scratch_passed: Vec::new(),
             scratch_others: Vec::new(),
             scratch_level: Vec::new(),
+            strikes: Vec::new(),
+            hits: Vec::new(),
         }
     }
 

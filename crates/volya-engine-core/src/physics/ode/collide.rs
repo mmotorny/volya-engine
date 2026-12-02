@@ -20,9 +20,15 @@ use std::ffi::c_int;
 use volya_engine_formats::gamemtl::{GameMaterial, LIQUID, PASS_THROUGH};
 
 use super::{
-    BodyId, Contact, ContactGeom, ContactKind, DxBody, DxGeom, Grouped, OdeSolver, Real, Surface,
+    BodyId, Contact, ContactGeom, ContactKind, DxBody, DxGeom, Grouped, OdeSolver, Real,
+    ReceivedHit, Surface,
 };
 use crate::collision::geometry::{Vec3, dot, length, scale, sub};
+use crate::physics::ObjectId;
+use crate::physics::collision_damage::{
+    BodyMotion, CollisionHit, OtherSide, collision_energy, received_power,
+};
+use crate::physics::contact_events::{Strike, strength};
 use crate::physics::contacts::cylinder::{self, Cylinder};
 use crate::physics::contacts::level;
 use crate::physics::contacts::{self, Bounds, Properties, RawContact, overlap, properties};
@@ -50,6 +56,7 @@ unsafe extern "C" {
     fn dBodyAddForce(b: *mut DxBody, x: Real, y: Real, z: Real);
     fn dBodyIsEnabled(b: *mut DxBody) -> c_int;
     fn dBodyGetMass(b: *mut DxBody, m: *mut super::DMass);
+    fn dBodyGetPointVel(b: *mut DxBody, px: Real, py: Real, pz: Real, result: *mut Real);
 }
 
 /// The contacts the library is asked for in a pair (1.2).
@@ -235,6 +242,93 @@ impl OdeSolver {
         self.materials.get(index as usize)
     }
 
+    /// A body's mass and linear velocity (collision-damage.md 4.1).
+    fn motion(&self, body: Option<BodyId>) -> Option<BodyMotion> {
+        let body = body.filter(|b| self.bodies.contains_key(b))?;
+        let mut m = super::DMass::default();
+        // SAFETY: the body is this solver's.
+        unsafe { dBodyGetMass(body.0, &mut m) };
+        Some(BodyMotion {
+            mass: m.mass,
+            velocity: self.linear_velocity(body)?,
+        })
+    }
+
+    /// A body's mass and its velocity at `point`, linear and angular
+    /// together (collision-damage.md 2.1, item 2).
+    fn point_motion(&self, body: BodyId, point: Vec3) -> Option<BodyMotion> {
+        if !self.bodies.contains_key(&body) {
+            return None;
+        }
+        let mut m = super::DMass::default();
+        let mut v = [0.0; 4];
+        // SAFETY: the body is this solver's; `v` is a dVector3.
+        unsafe {
+            dBodyGetMass(body.0, &mut m);
+            dBodyGetPointVel(body.0, point[0], point[1], point[2], v.as_mut_ptr());
+        }
+        Some(BodyMotion {
+            mass: m.mass,
+            velocity: [v[0], v[1], v[2]],
+        })
+    }
+
+    /// The triangle routines' strikes since last taken, with the object
+    /// whose geometry made each (collision-damage.md 2.1).
+    pub fn take_strikes(&mut self) -> Vec<(ObjectId, Strike)> {
+        std::mem::take(&mut self.strikes)
+    }
+
+    /// The receivers' hits since last taken (collision-damage.md 4.4).
+    pub fn take_hits(&mut self) -> Vec<ReceivedHit> {
+        std::mem::take(&mut self.hits)
+    }
+
+    /// collision-damage.md 4.3: the receiver's contact callback of the own
+    /// geometry `own` (the contact's first when `own_first`), its bone and
+    /// factor `(bone, k)`, the other side's creature factor `bonce`; a hit
+    /// for `object` when its power reaches 5.
+    #[allow(clippy::too_many_arguments)]
+    fn receive(
+        &mut self,
+        d: &Draft,
+        (own, own_first): (&Geom, bool),
+        other: &Geom,
+        (bone, k): (usize, f32),
+        bonce: Option<f32>,
+        (object, other_object): (ObjectId, Option<ObjectId>),
+    ) {
+        let (own_m, other_m) = if own_first {
+            (d.materials.0, d.materials.1)
+        } else {
+            (d.materials.1, d.materials.0)
+        };
+        let (Some(own_m), Some(other_m)) = (self.material(own_m), self.material(other_m)) else {
+            return;
+        };
+        let (own_b, other_b) = (self.motion(own.body), self.motion(other.body));
+        let (first, second) = if own_first {
+            (own_b, other_b)
+        } else {
+            (other_b, own_b)
+        };
+        let energy = collision_energy(d.contact.normal, first, second);
+        let side = OtherSide {
+            material: other_m,
+            bonce,
+        };
+        if let Some(power) = received_power(own_m, side, energy, k) {
+            let at = own.shape.centre();
+            let hit =
+                CollisionHit::new(power, bone, d.contact.normal, d.contact.position, at, None);
+            self.hits.push(ReceivedHit {
+                object,
+                other: other_object,
+                hit,
+            });
+        }
+    }
+
     /// 2.2 – 2.3, item 1: a contact's draft with materials `a` (first) and
     /// `b` (second) at step `h`.
     fn draft(
@@ -357,7 +451,9 @@ impl OdeSolver {
         let mut raw = std::mem::take(&mut self.scratch_raw);
         let mut made = 0;
         let mut asked = 0;
+        let (id_a, id_b) = (objects.id(i), objects.id(j));
         let (a, b) = objects.pair_mut(i, j);
+        let (bonce_a, bonce_b) = (a.bonce_damage_factor(), b.bonce_damage_factor());
         'pairs: for (ka, ea) in geoms_a.iter().enumerate() {
             let bounds_a = contacts::bounds(&ea.shape);
             for (kb, eb) in geoms_b.iter().enumerate() {
@@ -377,7 +473,15 @@ impl OdeSolver {
                         continue;
                     };
                     b.geometry_contact(kb, false, &mut d);
+                    if let Some(r) = b.receiver(kb) {
+                        let ids = (id_b, Some(id_a));
+                        self.receive(&d, (eb, false), ea, r, bonce_a, ids);
+                    }
                     a.geometry_contact(ka, true, &mut d);
+                    if let Some(r) = a.receiver(ka) {
+                        let ids = (id_a, Some(id_b));
+                        self.receive(&d, (ea, true), eb, r, bonce_b, ids);
+                    }
                     let inside_b = self.drop_passing(b.level_state(kb));
                     let inside_a = self.drop_passing(a.level_state(ka));
                     b.object_contact(kb, false, &mut d);
@@ -413,6 +517,7 @@ impl OdeSolver {
         geoms.clear();
         objects.at(i).geometries(self, &mut geoms);
         let mut found = std::mem::take(&mut self.scratch_level);
+        let id = objects.id(i);
         let o = objects.at_mut(i);
         for (k, g) in geoms.iter().enumerate() {
             if !g.meets_level {
@@ -431,6 +536,9 @@ impl OdeSolver {
                 MAX_PAIR_CONTACTS,
                 &mut found,
             );
+            if let (Some(routine), Some(body)) = (o.triangle_routine(k), g.body) {
+                self.strike(id, routine, g, body, &world, &found);
+            }
             for lc in &found {
                 let material = world.material_index(lc.triangle);
                 let Some(mut d) = self.draft(
@@ -464,6 +572,15 @@ impl OdeSolver {
                     }
                 }
                 o.geometry_contact(k, false, &mut d);
+                if let Some(r) = o.receiver(k) {
+                    let level = Geom {
+                        shape: g.shape,
+                        body: None,
+                        material,
+                        meets_level: false,
+                    };
+                    self.receive(&d, (g, false), &level, r, None, (id, None));
+                }
                 let inside = self.drop_passing(o.level_state(k));
                 o.object_contact(k, false, &mut d);
                 if inside {
@@ -479,6 +596,46 @@ impl OdeSolver {
         }
         self.scratch_a = geoms;
         self.scratch_level = found;
+    }
+
+    /// collision-damage.md 2.1: geometry `g`'s triangle routine over its
+    /// contacts with the level as the colliders make them, before they are
+    /// handled: a sphere's for each contact, a box's or cylinder's once per
+    /// triangle that gave contacts, with its first (believed); the strength
+    /// from `body` (the level has none: the moving geometry's).
+    fn strike(
+        &mut self,
+        object: ObjectId,
+        routine: crate::physics::contact_events::Routine,
+        g: &Geom,
+        body: BodyId,
+        world: &crate::collision::CollisionWorld,
+        found: &[level::LevelContact],
+    ) {
+        let each = matches!(g.shape, Shape::Sphere { .. });
+        for (n, lc) in found.iter().enumerate() {
+            if !each && found[..n].iter().any(|p| p.triangle == lc.triangle) {
+                continue;
+            }
+            let c = &lc.contact;
+            let Some(m) = self.point_motion(body, c.position) else {
+                return;
+            };
+            self.strikes.push((
+                object,
+                Strike {
+                    routine,
+                    strength: strength(m.mass, c.normal, m.velocity),
+                    position: c.position,
+                    // 2.5: the body was the second geometry's.
+                    direction: c.normal.map(|x| -x),
+                    triangle: lc.triangle,
+                    triangle_material: world.material_index(lc.triangle),
+                    geometry_material: g.material,
+                    pass_through: world.material(lc.triangle).has(PASS_THROUGH),
+                },
+            ));
+        }
     }
 
     /// Item 3 (1.1): every active object's collision pass, in their order.
