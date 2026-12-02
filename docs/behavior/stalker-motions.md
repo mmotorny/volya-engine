@@ -403,11 +403,15 @@ one; the weight of step 3 is that of the slot's current playback [B34, B44]. So:
   motion, 3.3), so that step 1 does not apply and *s*₀ keeps its earlier value. Then the speed moves from *s*₀ to
   *s*₁ as the new playback's weight rises from 1e−7 (TC1 4.2: by accrue · Δ per update) [B34, B44].
 - While the legs motion stays the same, the speed is *s*₀ + (*s*₁ − *s*₀) · *a* of the current playback; a restart of
-  the same motion (after its end, 3.4) gives a new playback of weight 1e−7, so where *s*₀ ≠ *s*₁ the speed drops to
-  about *s*₀ and rises again.
-  **Disputed in review:** this holds only while |*s*₀| ≥ 1e−7; with *s*₀ = 0 (for example a ramp from a slot emptied
-  by script mode or a global motion after still legs, which left *s*₀ = 0) step 4 writes nothing in the update of the restart, so the speed is left to
-  CH-10 there rather than dropped to about 0.
+  the same motion (after its end, 3.4) gives a new playback of weight f32(1e−7) (TC1 2.2, mixing), so in the update
+  of the restart *v*′ = *s*₀ + (*s*₁ − *s*₀) · f32(1e−7), computed in single precision, and step 4 applies to it as to
+  any *v*′ [B34, B46]:
+  - where *s*₀ is not near 0 (|*v*′| ≥ 1e−7), the speed drops to about *s*₀ and rises again;
+  - where *s*₀ = 0 (for example after a ramp from a slot emptied by script mode or a global motion after still legs,
+    which left *s*₀ = 0), *v*′ = *s*₁ · f32(1e−7): it is written (a speed of about 0) when |*s*₁| ≥ 1 and nothing is
+    written when |*s*₁| < 1, so the speed is left to CH-10 in that update. Of the three speed tables the shipped
+    sections name (`stalker_movement_speeds`, `stalker_zombied_movement_speeds`, `barman_movement_speeds`), the entries
+    below 1 are 0.575, 0.8 and 0.85; every other entry is at least 1.05 [B46].
 - Still legs set *s*₀ = *s*₁ = 0, so *v*′ = 0 and the speed is left to CH-10.
 
 The hand-over runs only in the normal mode (3.3 step 4).
@@ -609,7 +613,7 @@ notifies 1/30 s earlier (TC1 4.2) [D7, D8, D10].
   [B29 – B34]; `crouch_type` [B35]; the queue [B36 – B38]; steps [B39, B40].
 - Data: configuration and step table [D1, D2]; models and lists [D3 – D6]; the example's motions [D7, D8, D10];
   constants [D9]. Scripts [K1 – K7]. Spawning [B41].
-- Set-up gates and empty slots [B42, B43]; the weights of the speed hand-over [B44]; the order of the tracks update
+- Set-up gates and empty slots [B42, B43]; the weights of the speed hand-over [B44] and its restart with *s*₀ = 0 [B46]; the order of the tracks update
   and the script slot [B45]; the other models' motion files and their lists [D11, D12] (`combos.py`); poses, level
   drops, reset and the random-motion memory [K8 – K11].
 
