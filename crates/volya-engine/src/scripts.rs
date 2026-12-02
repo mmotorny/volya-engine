@@ -28,6 +28,7 @@ use crate::core::config::{self, Config, PathAliases};
 use crate::core::console::Console;
 use crate::core::dialogs::Dialogs;
 use crate::core::movement::View;
+use crate::core::particles::collision::front_hit;
 use crate::core::pause::Pause;
 use crate::core::scripted_motion_channels::{ChannelCall, ChannelEvent, ChannelSounds};
 use crate::core::simulation::restrictions::RestrictorShape;
@@ -46,7 +47,7 @@ use crate::script::entry_points::{GameScripts, Startup};
 use crate::script::files::FileSystem;
 use crate::script::game_object::callbacks::ObjectEvent;
 use crate::script::game_object::object_binder::update_delta;
-use crate::script::game_object::physics::{LevelQueries, PhysicsEvent, PhysicsShell};
+use crate::script::game_object::physics::{LevelQueries, PhysicsEvent, PhysicsShell, SightHit};
 use crate::script::game_object::{
     EngineState, Event, GameObjects, Kinds, ObjectClass, Physics, Restrictor, SpawnData, Visual,
 };
@@ -1062,9 +1063,18 @@ fn scheduled_updates(scripts: &mut GameScripts, now: u32) -> Result<(), Error> {
             continue;
         }
         // A stalker's own update (stalker-planner.md 5.1): its senses
-        // (steps 1, 4; TODO(#1131): none yet), its binder's update, then
-        // its think step, or its action queue under script control.
+        // (step 1; a monster's believed the same, CH-13 4.1, CH-15 4), its
+        // binder's update, then its think step, or its action queue under
+        // script control. TODO(#1821): its touch sense (step 3).
         let stalker = scripts.scripts().motivation_manager(id).is_some();
+        let (far_plane, fog_density) = {
+            let w = scripts.effects_and_weather().borrow();
+            (w.environment.far_plane, w.environment.fog_density)
+        };
+        let sensed = scripts
+            .scripts()
+            .sense_update(id, delta, far_plane, fog_density);
+        sensed?;
         // Another object's engine part first: under script control it runs
         // its action queue (script API V 2.4, believed its scheduled
         // update).
@@ -1505,6 +1515,10 @@ pub fn engine_state(
     Ok(EngineState {
         model_less,
         local: object.record.header.flags & 0x01 != 0,
+        seen_by_creatures: object.record.object.object_block().state_flags & 0x10 != 0,
+        model_box: object
+            .model
+            .map(|(m, _)| (m.header.box_min, m.header.box_max)),
         out_restrictions,
         in_restrictions,
         enabled_at_spawning: enabled_at_spawning(&object.record, collision.is_some(), game_type),
@@ -1731,6 +1745,26 @@ impl LevelQueries for ScriptLevel {
     fn patrol_point(&self, path: &[u8], point: u32) -> Option<Vec3> {
         let path = self.paths.get(&cp1251::decode(path))?;
         path.points.get(point as usize).map(|p| p.position)
+    }
+
+    /// Every triangle of the level's collision mesh the segment meets from
+    /// its front side (particle-collision.md 3.2's culling test), with its
+    /// material's factor 2 (creature-vision.md 4.7).
+    fn sight_hits(&self, from: Vec3, dir: Vec3, length: f32) -> Vec<SightHit> {
+        let c = &self.collision;
+        let mut hits = Vec::new();
+        c.ray_nearest(from, dir, length, |t| {
+            let corners = c.corners(t);
+            if let Some(d) = front_hit(from, dir, &corners).filter(|&d| d <= length) {
+                hits.push(SightHit {
+                    distance: d,
+                    transparency: c.material(t).factors[2],
+                    triangle: corners,
+                });
+            }
+            None
+        });
+        hits
     }
 }
 

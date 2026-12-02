@@ -31,6 +31,7 @@ pub mod object_binder;
 pub mod physics;
 pub mod restrictors;
 pub mod script_zones;
+pub mod senses;
 pub mod sight;
 pub mod spatial_index;
 pub mod vehicles;
@@ -461,11 +462,11 @@ pub struct Stalker {
     /// Its head's current pitch (CH-10 6.4).
     pub head_pitch: f32,
     /// Its memory's choices, which its planner reads
-    /// (docs/behavior/stalker-planner.md 1.2): nothing chooses them yet
-    /// (CH-15, TODO(#1131)).
+    /// (docs/behavior/stalker-planner.md 1.2), as its memory update left
+    /// them (CH-15, [`senses`]); the item choice is TODO(#1211).
     pub choices: Choices,
     /// The objects its touch sense touches (stalker-planner.md 1.2, 5.1
-    /// step 4): nothing touches yet (TODO(#1131)).
+    /// step 4): nothing touches yet (TODO(#1821)).
     pub touching: Vec<u16>,
     /// The dying-fire flag (stalker-planner.md 3.2): its death sets it
     /// when its combat planner is running, its weapon isn't strapped and a
@@ -624,6 +625,14 @@ pub struct GameObject {
     pub local: bool,
     /// A bloodsucker's invisibility flag (6.5).
     pub invisible: Option<bool>,
+    /// Whether its spatial index entry's kind word has the seen-by-creatures
+    /// bit 0x08 (creature-vision.md 4.3): a creature's from its spawning,
+    /// another object's as the engine gives it
+    /// ([`EngineState::seen_by_creatures`]).
+    pub seen_by_creatures: bool,
+    /// Its model's bounding box in its own space, minimum and maximum
+    /// (creature-vision.md 4.5 step 3), as the engine gives it.
+    pub model_box: Option<([f32; 3], [f32; 3])>,
     /// A scripted object's script control (script API V 2.1).
     pub scripted: Option<ScriptControl>,
     /// Script API Q's values: team, community, rank, reputation, relation
@@ -699,6 +708,8 @@ impl GameObject {
             model_less: false,
             local: false,
             invisible: class.is(BLOODSUCKER).then_some(false),
+            seen_by_creatures: kinds.has(Kinds::FIGHTER),
+            model_box: None,
             scripted: is_scripted(class).then(ScriptControl::new),
             relations: Default::default(),
             handle: None,
@@ -832,6 +843,8 @@ pub struct GameObjects {
     inventories: Rc<RefCell<crate::inventory::Inventories>>,
     /// The engine's spatial index of the objects (SZ 5.2.2).
     index: spatial_index::SpatialIndex,
+    /// The creatures' senses and their groups' memories (CH-13 – CH-15).
+    pub senses: senses::Senses,
 }
 
 /// What the engine gives an object as it spawns beyond its spawn data
@@ -870,6 +883,11 @@ pub struct EngineState {
     pub model_less: bool,
     /// Bit 0x01 of its spawn data's flags (sav.md 7.2).
     pub local: bool,
+    /// Bit 0x10 of its spawn record's object state flags
+    /// (creature-vision.md 4.3).
+    pub seen_by_creatures: bool,
+    /// Its model's bounding box ([`GameObject::model_box`]).
+    pub model_box: Option<([f32; 3], [f32; 3])>,
 }
 
 impl GameObjects {
@@ -982,6 +1000,8 @@ impl GameObjects {
             object.visual = state.visual;
             object.model_less = state.model_less;
             object.local = state.local;
+            object.seen_by_creatures |= state.seen_by_creatures;
+            object.model_box = state.model_box;
             object.collision = state.collision;
             object.ladder_radius = state.ladder_radius;
             enabled_at_spawning = state.enabled_at_spawning;
@@ -1100,6 +1120,9 @@ pub(crate) struct Registered {
     pub services: Rc<RefCell<EngineServices>>,
     pub files: Rc<RefCell<FileSystem>>,
     physics: Rc<RefCell<physics::PhysicsState>>,
+    /// The store of evaluation functions, made with the AI services on
+    /// their first use (evaluation-functions.md 3.2).
+    pub evaluation_store: Rc<RefCell<Option<volya_engine_core::evaluation_functions::Store>>>,
 }
 
 /// What the player's use action does after the targeted object's scripted
@@ -1155,6 +1178,7 @@ impl Scripts {
             services: ctx.services,
             files,
             physics: ctx.physics,
+            evaluation_store: Rc::default(),
         });
         Ok(())
     }
@@ -1190,7 +1214,20 @@ impl Scripts {
         self.registered().map(|r| Rc::clone(&r.physics))
     }
 
-    fn registered(&self) -> Result<&Registered, Error> {
+    /// The members' context, for the engine's own calls.
+    pub(crate) fn object_context(&self) -> Result<Context, Error> {
+        let r = self.registered()?;
+        Ok(Context {
+            objects: Rc::clone(&r.objects),
+            services: Rc::clone(&r.services),
+            fatal: self.fatal_flag(),
+            factory: Rc::clone(&self.factory),
+            hits: Rc::default(),
+            physics: Rc::clone(&r.physics),
+        })
+    }
+
+    pub(crate) fn registered(&self) -> Result<&Registered, Error> {
         self.game_object_state.as_ref().ok_or_else(|| Error {
             kind: ErrorKind::Api,
             message: "the game object basics aren't registered".into(),
@@ -1406,6 +1443,8 @@ impl Scripts {
         // Script API Q 2.1: what it copies from its simulation object and
         // reads from its section as it comes online.
         self.relations_come_online(id)?;
+        // CH-13, CH-15: its senses, after its team (script API Q).
+        self.senses_come_online(id)?;
         let ini = if custom.is_empty() {
             None
         } else {
@@ -1480,6 +1519,7 @@ impl Scripts {
         self.forget_inventory_object(id);
         self.forget_sound_player(id);
         self.motivation_manager_goes_offline(id)?;
+        self.senses_forget(id)?;
         if let Some(handle) = object.handle {
             objects.borrow_mut().handles.remove(&handle);
             self.lua_mut().release_engine_object(handle)?;

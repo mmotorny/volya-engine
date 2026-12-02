@@ -461,7 +461,7 @@ impl super::ScriptSounds {
     /// before). Every key is read unconditionally: a missing one is the
     /// configuration reader's fatal error.
     ///
-    /// TODO(#963): the link to the speaking stalker that all but ids 1 and
+    /// TODO(#1811): the link to the speaking stalker that all but ids 1 and
     /// 3 carry in their sounds is hearing's (CH-25 4, CH-14).
     pub fn register_stalker_collections(
         &mut self,
@@ -775,14 +775,24 @@ pub(crate) fn member(ctx: &Context, maker: &ObjectMaker, op: &str, args: &[Value
                 // Read through no object (7.2): fatal here.
                 return Err(ctx.fatal(op, line!(), "memory_sound_objects: not a fighter"));
             }
-            // TODO(#964): the remembered sounds are the creature's memory
-            // (CH-15); none is remembered yet.
-            one(Value::Table(Vec::new()))
+            // The group's sound records (CH-15 3.3), which no sound reaches
+            // yet (TODO(#1811)).
+            let objects = ctx.objects.borrow();
+            let records = crate::game_object::sight::sound_records(&objects, id);
+            let list = (records.into_iter().enumerate())
+                .map(|(i, r)| {
+                    (
+                        Value::Number(i as f64 + 1.0),
+                        maker.new_object("sound_memory_object", r),
+                    )
+                })
+                .collect();
+            one(Value::Table(list))
         }
         // 7.3.
         "get_sound_info" => {
-            // TODO(#964): a monster's remembered sounds are its memory's
-            // (CH-15): none is remembered yet, so every field is zero, as
+            // TODO(#1809): a monster's remembered sounds are its own sound
+            // memory's (CH-15 8.2): none yet, so every field is zero, as
             // for an object that is not a monster.
             one(maker.new_object("SoundInfo", SoundInfo::default()))
         }

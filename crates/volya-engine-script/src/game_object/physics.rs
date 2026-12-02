@@ -115,6 +115,21 @@ pub trait LevelQueries {
     fn level_box_top(&self) -> f32;
     /// Point `point` of the level's patrol path `path` (spec N).
     fn patrol_point(&self, path: &[u8], point: u32) -> Option<Vec3>;
+    /// The level's triangles the segment from `from` along the unit `dir`
+    /// for `length` meets from their front side, at a distance above 0 and
+    /// at most `length` (creature-vision.md 4.6 step 3), each with its
+    /// material's visual transparency (4.7), in no particular order.
+    fn sight_hits(&self, _from: Vec3, _dir: Vec3, _length: f32) -> Vec<SightHit> {
+        Vec::new()
+    }
+}
+
+/// A triangle the sight's query meets (creature-vision.md 4.6).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SightHit {
+    pub distance: f32,
+    pub transparency: f32,
+    pub triangle: [Vec3; 3],
 }
 
 /// A joint's kind (5.1): which library joint it is made as.

@@ -40,6 +40,8 @@ pub const SECTIONS: &[(&str, Check)] = &[
     ("5 space restrictions in effect", restrictions_in_effect),
     ("6 sight", sight),
     ("7 vision and memory", vision_and_memory),
+    ("7 vision sees (CH-13)", vision_sees),
+    ("8 enemies and dangers chosen (CH-15)", choices),
     ("8 enemies and dangers", enemies),
     ("9 covers", covers),
     ("10 items, weapons and animations", items),
@@ -71,7 +73,17 @@ const ZOMBIE: u16 = 60;
 
 const SYSTEM: &str = concat!(
     "[stalker]\r\nignore_monster_threshold = 0.25\r\nmax_ignore_distance = 7\r\n\
-movement_speeds = stalker_movement_speeds\r\n",
+movement_speeds = stalker_movement_speeds\r\neye_fov = 110\r\neye_range = 80\r\n\
+vision_free_section = vision_free\r\nvision_danger_section = vision_danger\r\n\
+DynamicObjectsCount = 32\r\n\
+[vision_free]\r\nmin_view_distance = 0.4\r\nmax_view_distance = 0.8\r\n\
+visibility_threshold = 150\r\nalways_visible_distance = 1000\r\ntime_quant = 0.005\r\n\
+decrease_value = 0.1\r\nvelocity_factor = 0.5\r\nluminocity_factor = 0.5\r\n\
+transparency_threshold = 0.4\r\n\
+[vision_danger]\r\nmin_view_distance = 0.7\r\nmax_view_distance = 1.0\r\n\
+visibility_threshold = 120\r\nalways_visible_distance = 1000\r\ntime_quant = 0.001\r\n\
+decrease_value = 0.01\r\nvelocity_factor = 0.5\r\nluminocity_factor = 0.5\r\n\
+transparency_threshold = 0.4\r\n",
     movement_speeds!(),
     "[dog]\r\npanic_threshold = 0.1\r\n[bloodsucker]\r\npanic_threshold = 0.2\r\n\
 [zombie]\r\npanic_threshold = 0.5\r\n[no_threshold]\r\n"
@@ -768,7 +780,7 @@ eq(obj({DOG}):get_current_direction().x, 0, "not the searchlight")
     )
 }
 
-/// Section 7: vision and memory, all empty.
+/// Section 7: vision and memory, empty before anything is sensed.
 pub fn vision_and_memory() -> Result<(), String> {
     let mut t = state()?;
     run(
@@ -785,20 +797,123 @@ eq(n, 0, "nothing remembered")
 eq(s:memory_time(obj({DOG})), 0, "memory_time")
 eq(s:memory_position(obj({DOG})).x, 0, "memory_position")
 s:enable_memory_object(obj({DOG}), false)
-s:make_object_visible_somewhen(obj({DOG}))
-raises(function() return s:fov() end, "TODO(#1131)", "the eye's first fov")
+raises(function() return s:fov() end, "TODO(#1660)", "fov")
+raises(function() return s:range() end, "TODO(#1660)", "range")
 s:set_fov(90)
 s:set_range(50)
-eq(s:fov(), 90, "fov")
-eq(s:range(), 50, "range")
-obj({TRADER}):set_fov(10)
-raises(function() return obj({TRADER}):fov() end, "TODO(#1131)", "set_fov needs a fighter")
+eq(obj({RIFLE}):fov(), -1, "no eye")
+eq(s:vision_enabled(), true, "on by default")
 s:enable_vision(false)
 eq(s:vision_enabled(), false, "vision_enabled")
+eq(obj({TRADER}):vision_enabled(), false, "the trader has none")
 eq(s:see(obj({PLAYER})), false, "see")
-eq(obj({TRADER}):see(obj({PLAYER})), false, "the trader sees nothing yet")
+eq(obj({TRADER}):see(obj({PLAYER})), false, "the trader sees nothing")
 eq(s:see("dog"), false, "see a section")
-raises(function() return s:visibility_threshold() end, "TODO(#1131)", "visibility_threshold")
+eq(s:visibility_threshold(), 120, "the danger set's: its mental state is danger")
+"#
+        ),
+    )?;
+    let o = t.objects.borrow();
+    let eye = o.get(STALKER).and_then(|o| o.movement.eye.clone());
+    ensure(
+        eye.as_ref()
+            .is_some_and(|e| e.fov == Some(90.0) && e.range == Some(50.0)),
+        || format!("the eye set: {eye:?}"),
+    )
+}
+
+/// The stalker's group key in these checks.
+const GROUP: (u8, u8, u8) = (1, 2, 3);
+
+/// A state whose stalker belongs to [`GROUP`] and has its senses.
+fn sensing() -> Result<State, String> {
+    let mut t = state()?;
+    if let Some(o) = t.objects.borrow_mut().get_mut(STALKER) {
+        o.relations.team = Some(crate::relations::Team {
+            team: GROUP.0,
+            squad: GROUP.1,
+            group: GROUP.2,
+        });
+    }
+    t.s.senses_come_online(STALKER).map_err(|e| e.message)?;
+    Ok(t)
+}
+
+/// Section 7 over CH-13: a stalker senses an item in front of it, after a
+/// query step and a trace step that clears it (the first trace's interval
+/// is 0, so the second pair's), and the accumulation records it seen.
+pub fn vision_sees() -> Result<(), String> {
+    let mut t = sensing()?;
+    {
+        let mut o = t.objects.borrow_mut();
+        let item = o.get_mut(RIFLE).ok_or("no rifle")?;
+        item.parent = None;
+        item.placement[3] = [0.0, 0.0, 5.0, 1.0];
+        item.seen_by_creatures = true;
+        item.visual = Some(crate::game_object::Visual::default());
+        item.model_box = Some(([-0.1; 3], [0.1; 3]));
+        o.place_update(RIFLE, 0.05);
+    }
+    for step in 0..4u32 {
+        t.objects.borrow_mut().server_time = 100 * step;
+        t.s.sense_update(STALKER, 100, 1000.0, 0.0)
+            .map_err(|e| e.message)?;
+    }
+    run(
+        &mut t.s,
+        "7 seen",
+        &format!(
+            r#"
+local s = obj({STALKER})
+eq(s:see(obj({RIFLE})), true, "seen")
+eq(s:see("wpn_ak74"), true, "seen by section")
+eq(s:see(obj({DOG})), false, "the dog is not")
+local n = 0
+for r in s:memory_visible_objects() do
+  n = n + 1
+  eq(r:object():id(), {RIFLE}, "the record's object")
+end
+eq(n, 1, "one seen record")
+n = 0
+for r in s:not_yet_visible_objects() do n = n + 1; eq(r.value > 0, true, "its value") end
+eq(n, 1, "one not-yet record")
+eq(s:memory_position(obj({RIFLE})).z, 5, "where it was seen")
+"#
+        ),
+    )
+}
+
+/// Section 8 over CH-15: the members read the memory's choices.
+pub fn choices() -> Result<(), String> {
+    let mut t = sensing()?;
+    {
+        let mut o = t.objects.borrow_mut();
+        let s = o.senses.creatures.get_mut(&STALKER).ok_or("no senses")?;
+        s.memory.enemy.enemy = Some(DOG);
+        s.memory.danger.chosen = Some(volya_engine_core::creature_memory::Danger {
+            object: Some(DOG),
+            dependent: None,
+            position: [1.0, 2.0, 3.0],
+            time: 500,
+            danger_type: 7,
+            perceive_type: 1,
+        });
+    }
+    run(
+        &mut t.s,
+        "8 chosen",
+        &format!(
+            r#"
+local s = obj({STALKER})
+eq(s:best_enemy():id(), {DOG}, "best_enemy")
+local d = s:best_danger()
+eq(d:object():id(), {DOG}, "its object")
+eq(d:dependent_object(), nil, "no dependent object")
+eq(d:type(), danger_object.enemy_sound, "its type")
+eq(d:perceive_type(), danger_object.sound, "its perceive type")
+eq(d:time(), 500, "its time")
+eq(d:position().y, 2, "its position")
+eq(obj({DOG}):best_enemy(), nil, "the dog has none")
 "#
         ),
     )
@@ -826,7 +941,7 @@ eq(s:ignore_monster_threshold(), 0.25, "restored")
 eq(s:max_ignore_monster_distance(), 12, "the other kept")
 s:restore_max_ignore_monster_distance()
 eq(s:max_ignore_monster_distance(), 7, "restored")
-raises(function() return s:get_enemy_strength() end, "TODO(#1131)", "get_enemy_strength")
+raises(function() return s:get_enemy_strength() end, "TODO(#974)", "get_enemy_strength")
 obj({DOG}):skip_transfer_enemy(true)
 "#
         ),

@@ -1561,6 +1561,7 @@ fn register(
     scripts: &mut Scripts,
     ctx: &Context,
     files: Rc<RefCell<FileSystem>>,
+    store: Rc<RefCell<Option<volya_engine_core::evaluation_functions::Store>>>,
 ) -> Result<(), Error> {
     scripts.register_class(world_property_class())?;
     scripts.register_class(world_state_class(ctx))?;
@@ -1577,8 +1578,9 @@ fn register(
     // 10: the store of evaluation functions, spec X 12's.
     // The store is made with the AI services at the first call
     // (evaluation-functions.md 3.2).
-    let part = EvaluationFunctions::default();
-    let store = Rc::clone(&part.store);
+    let part = EvaluationFunctions {
+        store: Rc::clone(&store),
+    };
     let storage = lua.new_engine_object("cef_storage", |_| part)?;
     let c = ctx.clone();
     lua.register_object_function("ef_storage", move |_| {
@@ -1616,7 +1618,8 @@ impl Scripts {
             roots: Rc::default(),
         };
         let files = Rc::clone(&basics.files);
-        register(self, &ctx, files)?;
+        let store = Rc::clone(&basics.evaluation_store);
+        register(self, &ctx, files, store)?;
         self.action_planner_state = Some(Registered { ctx });
         Ok(())
     }

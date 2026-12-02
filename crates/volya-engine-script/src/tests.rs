@@ -1637,6 +1637,16 @@ mod movement_sight_and_memory {
     }
 
     #[test]
+    fn vision_sees() {
+        section(checks::vision_sees);
+    }
+
+    #[test]
+    fn enemies_and_dangers_chosen() {
+        section(checks::choices);
+    }
+
+    #[test]
     fn enemies_and_dangers() {
         section(checks::enemies);
     }

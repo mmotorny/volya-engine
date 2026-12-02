@@ -14,7 +14,8 @@
 //! restrictions and level paths are CH-9's ([`super::restrictors`]); the
 //! rest Volya Engine doesn't run yet: the requests are kept and nothing
 //! follows them (TODO(#1129)), the straight walk under restrictions is
-//! outside the scripts (TODO(#1130)), no one perceives (TODO(#1131)). A
+//! outside the scripts (TODO(#1130)); the senses are
+//! [`super::senses`]'. A
 //! member whose answer needs such a part raises a script error naming its
 //! issue; one whose state the engine keeps answers from it. A stalker's
 //! movement (CH-10, `volya_engine_core::stalker_movement`) follows its
@@ -208,9 +209,6 @@ pub struct FighterParts {
     pub level_path_step: LevelPathStep,
     /// The last level path found (character-paths.md 5, 6.1).
     pub level_path: Option<Vec<u32>>,
-    /// Its visual memory's vision flag; `None` until set (CH-13,
-    /// TODO(#1131)).
-    pub vision_enabled: Option<bool>,
 }
 
 impl FighterParts {
@@ -224,8 +222,8 @@ impl FighterParts {
     }
 }
 
-/// A living object's eye (7.4): `None` until set (its section's values
-/// are CH-13's, TODO(#1131)).
+/// A living object's eye (7.4): a creature's raw field of view and range,
+/// read from its section as it comes online (CH-13 2.2), `None` before.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Eye {
     pub fov: Option<f32>,

@@ -1189,6 +1189,25 @@ impl Scripts {
         })
     }
 
+    /// `a:relation(b)` (4.1), for the engine's own calls; an error when the
+    /// relations aren't registered.
+    pub(crate) fn relation_between(&mut self, a: u16, b: u16) -> Result<i32, String> {
+        let Some(r) = &self.relations_state else {
+            return Err("the relations aren't registered".into());
+        };
+        let ctx = r.ctx.clone();
+        ctx.stopped()?;
+        let mut objects =
+            (ctx.objects.try_borrow_mut()).map_err(|_| "the game objects are in use")?;
+        let mut alife = (ctx.alife.try_borrow_mut()).map_err(|_| "the simulation is in use")?;
+        let call = Call {
+            ctx: &ctx,
+            objects: &mut objects,
+            alife: &mut alife,
+        };
+        call.relation(a, b)
+    }
+
     /// Object `id` comes online (2.1): its values copied from its
     /// simulation object and section, before its binder's calls. Nothing
     /// when the relations aren't registered.

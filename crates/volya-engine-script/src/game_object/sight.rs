@@ -7,18 +7,19 @@
 //! `CSightParams`, the memory record classes, `danger_object` and
 //! `cef_storage`.
 //!
-//! No engine system perceives yet (CH-13, CH-15, CH-19, TODO(#1131)), so
-//! every fighter's memory is empty: nothing is remembered, seen, chosen as
-//! enemy or danger, and no member hands out a memory record or a
-//! `danger_object`; their classes are registered as the spec states.
+//! The members read the creatures' senses ([`super::senses`]): their
+//! group's records, their enemy and danger choices. No member is shown to
+//! hand out a `memory_info` (the spec's review gap, TODO(#1125)).
 
 use super::members::{Call, Handle, boolean, member, number};
-use super::movement::{FLT_MAX, SightRequest, float_or, unavailable};
-use super::{Context, Kinds};
+use super::movement::{DANGER, FLT_MAX, SightRequest, float_or, unavailable};
+use super::{Context, GameObjects, Kinds};
 use crate::classes::{EngineClass, EnginePart, Objects, Operand};
 use crate::loader::Scripts;
 use crate::values::{Vector, to_bits32, to_f32};
 use crate::{Error, Value};
+use volya_engine_core::creature_memory::{Danger, Place, Record};
+use volya_engine_core::creature_vision::VisionParams;
 
 /// `CSightParams`'s constants, the sight types (6.3).
 pub const SIGHT_TYPES: [(&str, i32); 12] = [
@@ -121,6 +122,62 @@ impl DangerObject {
             && self.danger_type == other.danger_type
             && self.perceive_type == other.perceive_type
     }
+}
+
+/// A memory record of `r` as scripts receive it (7.1).
+fn record_of(objects: &GameObjects, r: &Record) -> MemoryRecord {
+    MemoryRecord {
+        level_time: r.level_time,
+        last_level_time: r.last_level_time,
+        object: r.object.and_then(|o| objects.get(o)).and_then(|o| o.handle),
+        ..MemoryRecord::default()
+    }
+}
+
+/// The records the iterator `name` (7.2) gives for fighter `id`, with their
+/// classes.
+fn memory_records(objects: &GameObjects, id: u16, name: &str) -> Vec<(&'static str, MemoryRecord)> {
+    let senses = &objects.senses;
+    let group = senses.group_of(id).map(|g| &g.memory);
+    match name {
+        "memory_visible_objects" => (group.into_iter().flat_map(|g| &g.seen))
+            .map(|r| ("visible_memory_object", record_of(objects, &r.record)))
+            .collect(),
+        "memory_hit_objects" => (group.into_iter().flat_map(|g| &g.hits))
+            .map(|r| {
+                let mut m = record_of(objects, &r.record);
+                m.direction = r.direction;
+                m.bone_index = r.bone;
+                m.amount = r.amount;
+                ("hit_memory_object", m)
+            })
+            .collect(),
+        _ => (senses.creatures.get(&id).into_iter())
+            .flat_map(|s| &s.visual.not_yet)
+            .map(|n| {
+                let record = MemoryRecord {
+                    object: objects.get(n.object).and_then(|o| o.handle),
+                    value: n.value,
+                    ..MemoryRecord::default()
+                };
+                ("not_yet_visible_object", record)
+            })
+            .collect(),
+    }
+}
+
+/// The sound records of fighter `id`'s group as script API T 7.2's
+/// `memory_sound_objects` gives them.
+pub(crate) fn sound_records(objects: &GameObjects, id: u16) -> Vec<MemoryRecord> {
+    (objects.senses.group_of(id).into_iter())
+        .flat_map(|g| &g.memory.sounds)
+        .map(|r| {
+            let mut m = record_of(objects, &r.record);
+            m.power = r.power;
+            m.sound_type = r.sound_type as i32;
+            m
+        })
+        .collect()
 }
 
 fn handle_value(part: Option<EnginePart>) -> Value {
@@ -255,50 +312,113 @@ fn sight(class: EngineClass, ctx: &Context) -> EngineClass {
     })
 }
 
-/// Whether handle argument `i`'s object is dead (a living object with
-/// health 0 or less).
+/// Whether the call's object is dead (a living object with health 0 or
+/// less).
 fn dead(c: &mut Call) -> Result<bool, String> {
     let o = c.object()?;
     Ok(o.kinds.has(Kinds::LIVING) && o.entity.as_ref().is_some_and(|e| e.health <= 0.0))
 }
 
-/// 7.3: the members on remembered objects. The fighter's memory is empty
-/// (TODO(#1131)).
+/// The latest record of `object` in fighter `c`'s group memory (7.3), when
+/// the fighter is alive.
+fn latest(c: &mut Call, object: Option<u16>) -> Result<Option<(u32, Place)>, String> {
+    if !c.object()?.kinds.has(Kinds::FIGHTER) || dead(c)? {
+        return Ok(None);
+    }
+    let Some(object) = object else {
+        return Ok(None);
+    };
+    Ok(c.objects
+        .senses
+        .group_of(c.id)
+        .and_then(|g| g.memory.latest(object)))
+}
+
+/// 7.3: the members on remembered objects.
 fn memory(class: EngineClass, ctx: &Context) -> EngineClass {
     let class = member(class, ctx, "memory_time", |c| {
-        c.handle(0)?;
-        Ok(number(0))
+        let object = c.handle(0)?;
+        Ok(number(latest(c, object)?.map_or(0, |(t, _)| t)))
     });
     let class = member(class, ctx, "memory_position", |c| {
-        c.handle(0)?;
-        Ok(vec![c.new_vector([0.0; 3])])
+        let object = c.handle(0)?;
+        let p = latest(c, object)?.map_or([0.0; 3], |(_, p)| p.position);
+        Ok(vec![c.new_vector(p)])
     });
     let class = member(class, ctx, "enable_memory_object", |c| {
-        c.handle(0)?;
-        c.boolean(1)?;
+        let object = c.handle(0)?;
+        let on = c.boolean(1)?;
+        let Some(object) = object else {
+            return Ok(Vec::new());
+        };
+        if !c.object()?.kinds.has(Kinds::FIGHTER) {
+            return Ok(Vec::new());
+        }
+        let senses = &mut c.objects.senses;
+        if let Some(k) = senses.creatures.get(&c.id).and_then(|s| s.group)
+            && let Some(g) = senses.groups.get_mut(&k)
+        {
+            g.memory.enable(object, on);
+        }
         Ok(Vec::new())
     });
     member(class, ctx, "make_object_visible_somewhen", |c| {
-        c.handle(0)?;
+        let object = c.handle(0)?;
+        let living = object
+            .and_then(|o| c.objects.get(o))
+            .is_some_and(|o| o.kinds.has(Kinds::LIVING));
+        let Some(object) = object.filter(|_| living) else {
+            return Ok(Vec::new());
+        };
+        if !c.object()?.kinds.has(Kinds::STALKER) {
+            return Ok(Vec::new());
+        }
+        let now = c.ctx.services.borrow().device.time_global();
+        let (op, sp) = (c.objects.place_of(object), c.objects.place_of(c.id));
+        let bit = c.objects.senses.bit(c.id);
+        let senses = &mut c.objects.senses;
+        let Some(s) = senses.creatures.get(&c.id) else {
+            return Ok(Vec::new());
+        };
+        let capacity = s.memory.seen_capacity;
+        if let Some(g) = s.group.and_then(|k| senses.groups.get_mut(&k)) {
+            g.memory
+                .make_visible_somewhen(object, bit, capacity, now, op, sp);
+        }
         Ok(Vec::new())
     })
 }
 
+/// The vision parameters of fighter `c`, a fatal error when its section
+/// lacked a key (V 2.2).
+fn vision_params(c: &mut Call) -> Result<Option<VisionParams>, String> {
+    match c
+        .objects
+        .senses
+        .creatures
+        .get(&c.id)
+        .map(|s| s.params.clone())
+    {
+        None => Ok(None),
+        Some(Ok(p)) => Ok(Some(p)),
+        Some(Err(e)) => Err(c.ctx.fatal("CInifile::r_float", line!(), &e, "")),
+    }
+}
+
 /// 7.4.
 fn vision(class: EngineClass, ctx: &Context) -> EngineClass {
+    // TODO(#1660): whether they give the raw or the effective values.
     let class = member(class, ctx, "fov", |c| {
-        match c.object()?.movement.eye.as_ref().map(|e| e.fov) {
-            None => Ok(number(-1)),
-            Some(Some(v)) => Ok(number(v)),
-            Some(None) => Err(unavailable(c, 1131)),
+        if c.object()?.movement.eye.is_none() {
+            return Ok(number(-1));
         }
+        Err(unavailable(c, 1660))
     });
     let class = member(class, ctx, "range", |c| {
-        match c.object()?.movement.eye.as_ref().map(|e| e.range) {
-            None => Ok(number(-1)),
-            Some(Some(v)) => Ok(number(v)),
-            Some(None) => Err(unavailable(c, 1131)),
+        if c.object()?.movement.eye.is_none() {
+            return Ok(number(-1));
         }
+        Err(unavailable(c, 1660))
     });
     let class = member(class, ctx, "set_fov", |c| {
         let v = to_f32(c.number(0)?);
@@ -322,54 +442,85 @@ fn vision(class: EngineClass, ctx: &Context) -> EngineClass {
     });
     let class = member(class, ctx, "enable_vision", |c| {
         let on = c.boolean(0)?;
-        if let Some(f) = &mut c.object()?.movement.fighter {
-            f.vision_enabled = Some(on);
+        if let Some(s) = c.objects.senses.creatures.get_mut(&c.id) {
+            s.visual.enabled = on;
         }
         Ok(Vec::new())
     });
     let class = member(class, ctx, "vision_enabled", |c| {
-        match c
-            .object()?
-            .movement
-            .fighter
-            .as_ref()
-            .map(|f| f.vision_enabled)
-        {
-            None => Ok(boolean(false)),
-            Some(Some(v)) => Ok(boolean(v)),
-            Some(None) => Err(unavailable(c, 1131)),
-        }
+        let on = (c.objects.senses.creatures.get(&c.id)).map(|s| s.visual.enabled);
+        Ok(boolean(on.unwrap_or(false)))
     });
     let class = member(class, ctx, "visibility_threshold", |c| {
         if !c.object()?.kinds.has(Kinds::FIGHTER) {
             return Err(c.crash("the object is not a fighter"));
         }
-        // The vision parameters' thresholds are CH-13's.
-        Err(unavailable(c, 1131))
-    });
-    // Nothing is seen (TODO(#1131)): every form gives false; a dead living
-    // object's diagnostic goes nowhere.
-    member(class, ctx, "see", |c| {
-        match c.arg(0) {
-            Value::String(_) => drop(c.text(0)?),
-            _ => drop(c.handle(0)?),
+        let danger = (c.object()?.movement.stalker.as_ref())
+            .is_some_and(|s| s.current.mental_state == DANGER);
+        match vision_params(c)? {
+            Some(p) => Ok(number(p.in_force(danger).threshold)),
+            None => Err(c.crash("the fighter has no vision")),
         }
-        dead(c)?;
-        Ok(boolean(false))
+    });
+    // A dead living object's diagnostic goes nowhere.
+    member(class, ctx, "see", |c| {
+        let section = match c.arg(0) {
+            Value::String(_) => Some(c.text(0)?),
+            _ => None,
+        };
+        let object = match section {
+            Some(_) => None,
+            None => c.handle(0)?,
+        };
+        if dead(c)? {
+            return Ok(boolean(false));
+        }
+        let fighter = c.object()?.kinds.has(Kinds::FIGHTER);
+        let senses = &c.objects.senses;
+        let seen = match (section, object) {
+            (Some(section), _) => fighter && senses.sees_section(c.id, c.objects, &section),
+            // TODO(#1819): the player's and the vehicles' sight watchers.
+            (None, Some(object)) => fighter && senses.sees(c.id, object),
+            _ => false,
+        };
+        Ok(boolean(seen))
     })
+}
+
+/// A danger as scripts receive it (8.2).
+fn danger_object(c: &Call, d: &Danger) -> DangerObject {
+    let handle = |id: Option<u16>| id.and_then(|i| c.objects.get(i)).and_then(|o| o.handle);
+    DangerObject {
+        object: d.object.and_then(|id| handle(Some(id)).map(|h| (id, h))),
+        dependent_object: handle(d.dependent),
+        position: d.position,
+        time: d.time,
+        danger_type: d.danger_type,
+        perceive_type: d.perceive_type,
+    }
 }
 
 /// 8.
 fn enemies(class: EngineClass, ctx: &Context) -> EngineClass {
-    // No enemy or danger is chosen (TODO(#1131)).
-    let class = member(class, ctx, "best_enemy", |_| Ok(vec![Value::Nil]));
+    let class = member(class, ctx, "best_enemy", |c| {
+        let enemy = (c.objects.senses.creatures.get(&c.id)).and_then(|s| s.memory.enemy.enemy);
+        Ok(vec![c.objects.handle_value(enemy)])
+    });
+    // TODO(#1227): the fighting logic's enemy (CH-18).
     let class = member(class, ctx, "get_enemy", |_| Ok(vec![Value::Nil]));
-    let class = member(class, ctx, "best_danger", |_| Ok(vec![Value::Nil]));
+    let class = member(class, ctx, "best_danger", |c| {
+        let chosen = (c.objects.senses.creatures.get(&c.id)).and_then(|s| s.memory.danger.chosen);
+        Ok(vec![match chosen {
+            Some(d) => c.o.new_object("danger_object", danger_object(c, &d)),
+            None => Value::Nil,
+        }])
+    });
     let class = member(class, ctx, "get_enemy_strength", |c| {
         if !c.object()?.kinds.has(Kinds::SCRIPTED) {
             return Ok(number(0));
         }
-        Err(unavailable(c, 1131))
+        // What the scripted part gives is CH-24's.
+        Err(unavailable(c, 974))
     });
     let class = member(class, ctx, "ignore_monster_threshold", |c| {
         if c.args.is_empty() {
@@ -577,8 +728,8 @@ pub(super) fn classes(ctx: &Context) -> Vec<EngineClass> {
 }
 
 /// Installs the memory iterators (7.2) over a hidden function: on a
-/// fighter the memory's list (empty, TODO(#1131)), on another object a read
-/// through no object, fatal here.
+/// fighter its group's seen or hit records or its not-yet records, on
+/// another object a read through no object, fatal here.
 pub(super) fn install(s: &mut Scripts, ctx: &Context) -> Result<(), Error> {
     let c = ctx.clone();
     let lua = s.lua_mut();
@@ -604,7 +755,12 @@ pub(super) fn install(s: &mut Scripts, ctx: &Context) -> Result<(), Error> {
                 &format!("{name}: the object is not a fighter"),
             ));
         }
-        Ok(vec![Value::Table(Vec::new())])
+        let objects = c.objects.borrow();
+        let records = memory_records(&objects, id, &name);
+        let list = (records.into_iter().enumerate())
+            .map(|(i, (class, r))| (Value::Number(i as f64 + 1.0), maker.new_object(class, r)))
+            .collect();
+        Ok(vec![Value::Table(list)])
     })?;
     lua.exec("=memory", include_bytes!("sight.lua")).map(drop)
 }

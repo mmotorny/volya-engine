@@ -223,6 +223,50 @@ fn evaluate(
     })
 }
 
+/// Function `number`'s value for the online member `member` and online
+/// enemy `enemy`, both items cleared, or with `classes` its class index
+/// (8.2: the enemy choice's use); the store made first.
+pub(crate) fn online(
+    ctx: &Context,
+    store: &RefCell<Option<Store>>,
+    files: &RefCell<FileSystem>,
+    (member, enemy): (u16, u16),
+    number: usize,
+    classes: Option<u32>,
+) -> Result<f64, String> {
+    make_store(store, files, &ctx.services, &ctx.fatal)?;
+    let mut store = store.borrow_mut();
+    let store = store
+        .as_mut()
+        .ok_or_else(|| "the evaluation functions' store isn't made".to_owned())?;
+    store.parameters = ef::Parameters {
+        online: ef::ParameterSet {
+            member: Some(member),
+            enemy: Some(enemy),
+            member_item: None,
+            enemy_item: None,
+        },
+        simulation: ef::ParameterSet::default(),
+    };
+    let objects = ctx.objects.borrow();
+    let system = ctx.physics.borrow().system.clone().unwrap_or_default();
+    let simulation = HashMap::new();
+    let mut answers = Answers {
+        ctx,
+        objects: &objects,
+        simulation: &simulation,
+        system: &system,
+    };
+    let v = match classes {
+        None => store.value(number, &mut answers),
+        Some(n) => store.class_index(number, n, &mut answers).map(f64::from),
+    };
+    v.map_err(|e| match e {
+        ef::Error::Objects(e) => e,
+        e => fatal(&ctx.services, &ctx.fatal, &e.to_string(), ""),
+    })
+}
+
 /// The objects' answers (5.2, 5.3).
 struct Answers<'a> {
     ctx: &'a Context,

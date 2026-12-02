@@ -56,8 +56,8 @@ impl World for Objects {
     fn seen_by_creatures(&self, _: u16) -> bool {
         true
     }
-    fn relation(&self, id: u16) -> i32 {
-        self.get(id).relation
+    fn relation(&mut self, id: u16) -> Result<i32, String> {
+        Ok(self.get(id).relation)
     }
     fn valid_vertex(&self, _: u16) -> bool {
         true
@@ -80,14 +80,14 @@ impl World for Objects {
     fn position(&self, id: u16) -> [f32; 3] {
         self.get(id).position
     }
-    fn victory(&mut self, id: u16) -> f32 {
-        self.get(id).victory
+    fn victory(&mut self, id: u16) -> Result<f32, String> {
+        Ok(self.get(id).victory)
     }
-    fn expedient(&mut self, id: u16) -> bool {
-        self.get(id).expedient
+    fn expedient(&mut self, id: u16) -> Result<bool, String> {
+        Ok(self.get(id).expedient)
     }
-    fn enemy_callback(&mut self, _: u16) -> Option<bool> {
-        self.callback
+    fn enemy_callback(&mut self, _: u16) -> Result<bool, String> {
+        Ok(self.callback.unwrap_or(true))
     }
     fn killer(&self, id: u16) -> Option<u16> {
         self.get(id).killer
@@ -177,14 +177,22 @@ fn scores() {
     let mut w = world();
     let mut g = GroupMemory::default();
     let mut m = Memory::new(Some(32), Some(32), Some(32));
-    assert_eq!(m.score(&c, &g, &mut w, DOG), 10001.849609);
+    assert_eq!(
+        m.score(&c, &g, &mut w, DOG).unwrap(),
+        10_001.85,
+        "f32 10001.849609"
+    );
     seen(&mut g, DOG, 10);
-    assert_eq!(m.score(&c, &g, &mut w, DOG), 9001.849609);
+    assert_eq!(
+        m.score(&c, &g, &mut w, DOG).unwrap(),
+        9_001.85,
+        "f32 9001.849609"
+    );
     seen(&mut g, PLAYER, 10);
     m.last_hitter = Some(PLAYER);
-    assert_eq!(m.score(&c, &g, &mut w, PLAYER), 7509.5);
+    assert_eq!(m.score(&c, &g, &mut w, PLAYER).unwrap(), 7509.5);
     w.o.get_mut(&BANDIT).unwrap().wounded = true;
-    assert_eq!(m.score(&c, &g, &mut w, BANDIT), 400.0);
+    assert_eq!(m.score(&c, &g, &mut w, BANDIT).unwrap(), 400.0);
 }
 
 /// 5.1, 5.3: a seen enemy becomes the enemy; a monster not dangerous and
@@ -196,21 +204,21 @@ fn the_enemy_choice() {
     let mut g = GroupMemory::default();
     let mut m = Memory::new(Some(32), None, None);
     seen(&mut g, FRIEND, 100);
-    m.update(&c, &mut g, &mut w, 100);
+    m.update(&c, &mut g, &mut w, 100).unwrap();
     assert_eq!(m.enemy.enemy, None);
     seen(&mut g, DOG, 200);
     w.o.get_mut(&DOG).unwrap().position = [20.0, 0.0, 0.0];
-    m.update(&c, &mut g, &mut w, 200);
+    m.update(&c, &mut g, &mut w, 200).unwrap();
     assert_eq!(m.enemy.enemy, None, "a monster ignored at 20 m");
     w.o.get_mut(&DOG).unwrap().position = [10.0, 0.0, 0.0];
-    m.update(&c, &mut g, &mut w, 300);
+    m.update(&c, &mut g, &mut w, 300).unwrap();
     assert_eq!(m.enemy.enemy, Some(DOG));
     assert_eq!((m.enemy.last_change, m.enemy.last_enemy_time), (300, 300));
     // The bandit scores better (seen now, 10,000 − 1,000 + 4), but the dog
     // is kept for 3,000 ms after the last change.
     seen(&mut g, BANDIT, 400);
     seen(&mut g, DOG, 400);
-    m.update(&c, &mut g, &mut w, 400);
+    m.update(&c, &mut g, &mut w, 400).unwrap();
     assert_eq!(m.enemy.enemy, Some(DOG), "not re-chosen while seen");
     // Not seen now: re-chosen, and the bandit taken only after 3 s.
     g.seen.iter_mut().for_each(|r| {
@@ -218,14 +226,14 @@ fn the_enemy_choice() {
             r.visible = 0;
         }
     });
-    m.update(&c, &mut g, &mut w, 3300);
+    m.update(&c, &mut g, &mut w, 3300).unwrap();
     assert_eq!(m.enemy.enemy, Some(DOG));
-    m.update(&c, &mut g, &mut w, 3301);
+    m.update(&c, &mut g, &mut w, 3301).unwrap();
     assert_eq!(m.enemy.enemy, Some(BANDIT));
     assert_eq!(m.enemy.last_change, 3301);
     // The callback decides last.
     w.callback = Some(false);
-    m.update(&c, &mut g, &mut w, 3400);
+    m.update(&c, &mut g, &mut w, 3400).unwrap();
     assert!(m.enemy.candidates.is_empty());
 }
 
@@ -239,7 +247,7 @@ fn wounded_candidates_are_dropped() {
     let mut m = Memory::new(Some(32), None, None);
     seen(&mut g, BANDIT, 100);
     seen(&mut g, PLAYER, 100);
-    m.update(&c, &mut g, &mut w, 100);
+    m.update(&c, &mut g, &mut w, 100).unwrap();
     assert_eq!(m.enemy.candidates, vec![PLAYER]);
     assert_eq!(m.enemy.enemy, Some(PLAYER));
 }
@@ -252,26 +260,29 @@ fn dangers() {
     let mut g = GroupMemory::default();
     let mut m = Memory::new(Some(32), Some(32), Some(32));
     seen(&mut g, CORPSE, 1000);
-    m.update(&c, &mut g, &mut w, 1000);
+    m.update(&c, &mut g, &mut w, 1000).unwrap();
     let d = m.danger.chosen.expect("a corpse");
     assert_eq!(
         (d.object, d.danger_type, d.perceive_type, d.time, d.position),
         (Some(CORPSE), 4, 0, 1000, [5.0, 0.0, 0.0])
     );
     w.o.get_mut(&PLAYER).unwrap().relation = 1;
-    assert!(m.hit(
-        &c,
-        &mut g,
-        &w,
-        Some(PLAYER),
-        0.5,
-        2000,
-        Place::NONE,
-        Place::NONE
-    ));
+    assert!(
+        m.hit(
+            &c,
+            &mut g,
+            &mut w,
+            Some(PLAYER),
+            0.5,
+            2000,
+            Place::NONE,
+            Place::NONE
+        )
+        .unwrap()
+    );
     assert_eq!(m.last_hitter, Some(PLAYER));
     assert_eq!(g.hits.len(), 1);
-    m.update(&c, &mut g, &mut w, 2000);
+    m.update(&c, &mut g, &mut w, 2000).unwrap();
     let d = m.danger.chosen.expect("attacked");
     assert_eq!(
         (d.object, d.danger_type, d.perceive_type),
@@ -279,21 +290,24 @@ fn dangers() {
     );
     // The time line drops dangers older than it.
     m.danger.time_line = 1500;
-    m.update(&c, &mut g, &mut w, 2100);
+    m.update(&c, &mut g, &mut w, 2100).unwrap();
     assert_eq!(m.danger.dangers.len(), 1);
     // A removed corpse danger ignores its corpse.
     assert!(m.danger.ignored.contains(&CORPSE));
     // A hit by oneself does nothing.
-    assert!(!m.hit(
-        &c,
-        &mut g,
-        &w,
-        Some(ME),
-        1.0,
-        2200,
-        Place::NONE,
-        Place::NONE
-    ));
+    assert!(
+        !m.hit(
+            &c,
+            &mut g,
+            &mut w,
+            Some(ME),
+            1.0,
+            2200,
+            Place::NONE,
+            Place::NONE
+        )
+        .unwrap()
+    );
 }
 
 /// 6.4 and 11: the scores of dangers.
@@ -434,7 +448,7 @@ fn sound_dangers() {
         Place::NONE,
         Place::NONE,
     );
-    m.update(&c, &mut g, &mut w, 10);
+    m.update(&c, &mut g, &mut w, 10).unwrap();
     assert_eq!(
         m.danger.chosen.map(|d| d.danger_type),
         Some(7),
@@ -453,7 +467,7 @@ fn sound_dangers() {
         Place::NONE,
         Place::NONE,
     );
-    m.update(&c, &mut g, &mut w, 10);
+    m.update(&c, &mut g, &mut w, 10).unwrap();
     let d = m.danger.chosen.expect("a shot");
     assert_eq!((d.danger_type, d.object), (1, Some(FRIEND)));
 }
@@ -496,13 +510,13 @@ fn remembered_objects() {
 #[test]
 fn seen_allies_share() {
     let c = stalker();
-    let w = world();
+    let mut w = world();
     let mut g = GroupMemory::default();
     let mut m = Memory::default();
     seen(&mut g, FRIEND, 10);
     assert_eq!(
-        seen_allies(&mut m, &c, &g, &w, |_| Some((Some(DOG), None))),
-        Some(DOG)
+        seen_allies(&mut m, &c, &g, &mut w, |_| Some((Some(DOG), None))),
+        Ok(Some(DOG))
     );
     let danger = Danger {
         object: None,
@@ -513,8 +527,8 @@ fn seen_allies_share() {
         perceive_type: 1,
     };
     assert_eq!(
-        seen_allies(&mut m, &c, &g, &w, |_| Some((None, Some(danger)))),
-        None
+        seen_allies(&mut m, &c, &g, &mut w, |_| Some((None, Some(danger)))),
+        Ok(None)
     );
     assert_eq!(m.danger.dangers, vec![danger]);
 }

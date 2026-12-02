@@ -488,7 +488,7 @@ pub trait World {
     /// Its spatial kind has the seen-by-creatures bit (V 4.3).
     fn seen_by_creatures(&self, id: u16) -> bool;
     /// The creature's relation to it (Q 4).
-    fn relation(&self, id: u16) -> i32;
+    fn relation(&mut self, id: u16) -> Result<i32, String>;
     /// Its level vertex is valid.
     fn valid_vertex(&self, id: u16) -> bool;
     /// It answers human (conventions).
@@ -502,13 +502,12 @@ pub trait World {
     fn accessible(&self, id: u16) -> bool;
     fn position(&self, id: u16) -> [f32; 3];
     /// EF's function 66 for (creature, it) (5.2).
-    fn victory(&mut self, id: u16) -> f32;
+    fn victory(&mut self, id: u16) -> Result<f32, String>;
     /// Whether the class index of EF's function 68 with 2 classes for
     /// (creature, it) is not 0 (5.1).
-    fn expedient(&mut self, id: u16) -> bool;
-    /// The stored enemy callback's result (OC 7), `None` when none is
-    /// stored.
-    fn enemy_callback(&mut self, id: u16) -> Option<bool>;
+    fn expedient(&mut self, id: u16) -> Result<bool, String>;
+    /// The enemy callback's result (OC 7), true when none is stored.
+    fn enemy_callback(&mut self, id: u16) -> Result<bool, String>;
     /// A dead living object's killer (6.2).
     fn killer(&self, id: u16) -> Option<u16>;
 }
@@ -589,17 +588,23 @@ impl Memory {
     }
 
     /// Whether the object is dangerous (5.1).
-    fn dangerous(&self, w: &mut impl World, group: &GroupMemory, id: u16) -> bool {
-        w.expedient(id) || group.hits.iter().any(|r| r.record.object == Some(id))
+    fn dangerous(&self, w: &mut impl World, group: &GroupMemory, id: u16) -> Result<bool, String> {
+        Ok(w.expedient(id)? || group.hits.iter().any(|r| r.record.object == Some(id)))
     }
 
     /// The candidate's score (5.2); lower is better.
-    pub fn score(&self, c: &Creature, group: &GroupMemory, w: &mut impl World, id: u16) -> f32 {
+    pub fn score(
+        &self,
+        c: &Creature,
+        group: &GroupMemory,
+        w: &mut impl World,
+        id: u16,
+    ) -> Result<f32, String> {
         let d2 = distance_squared(c.position, w.position(id));
         if w.wounded(id) && w.accessible(id) {
             // The coordinator's assignment (score 0) is unestablished and
             // never made yet (5.4, TODO(#1227)).
-            return d2;
+            return Ok(d2);
         }
         let hitter = self.last_hitter == Some(id);
         let mut b: f32 = match (hitter, w.player(id)) {
@@ -612,26 +617,32 @@ impl Memory {
         }
         // TODO(#1420): scoring the player marks the creature for the
         // automatic save's suppression counter (AS 3).
-        b + 0.01 * (w.victory(id) + d2)
+        Ok(b + 0.01 * (w.victory(id)? + d2))
     }
 
     /// The candidate test (5.1).
-    fn candidate(&self, c: &Creature, group: &GroupMemory, w: &mut impl World, id: u16) -> bool {
+    fn candidate(
+        &self,
+        c: &Creature,
+        group: &GroupMemory,
+        w: &mut impl World,
+        id: u16,
+    ) -> Result<bool, String> {
         if !w.alive(id) || !w.seen_by_creatures(id) || id == c.id {
-            return false;
+            return Ok(false);
         }
-        if !enemy_relation(w.relation(id)) || !w.valid_vertex(id) {
-            return false;
+        if !enemy_relation(w.relation(id)?) || !w.valid_vertex(id) {
+            return Ok(false);
         }
         // Item 4, the coordinator's assignment while in the combat set:
         // the set is never joined yet (TODO(#1227)).
-        if c.human && !w.human(id) && !self.dangerous(w, group, id) {
+        if c.human && !w.human(id) && !self.dangerous(w, group, id)? {
             let distance = distance_squared(c.position, w.position(id)).sqrt();
-            if self.score(c, group, w, id) >= c.ignore_threshold && distance >= c.ignore_distance {
-                return false;
+            if self.score(c, group, w, id)? >= c.ignore_threshold && distance >= c.ignore_distance {
+                return Ok(false);
             }
         }
-        w.enemy_callback(id).unwrap_or(true)
+        w.enemy_callback(id)
     }
 
     /// Offers an enemy candidate (4): added once when the test passes.
@@ -641,15 +652,15 @@ impl Memory {
         group: &GroupMemory,
         w: &mut impl World,
         id: u16,
-    ) -> bool {
+    ) -> Result<bool, String> {
         if self.enemy.candidates.contains(&id) {
-            return true;
+            return Ok(true);
         }
-        if self.candidate(c, group, w, id) {
+        if self.candidate(c, group, w, id)? {
             self.enemy.candidates.push(id);
-            return true;
+            return Ok(true);
         }
-        false
+        Ok(false)
     }
 
     /// Offers an object to the item choice (4, 7): the item choice is
@@ -672,22 +683,22 @@ impl Memory {
         &mut self,
         c: &Creature,
         group: &mut GroupMemory,
-        w: &impl World,
+        w: &mut impl World,
         hitter: Option<u16>,
         amount: f32,
         now: u32,
         hitter_place: Place,
         own_place: Place,
-    ) -> bool {
+    ) -> Result<bool, String> {
         if hitter == Some(c.id) {
-            return false;
+            return Ok(false);
         }
         if hitter.is_some() && amount.abs() >= 1e-7 {
             self.last_hitter = hitter;
         }
         if let Some(h) = hitter
             && w.living(h)
-            && w.relation(h) != 0
+            && w.relation(h)? != 0
         {
             let bit = if c.monster { ALL_BITS } else { c.bit };
             group.enter_hit(
@@ -700,11 +711,17 @@ impl Memory {
                 own_place,
             );
         }
-        true
+        Ok(true)
     }
 
     /// The memory update (4) after the seen records' (step 1, V 5.2).
-    pub fn update(&mut self, c: &Creature, group: &mut GroupMemory, w: &mut impl World, now: u32) {
+    pub fn update(
+        &mut self,
+        c: &Creature,
+        group: &mut GroupMemory,
+        w: &mut impl World,
+        now: u32,
+    ) -> Result<(), String> {
         group
             .sounds
             .retain(|r| r.record.object.is_none_or(|o| w.parent(o).is_none()));
@@ -716,21 +733,27 @@ impl Memory {
         let combat = c.combat && !c.monster;
         self.enemy.candidates.clear();
         if c.vision {
-            self.feed_seen(c, group, w);
+            self.feed_seen(c, group, w)?;
         }
-        self.feed_sounds(c, group, w, combat);
-        self.feed_hits(c, group, w, combat);
-        self.choose_enemy(c, group, w, now);
+        self.feed_sounds(c, group, w, combat)?;
+        self.feed_hits(c, group, w, combat)?;
+        self.choose_enemy(c, group, w, now)?;
         // Step 8, the coordinator's redistribution, needs the combat set
         // (TODO(#1227)); step 9's item choice is TODO(#1211).
         self.danger.update(now);
+        Ok(())
     }
 
     fn takes(&self, c: &Creature, r: &Record) -> bool {
         r.enabled && (c.monster || r.squad & c.bit != 0)
     }
 
-    fn feed_seen(&mut self, c: &Creature, group: &GroupMemory, w: &mut impl World) {
+    fn feed_seen(
+        &mut self,
+        c: &Creature,
+        group: &GroupMemory,
+        w: &mut impl World,
+    ) -> Result<(), String> {
         for r in &group.seen {
             let r = r.record;
             let Some(o) = r.object else { continue };
@@ -747,16 +770,23 @@ impl Memory {
                     perceive_type: perceive_type::VISUAL,
                 });
             }
-            if w.living(o) && self.offer_enemy(c, group, w, o) {
+            if w.living(o) && self.offer_enemy(c, group, w, o)? {
                 continue;
             }
             if c.monster || !w.stalker(o) {
                 self.offer_item(o);
             }
         }
+        Ok(())
     }
 
-    fn feed_sounds(&mut self, c: &Creature, group: &GroupMemory, w: &mut impl World, combat: bool) {
+    fn feed_sounds(
+        &mut self,
+        c: &Creature,
+        group: &GroupMemory,
+        w: &mut impl World,
+        combat: bool,
+    ) -> Result<(), String> {
         use danger_type::*;
         for s in &group.sounds {
             let r = s.record;
@@ -765,18 +795,22 @@ impl Memory {
             }
             let t = s.sound_type;
             let living = r.object.filter(|&o| w.living(o));
+            let injured = t & MONSTER_INJURE != 0
+                && match r.object {
+                    Some(o) if w.player(o) => enemy_relation(w.relation(o)?),
+                    _ => true,
+                };
             let kind = if t & BULLET_HIT != 0 {
                 Some(BULLET_RICOCHET)
             } else if t & WEAPON_SHOOT == WEAPON_SHOOT {
                 Some(ATTACK_SOUND)
-            } else if t & MONSTER_INJURE != 0
-                && r.object
-                    .is_none_or(|o| !w.player(o) || enemy_relation(w.relation(o)))
-            {
+            } else if injured {
                 Some(ENTITY_ATTACKED)
             } else if t & MONSTER_DIE != 0 {
                 Some(ENTITY_DEATH)
-            } else if living.is_some_and(|o| enemy_relation(w.relation(o))) {
+            } else if let Some(o) = living
+                && enemy_relation(w.relation(o)?)
+            {
                 Some(ENEMY_SOUND)
             } else {
                 None
@@ -792,12 +826,19 @@ impl Memory {
                 });
             }
             if let Some(o) = r.object {
-                self.offer_other(c, group, w, o, combat);
+                self.offer_other(c, group, w, o, combat)?;
             }
         }
+        Ok(())
     }
 
-    fn feed_hits(&mut self, c: &Creature, group: &GroupMemory, w: &mut impl World, combat: bool) {
+    fn feed_hits(
+        &mut self,
+        c: &Creature,
+        group: &GroupMemory,
+        w: &mut impl World,
+        combat: bool,
+    ) -> Result<(), String> {
         for h in &group.hits {
             let r = h.record;
             let Some(o) = r.object else { continue };
@@ -814,8 +855,9 @@ impl Memory {
                     perceive_type: perceive_type::HIT,
                 });
             }
-            self.offer_other(c, group, w, o, combat);
+            self.offer_other(c, group, w, o, combat)?;
         }
+        Ok(())
     }
 
     /// A sound or hit record's object (4): the enemy choice asked only with
@@ -827,13 +869,14 @@ impl Memory {
         w: &mut impl World,
         o: u16,
         combat: bool,
-    ) {
-        if combat && w.living(o) && self.offer_enemy(c, group, w, o) {
-            return;
+    ) -> Result<(), String> {
+        if combat && w.living(o) && self.offer_enemy(c, group, w, o)? {
+            return Ok(());
         }
         if c.monster || !w.stalker(o) {
             self.offer_item(o);
         }
+        Ok(())
     }
 
     /// The enemy choice's update (5.3).
@@ -843,7 +886,7 @@ impl Memory {
         group: &GroupMemory,
         w: &mut impl World,
         now: u32,
-    ) {
+    ) -> Result<(), String> {
         let all_wounded = self
             .enemy
             .candidates
@@ -869,7 +912,7 @@ impl Memory {
             let candidates = self.enemy.candidates.clone();
             let mut best: Option<(u16, f32)> = None;
             for id in candidates {
-                let s = self.score(c, group, w, id);
+                let s = self.score(c, group, w, id)?;
                 if best.is_none_or(|(_, b)| s < b) {
                     best = Some((id, s));
                 }
@@ -907,6 +950,7 @@ impl Memory {
             self.enemy.last_enemy_time = now;
             self.enemy.last_enemy = Some(e);
         }
+        Ok(())
     }
 }
 
@@ -918,25 +962,25 @@ pub fn seen_allies(
     memory: &mut Memory,
     c: &Creature,
     group: &GroupMemory,
-    w: &impl World,
+    w: &mut impl World,
     ally: impl Fn(u16) -> Option<(Option<u16>, Option<Danger>)>,
-) -> Option<u16> {
+) -> Result<Option<u16>, String> {
     if memory.enemy.enemy.is_some() {
-        return None;
+        return Ok(None);
     }
     for r in &group.seen {
         let Some(o) = r.record.object else { continue };
         if o == c.id || r.visible & c.bit == 0 {
             continue;
         }
-        if !w.stalker(o) || !w.alive(o) || enemy_relation(w.relation(o)) {
+        if !w.stalker(o) || !w.alive(o) || enemy_relation(w.relation(o)?) {
             continue;
         }
         let Some((enemy, danger)) = ally(o) else {
             continue;
         };
         if let Some(e) = enemy {
-            return Some(e);
+            return Ok(Some(e));
         }
         if memory.danger.chosen.is_none()
             && let Some(d) = danger
@@ -944,7 +988,7 @@ pub fn seen_allies(
             memory.danger.add(d, false);
         }
     }
-    None
+    Ok(None)
 }
 
 #[cfg(test)]

@@ -1291,11 +1291,19 @@ fn usable(c: &mut Call, id: u16) -> Result<bool, String> {
     Ok(ammunition_types(&c.system, &section).is_empty() || ammo_total(c, id)? != 0)
 }
 
-/// Stalker `id`'s best weapon brought up to date (8.4). No enemy is ever
-/// chosen here (`best_enemy()` nil, TODO(#1131)): the keep needs no
-/// rating, the carried weapons are valued by their type, and the item
-/// memory the later steps walk is empty (TODO(#1211)).
+/// Stalker `id`'s best weapon brought up to date (8.4), with no enemy
+/// chosen (`best_enemy()` nil): the keep needs no rating, the carried
+/// weapons are valued by their type, and the item memory the later steps
+/// walk is empty (TODO(#1211)). With an enemy the steps that rate weapons
+/// against it are TODO(#1211): a script error.
 fn best_weapon(c: &mut Call, id: u16) -> Result<Option<u16>, String> {
+    let enemy = (c.objects.senses.creatures.get(&id)).and_then(|s| s.memory.enemy.enemy);
+    if enemy.is_some() {
+        return Err(
+            "best_weapon: the weapon rating against an enemy is not available yet (TODO(#1211))"
+                .into(),
+        );
+    }
     let state = c.state.best_weapons.get(&id).copied().unwrap_or_default();
     // Step 1: with no enemy, kept while usable.
     if state.chosen
