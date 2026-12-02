@@ -37,11 +37,14 @@
 //! | `wpn_firemode_prev`, `wpn_firemode_next` (weapon-firing.md 5.2) | none yet (#1829) | Fire mode, above Use, as `wpn_firemode_next`, shown for a weapon with fire modes |
 //! | `wpn_reload` (docs/behavior/weapon-reloading.md 3.1) | right shoulder (gamepad-layout.md 2) | Reload, left of Fire mode, shown for a weapon with a magazine |
 //! | `wpn_next` (weapon-reloading.md 5) | none yet (#1829) | Ammo type, left of Reload, shown for a weapon of more than one ammunition type |
+//! | `wpn_fire` with a grenade or the bolt in the hands (docs/behavior/throwing-hands.md 5.1: thrown at once) | right trigger | Fire, shown while a grenade or the bolt is in the hands |
+//! | `wpn_zoom` (throwing-hands.md 5.1: held, a throw whose force grows) | left trigger (Aim), held past half its travel | Throw, left of Fire, held while touched, shown while a grenade or the bolt is in the hands |
+//! | `wpn_next` with a grenade in the hands (the grenade type) | none yet (#1829) | Grenade type, in Ammo type's place, shown while a grenade is in the hands and the backpack holds one of another section |
 //!
-//! The layout's other on-foot buttons do nothing yet: LT aims
-//! (TODO(#1754)); X reloads too, but which of X's reload and action acts
-//! when is unestablished (TODO(#1829)), so it stays `use`; the d-pad's up
-//! and down do nothing in it. While the weapon wheel is open the right
+//! The layout's other on-foot buttons do nothing yet: X reloads too, but
+//! which of X's reload and action acts when is unestablished
+//! (TODO(#1829)), so it stays `use`; the d-pad's up and down do nothing in
+//! it. While the weapon wheel is open the right
 //! stick points at its sectors and does not look.
 //!
 //! Climbing ladders (docs/behavior/climbing.md) has no control of its own
@@ -105,7 +108,8 @@ pub enum SlotAction {
 /// (`wpn_1` … `wpn_6`, `next_slot`, `prev_slot`, `use_bandage`,
 /// `use_medkit`; docs/behavior/active-slot.md 1), and the weapons'
 /// (`wpn_fire`, `wpn_firemode_prev`, `wpn_firemode_next`;
-/// docs/behavior/weapon-firing.md 2.2, 5.2).
+/// docs/behavior/weapon-firing.md 2.2, 5.2; `wpn_zoom`, `wpn_next`;
+/// docs/behavior/throwing-hands.md 5.1, active-slot.md 7).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum MoveAction {
     Forward,
@@ -143,11 +147,12 @@ pub enum MoveAction {
     WpnFiremodePrev,
     WpnFiremodeNext,
     WpnReload,
+    WpnZoom,
     WpnNext,
 }
 
 impl MoveAction {
-    pub const ALL: [MoveAction; 36] = [
+    pub const ALL: [MoveAction; 37] = [
         MoveAction::Forward,
         MoveAction::Back,
         MoveAction::LStrafe,
@@ -183,6 +188,7 @@ impl MoveAction {
         MoveAction::WpnFiremodePrev,
         MoveAction::WpnFiremodeNext,
         MoveAction::WpnReload,
+        MoveAction::WpnZoom,
         MoveAction::WpnNext,
     ];
 
@@ -224,6 +230,7 @@ impl MoveAction {
             MoveAction::WpnFiremodePrev => "wpn_firemode_prev",
             MoveAction::WpnFiremodeNext => "wpn_firemode_next",
             MoveAction::WpnReload => "wpn_reload",
+            MoveAction::WpnZoom => "wpn_zoom",
             MoveAction::WpnNext => "wpn_next",
         }
     }
@@ -540,11 +547,21 @@ pub struct Controls {
     pub keys_only: Option<Vec<Control>>,
     /// The gamepad's right trigger held past [`TRIGGER_PRESS`].
     pad_fire: bool,
+    /// The gamepad's left trigger held past [`TRIGGER_PRESS`].
+    pad_zoom: bool,
 }
 
-/// The gamepad's right trigger counts as pressed from this travel (our
-/// value: half way).
+/// The gamepad's triggers count as pressed from this travel (our value:
+/// half way).
 pub const TRIGGER_PRESS: f32 = 0.5;
+
+/// The release of a trigger's press action.
+fn release_of(press: WeaponAction) -> WeaponAction {
+    match press {
+        WeaponAction::ZoomPress => WeaponAction::ZoomRelease,
+        _ => WeaponAction::FireRelease,
+    }
+}
 
 impl Controls {
     pub fn new(bindings: Bindings, settings: Settings) -> Self {
@@ -559,20 +576,23 @@ impl Controls {
             wheel_choice: None,
             keys_only: None,
             pad_fire: false,
+            pad_zoom: false,
         }
     }
 
     /// The weapon actions this frame (docs/behavior/weapon-firing.md 2.2,
-    /// 5.2; weapon-reloading.md 3.1, 5), in order: the keys and mouse
-    /// buttons bound to `wpn_fire`, `wpn_firemode_prev`,
-    /// `wpn_firemode_next`, `wpn_reload` and `wpn_next`, the gamepad's
-    /// right trigger (`wpn_fire`) and right shoulder (`wpn_reload`,
-    /// gamepad-layout.md 2) and the touch Fire, Fire mode (`wpn_firemode_next`),
-    /// Reload and Ammo type (`wpn_next`) buttons. While a screen takes the
-    /// mouse, only presses of keys it does not use; releases of `wpn_fire`
-    /// always (TODO(#1831): whether a release reaches the player with a
-    /// window open).
-    // TODO(#1829): the gamepad's fire-mode and ammunition-type bindings
+    /// 5.2; weapon-reloading.md 3.1, 5; throwing-hands.md 5.1;
+    /// active-slot.md 7), in order: the keys and mouse buttons bound to
+    /// `wpn_fire`, `wpn_firemode_prev`, `wpn_firemode_next`, `wpn_reload`,
+    /// `wpn_zoom` and `wpn_next`, the gamepad's right trigger (`wpn_fire`),
+    /// left trigger (`wpn_zoom`, the layout's Aim) and right shoulder
+    /// (`wpn_reload`, gamepad-layout.md 2), and the touch Fire, Fire mode
+    /// (`wpn_firemode_next`), Reload, Ammo type (`wpn_next`), Throw
+    /// (`wpn_zoom`) and Grenade type (`wpn_next`) buttons. While a screen
+    /// takes the mouse, only presses of keys it does not use; releases of
+    /// `wpn_fire` and `wpn_zoom` always (TODO(#1831): whether a release
+    /// reaches the player with a window open).
+    // TODO(#1829): the gamepad's fire-mode and `wpn_next` bindings
     // (unestablished contexts).
     pub fn fire_actions(&mut self, input: &Input) -> Vec<WeaponAction> {
         let only = self.keys_only.as_ref();
@@ -591,19 +611,35 @@ impl Controls {
                     (MoveAction::WpnFiremodePrev, true) if reaches => WeaponAction::FiremodePrev,
                     (MoveAction::WpnFiremodeNext, true) if reaches => WeaponAction::FiremodeNext,
                     (MoveAction::WpnReload, true) if reaches => WeaponAction::Reload,
+                    (MoveAction::WpnZoom, true) if reaches => WeaponAction::ZoomPress,
+                    (MoveAction::WpnZoom, false) => WeaponAction::ZoomRelease,
                     (MoveAction::WpnNext, true) if reaches => WeaponAction::NextPress,
                     _ => continue,
                 };
                 actions.push(action);
             }
         }
-        let held = input.axis(GamepadAxis::RightTrigger) >= TRIGGER_PRESS;
-        if held != self.pad_fire {
-            self.pad_fire = held;
-            if !held {
-                actions.push(WeaponAction::FireRelease);
-            } else if !keys_only {
-                actions.push(WeaponAction::FirePress);
+        let triggers = [
+            (
+                GamepadAxis::RightTrigger,
+                &mut self.pad_fire,
+                WeaponAction::FirePress,
+            ),
+            (
+                GamepadAxis::LeftTrigger,
+                &mut self.pad_zoom,
+                WeaponAction::ZoomPress,
+            ),
+        ];
+        for (axis, was, press) in triggers {
+            let held = input.axis(axis) >= TRIGGER_PRESS;
+            if held != *was {
+                *was = held;
+                if !held {
+                    actions.push(release_of(press));
+                } else if !keys_only {
+                    actions.push(press);
+                }
             }
         }
         if !keys_only
@@ -632,6 +668,17 @@ impl Controls {
                 } if !keys_only => WeaponAction::Reload,
                 Action::Press {
                     control: Control::Touch(TouchButton::AmmoType),
+                    ..
+                } if !keys_only => WeaponAction::NextPress,
+                Action::Press {
+                    control: Control::Touch(TouchButton::Throw),
+                    ..
+                } if !keys_only => WeaponAction::ZoomPress,
+                Action::Release {
+                    control: Control::Touch(TouchButton::Throw),
+                } => WeaponAction::ZoomRelease,
+                Action::Press {
+                    control: Control::Touch(TouchButton::GrenadeType),
                     ..
                 } if !keys_only => WeaponAction::NextPress,
                 _ => continue,
@@ -2388,5 +2435,50 @@ bind sprint_toggle kX\nbind wpn_fire mouse1\nbind quit kESCAPE\n";
         pad(&mut i, GamepadButton::LeftShoulder, true);
         pad(&mut i, GamepadButton::RightShoulder, true);
         assert_eq!(c.fire_actions(&i), [Reload], "with the wheel open");
+    }
+
+    /// docs/behavior/throwing-hands.md 5.1, active-slot.md 7: `wpn_zoom`'s
+    /// presses and releases and `wpn_next`'s presses by the bindings, the
+    /// gamepad's left trigger (Aim) and the touch Throw and Grenade type
+    /// buttons.
+    #[test]
+    fn throw_actions_follow_the_bindings_the_gamepad_and_touch() {
+        use WeaponAction::*;
+        let mut c = controls();
+        c.bindings = Bindings::read(&[DEFAULTS, b"bind wpn_zoom kZ\nbind wpn_next kX\n"]);
+        let mut i = Input::new();
+        let trigger = |i: &mut Input, value| {
+            i.handle(Event::GamepadAxis {
+                axis: GamepadAxis::LeftTrigger,
+                value,
+            })
+        };
+        let touch =
+            |i: &mut Input, button, pressed| i.handle(Event::TouchButton { button, pressed });
+        key(&mut i, Key::Z, true);
+        key(&mut i, Key::X, true);
+        trigger(&mut i, 0.6);
+        touch(&mut i, TouchButton::Throw, true);
+        touch(&mut i, TouchButton::GrenadeType, true);
+        assert_eq!(
+            c.fire_actions(&i),
+            [ZoomPress, NextPress, ZoomPress, ZoomPress, NextPress]
+        );
+        i.end_frame();
+        assert!(c.fire_actions(&i).is_empty(), "held, not pressed");
+        key(&mut i, Key::Z, false);
+        key(&mut i, Key::X, false);
+        trigger(&mut i, 0.0);
+        touch(&mut i, TouchButton::Throw, false);
+        assert_eq!(c.fire_actions(&i), [ZoomRelease, ZoomRelease, ZoomRelease]);
+        i.end_frame();
+        // Under a screen: releases only.
+        c.keys_only = Some(vec![]);
+        trigger(&mut i, 0.6);
+        touch(&mut i, TouchButton::Throw, true);
+        assert!(c.fire_actions(&i).is_empty());
+        i.end_frame();
+        trigger(&mut i, 0.0);
+        assert_eq!(c.fire_actions(&i), [ZoomRelease]);
     }
 }

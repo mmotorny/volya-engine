@@ -34,6 +34,7 @@ use crate::motion_playback::{KEY_TIME, STOP_AT_END, speed_value};
 pub mod dispersion;
 pub mod firing;
 pub mod reloading;
+pub mod throwing;
 
 pub use dispersion::{DispersionConfig, PdmFactors, PlayerAim, PlayerDispersion};
 pub use firing::{Bullet, FireConfig, FireEffect, FireFrame, FiringKind, Round, Trigger};

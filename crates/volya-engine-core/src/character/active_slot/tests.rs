@@ -6,6 +6,8 @@
 use super::*;
 use crate::character::inventory::InventoryConfig;
 use crate::config::Config;
+use crate::weapons::Cycle;
+use crate::weapons::throwing::{ThrowConfig, state as throw_state};
 use volya_engine_formats::ltx;
 
 const EAT: &str = "eat_health = 0.1\neat_power = 0\neat_satiety = 0\neat_radiation = 0\n\
@@ -32,8 +34,46 @@ fn system() -> Config {
     ltx::parse(text.as_bytes()).unwrap()
 }
 
+/// A throwable's motions: every one but the idle and throw idle stops at
+/// its end after 1 key (33 ms).
+fn throw_config() -> std::sync::Arc<ThrowConfig> {
+    use throw_state::*;
+    let cycle = |name: &str, stop_at_end| {
+        Some(Cycle {
+            name: name.to_owned(),
+            stop_at_end,
+            speed: 655,
+            keys: 1,
+        })
+    };
+    let motions = [SHOWING, HIDING, PLAYING, THROW_BEGIN, THROW_ACT, THROW_END];
+    let mut motions: Vec<_> = (motions.iter()).map(|&s| (s, cycle("m", true))).collect();
+    motions.push((IDLE, cycle("idle", false)));
+    motions.push((THROW_IDLE, cycle("throw_idle", false)));
+    std::sync::Arc::new(ThrowConfig::new([10.0, 25.0, 30.0, 15.0], 2500, motions))
+}
+
 fn item(system: &Config, section: &str, id: u16) -> InventoryItem {
-    InventoryItem::create(ItemConfig::read(system, section).unwrap(), id, None, 0, "")
+    let mut i = InventoryItem::create(ItemConfig::read(system, section).unwrap(), id, None, 0, "");
+    if let Some(t) = &mut i.throwable {
+        t.config = Some(throw_config());
+    }
+    i
+}
+
+/// `n` frames of 100 ms after the inventory's last: its update, then its
+/// throwables' client updates.
+fn frames(inv: &mut Inventory, n: u32) {
+    for _ in 0..n {
+        let now = inv.slot_state.throw_holder.now + 100;
+        inv.set_throw_holder(ThrowHolder {
+            now,
+            time_delta: 100,
+            ..ThrowHolder::default()
+        });
+        inv.update();
+        inv.update_throwables();
+    }
 }
 
 /// An inventory that took `sections`, ids from 1, and was updated.
@@ -73,14 +113,22 @@ fn item_kinds_answer_as_their_class() {
     assert_eq!(w.state, hand::IDLE);
     assert_eq!(w.requested().collect::<Vec<_>>(), [hand::SHOWING]);
     assert!(!pm.hand_free());
-    pm.put_away();
+    let holder = ThrowHolder::default();
+    pm.put_away(&holder);
     assert!(pm.hand_free() && !pm.putting_away());
     let mut bolt = item(&system, "bolt", 2);
     bolt.take_out();
-    bolt.hand_request_back();
-    assert_eq!(bolt.hand.state, HandState::Idle);
-    bolt.put_away();
-    assert!(!bolt.hand_free(), "still idle until the request comes back");
+    bolt.throwable.as_mut().unwrap().update(&holder);
+    let state = |b: &InventoryItem| b.throwable.as_ref().unwrap().state;
+    // Without motions its showing never ends (throwing-hands.md 4).
+    assert_eq!(state(&bolt), throw_state::SHOWING);
+    bolt.put_away(&holder);
+    assert!(
+        !bolt.hand_free(),
+        "still showing until the request comes back"
+    );
+    bolt.throwable.as_mut().unwrap().update(&holder);
+    assert!(bolt.putting_away());
     let pda = item(&system, "device_pda", 3);
     assert!(pda.hand_free() && !pda.putting_away());
 }
@@ -103,16 +151,21 @@ fn slot_keys_switch_the_item_in_the_hands() {
     inv.update();
     assert_eq!(state(&inv), (Some(4), Some(4)));
     assert_eq!(weapon_state(&inv, 1), hand::IDLE);
-    // wpn_6: the bolt.
+    // wpn_6: the bolt, shown in two frames.
     inv.slot_key(6);
-    inv.update();
+    frames(&mut inv, 2);
     assert_eq!((inv.active_slot, inv.in_hands()), (Some(5), Some(2)));
+    let bolt = |inv: &Inventory| inv.item(2).unwrap().throwable.as_ref().unwrap().state;
+    assert_eq!(bolt(&inv), throw_state::IDLE);
     // wpn_6 again: the bolt stays in the hands until its hiding ends.
     inv.slot_key(6);
     assert_eq!(state(&inv), (Some(5), None));
-    inv.update();
-    assert_eq!(inv.in_hands(), Some(2), "busy: its hiding has not ended");
-    inv.update();
+    frames(&mut inv, 1);
+    assert_eq!(bolt(&inv), throw_state::HIDING);
+    frames(&mut inv, 1);
+    assert_eq!(inv.in_hands(), Some(2), "busy until its hiding has ended");
+    assert_eq!(bolt(&inv), throw_state::HIDDEN);
+    frames(&mut inv, 1);
     assert_eq!(state(&inv), (None, None));
     // wpn_1 with no knife: nothing; with an active slot, an empty slot's
     // key does nothing.
@@ -203,8 +256,7 @@ fn cycling_skips_empty_slots_and_the_bolt_without_wrapping() {
     assert_eq!((inv.cycle_slot(true), inv.cycle_slot(false)), (None, None));
     // Nothing in the hands and no restore slot: from the knife's slot.
     inv.slot_key(6);
-    inv.update();
-    inv.update();
+    frames(&mut inv, 3);
     assert_eq!(inv.active_slot, None);
     assert_eq!(
         (inv.cycle_slot(true), inv.cycle_slot(false)),
@@ -300,7 +352,8 @@ fn the_grenade_type_switch() {
     assert_eq!(inv.pending_slot(), Some(3));
     inv.update();
     assert_eq!(inv.in_hands(), Some(3));
-    assert_eq!(inv.item(3).unwrap().hand.state, HandState::Idle);
+    let grenade = inv.item(3).unwrap().throwable.as_ref().unwrap();
+    assert_eq!(grenade.state, throw_state::IDLE);
     // Back to the first F1 of the backpack.
     assert!(inv.switch_grenade_type());
     inv.update();

@@ -662,10 +662,14 @@ pub enum TouchButton {
     Reload,
     /// `wpn_next`, the next ammunition type (weapon-reloading.md 5).
     AmmoType,
+    /// `wpn_zoom`, held while touched (throwing-hands.md 5.1).
+    Throw,
+    /// `wpn_next` (active-slot.md 7).
+    GrenadeType,
 }
 
 impl TouchButton {
-    pub const ALL: [TouchButton; 22] = [
+    pub const ALL: [TouchButton; 24] = [
         TouchButton::Jump,
         TouchButton::Crouch,
         TouchButton::CrouchLow,
@@ -688,6 +692,8 @@ impl TouchButton {
         TouchButton::FireMode,
         TouchButton::Reload,
         TouchButton::AmmoType,
+        TouchButton::Throw,
+        TouchButton::GrenadeType,
     ];
 
     pub fn name(self) -> &'static str {
@@ -715,6 +721,8 @@ impl TouchButton {
             TouchButton::FireMode => "fire_mode",
             TouchButton::Reload => "reload",
             TouchButton::AmmoType => "ammo_type",
+            TouchButton::Throw => "throw",
+            TouchButton::GrenadeType => "grenade_type",
         }
     }
 
@@ -943,6 +951,8 @@ impl Control {
             Control::Touch(TouchButton::FireMode) => "touch_fire_mode",
             Control::Touch(TouchButton::Reload) => "touch_reload",
             Control::Touch(TouchButton::AmmoType) => "touch_ammo_type",
+            Control::Touch(TouchButton::Throw) => "touch_throw",
+            Control::Touch(TouchButton::GrenadeType) => "touch_grenade_type",
         }
     }
 }

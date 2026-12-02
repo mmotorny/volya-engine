@@ -80,6 +80,7 @@ use crate::core::talk::TalkSides;
 use crate::core::vfs::{self, Vfs};
 use crate::core::visibility::{Frustum, Sectors};
 use crate::core::weapons::dispersion::{self, CameraSpeed};
+use crate::core::weapons::throwing::{ThrowConfig, ThrowEvent, ThrowHolder};
 use crate::core::weapons::{
     self, DispersionConfig, FireConfig, FireEffect, FireFrame, PlayerAim, PlayerDispersion,
     WeaponAction, WeaponMotions,
@@ -465,6 +466,14 @@ pub struct LevelScreen {
     /// `f_time_delta` (script API B 3.3), seconds: the weapons' frame time
     /// (weapon-firing.md, conventions).
     frame_time: f32,
+    /// The throwables' keys and motions by section, as loaded
+    /// (throwing-hands.md 1).
+    throw_configs: HashMap<String, Arc<ThrowConfig>>,
+    /// `time_delta` (script API B 3.3), milliseconds: the throwables'
+    /// (throwing-hands.md 4).
+    time_delta: u32,
+    /// Log lines the level wrote since the last call, for the console.
+    log: Vec<String>,
     /// The crosshair record from this frame's pick (use-action.md 2.1,
     /// 2.2).
     crosshair: CrosshairRecord,
@@ -947,6 +956,19 @@ pub struct CharacterReport {
     pub items: Vec<ItemReport>,
 }
 
+/// Without a simulation (unit tests), an id above every one inventory
+/// `inv` holds, its throwables' held objects too.
+fn free_id(inv: &character::inventory::Inventory) -> io::Result<u16> {
+    let held = (inv.items.iter())
+        .flat_map(|i| [Some(i.id), i.throwable.as_ref().and_then(|t| t.held)])
+        .flatten()
+        .max()
+        .unwrap_or(0);
+    held.checked_add(1)
+        .filter(|&id| id != character::inventory::NO_ID)
+        .ok_or_else(|| invalid("no id left"))
+}
+
 /// What the touch slot, quick-use and weapon buttons show
 /// ([`LevelScreen::slot_buttons`]).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -963,6 +985,11 @@ pub struct SlotButtons {
     pub reload: bool,
     /// That weapon lists more than one ammunition type (`wpn_next`).
     pub ammo_type: bool,
+    /// A grenade or the bolt is in the hands (`wpn_zoom`).
+    pub throw: bool,
+    /// A grenade is in the hands and the backpack holds one of another
+    /// section (`wpn_next`).
+    pub grenade_type: bool,
 }
 
 /// The player's money and identity as the engine interface reports them.
@@ -3397,6 +3424,9 @@ impl NewGameLoad {
             weapon_fire: HashMap::new(),
             dispersion: LevelDispersion::default(),
             frame_time: 0.0,
+            throw_configs: HashMap::new(),
+            time_delta: 0,
+            log: Vec::new(),
             crosshair: CrosshairRecord::default(),
             take_dist,
             tip_texts: BTreeMap::new(),
@@ -4020,6 +4050,37 @@ impl LevelScreen {
             );
             // weapon-reloading.md 4.3: the boxes returned rounds make.
             self.boxes_made.extend(c.inventory.take_boxes_made());
+            // throwing-hands.md 4: the throwables' client updates, after
+            // the weapons'.
+            let throws = c.inventory.update_throwables();
+            for event in throws {
+                match event {
+                    // 5.1: the held object made and come to its throwable
+                    // (event 1) at once (our choice).
+                    ThrowEvent::SpawnHeld { throwable, .. } => {
+                        let id = match self.simulation.borrow_mut().simulation.as_mut() {
+                            Some(s) => s.take_id(),
+                            None => free_id(&c.inventory),
+                        };
+                        match id {
+                            Ok(id) => c.inventory.held_arrived(throwable, id),
+                            Err(e) => {
+                                self.fatal.get_or_insert(e.to_string());
+                            }
+                        }
+                    }
+                    // TODO(#1841): the held object leaves its throwable and
+                    // flies (PH-17).
+                    ThrowEvent::Launched(_) => {}
+                    // TODO(#141): `snd_checkout` (S18).
+                    ThrowEvent::Checkout { .. } => {}
+                    ThrowEvent::Destroyed { id } => {
+                        let frame = self.frame;
+                        self.log
+                            .push(format!("Destroying local grenade[{id}][{frame}]"));
+                    }
+                }
+            }
             // What the shots handed on.
             for effect in c.inventory.take_fire_effects() {
                 match effect {
@@ -6668,6 +6729,13 @@ impl LevelScreen {
             return;
         };
         c.inventory.set_frame(frame);
+        // throwing-hands.md: what the throwables read of the player.
+        c.inventory.set_throw_holder(ThrowHolder {
+            now: self.global_ms as u32,
+            time_delta: self.time_delta,
+            dead: !c.conditions.alive(),
+            id: c.owner.id,
+        });
         // TODO(#1533): nor while the player-input switch is on.
         if self.controls.keys_only.is_some() || !c.conditions.alive() {
             return;
@@ -6791,6 +6859,8 @@ impl LevelScreen {
         for &action in actions {
             let draw = &mut || random.next_k();
             (c.inventory).weapon_action(action, now, sprint, fire, draw, &mut || crt.next_k());
+            // throwing-hands.md 5.1, active-slot.md 7.
+            c.inventory.throwable_action(action);
         }
     }
 
@@ -6823,12 +6893,33 @@ impl LevelScreen {
         self.frame_time = seconds;
     }
 
+    /// `time_delta` (script API B 3.3), milliseconds, before a frame: the
+    /// throwables' (throwing-hands.md 4).
+    pub fn set_time_delta(&mut self, ms: u32) {
+        self.time_delta = ms;
+    }
+
+    /// The log lines the level wrote since the last call, oldest first.
+    pub fn take_log(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.log)
+    }
+
+    /// The force indicator's progress while the player holds a throw
+    /// (throwing-hands.md 9), `None` while it is not drawn.
+    // TODO(#193): drawn by the HUD (HUD 23), shown only while the view is
+    // the player's first-person camera.
+    pub fn throw_indicator(&self) -> Option<f32> {
+        let c = self.character.as_ref()?;
+        c.inventory.throwable_in_hands()?.indicator()
+    }
+
     /// Loads the motion lists of the player's weapons that have none yet
     /// (weapon-states.md 3.1: built when the weapon is loaded), each weapon
     /// section's once: its hud section's first-person model's cycles read
     /// from `tree`; and their firing keys (weapon-firing.md 2.1, 5.1, 6.3,
-    /// read when the weapon is loaded). A missing key or model, or an empty
-    /// list, is an error, fatal as in the original.
+    /// read when the weapon is loaded); and the grenades' and the bolt's
+    /// keys and motions (throwing-hands.md 1). A missing key or model, or
+    /// an empty list, is an error, fatal as in the original.
     pub fn load_weapon_motions(&mut self, tree: &dyn Vfs, data: &GameData) -> io::Result<()> {
         let Some(c) = &mut self.character else {
             return Ok(());
@@ -6874,6 +6965,23 @@ impl LevelScreen {
             }
             weapons::came_online(item);
         }
+        // throwing-hands.md 1: the throwables' keys and motions, each
+        // section's once.
+        for item in &mut c.inventory.items {
+            let Some(t) = item.throwable.as_mut().filter(|t| t.config.is_none()) else {
+                continue;
+            };
+            let section = &item.config.section;
+            if !self.throw_configs.contains_key(section) {
+                let visual = weapons::hud_visual(&data.system, section)?;
+                let path = crate::objects::locate_model(tree, data, &self.world.dir, &visual)?;
+                let cycles =
+                    crate::level_motions::model_cycles(tree, data, &self.world.dir, &path)?;
+                let config = ThrowConfig::read(&data.system, section, &cycles)?;
+                self.throw_configs.insert(section.clone(), Arc::new(config));
+            }
+            t.config = self.throw_configs.get(section).cloned();
+        }
         Ok(())
     }
 
@@ -6914,8 +7022,11 @@ impl LevelScreen {
     /// whether it is the active slot; whether a medkit and a bandage can be
     /// used (active-slot.md 9); whether the weapon in the hands fires and
     /// has fire modes (weapon-firing.md 1, 5.1), has a magazine to reload
-    /// and more than one ammunition type (weapon-reloading.md 3.1, 5). All
-    /// hidden while the player is dead.
+    /// and more than one ammunition type (weapon-reloading.md 3.1, 5); a
+    /// grenade or the bolt in the hands throws by `wpn_fire` and `wpn_zoom`
+    /// (throwing-hands.md 5.1), a grenade switches its type by `wpn_next`
+    /// when another is in the backpack (active-slot.md 7). All hidden while
+    /// the player is dead.
     pub fn slot_buttons(&self) -> SlotButtons {
         let Some(c) = self.character.as_ref().filter(|c| c.conditions.alive()) else {
             return SlotButtons::default();
@@ -6925,12 +7036,15 @@ impl LevelScreen {
             slots: std::array::from_fn(|s| inv.slots[s].map(|_| inv.active_slot == Some(s as u8))),
             medkit: inv.quick_use_item(MEDKIT_CLASS).is_some(),
             bandage: inv.quick_use_item(BANDAGE_CLASS).is_some(),
-            fire: inv.weapon_in_hands().is_some_and(|w| w.fire.is_some()),
+            fire: inv.weapon_in_hands().is_some_and(|w| w.fire.is_some())
+                || inv.throwable_in_hands().is_some(),
             fire_mode: inv.weapon_in_hands().is_some_and(|w| w.has_fire_modes()),
             reload: (inv.weapon_in_hands().and_then(|w| w.fire.as_ref()))
                 .is_some_and(|f| f.magazine_size > 0),
             ammo_type: (inv.weapon_in_hands().and_then(|w| w.fire.as_ref()))
                 .is_some_and(|f| f.rounds.len() > 1),
+            throw: inv.throwable_in_hands().is_some(),
+            grenade_type: inv.grenade_type_switches(),
         }
     }
 
@@ -7079,15 +7193,10 @@ impl LevelScreen {
         if let Some(s) = self.simulation.borrow_mut().simulation.as_mut() {
             return s.take_id();
         }
-        let held = self
-            .character
-            .iter()
-            .flat_map(|c| c.inventory.items.iter().map(|i| i.id))
-            .max()
-            .unwrap_or(0);
-        held.checked_add(1)
-            .filter(|&id| id != character::inventory::NO_ID)
-            .ok_or_else(|| invalid("no id left"))
+        match &self.character {
+            Some(c) => free_id(&c.inventory),
+            None => Ok(1),
+        }
     }
 
     /// The game clock.
@@ -7544,6 +7653,9 @@ impl LevelScreen {
             weapon_fire: HashMap::new(),
             dispersion: LevelDispersion::default(),
             frame_time: 0.0,
+            throw_configs: HashMap::new(),
+            time_delta: 0,
+            log: Vec::new(),
             crosshair: CrosshairRecord::default(),
             take_dist: 2.0,
             tip_texts: BTreeMap::new(),
@@ -7939,6 +8051,73 @@ mod tests {
         assert_eq!(boxes, [made(3, 30), made(4, 12)]);
         level.boxes_made = vec![("nothing".into(), 1)];
         assert!(level.make_returned_boxes(&system).is_err());
+    }
+
+    /// throwing-hands.md: a grenade in the hands thrown with the touch Fire
+    /// button runs its throw, leaves the inventory and writes its log line
+    /// (6.2); the touch buttons show for it.
+    #[test]
+    fn the_player_throws_the_grenade_in_its_hands() {
+        use crate::controls::Bindings;
+        use crate::core::input::{Event, TouchButton};
+        use crate::core::movement::Settings;
+        use crate::core::weapons::Cycle;
+        use crate::core::weapons::throwing::state;
+        let level = LevelScreen::empty(Controls::new(Bindings::default(), Settings::default()), 0);
+        let mut character = crate::inventory_screen::tests::character(&[("grenade_f1", 7, 1)]);
+        let cycle = |name: &str, stop_at_end| Cycle {
+            name: name.to_owned(),
+            stop_at_end,
+            speed: 655,
+            keys: 3,
+        };
+        let motions = [
+            state::SHOWING,
+            state::HIDING,
+            state::THROW_BEGIN,
+            state::THROW_ACT,
+            state::THROW_END,
+        ];
+        let mut motions: Vec<_> = (motions.iter())
+            .map(|&s| (s, Some(cycle("m", true))))
+            .collect();
+        motions.push((state::IDLE, Some(cycle("idle", false))));
+        let config = ThrowConfig::new([10.0, 25.0, 30.0, 15.0], 2500, motions);
+        let item = &mut character.inventory.items[0];
+        item.throwable.as_mut().unwrap().config = Some(Arc::new(config));
+        let mut level = level.with_character(character);
+        let mut input = Input::new();
+        let mut t = 0;
+        let mut frames = |level: &mut LevelScreen, input: &mut Input, n: usize| {
+            for _ in 0..n {
+                t += 16;
+                level.set_global_clock(t);
+                level.update(t, input);
+                input.end_frame();
+            }
+        };
+        frames(&mut level, &mut input, 10);
+        let buttons = level.slot_buttons();
+        assert!(buttons.fire && buttons.throw && !buttons.grenade_type);
+        let in_hands = |level: &LevelScreen| {
+            let inv = &level.character().unwrap().inventory;
+            inv.throwable_in_hands().map(|t| t.state)
+        };
+        assert_eq!(in_hands(&level), Some(state::IDLE));
+        for pressed in [true, false] {
+            let button = TouchButton::Fire;
+            input.handle(Event::TouchButton { button, pressed });
+        }
+        frames(&mut level, &mut input, 2);
+        assert_eq!(in_hands(&level), Some(state::THROW_BEGIN));
+        frames(&mut level, &mut input, 40);
+        let inv = &level.character().unwrap().inventory;
+        assert!(inv.item(7).is_none(), "thrown and destroyed");
+        assert_eq!(inv.in_hands(), None);
+        let log = level.take_log();
+        assert_eq!(log.len(), 1);
+        assert!(log[0].starts_with("Destroying local grenade[7]["));
+        assert!(!level.slot_buttons().throw);
     }
 
     /// weapon-states.md 3.1: a player's weapon's lists are read from its

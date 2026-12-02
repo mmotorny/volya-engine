@@ -1666,6 +1666,10 @@ impl App {
             for line in level.take_portion_log() {
                 self.services.console_mut().log_mut().message(&line);
             }
+            // The level's own lines (throwing-hands.md 6.2).
+            for line in level.take_log() {
+                self.services.console_mut().log_mut().message(&line);
+            }
         }
         // The scripts' objects and story follow the level's frame (script
         // APIs M, P); a script error ends the game.
@@ -2164,6 +2168,8 @@ impl App {
             level.set_global_clock(self.global_clock.now());
             // weapon-firing.md: the weapons' frame time, `f_time_delta`.
             level.set_frame_time(self.services.borrow().device.f_time_delta());
+            // throwing-hands.md 4: the throwables' `time_delta`.
+            level.set_time_delta(self.services.borrow().device.time_delta());
             // weapon-states.md 3.1: the motion lists of the player's
             // weapons taken since the last frame; an error is fatal.
             if let Err(e) = level.load_weapon_motions(tree, &self.data) {

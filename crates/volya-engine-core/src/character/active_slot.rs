@@ -14,6 +14,7 @@ use super::inventory::{
     GRENADE_SLOT, INACTIVE_SLOTS, Inventory, InventoryItem, ItemConfig, Place, SLOT_COUNT,
 };
 use crate::weapons::hand;
+use crate::weapons::throwing::{self, ThrowHolder};
 
 /// The cycle of `next_slot` and `prev_slot` (5.1): the knife, pistol,
 /// rifle, grenade, binocular and artefact slots.
@@ -52,25 +53,9 @@ pub struct SlotState {
     pub recorded: Option<(u8, u64)>,
     /// The current frame, for the marked frame ([`Inventory::set_frame`]).
     pub frame: u64,
-}
-
-/// The hand states the grenades and the bolt answer with here (3.1; the
-/// names are believed); a weapon's are its own ([`crate::weapons::hand`]).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum HandState {
-    #[default]
-    Hidden,
-    Showing,
-    Idle,
-    Hiding,
-}
-
-/// An item's hand state and the hand-state request in flight (3.1: event
-/// 19, sent and coming back).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct Hand {
-    pub state: HandState,
-    pub requested: Option<HandState>,
+    /// The player as its throwables read it this frame
+    /// ([`Inventory::set_throw_holder`]).
+    pub throw_holder: ThrowHolder,
 }
 
 /// How an item kind answers take out, put away, free and putting away
@@ -99,43 +84,26 @@ impl ItemConfig {
 }
 
 impl InventoryItem {
-    fn hand_request(&mut self, state: HandState) {
-        self.hand.requested = Some(state);
-    }
-
     /// Told to take itself out (3.1): a weapon or a grenade requests
-    /// *showing* and is *idle* at once, the bolt requests *showing* only.
+    /// *showing* and is *idle* at once, the bolt requests *showing* only
+    /// (weapon-states.md 2, throwing-hands.md 2).
     pub fn take_out(&mut self) {
         if let Some(w) = &mut self.weapon {
             w.take_out();
-            return;
-        }
-        match self.config.hand_kind() {
-            HandKind::Weapon | HandKind::Grenade => {
-                self.hand_request(HandState::Showing);
-                self.hand.state = HandState::Idle;
-            }
-            HandKind::Bolt => self.hand_request(HandState::Showing),
-            HandKind::Other => {}
+        } else if let Some(t) = &mut self.throwable {
+            t.take_out();
         }
     }
 
-    /// Told to put itself away (3.1): a weapon or a grenade requests
-    /// *hiding* and is *hidden* at once, the bolt requests *hiding* only.
-    /// TODO(#1757): a grenade put away in the middle of a throw first runs
-    /// further throw handling (3.1, unestablished here).
-    pub fn put_away(&mut self) {
+    /// Told to put itself away (3.1) by the player `holder`: a weapon or a
+    /// grenade requests *hiding* and is *hidden* at once (a grenade in the
+    /// middle of a throw thrown first, throwing-hands.md 7), the bolt
+    /// requests *hiding* only.
+    pub fn put_away(&mut self, holder: &ThrowHolder) {
         if let Some(w) = &mut self.weapon {
             w.put_away();
-            return;
-        }
-        match self.config.hand_kind() {
-            HandKind::Weapon | HandKind::Grenade => {
-                self.hand_request(HandState::Hiding);
-                self.hand.state = HandState::Hidden;
-            }
-            HandKind::Bolt => self.hand_request(HandState::Hiding),
-            HandKind::Other => {}
+        } else if let Some(t) = &mut self.throwable {
+            t.put_away(holder);
         }
     }
 
@@ -144,7 +112,9 @@ impl InventoryItem {
         if let Some(w) = &self.weapon {
             return w.state == hand::HIDDEN;
         }
-        self.config.hand_kind() == HandKind::Other || self.hand.state == HandState::Hidden
+        self.throwable
+            .as_ref()
+            .is_none_or(throwing::Throwable::free)
     }
 
     /// Putting away (3.1): *hiding*; any other kind never.
@@ -152,24 +122,7 @@ impl InventoryItem {
         if let Some(w) = &self.weapon {
             return w.state == hand::HIDING;
         }
-        self.config.hand_kind() != HandKind::Other && self.hand.state == HandState::Hiding
-    }
-
-    /// A grenade's or the bolt's hand-state request comes back (3.1: the
-    /// state changes then) and the motion of the state it enters ends at
-    /// once (a weapon's come back in its client update,
-    /// [`crate::weapons::Weapon::update`]).
-    /// TODO(#1757): the grenades' and bolt's hand states with their
-    /// motions, whose lengths time *showing* and *hiding*; until then a
-    /// request that comes back ends in *idle* (showing) or *hidden*
-    /// (hiding) at the next update, so the bolt is free one update after it
-    /// is told to put itself away.
-    fn hand_request_back(&mut self) {
-        match self.hand.requested.take() {
-            Some(HandState::Showing | HandState::Idle) => self.hand.state = HandState::Idle,
-            Some(HandState::Hiding | HandState::Hidden) => self.hand.state = HandState::Hidden,
-            None => {}
-        }
+        (self.throwable.as_ref()).is_some_and(throwing::Throwable::putting_away)
     }
 }
 
@@ -222,7 +175,7 @@ impl Inventory {
 
     /// Puts backpack item `id` into slot `slot` (out of the backpack),
     /// which requests the slot by 7.
-    fn place_in_slot(&mut self, id: u16, slot: u8) {
+    pub(crate) fn place_in_slot(&mut self, id: u16, slot: u8) {
         self.slots[usize::from(slot)] = Some(id);
         if let Some(i) = self.item_mut(id) {
             i.place = Place::Slot(slot);
@@ -286,8 +239,9 @@ impl Inventory {
             // Step 7.
             (Some(_), Some(slot)) if !self.holds(slot) => return false,
             (Some(_), _) => {
+                let holder = self.slot_state.throw_holder;
                 if let Some(i) = self.in_hands_mut() {
-                    i.put_away();
+                    i.put_away(&holder);
                 }
             }
         }
@@ -304,10 +258,8 @@ impl Inventory {
     /// in the backpack (an emptied ammunition box, weapon-reloading.md 2)
     /// is dropped by its holder: it leaves the inventory (what becomes of
     /// it is unestablished; TODO(#111): it lies where the player's dropped
-    /// items do). Then the grenades' and the bolt's hand-state requests
-    /// come back ([`InventoryItem::hand_request_back`]'s stand-in; the
-    /// weapons' come back in their client updates,
-    /// [`Inventory::update_weapons`]).
+    /// items do). Hand-state requests come back in the items' client updates
+    /// ([`Inventory::update_weapons`], [`Inventory::update_throwables`]).
     pub fn update(&mut self) {
         let busy = (self.in_hands())
             .and_then(|id| self.item(id))
@@ -327,9 +279,6 @@ impl Inventory {
             .collect();
         for id in marked {
             self.remove(id);
-        }
-        for i in &mut self.items {
-            i.hand_request_back();
         }
     }
 
@@ -425,26 +374,11 @@ impl Inventory {
     /// the first backpack grenade of another section replaces the one in
     /// the hands, which goes to the backpack; the active and the pending
     /// slot become none at once, and the other grenade is put into slot 3,
-    /// which requests it. Whether one was found. TODO(#1757): `wpn_next`
-    /// reaches it after the grenade's own handling, and the after-throw
-    /// rule (7) runs on a thrown grenade's *hidden* state; both are the
-    /// grenades' in the hands.
+    /// which requests it. Whether one was found. `wpn_next` reaches it
+    /// when the grenade's own handling did not take it
+    /// ([`Inventory::throwable_action`]).
     pub fn switch_grenade_type(&mut self) -> bool {
-        let Some(held) = (self.in_hands()).and_then(|id| self.item(id)) else {
-            return false;
-        };
-        if held.config.hand_kind() != HandKind::Grenade {
-            return false;
-        }
-        let (held, section) = (held.id, held.config.section.clone());
-        let other = (self.items.iter())
-            .find(|i| {
-                i.place == Place::Backpack
-                    && i.config.hand_kind() == HandKind::Grenade
-                    && i.config.section != section
-            })
-            .map(|i| i.id);
-        let Some(other) = other else {
+        let Some((held, other)) = self.other_grenade_type() else {
             return false;
         };
         self.move_to_backpack(held);
@@ -452,6 +386,50 @@ impl Inventory {
         self.slot_state.pending = None;
         self.place_in_slot(other, GRENADE_SLOT);
         true
+    }
+
+    /// Whether the grenade type would switch ([`Self::switch_grenade_type`]):
+    /// a grenade is in the hands and the backpack holds one of another
+    /// section.
+    pub fn grenade_type_switches(&self) -> bool {
+        self.other_grenade_type().is_some()
+    }
+
+    /// The grenade in the hands and the first backpack grenade of another
+    /// section (7).
+    fn other_grenade_type(&self) -> Option<(u16, u16)> {
+        let held = (self.in_hands()).and_then(|id| self.item(id))?;
+        if held.config.hand_kind() != HandKind::Grenade {
+            return None;
+        }
+        let other = (self.items.iter()).find(|i| {
+            i.place == Place::Backpack
+                && i.config.hand_kind() == HandKind::Grenade
+                && i.config.section != held.config.section
+        })?;
+        Some((held.id, other.id))
+    }
+
+    /// **After a throw** (7; throwing-hands.md 6.2 steps 1, 2): thrown
+    /// grenade `id` reached *hidden*: it goes to the backpack (event 36,
+    /// which requests "no slot" while it is in the hands), and the next
+    /// grenade ([`throwing::next_grenade`]), if any, is put into slot 3,
+    /// which requests slot 3 while it is still the active slot (taking the
+    /// grenade out); then slot 3 is the active and the pending slot. The
+    /// server's event 34 comes back (at once here): the grenade put into
+    /// its slot again, taken out once more while slot 3 is active.
+    pub(crate) fn after_throw(&mut self, id: u16) {
+        let Some(section) = self.item(id).map(|i| i.config.section.clone()) else {
+            return;
+        };
+        self.move_to_backpack(id);
+        let Some(next) = throwing::next_grenade(&self.items, &section, id) else {
+            return;
+        };
+        self.place_in_slot(next, GRENADE_SLOT);
+        self.active_slot = Some(GRENADE_SLOT);
+        self.slot_state.pending = Some(GRENADE_SLOT);
+        self.put_into_slot(GRENADE_SLOT);
     }
 
     /// **The player going offline** (7): the active and the pending slot

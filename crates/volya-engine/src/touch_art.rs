@@ -114,6 +114,8 @@ pub(crate) struct AtlasRects {
     pub fire_mode: [f32; 4],
     pub reload: [f32; 4],
     pub ammo_type: [f32; 4],
+    pub throw: [f32; 4],
+    pub grenade_type: [f32; 4],
 }
 
 impl AtlasRects {
@@ -138,6 +140,8 @@ impl AtlasRects {
             ButtonGlyph::FireMode => self.fire_mode,
             ButtonGlyph::Reload => self.reload,
             ButtonGlyph::AmmoType => self.ammo_type,
+            ButtonGlyph::Throw => self.throw,
+            ButtonGlyph::GrenadeType => self.grenade_type,
         }
     }
 }
@@ -609,6 +613,8 @@ fn pack_atlas(
     let fire_mode = p.push(rasterize_vector_glyph(VectorGlyph::FireMode), true);
     let reload = p.push(rasterize_vector_glyph(VectorGlyph::Reload), true);
     let ammo_type = p.push(rasterize_vector_glyph(VectorGlyph::AmmoType), true);
+    let throw = p.push(rasterize_vector_glyph(VectorGlyph::Throw), true);
+    let grenade_type = p.push(rasterize_vector_glyph(VectorGlyph::GrenadeType), true);
 
     let atlas = p.finish();
     (
@@ -637,6 +643,8 @@ fn pack_atlas(
             fire_mode,
             reload,
             ammo_type,
+            throw,
+            grenade_type,
         },
     )
 }
@@ -738,6 +746,8 @@ enum VectorGlyph {
     FireMode,
     Reload,
     AmmoType,
+    Throw,
+    GrenadeType,
 }
 
 /// The slot buttons' labels: the numbers of the keys `wpn_1` … `wpn_6`.
@@ -848,6 +858,27 @@ fn rasterize_vector_glyph(glyph: VectorGlyph) -> Rgba {
                         ],
                     )
             }
+            // A throw: a ball with an arc rising behind it.
+            VectorGlyph::Throw => {
+                let ball = (p[0] - 16.5).hypot(p[1] - 8.5) <= 3.6;
+                let d = (p[0] - 16.0).hypot(p[1] - 22.0);
+                let arc = (d - 11.5).abs() <= 1.1 && p[0] < 13.0 && p[1] < 19.0;
+                ball || arc
+            }
+            // Two chevrons: the next type.
+            VectorGlyph::GrenadeType => [5.0, 12.0].iter().any(|&x| {
+                in_polygon(
+                    p,
+                    &[
+                        [x, 5.0],
+                        [x + 7.0, 12.0],
+                        [x, 19.0],
+                        [x + 2.5, 19.0],
+                        [x + 9.5, 12.0],
+                        [x + 2.5, 5.0],
+                    ],
+                )
+            }),
         };
         if hit { 1.0 } else { 0.0 }
     })

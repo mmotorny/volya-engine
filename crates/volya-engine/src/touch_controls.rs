@@ -316,6 +316,20 @@ impl ViewportLayout {
                 44.0,
                 44.0,
             ],
+            // Left of Fire, level with Use.
+            ButtonId::Throw => [
+                w - safe.right - EDGE - 184.0 - 64.0,
+                h - safe.bottom - EDGE - 100.0 - 64.0,
+                64.0,
+                64.0,
+            ],
+            // Where Ammo type is for a weapon (never shown together).
+            ButtonId::GrenadeType => [
+                w - safe.right - EDGE - 130.0 - 44.0,
+                h - safe.bottom - EDGE - 176.0 - 44.0,
+                44.0,
+                44.0,
+            ],
             // A second row under the top row, slot 6 under Inventory.
             ButtonId::Slot1
             | ButtonId::Slot2
@@ -412,10 +426,14 @@ pub enum ButtonId {
     Reload,
     /// `wpn_next`, the next ammunition type (weapon-reloading.md 5).
     AmmoType,
+    /// `wpn_zoom`, held while touched (throwing-hands.md 5.1).
+    Throw,
+    /// `wpn_next` (active-slot.md 7).
+    GrenadeType,
 }
 
 impl ButtonId {
-    pub const ALL: [ButtonId; 21] = [
+    pub const ALL: [ButtonId; 23] = [
         ButtonId::Menu,
         ButtonId::Console,
         ButtonId::Inventory,
@@ -437,6 +455,8 @@ impl ButtonId {
         ButtonId::FireMode,
         ButtonId::Reload,
         ButtonId::AmmoType,
+        ButtonId::Throw,
+        ButtonId::GrenadeType,
     ];
 
     /// The slot key `wpn_<n>` of a slot button, `n` 1 … 6.
@@ -475,6 +495,8 @@ impl ButtonId {
             ButtonId::FireMode => "fire_mode",
             ButtonId::Reload => "reload",
             ButtonId::AmmoType => "ammo_type",
+            ButtonId::Throw => "throw",
+            ButtonId::GrenadeType => "grenade_type",
         }
     }
 
@@ -496,8 +518,9 @@ impl ButtonId {
             | ButtonId::Bandage
             | ButtonId::FireMode
             | ButtonId::Reload
-            | ButtonId::AmmoType => 44.0,
-            ButtonId::Use | ButtonId::Crouch => 64.0,
+            | ButtonId::AmmoType
+            | ButtonId::GrenadeType => 44.0,
+            ButtonId::Use | ButtonId::Crouch | ButtonId::Throw => 64.0,
             ButtonId::Jump | ButtonId::Fire => 80.0,
         }
     }
@@ -612,6 +635,11 @@ pub struct EngineControlState {
     /// The Ammo type button: that weapon lists more than one ammunition
     /// type.
     pub ammo_type: bool,
+    /// The Throw button: a grenade or the bolt is in the hands.
+    pub throw: bool,
+    /// The Grenade type button: a grenade is in the hands and the backpack
+    /// holds one of another section.
+    pub grenade_type: bool,
     pub cursor_shown: bool,
     pub console_open: bool,
     pub console_opens_over_menu: bool,
@@ -648,6 +676,8 @@ impl EngineControlState {
             fire_mode: lc.is_some_and(|c| c.slot_buttons.fire_mode),
             reload: lc.is_some_and(|c| c.slot_buttons.reload),
             ammo_type: lc.is_some_and(|c| c.slot_buttons.ammo_type),
+            throw: lc.is_some_and(|c| c.slot_buttons.throw),
+            grenade_type: lc.is_some_and(|c| c.slot_buttons.grenade_type),
             cursor_shown: app.cursor_shown(),
             console_open: app.console_open(),
             console_opens_over_menu: app.console_opens_over_menu(),
@@ -751,6 +781,8 @@ pub enum ButtonGlyph {
     FireMode,
     Reload,
     AmmoType,
+    Throw,
+    GrenadeType,
 }
 
 impl ButtonGlyph {
@@ -773,7 +805,9 @@ impl ButtonGlyph {
             | ButtonGlyph::Bandage
             | ButtonGlyph::FireMode
             | ButtonGlyph::Reload
-            | ButtonGlyph::AmmoType => [44.0 * 0.56, 44.0 * 0.56],
+            | ButtonGlyph::AmmoType
+            | ButtonGlyph::GrenadeType => [44.0 * 0.56, 44.0 * 0.56],
+            ButtonGlyph::Throw => [64.0 * 0.56, 64.0 * 0.56],
             ButtonGlyph::Fire => [80.0 * 0.56, 80.0 * 0.56],
         }
     }
@@ -791,11 +825,13 @@ impl ButtonGlyph {
             | ButtonGlyph::Bandage
             | ButtonGlyph::FireMode
             | ButtonGlyph::Reload
-            | ButtonGlyph::AmmoType => GlyphColor::Grey,
+            | ButtonGlyph::AmmoType
+            | ButtonGlyph::GrenadeType => GlyphColor::Grey,
             ButtonGlyph::Use
             | ButtonGlyph::Jump
             | ButtonGlyph::CrouchNormal
-            | ButtonGlyph::Fire => GlyphColor::Teal,
+            | ButtonGlyph::Fire
+            | ButtonGlyph::Throw => GlyphColor::Teal,
             ButtonGlyph::TorchOn
             | ButtonGlyph::NightOn
             | ButtonGlyph::CrouchOn
@@ -1365,6 +1401,8 @@ impl TouchControls {
                 ButtonId::FireMode => !self.state.fire_mode,
                 ButtonId::Reload => !self.state.reload,
                 ButtonId::AmmoType => !self.state.ammo_type,
+                ButtonId::Throw => !self.state.throw,
+                ButtonId::GrenadeType => !self.state.grenade_type,
                 _ => id
                     .slot_key()
                     .is_some_and(|k| self.state.slots[usize::from(k - 1)].is_none()),
@@ -1713,6 +1751,8 @@ impl TouchControls {
             ButtonId::FireMode => self.view == View::Level && self.state.fire_mode,
             ButtonId::Reload => self.view == View::Level && self.state.reload,
             ButtonId::AmmoType => self.view == View::Level && self.state.ammo_type,
+            ButtonId::Throw => self.view == View::Level && self.state.throw,
+            ButtonId::GrenadeType => self.view == View::Level && self.state.grenade_type,
             ButtonId::Slot1
             | ButtonId::Slot2
             | ButtonId::Slot3
@@ -1953,7 +1993,10 @@ impl TouchControls {
                 }
             }
             PointerTarget::Button(button) => {
-                if matches!(button, ButtonId::Jump | ButtonId::Crouch | ButtonId::Fire) {
+                if matches!(
+                    button,
+                    ButtonId::Jump | ButtonId::Crouch | ButtonId::Fire | ButtonId::Throw
+                ) {
                     if self.looking.contains_key(&id) {
                         if let Some(ev) = self.look_to(id, at, time_ms) {
                             events.push(ev);
@@ -2388,6 +2431,8 @@ impl TouchControls {
             ButtonId::FireMode => TouchButton::FireMode,
             ButtonId::Reload => TouchButton::Reload,
             ButtonId::AmmoType => TouchButton::AmmoType,
+            ButtonId::Throw => TouchButton::Throw,
+            ButtonId::GrenadeType => TouchButton::GrenadeType,
             ButtonId::Slot1
             | ButtonId::Slot2
             | ButtonId::Slot3
@@ -2603,6 +2648,8 @@ impl TouchControls {
                 ButtonId::FireMode => ButtonGlyph::FireMode,
                 ButtonId::Reload => ButtonGlyph::Reload,
                 ButtonId::AmmoType => ButtonGlyph::AmmoType,
+                ButtonId::Throw => ButtonGlyph::Throw,
+                ButtonId::GrenadeType => ButtonGlyph::GrenadeType,
                 ButtonId::Slot1
                 | ButtonId::Slot2
                 | ButtonId::Slot3
@@ -3049,6 +3096,80 @@ mod tests {
                 }]
             );
         }
+    }
+
+    /// Throw and Grenade type show while their state says (a throwable in
+    /// the hands; a grenade with another type in the backpack), clear of
+    /// the other buttons; Throw holds `wpn_zoom` while touched
+    /// (throwing-hands.md 5.1, our design).
+    #[test]
+    fn the_throw_buttons_follow_the_throwable_in_the_hands() {
+        let mut tc = TouchControls::new(true);
+        let state = EngineControlState {
+            capture: true,
+            level: true,
+            fire: true,
+            fire_mode: true,
+            usable: true,
+            throw: true,
+            grenade_type: true,
+            ..EngineControlState::default()
+        };
+        tc.sync_state(state, 0.0);
+        let snap = tc.snapshot(0.0);
+        let rects: Vec<_> = [
+            "throw",
+            "grenade_type",
+            "fire",
+            "fire_mode",
+            "use",
+            "jump",
+            "crouch",
+        ]
+        .iter()
+        .map(|n| (n, snap.button(n).unwrap().rect))
+        .collect();
+        for (a, ra) in &rects {
+            for (b, rb) in &rects {
+                if a == b {
+                    continue;
+                }
+                let apart = ra[0] + ra[2] <= rb[0]
+                    || rb[0] + rb[2] <= ra[0]
+                    || ra[1] + ra[3] <= rb[1]
+                    || rb[1] + rb[3] <= ra[1];
+                assert!(apart, "{a} {b}");
+            }
+        }
+        let press = |button, pressed| Event::TouchButton { button, pressed };
+        let at = rect_centre(snap.button("throw").unwrap().rect);
+        assert_eq!(
+            tc.on_pointer(1, PointerKind::Touch, PointerPhase::Down, at, 10.0)
+                .events,
+            vec![press(TouchButton::Throw, true)]
+        );
+        assert_eq!(
+            tc.on_pointer(1, PointerKind::Touch, PointerPhase::Up, at, 50.0)
+                .events
+                .first(),
+            Some(&press(TouchButton::Throw, false))
+        );
+        let at = rect_centre(snap.button("grenade_type").unwrap().rect);
+        assert_eq!(
+            tc.on_pointer(2, PointerKind::Touch, PointerPhase::Down, at, 60.0)
+                .events,
+            vec![press(TouchButton::GrenadeType, true)]
+        );
+        tc.sync_state(
+            EngineControlState {
+                throw: false,
+                grenade_type: false,
+                ..state
+            },
+            70.0,
+        );
+        let snap = tc.snapshot(70.0);
+        assert!(snap.button("throw").is_none() && snap.button("grenade_type").is_none());
     }
 
     #[test]

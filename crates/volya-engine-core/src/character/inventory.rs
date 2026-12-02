@@ -20,10 +20,11 @@ use volya_engine_formats::object::{
 };
 use volya_engine_formats::packet::Reader;
 
-use super::active_slot::{Hand, RequestKind, SlotState};
+use super::active_slot::{RequestKind, SlotState};
 use super::condition::{DRINK_CLASS, Eatable};
 use super::hits::OutfitProtection;
 use crate::config::{Config, Section, value};
+use crate::weapons::throwing::Throwable;
 use crate::weapons::{Weapon, WeaponKind};
 
 fn invalid(message: impl Into<String>) -> io::Error {
@@ -452,9 +453,9 @@ pub struct InventoryItem {
     pub state: ItemState,
     /// An eatable's remaining portions (section 5 item 8).
     pub portions: Option<i32>,
-    /// Its hand state in the player's hands (active-slot.md 3.1), for the
-    /// kinds without states of their own here (grenades and the bolt).
-    pub hand: Hand,
+    /// A grenade's or the bolt's states in the hands
+    /// (throwing-hands.md).
+    pub throwable: Option<Throwable>,
     /// A weapon's states in the hands (weapon-states.md), for the 17
     /// weapon class ids.
     pub weapon: Option<Weapon>,
@@ -698,11 +699,11 @@ impl InventoryItem {
             id,
             portions: config.eatable.map(|e| e.eat_portions_num),
             weapon: weapon_in_hands(&config, &state),
+            throwable: Throwable::of(config.class_id.as_str(), id),
             config,
             condition,
             place: Place::None,
             state,
-            hand: Hand::default(),
             drop_marked: false,
         }
     }
@@ -736,11 +737,11 @@ impl InventoryItem {
             id: h.id,
             portions: config.eatable.map(|e| e.eat_portions_num),
             weapon: weapon_in_hands(&config, &state),
+            throwable: Throwable::of(config.class_id.as_str(), h.id),
             config,
             condition: item.condition,
             place: Place::None,
             state,
-            hand: Hand::default(),
             drop_marked: false,
         })
     }
