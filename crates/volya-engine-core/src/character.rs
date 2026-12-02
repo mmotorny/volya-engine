@@ -28,7 +28,7 @@ use crate::movement::Limits;
 use condition::{Activity, ConditionConfig, Conditions, Load};
 use hits::{Hit, HitConfig, HitType};
 use inventory::{
-    BOLT_SECTION, IdPool, Inventory, InventoryConfig, InventoryItem, ItemConfig, Owner,
+    BOLT_SECTION, IdPool, Inventory, InventoryConfig, InventoryItem, ItemConfig, ItemState, Owner,
     PDA_SECTION, Rand15, Supplies, SupplyEntry, read_supplies,
 };
 
@@ -244,6 +244,8 @@ impl CharacterState {
         // TODO(#1412): the conditions, wounds and active slot of the
         // player's client data; until then a save holds it empty, which
         // starts them as at a New Game (sav.md 8).
+        // TODO(#1412, #1415): the radiation from the player's update, saved
+        // × 100 (sav.md 7.4.2), so read back ÷ 100.
         Ok(Self {
             hits,
             ..Self::new(
@@ -462,8 +464,8 @@ impl CharacterState {
     }
 
     /// Writes the state into the player's record (section 6): its id (2.1),
-    /// health in the Creature block and update, and the update's radiation
-    /// (believed to carry the condition's). The Trader-like block is the
+    /// health in the Creature block and update, and the update's radiation:
+    /// the condition's × 100 (sav.md 7.4.2). The Trader-like block is the
     /// record's own already.
     pub fn apply_to_record(&self, record: &mut ObjectRecord) -> io::Result<()> {
         let Object::Player(p) = &mut record.object else {
@@ -475,7 +477,7 @@ impl CharacterState {
         record.header.id = self.owner.id;
         p.creature.health = self.conditions.health;
         p.update.creature.health = self.conditions.health;
-        p.update.radiation = self.conditions.radiation;
+        p.update.radiation = self.conditions.radiation * 100.0;
         Ok(())
     }
 
@@ -486,13 +488,19 @@ impl CharacterState {
     }
 
     /// The records of the items a save writes after the player's, in the
-    /// order it lists them (3.1; the bolt is never saved).
-    pub fn item_records(&self) -> io::Result<Vec<ObjectRecord>> {
+    /// order it lists them (3.1; the bolt is never saved), children of
+    /// `owner` (the player as its record stands), each with the client data
+    /// a save collects from it ([`InventoryItem::client_data`], section 6).
+    pub fn item_records(&self, owner: &Owner) -> io::Result<Vec<ObjectRecord>> {
         self.inventory
             .items
             .iter()
             .filter(|i| i.can_be_saved())
-            .map(|i| i.record(&self.owner))
+            .map(|i| {
+                let mut r = i.record(owner)?;
+                r.header.client_data = i.client_data();
+                Ok(r)
+            })
             .collect()
     }
 
@@ -580,6 +588,75 @@ impl InventoryItem {
         w.float(self.condition);
         w.u8(0);
     }
+
+    /// The client data a save collects from the item in the player's
+    /// inventory (sav.md 8): for an item or an outfit, the physics flag 2
+    /// (it has no physics shell there) and the item block. Empty for the
+    /// other kinds, which an empty block always allows (sav.md 8): the
+    /// torch's and ammunition's parts are not given, and the weapons' and
+    /// the PDA's hold further fields whose values are unestablished
+    /// (TODO(#1433)).
+    pub fn client_data(&self) -> Vec<u8> {
+        match self.state {
+            ItemState::Plain | ItemState::Outfit => {
+                let mut w = Writer::new();
+                w.u8(NO_PHYSICS_SHELL);
+                self.item_block(&mut w);
+                w.into_inner()
+            }
+            _ => Vec::new(),
+        }
+    }
+}
+
+/// The client data's physics flag of an object without a physics shell
+/// (sav.md 8).
+pub const NO_PHYSICS_SHELL: u8 = 2;
+
+impl Owner {
+    /// The player as its record `record` stands: its id, position, game
+    /// vertex and level node, which its items' records take (3.1).
+    pub fn of_record(record: &ObjectRecord) -> Self {
+        let block = record.object.object_block();
+        Self {
+            id: record.header.id,
+            position: record.header.position,
+            game_graph_vertex: block.game_graph_vertex,
+            level_graph_node: block.level_graph_node,
+        }
+    }
+}
+
+/// Writes the player's pose into its record `record` as a save collects it
+/// (sav.md 8; 1.2 step 1): its feet `position` as the spawn packet's
+/// position and the Creature update's (sav.md 7.4.1: the same value), and
+/// the first-person `camera`'s yaw and pitch as the stored angles they are
+/// read from (world-coordinates.md 2: yaw = −a1, pitch = a0) and as the
+/// Creature update's yaw and pitch (sav.md 1.2 step 2: the update's yaw is
+/// the direction's y, its pitch the direction's x). The stored a2 (not
+/// used by the camera), the update's model yaw and its roll stay as the
+/// record holds them: their values at a save are unestablished
+/// (TODO(#1433)).
+pub fn apply_pose(
+    record: &mut ObjectRecord,
+    position: [f32; 3],
+    camera: crate::camera::Angles,
+) -> io::Result<()> {
+    let Object::Player(p) = &mut record.object else {
+        return Err(invalid(format!(
+            "{}: not the player's record",
+            record.header.name
+        )));
+    };
+    let h = &mut record.header;
+    h.position = position;
+    h.angles[0] = camera.pitch;
+    h.angles[1] = -camera.yaw;
+    let u = &mut p.update.creature;
+    u.position = position;
+    u.yaw = h.angles[1];
+    u.pitch = h.angles[0];
+    Ok(())
 }
 
 #[cfg(test)]

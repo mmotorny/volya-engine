@@ -4,7 +4,9 @@
 //! A New Game's simulation saved and read back on the Russian edition
 //! (BYOA): the invariants of any save the game writes (docs/formats/sav.md
 //! section 15), which objects in which order (7.1) and the records read
-//! back for loading (11.2). Skips when `VOLYA_GOG_INSTALLER` is unset.
+//! back for loading (11.2); and the player's and its items' records at a
+//! save of the running game (docs/behavior/player-state.md 6). Skips when
+//! `VOLYA_GOG_INSTALLER` is unset.
 
 #![cfg(not(target_arch = "wasm32"))]
 
@@ -15,18 +17,21 @@ use std::collections::{HashMap, HashSet};
 use std::ops::ControlFlow;
 use std::time::Instant;
 
+use volya_engine::core::camera::Angles;
 use volya_engine::core::character::condition::Conditions;
-use volya_engine::core::character::inventory::Place;
+use volya_engine::core::character::inventory::{InventoryItem, ItemState, Place};
 use volya_engine::core::character::{CharacterState, PLAYER_ID};
 use volya_engine::core::clock::GameClock;
 use volya_engine::core::config;
 use volya_engine::core::particles::random::Shared;
-use volya_engine::core::simulation::saving::{read_save, spawn_binding};
+use volya_engine::core::simulation::saving::{OnlinePlayer, read_save, spawn_binding};
 use volya_engine::core::simulation::{NO_ID, Simulation};
 use volya_engine::core::vfs::db::DbVfs;
 use volya_engine::core::vfs::{StdVfs, Vfs, read};
 use volya_engine::data::GameData;
-use volya_engine::level::{new_game_character, new_game_offline_simulation, spawn_player_update};
+use volya_engine::level::{
+    new_game_character, new_game_offline_simulation, new_game_running, spawn_player_update,
+};
 use volya_engine_formats::chunks::Chunks;
 use volya_engine_formats::object::{Object, ObjectRecord};
 use volya_engine_formats::sav::{MenuData, RawRecord, Save, read_container};
@@ -209,7 +214,7 @@ fn a_new_game_saved_and_loaded_restores_the_player() {
 
         // The items' records, the binoculars stored in the backpack (item
         // block place 3 after physics flag 2) and the outfit worn down.
-        let mut items = started.item_records().unwrap();
+        let mut items = started.item_records(&started.owner).unwrap();
         for r in &mut items {
             match &mut r.object {
                 Object::MagazineWeapon(_) => {
@@ -265,5 +270,140 @@ fn a_new_game_saved_and_loaded_restores_the_player() {
             assert_eq!(a.state, b.state, "{}", a.config.section);
         }
         assert_eq!(inv.active_slot, None);
+    });
+}
+
+/// The player's and its items' records at a save after moving, taking
+/// damage and moving items in the inventory (docs/behavior/player-state.md
+/// 6; sav.md 7.1, 7.2, 7.4, 8).
+#[test]
+fn the_players_state_at_a_save() {
+    with_game(|tree, data| {
+        let (mut sim, mut character) = new_game_running(tree, data, &Shared::new(1)).unwrap();
+        let alife = config::load(tree, "gamedata/config/alife.ltx").unwrap();
+        let clock = GameClock::new_game(&alife).unwrap();
+        let spawn_file = read(tree, "gamedata/spawns/all.spawn").unwrap();
+        let binding = spawn_binding("all", &spawn_file).unwrap();
+
+        // Damage, radiation, and the worn outfit's and the detector's places.
+        character.conditions.health = 0.625;
+        character.conditions.radiation = 0.25;
+        let id = |section: &str| {
+            let items = &character.inventory.items;
+            items
+                .iter()
+                .find(|i| i.config.section == section)
+                .unwrap()
+                .id
+        };
+        let (detector, torch, outfit) = (
+            id("detector_simple"),
+            id("device_torch"),
+            id("novice_outfit"),
+        );
+        assert!(character.inventory.move_to_backpack(outfit));
+        assert!(character.inventory.move_to_backpack(detector));
+        fn item(c: &mut CharacterState, id: u16) -> &mut InventoryItem {
+            c.inventory.items.iter_mut().find(|i| i.id == id).unwrap()
+        }
+        item(&mut character, outfit).condition = 0.75;
+        // Switched on, attached to the player (torch.md 9).
+        item(&mut character, torch).state = ItemState::Torch { torch_flags: 0b101 };
+        let position = [-240.5, -24.0, -130.25];
+        let camera = Angles {
+            yaw: 0.5,
+            pitch: -0.25,
+            roll: 0.0,
+        };
+        let before = sim.object(0).unwrap().record.clone();
+        let player = OnlinePlayer {
+            character: &character,
+            position,
+            camera,
+        };
+        let file = sim
+            .save_running(
+                clock.game_time(),
+                binding,
+                &spawn_player_update(&spawn_file, &data.system).unwrap(),
+                &player,
+            )
+            .unwrap()
+            .write()
+            .unwrap();
+        let read = Save::read(&file).unwrap();
+        let loaded = read_save(&read, read.spawn_binding.identifier, &data.system).unwrap();
+
+        // The player's record: health, radiation, position and angles.
+        let r = &loaded.records[0];
+        let (Object::Player(p), Object::Player(b)) = (&r.object, &before.object) else {
+            panic!("{}: not the player", r.header.name)
+        };
+        assert_eq!(r.header.position, position);
+        assert_eq!(r.header.angles, [-0.25, -0.5, before.header.angles[2]]);
+        assert_eq!(Angles::from_spawn(r.header.angles), camera);
+        assert_eq!(p.creature.health, 0.625);
+        let u = &p.update;
+        assert_eq!(u.creature.health, 0.625);
+        assert_eq!(u.creature.position, position);
+        assert_eq!((u.creature.yaw, u.creature.pitch), (-0.5, -0.25));
+        // Saved × 100 (sav.md 7.4.2).
+        assert_eq!(u.radiation, 25.0);
+        // The Trader-like block is the simulation's own (2.2).
+        assert_eq!(p.trader, b.trader);
+        assert!(r.header.client_data.is_empty());
+
+        // Its items right after it, in the order it lists them, ids from
+        // the simulation's id space, no bolt.
+        let items: Vec<_> = loaded.records[1..6].to_vec();
+        let sections: Vec<_> = items.iter().map(|i| i.header.section.as_str()).collect();
+        assert_eq!(
+            sections,
+            [
+                "detector_simple",
+                "device_torch",
+                "novice_outfit",
+                "wpn_binoc",
+                "device_pda"
+            ]
+        );
+        let ids: Vec<u16> = items.iter().map(|i| i.header.id).collect();
+        assert_eq!(ids, sim.actor_items().collect::<Vec<_>>());
+        assert!(ids.iter().all(|&id| sim.object(id).is_none()));
+        assert!(
+            loaded
+                .records
+                .iter()
+                .all(|r| r.class_id.as_str() != "II_BOLT")
+        );
+        let block = r.object.object_block();
+        for i in &items {
+            let h = &i.header;
+            assert_eq!((h.parent_id, h.position), (0, position), "{}", h.name);
+            let o = i.object.object_block();
+            assert_eq!(o.game_graph_vertex, block.game_graph_vertex);
+            assert_eq!(o.level_graph_node, block.level_graph_node);
+        }
+        let client = |place: u8, condition: f32| {
+            let mut b = vec![2, place];
+            b.extend(condition.to_le_bytes());
+            b.push(0);
+            b
+        };
+        // Physics flag 2, then the place (backpack 3) and the condition.
+        assert_eq!(items[0].header.client_data, client(3, 1.0));
+        assert_eq!(items[2].header.client_data, client(3, 0.75));
+        // TODO(#1433): the torch's, the binoculars' and the PDA's.
+        for k in [1, 3, 4] {
+            assert!(items[k].header.client_data.is_empty());
+        }
+        let Object::Outfit(o) = &items[2].object else {
+            panic!()
+        };
+        assert_eq!((o.item.condition, o.condition.0), (0.75, 191));
+        let Object::Torch(t) = &items[1].object else {
+            panic!()
+        };
+        assert_eq!(t.torch_flags, 0b101);
     });
 }

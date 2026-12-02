@@ -285,7 +285,7 @@ fn check_inventory(state: &CharacterState) {
     );
 
     // The records a save writes, each read back as written.
-    let records = state.item_records().unwrap();
+    let records = state.item_records(&state.owner).unwrap();
     let models: Vec<_> = records
         .iter()
         .map(|r| {

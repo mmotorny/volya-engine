@@ -24,6 +24,9 @@ use volya_engine_formats::sav::{
 use volya_engine_formats::spawn;
 
 use super::{NO_ID, Simulation, class_of, invalid, is_actor};
+use crate::camera::Angles;
+use crate::character::inventory::Owner;
+use crate::character::{CharacterState, apply_pose};
 use crate::config::Config;
 
 /// The spawn binding (sav.md 6) of spawn file `spawn_file` named `name`:
@@ -95,6 +98,52 @@ impl Simulation {
         spawn_binding: SpawnBinding,
         spawn_player: &SpawnPlayerUpdate,
     ) -> io::Result<Save> {
+        self.save_with(game_time, spawn_binding, spawn_player, &[])
+    }
+
+    /// The save of the running game (sav.md 11.3): first the online
+    /// player's state goes into the records ([`Self::collect_player`]),
+    /// then the save as [`Self::save`] writes it, with the player's items
+    /// right after the player's record, in the order its character lists
+    /// them (7.1), before any child the simulation holds for it.
+    pub fn save_running(
+        &mut self,
+        game_time: GameTime,
+        spawn_binding: SpawnBinding,
+        spawn_player: &SpawnPlayerUpdate,
+        player: &OnlinePlayer,
+    ) -> io::Result<Save> {
+        let items = self.collect_player(player)?;
+        self.save_with(game_time, spawn_binding, spawn_player, &items)
+    }
+
+    /// What a save collects from the online player before it is written
+    /// (sav.md 8, 1.2 step 1; player-state.md 6): its character's state
+    /// into its record ([`CharacterState::apply_to_record`]) and its pose
+    /// ([`apply_pose`]), in place; then its items' records, children of
+    /// the player as its record now stands, with their client data
+    /// ([`CharacterState::item_records`]). The player's client data stays
+    /// as held (TODO(#1412)).
+    pub fn collect_player(&mut self, player: &OnlinePlayer) -> io::Result<Vec<ObjectRecord>> {
+        let id = player.character.owner.id;
+        let o = self
+            .object_mut(id)
+            .ok_or_else(|| invalid(format!("no player object {id}")))?;
+        player.character.apply_to_record(&mut o.record)?;
+        apply_pose(&mut o.record, player.position, player.camera)?;
+        let owner = Owner::of_record(&o.record);
+        player.character.item_records(&owner)
+    }
+
+    /// [`Self::save`] with `held`, the player's items, written right after
+    /// the player's record.
+    fn save_with(
+        &self,
+        game_time: GameTime,
+        spawn_binding: SpawnBinding,
+        spawn_player: &SpawnPlayerUpdate,
+        held: &[ObjectRecord],
+    ) -> io::Result<Save> {
         let mut children: HashMap<u16, Vec<u16>> = HashMap::new();
         for o in self.objects() {
             let parent = o.parent();
@@ -119,6 +168,11 @@ impl Simulation {
                     )));
                 }
                 objects.push(saved_record(record, player.then_some(spawn_player))?);
+                if player {
+                    for item in held {
+                        objects.push(saved_record(item, None)?);
+                    }
+                }
                 if let Some(c) = children.get(&id) {
                     // Pushed last to first, so the first is written next.
                     stack.extend(
@@ -142,6 +196,17 @@ impl Simulation {
             registries: empty_registries(),
         })
     }
+}
+
+/// The online player as a save collects it (sav.md 8, 1.2 step 1).
+#[derive(Clone, Copy, Debug)]
+pub struct OnlinePlayer<'a> {
+    /// The player character's state (player-state.md 6).
+    pub character: &'a CharacterState,
+    /// Where its feet are.
+    pub position: [f32; 3],
+    /// Its first-person camera's angles (world-coordinates.md 2).
+    pub camera: Angles,
 }
 
 /// `record` as a save writes it (7.2): flags bits 0x20 and 0x01 set, the

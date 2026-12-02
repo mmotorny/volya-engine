@@ -273,7 +273,7 @@ fn a_new_game_supplies_the_inventory() {
 fn records_for_a_save() {
     let system = system();
     let s = new_game(&record(), &system);
-    let records = s.item_records().unwrap();
+    let records = s.item_records(&s.owner).unwrap();
     // The bolt is never saved.
     let names: Vec<_> = records.iter().map(|r| r.header.name.as_str()).collect();
     assert_eq!(
@@ -297,11 +297,17 @@ fn records_for_a_save() {
         (0, "actor")
     );
     let mut player = record();
+    let mut s = s;
+    s.conditions.health = 0.5;
+    s.conditions.radiation = 0.375;
     s.apply_to_record(&mut player).unwrap();
     assert_eq!(player.header.id, 0);
     let Object::Player(p) = &player.object else {
         panic!()
     };
+    assert_eq!((p.creature.health, p.update.creature.health), (0.5, 0.5));
+    // The update's radiation is the condition's × 100 (sav.md 7.4.2).
+    assert_eq!(p.update.radiation, 37.5);
     // The Trader-like block is the record's own.
     assert_eq!(p.trader, {
         let Object::Player(r) = &record().object else {
@@ -342,6 +348,90 @@ fn client_data_blocks() {
     let mut w = Writer::new();
     s.condition_block(&mut w);
     assert_eq!(w.into_inner(), [0]);
+}
+
+/// sav.md 8: an item's or an outfit's client data is the physics flag 2
+/// and the item block (player-state.md 6: its place first); the torch's,
+/// the weapons' and the PDA's stay empty (#1433).
+#[test]
+fn items_client_data_at_a_save() {
+    let system = system();
+    let mut s = new_game(&record(), &system);
+    // The outfit to the backpack, worn half.
+    assert!(s.inventory.move_to_backpack(3));
+    s.inventory.items[2].condition = 0.5;
+    let owner = Owner {
+        id: 0,
+        position: [4.0, 5.0, 6.0],
+        game_graph_vertex: 7,
+        level_graph_node: 8,
+    };
+    let records = s.item_records(&owner).unwrap();
+    let data: Vec<_> = (records.iter())
+        .map(|r| r.header.client_data.clone())
+        .collect();
+    let block = |place: u8, condition: f32| {
+        let mut b = vec![2, place];
+        b.extend(condition.to_le_bytes());
+        b.push(0);
+        b
+    };
+    assert_eq!(
+        data,
+        [
+            block(1, 1.0),
+            Vec::new(),
+            block(3, 0.5),
+            Vec::new(),
+            Vec::new()
+        ]
+    );
+    // Each a child of the owner as given, at its place (3.1).
+    assert!(records.iter().all(|r| r.header.parent_id == 0
+        && r.header.position == [4.0, 5.0, 6.0]
+        && r.object.object_block().game_graph_vertex == 7
+        && r.object.object_block().level_graph_node == 8));
+    for r in &records {
+        let (spawn, update) = r.write().unwrap();
+        assert_eq!(
+            &ObjectRecord::parse(&spawn, &update, r.class_id.as_str(), true).unwrap(),
+            r
+        );
+    }
+}
+
+/// The player's pose in its record (sav.md 7.2, 7.4.1, 1.2 step 2;
+/// world-coordinates.md 2), read back as the same camera.
+#[test]
+fn pose_into_the_players_record() {
+    let mut player = record();
+    let before = player.clone();
+    let camera = crate::camera::Angles {
+        yaw: 1.25,
+        pitch: -0.5,
+        roll: 0.0,
+    };
+    apply_pose(&mut player, [10.0, 11.0, 12.0], camera).unwrap();
+    let h = &player.header;
+    assert_eq!(h.position, [10.0, 11.0, 12.0]);
+    assert_eq!(h.angles, [-0.5, -1.25, before.header.angles[2]]);
+    assert_eq!(crate::camera::Angles::from_spawn(h.angles), camera);
+    let (Object::Player(p), Object::Player(b)) = (&player.object, &before.object) else {
+        panic!()
+    };
+    let u = &p.update.creature;
+    assert_eq!(u.position, [10.0, 11.0, 12.0]);
+    assert_eq!((u.yaw, u.pitch), (-1.25, -0.5));
+    assert_eq!(
+        (u.model_yaw, u.roll),
+        (b.update.creature.model_yaw, b.update.creature.roll)
+    );
+    assert_eq!(Owner::of_record(&player).position, [10.0, 11.0, 12.0]);
+    // Not the player's record.
+    let item = new_game(&record(), &system()).inventory.items[0]
+        .record(&Owner::of_record(&player))
+        .unwrap();
+    assert!(apply_pose(&mut item.clone(), [0.0; 3], camera).is_err());
 }
 
 const STAND: Activity = Activity {
@@ -479,7 +569,7 @@ fn a_loaded_save_gives_the_saved_player() {
         p.creature.health = 0.5;
     }
     let mut records = vec![player];
-    let mut items = s.item_records().unwrap();
+    let mut items = s.item_records(&s.owner).unwrap();
     // The binoculars stored in the backpack, the torch on, the outfit worn
     // down; a second torch stored in the occupied torch slot.
     items[3].header.client_data = item_client_data(3, 1.0);

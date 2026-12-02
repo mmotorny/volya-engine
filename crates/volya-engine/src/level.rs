@@ -1118,16 +1118,28 @@ pub fn new_game_player(
 ) -> io::Result<(ObjectRecord, record::TraderLike, CharacterState)> {
     let new = read_new_game(tree, data)?;
     let player = player_record(&new.spawn, new.actor.index, &data.system)?;
-    let dir = data.aliases.path("$game_levels$", &new.level)?;
-    let clock = GameClock::new_game(&*alife(tree, data)?)?;
-    let random = Shared::default();
-    let (mut sim, mut character) = new_game_simulation(tree, data, &new.spawn, new.graph, &random)?;
-    first_switch_pass(tree, data, &mut sim, &mut character, &dir, &clock)?;
+    let (sim, character) = new_game_running(tree, data, &Shared::default())?;
     let trader = match sim.object(character.owner.id).map(|o| &o.record.object) {
         Some(record::Object::Player(p)) => p.trader.clone(),
         _ => return Err(invalid("no player object")),
     };
     Ok((player, trader, character))
+}
+
+/// The New Game's offline simulation and player character after the
+/// first switch pass, the player online with its bolt, made as a New Game
+/// makes them, drawing from `random` (tests and debugging).
+pub fn new_game_running(
+    tree: &dyn Vfs,
+    data: &GameData,
+    random: &Shared,
+) -> io::Result<(Simulation, CharacterState)> {
+    let new = read_new_game(tree, data)?;
+    let dir = data.aliases.path("$game_levels$", &new.level)?;
+    let clock = GameClock::new_game(&*alife(tree, data)?)?;
+    let (mut sim, mut character) = new_game_simulation(tree, data, &new.spawn, new.graph, random)?;
+    first_switch_pass(tree, data, &mut sim, &mut character, &dir, &clock)?;
+    Ok((sim, character))
 }
 
 /// The New Game's offline simulation before its first switch pass, made
@@ -4209,6 +4221,28 @@ impl LevelScreen {
             Ok(changes) => self.place_objects(&changes),
             Err(e) => self.record_fatal(e.to_string()),
         }
+    }
+
+    /// The save of the running game (sav.md 11.3) at the clock's game
+    /// time, with `spawn_binding` as chunk 1 and `spawn_player`'s fields
+    /// of the player update ([`spawn_player_update`]): the player's state,
+    /// its feet and its camera collected into the records first (sav.md 8,
+    /// 1.2 step 1; [`Simulation::save_running`]).
+    // TODO(#1413): the `save` command writes it to the saved-games folder.
+    pub fn save(
+        &mut self,
+        spawn_binding: volya_engine_formats::sav::SpawnBinding,
+        spawn_player: &SpawnPlayerUpdate,
+    ) -> io::Result<volya_engine_formats::sav::Save> {
+        let character = (self.character.as_ref()).ok_or_else(|| invalid("no player character"))?;
+        let mut shared = self.simulation.borrow_mut();
+        let sim = (shared.simulation.as_mut()).ok_or_else(|| invalid("no simulation"))?;
+        let player = crate::core::simulation::saving::OnlinePlayer {
+            character,
+            position: self.player.state().position,
+            camera: self.player.angles(),
+        };
+        sim.save_running(self.clock.game_time(), spawn_binding, spawn_player, &player)
     }
 
     /// The holders' information portions (info-portions.md), shared with
