@@ -40,8 +40,9 @@ Conventions:
 - Each fact is **measured** (from the game files), **static** (from static analysis of the binaries, not
   observed at run time), **believed** (inferred; the reason is given) or **unestablished**. No binary was run.
 - Checks: `checks/script-zones/run_all.py` in the dirty workspace (`python3 -I run_all.py`; it runs `data.py`
-  for the measured facts and reads the cached output of read-only headless static analysis beside it). Each
-  claim carries the tag of the check lines that reproduce it, [SZ-*n*]; the run prints `ALL PASS 52`.
+  for the measured facts and `rev.py` for SZ-12 to SZ-17, and reads the cached output of read-only headless
+  static analysis beside it). Each claim carries the tag of the check lines that reproduce it, [SZ-*n*]; the run
+  prints `ALL PASS 99`.
 
 ## 1. The classes and their class ids
 
@@ -113,9 +114,32 @@ object were spawned again, **believed** never: a later spawning makes a new obje
 For both classes the binder's `net_spawn` result is the spawning's result: when it is false (or the general
 spawning is false for any other reason), the spawning is false, the zone is neither disabled, made invisible nor
 registered, and the level then runs its failed-spawn handling of L 5.1 (destroying, deletion, the log line)
-[SZ-4, SZ-5]. That destroying runs the unregistration of section 6 under its usual condition although the
-spawning never registered the restrictor; what unregistering a restrictor that was never registered does is
-**unestablished**.
+[SZ-4, SZ-5]. That destroying runs the unregistration of section 6 under its usual condition (restrictor type 0,
+1 or 2, level graph loaded) although the spawning never registered the restrictor.
+
+**Unregistering a restrictor that was never registered** (static) [SZ-16]. Besides the default lists of CP 2.1,
+the level keeps a **table of restrictions** keyed by restriction text. An entry is put under a restrictor's name
+when it is registered (types 0, 1 and 2 alike) and again when it is unregistered (below); an entry is put under a
+text when a restriction text that has none is looked up (**believed**: the characters' restriction texts of
+CP 2.2, normalised, so that a character whose combined out- or in-text is exactly one name puts one under that
+name; the callers of the lookup were not followed). Such a lookup first runs a **collection**, and each
+unregistration runs one at its end: it removes every entry that nobody holds, that was last released at least
+300,000 units of the engine's time before (believed milliseconds: 300 s) and whose restriction answers no to a
+query of its own (which restrictions answer yes is **unestablished**). Unregistering a restrictor runs, in order:
+
+1. The table's entry under the restrictor's name is looked up and removed. When there is none, an **exception** is
+   raised (the C++ standard library's out-of-range error for an invalid table position) and the steps below are
+   not done; what the game does then is **unestablished** (no handler on the path was looked for; believed: the
+   game ends, as with other unhandled errors).
+2. Every item equal to the name is removed from the default out-list; only if none was, from the default in-list.
+   When one of them changed, every character's restrictions are computed again (CP 2.1).
+3. A new entry for the name is put in the table.
+4. The collection runs.
+
+So the destroying after a failed spawning raises the exception unless the table holds an entry under the zone's
+name: one left by a character's lookup of exactly that name, or by an earlier registration or unregistration of a
+restrictor of that name, not yet collected. With such an entry, the unregistration replaces it and changes
+nothing else (the name is in neither default list, names being unique within a level, CP 2.1).
 
 So a spawning of these classes fails exactly when the general spawning fails; the assertion failure of 2.1 step 2
 ends the game instead.
@@ -170,22 +194,91 @@ When the collision shape is made (2.1 step 4), its bounds are computed in the ob
 ### 5.2 Candidates
 
 Each contact update takes as **candidates** the objects found by one query of the engine's spatial index (OV 2):
-entries of kind value 4 inside the axis-aligned box of half-size *r* around **c**, where **c** is the zone's
-bounding-sphere centre mapped by its transform and *r* that sphere's radius (not scaled); of these, an object is
-kept when the distance from **c** to its index-sphere centre (OV 2.2) is less than *r* plus its index-sphere radius
-[SZ-7]. An object's entry has kind value 4 exactly while the object is enabled and has a collision shape: making an
-object enabled sets it (when it has a collision shape), making it disabled clears it, and nothing else sets it
-[SZ-7]. Restrictors, script zones included, are disabled at spawning (2.1 step 7), so no restrictor is a candidate
-and a zone is never its own (**believed**, assuming nothing enables a restrictor later). Which other objects are
-enabled is outside this spec.
+entries of kind value 4 whose index sphere's axis-aligned box (centre ± radius) meets the axis-aligned box of
+half-size *r* around **c** (both tests inclusive), where **c** is the zone's bounding-sphere centre mapped by its
+transform and *r* that sphere's radius (not scaled); of these, an object is kept when the distance from **c** to
+its index-sphere centre (OV 2.2) is less than *r* plus its index-sphere radius [SZ-7, SZ-12]. The candidates are
+taken in the order of 5.2.2. An object's entry has kind value 4 exactly while the object is enabled and has a
+collision shape: making an object enabled sets it when the object has a collision shape at that moment, making it
+disabled clears it, and nothing else sets it; the kind word of a new object is empty [SZ-7, SZ-13]. Plain, smart
+and script zones are disabled at spawning (2.1 step 7) and nothing in 5.2.1 enables them, so none of them is a
+candidate and a zone is never its own (**believed**: the enablings found are those of 5.2.1). Anomalous zones and
+level changers, also restrictors, are enabled (5.2.1) and so are candidates.
+
+An object's index sphere is the centre and radius it answers (5.4), placed at its spawning and at each update of
+its place (OV 2.2, 2.3) [SZ-14]. For the kinds that answer with something of their own (OV 2.2; 5.4) that holds
+without a model too. **Disputed in review:** not for the human characters: their centre is the default one and
+their radius starts from their model's radius, both read without any test that the object has a model, as for the
+default kinds below; the statement holds for the restrictor kinds, the further anomaly kind, ladders, the
+multiplayer observer and hanging lamps. Every other kind answers with its model's bounding sphere, read without any test that the
+object has a model [SZ-14]: an object of such a kind without a model reads a model that does not exist, at its
+spawning already (**believed**: an invalid memory access that ends the game; not observed). Whether any shipped
+object is such a one is **unestablished**.
+
+#### 5.2.1 Which objects have kind value 4 (static)
+
+**Collision shapes.** An object has a collision shape when [SZ-13, SZ-4]:
+
+- its configuration section has a `cform` key: the engine's spawning, when the object has no collision shape yet,
+  makes one built on the object's model skeleton; the key's value is not read. Measured: 485 sections of 97 class
+  ids have the key, every value `skeleton` [SZ-13];
+- it is a restrictor kind: the shape of its spawn data (2.1 step 4), made by its spawning; level changers
+  (`LVL_CHNG`) and team bases (`Z_TEAMBS`) make theirs the same way;
+- its spawning makes a skeleton shape of its own (replacing any earlier one): physic objects (`O_PHYSIC`, and
+  destroyable objects `P_DSTRBL`, which spawn as physic objects), physics skeleton objects (`P_SKELET`), breakable
+  objects (`O_BRKBL`), torches (`D_TORCH`, `TORCH_S`), and hanging lamps (`O_HLAMP`) only when they have a model.
+
+The engine's destroying deletes the collision shape (section 6).
+
+**Enabling at spawning.** These kinds are enabled by their spawning, once the spawning below theirs succeeded
+[SZ-13]:
+
+| Kind | At spawning |
+|---|---|
+| creatures: every client class built on the monster kind (20 classes: the mutants and the stalkers) | enabled |
+| psy-dog phantoms (`AI_DOG_F`, one of those 20) | then disabled again; enabled later by their own update, under a condition of their own (**unestablished**) |
+| traders (`AI_TRADE`, `AI_TRD_S`), crows (`AI_CROW`), phantoms (`AI_PHANT`), script objects (`SCRPTOBJ`), projectors (`O_SEARCH`) | enabled |
+| the player's character (`O_ACTOR`) | enabled when bit 0x01 of its spawn data's flags (sav 7.2, "local") is set, as in the player's record (0x0029); always when the game type is other than 0 and 1 (believed: the multiplayer types) |
+| every item (68 client classes: weapons, ammunition, grenades and rockets, artefacts, outfits, devices, torches, food, medicine, documents and other inventory items) | enabled |
+| anomalous zones (every anomaly kind) | the restrictor spawning disables them (2.1 step 7), then they are enabled |
+| level changers (`LVL_CHNG`) | enabled |
+| physic, destroyable, physics skeleton and breakable objects | enabled |
+| hanging lamps (`O_HLAMP`) | enabled exactly when they have a collision shape (so only with a model) |
+| cars (`C_NIVA`, `SCRPTCAR`), helicopters (`C_HLCPTR`, `C_HLCP_S`), inventory boxes (`O_INVBOX`), mounted weapons (`W_MOUNTD`), stationary guns (`W_STMGUN`) | enabled |
+| plain, smart and script zones | disabled (2.1 step 7) |
+
+**Later changes.** An item is disabled when it is attached to a parent (taken into an inventory or a hand, or put
+into an inventory box) and enabled again when it is made independent (dropped), unless a flag of the item's own
+is set (what sets it is **unestablished**) [SZ-13]. An item spawned with a parent is enabled by its spawning and
+disabled when attached (**believed**: the attaching follows the spawning). Network copies of objects (multiplayer
+only) are enabled when their state is received. The game library has 67 places that enable or disable objects
+[SZ-13]; besides the above, objects are disabled and enabled again in breaking physics objects, exploding
+objects, thrown grenades and rockets and a few weapons' own ray tests; when those happen is **unestablished**
+here. Kinds not named in this section are not enabled by any place found (**believed**).
+
+#### 5.2.2 The order of the candidates (static)
+
+The query walks the index's tree (OV 2.3) depth first from the root [SZ-12]: at a node whose box (its centre
+± 2 *h*, OV 2.4) meets the query box (inclusive), it first takes the node's own entries in the order of the node's
+list, keeping those whose kind word has the bit of value 4 set and whose sphere's box meets the query box, then walks the node's
+children in index order 0 to 7, each one completely before the next. Child *i* is the cube whose centre is the
+node's centre moved by *h* / 2 along x in the + direction when bit 0 of *i* is set (− otherwise), along y by bit
+1, along z by bit 2; an entry descends into the child on the + side of an axis where its centre's coordinate is
+greater than the node centre's (OV 2.3) [SZ-12]. A node's list keeps the order of placement: placing an entry
+appends it at the end, removing one closes the gap keeping the order of the others, and an update that moves an
+entry out of its node removes it and places it again, at the end of its new node's list [SZ-12]. The filter by
+distance keeps this order [SZ-12].
 
 ### 5.3 The contact update
 
 One contact update, in this order [SZ-7]:
 
 1. Refusals whose time has run out are dropped from the contact part's **refusal list** (entries of object and
-   expiry time; nothing in this spec adds to it for a script zone, and whether anything does is
-   **unestablished**).
+   expiry time). Nothing adds to a script zone's refusal list, so it stays empty and this step, like the refusal
+   test of step 3, never has an effect (**believed** [SZ-15]: the one routine that adds to such a list is reached
+   only through an object's own contact part, with no direct call in either binary; neither the script zone's
+   routines nor the engine's contact update and release routine call it; the game library's calls of it address
+   only monsters' and stalkers' own contact parts, refusing an object for 2000 ms; no script can call it).
 2. The candidates are found (5.2).
 3. Each candidate, in the order the query returns them, that is not marked for destruction (M's "destroy" state),
    is in contact (5.4) and is not yet in the contact list: unless it is on the refusal list, it is appended to the
@@ -198,9 +291,17 @@ One contact update, in this order [SZ-7]:
 A script zone's contact test is the shape test alone, with no other condition (unlike the anomalous zones'
 test, EH 4.1) [SZ-8]. The object is taken as a sphere [SZ-8]:
 
-- an object with a model: its own centre and radius (by default its model's bounding-sphere centre mapped by its
-  transform, and that sphere's radius [SZ-8]; whether particular client classes answer otherwise is not
-  established here);
+- an object with a model: its own centre and radius, the same two answers that give its index sphere (OV 2.2)
+  [SZ-8, SZ-14]. By default they are its model's bounding-sphere centre mapped by its transform, and that sphere's
+  radius [SZ-8]. Exactly the kinds that OV 2.2 lists answer otherwise [SZ-14]: the human characters (the
+  player's character, also in multiplayer, and the stalkers), the 14 restrictor kinds, the one further anomaly
+  kind, ladders, the multiplayer observer and hanging lamps, as OV 2.2 gives. A human character's radius is its
+  model's radius plus, when the item in its active inventory slot is a **weapon**, that weapon's model radius;
+  the weapons are the items of the 38 class ids `W_WMAGAZ`, `W_WMAGGL`, `W_FN2000`, `W_AK74`, `W_LR300`, `W_HPSA`,
+  `W_PM`, `W_FORT`, `W_BINOC`, `W_SHOTGN`, `W_SVD`, `W_SVU`, `W_RPG7`, `W_VAL`, `W_VINT`, `W_WALTHR`, `W_USP45`,
+  `W_GROZA`, `W_KNIFE`, `W_BM16`, `W_RG6` and the 17 `WP_…` weapon ids (C 5.3; binoculars and knives included;
+  scopes, silencers, grenade launchers, grenades and ammunition are not) [SZ-14]. This settles OV 2.2's open
+  item test.
 - an object without a model: its collision shape's bounding sphere, centre mapped by its transform; an object
   with neither a model nor a collision shape is never in contact.
 
@@ -209,6 +310,17 @@ It is in contact when any shape of the zone, mapped by the zone's transform, mee
 - a sphere: when the distance of the two centres is less than the sum of the radii;
 - a box: when, for each of the box's six face planes (through its corners at ±0.5 of each axis), the signed
   distance of the object's centre from the plane, positive outside the box, is at most the object's radius.
+  This holds for a **right-handed** box, whose three mapped axes **i**, **j**, **k** have a positive triple
+  product (**i** × **j**) · **k** [SZ-17]. Each face plane's direction is formed from three of the face's mapped
+  corners *Q*, *R*, *S* as the unit vector of (*Q* − *R*) × (*Q* − *S*), the corners being taken in a fixed
+  order; for a right-handed box all six directions point out of the box [SZ-17]. For a **mirrored** box (negative
+  triple product) all six point into it, and the same test (signed distance along the direction at most the
+  radius) then holds when, for every face, the object's centre lies at most its radius **inside** that face's
+  plane [SZ-17]. For a mirrored box with perpendicular axes of half-lengths *h*₁, *h*₂, *h*₃ and the object's
+  centre at offsets *x*₁, *x*₂, *x*₃ from the box's centre along them, that is |*x*ᵢ| ≤ *r* − *h*ᵢ on every axis:
+  the object is in contact only when its radius is at least the largest half-length, and never when it is small
+  and inside the box [SZ-17]. A flat box (zero triple product) is **unestablished**. All 1,091 boxes of
+  `spawns\all.spawn` (every class id) are right-handed [SZ-1].
 
 ### 5.5 Callbacks, release notices
 
@@ -280,24 +392,33 @@ All static unless marked; `run_all.py` reproduces every number. Binaries [SZ-0];
 the shared saving and loading [SZ-3]; restrictor spawning, the level graph condition, the `cform` rule [SZ-4];
 the script zone's spawning [SZ-5]; destroying [SZ-6]; the script zone's update, the candidate query and kind 4
 [SZ-7]; bounds and the contact test [SZ-8]; callbacks 4 and 5 [SZ-9]; release notices and the destruction queue
-[SZ-10]; the further query [SZ-11].
+[SZ-10]; the further query [SZ-11]; the order of the spatial query and of a node's list [SZ-12]; collision shapes,
+enabling, the class ids and the configuration's `cform` keys [SZ-13]; centre and radius, the human characters'
+weapon, the default's model read [SZ-14]; the refusal list [SZ-15]; the table of restrictions and unregistration
+[SZ-16]; the box test's plane directions for right-handed and mirrored boxes [SZ-17].
 
 ## 11. Unestablished
 
 - That the assertion failure of 2.1 step 2 ends the game (believed), and that no shipped spawn data reaches it
   (believed).
-- What unregistering a restrictor that was never registered does (2.3).
+- What the game does when unregistering raises its exception, and which restrictions answer yes to the
+  collection's query (2.3).
 - How often zones are scheduled (section 3).
 - The bounding sphere of a shape with no entries (5.1).
-- That nothing enables a restrictor after its spawning, so that no restrictor is a contact candidate (5.2,
-  believed).
-- What adds to a script zone's refusal list, if anything (5.3).
-- Which client classes answer the contact test's centre and radius other than by their model (5.4).
+- That nothing enables a plain, smart or script zone after its spawning, so that none is a contact candidate
+  (5.2, believed).
+- The condition under which psy-dog phantoms are enabled; the flag that keeps a dropped item disabled; when the
+  breaking, exploding, thrown and weapon-test disablings of 5.2.1 happen; that kinds not named in 5.2.1 are never
+  enabled (believed).
+- That an object of a default-answering kind without a model ends the game (believed), and whether a shipped one
+  exists (5.2).
+- That nothing adds to a script zone's refusal list (5.3, believed).
+- The box test of a flat box (5.4).
 - What else asks the further query of section 7.
 
 ## Provenance
 
-- Date: 2026-12-02.
+- Date: 2026-12-02; revised 2026-12-02 (sections 2.3, 5.2, 5.2.1, 5.2.2, 5.3 step 1, 5.4).
 - Edition: S.T.A.L.K.E.R.: Shadow of Chernobyl, Russian edition (GOG build); `xrGame.dll` and `XR_3DA.exe` as
   identified above; the archive file tree of `gamedata.db0` … `gamedata.dbd` extracted with the project's archive
   tool; `config\system.ltx` with its includes and section inheritance (ltx-config.md); `spawns\all.spawn` read as
@@ -307,13 +428,10 @@ the script zone's spawning [SZ-5]; destroying [SZ-6]; the script zone's update, 
   their spawning, update, release notice, contact handling and destroying, the anomalous zones' contact test) and
   of `XR_3DA.exe` (the engine object's spawning, destroying, scheduling query and enabling, the spatial query, the
   shape bounds and contact test, the contact part's update and release routine, the object list's destruction
-  queue); run-time type information read by a throwaway parser; the spawn records and configuration read by
-  throwaway readers; the shipped scripts' text. No binary was executed.
+  queue); for the revision also `xrGame.dll`'s collision shape and enabling places, the spawning of the kinds
+  they belong to, the centre and radius answers, the restriction table and its unregistration, and
+  `XR_3DA.exe`'s spatial index walk, placing and removal, the refusal routine's references and the box test's
+  plane construction (re-evaluated numerically); run-time type information read by a throwaway parser; the
+  spawn records and configuration read by throwaway readers; the shipped scripts' text. No binary was executed.
 - No leaked source code, derived engines, third-party engine documentation or recollection was used.
 
-## Gaps found in review
-
-- The box test of 5.4 forms each face plane's direction from the order of the box's corners, so "positive outside
-  the box" holds for a box whose three axes form a right-handed frame; for a mirrored (left-handed) box the planes
-  face inward and the test is not the one stated. What the test does then is not stated (the one shipped script
-  zone's box is right-handed).
