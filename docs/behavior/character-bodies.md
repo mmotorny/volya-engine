@@ -22,6 +22,8 @@ Builds on (not repeated):
   collision passes, merged groups, the step and the list of active objects;
 - `docs/behavior/physics-scope.md` (cited as `scope`; terms *body*, *shell*, *step*);
 - `docs/behavior/climbing.md` (cited as `climbing`): the climbing states of a character body (2.2);
+- `docs/behavior/object-visibility.md` (cited as `vis`): the engine's spatial index, the place update of a game
+  object and which objects get a client update in a frame (2.1, 2.3);
 - not approved, cited by name: collision damage PH-12 (`collision-damage.md`: what a creature's crash speeds and kept
   impact cause), ragdolls PH-15 (the death shell).
 
@@ -174,13 +176,19 @@ the box centred at the query centre with half size the radius on each axis, amon
 its **sphere** (below) is less than the radius plus the sphere's radius (strictly). The sphere used is the one last
 recorded in the index (below).
 
+**Attached objects** [Q7]. An object attached to a parent object (an item taken into an inventory or a hand, an
+object an anomalous zone takes) is taken out of the index, and put back when it becomes independent again, its
+sphere recorded anew (centre and radius taken anew, as below); while it is attached no refresh puts it back (`vis`
+2.1). So an attached object is never a candidate (**derived**).
+
 **The collidable mark** [Q4]. An object is marked collidable when it is made. Disabling it clears the mark; enabling
 it sets the mark only when the object has a collision form (without one the mark stays as it was). The anomalous
 zones also set the mark when their section is loaded. No other writer of the mark was found (**believed**: none
 exists). So, after each kind's spawn:
 
 - stalkers, monsters (the psy-dog phantom `SM_DOG_F` aside: it disables itself at its spawn; when it is enabled again
-  is **unestablished**), traders (`AI_TRD_S`, `AI_TRADE`), crows (`AI_CROW`), breakable objects (`O_BRKBL`), level
+  is **unestablished**; **Disputed in review:** established: it enables itself again when it appears, at the same
+  time as it is made visible), traders (`AI_TRD_S`, `AI_TRADE`), crows (`AI_CROW`), breakable objects (`O_BRKBL`), level
   changers (`LVL_CHNG`) and team base zones (`Z_TEAMBS`) are enabled at their spawn, so they are marked; ladders
   (`O_CLMBL`) keep the mark from their making; traders, crows, breakable objects, ladders, anomalous zones and level
   changers are not disabled after their spawn (**believed**: no disabling call was found among their routines);
@@ -189,7 +197,31 @@ exists). So, after each kind's spawn:
 - anomalous zones (the class ids `Z_*` other than `Z_TEAMBS`, and `ZS_*`) take the same spawn steps and then enable
   themselves, so they are marked;
 - hanging lamps (`O_HLAMP`) are enabled at their spawn when they have a collision form and disabled when they have
-  none.
+  none;
+- physics objects (`O_PHYS_S`, `P_SKELET`, `P_DSTRBL`), vehicles (`SCRPTCAR`, `C_HLCP_S`), inventory boxes
+  (`O_INVBOX`), stationary and mounted guns, items, weapons, grenades and artefacts are enabled at their spawn
+  [Q8], and each of them has a collision form then: the engine's spawn makes one for every object whose section has
+  a `cform` key, which every section of these kinds but the physics objects has, and the physics objects make their
+  own at their spawn before they are enabled [Q9]. So they are marked after their spawn (**derived**). Afterwards
+  [Q8, Q8a]:
+  - items, weapons, grenades and artefacts (every class of them) are disabled when they are attached to a parent
+    and enabled when they become independent again, so they are marked whenever they are free (**derived**),
+    except that an eatable item (food, drink, medkit, bandage, antirad) that fails a test of its own when it
+    becomes independent (**believed**: whether it is still usable) is disabled then and stays disabled.
+    **Disputed in review:** the test is established: the item passes when its section's `can_take` holds (true when
+    absent) and it has portions left. The exception is incomplete: ammunition (`AMMO`, `A_VOG25`, `A_OG7B`,
+    `A_M209`) with no rounds left is not enabled when it becomes independent either, stays disabled, and asks for its
+    own destruction when it is a local object;
+  - explosive items, grenades and vehicles are disabled when they explode; destroyable physics objects
+    (`P_DSTRBL`), vehicles and helicopters when they are destroyed; an object a whirlwind of a gravitational
+    anomaly destroys, when it is destroyed; a flying rocket (the launchers' grenades and rockets) by its contact
+    handler on some of its contacts (which: **unestablished**);
+  - a vehicle (`SCRPTCAR`) is enabled again by its scheduled update while it is in some state (which state is
+    **unestablished**);
+  - a weapon firing a grenade (those with a grenade launcher, and the RG-6) disables its holder and itself only
+    around a ray test of its own and enables both again after it;
+  - inventory boxes, plain physics objects (`O_PHYS_S`, `P_SKELET`) and stationary and mounted guns have no
+    disabling call of their own; an inventory box disables only the items it takes (which it holds attached).
 
 **What the index returns** [Q3]. The index is a loose octree. Its top cell is the cube of half size 1024 m about the
 origin; a cell's children are its eight octants (half its half size); a cell's **loose box** is its cube with the half
@@ -219,8 +251,9 @@ the sum of the radii), so the box drops none of them (**derived**).
 - the mincer kinds (`Z_MINCER`, `Z_GALANT`, `ZS_MINCE`, `ZS_GALAN`): centre the object's position, radius that of
   the collision form's sphere;
 - ladders: centre the object's position; radius the largest of three entries of its record's first shape read as a
-  box (`docs/formats/sav.md` 7.4.1, Shape): the first axis's x, the second axis's y and the third axis's z
-  (**believed**: that the first shape is a box);
+  box (`docs/formats/sav.md` 7.4.1, Shape): the first axis's x, the second axis's y and the third axis's z. The
+  shape's kind is not tested; every ladder record of `spawns\all.spawn` (232) has exactly one shape, a box [Q5,
+  D4]. What radius a ladder whose first shape is a sphere gets is **unestablished**;
 - hanging lamps: the bounding sphere of their visual model placed by their transform; without a visual model, centre
   the object's position and radius 10⁻⁵;
 - the spectator (`SPECT`): centre its position, radius 10⁻⁵.
@@ -237,9 +270,26 @@ frame, with the tolerance **0.25 m**, and its scheduled update, with the toleran
    least the tolerance or its centre differs from the recorded centre on some axis by at least the tolerance.
 
 So right after such an update the recorded sphere differs from the object's by less than the tolerance in radius and on
-each axis of its centre (**derived**). Which objects get the update each frame, and the order of the objects' updates
-relative to a creature's walking step within a frame, are **unestablished**; that every kind's updates include these
-common ones is **believed**.
+each axis of its centre (**derived**). That every kind's updates include these common ones is **believed** (`vis`
+2.3).
+
+**When the walking step runs** [W11, Q10, Q11]. The walking step is part of the creature's client update (stalkers and
+monsters alike): that update first takes the frame time, the engine's time since the creature's previous client update
+(whole milliseconds, × 0.001 s), then refreshes the creature's own sphere (above), and then, when the creature is
+locally controlled (**believed**: every creature in single-player play) and alive, runs its movement's step, which makes
+the walking step with that frame time. Which objects get a client update in a frame, and in what order, is `vis` 2.3: in
+single-player play the objects that asked for one since the previous frame's walk, in the order they asked, an object's
+parent first; each frame's scheduled updates come before that walk. So when a creature walks, the recorded sphere of
+another object is the one recorded at the latest of: its registration, its last scheduled update (this frame's
+included), and its last client update, which is this frame's when the object came before the creature in this frame's
+walk (**derived**). In single-player play an object whose processing is on and that is less than 30 m from the camera
+gets a client update in every frame; a creature or object farther away, not drawn and not of a kind that always asks
+gets one (a creature: walks) only in the frame after one of its scheduled updates (`vis` 2.3), with the frame time
+covering the time since its previous client update (**derived**). **Disputed in review:** not in the frame after:
+a scheduled update asks before that frame's walk (the walk takes the list of asks made since the previous walk, and the
+scheduled updates run before it), so the client update follows in the same frame's walk; only an ask made during a
+walk waits for the next frame's. The creature's first frame time after its spawn is
+**unestablished** (the time of its previous client update is not set before its first one).
 
 ### 3.3 The try
 
@@ -296,7 +346,9 @@ walking step sets it (3.2, items 4 and 5) and only the drive clears it, at its e
 allocator, is not cleared); only the branches above that name it, and the travel-point search, set it. So a
 creature's first drive takes the "placed" branch, which sets the kept travel point, unless that drive has no path
 points: then "placed" is cleared and the kept travel point stays unset, and a travel-point search made before it is
-first set measures `D` from leftover memory, with an outcome that is **unestablished** (**derived**).
+first set measures `D` from leftover memory (**derived**). That memory is a block of the engine's pool, which takes
+its blocks from the C runtime's heap and clears neither new blocks nor reused ones [P3]: it holds whatever the heap
+or an earlier object left there, so the reach of such a search, and its outcome, are **unestablished**.
 
 **The travel-point search** [W9, W9a, F1]. With `q` the body's feet, `k` the kept index (0 at first), `n` the number
 of points `P_0 … P_(n−1)`, segment `i` from `P_i` to `P_(i+1)` with unit direction `t_i`, and the reach `D` = 2 × the
@@ -454,7 +506,7 @@ objects (lifting, holding, throwing: the other `Tele_*` keys) is not part of thi
 
 ## 6. Dependencies outside this specification
 
-- Which objects get the engine's per-frame update, and the order of objects' updates within a frame (3.2).
+- Which objects get a client update in a frame, and their order (3.2): `vis` 2.3.
 - Which hits leave a push pending and how the body takes it (3.5; PH-9).
 - What the crash speeds and kept impact cause (PH-12); the death shell (PH-15).
 
@@ -499,11 +551,13 @@ A novice stalker of `l01_escape` walking to its seat (`walk` 7) at 1.8 m/s (**de
 - That the field tested at making is the parent; that the attach events are attaching and detaching (2.1, 2.2).
 - That the id field tested for an old corpse is the story id (2.2).
 - That the stalkers' and player's addition is the item in hand; that no other writer of the collidable mark exists and
-  that the listed kinds are not disabled after their spawn; when the psy-dog phantom is enabled again; that a ladder's
-  first shape is a box; which objects get the per-frame update, the order of updates relative to the walking step, and
-  that every kind's updates include the common ones (3.2).
+  that the listed kinds are not disabled after their spawn; when the psy-dog phantom is enabled again (**Disputed in
+  review:** established, 3.2); in which state
+  a vehicle's scheduled update enables it; on which contacts a flying rocket is disabled; the radius of a ladder
+  whose first shape is not a box; that every kind's updates include the common ones; a creature's first frame time
+  after its spawn (3.2).
 - What a travel-point search does when the kept travel point is still unset (after a first drive with no path
-  points) (3.4).
+  points): its reach comes from uncleared memory (3.4).
 - Which hits leave a push pending (3.5).
 - That no writer raises the count of the player's list; the fit test of the type routine (4.3).
 - That the burer's centre is its enemy; that the monster's list holds its telekinesis objects (5).
@@ -511,12 +565,15 @@ A novice stalker of `l01_escape` walking to its seat (`walk` 7) at 1.8 m/s (**de
 
 ## 11. Provenance
 
-- Date: 2026-12-02.
+- Date: 2026-12-02; revised 2026-12-02 (section 3.2: attached objects, the collidable mark of physics objects,
+  vehicles, inventory boxes, items, weapons and artefacts, the ladder's shape, when the walking step runs; section
+  3.4: the kept travel point's memory).
 - Edition: S.T.A.L.K.E.R.: Shadow of Chernobyl, Russian edition (GOG), archives `gamedata.db0` … `gamedata.dbd`
   (merged view); binaries `bin\xrGame.dll`, `bin\XR_3DA.exe` and `bin\xrCore.dll`.
 - Data examined: the configuration tree from `config\system.ltx` (every creature section with its `material`, the
   burer and poltergeist sections' `Tele_*` keys, `[monsters_common]`), `gamemtl.xr` (material names),
-  `spawns\all.spawn` (every record's custom data), the class registrations of the scripts (`class_registrator.script`).
+  `spawns\all.spawn` (every record's custom data, the ladder records' shapes), every configuration section's `class`
+  and `cform` keys, the class registrations of the scripts (`class_registrator.script`).
 - Analysis: static analysis of `bin\xrGame.dll` (headless decompilation and instruction listings with Ghidra) of the
   creatures' section loading, the making, switching and destroying of their bodies and its callers, the walking step
   and its object gathering, the try of a move and the step of one object alone, the drive along a path and the pending
@@ -525,18 +582,17 @@ A novice stalker of `l01_escape` walking to its seat (`walk` 7) at 1.8 m/s (**de
   use, the creatures' material keeper and their corpse rule, the travel-point searches and directions of the drive,
   the contact callbacks' material tests, the making of the movement and every writer of its "placed" mark and kept
   travel point, the fallbacks of the travel-point searches, the object kinds' sphere reports, spawns and disabling
-  calls, the ladder's radius, the object factory's class registrations; of `bin\XR_3DA.exe` the nearest-object
+  calls, the ladder's radius, the object factory's class registrations, the enabling and disabling calls of every
+  object class and the routines they belong to, the creatures' client update and the level's and game's frame steps;
+  of `bin\XR_3DA.exe` the nearest-object
   query, the spatial index (insertion, moving, box query, bounds), the objects' spheres, their refresh in the common
-  updates and their collidable mark, the shape form's bounds; of `bin\xrCore.dll` the engine's allocator; type
+  updates and their collidable mark, the shape form's bounds, attaching and detaching, the object list's per-frame
+  update and its requests, the frame steps' order; of `bin\xrCore.dll` the engine's allocator and pool; type
   information of the binaries' classes; constants read from the binaries. No execution or debugging; the game was not
   run. The checks in `checks/character-bodies/` reproduce every fact.
 - No leaked source code, derived projects or third-party documentation of the engine were used.
 
 ## Gaps found in review
 
-- The nearest-object query (3.2): an object is taken out of the engine's spatial index when it is attached to a
-  parent object (an item put into an inventory, a weapon taken in hand) and put back, its sphere recorded anew, when
-  it becomes independent again; so an attached object is never a candidate.
-- The collidable mark (3.2) of physics objects, vehicles, inventory boxes, items, weapons and artefacts after their
-  spawn is not stated: they are marked when made, but several of these kinds enable or disable themselves in their own
-  routines (spawn, being taken, thrown or used); which of them are marked when a creature walks by is not covered.
+- The collidable mark (3.2) of the player (`O_ACTOR`), of phantoms (`AI_PHANT`) and of searchlights (`O_SEARCH`) after
+  their spawn is not stated; the player's enabling at its spawn depends on a flag of its spawn record.

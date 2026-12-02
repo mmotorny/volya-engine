@@ -25,7 +25,9 @@ and `bin\xrGame.dll`; `data_levels.py` [L…] reads the shipped `level.cform` fi
 single-precision model of the spatial index written from section 2 and computes the worked examples;
 `checks/script-zones/rev2.py` [B13, B14] reads saved read-only static analysis of `bin\xrGame.dll` and
 `bin\XR_3DA.exe` (and `scripts\class_registrator.script`) for the further anomaly kind and the updating of a game
-object's place, with the detail of its tags SZ-19 and SZ-25. All checks pass.
+object's place, with the detail of its tags SZ-19 and SZ-25; `checks/character-bodies/checks.py` [Q7 … W11] reads
+the same saved analysis of `bin\XR_3DA.exe` and `bin\xrGame.dll` (and the configuration's sections) for an attached
+object's place and the objects that get a client update. All checks pass.
 
 ## 1. Place in the camera pass
 
@@ -54,8 +56,10 @@ Each entry of the index carries a **kind word**. The camera pass asks for entrie
 - **Game objects**: an object gets the renderable kind when it is made visible and has a model, and when it is
   detached from a parent object (it is then made visible, and gets the kind if it has a model); it loses the kind
   when it is made invisible, when it is attached to a parent (an item taken into an inventory or a hand, for
-  example), and when its configuration is loaded. So an object held by another object is not returned; how such
-  an object is drawn is outside this specification.
+  example), and when its configuration is loaded. An object attached to a parent is also taken out of the index
+  altogether, and put back when it becomes independent again, its sphere (2.2) taken anew then; while it is
+  attached, no update of its place puts it back [Q7]. So an object held by another object is not returned; how
+  such an object is drawn is outside this specification.
 - **Effect objects** (PD 7.1) start with no kind and get the renderable kind when they are first placed in the
   index (with their culling sphere, PD 7.1).
 - Entries of the physics simulation are kept in a separate index that this pass does not query [B1].
@@ -108,15 +112,31 @@ every axis) [B11]:
   index, and afterwards its place is updated only by the object's **place update**, which runs as part of the
   engine's client update of the object and of its scheduled update (every game class's client and scheduled
   updates call on to the engine's; static: each reaches them by direct calls, so **believed** on every path); no
-  query and nothing else updates places. The object list's per-frame update gives each object of its list one
-  client update per frame, an object's parent first. **Disputed in review:** not every object gets one each frame.
-  The per-frame update does nothing while the game is paused (unless it is forced) or when the frame's time step
-  is not above a small constant; an object whose processing is off gets no client update; and, unless device
-  flag 0x800 is set (then every object whose processing is on is walked), it walks only the objects that asked
-  for a client update since the previous walk, each at most once. An object asks at its spawning, in each of its
-  scheduled updates, when it is drawn, when it is attached to a parent, and in its own client update when it is
-  the level's current entity (or answers a query of its own); the walk's list is then emptied. Whether flag 0x800
-  is set by default is unestablished. The place update keeps up to 4 recorded positions of the
+  query and nothing else updates places (an object that becomes independent of a parent is placed anew, 2.1).
+- **Which objects get a client update** [Q10, Q11]. The object list's per-frame update does nothing while the game
+  is paused (unless it is forced, as while a level's objects are removed) or when the frame's time step is not above
+  10⁻⁷ s. Otherwise it walks a list of objects and gives each of them one client update, an object's parent first; an
+  object whose processing is off gets none, and none gets two in one frame. Which list it walks depends on device
+  flag 0x800 (off in the shipped default; the level clears it at the start of each of its frames when the game is
+  the single-player game, which has game type 1, and sets it otherwise): with the flag set, every object whose
+  processing is on; with it clear, the objects that **asked** for a client update since the previous walk, in the
+  order they asked, each once. Asks made during a walk are served by the next frame's walk. An object asks:
+  - when it is spawned, after each of its scheduled updates, when it is drawn, when it is attached to a parent or
+    becomes independent, and when its processing is switched on or off;
+  - in its own client update, after its place update: when its parent is the level's current view entity (in play,
+    the player: the items the player holds); otherwise when its kind always asks (the player's character, grenades,
+    bolts, the rockets of launchers), or, for anomalous zones and vehicles, while they are in a state that asks
+    (which states is **unestablished**); otherwise when its position is less than 30 m from the camera position
+    (squared distance below 900; **believed** the camera: the position handed to the sound system as the
+    listener's).
+
+  So in single-player play an object farther than 30 m from the camera, not drawn and not of a kind that always
+  asks gets a client update only in the frame after one of its scheduled updates. **Disputed in review:** not in
+  the frame after: a scheduled update's ask is made before that frame's walk, so it is served by the same frame's
+  walk; only asks made during a walk wait for the next frame's. In each frame the scheduled
+  updates run before the object walk (the game's frame step, which runs them unless the game is paused, comes
+  before the level's frame step, which runs the walk) [Q11].
+- **The place update** keeps up to 4 recorded positions of the
   object, each with the engine time (when a fifth is recorded the oldest is dropped), and with a threshold *t* of
   0.25 in the client update and 0.05 in the scheduled update (single precision, compared with the absolute
   differences):
@@ -128,8 +148,9 @@ every axis) [B11]:
      centre answer differs from the entry's centre by at least *t* on some axis; otherwise nothing.
 
   So an object that moves by less than *t* per axis from its last recorded position, with its centre and radius
-  answers within *t* of the entry's, keeps its place and sphere. Where in a class's own client or scheduled update
-  the place update runs (before or after the class moves the object) is **unestablished** here.
+  answers within *t* of the entry's, keeps its place and sphere. Stalkers and monsters run the place update first
+  in their client update, before they walk (`docs/behavior/character-bodies.md` 3.2) [W11]; where other classes'
+  own client or scheduled updates run it (before or after the class moves the object) is **unestablished** here.
 
 ### 2.4 The query
 
@@ -275,12 +296,14 @@ gets a full update in this frame. In the next pass with 7 results the index is 0
 - Which held items enlarge a character's radius (2.2). **Disputed in review:** established, the weapons (2.2).
 - Which kinds of object with an overridden sphere have a model, and so are ever returned (2.2).
 - The counter's value before the first level is unloaded (believed 0) (section 7).
-- Where within each class's client and scheduled update the place update runs (2.3).
+- Where within each class's client and scheduled update the place update runs, stalkers' and monsters' client
+  update aside (2.3).
+- Which states of anomalous zones and vehicles make them ask for a client update (2.3).
 
 ## 11. Provenance
 
 - Date: 2026-11-25; revised 2026-12-02 (sections 2.2, 2.3: the further anomaly kind; when a game object's place
-  is updated).
+  is updated; sections 2.1, 2.3: an attached object's place, which objects get a client update).
 - Edition: S.T.A.L.K.E.R.: Shadow of Chernobyl, Russian edition (GOG); binaries `bin\xrRender_R1.dll`,
   `bin\XR_3DA.exe`, `bin\xrGame.dll`; archives `gamedata.db0` … `gamedata.dbd` (merged view).
 - Data examined: `levels\*\level.cform` (header bounding boxes, 30 files).
