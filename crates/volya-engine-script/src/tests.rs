@@ -1582,8 +1582,8 @@ mod movement_sight_and_memory {
     }
 
     #[test]
-    fn the_fake_stalker_movement() {
-        section(checks::fake_movement);
+    fn stalker_movement_walking() {
+        section(checks::walking);
     }
 
     #[test]

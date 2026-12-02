@@ -44,7 +44,7 @@ pub struct Navigation {
     pub accessibility: Accessibility,
     /// Level vertices in increasing packed column and row, when the file
     /// does not store them so; `None` when it does.
-    order: Option<Vec<u32>>,
+    order: Option<Arc<[u32]>>,
 }
 
 impl Navigation {
@@ -77,14 +77,7 @@ impl Navigation {
                 ai.len()
             )));
         }
-        let sorted = (ai.packed_all())
-            .zip(ai.packed_all().skip(1))
-            .all(|(a, b)| a <= b);
-        let order = (!sorted).then(|| {
-            let mut order: Vec<u32> = (0..ai.len() as u32).collect();
-            order.sort_by_key(|&k| ai.packed(k));
-            order
-        });
+        let order = packed_order(&ai);
         Ok(Self {
             level_id,
             ai: Arc::new(ai),
@@ -150,29 +143,15 @@ impl Navigation {
         (k as usize) < self.ai.len()
     }
 
+    /// The level vertices in increasing packed column and row, when the
+    /// file does not store them so ([`packed_order`]).
+    pub fn order(&self) -> Option<&Arc<[u32]>> {
+        self.order.as_ref()
+    }
+
     /// The level vertices stored at packed column and row `p`.
     fn stacked(&self, p: u32) -> impl Iterator<Item = u32> + '_ {
-        let n = self.ai.len();
-        let key = |i: usize| match &self.order {
-            Some(o) => self.ai.packed(o[i]),
-            None => self.ai.packed(i as u32),
-        };
-        // The first index whose key is not below p.
-        let (mut lo, mut hi) = (0, n);
-        while lo < hi {
-            let mid = (lo + hi) / 2;
-            if key(mid) < Some(p) {
-                lo = mid + 1;
-            } else {
-                hi = mid;
-            }
-        }
-        (lo..n)
-            .take_while(move |&i| key(i) == Some(p))
-            .map(move |i| match &self.order {
-                Some(o) => o[i],
-                None => i as u32,
-            })
+        stacked(&self.ai, self.order.as_deref(), p)
     }
 
     /// A level vertex whose cell contains `position` (5.2), `None` when the
@@ -195,80 +174,142 @@ impl Navigation {
     }
 
     /// The level vertex for point `q` from start vertex `k0`
-    /// (object-visual-and-transform.md 4.4); `None` only on a level
-    /// without vertices.
+    /// ([`vertex_for_point`]).
     pub fn vertex_for_point(&self, k0: u32, q: [f32; 3]) -> Option<u32> {
-        let ai = &self.ai;
-        let [x, y, z] = q;
-        let height = |k: u32| ai.plane_height(k, x, z).unwrap_or(f32::NAN);
-        if let Some(p) = ai.packed_at(q) {
-            // Step 2.
-            if self.valid(k0) && ai.cell_contains(k0, q) {
-                return Some(k0);
-            }
-            // Step 3: the cell vertex.
-            let mut below: Option<(f32, u32)> = None;
-            let mut lowest: Option<(f32, u32)> = None;
-            for k in self.stacked(p) {
-                let h = height(k);
-                if h <= y && below.is_none_or(|(b, _)| h > b) {
-                    below = Some((h, k));
-                }
-                if lowest.is_none_or(|(l, _)| h < l) {
-                    lowest = Some((h, k));
-                }
-            }
-            if let Some((h1, k1)) = below.or(lowest) {
-                if !self.valid(k0) {
-                    return Some(k1);
-                }
-                let h0 = height(k0);
-                if (y <= h0 && y > h1) || (y > h0 && y > h1 && (y - h1) - (y - h0) <= 1.0) {
-                    return Some(k1);
-                }
-            }
-        }
-        // Step 4: the fallback.
-        let mut best: Option<(f32, u32)> = None;
-        let mut consider = |k: u32| {
-            let d = self.outline_distance(k, q);
-            if best.is_none_or(|(b, _)| d < b) {
-                best = Some((d, k));
-            }
-        };
-        if self.valid(k0) {
-            consider(k0);
-            let links = self.links.as_ref().and_then(|l| l.links(k0));
-            for k in links.into_iter().flatten().filter(|&k| self.valid(k)) {
-                consider(k);
-            }
-        } else {
-            (0..self.ai.len() as u32).for_each(consider);
-        }
-        best.map(|(_, k)| k)
+        vertex_for_point(
+            &self.ai,
+            self.links.as_deref(),
+            self.order.as_deref(),
+            k0,
+            q,
+        )
     }
+}
 
-    /// The distance from `q` to level vertex `k`'s cell outline: its four
-    /// corners placed on its plane, joined by four edges
-    /// (object-visual-and-transform.md 4.4 step 4, believed).
-    fn outline_distance(&self, k: u32, q: [f32; 3]) -> f32 {
-        let (Some(v), half) = (self.ai.position(k), self.ai.header.cell_size / 2.0) else {
-            return f32::INFINITY;
-        };
-        let corner = |dx: f32, dz: f32| {
-            let (x, z) = (v[0] + dx, v[2] + dz);
-            [x, self.ai.plane_height(k, x, z).unwrap_or(v[1]), z]
-        };
-        let corners = [
-            corner(-half, -half),
-            corner(half, -half),
-            corner(half, half),
-            corner(-half, half),
-        ];
-        (0..4)
-            .map(|i| segment_distance(q, corners[i], corners[(i + 1) % 4]))
-            .fold(f32::INFINITY, f32::min)
+/// The level vertices of `ai` in increasing packed column and row, when
+/// it does not store them so; `None` when it does.
+pub fn packed_order(ai: &LevelAi) -> Option<Arc<[u32]>> {
+    let sorted = (ai.packed_all())
+        .zip(ai.packed_all().skip(1))
+        .all(|(a, b)| a <= b);
+    (!sorted).then(|| {
+        let mut order: Vec<u32> = (0..ai.len() as u32).collect();
+        order.sort_by_key(|&k| ai.packed(k));
+        order.into()
+    })
+}
+
+/// The level vertices of `ai` stored at packed column and row `p`, with
+/// `order` as [`packed_order`] gives it.
+pub fn stacked<'a>(
+    ai: &'a LevelAi,
+    order: Option<&'a [u32]>,
+    p: u32,
+) -> impl Iterator<Item = u32> + 'a {
+    let n = ai.len();
+    let key = move |i: usize| match order {
+        Some(o) => ai.packed(o[i]),
+        None => ai.packed(i as u32),
+    };
+    // The first index whose key is not below p.
+    let (mut lo, mut hi) = (0, n);
+    while lo < hi {
+        let mid = (lo + hi) / 2;
+        if key(mid) < Some(p) {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
     }
+    (lo..n)
+        .take_while(move |&i| key(i) == Some(p))
+        .map(move |i| match order {
+            Some(o) => o[i],
+            None => i as u32,
+        })
+}
+
+/// The level vertex for point `q` from start vertex `k0`
+/// (object-visual-and-transform.md 4.4; level-graph.md 2.3) over `ai`,
+/// its `links` and its `order` ([`packed_order`]); `None` only on a level
+/// without vertices.
+pub fn vertex_for_point(
+    ai: &LevelAi,
+    links: Option<&LevelAiLinks>,
+    order: Option<&[u32]>,
+    k0: u32,
+    q: [f32; 3],
+) -> Option<u32> {
+    let valid = |k: u32| (k as usize) < ai.len();
+    let [x, y, z] = q;
+    let height = |k: u32| ai.plane_height(k, x, z).unwrap_or(f32::NAN);
+    if let Some(p) = ai.packed_at(q) {
+        // Step 2.
+        if valid(k0) && ai.cell_contains(k0, q) {
+            return Some(k0);
+        }
+        // Step 3: the cell vertex.
+        let mut below: Option<(f32, u32)> = None;
+        let mut lowest: Option<(f32, u32)> = None;
+        for k in stacked(ai, order, p) {
+            let h = height(k);
+            if h <= y && below.is_none_or(|(b, _)| h > b) {
+                below = Some((h, k));
+            }
+            if lowest.is_none_or(|(l, _)| h < l) {
+                lowest = Some((h, k));
+            }
+        }
+        if let Some((h1, k1)) = below.or(lowest) {
+            if !valid(k0) {
+                return Some(k1);
+            }
+            let h0 = height(k0);
+            if (y <= h0 && y > h1) || (y > h0 && y > h1 && (y - h1) - (y - h0) <= 1.0) {
+                return Some(k1);
+            }
+        }
+    }
+    // Step 4: the fallback.
+    let mut best: Option<(f32, u32)> = None;
+    let mut consider = |k: u32| {
+        let d = outline_distance(ai, k, q);
+        if best.is_none_or(|(b, _)| d < b) {
+            best = Some((d, k));
+        }
+    };
+    if valid(k0) {
+        consider(k0);
+        let links = links.and_then(|l| l.links(k0));
+        for k in links.into_iter().flatten().filter(|&k| valid(k)) {
+            consider(k);
+        }
+    } else {
+        (0..ai.len() as u32).for_each(consider);
+    }
+    best.map(|(_, k)| k)
+}
+
+/// The distance from `q` to level vertex `k`'s cell outline: its four
+/// corners placed on its plane, joined by four edges
+/// (object-visual-and-transform.md 4.4 step 4, believed).
+fn outline_distance(ai: &LevelAi, k: u32, q: [f32; 3]) -> f32 {
+    let (Some(v), half) = (ai.position(k), ai.header.cell_size / 2.0) else {
+        return f32::INFINITY;
+    };
+    let corner = |dx: f32, dz: f32| {
+        let (x, z) = (v[0] + dx, v[2] + dz);
+        [x, ai.plane_height(k, x, z).unwrap_or(v[1]), z]
+    };
+    let corners = [
+        corner(-half, -half),
+        corner(half, -half),
+        corner(half, half),
+        corner(-half, half),
+    ];
+    (0..4)
+        .map(|i| segment_distance(q, corners[i], corners[(i + 1) % 4]))
+        .fold(f32::INFINITY, f32::min)
 }
 
 /// The distance from `q` to the segment `a`–`b`.

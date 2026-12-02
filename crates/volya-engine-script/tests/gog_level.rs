@@ -338,10 +338,7 @@ fn start() -> Option<(GameScripts, Rc<RefCell<LevelState>>)> {
         .start_level(Level {
             name: Some(b"l01_escape".to_vec()),
             bounding_volume: (header.bbox_min, header.bbox_max),
-            vertices: Some(LevelVertices {
-                ai: Arc::new(ai),
-                links: Arc::new(links),
-            }),
+            vertices: Some(LevelVertices::new(Arc::new(ai), Arc::new(links))),
         })
         .unwrap();
     Some((scripts, state))

@@ -2202,6 +2202,7 @@ impl NewGameLoad {
             Some(LevelVertices {
                 ai: Arc::clone(&n.ai),
                 links: Arc::clone(links),
+                order: n.order().cloned(),
             })
         });
         let spawned = earlier(self.spawned.as_ref(), "objects")?;

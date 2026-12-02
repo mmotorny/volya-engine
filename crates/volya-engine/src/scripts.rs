@@ -519,7 +519,8 @@ pub fn client_spawning(
 /// heading (our reading of M 4); the player's inventory and money between
 /// the scripts and the character state ([`sync_player`]); unless the game
 /// is `paused`, each
-/// object's scheduled update ([`scheduled_updates`]); the objects that
+/// object's scheduled update ([`scheduled_updates`]), then the stalkers'
+/// walking and turning (stalker-movement.md 6.1, 6.4); the objects that
 /// went offline or were removed released and destroyed (L 5.5), the
 /// removed ones' server objects released (script API J), those
 /// that came online spawned (M 2.1); the player's use action on the object
@@ -565,6 +566,7 @@ pub fn level_frame(
     if !paused {
         scheduled_updates(scripts, now as u32)?;
     }
+    scripts.scripts().stalker_movement_frame(now as u32, paused);
     let changes = level.take_script_changes();
     // The scripts' objects among them (one left out of the scripts' spawning
     // has none).

@@ -4,8 +4,8 @@
 //! The online stalkers and monsters of a New Game of the Russian edition
 //! (BYOA) drawn where their engine objects are (sav.md 7.4.1, Creature
 //! update; script API M 4): an `esc_lager` campfire stalker spawned in the
-//! scripts, which send him to the campfire seat 45,947 (stalker-movement.md 7; placed there
-//! at once by the fake movement, FAKE(#1234)) is drawn at the seat, the
+//! scripts, which send him to the campfire seat 45,947 (stalker-movement.md 7; he walks
+//! there) is drawn at the seat, the
 //! items shown on him with him, while the trader stays drawn at his
 //! record's transform with its online height (object-visual-and-transform.md
 //! 4.1). Skips when `VOLYA_GOG_INSTALLER` is unset.
@@ -119,8 +119,7 @@ fn a_stalker_the_scripts_move_is_drawn_where_his_engine_object_is() {
     // Spawned in the scripts unbound: the engine spawns no stalker in the
     // scripts yet (TODO(#1077)), so his root holds no scheme's actions and
     // its own would steer him. The scripts send him to the campfire seat
-    // under script control (stalker-movement.md 7), and the fake movement
-    // at his think step's end places him there (FAKE(#1234)).
+    // under script control (stalker-movement.md 7), and he walks there.
     let scripts = app.game_scripts().unwrap();
     let spawned_already = scripts.objects().borrow().get(stalker).is_some();
     assert!(!spawned_already, "spawned in the scripts already");
@@ -149,9 +148,34 @@ fn a_stalker_the_scripts_move_is_drawn_where_his_engine_object_is() {
     );
     let got = s.exec("=control", code.as_bytes()).unwrap();
     assert_eq!(got, [Value::Boolean(true)], "under script control");
-    s.fake_stalker_movement(stalker);
+    // His movement's two updates (under script control his think step
+    // doesn't run it): the level path, then the detail path.
+    s.stalker_movement_update(stalker);
+    s.stalker_movement_update(stalker);
     // Drawn where he spawned until the frame.
     assert_eq!(app.level().unwrap().placement(k), Some(spawned));
+    let shared = std::rc::Rc::clone(app.game_scripts().unwrap().objects());
+    let finished = || {
+        let objects = shared.borrow();
+        let s = objects
+            .get(stalker)
+            .and_then(|o| o.movement.stalker.as_ref());
+        s.and_then(|s| s.movement.detail.as_ref())
+            .is_some_and(|d| d.finished())
+    };
+    let mut walked = 0;
+    // The level's frames here run paused, so its movement's frames are
+    // made here, 16 ms apart from the last, with an update every 6.
+    let mut now = shared.borrow().movement_frame_at.unwrap_or(0);
+    let s = app.game_scripts().unwrap().scripts();
+    while !finished() && walked < 1_000 {
+        if walked % 6 == 0 {
+            s.stalker_movement_update(stalker);
+        }
+        now += 16;
+        s.stalker_movement_frame(now, false);
+        walked += 1;
+    }
     frames(&mut app, &mut input, 2);
     if let AppState::Menu { menu, .. } = app.state() {
         panic!("left the level: {:?}", menu.error);

@@ -16,13 +16,12 @@
 //! follows them (TODO(#1129)), the straight walk under restrictions is
 //! outside the scripts (TODO(#1130)), no one perceives (TODO(#1131)). A
 //! member whose answer needs such a part raises a script error naming its
-//! issue; one whose state the engine keeps answers from it. Until stalker
-//! movement (CH-10, #1233) lands, a lightweight fake places a stalker at
-//! the end of its level path at once ([`Scripts::fake_stalker_movement`];
-//! every spot is marked FAKE(#1234)).
+//! issue; one whose state the engine keeps answers from it. A stalker's
+//! movement (CH-10, `volya_engine_core::stalker_movement`) follows its
+//! movement and sight requests ([`GameObjects::stalker_movement_update`],
+//! [`GameObjects::stalker_movement_frame`]).
 
 use volya_engine_formats::cp1251;
-use volya_engine_formats::level_ai::LevelAi;
 use volya_engine_formats::model;
 
 use super::members::{Call, boolean, member, number};
@@ -34,8 +33,12 @@ use crate::values::{Vector, to_bits32, to_f32};
 use volya_engine_core::config::{Config, value};
 use volya_engine_core::motion_playback::{AnimatedModel, Clock, Notified};
 use volya_engine_core::simulation::level_graph::{Accessibility, LevelGraph, LevelPathStep};
-use volya_engine_core::simulation::restrictions;
+use volya_engine_core::simulation::{navigation, restrictions};
 use volya_engine_core::stalker_motions::{Outcome, StalkerModel, StalkerMotions, StalkerState};
+use volya_engine_core::stalker_movement::{
+    Ground, Movement, MovementConfig, MovementSpeeds, PathPoint, Paths, Request, Sight, Situation,
+    detail_path,
+};
 
 /// The largest 32-bit float (conventions).
 pub const FLT_MAX: f32 = f32::MAX;
@@ -46,13 +49,6 @@ pub const STANDING: i32 = 1;
 pub const STAND: i32 = 2;
 pub const DANGER: i32 = 0;
 pub const NO_PATH: i32 = 3;
-
-/// The level path's path type (`game_object.level_path`, CH-10 3.1).
-pub const LEVEL_PATH: i32 = 1;
-
-/// How far above its level vertex's plane an object is placed
-/// (object-visual-and-transform.md 4.1 step 5).
-pub const ABOVE_PLANE: f32 = 0.001;
 
 /// `set_item`'s queue size and interval when not given (10.1).
 pub const DEFAULT_QUEUE_SIZE: i32 = -1;
@@ -137,8 +133,13 @@ pub struct ObjectTarget {
 pub struct StalkerParts {
     pub request: MovementRequest,
     /// The current states, which the movement update moves toward the
-    /// request (CH-10; TODO(#1129): nothing moves them).
+    /// request (CH-10 3.4; the path type the working one).
     pub current: MovementStates,
+    /// What its section gives its movement (CH-10 1.2), `None` without
+    /// a `movement_speeds` key.
+    pub config: Option<std::rc::Rc<MovementConfig>>,
+    /// Its movement (CH-10).
+    pub movement: Movement,
     /// Whether the path is marked to be rebuilt (3, 4.1).
     pub path_outdated: bool,
     pub sight: SightRequest,
@@ -147,9 +148,6 @@ pub struct StalkerParts {
     pub ignore_monster_threshold: f32,
     pub max_ignore_monster_distance: f32,
     pub object_target: Option<ObjectTarget>,
-    /// FAKE(#1234): the fake movement placed it at its destination vertex;
-    /// its path is completed until marked to be rebuilt.
-    pub arrived: bool,
 }
 
 /// A fighter's patrol path (4.1): indices −1 for "none".
@@ -279,7 +277,10 @@ pub(super) fn float_or(system: Option<&Config>, section: &[u8], key: &str, defau
 /// What an object reads from its section when it loads: a monster its
 /// panic threshold (11.3, a missing key fatal: the report's description is
 /// the error); a stalker its ignore thresholds as their `restore_` members
-/// set them (our choice: their first values are unestablished).
+/// set them (our choice: their first values are unestablished) and its
+/// movement's speeds and torso limits (CH-10 1.2; a missing speed fatal,
+/// without a `movement_speeds` key none: ours, 1.2 doesn't say), its body
+/// and head facing as its placement does (CH-10 6.4: minus the yaw).
 pub(crate) fn load(o: &mut GameObject, system: Option<&Config>) -> Result<(), String> {
     let section = o.section.clone().unwrap_or_default();
     if let Some(monster) = &mut o.movement.monster {
@@ -293,7 +294,25 @@ pub(crate) fn load(o: &mut GameObject, system: Option<&Config>) -> Result<(), St
     if let Some(s) = &mut o.movement.stalker {
         s.ignore_monster_threshold = float_or(system, &section, "ignore_monster_threshold", 1.0);
         s.max_ignore_monster_distance = float_or(system, &section, "max_ignore_distance", 0.0);
+        let name = cp1251::decode(&section);
+        let speeds = system
+            .and_then(|c| c.get(&name, "movement_speeds"))
+            .flatten()
+            .map(|v| v.trim().to_owned());
+        if let (Some(system), Some(speeds)) = (system, speeds) {
+            let speeds = MovementSpeeds::read(system, &speeds)?;
+            let degrees = |key| system.get(&name, key).flatten().map(value::float);
+            let config = MovementConfig::new(
+                speeds,
+                degrees("max_left_torso_angle"),
+                degrees("max_right_torso_angle"),
+            );
+            s.config = Some(std::rc::Rc::new(config));
+        }
+        let k = o.placement[2];
+        s.movement.spawn(-k[0].atan2(k[2]));
     }
+    sync_headings(o);
     Ok(())
 }
 
@@ -451,11 +470,11 @@ fn stalker_movement(class: EngineClass, ctx: &Context) -> EngineClass {
     });
     member(class, ctx, "head_orientation", |c| {
         let o = c.object()?;
-        let Some(head) = o.stalker.as_ref().map(|s| s.head_heading.0) else {
+        let head = o.stalker.as_ref().map(|s| (s.head_heading.0, s.head_pitch));
+        let Some((head, pitch)) = head else {
             return Ok(vec![c.new_vector([FLT_MAX; 3])]);
         };
-        // TODO(#1129): the head's pitch isn't kept: 0.
-        let d = crate::values::direction_of(-head, -0.0);
+        let d = crate::values::direction_of(-head, -pitch);
         Ok(vec![c.new_vector([d.x, d.y, d.z])])
     })
 }
@@ -530,14 +549,15 @@ fn paths(class: EngineClass, ctx: &Context) -> EngineClass {
         }
         none()
     });
-    // FAKE(#1234): a stalker's path is completed once the fake placed it at
-    // its destination, until the path is marked to be rebuilt; no other
-    // fighter's path is built (TODO(#1129)).
+    // A stalker's path (CH-10); no other fighter's path is built
+    // (TODO(#1129)).
     let class = member(class, ctx, "path_completed", |c| {
         let o = c.object()?;
-        let outdated = (o.movement.fighter.as_ref()).is_some_and(|f| f.path_outdated);
-        let arrived = (o.movement.stalker.as_ref()).is_some_and(|s| s.arrived && !s.path_outdated);
-        Ok(boolean(arrived && !outdated))
+        let f = o.movement.fighter.as_ref();
+        let outdated = f.is_some_and(|f| f.path_outdated || f.detail_path_outdated);
+        let completed = (o.movement.stalker.as_ref())
+            .is_some_and(|s| !s.path_outdated && s.movement.path_completed());
+        Ok(boolean(completed && !outdated))
     });
     let class = member(class, ctx, "location_on_path", |c| {
         if matches!(c.arg(1), Value::Nil) {
@@ -547,15 +567,24 @@ fn paths(class: EngineClass, ctx: &Context) -> EngineClass {
         if o.movement.fighter.is_none() {
             return Ok(number(-1));
         }
+        let d = to_f32(c.number(0)?);
+        let o = c.object()?;
         let p = position(o);
-        let (stalker, vertex) = (o.movement.stalker.is_some(), o.level_vertex);
+        let vertex = o.level_vertex;
+        let stalker = o.movement.stalker.as_ref();
+        let on_path = stalker.and_then(|s| s.movement.detail.as_ref()?.location(d));
+        let is_stalker = stalker.is_some();
         let out = c.arg(1).clone();
         c.o.set(&out, Vector::new(p[0], p[1], p[2]));
-        // FAKE(#1234): a stalker never has a detail path, and without one
-        // the result is its level vertex (CH-10 5.4). Another fighter's
-        // without one is a number of its movement state, unestablished
-        // which (TODO(#1129)).
-        if stalker {
+        // A stalker's detail path beyond its current point gives that
+        // point's level vertex; without one the result is its level vertex
+        // (CH-10 5.4). Another fighter's without one is a number of its
+        // movement state, unestablished which (TODO(#1129)).
+        if let Some((q, k)) = on_path {
+            c.o.set(&out, Vector::new(q[0], q[1], q[2]));
+            return Ok(number(k));
+        }
+        if is_stalker {
             return Ok(number(vertex));
         }
         Err(unavailable(c, 1129))
@@ -835,130 +864,254 @@ fn items(class: EngineClass, ctx: &Context) -> EngineClass {
     })
 }
 
-/// The way a fake movement takes ([`fake_movement_update`]): from the
-/// fighter's parts, its start vertex, its destination vertex and its
-/// detail path's desired end position, the destination and end position
-/// reached and the level path found, or `None` when no level path is
-/// found.
-pub type Route<'a> =
-    dyn FnMut(&mut FighterParts, u32, u32, [f32; 3]) -> Option<(u32, [f32; 3])> + 'a;
+/// The level paths of one stalker's movement (CH-10's [`Paths`]): the
+/// level graph under its restrictions (character-paths.md 3 – 6.1).
+struct StalkerPaths<'a> {
+    graph: LevelGraph<'a>,
+    order: Option<&'a [u32]>,
+    restrictions: restrictions::Restrictions<'a>,
+    border: &'a [u32],
+    step: &'a mut LevelPathStep,
+    level_path: &'a mut Option<Vec<u32>>,
+    log: &'a mut Vec<String>,
+}
 
-/// FAKE(#1234): stalker movement (CH-10, #1233). At an update of a living
-/// stalker whose movement is enabled (CH-10 3.1; not disabled, as its
-/// first value is unestablished), its current states are those of a
-/// stalker without an unfinished detail path (3.4): standing still, with
-/// the target body and mental states (and path type, believed). Told to
-/// walk or run a level path without a desired position (3.3: with one the
-/// path ends at that position), its level path is built as the level path
-/// type builds it (character-paths.md 6.1, states 4 and 5): the
-/// destination made accessible and the level path searched under its
-/// restrictions by `route`. When one is found, it is placed at once where
-/// that path ends: at the detail path's end position's x and z (the
-/// destination vertex's unless 6.1 replaced it), [`ABOVE_PLANE`] over the
-/// destination vertex's plane (object-visual-and-transform.md 4.1 step
-/// 5), its level vertex the destination, body and head facing the desired
-/// direction's x–z heading when one is set ((0, 1) when its squared length
-/// is below 0.001, 5.1), else as they were. Its path then counts as
-/// completed (X 4.1) until marked to be rebuilt. Without a level path it
-/// stays where it is (6.1: state 4). Simplified: no detail path, no
-/// walking or turning, no game vertex change.
-pub fn fake_movement_update(o: &mut GameObject, ai: Option<&LevelAi>, route: &mut Route) {
-    let alive = o.entity.as_ref().is_none_or(|e| e.health > 0.0);
-    let start = o.level_vertex;
-    let (Some(s), Some(f)) = (&mut o.movement.stalker, &mut o.movement.fighter) else {
-        return;
-    };
-    if !alive || f.movement_enabled == Some(false) {
-        return;
+impl Paths for StalkerPaths<'_> {
+    fn level_vertex_of(&mut self, position: [f32; 3]) -> Option<u32> {
+        restrictions::level_vertex_of(&self.graph, position)
     }
-    let r = &s.request;
-    s.current = MovementStates {
-        body_state: r.target.body_state,
-        movement_type: STAND,
-        mental_state: r.target.mental_state,
-        path_type: r.target.path_type,
-    };
-    let walks = r.target.movement_type != STAND && r.target.path_type == LEVEL_PATH;
-    let Some(vertex) = (r.dest_level_vertex).filter(|_| walks && !r.desired_position_set) else {
-        return;
-    };
-    if s.arrived && !s.path_outdated && !f.path_outdated {
-        return;
+
+    fn vertex_position(&mut self, vertex: u32) -> Option<[f32; 3]> {
+        self.graph.ai.position(vertex)
     }
-    let Some(position) = ai.and_then(|ai| ai.position(vertex)) else {
-        return;
-    };
-    let Some((vertex, [x, _, z])) = route(f, start, vertex, position) else {
-        s.arrived = false;
-        return;
-    };
-    let Some(height) = ai.and_then(|ai| ai.plane_height(vertex, x, z)) else {
-        return;
-    };
-    let heading = r.desired_direction_set.then(|| {
-        let [dx, _, dz] = r.desired_direction;
-        if dx * dx + dz * dz < 0.001 {
-            0.0
-        } else {
-            dx.atan2(dz)
+
+    fn accessible_destination(&mut self, vertex: u32, end: [f32; 3]) -> Option<(u32, [f32; 3])> {
+        let r = &self.restrictions;
+        let d = r.accessible_destination(&self.graph, self.border, vertex, end)?;
+        Some((d.vertex, d.end_position))
+    }
+
+    fn level_path(&mut self, start: u32, goal: u32) -> Option<Vec<u32>> {
+        let r = &self.restrictions;
+        let path = r.level_path(&self.graph, self.border, self.step, start, goal);
+        self.level_path.clone_from(&path);
+        path
+    }
+
+    fn detail_path(&mut self, build: &detail_path::Build) -> Option<Vec<PathPoint>> {
+        // character-paths.md 5: the border disabled while it is built,
+        // when the start vertex is accessible.
+        let mut disabled = self.graph.accessibility.clone();
+        let start = build.level_path.first().copied()?;
+        if self.restrictions.accessible_vertex(&self.graph, start) {
+            disabled.clear(self.border);
         }
-    });
-    s.arrived = true;
-    s.path_outdated = false;
-    f.path_outdated = false;
-    let heading = heading
-        .or_else(|| o.fighter.as_ref().map(|f| f.body_heading.0))
-        .unwrap_or(0.0);
-    o.placement = model::transform([x, height + ABOVE_PLANE, z], [0.0, -heading, 0.0]);
-    o.level_vertex = vertex;
-    if let Some(f) = &mut o.fighter {
-        f.body_heading = (heading, heading);
+        let ground = Ground {
+            graph: LevelGraph {
+                accessibility: &disabled,
+                ..self.graph
+            },
+            order: self.order,
+        };
+        detail_path::build(&ground, build)
     }
-    if let Some(s) = &mut o.stalker {
-        s.head_heading = (heading, heading);
+
+    fn log(&mut self, message: String) {
+        self.log.push(message);
     }
 }
 
+/// The movement request as CH-10 reads it.
+fn core_request(r: &MovementRequest) -> Request {
+    Request {
+        body_state: r.target.body_state,
+        movement_type: r.target.movement_type,
+        mental_state: r.target.mental_state,
+        path_type: r.target.path_type,
+        detail_path_type: r.detail_path_type,
+        desired_position: r.desired_position_set.then_some(r.desired_position),
+        desired_direction: r.desired_direction_set.then_some(r.desired_direction),
+        dest_level_vertex: r.dest_level_vertex,
+    }
+}
+
+/// The sight request as CH-10 reads it, `None` before any `set_sight`.
+fn core_sight(s: &SightRequest) -> Option<Sight> {
+    (s.sight_type != -1).then_some(Sight {
+        sight_type: s.sight_type,
+        vector: s.vector,
+        a: s.a,
+    })
+}
+
+/// The headings and the head's pitch the members and the motions read,
+/// from the movement.
+fn sync_headings(o: &mut GameObject) {
+    let Some(m) = o.movement.stalker.as_ref().map(|s| &s.movement) else {
+        return;
+    };
+    let (body, head) = (m.body, m.head);
+    if let Some(f) = &mut o.fighter {
+        f.body_heading = (body.heading, body.target_heading);
+    }
+    if let Some(s) = &mut o.stalker {
+        s.head_heading = (head.heading, head.target_heading);
+        s.head_pitch = head.pitch;
+    }
+}
+
+fn translation(m: &model::Mat4) -> [f32; 3] {
+    [m[3][0], m[3][1], m[3][2]]
+}
+
 impl GameObjects {
-    /// FAKE(#1234): object `id`'s [`fake_movement_update`] over the
-    /// level graph, its level path built under its restrictions
-    /// (character-paths.md 5, 6.1). Without a level graph nothing moves.
-    pub fn fake_movement(&mut self, id: u16) {
+    /// Object `id`'s movement at an update (CH-10 3.1, 6.2, 6.3), a
+    /// living stalker's, over the level graph under its restrictions
+    /// (character-paths.md 5, 6.1): the marks to rebuild its path taken,
+    /// its current states set for the members. Without a level graph or
+    /// its section's speeds nothing moves. Its movement is enabled unless
+    /// disabled (X 4.2: its first value is unestablished). Gives the lines
+    /// for the log.
+    pub fn stalker_movement_update(&mut self, id: u16) -> Vec<String> {
+        let mut log = Vec::new();
         let Some(vertices) = self.level_graph.clone() else {
-            return;
+            return log;
         };
         let Some((out, inside)) = self.combined_restrictions(id) else {
-            return;
-        };
-        let restrictors = &mut self.restrictors;
-        let Some(o) = self.objects.get_mut(&id) else {
-            return;
+            return log;
         };
         let accessibility = Accessibility::default();
-        let g = LevelGraph {
+        let graph = LevelGraph {
             ai: &vertices.ai,
             links: &vertices.links,
             accessibility: &accessibility,
         };
-        let mut route = |f: &mut FighterParts, start: u32, goal: u32, end: [f32; 3]| {
-            let border = restrictors.border(&g, &out, &inside);
-            let r = restrictors.restrictions(&out, &inside);
-            let d = r.accessible_destination(&g, &border, goal, end)?;
-            let path = r.level_path(&g, &border, &mut f.level_path_step, start, d.vertex);
-            f.level_path = path.clone();
-            path.map(|_| (d.vertex, d.end_position))
+        let border = self.restrictors.border(&graph, &out, &inside);
+        let restrictors = &self.restrictors;
+        let Some(o) = self.objects.get_mut(&id) else {
+            return log;
         };
-        fake_movement_update(o, Some(&vertices.ai), &mut route);
+        let alive = o.entity.as_ref().is_none_or(|e| e.health > 0.0);
+        let (position, level_vertex) = (position(o), o.level_vertex);
+        let (Some(s), Some(f)) = (&mut o.movement.stalker, &mut o.movement.fighter) else {
+            return log;
+        };
+        let Some(config) = s.config.clone().filter(|_| alive) else {
+            return log;
+        };
+        let at = Situation {
+            position,
+            level_vertex,
+            enabled: f.movement_enabled != Some(false),
+            outdated: s.path_outdated || f.path_outdated || f.detail_path_outdated,
+        };
+        if at.enabled {
+            s.path_outdated = false;
+            f.path_outdated = false;
+            f.detail_path_outdated = false;
+        }
+        let mut paths = StalkerPaths {
+            graph,
+            order: vertices.order.as_deref(),
+            restrictions: restrictors.restrictions(&out, &inside),
+            border: &border,
+            step: &mut f.level_path_step,
+            level_path: &mut f.level_path,
+            log: &mut log,
+        };
+        let mut request = core_request(&s.request);
+        let sight = core_sight(&s.sight);
+        s.movement
+            .update(&config, &mut request, sight, at, &mut paths);
+        s.request.desired_position_set = request.desired_position.is_some();
+        let m = &s.movement;
+        s.current = MovementStates {
+            body_state: m.current.body_state,
+            movement_type: m.current.movement_type,
+            mental_state: m.current.mental_state,
+            path_type: m.working.path_type,
+        };
+        sync_headings(o);
+        log
+    }
+
+    /// One frame of `dt` seconds of the living stalkers' movement (CH-10
+    /// 6.1, 6.4), in increasing id: each walks along its detail path and
+    /// turns, its placement set from its position and body heading (the
+    /// rotation by its body heading alone); one that moved has its level
+    /// vertex brought up to date (level-graph.md 2.3: the vertex search
+    /// from its vertex for its position's x and z and its centre's y).
+    /// TODO(#1536): its game vertex follows.
+    pub fn stalker_movement_frame(&mut self, dt: f32) {
+        let vertices = self.level_graph.clone();
+        for o in self.objects.values_mut() {
+            let alive = o.entity.as_ref().is_none_or(|e| e.health > 0.0);
+            if !alive || o.destroying || o.parent.is_some() {
+                continue;
+            }
+            let enabled =
+                (o.movement.fighter.as_ref()).is_none_or(|f| f.movement_enabled != Some(false));
+            let from = translation(&o.placement);
+            let Some(s) = (o.movement.stalker.as_mut()).filter(|s| s.config.is_some()) else {
+                continue;
+            };
+            let moved = s.movement.frame(dt, from, enabled);
+            let heading = s.movement.body.heading;
+            let p = moved.unwrap_or(from);
+            o.placement = model::transform(p, [0.0, -heading, 0.0]);
+            if moved.is_some()
+                && let Some(v) = &vertices
+            {
+                let centre = o.visual.as_ref().map_or([0.0; 3], |v| v.centre);
+                let y = model::transform_point(&o.placement, centre)[1];
+                let k = navigation::vertex_for_point(
+                    &v.ai,
+                    Some(&v.links),
+                    v.order.as_deref(),
+                    o.level_vertex,
+                    [p[0], y, p[2]],
+                );
+                if let Some(k) = k {
+                    o.level_vertex = k;
+                }
+            }
+            sync_headings(o);
+        }
     }
 }
 
 impl Scripts {
-    /// FAKE(#1234): object `id`'s stalker movement at the end of its think
-    /// step, after its decision planner (CH-10 conventions;
-    /// [`GameObjects::fake_movement`]).
-    pub fn fake_stalker_movement(&mut self, id: u16) {
+    /// Object `id`'s movement at the end of its think step, after its
+    /// decision planner (CH-10 conventions;
+    /// [`GameObjects::stalker_movement_update`]), its lines written to the
+    /// log.
+    pub fn stalker_movement_update(&mut self, id: u16) {
+        let Some(basics) = self.game_object_state.as_ref() else {
+            return;
+        };
+        let log = basics.objects.borrow_mut().stalker_movement_update(id);
+        if log.is_empty() {
+            return;
+        }
+        if let Ok(r) = self.registered() {
+            let mut services = r.services.borrow_mut();
+            for line in log {
+                services.console.log_mut().write(&line);
+            }
+        }
+    }
+
+    /// The stalkers' movement of a frame at `now` ms, unless the game is
+    /// `paused` ([`GameObjects::stalker_movement_frame`]), its duration
+    /// the time since the last frame (none at the first).
+    pub fn stalker_movement_frame(&mut self, now: u32, paused: bool) {
         if let Some(basics) = self.game_object_state.as_ref() {
-            basics.objects.borrow_mut().fake_movement(id);
+            let mut objects = basics.objects.borrow_mut();
+            let last = objects.movement_frame_at.replace(now);
+            if let Some(last) = last.filter(|_| !paused) {
+                let dt = now.wrapping_sub(last) as f32 / 1000.0;
+                objects.stalker_movement_frame(dt);
+            }
         }
     }
 }
@@ -966,8 +1119,7 @@ impl Scripts {
 /// What the stalker motion update reads of stalker `o` (stalker-motions.md
 /// 1): its current states and its body's and head's headings as the
 /// engine keeps them.
-// TODO(#1129): its speed, path and sight turning are the movement's
-// (CH-10), whose fake (#1234) keeps it still: no path, not turning. TODO(#1132):
+// TODO(#1524): the speed table's entries. TODO(#1132):
 // the item in hand and the object handler are CH-20's: none. TODO(#1249):
 // no critical wound (CH-21). TODO(#1248): silent for the head (CH-25).
 fn stalker_state(o: &GameObject) -> StalkerState {
@@ -976,6 +1128,10 @@ fn stalker_state(o: &GameObject) -> StalkerState {
     let head = o.stalker.as_ref().map_or((0.0, 0.0), |s| s.head_heading);
     let state =
         |v: Option<i32>, fallback: u8| v.and_then(|v| u8::try_from(v).ok()).unwrap_or(fallback);
+    let movement = o.movement.stalker.as_ref().map(|s| &s.movement);
+    let path_yaw = movement
+        .and_then(|m| m.detail.as_ref()?.segment_heading())
+        .unwrap_or(body.0);
     StalkerState {
         body_state: state(states.map(|s| s.body_state), STANDING as u8),
         movement_type: state(states.map(|s| s.movement_type), STAND as u8),
@@ -984,6 +1140,9 @@ fn stalker_state(o: &GameObject) -> StalkerState {
         body_target_yaw: body.1,
         head_yaw: head.0,
         head_target_yaw: head.1,
+        speed: movement.map_or(0.0, |m| m.speed),
+        path_yaw,
+        sight_turning: movement.is_some_and(|m| m.turning),
         ..StalkerState::default()
     }
 }
@@ -1058,8 +1217,11 @@ impl Scripts {
                 kind: crate::ErrorKind::Fatal,
                 message: e.to_string(),
             })?;
-        if let (Some(yaw), Some(f)) = (out.body_target_yaw, o.fighter.as_mut()) {
-            f.body_heading.1 = yaw;
+        if let Some(yaw) = out.body_target_yaw {
+            s.movement.body.target_heading = yaw;
+            if let Some(f) = o.fighter.as_mut() {
+                f.body_heading.1 = yaw;
+            }
         }
         Ok(Some(out))
     }

@@ -447,6 +447,8 @@ pub struct Stalker {
     pub wounded: bool,
     /// Its second current and target headings (believed its head's).
     pub head_heading: (f32, f32),
+    /// Its head's current pitch (CH-10 6.4).
+    pub head_pitch: f32,
     /// Its memory's choices, which its planner reads
     /// (docs/behavior/stalker-planner.md 1.2): nothing chooses them yet
     /// (CH-15, TODO(#1131)).
@@ -753,6 +755,8 @@ pub struct GameObjects {
     pub level_graph: Option<crate::level::LevelVertices>,
     /// The level's registered restrictors (character-paths.md 2.1).
     pub restrictors: restrictors::Restrictors,
+    /// The time of the stalkers' last movement frame, ms.
+    pub movement_frame_at: Option<u32>,
     /// Spawn data awaiting `net_Spawn`, by token.
     pending: HashMap<u32, (SpawnData, Option<u16>)>,
     next_token: u32,

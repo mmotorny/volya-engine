@@ -6,9 +6,9 @@
 //! beginners' village campfire of `l01_escape`, given its campfire job's
 //! restrictions as `xr_gulag` gives them, reads its restrictions and
 //! accessibility through the scripts and walks to its seat 45,947 under
-//! them (its level path searched with its border disabled; placed at the
-//! path's end at once by the fake movement, FAKE(#1234)). Skips when
-//! `VOLYA_GOG_INSTALLER` is unset.
+//! them (its level path searched with its border disabled, the detail
+//! path built over it, walked frame by frame, docs/behavior/stalker-movement.md
+//! 4 – 6). Skips when `VOLYA_GOG_INSTALLER` is unset.
 
 #![cfg(not(target_arch = "wasm32"))]
 
@@ -221,18 +221,56 @@ fn the_campfire_novice_walks_to_its_seat_under_its_jobs_restrictions() {
          s:script(true, 'volya_test')"
     );
     s.exec("=go", code.as_bytes()).unwrap();
-    s.fake_stalker_movement(id);
+    // Under script control its think step doesn't run its movement: its
+    // two updates are made here, the level path searched at the first, the
+    // detail path built at the second (character-paths.md 6.1).
+    s.stalker_movement_update(id);
+    s.stalker_movement_update(id);
+    {
+        let objects = shared.borrow();
+        let o = objects.get(id).unwrap();
+        // 9: the level path, 12 vertices.
+        let path = o.movement.fighter.as_ref().unwrap().level_path.clone();
+        assert_eq!(
+            path.unwrap(),
+            [
+                43_968, 43_967, 43_966, 43_965, 43_964, 43_963, 43_962, 43_961, 43_960, 44_627,
+                45_289, 45_947
+            ]
+        );
+        let m = &o.movement.stalker.as_ref().unwrap().movement;
+        assert_eq!(m.state, 7, "following its detail path");
+    }
+    // It walks there frame by frame (stalker-movement.md 6.1): 6.1 m at
+    // 1.1 m/s, with its turns.
+    let finished = || {
+        let objects = shared.borrow();
+        let m = &objects
+            .get(id)
+            .unwrap()
+            .movement
+            .stalker
+            .as_ref()
+            .unwrap()
+            .movement;
+        m.detail.as_ref().is_some_and(|d| d.finished())
+    };
+    let mut walked = 0;
+    // The level's frames here run paused, so its movement's frames are
+    // made here, 16 ms apart from the last, with an update every 6.
+    let mut now = shared.borrow().movement_frame_at.unwrap_or(0);
+    let s = app.game_scripts().unwrap().scripts();
+    while !finished() && walked < 1_000 {
+        if walked % 6 == 0 {
+            s.stalker_movement_update(id);
+        }
+        now += 16;
+        s.stalker_movement_frame(now, false);
+        walked += 1;
+    }
     let objects = shared.borrow();
     let o = objects.get(id).unwrap();
-    // 9: the level path, 12 vertices.
-    let path = o.movement.fighter.as_ref().unwrap().level_path.clone();
-    assert_eq!(
-        path.unwrap(),
-        [
-            43_968, 43_967, 43_966, 43_965, 43_964, 43_963, 43_962, 43_961, 43_960, 44_627, 45_289,
-            45_947
-        ]
-    );
+    assert!(walked > 300, "it walked for {walked} frames");
     assert_eq!(o.level_vertex, 45_947);
     let [x, _, z, _] = o.placement[3];
     assert!(

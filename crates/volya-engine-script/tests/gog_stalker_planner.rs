@@ -52,9 +52,13 @@ fn the_campfire_novice_reaches_the_scripts_actions() {
     assert_eq!(got, [Value::from("kamp1@esc_lager")], "the active section");
     // The clock well past the 3 s of the enemy rule (1.2).
     let mut now = 10_000;
-    let mut waiting = false;
-    for update in 0..20 {
-        now += 100;
+    let (mut waiting, mut waited) = (false, 0);
+    for update in 0..200 {
+        // Five frames of 20 ms of its movement (stalker-movement.md 6.1).
+        for _ in 0..5 {
+            now += 20;
+            scripts.scripts().stalker_movement_frame(now as u32, false);
+        }
         scripts
             .services()
             .borrow_mut()
@@ -83,11 +87,15 @@ fn the_campfire_novice_reaches_the_scripts_actions() {
             "update {update}: danger"
         );
         // Until on its vertex, "go to position" first; then "wait" keeps
-        // running (8 step 4; FAKE(#1234): the stalker is on its seat after
-        // the first think step that gives it its destination).
+        // running (8 step 4; the stalker walks to its seat over the
+        // frames between its updates).
         if waiting {
             assert_eq!(plan, [WAIT, ACTION_ALIFE_PLANNER], "update {update}'s plan");
             assert_eq!(current, Some(WAIT), "update {update} runs");
+            waited += 1;
+            if waited == 5 {
+                break;
+            }
         } else if current == Some(WAIT) {
             assert_eq!(plan, [WAIT, ACTION_ALIFE_PLANNER], "update {update}'s plan");
             waiting = true;

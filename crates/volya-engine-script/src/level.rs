@@ -47,6 +47,17 @@ pub const PHANTOM_SECTION: &str = "m_phantom";
 pub struct LevelVertices {
     pub ai: Arc<LevelAi>,
     pub links: Arc<LevelAiLinks>,
+    /// The vertices in increasing packed column and row, when `ai` does
+    /// not store them so (`navigation::packed_order`).
+    pub order: Option<Arc<[u32]>>,
+}
+
+impl LevelVertices {
+    /// The vertices of `ai` with their `links`.
+    pub fn new(ai: Arc<LevelAi>, links: Arc<LevelAiLinks>) -> Self {
+        let order = volya_engine_core::simulation::navigation::packed_order(&ai);
+        LevelVertices { ai, links, order }
+    }
 }
 
 /// The level being played (conventions), as the functions read it.

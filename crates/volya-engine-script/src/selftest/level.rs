@@ -89,10 +89,10 @@ pub fn grid() -> LevelVertices {
             links.push((l, cover));
         }
     }
-    LevelVertices {
-        ai: Arc::new(LevelAi::new(header, &positions)),
-        links: Arc::new(LevelAiLinks::new(&links)),
-    }
+    LevelVertices::new(
+        Arc::new(LevelAi::new(header, &positions)),
+        Arc::new(LevelAiLinks::new(&links)),
+    )
 }
 
 /// The patrol path of 8.2, and a path without points.

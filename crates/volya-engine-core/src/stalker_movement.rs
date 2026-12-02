@@ -1,0 +1,1118 @@
+// SPDX-FileCopyrightText: 2026 Maksym Motorny
+// SPDX-License-Identifier: BSD-3-Clause
+
+//! Stalker movement (docs/behavior/stalker-movement.md, CH-10, cited by
+//! section): the speeds of `[stalker_movement_speeds]` and the travel
+//! table built from them (1, 2), the movement update that turns the
+//! movement request into current states and speeds over the level path
+//! pipeline (3, 4; docs/behavior/character-paths.md 6.1), the detail path
+//! ([`detail_path`], 5), walking along it and the turning of body and head
+//! (6).
+//!
+//! [`Movement`] keeps one stalker's state. [`Movement::update`] is the
+//! scheduled update's part (3.1, 6.2, 6.3), [`Movement::frame`] the
+//! per-frame part (6.1, 6.4). What they need of the level and of the
+//! stalker's restrictions comes through [`Paths`].
+//!
+//! Left to others: the stand-path flag is switched only by the combat
+//! planner's action 35 (CH-18), which doesn't exist yet, so it stays off;
+//! the script-control step (3.1 step 3) is CH-24's; the game and patrol
+//! path pipelines are CH-9's (4); the body that moves a walking stalker is
+//! PH-22's (6.1 step 3).
+
+pub mod detail_path;
+
+#[cfg(test)]
+mod tests;
+
+use std::f32::consts::{FRAC_PI_2, FRAC_PI_4, FRAC_PI_8, PI, TAU};
+
+use volya_engine_formats::ltx::{Config, value};
+
+pub use detail_path::{Ground, PathPoint};
+
+/// Body states, movement types and mental states (the scripts' numbers,
+/// X 3).
+pub const CROUCH: i32 = 0;
+pub const STANDING: i32 = 1;
+pub const WALK: i32 = 0;
+pub const RUN: i32 = 1;
+pub const STAND: i32 = 2;
+pub const DANGER: i32 = 0;
+pub const FREE: i32 = 1;
+pub const PANIC: i32 = 2;
+
+/// The path types (3.1).
+pub const GAME_PATH: i32 = 0;
+pub const LEVEL_PATH: i32 = 1;
+pub const PATROL_PATH: i32 = 2;
+pub const NO_PATH: i32 = 3;
+
+/// The travel code bits (2).
+pub const CODE_STAND: u32 = 0x01;
+pub const CODE_WALK: u32 = 0x02;
+pub const CODE_RUN: u32 = 0x04;
+pub const CODE_STANDING: u32 = 0x08;
+pub const CODE_CROUCH: u32 = 0x10;
+pub const CODE_DANGER: u32 = 0x40;
+pub const CODE_FREE: u32 = 0x80;
+pub const CODE_PANIC: u32 = 0x100;
+pub const CODE_FORWARD: u32 = 0x8000_0000;
+/// The second direction bit (believed backward).
+pub const CODE_SECOND_DIRECTION: u32 = 0x4000_0000;
+
+/// The path-building states of the level path type
+/// (character-paths.md 6.1): none, search the level path, take it, build
+/// the detail path, follow it, the destination reached.
+pub const STATE_NONE: i32 = -1;
+pub const STATE_SEARCH: i32 = 4;
+pub const STATE_TAKE: i32 = 5;
+pub const STATE_BUILD: i32 = 6;
+pub const STATE_FOLLOW: i32 = 7;
+pub const STATE_COMPLETED: i32 = 8;
+
+/// The keys of `[stalker_movement_speeds]` (1.1), in the order they are
+/// read (ours: the table's).
+pub const SPEED_KEYS: [&str; 19] = [
+    "danger_crouch_walk_forward",
+    "danger_crouch_walk_backward",
+    "danger_crouch_walk_left",
+    "danger_crouch_walk_right",
+    "danger_crouch_run_forward",
+    "danger_crouch_run_backward",
+    "danger_crouch_run_left",
+    "danger_crouch_run_right",
+    "danger_stand_walk_forward",
+    "danger_stand_walk_backward",
+    "danger_stand_walk_left",
+    "danger_stand_walk_right",
+    "danger_stand_run_forward",
+    "danger_stand_run_backward",
+    "danger_stand_run_left",
+    "danger_stand_run_right",
+    "free_stand_walk_forward",
+    "free_stand_run_forward",
+    "panic_stand_run_forward",
+];
+
+/// The torso limits when their keys are absent, degrees (1.2).
+const DEFAULT_MAX_LEFT_TORSO: f32 = 90.0;
+const DEFAULT_MAX_RIGHT_TORSO: f32 = 60.0;
+
+/// Body turn rates without a path: danger, otherwise (3.4).
+const STILL_DANGER_BODY_RATE: f32 = TAU;
+const STILL_BODY_RATE: f32 = FRAC_PI_2;
+/// Head turn rates: free under the standing torso rule, danger or panic
+/// (3.4).
+const FREE_HEAD_RATE: f32 = FRAC_PI_2;
+const ALERT_HEAD_RATE: f32 = 3.0 * FRAC_PI_2;
+/// The request's defaults (3.1).
+const DEFAULT_BODY_RATE: f32 = TAU;
+const DEFAULT_HEAD_RATE: f32 = 3.0 * FRAC_PI_2;
+/// A moving entry's largest difference from the segment heading (3.4).
+const SEGMENT_SLACK: f32 = PI / 16.0;
+/// The body turn rate while a free stalker stops to turn (3.4).
+const STOP_TO_TURN_RATE: f32 = PI;
+/// A heading "within" its target (3.4, 6.3).
+const HEADING_EPSILON: f32 = 0.001;
+/// The run test's look-ahead, metres, and largest turn (3.5).
+const RUN_LOOK_AHEAD: f32 = 2.0;
+const RUN_TURN: f32 = 3.0 * FRAC_PI_8;
+/// A segment shorter than this has no direction (3.5) and a hop this
+/// short ends the path (6.1).
+const SHORT: f32 = 0.001;
+/// The shortest frame walked, seconds (6.1).
+const MIN_DT: f32 = 1e-5;
+/// A speed below this is none (6.3).
+const STILL_SPEED: f32 = 1e-7;
+/// The vertical part of the walking direction: its limit and the value it
+/// is limited to (6.1).
+const STEEP: f32 = 0.9;
+const STEEP_LIMITED: f32 = 0.8;
+/// The two angles from the body heading whose sum makes the body turn
+/// the way the head looks (6.4).
+const OPPOSITE_SUM: f32 = 3.14059;
+
+/// An angle brought into [−π, π].
+pub fn normalised(a: f32) -> f32 {
+    let mut a = a % TAU;
+    if a > PI {
+        a -= TAU;
+    } else if a < -PI {
+        a += TAU;
+    }
+    a
+}
+
+/// The heading of the horizontal direction (`dx`, `dz`) (conventions).
+pub fn heading(dx: f32, dz: f32) -> f32 {
+    dx.atan2(dz)
+}
+
+/// The pitch of direction `d` (conventions; positive looks down).
+pub fn pitch(d: [f32; 3]) -> f32 {
+    let h = (d[0] * d[0] + d[2] * d[2]).sqrt();
+    -(d[1] / h).atan()
+}
+
+fn sub(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
+    [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
+}
+
+fn length(a: [f32; 3]) -> f32 {
+    (a[0] * a[0] + a[1] * a[1] + a[2] * a[2]).sqrt()
+}
+
+fn distance(a: [f32; 3], b: [f32; 3]) -> f32 {
+    length(sub(a, b))
+}
+
+/// The speeds of a stalker's `movement_speeds` section (1.1), in
+/// [`SPEED_KEYS`] order.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct MovementSpeeds(pub [f32; 19]);
+
+impl MovementSpeeds {
+    /// Section `section` of `system`, each key read without a presence
+    /// test (1.2): a missing section or key is the report's description
+    /// (ltx-config).
+    pub fn read(system: &Config, section: &str) -> Result<Self, String> {
+        let Some(found) = system.section(section) else {
+            return Err(format!("Can't open section '{section}'"));
+        };
+        let mut speeds = [0.0; 19];
+        for (speed, key) in speeds.iter_mut().zip(SPEED_KEYS) {
+            *speed = match found.get(key) {
+                Some(Some(v)) => value::float(v),
+                Some(None) => 0.0,
+                None => return Err(format!("Can't find variable {key} in [{section}]")),
+            };
+        }
+        Ok(Self(speeds))
+    }
+
+    /// The speed of key `key`.
+    pub fn of(&self, key: &str) -> f32 {
+        SPEED_KEYS
+            .iter()
+            .position(|k| *k == key)
+            .map_or(0.0, |i| self.0[i])
+    }
+}
+
+/// A travel entry (2).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct TravelEntry {
+    pub code: u32,
+    /// Metres per second.
+    pub speed: f32,
+    /// Radians per second: the trajectory's turning circles have radius
+    /// speed / path turn rate.
+    pub path_turn_rate: f32,
+    /// Radians per second: how fast the body heading follows (6.4).
+    pub body_turn_rate: f32,
+}
+
+/// The travel table (2): its entries in increasing code.
+#[derive(Clone, Debug, PartialEq)]
+pub struct TravelTable {
+    entries: Vec<TravelEntry>,
+}
+
+impl TravelTable {
+    /// The 17 entries of 2 from `speeds`.
+    pub fn new(speeds: &MovementSpeeds) -> Self {
+        let s = |key: &str| speeds.of(key);
+        let entry = |code, speed, path_turn_rate, body_turn_rate| TravelEntry {
+            code,
+            speed,
+            path_turn_rate,
+            body_turn_rate,
+        };
+        let mut entries = vec![
+            entry(0x89, 0.0, FRAC_PI_4, TAU),
+            entry(0x109, 0.0, TAU, TAU),
+            entry(0x49, 0.0, TAU, TAU),
+            entry(0x91, 0.0, TAU, TAU),
+            entry(0x111, 0.0, TAU, TAU),
+            entry(0x51, 0.0, TAU, TAU),
+            entry(
+                0x8000_008a,
+                s("free_stand_walk_forward"),
+                FRAC_PI_8,
+                FRAC_PI_4,
+            ),
+            entry(
+                0x8000_008c,
+                s("free_stand_run_forward"),
+                PI / 16.0,
+                FRAC_PI_8,
+            ),
+            entry(
+                0x8000_010c,
+                s("panic_stand_run_forward"),
+                PI / 16.0,
+                FRAC_PI_8,
+            ),
+        ];
+        let danger = [
+            (0x4a, s("danger_stand_walk_forward"), TAU),
+            (0x52, s("danger_crouch_walk_forward"), PI),
+            (0x4c, s("danger_stand_run_forward"), TAU),
+            (0x54, s("danger_crouch_run_forward"), TAU),
+        ];
+        for top in [CODE_FORWARD, CODE_SECOND_DIRECTION] {
+            for &(code, speed, body) in &danger {
+                entries.push(entry(top | code, speed, 100.0 * PI, body));
+            }
+        }
+        entries.sort_by_key(|e| e.code);
+        Self { entries }
+    }
+
+    /// The entries in increasing code.
+    pub fn entries(&self) -> &[TravelEntry] {
+        &self.entries
+    }
+
+    /// The entry of `code`.
+    pub fn entry(&self, code: u32) -> Option<TravelEntry> {
+        let i = self.entries.binary_search_by_key(&code, |e| e.code).ok()?;
+        Some(self.entries[i])
+    }
+
+    /// The candidates of `masks` in candidate order (5.3) and the fastest
+    /// allowed one (5.1): those whose code has no bit outside the wanted
+    /// mask; first those that fit the allowed mask too, in decreasing code,
+    /// then the others in increasing code. Of equal speeds the fastest is
+    /// the first in increasing code (ours).
+    pub fn candidates(&self, masks: Masks) -> (Vec<TravelEntry>, Option<TravelEntry>) {
+        let fits = |e: &&TravelEntry, mask: u32| e.code & !mask == 0;
+        let wanted: Vec<&TravelEntry> = self
+            .entries
+            .iter()
+            .filter(|e| fits(e, masks.wanted))
+            .collect();
+        let mut order: Vec<TravelEntry> = (wanted.iter().rev())
+            .filter(|e| fits(e, masks.allowed))
+            .map(|e| **e)
+            .collect();
+        let fastest = (wanted.iter()).filter(|e| fits(e, masks.allowed)).fold(
+            None::<TravelEntry>,
+            |best, e| match best {
+                Some(b) if b.speed >= e.speed => Some(b),
+                _ => Some(**e),
+            },
+        );
+        order.extend(
+            (wanted.iter())
+                .filter(|e| !fits(e, masks.allowed))
+                .map(|e| **e),
+        );
+        (order, fastest)
+    }
+}
+
+/// The travel masks (3.2).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Masks {
+    pub allowed: u32,
+    pub wanted: u32,
+}
+
+/// The mask of the working states (3.2).
+pub fn mask(body_state: i32, movement_type: i32, mental_state: i32) -> u32 {
+    let mut m = CODE_FORWARD;
+    m |= if body_state == STANDING {
+        CODE_STANDING
+    } else {
+        CODE_CROUCH
+    };
+    m |= match mental_state {
+        DANGER => CODE_DANGER,
+        FREE => CODE_FREE,
+        _ => CODE_PANIC,
+    };
+    match movement_type {
+        WALK => m |= CODE_WALK,
+        RUN => m |= CODE_RUN,
+        _ => m = (m & !(CODE_FORWARD | CODE_SECOND_DIRECTION)) | CODE_STAND,
+    }
+    m
+}
+
+/// The masks of the working states, and whether they switch shortest
+/// choice on (3.2).
+pub fn masks(body_state: i32, movement_type: i32, mental_state: i32) -> (Masks, bool) {
+    let m = mask(body_state, movement_type, mental_state);
+    if mental_state == DANGER {
+        let masks = Masks {
+            allowed: m,
+            wanted: m | CODE_STAND,
+        };
+        (masks, false)
+    } else {
+        let masks = Masks {
+            allowed: m | CODE_STAND,
+            wanted: m | CODE_STAND | CODE_WALK,
+        };
+        (masks, true)
+    }
+}
+
+/// What a stalker's section gives its movement (1.2): the travel table of
+/// its `movement_speeds` (one per section name, shared) and its torso
+/// limits, radians.
+#[derive(Clone, Debug, PartialEq)]
+pub struct MovementConfig {
+    pub speeds: MovementSpeeds,
+    pub table: TravelTable,
+    pub max_left_torso_angle: f32,
+    pub max_right_torso_angle: f32,
+}
+
+impl MovementConfig {
+    /// From `speeds` and the stalker section's `max_left_torso_angle` and
+    /// `max_right_torso_angle` (degrees, `None` when absent).
+    pub fn new(speeds: MovementSpeeds, left: Option<f32>, right: Option<f32>) -> Self {
+        MovementConfig {
+            table: TravelTable::new(&speeds),
+            speeds,
+            max_left_torso_angle: left.unwrap_or(DEFAULT_MAX_LEFT_TORSO).to_radians(),
+            max_right_torso_angle: right.unwrap_or(DEFAULT_MAX_RIGHT_TORSO).to_radians(),
+        }
+    }
+}
+
+/// The movement request (X 3) as the update reads it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Request {
+    pub body_state: i32,
+    pub movement_type: i32,
+    pub mental_state: i32,
+    pub path_type: i32,
+    pub detail_path_type: i32,
+    pub desired_position: Option<[f32; 3]>,
+    pub desired_direction: Option<[f32; 3]>,
+    pub dest_level_vertex: Option<u32>,
+}
+
+impl Default for Request {
+    /// The request's defaults (3.1): standing, stand, danger, no path,
+    /// line, nothing desired.
+    fn default() -> Self {
+        Request {
+            body_state: STANDING,
+            movement_type: STAND,
+            mental_state: DANGER,
+            path_type: NO_PATH,
+            detail_path_type: 0,
+            desired_position: None,
+            desired_direction: None,
+            dest_level_vertex: None,
+        }
+    }
+}
+
+/// The current states the stalker reports (3.4).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CurrentStates {
+    pub body_state: i32,
+    pub movement_type: i32,
+    pub mental_state: i32,
+}
+
+impl CurrentStates {
+    /// The states of travel code `code` (3.4).
+    pub fn of(code: u32) -> Self {
+        CurrentStates {
+            body_state: if code & CODE_STANDING != 0 {
+                STANDING
+            } else {
+                CROUCH
+            },
+            mental_state: if code & CODE_DANGER != 0 {
+                DANGER
+            } else if code & CODE_FREE != 0 {
+                FREE
+            } else {
+                PANIC
+            },
+            movement_type: match code & 0x7 {
+                CODE_STAND => STAND,
+                CODE_WALK => WALK,
+                _ => RUN,
+            },
+        }
+    }
+}
+
+/// A heading and pitch with their targets (6.4).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Orientation {
+    pub heading: f32,
+    pub pitch: f32,
+    pub target_heading: f32,
+    pub target_pitch: f32,
+}
+
+/// The sight request (X 6.1) as the update reads it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Sight {
+    pub sight_type: i32,
+    pub vector: Option<[f32; 3]>,
+    /// Flag *A* (believed "turn the torso only").
+    pub a: bool,
+}
+
+/// The sight types (X 6.3).
+pub const SIGHT_CURRENT_DIRECTION: i32 = 0;
+pub const SIGHT_PATH_DIRECTION: i32 = 1;
+pub const SIGHT_DIRECTION: i32 = 2;
+
+/// A detail path being followed (5.4, 6.1).
+#[derive(Clone, Debug, PartialEq)]
+pub struct DetailPath {
+    pub points: Vec<PathPoint>,
+    /// The current point.
+    pub current: usize,
+}
+
+impl DetailPath {
+    /// Whether the last point is current (6.1).
+    pub fn finished(&self) -> bool {
+        self.current + 1 >= self.points.len()
+    }
+
+    /// The x–z heading of the current segment, `None` past the end.
+    pub fn segment_heading(&self) -> Option<f32> {
+        let a = self.points.get(self.current)?.position;
+        let b = self.points.get(self.current + 1)?.position;
+        Some(heading(b[0] - a[0], b[2] - a[2]))
+    }
+
+    /// `location_on_path(d)` (X 4.2; 5.4): beyond the current point, the
+    /// first later point whose segment from the one before is longer than
+    /// `d`, or the last; its position and level vertex. `None` when no
+    /// point lies beyond the current one.
+    pub fn location(&self, d: f32) -> Option<([f32; 3], u32)> {
+        let later = self.points.get(self.current + 1..)?;
+        let last = later.last()?;
+        let found = (self.current + 1..self.points.len())
+            .find(|&i| distance(self.points[i - 1].position, self.points[i].position) > d)
+            .map_or(last, |i| &self.points[i]);
+        Some((found.position, found.vertex))
+    }
+}
+
+/// What the movement needs of the level and of the stalker's
+/// restrictions (CH-8, CH-9).
+pub trait Paths {
+    /// The level vertex of `position` (3.3; CH-9).
+    fn level_vertex_of(&mut self, position: [f32; 3]) -> Option<u32>;
+    /// The position of level vertex `vertex`.
+    fn vertex_position(&mut self, vertex: u32) -> Option<[f32; 3]>;
+    /// The level path type's reset (character-paths.md 6.1): destination
+    /// `vertex` and end position `end` made accessible.
+    fn accessible_destination(&mut self, vertex: u32, end: [f32; 3]) -> Option<(u32, [f32; 3])>;
+    /// The level path search (character-paths.md 5) from `start` to
+    /// `goal`.
+    fn level_path(&mut self, start: u32, goal: u32) -> Option<Vec<u32>>;
+    /// The detail path built over the level path (5), the stalker's
+    /// restrictions' border disabled (character-paths.md 5).
+    fn detail_path(&mut self, build: &detail_path::Build) -> Option<Vec<PathPoint>>;
+    /// A message for the log.
+    fn log(&mut self, message: String);
+}
+
+/// The stalker as the update sees it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Situation {
+    pub position: [f32; 3],
+    pub level_vertex: u32,
+    /// Its movement is enabled (X 4.2).
+    pub enabled: bool,
+    /// Its path was marked to be rebuilt since the last update (X 3, 4,
+    /// 5).
+    pub outdated: bool,
+}
+
+/// What the level path pipeline is built toward (3.3).
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Destination {
+    vertex: Option<u32>,
+    desired_position: Option<[f32; 3]>,
+    desired_direction: Option<[f32; 3]>,
+    path_type: i32,
+}
+
+/// One stalker's movement (3, 6).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Movement {
+    /// The working state (3.1 step 1).
+    pub working: Request,
+    masks: Option<Masks>,
+    shortest: bool,
+    /// The stand-path flag (3.1): off when the movement is created, left
+    /// as it is by reinitialisation, switched only by the combat planner's
+    /// action 35 (CH-18).
+    pub stand_path: bool,
+    /// The path-building state (character-paths.md 6).
+    pub state: i32,
+    /// The path is marked to be rebuilt.
+    outdated: bool,
+    destination: Option<Destination>,
+    /// The destination and end position the pipeline builds toward
+    /// (character-paths.md 6.1's reset).
+    target: Option<(u32, [f32; 3])>,
+    /// The level path found (character-paths.md 5).
+    pub level_path: Option<Vec<u32>>,
+    pub detail: Option<DetailPath>,
+    /// The current states (3.4).
+    pub current: CurrentStates,
+    /// The speed, metres per second (3.4, 6.1).
+    pub speed: f32,
+    pub body_turn_rate: f32,
+    pub head_turn_rate: f32,
+    pub body: Orientation,
+    pub head: Orientation,
+    /// The standing torso rule is on (3.4, 6.3).
+    pub torso_rule: bool,
+    /// The torso rule's turning flag (6.3; CH-11's sight turning flag).
+    pub turning: bool,
+    /// The stand point the stalker left (3.4: a point it left is no
+    /// longer new).
+    left_stand_point: Option<usize>,
+    /// The heading of its last move (6.2).
+    last_move_heading: Option<f32>,
+    /// The sight flag *A* of the sight running, `None` when none runs
+    /// (6.5).
+    pub sight_a: Option<bool>,
+}
+
+impl Default for Movement {
+    fn default() -> Self {
+        Movement {
+            working: Request::default(),
+            masks: None,
+            shortest: false,
+            stand_path: false,
+            state: STATE_NONE,
+            outdated: true,
+            destination: None,
+            target: None,
+            level_path: None,
+            detail: None,
+            current: CurrentStates {
+                body_state: STANDING,
+                movement_type: STAND,
+                mental_state: DANGER,
+            },
+            speed: 0.0,
+            body_turn_rate: DEFAULT_BODY_RATE,
+            head_turn_rate: DEFAULT_HEAD_RATE,
+            body: Orientation::default(),
+            head: Orientation::default(),
+            torso_rule: true,
+            turning: false,
+            left_stand_point: None,
+            last_move_heading: None,
+            sight_a: None,
+        }
+    }
+}
+
+impl Movement {
+    /// At spawn (6.4): body and head headings, current and target, minus
+    /// the creature's yaw `yaw`, normalised; the pitches 0.
+    pub fn spawn(&mut self, yaw: f32) {
+        let h = normalised(-yaw);
+        let o = Orientation {
+            heading: h,
+            pitch: 0.0,
+            target_heading: h,
+            target_pitch: 0.0,
+        };
+        self.body = o;
+        self.head = o;
+    }
+
+    /// Whether the path is completed (X 4.1): marked up to date and the
+    /// path-building state 8.
+    pub fn path_completed(&self) -> bool {
+        !self.outdated && self.state == STATE_COMPLETED
+    }
+
+    /// The scheduled update's movement (3.1; the script-control step,
+    /// CH-24's, is the caller's), then the sight's targets (6.2) and the
+    /// standing torso rule (6.3).
+    pub fn update(
+        &mut self,
+        config: &MovementConfig,
+        request: &mut Request,
+        sight: Option<Sight>,
+        at: Situation,
+        paths: &mut dyn Paths,
+    ) {
+        if !at.enabled {
+            return;
+        }
+        self.outdated |= at.outdated;
+        // Step 1.
+        self.working = *request;
+        // Step 2.
+        let moves = self.working.movement_type != STAND || self.stand_path;
+        if moves {
+            self.path_settings(request);
+            // Step 4.
+            let w = &self.working;
+            let (masks, shortest) = masks(w.body_state, w.movement_type, w.mental_state);
+            if self.masks != Some(masks) {
+                self.masks = Some(masks);
+                self.outdated = true;
+            }
+            self.shortest |= shortest;
+            if self.outdated {
+                self.restart(paths);
+            }
+            self.pipeline(config, at, paths);
+        }
+        // Step 5.
+        self.current_states(config);
+        self.run_test(at.position);
+        self.sight_targets(config, sight);
+    }
+
+    /// 3.3.
+    fn path_settings(&mut self, request: &mut Request) {
+        if matches!(self.working.path_type, GAME_PATH | PATROL_PATH) {
+            request.desired_position = None;
+            self.working.desired_position = None;
+        }
+        let destination = Destination {
+            vertex: self.working.dest_level_vertex,
+            desired_position: self.working.desired_position,
+            desired_direction: self.working.desired_direction,
+            path_type: self.working.path_type,
+        };
+        if self.destination != Some(destination) {
+            self.destination = Some(destination);
+            self.outdated = true;
+        }
+    }
+
+    /// A path marked to be rebuilt restarts the pipeline (4): the state
+    /// reset by path type and the destination made accessible
+    /// (character-paths.md 6).
+    fn restart(&mut self, paths: &mut dyn Paths) {
+        self.state = match self.working.path_type {
+            LEVEL_PATH => STATE_SEARCH,
+            // TODO(#1522): the game (0) and patrol (2) pipelines
+            // (character-paths.md 6.2, 6.4) build nothing yet.
+            _ => STATE_NONE,
+        };
+        self.detail = None;
+        self.left_stand_point = None;
+        self.target = None;
+        if self.state == STATE_SEARCH {
+            self.target = self.reset_target(paths);
+        }
+        self.outdated = false;
+    }
+
+    /// The destination and the detail path's end (3.3), made accessible
+    /// (character-paths.md 6.1).
+    fn reset_target(&self, paths: &mut dyn Paths) -> Option<(u32, [f32; 3])> {
+        let (vertex, end) = match self.working.desired_position {
+            Some(p) => (paths.level_vertex_of(p)?, p),
+            None => {
+                let v = self.working.dest_level_vertex?;
+                (v, paths.vertex_position(v)?)
+            }
+        };
+        paths.accessible_destination(vertex, end)
+    }
+
+    /// The level path type's pipeline (4; character-paths.md 6.1): a
+    /// search stops at state 5 until the next update, which builds the
+    /// detail path (done at once, not deferred).
+    fn pipeline(&mut self, config: &MovementConfig, at: Situation, paths: &mut dyn Paths) {
+        loop {
+            match self.state {
+                STATE_SEARCH => {
+                    let Some((goal, _)) = self.target else {
+                        return;
+                    };
+                    self.level_path = paths.level_path(at.level_vertex, goal);
+                    if self.level_path.is_some() {
+                        self.state = STATE_TAKE;
+                    }
+                    return;
+                }
+                STATE_TAKE => self.state = STATE_BUILD,
+                STATE_BUILD => {
+                    let built = self.build(config, at, paths);
+                    self.state = if built { STATE_FOLLOW } else { STATE_SEARCH };
+                    if !built {
+                        return;
+                    }
+                }
+                STATE_FOLLOW => {
+                    if self.detail.as_ref().is_some_and(DetailPath::finished) {
+                        self.state = STATE_COMPLETED;
+                    }
+                    return;
+                }
+                _ => return,
+            }
+        }
+    }
+
+    /// 4 step 2, 5: the detail path from the stalker's position and body
+    /// heading to the end position.
+    fn build(&mut self, config: &MovementConfig, at: Situation, paths: &mut dyn Paths) -> bool {
+        let (Some((_, end)), Some(level_path), Some(masks)) =
+            (self.target, self.level_path.as_ref(), self.masks)
+        else {
+            return false;
+        };
+        let (candidates, fastest) = config.table.candidates(masks);
+        let h = self.body.heading;
+        let build = detail_path::Build {
+            start: at.position,
+            start_direction: [h.sin(), h.cos()],
+            end,
+            end_direction: self.working.desired_direction.map(|d| [d[0], d[2]]),
+            level_path: level_path.clone(),
+            candidates,
+            fastest,
+            shortest: self.shortest,
+        };
+        let Some(points) = paths.detail_path(&build) else {
+            paths.log(format!(
+                "! Can't build the detail path from [{}][{}][{}] to [{}][{}][{}]",
+                at.position[0], at.position[1], at.position[2], end[0], end[1], end[2]
+            ));
+            self.detail = None;
+            return false;
+        };
+        self.detail = Some(DetailPath { points, current: 0 });
+        self.left_stand_point = None;
+        true
+    }
+
+    /// 3.4: the current states, speed and turn rates.
+    fn current_states(&mut self, config: &MovementConfig) {
+        self.torso_rule = true;
+        let free = self.working.mental_state == FREE;
+        let following = self.working.movement_type != STAND
+            && self.state == STATE_FOLLOW
+            && self.detail.as_ref().is_some_and(|d| !d.finished());
+        // In free the rule is off only in the cases below, which set the
+        // head rate themselves.
+        let head_rate = || {
+            if free {
+                FREE_HEAD_RATE
+            } else {
+                ALERT_HEAD_RATE
+            }
+        };
+        let detail = match (following, self.detail.as_ref()) {
+            (true, Some(d)) => d,
+            _ => {
+                self.speed = 0.0;
+                self.body_turn_rate = if self.working.mental_state == DANGER {
+                    STILL_DANGER_BODY_RATE
+                } else {
+                    STILL_BODY_RATE
+                };
+                self.head_turn_rate = head_rate();
+                self.current = CurrentStates {
+                    body_state: self.working.body_state,
+                    movement_type: STAND,
+                    mental_state: self.working.mental_state,
+                };
+                return;
+            }
+        };
+        let table = &config.table;
+        let c = detail.current;
+        let last = detail.points.len() - 1;
+        let own = detail.points[c].entry;
+        let next = detail.points.get(c + 1).map(|p| p.entry);
+        let segment = detail.segment_heading().unwrap_or(self.body.heading);
+        let mut entry = own;
+        let mut stop_to_turn = false;
+        let mut head_rate_override = None;
+        if own.speed == 0.0 {
+            let mut keep = false;
+            if free {
+                self.body.target_heading = segment;
+                self.head.target_heading = segment;
+                self.torso_rule = false;
+                head_rate_override = Some(own.body_turn_rate);
+                let aligned = normalised(self.body.heading - segment).abs() <= HEADING_EPSILON;
+                keep = !aligned && self.left_stand_point != Some(c);
+            }
+            if !keep && c < last {
+                entry = next.unwrap_or(own);
+                self.left_stand_point = Some(c);
+            }
+        } else if self.working.mental_state == PANIC {
+            if normalised(self.body.heading - segment).abs() > SEGMENT_SLACK {
+                let code = (own.code & !CODE_PANIC) | CODE_DANGER;
+                entry = table.entry(code).unwrap_or(own);
+            }
+        } else if free && normalised(self.body.heading - segment).abs() > SEGMENT_SLACK {
+            stop_to_turn = true;
+            self.body.target_heading = segment;
+            self.head.target_heading = segment;
+            self.torso_rule = false;
+        }
+        self.current = CurrentStates::of(entry.code);
+        if stop_to_turn {
+            self.speed = 0.0;
+            self.body_turn_rate = STOP_TO_TURN_RATE;
+            head_rate_override = Some(STOP_TO_TURN_RATE);
+        } else {
+            self.speed = entry.speed;
+            self.body_turn_rate = entry.body_turn_rate;
+        }
+        self.head_turn_rate = head_rate_override.unwrap_or_else(head_rate);
+    }
+
+    /// 3.5.
+    fn run_test(&mut self, position: [f32; 3]) {
+        if self.current.movement_type != RUN || self.current.mental_state != DANGER {
+            return;
+        }
+        let Some(d) = self.detail.as_ref().filter(|d| !d.finished()) else {
+            return;
+        };
+        let c = d.current;
+        if c + 2 >= d.points.len() {
+            return;
+        }
+        let p = |i: usize| d.points[i].position;
+        let direction = |a: [f32; 3], b: [f32; 3]| {
+            let v = sub(b, a);
+            let l = length(v);
+            (l, [v[0] / l, v[1] / l, v[2] / l])
+        };
+        let (l, reference) = direction(p(c), p(c + 1));
+        let reference = if l < SHORT {
+            [0.0, 0.0, 1.0]
+        } else {
+            reference
+        };
+        let mut sum = distance(position, p(c + 1));
+        for i in c + 1..d.points.len() - 1 {
+            if sum >= RUN_LOOK_AHEAD {
+                break;
+            }
+            let (l, dir) = direction(p(i), p(i + 1));
+            if l >= SHORT {
+                let cos = (0..3).map(|k| reference[k] * dir[k]).sum::<f32>();
+                if cos.clamp(-1.0, 1.0).acos() > RUN_TURN {
+                    self.current.movement_type = WALK;
+                    return;
+                }
+            }
+            sum += l;
+        }
+    }
+
+    /// 6.2 and 6.3: the head target from the sight, the standing torso
+    /// rule, then a path-direction sight's body target. Types other than
+    /// current direction, path direction and direction keep the head
+    /// target (TODO(#1525)).
+    fn sight_targets(&mut self, config: &MovementConfig, sight: Option<Sight>) {
+        self.sight_a = sight.map(|s| s.a);
+        let mut path_direction = false;
+        match sight.map(|s| (s.sight_type, s.vector)) {
+            Some((SIGHT_CURRENT_DIRECTION, _)) => {
+                self.head.target_heading = self.head.heading;
+                self.head.target_pitch = self.head.pitch;
+            }
+            Some((SIGHT_PATH_DIRECTION, _)) => {
+                let segment = self.detail.as_ref().and_then(DetailPath::segment_heading);
+                let h = segment
+                    .or(self.last_move_heading)
+                    .unwrap_or(self.head.heading);
+                let p = if segment.is_some() || self.last_move_heading.is_some() {
+                    0.0
+                } else {
+                    self.head.pitch
+                };
+                self.head.target_heading = h;
+                self.head.target_pitch = p;
+                path_direction = true;
+            }
+            Some((SIGHT_DIRECTION, Some(v))) => {
+                self.head.target_heading = heading(v[0], v[2]);
+                self.head.target_pitch = pitch(v);
+            }
+            _ => {}
+        }
+        self.torso(config.max_left_torso_angle, config.max_right_torso_angle);
+        if path_direction {
+            self.body.target_heading = self.head.target_heading;
+        }
+    }
+
+    /// 6.3, with the torso limits `left` and `right`.
+    fn torso(&mut self, left: f32, right: f32) {
+        if self.speed >= STILL_SPEED {
+            self.turning = false;
+            return;
+        }
+        if !self.torso_rule {
+            return;
+        }
+        if !self.turning {
+            let limit = if (self.body.heading - self.head.heading).sin() > 0.0 {
+                right
+            } else {
+                left
+            };
+            if normalised(self.head.heading - self.body.heading).abs() <= limit {
+                self.body.target_heading = self.body.heading;
+            } else {
+                self.turning = true;
+                self.body.target_heading = self.head.heading;
+            }
+        } else if normalised(self.body.heading - self.head.target_heading).abs() <= HEADING_EPSILON
+        {
+            self.turning = false;
+            self.body.target_heading = self.body.heading;
+        } else {
+            self.body.target_heading = self.head.target_heading;
+        }
+    }
+
+    /// One frame of `dt` seconds (6.1, 6.4): walking along the detail path
+    /// from `position`, then the turning of body and head. The new
+    /// position when it walked. TODO(#1450): the stalker's body moves it
+    /// (6.1 step 3); until then its position moves by the planned
+    /// distance toward the next point.
+    pub fn frame(&mut self, dt: f32, position: [f32; 3], enabled: bool) -> Option<[f32; 3]> {
+        let moved = if enabled {
+            self.walk(dt, position)
+        } else {
+            None
+        };
+        self.turn(dt);
+        moved
+    }
+
+    /// 6.1.
+    fn walk(&mut self, dt: f32, position: [f32; 3]) -> Option<[f32; 3]> {
+        if dt < MIN_DT || self.speed == 0.0 || self.state != STATE_FOLLOW {
+            return None;
+        }
+        let v = self.speed;
+        let d = self.detail.as_mut().filter(|d| !d.finished())?;
+        let p = |d: &DetailPath, i: usize| d.points[i].position;
+        // 1.
+        while d.current + 1 < d.points.len() {
+            let c = d.current;
+            let here = distance(position, p(d, c));
+            if here > distance(p(d, c), p(d, c + 1)) && here > distance(position, p(d, c + 1)) {
+                d.current += 1;
+            } else {
+                break;
+            }
+        }
+        // 2.
+        let mut at = position;
+        let mut rest = v * dt;
+        let mut hop = (at, at);
+        while d.current + 1 < d.points.len() {
+            let target = p(d, d.current + 1);
+            hop = (at, target);
+            let length = distance(at, target);
+            if rest < length {
+                break;
+            }
+            at = target;
+            rest -= length;
+            d.current += 1;
+        }
+        let (from, to) = hop;
+        let hop_length = distance(from, to);
+        if hop_length < SHORT {
+            d.current = d.points.len() - 1;
+            self.speed = 0.0;
+            return (at != position).then_some(at);
+        }
+        // 3: toward the next point, or past the last along the hop.
+        let toward = if d.finished() {
+            sub(to, from)
+        } else {
+            sub(p(d, d.current + 1), at)
+        };
+        let l = length(toward);
+        if l > 0.0 {
+            let mut u = [toward[0] / l, toward[1] / l, toward[2] / l];
+            if u[1] > STEEP || u[1] < -STEEP {
+                u[1] = if u[1] > 0.0 {
+                    STEEP_LIMITED
+                } else {
+                    -STEEP_LIMITED
+                };
+                let n = length(u);
+                u = [u[0] / n, u[1] / n, u[2] / n];
+            }
+            at = [
+                at[0] + u[0] * rest,
+                at[1] + u[1] * rest,
+                at[2] + u[2] * rest,
+            ];
+            self.last_move_heading = Some(heading(u[0], u[2]));
+        }
+        // The last point reached: the stop comes in the same frame (6.1
+        // step 2). TODO(#1450): the body's velocity zeroed too, unless it is
+        // active in a state in which it keeps moving (unestablished).
+        if d.finished() {
+            self.speed = 0.0;
+        }
+        Some(at)
+    }
+
+    /// 6.4.
+    fn turn(&mut self, dt: f32) {
+        let a = normalised(self.body.target_heading - self.body.heading);
+        let b = normalised(self.head.heading - self.body.heading);
+        if a * b < 0.0 && a.abs() + b.abs() > OPPOSITE_SUM {
+            self.body.target_heading = self.head.heading;
+        }
+        let step = |current: f32, target: f32, rate: f32| {
+            let d = normalised(target - current);
+            let reach = rate * dt;
+            if d.abs() <= reach {
+                target
+            } else {
+                normalised(current + reach.copysign(d))
+            }
+        };
+        let (body, head) = (self.body_turn_rate, self.head_turn_rate);
+        self.body.heading = step(self.body.heading, self.body.target_heading, body);
+        self.body.pitch = step(self.body.pitch, self.body.target_pitch, body);
+        self.head.heading = step(self.head.heading, self.head.target_heading, head);
+        self.head.pitch = step(self.head.pitch, self.head.target_pitch, head);
+    }
+
+    /// The turns of the bones named by `bone_head`, `bone_shoulder` and
+    /// `bone_spin` (6.5; the extra aiming heading and pitch, unestablished,
+    /// zero): heading and pitch of the head bone, then of the shoulder and
+    /// spine bones (each). TODO(#1526): applied to the model.
+    pub fn bone_turns(&self) -> [(f32, f32); 2] {
+        let delta = normalised(self.head.heading - self.body.heading);
+        let pitch = self.head.pitch;
+        if self.sight_a == Some(false) {
+            [(0.5 * delta, pitch), (0.25 * delta, 0.0)]
+        } else {
+            [(0.0, 0.0), (0.5 * delta, 0.5 * pitch)]
+        }
+    }
+}

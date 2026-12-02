@@ -34,7 +34,7 @@ pub const SECTIONS: &[(&str, Check)] = &[
     ("1 what is registered", registered),
     ("2 kinds and fallbacks", kinds),
     ("3 stalker movement", stalker_movement),
-    ("3 the fake stalker movement (#1234)", fake_movement),
+    ("3 stalker movement walking (CH-10)", walking),
     ("4 paths and patrol paths", paths),
     ("5 space restrictions", restrictions),
     ("5 space restrictions in effect", restrictions_in_effect),
@@ -70,6 +70,17 @@ const BLOODSUCKER: u16 = 50;
 const ZOMBIE: u16 = 60;
 
 const SYSTEM: &str = "[stalker]\r\nignore_monster_threshold = 0.25\r\nmax_ignore_distance = 7\r\n\
+movement_speeds = speeds\r\n[speeds]\r\n\
+danger_crouch_walk_forward = 1.1\r\ndanger_crouch_walk_backward = 1.05\r\n\
+danger_crouch_walk_left = 1.05\r\ndanger_crouch_walk_right = 1.05\r\n\
+danger_crouch_run_forward = 2.5\r\ndanger_crouch_run_backward = 2.5\r\n\
+danger_crouch_run_left = 2.4\r\ndanger_crouch_run_right = 2.4\r\n\
+danger_stand_walk_forward = 1.8\r\ndanger_stand_walk_backward = 1.8\r\n\
+danger_stand_walk_left = 2.0\r\ndanger_stand_walk_right = 2.0\r\n\
+danger_stand_run_forward = 3.6\r\ndanger_stand_run_backward = 3.0\r\n\
+danger_stand_run_left = 2.0\r\ndanger_stand_run_right = 2.0\r\n\
+free_stand_walk_forward = 1.1\r\nfree_stand_run_forward = 3.0\r\n\
+panic_stand_run_forward = 7.0\r\n\
 [dog]\r\npanic_threshold = 0.1\r\n[bloodsucker]\r\npanic_threshold = 0.2\r\n\
 [zombie]\r\npanic_threshold = 0.5\r\n[no_threshold]\r\n";
 
@@ -458,10 +469,12 @@ eq(h.z, 1, "the head looks along z at heading 0")
     })
 }
 
-/// FAKE(#1234): the fake stalker movement places a stalker told to walk a
-/// level path at its destination vertex at its next update, facing the
-/// desired direction, and its path reads completed; standing, it stays.
-pub fn fake_movement() -> Result<(), String> {
+/// CH-10: a stalker told to walk a level path finds it at one update
+/// (the search stops at state 5), builds its detail path at the next and
+/// walks it frame by frame to its destination vertex, where its path
+/// reads completed; a new destination makes it not completed, and told to
+/// stand it stops at once.
+pub fn walking() -> Result<(), String> {
     let mut t = state()?;
     let level = Rc::new(RefCell::new(crate::level::LevelState::new()));
     t.s.register_level(level).map_err(|e| e.message)?;
@@ -473,7 +486,7 @@ pub fn fake_movement() -> Result<(), String> {
     .map_err(|e| e.message)?;
     run(
         &mut t.s,
-        "3 fake, the request",
+        "3 walking, the request",
         &format!(
             r#"
 local s = obj({STALKER})
@@ -482,58 +495,84 @@ s:set_movement_type(0)
 s:set_mental_state(1)
 s:set_dest_level_vertex_id(5)
 s:set_desired_direction(vector():set(-2, 5, 0))
+s:set_sight(1, nil)
 eq(s:path_completed(), false, "before the update")
 "#
         ),
     )?;
-    t.s.fake_stalker_movement(STALKER);
+    // Updates every 100 ms, frames every 20 ms.
+    let mut now = 0;
+    t.s.stalker_movement_frame(now, false);
+    let mut updates = 0;
+    let completed = |t: &State| {
+        let o = t.objects.borrow();
+        let s = o.get(STALKER).and_then(|o| o.movement.stalker.as_ref());
+        s.is_some_and(|s| s.movement.path_completed())
+    };
+    while !completed(&t) && updates < 100 {
+        t.s.stalker_movement_update(STALKER);
+        updates += 1;
+        for _ in 0..5 {
+            now += 20;
+            t.s.stalker_movement_frame(now, false);
+        }
+    }
+    ensure(updates > 2, || format!("it walked for {updates} updates"))?;
     run(
         &mut t.s,
-        "3 fake, arrived",
+        "3 walking, arrived",
         &format!(
             r#"
-local function near(a, b, what) eq(math.abs(a - b) < 1e-6, true, what .. ": " .. a) end
+local function near(a, b, what) eq(math.abs(a - b) < 0.05, true, what .. ": " .. a) end
 local s = obj({STALKER})
 eq(s:path_completed(), true, "path_completed")
 eq(s:level_vertex_id(), 5, "level_vertex_id")
 local p = s:position()
 near(p.x, 0.7, "x")
-near(p.y, 0.001, "y: the plane's height + 0.001")
+near(p.y, 0, "y: on the plane")
 near(p.z, 1.4, "z")
-local d = s:direction()
-near(d.x, -1, "facing the desired direction's x")
-near(d.z, 0, "and z")
 eq(s:movement_type(), 2, "standing still")
 eq(s:mental_state(), 1, "the target mental state")
 eq(s:path_type(), 1, "the target path type")
-eq(s:location_on_path(1, vector()), 5, "location_on_path")
+eq(s:location_on_path(1, vector()), 5, "location_on_path past the last point")
 s:set_dest_level_vertex_id(2)
 eq(s:path_completed(), false, "a new destination")
 "#
         ),
     )?;
-    t.s.fake_stalker_movement(STALKER);
+    for _ in 0..2 {
+        t.s.stalker_movement_update(STALKER);
+    }
     run(
         &mut t.s,
-        "3 fake, standing",
+        "3 walking, a new path",
         &format!(
             r#"
 local s = obj({STALKER})
-eq(s:level_vertex_id(), 2, "the second destination")
-eq(math.abs(s:position().z - 1.4) < 1e-6, true, "its z")
+local out = vector()
+local k = s:location_on_path(0, out)
+eq(k ~= 5 and k >= 0, true, "a point of the new path: " .. k)
 s:set_movement_type(2)
-s:set_dest_level_vertex_id(7)
 "#
         ),
     )?;
-    t.s.fake_stalker_movement(STALKER);
+    t.s.stalker_movement_update(STALKER);
+    let at = t.objects.borrow().get(STALKER).map(|o| o.placement[3]);
+    for _ in 0..5 {
+        now += 20;
+        t.s.stalker_movement_frame(now, false);
+    }
+    let still = t.objects.borrow().get(STALKER).map(|o| o.placement[3]);
+    ensure(at == still, || {
+        format!("told to stand, it stays: {at:?}, {still:?}")
+    })?;
     run(
         &mut t.s,
-        "3 fake, stays",
+        "3 walking, stands",
         &format!(
             r#"
 local s = obj({STALKER})
-eq(s:level_vertex_id(), 2, "told to stand, it stays")
+eq(s:movement_type(), 2, "told to stand")
 eq(s:path_completed(), false, "and its new path isn't completed")
 "#
         ),
