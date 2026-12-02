@@ -40,7 +40,7 @@ use crate::core::physics::contacts::level::LevelState;
 use crate::core::physics::contacts::{Bounds, Class, bounds, overlap, union};
 use crate::core::physics::ode::character::OdeCharacter;
 use crate::core::physics::ode::collide::{Draft, Geom};
-use crate::core::physics::ode::probe::{OdeProbe, Recording};
+use crate::core::physics::ode::probe::{KeptBody, OdeProbe, Recording};
 use crate::core::physics::ode::shell::OdeShell;
 use crate::core::physics::ode::{GroupId, Grouped, JointId, OdeSolver};
 use crate::core::physics::shell::{
@@ -78,6 +78,58 @@ macro_rules! each {
             LevelBody::Probe($b) => $e,
         }
     };
+}
+
+/// The free-place search's angular limit (item-physics.md 5.3.1 item
+/// 4.3): (1/h) times this, capped at [`ANGULAR_LIMIT`].
+const ANGULAR_STEP: f32 = 0.0261799;
+const ANGULAR_LIMIT: f32 = 9.817477;
+
+/// What the free-place search keeps of an object (item-physics.md 5.3.1
+/// item 4.5): its elements' states; a character body counts as one, the
+/// probe has none.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Kept {
+    Shell(Vec<KeptBody>),
+    Character(Option<KeptBody>),
+    Probe,
+}
+
+impl LevelBody {
+    /// item-physics.md 5.3.1 item 4.6: the speed limits `linear` and
+    /// `angular` after a search step of `h`: the probe and a character
+    /// body use only the linear one, a shell both on each element switched
+    /// on.
+    pub fn limit(&mut self, solver: &OdeSolver, linear: f32, angular: f32, h: f32) {
+        match self {
+            Self::Shell(s) => s.limit(solver, linear, angular, h),
+            Self::Character(c) => c.limit(solver, linear, h),
+            Self::Probe(p) => p.limit(linear, h),
+        }
+    }
+
+    /// item-physics.md 5.3.1 item 4.5: what the search keeps of it.
+    pub fn keep(&self, solver: &OdeSolver) -> Kept {
+        match self {
+            Self::Shell(s) => Kept::Shell(s.keep(solver)),
+            Self::Character(c) => Kept::Character(c.keep(solver)),
+            Self::Probe(_) => Kept::Probe,
+        }
+    }
+
+    /// item-physics.md 5.3.1 item 5: `kept` given back. Whether it is then
+    /// to be made active (`Some(true)`) or put to rest (`Some(false)`), as
+    /// [`OdeShell::give_back`] says for a shell; `None` for the others.
+    pub fn give_back(&mut self, solver: &OdeSolver, params: &Params, kept: &Kept) -> Option<bool> {
+        match (self, kept) {
+            (Self::Shell(s), Kept::Shell(k)) => s.give_back(solver, params, k),
+            (Self::Character(c), Kept::Character(Some(k))) => {
+                c.give_back(solver, k);
+                None
+            }
+            _ => None,
+        }
+    }
 }
 
 impl Object for LevelBody {
@@ -724,11 +776,12 @@ impl LevelPhysics {
     /// centre), by which the shell is to move whether or not the search
     /// succeeded. The world's fatal errors are errors.
     ///
-    /// The probe's gravity is left on, as every body is made (disputed in
-    /// review, TODO(#1786)); the objects a probe contact wakes are stepped
-    /// and given no speed limits (unestablished, TODO(#1786)), and their
-    /// velocities and on/off states are not given back after the steps (a
-    /// gap, TODO(#1786)).
+    /// The probe's gravity stays on, as every body is made. Every active
+    /// object is given the two speed limits after each step
+    /// ([`LevelBody::limit`]); the objects active when the steps begin
+    /// (the probe and those the contacts-only pass woke) have their
+    /// elements' velocities and on/off states kept then and given back
+    /// after the last step ([`LevelBody::keep`], [`LevelBody::give_back`]).
     fn free_place(&mut self, body: &OdeShell, x: &Mat4) -> io::Result<Vec3> {
         let fatal = |e: crate::core::physics::Fatal| invalid(e.0);
         let axes: [Vec3; 3] = std::array::from_fn(|k| [x[k][0], x[k][1], x[k][2]]);
@@ -766,28 +819,50 @@ impl LevelPhysics {
         }
         self.world.contacts_only();
         let d = probe(&mut self.world, id).map_or(0.0, |p| p.depth());
-        // 4.3: the linear limit (the angular one only the objects woken
-        // would use).
+        // 4.3: the two limits.
         let h = self.world.params().step;
         let longest = lengths.into_iter().fold(f32::NEG_INFINITY, f32::max);
         let linear = ((1.0 / h) * d / 15.0).min(((1.0 / h) * longest / 15.0).min(150.0));
-        // 4.4, 4.5.
+        let angular = ((1.0 / h) * ANGULAR_STEP).min(ANGULAR_LIMIT);
+        // 4.5: the kept state.
+        let kept: Vec<_> = (self.world.active().into_iter())
+            .map(|o| (o, self.world.get(o).map(|b| b.keep(self.world.solver()))))
+            .collect();
+        // 4.4, 4.6.
         'rounds: for _ in 0..10 {
             for _ in 0..15 {
                 if let Some(p) = probe(&mut self.world, id) {
                     p.record(Recording::Deepest);
                 }
                 self.world.step(self.frame_ms, self.frame_ms);
+                for o in self.world.active() {
+                    if let (Some(b), solver) = self.world.with_solver(o) {
+                        b.limit(solver, linear, angular, h);
+                    }
+                }
                 let Some(p) = probe(&mut self.world, id) else {
                     break 'rounds;
                 };
-                p.limit(linear, h);
                 if p.depth() < 0.01 {
                     break 'rounds;
                 }
             }
         }
-        // 5.
+        // 5: the given-back state.
+        let params = *self.world.params();
+        for (o, k) in kept {
+            let Some(k) = k else { continue };
+            let active = match self.world.with_solver(o) {
+                (Some(b), solver) => b.give_back(solver, &params, &k),
+                _ => None,
+            };
+            match active {
+                Some(true) => self.world.activate(o).map_err(fatal)?,
+                Some(false) => self.world.put_to_rest(o),
+                None => {}
+            }
+        }
+        // 6.
         self.world.unfreeze().map_err(fatal)?;
         let end = probe(&mut self.world, id).map_or(centre, |p| p.position());
         self.world.deactivate(id).map_err(fatal)?;
@@ -1827,6 +1902,14 @@ mod tests {
             d[0].abs() > 0.15 || d[1].abs() > 0.08 || d[2].abs() > 0.15,
             "{a:?} {b:?}"
         );
+        // The first, woken by the probe's contacts-only pass, was stepped
+        // and pushed, and got back the velocities and on/off state kept
+        // before the steps (item 5).
+        let (body, id) = p.ode_shell(7).unwrap();
+        let s = body.body(p.world.solver(), 0).unwrap();
+        assert_ne!(s.position, [0.0; 3]);
+        assert_eq!((s.linear, s.angular, s.enabled), ([0.0; 3], [0.0; 3], true));
+        assert!(p.world.is_active(id));
         assert!(!p.world.frozen());
         assert_eq!(p.world.object_count(), 2);
     }

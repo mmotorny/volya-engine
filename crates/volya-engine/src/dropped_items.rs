@@ -98,9 +98,25 @@ impl OwnerBones {
     /// naming a bone is missing (its bone number is then 65535, which the
     /// update uses unchecked, undefined in the original, 5.1: our choice,
     /// nothing changes; no shipped section lacks one). A stalker's strapped
-    /// weapon whose section names no strap bones answers as an unstrapped
-    /// one (unestablished, 5.1; TODO(#1786)).
-    pub fn of(owner: Owner<'_>, system: &Config, section: &str) -> Option<Self> {
+    /// weapon whose section lacks a strap bone key has no name to look up,
+    /// and the lookup fails, which ends the game (5.1): an error.
+    pub fn of(owner: Owner<'_>, system: &Config, section: &str) -> Result<Option<Self>, String> {
+        if let Owner::Stalker {
+            strapped: Some(w), ..
+        } = owner
+            && ["strap_bone0", "strap_bone1"]
+                .iter()
+                .any(|k| system.get(w, k).flatten().is_none())
+        {
+            return Err(format!(
+                "strapped weapon {w}: its section names no strap bones"
+            ));
+        }
+        Ok(Self::answer(owner, system, section))
+    }
+
+    /// [`OwnerBones::of`] but for a strapped weapon's missing strap bones.
+    fn answer(owner: Owner<'_>, system: &Config, section: &str) -> Option<Self> {
         let key = |section: &str, k: &str| {
             let v = system.get(section, k).flatten()?;
             Some(value::unquote(v.trim()).to_owned())
@@ -122,10 +138,9 @@ impl OwnerBones {
                 "bip01_r_finger2".into(),
             )),
             Owner::Stalker { strapped, hand } => {
-                if let Some(w) = strapped
-                    && let (Some(s0), Some(s1)) = (key(w, "strap_bone0"), key(w, "strap_bone1"))
-                {
-                    return Some(bones(s0, s1.clone(), s1));
+                if let Some(w) = strapped {
+                    let s1 = key(w, "strap_bone1")?;
+                    return Some(bones(key(w, "strap_bone0")?, s1.clone(), s1));
                 }
                 let direction = if hand { "weapon_bone2" } else { "weapon_bone1" };
                 Some(bones(
@@ -314,20 +329,25 @@ mod tests {
             "[actor]\nweapon_bone0 = bip01_r_finger1\nweapon_bone1 = bip01_l_finger1\n\
              weapon_bone2 = bip01_r_finger11\n\
              [stalker]\nweapon_bone0 = a\nweapon_bone1 = b\nweapon_bone2 = c\n\
-             [wpn]\nstrap_bone0 = bip01_spine2\nstrap_bone1 = bip01_spine1\n[plain]\n",
+             [wpn]\nstrap_bone0 = bip01_spine2\nstrap_bone1 = bip01_spine1\n[plain]\n\
+             [half]\nstrap_bone0 = bip01_spine2\n",
         );
-        let b = OwnerBones::of(Owner::Player, &system, "actor").unwrap();
+        let b = OwnerBones::of(Owner::Player, &system, "actor")
+            .unwrap()
+            .unwrap();
         assert_eq!(
             (b.position.as_str(), b.direction.as_str(), b.third.as_str()),
             ("bip01_r_finger1", "bip01_l_finger1", "bip01_r_finger11")
         );
-        let b = OwnerBones::of(Owner::Trader, &system, "").unwrap();
+        let b = OwnerBones::of(Owner::Trader, &system, "").unwrap().unwrap();
         assert_eq!(
             (b.position.as_str(), b.direction.as_str(), b.third.as_str()),
             ("bip01_r_hand", "bip01_l_finger1", "bip01_r_finger2")
         );
         let stalker = |strapped, hand| {
-            let b = OwnerBones::of(Owner::Stalker { strapped, hand }, &system, "stalker").unwrap();
+            let b = OwnerBones::of(Owner::Stalker { strapped, hand }, &system, "stalker")
+                .unwrap()
+                .unwrap();
             (b.position, b.direction, b.third)
         };
         let s = |a: &str, b: &str, c: &str| (a.to_owned(), b.to_owned(), c.to_owned());
@@ -337,8 +357,16 @@ mod tests {
             stalker(Some("wpn"), true),
             s("bip01_spine2", "bip01_spine1", "bip01_spine1")
         );
-        assert_eq!(stalker(Some("plain"), false), s("a", "b", "c"));
-        assert!(OwnerBones::of(Owner::Player, &system, "plain").is_none());
+        assert_eq!(OwnerBones::of(Owner::Player, &system, "plain"), Ok(None));
+        // A strapped weapon without strap bones: the lookup fails.
+        for w in ["plain", "half"] {
+            let strapped = Some(w);
+            let owner = Owner::Stalker {
+                strapped,
+                hand: false,
+            };
+            assert!(OwnerBones::of(owner, &system, "stalker").is_err(), "{w}");
+        }
     }
 
     #[test]

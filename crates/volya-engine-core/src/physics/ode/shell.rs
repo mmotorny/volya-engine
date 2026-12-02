@@ -16,6 +16,7 @@
 use std::ffi::c_int;
 
 use super::collide::Geom;
+use super::probe::{KeptBody, limit_both};
 use super::{
     DMass, DxBody, DxJoint, DxWorld, GroupId, Grouped, JointId, OdeSolver, Real, STEPPING,
     dBodyCreate, dBodyGetPosition, dBodySetGravityMode, dBodySetMass, dBodySetPosition,
@@ -886,6 +887,87 @@ impl OdeShell {
         self.dirty_draw = true;
         self.read(solver);
         Some(on)
+    }
+
+    /// item-physics.md 5.3.1 item 4.6: the limits `l` (linear) and `a`
+    /// (angular) after a search step of `h`, for each element whose body
+    /// is switched on ([`limit_both`]); an element stepped alone is then
+    /// read again.
+    pub fn limit(&mut self, solver: &OdeSolver, l: f32, a: f32, h: f32) {
+        if !solver.live(self.serial, self.group) {
+            return;
+        }
+        let mut moved = false;
+        for e in &mut self.elements {
+            // SAFETY: the body lives while its group does.
+            unsafe {
+                if dBodyIsEnabled(e.body) != 0 && limit_both(e.body, l, a, h) {
+                    e.steps[1] = e.frame();
+                    e.stepped = true;
+                    moved = true;
+                }
+            }
+        }
+        if moved {
+            self.dirty_draw = true;
+            self.read(solver);
+        }
+    }
+
+    /// item-physics.md 5.3.1 item 4.5: what the search keeps of each
+    /// element, in element order (none without its group in `solver`).
+    pub fn keep(&self, solver: &OdeSolver) -> Vec<KeptBody> {
+        if !solver.live(self.serial, self.group) {
+            return Vec::new();
+        }
+        // SAFETY: the bodies live while their group does.
+        (self.elements.iter())
+            .map(|e| unsafe { KeptBody::of(e.body) })
+            .collect()
+    }
+
+    /// item-physics.md 5.3.1 item 5: each element's kept state `kept`
+    /// (from [`OdeShell::keep`]) given back, in element order, through
+    /// `resting` 7.5's application of a saved element state with its
+    /// position, orientation, force and torque as they now are: its
+    /// velocities set; a not-fixed element's body switched on by the force
+    /// setters, the shell to be made active; then, kept on, its body
+    /// switched on, the shell to be made active, or, kept off with its
+    /// body on, the shell to be put to rest (`resting` 6.1 items 1 – 4)
+    /// and its body switched off; its rest samples reset at the countdown
+    /// of `params`. Whether the shell is then to be active (`None` when no
+    /// element said).
+    pub fn give_back(
+        &mut self,
+        solver: &OdeSolver,
+        params: &Params,
+        kept: &[KeptBody],
+    ) -> Option<bool> {
+        if !solver.live(self.serial, self.group) {
+            return None;
+        }
+        let mut active = None;
+        for (e, k) in self.elements.iter_mut().zip(kept) {
+            // SAFETY: the body lives while its group does.
+            unsafe {
+                k.write(e.body, false);
+                if !e.fixed {
+                    dBodyEnable(e.body);
+                    active = Some(true);
+                }
+                if k.on {
+                    dBodyEnable(e.body);
+                    active = Some(true);
+                } else if dBodyIsEnabled(e.body) != 0 {
+                    active = Some(false);
+                    dBodyDisable(e.body);
+                }
+                let at = sample(e.body);
+                e.rest.reset(&e.rest_values, &at, params.rest_countdown);
+            }
+        }
+        self.dirty_draw = true;
+        active
     }
 
     /// `script` 4.3: fixes an element as 5.1 does.

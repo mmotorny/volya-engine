@@ -7,7 +7,9 @@
 //! (physics-contacts.md 1.3), whose geometry's contact callback records
 //! the depth of the contacts it sees, summed or the deepest; its linear
 //! speed limit, applied by stepping its body alone (physics-library.md
-//! 4.4); and its post-step work.
+//! 4.4); and its post-step work. Also the search's limiting of a velocity
+//! and the state it keeps of a body and gives back, which the other kinds
+//! of object use too.
 
 use super::collide::{Draft, Geom};
 use super::{
@@ -26,8 +28,11 @@ unsafe extern "C" {
     fn dBodySetLinearVel(b: *mut DxBody, x: Real, y: Real, z: Real);
     fn dBodySetAngularVel(b: *mut DxBody, x: Real, y: Real, z: Real);
     fn dBodyGetLinearVel(b: *mut DxBody) -> *const Real;
+    fn dBodyGetAngularVel(b: *mut DxBody) -> *const Real;
     fn dBodyAddForce(b: *mut DxBody, x: Real, y: Real, z: Real);
     fn dBodyEnable(b: *mut DxBody);
+    fn dBodyDisable(b: *mut DxBody);
+    fn dBodyIsEnabled(b: *mut DxBody) -> std::ffi::c_int;
     fn dxStepBody(b: *mut DxBody, h: Real);
     #[cfg(test)]
     fn dBodyGetMass(b: *mut DxBody, m: *mut DMass);
@@ -72,6 +77,114 @@ fn vec(p: *const Real) -> Vec3 {
     // SAFETY: ODE returns a live dVector3.
     let v = unsafe { std::slice::from_raw_parts(p, 3) };
     [v[0], v[1], v[2]]
+}
+
+/// Limiting a velocity (5.3.1): `u` above its limit `m` (|**u**| > `m`)
+/// becomes **u** · (1 / (|**u**| / `m`)); `None` when not above it.
+pub fn limited(u: Vec3, m: f32) -> Option<Vec3> {
+    let n = (u[0] * u[0] + u[1] * u[1] + u[2] * u[2]).sqrt();
+    (n > m).then(|| {
+        let k = 1.0 / (n / m);
+        u.map(|c| c * k)
+    })
+}
+
+/// The linear limit `l` of the probe and of a character body after a step
+/// of `h` (5.3.1): above it, the body's velocity set to **v**′ − **v** and
+/// its angular velocity to 0, the body alone stepped by `h`, its velocity
+/// then **v**′. Whether it was above.
+///
+/// # Safety
+/// The body must live.
+pub(super) unsafe fn limit_linear(body: *mut DxBody, l: f32, h: f32) -> bool {
+    // SAFETY: the caller's.
+    unsafe {
+        let v = vec(dBodyGetLinearVel(body));
+        let Some(lv) = limited(v, l) else {
+            return false;
+        };
+        let d: Vec3 = std::array::from_fn(|i| lv[i] - v[i]);
+        dBodySetLinearVel(body, d[0], d[1], d[2]);
+        dBodySetAngularVel(body, 0.0, 0.0, 0.0);
+        dxStepBody(body, h);
+        dBodySetLinearVel(body, lv[0], lv[1], lv[2]);
+    }
+    true
+}
+
+/// A shell element's limits after a step of `h` (5.3.1): its linear
+/// velocity limited by `l` and its angular velocity by `a`; when either
+/// was above its limit, both set to (limited − present), the body alone
+/// stepped by `h`, both then set to the limited values. Whether either
+/// was above.
+///
+/// # Safety
+/// The body must live.
+pub(super) unsafe fn limit_both(body: *mut DxBody, l: f32, a: f32, h: f32) -> bool {
+    // SAFETY: the caller's.
+    unsafe {
+        let (v, w) = (vec(dBodyGetLinearVel(body)), vec(dBodyGetAngularVel(body)));
+        let (lv, lw) = (limited(v, l), limited(w, a));
+        if lv.is_none() && lw.is_none() {
+            return false;
+        }
+        let (lv, lw) = (lv.unwrap_or(v), lw.unwrap_or(w));
+        let dv: Vec3 = std::array::from_fn(|i| lv[i] - v[i]);
+        let dw: Vec3 = std::array::from_fn(|i| lw[i] - w[i]);
+        dBodySetLinearVel(body, dv[0], dv[1], dv[2]);
+        dBodySetAngularVel(body, dw[0], dw[1], dw[2]);
+        dxStepBody(body, h);
+        dBodySetLinearVel(body, lv[0], lv[1], lv[2]);
+        dBodySetAngularVel(body, lw[0], lw[1], lw[2]);
+    }
+    true
+}
+
+/// What the search gives back of a kept element state (5.3.1 items 4.5,
+/// 5): its body's linear and angular velocity and on/off state.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct KeptBody {
+    pub linear: Vec3,
+    pub angular: Vec3,
+    pub on: bool,
+}
+
+impl KeptBody {
+    /// Body `body`'s, as it is.
+    ///
+    /// # Safety
+    /// The body must live.
+    pub(super) unsafe fn of(body: *mut DxBody) -> Self {
+        // SAFETY: the caller's.
+        unsafe {
+            Self {
+                linear: vec(dBodyGetLinearVel(body)),
+                angular: vec(dBodyGetAngularVel(body)),
+                on: dBodyIsEnabled(body) != 0,
+            }
+        }
+    }
+
+    /// Its velocities written to body `body`, and, with `on_off`, its
+    /// on/off state.
+    ///
+    /// # Safety
+    /// The body must live.
+    pub(super) unsafe fn write(&self, body: *mut DxBody, on_off: bool) {
+        let (v, w) = (self.linear, self.angular);
+        // SAFETY: the caller's.
+        unsafe {
+            dBodySetLinearVel(body, v[0], v[1], v[2]);
+            dBodySetAngularVel(body, w[0], w[1], w[2]);
+            if on_off {
+                if self.on {
+                    dBodyEnable(body);
+                } else {
+                    dBodyDisable(body);
+                }
+            }
+        }
+    }
 }
 
 impl OdeSolver {
@@ -176,27 +289,13 @@ impl OdeProbe {
         self.depth
     }
 
-    /// The probe's use of the linear limit `l` after a step of `h`: at a
-    /// speed |**v**| above `l`, with **v**′ = **v** · (1 / (|**v**| / l)),
-    /// its velocity set to **v**′ − **v** and its angular velocity to 0,
-    /// its body alone stepped by `h`, its velocity then **v**′.
+    /// The probe's use of the linear limit `l` after a step of `h`
+    /// ([`limit_linear`]).
     pub fn limit(&mut self, l: f32, h: f32) {
-        let v = self.velocity();
-        let speed = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt();
-        if speed <= l {
-            return;
-        }
-        let k = 1.0 / (speed / l);
-        let limited = v.map(|c| c * k);
         // SAFETY: the body lives while its group does.
-        unsafe {
-            let d: Vec3 = std::array::from_fn(|i| limited[i] - v[i]);
-            dBodySetLinearVel(self.body, d[0], d[1], d[2]);
-            dBodySetAngularVel(self.body, 0.0, 0.0, 0.0);
-            dxStepBody(self.body, h);
-            dBodySetLinearVel(self.body, limited[0], limited[1], limited[2]);
+        if unsafe { limit_linear(self.body, l, h) } {
+            self.read();
         }
-        self.read();
     }
 }
 
@@ -375,6 +474,82 @@ mod tests {
             (at[0] + 0.015).abs() < 1e-6 && (at[2] + 0.02).abs() < 1e-6,
             "{at:?}"
         );
+    }
+
+    #[test]
+    fn limiting_a_velocity() {
+        assert_eq!(limited([3.0, 0.0, 4.0], 5.0), None);
+        assert_eq!(limited([3.0, 0.0, 4.0], 6.0), None);
+        let u = limited([3.0, 0.0, 4.0], 2.5).unwrap();
+        assert!(
+            (u[0] - 1.5).abs() < 1e-6 && (u[2] - 2.0).abs() < 1e-6,
+            "{u:?}"
+        );
+    }
+
+    #[test]
+    fn an_elements_limits_step_it_as_if_at_the_limited_velocities() {
+        let mut solver = OdeSolver::new();
+        let p = solver.add_probe([0.0; 3], AXES, [0.2; 3]);
+        // SAFETY: the probe's body lives.
+        let state = |b| unsafe { KeptBody::of(b) };
+        // SAFETY: as above.
+        unsafe {
+            dBodySetLinearVel(p.body, 3.0, 0.0, 4.0);
+            dBodySetAngularVel(p.body, 0.0, 1.0, 0.0);
+            // Neither above: nothing.
+            assert!(!limit_both(p.body, 5.0, 1.0, 0.01));
+            let k = state(p.body);
+            assert_eq!((k.linear, k.angular), ([3.0, 0.0, 4.0], [0.0, 1.0, 0.0]));
+            // Only the angular one above: both set to their limited
+            // values, the linear one as it was; the body stepped by
+            // (limited − present) · h, so not moved.
+            assert!(limit_both(p.body, 5.0, 0.5, 0.01));
+            let k = state(p.body);
+            assert_eq!(k.linear, [3.0, 0.0, 4.0]);
+            assert!((k.angular[1] - 0.5).abs() < 1e-6, "{k:?}");
+            assert_eq!(p.position(), [0.0; 3]);
+            // The linear one above too.
+            assert!(limit_both(p.body, 2.5, 0.5, 0.01));
+            let k = state(p.body);
+            assert!((k.linear[0] - 1.5).abs() < 1e-6 && (k.linear[2] - 2.0).abs() < 1e-6);
+            let at = p.position();
+            assert!(
+                (at[0] + 0.015).abs() < 1e-6 && (at[2] + 0.02).abs() < 1e-6,
+                "{at:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_kept_body_state_is_written_back() {
+        let mut solver = OdeSolver::new();
+        let p = solver.add_probe([0.0; 3], AXES, [0.2; 3]);
+        // SAFETY: the probe's body lives.
+        unsafe {
+            dBodySetLinearVel(p.body, 1.0, 2.0, 3.0);
+            dBodySetAngularVel(p.body, 0.0, 0.5, 0.0);
+            let kept = KeptBody::of(p.body);
+            assert_eq!(
+                kept,
+                KeptBody {
+                    linear: [1.0, 2.0, 3.0],
+                    angular: [0.0, 0.5, 0.0],
+                    on: true,
+                }
+            );
+            dBodySetLinearVel(p.body, 0.0, 0.0, 0.0);
+            dBodySetAngularVel(p.body, 0.0, 0.0, 0.0);
+            dBodyDisable(p.body);
+            kept.write(p.body, false);
+            let now = KeptBody::of(p.body);
+            assert_eq!(
+                (now.linear, now.angular, now.on),
+                (kept.linear, kept.angular, false)
+            );
+            kept.write(p.body, true);
+            assert_eq!(KeptBody::of(p.body), kept);
+        }
     }
 
     #[test]

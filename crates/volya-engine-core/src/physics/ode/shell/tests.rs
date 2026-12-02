@@ -493,3 +493,39 @@ fn a_thin_box_whose_centre_crosses_the_floor_falls_through_it() {
     let (y, v, _) = *t.last().unwrap();
     assert!((y - 0.022).abs() < 0.005 && v < 0.01, "{y} {v}");
 }
+
+/// item-physics.md 5.3.1 items 4.5 and 5: the kept states given back
+/// through `resting` 7.5's application, the frame fixed, the leaf not.
+#[test]
+fn the_free_place_search_gives_back_the_kept_states() {
+    let shell = door_shell(0);
+    let mut solver = OdeSolver::new();
+    let p = params();
+    let mut s = solver.activate_shell(&p, &shell);
+    assert!(s.fixed(0) && !s.fixed(1));
+    // Kept switched off, then woken: each body on is switched off, so the
+    // shell is put to rest.
+    let off = s.keep(&solver);
+    assert_eq!(off.len(), 2);
+    assert!(off.iter().all(|k| !k.on));
+    s.wake(&solver);
+    assert_eq!(s.give_back(&solver, &p, &off), Some(false));
+    assert!(!s.any_switched_on(&solver));
+    // Kept on and moving: its velocities back, switched on, made active;
+    // its position as the steps left it.
+    s.wake(&solver);
+    let leaf = s.body(&solver, 1).unwrap();
+    let mut kept = s.keep(&solver);
+    kept[1].linear = [1.0, 2.0, 3.0];
+    kept[1].angular = [0.0, 0.5, 0.0];
+    assert_eq!(s.give_back(&solver, &p, &kept), Some(true));
+    let now = s.body(&solver, 1).unwrap();
+    assert_eq!(
+        (now.linear, now.angular, now.enabled, now.position),
+        ([1.0, 2.0, 3.0], [0.0, 0.5, 0.0], true, leaf.position)
+    );
+    // The fixed frame kept off and the leaf on: the last element decides.
+    kept[0].on = false;
+    assert_eq!(s.give_back(&solver, &p, &kept), Some(true));
+    assert!(!s.body(&solver, 0).unwrap().enabled);
+}

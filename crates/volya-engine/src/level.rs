@@ -4729,7 +4729,7 @@ impl LevelScreen {
     /// owners' weapon bones and the items' offsets. An item the simulation
     /// doesn't hold (the player's own, TODO(#111)) or without a loaded
     /// visual lies nowhere here. A build's or the search's fatal error is
-    /// fatal.
+    /// fatal, and so is a failed bone lookup ([`Self::left_transform`]).
     pub fn item_left(
         &mut self,
         item: u16,
@@ -4763,6 +4763,13 @@ impl LevelScreen {
             hand,
             system,
         );
+        let x = match x {
+            Ok(x) => x,
+            Err(e) => {
+                self.fatal.get_or_insert(e);
+                return;
+            }
+        };
         let build = ItemBuild::of(record.class_id.as_str());
         let made = self.physics.borrow_mut().drop_item(item, build, x);
         self.instances.insert(item, k);
@@ -4792,7 +4799,8 @@ impl LevelScreen {
     /// (artefacts excepted) is left. A monster leaves it (5.1; 5.1.1's
     /// bones are undefined with one in the original: our choice, the
     /// same). Any other holder gives its whole transform to the items that
-    /// take it (5.2, 5.4).
+    /// take it (5.2, 5.4). A stalker's strapped weapon without strap
+    /// bones fails the lookup, which ends the game (5.1): an error.
     #[allow(clippy::too_many_arguments)]
     fn left_transform(
         &self,
@@ -4803,7 +4811,7 @@ impl LevelScreen {
         holder_record: Option<&ObjectRecord>,
         hand: bool,
         system: &Config,
-    ) -> Mat4 {
+    ) -> Result<Mat4, String> {
         use crate::dropped_items::{self as dropped, Held, Owner};
         let h = &record.header;
         let held = Held::of(record.class_id.as_str(), record.kind());
@@ -4812,7 +4820,7 @@ impl LevelScreen {
         if attached {
             x = self.placements[k].unwrap_or(x);
             if held.tests_attached() {
-                return x;
+                return Ok(x);
             }
         }
         let kind = if holder == self.player_id() && self.character.is_some() {
@@ -4828,26 +4836,26 @@ impl LevelScreen {
                 hand,
             },
             Some(record::Kind::Trader) => Owner::Trader,
-            Some(record::Kind::Monster) => return x,
+            Some(record::Kind::Monster) => return Ok(x),
             _ => {
                 let parent = (self.instances.get(&holder)).and_then(|&p| self.placements[p]);
                 let parent = parent.or_else(|| {
                     holder_record.map(|r| model_math::transform(r.header.position, r.header.angles))
                 });
-                return match parent {
+                return Ok(match parent {
                     Some(p) if held.takes_parent_transform() => p,
                     _ => x,
-                };
+                });
             }
         };
         let section = holder_record.map_or("", |r| r.header.section.as_str());
-        let Some(([p, d, t], owner_x)) = self.owner_bones(holder, kind, owner, section, system)
+        let Some(([p, d, t], owner_x)) = self.owner_bones(holder, kind, owner, section, system)?
         else {
-            return x;
+            return Ok(x);
         };
         if !held.whole() {
             x[3][..3].copy_from_slice(&dropped::item_position(&p, &d, &owner_x));
-            return x;
+            return Ok(x);
         }
         let own = h.section.as_str();
         let (direction, offset) = if held == Held::Weapon {
@@ -4862,7 +4870,9 @@ impl LevelScreen {
         } else {
             (t, dropped::attach_item_offset(system, own))
         };
-        dropped::held_transform(held, &p, &direction, &owner_x, &offset)
+        Ok(dropped::held_transform(
+            held, &p, &direction, &owner_x, &offset,
+        ))
     }
 
     /// Holder `holder`'s health (item-physics.md 5.1.1, step 1, believed a
@@ -4885,7 +4895,8 @@ impl LevelScreen {
     /// model or its section (its bone number 65535 is used unchecked in the
     /// original, undefined: our choice, nothing changes; no shipped model
     /// lacks one). TODO(#1238): a stalker's corpse model, taken as never
-    /// shown.
+    /// shown. A failed lookup ([`crate::dropped_items::OwnerBones::of`])
+    /// is an error.
     fn owner_bones(
         &self,
         owner: u16,
@@ -4893,8 +4904,20 @@ impl LevelScreen {
         answer: crate::dropped_items::Owner<'_>,
         section: &str,
         system: &Config,
+    ) -> Result<Option<([Mat4; 3], Mat4)>, String> {
+        let Some(bones) = crate::dropped_items::OwnerBones::of(answer, system, section)? else {
+            return Ok(None);
+        };
+        Ok(self.posed_bones(owner, kind, &bones))
+    }
+
+    /// [`Self::owner_bones`] for the names `bones`.
+    fn posed_bones(
+        &self,
+        owner: u16,
+        kind: Option<record::Kind>,
+        bones: &crate::dropped_items::OwnerBones,
     ) -> Option<([Mat4; 3], Mat4)> {
-        let bones = crate::dropped_items::OwnerBones::of(answer, system, section)?;
         let objects = &self.world.objects;
         let (model, names, posed, x) = match kind? {
             record::Kind::Player => {
@@ -4958,8 +4981,8 @@ impl LevelScreen {
     /// Event 29 (item-physics.md 5.5): item `item` put at `position`: its
     /// shell's first element moved there, its rotation, velocities and
     /// rest state kept ([`LevelPhysics::put_item`]); without a shell (an
-    /// item a holder holds) nothing happens. Its record is left (whether a
-    /// later message moves it is unestablished, 4.5; TODO(#1786)).
+    /// item a holder holds) nothing happens. Its record is left: no later
+    /// message moves it (4.5).
     pub fn put_item_at(&mut self, item: u16, position: Vec3) {
         self.physics.borrow_mut().put_item(item, position);
     }

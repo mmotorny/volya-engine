@@ -533,3 +533,33 @@ fn coming_to_rest_and_waking_resting_6_1_7_1() {
     w.deactivate(a).unwrap();
     assert_eq!((counts(&w, a), counts(&w, b)), ((2, 2), (1, 1)));
 }
+
+/// item-physics.md 5.3.1: the active objects in their order, and the "put
+/// to rest" of physics-resting.md 6.1 items 1 – 4 (no resting listing).
+#[test]
+fn the_active_objects_and_the_put_to_rest() {
+    let log = Log::default();
+    let mut w = world(&log);
+    let a = w.add(Fake::new("a", Kind::Shell, &log));
+    let b = w.add(Fake::new("b", Kind::Shell, &log));
+    let c = w.add(Fake::new("c", Kind::Shell, &log));
+    w.activate(b).unwrap();
+    w.activate(a).unwrap();
+    assert_eq!(w.active(), [b, a]);
+    w.put_to_rest(a);
+    w.put_to_rest(c);
+    assert_eq!(w.active(), [b]);
+    assert_eq!(w.resting_count(a), None);
+    let o = w.get(a).unwrap();
+    assert_eq!((o.joins, o.leaves), (1, 1));
+    assert_eq!(w.get(c).unwrap().leaves, 0);
+    // While frozen too; made active again it joins.
+    w.freeze().unwrap();
+    w.activate(a).unwrap();
+    w.put_to_rest(a);
+    w.activate(a).unwrap();
+    w.unfreeze().unwrap();
+    assert!(w.is_active(a) && w.is_active(b));
+    let o = w.get(a).unwrap();
+    assert_eq!((o.joins, o.leaves), (3, 2));
+}

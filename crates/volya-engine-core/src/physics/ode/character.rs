@@ -22,6 +22,7 @@
 //! contacts stay the movement's (none here meets the level).
 
 use super::collide::{Draft, Geom, bounds_of};
+use super::probe::{KeptBody, limit_linear};
 use super::{BodyId, DMass, DxBody, GroupId, Grouped, OdeSolver, Real, STEPPING};
 use crate::collision::body::{
     self, OUTER_HEIGHT, OUTER_RADIUS, Reaction, Shape as Part, WorldStep,
@@ -113,6 +114,32 @@ impl OdeCharacter {
 
     pub fn body(&self) -> BodyId {
         self.body
+    }
+
+    /// item-physics.md 5.3.1 item 4.6: the linear limit `l` after a search
+    /// step of `h` on its body, as the probe's ([`limit_linear`]).
+    pub fn limit(&mut self, solver: &OdeSolver, l: f32, h: f32) {
+        if solver.live(self.serial, self.group) {
+            // SAFETY: the body lives while its group does.
+            unsafe { limit_linear(self.body.0, l, h) };
+        }
+    }
+
+    /// item-physics.md 5.3.1 item 4.5: what the search keeps of its body,
+    /// one element (`None` without its group in `solver`).
+    pub fn keep(&self, solver: &OdeSolver) -> Option<KeptBody> {
+        // SAFETY: the body lives while its group does.
+        (solver.live(self.serial, self.group)).then(|| unsafe { KeptBody::of(self.body.0) })
+    }
+
+    /// item-physics.md 5.3.1 item 5: its kept state given back. What the
+    /// writing does for a character body is unestablished (our choice: its
+    /// velocities and on/off state set as kept, nothing else).
+    pub fn give_back(&mut self, solver: &OdeSolver, kept: &KeptBody) {
+        if solver.live(self.serial, self.group) {
+            // SAFETY: the body lives while its group does.
+            unsafe { kept.write(self.body.0, true) };
+        }
     }
 
     /// The movement step the next world step meets: the stand-in placed

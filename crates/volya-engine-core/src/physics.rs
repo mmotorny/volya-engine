@@ -555,6 +555,25 @@ impl<O: Object, S: Solver<O>> World<O, S> {
         Ok(())
     }
 
+    /// The active objects, in their order.
+    pub fn active(&self) -> Vec<ObjectId> {
+        (self.objects.iter())
+            .filter(|e| e.state == State::Active)
+            .map(|e| e.id)
+            .collect()
+    }
+
+    /// physics-resting.md 6.1 items 1 – 4, the "put to rest": an active
+    /// shell leaves the active objects ([`Object::left_active`]), not
+    /// listed as resting (no item 5); any other is left.
+    pub fn put_to_rest(&mut self, id: ObjectId) {
+        if let Some(e) = (self.objects.iter_mut()).find(|e| e.id == id && e.state == State::Active)
+        {
+            e.state = State::Idle;
+            e.object.left_active();
+        }
+    }
+
     /// Takes a shell out of the simulation (5).
     pub fn deactivate(&mut self, id: ObjectId) -> Result<(), Fatal> {
         if self.stepping {
