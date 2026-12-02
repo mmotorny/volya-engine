@@ -62,7 +62,7 @@ Conventions:
   believed wherever it depends on the script runtime and on specifications of other systems.
 - **Checks**: every claim carries a label in brackets, an assertion of `checks/stalker-planner/checks.py` in the
   dirty workspace (`python3 -I checks.py`; `B`, `E`, `S`, `A`, `U`, `V`, `O` from the static analysis, `D`, `K`, `X`
-  from the data and scripts). All 57 pass. Statements cited from an approved specification carry its checks.
+  from the data and scripts), or, for `R2`, `R3` and `K9`, of `checks/stalker-planner-r1255/checks.py`. All pass. Statements cited from an approved specification carry its checks.
 
 ## 1. The root
 
@@ -227,7 +227,7 @@ of the planner that added it [S5].
 - the stalker's **dying-fire flag** is set: the stalker's death sets it when, at that moment, its combat planner is
   running (a mark the combat planner sets when it starts and clears when it finishes while the stalker is alive),
   the item handler (CH-20) does not hold its weapon strapped (a stored property of the item handler's planner that
-  strapping sets and unstrapping clears, false at first), and a random number is even (3.4.1); otherwise the death clears it (**believed** that this routine runs at the death, as `script-api-inventory`
+  strapping sets and unstrapping clears, false at first), and a random draw is even (3.4.1); otherwise the death clears it (**believed** that this routine runs at the death, as `script-api-inventory`
   7.4);
 - the clock is less than 501 ms past the stalker's death time (`death_time()`, `script-api-game-object-basics`).
 
@@ -278,7 +278,18 @@ The random parts of 3.4 and 3.6 come from one sequence shared by the whole proce
 game's library is loaded, never saved or seeded; each draw sets s ← (s × 134,775,813 + 1) mod 2³² and gives
 ⌊s × N / 2³²⌋, in [0, N), N being 30,000 (3.4) or 5,000 (3.6) [R1]. <!-- spec-lint: constant --> Two actions of the
 combat and danger planners (CH-18's, CH-19's) draw from it too, so the values depend on everything that drew
-before. The parity of 3.2 comes from a different generator, which one is **unestablished** here.
+before.
+
+The parity of 3.2 comes from another sequence: the one the engine's core library keeps for the whole process, a
+32-bit value t that the engine's other parts (the environment's ambient effects and sounds, particles, both
+renderers, sound) and many routines of the game library draw from too [R2]. The draw sets t ← (t × 214,013 +
+2,531,011) mod 2³² and gives bits 16 to 30 of t, a value in [0, 32,768); the draw is even when bit 16 of the new t
+is 0 [R2]. <!-- spec-lint: constant --> t is 1 when the core library is loaded and is set, when the core library is
+first initialised at start-up, to the low 32 bits of the processor's time-stamp counter; it is never saved [R3]. The
+only other write to it in the game library is the multiplayer deathmatch server's (the system tick count at its
+start), which single-player play never runs (**believed**: that server game type is multiplayer's) [R3]. Whether
+another library reseeds it is **believed** not: every use of it in the engine, both renderers, particles and sound
+passes it to a draw of the same kind [R3]. So the parity is not reproducible from run to run.
 
 ### 3.5 `get_out_of_anomaly`
 
@@ -347,14 +358,14 @@ alife planner [K6]. While the scheme is active, the life goal can be reached onl
 
 The engine's own preconditions stay in force, but the scripts also add root actions whose effects are the engine's
 properties, and preconditions on the combat and danger planners, so with enemy or danger true a script action may
-lead the plan instead of the engine's planner; which one leads is the plan W finds [K8]:
+lead the plan instead of the engine's planner; which one leads is the plan W finds [K8, K9]:
 
 | Script | Added when | Root action (id): preconditions → effects | On the engine's planners |
 |---|---|---|---|
 | `xr_wounded` | every script-bound stalker | "wounded" (`sidor_act_wounded_base`): alive, wounded → wounded = false, enemy = false, can_fight = true | combat, danger and anomaly planners need can_fight = true |
 | `xr_camper` | a stalker given the camper scheme | "patrol" (`stohe_camper_base` + 1): alive, camper_end = false, close_combat = false, can_fight, no danger, no anomaly, the common ones → camper_end = true, enemy = false | combat planner needs close_combat = true and gets the effects close_combat = false, camper_end = true |
 | `xr_combat` (with `xr_combat_zombied`, `xr_combat_camper`) | logic with an `on_combat` section, or the section `stalker_zombied` | "zombie shoot": alive, zombied type, script_combat → enemy = false; "zombie go to danger": alive, zombied type, no enemy, danger → danger = false; "camper shoot": alive, enemy, no anomaly, script_combat, camper type, sees → enemy = false | combat planner needs script_combat = false |
-| `xr_rest` | a stalker given the rest scheme | "stand2": alive, enemy, rest = false, on_position → on_position = false | combat planner needs on_position = false |
+| `xr_rest` | a stalker given the rest scheme | "stand" (`sidor_act_rest` + 3): alive, enemy, rest = true, on_position → on_position = false; "stand2" (+ 4): alive, enemy, rest = false, on_position → on_position = false | combat planner needs on_position = false |
 | `xr_heli_hunter` | every script-bound stalker | (no engine effect) | combat and danger planners need heli_hunter = false |
 
 The script_combat property is true when the stalker has an enemy and its combat setting picks a script combat type
@@ -429,7 +440,7 @@ campfire job.
 
 ## 9. Unestablished and believed
 
-- The generator of the dying-fire flag's parity (3.2, 3.4.1); the meaning of the
+- That nothing but the multiplayer deathmatch server reseeds the sequence of the dying-fire flag's parity (3.4.1); the meaning of the
   inventory's weight sum and of the weapon view (3.2).
 - What group rating 0 means for the anomaly rule (1.2; CH-18).
 - The sound and item-handler requests of the actions are believed from what they set (3.3–3.6; CH-20, CH-25).
@@ -453,15 +464,10 @@ campfire job.
   information, initial values read from the file): the root's construction, set-up, evaluators, actions, goals and
   update; the three inner planners and their actions; the evaluators' routines; the stalker's reload, scheduled
   update, think step, save and load; the script member returning the root; the reading of `need_osoznanie_mode`.
+  For the parity's sequence (3.4.1): the import and export tables, code bytes and run-time type information of
+  `bin\xrCore.dll`, `bin\XR_3DA.exe`, `bin\xrParticles.dll`, `bin\xrRender_R1.dll`, `bin\xrRender_R2.dll`,
+  `bin\xrSound.dll` and `bin\xrGame.dll`, and the full headless Ghidra decompilation of `bin\xrCore.dll`.
   No debugging or execution; the game was not run.
-- Checks: `checks/stalker-planner/checks.py` (with the `characters-scope` helpers), run with `python3 -I`; 57 pass.
+- Checks: `checks/stalker-planner/checks.py` (with the `characters-scope` helpers), run with `python3 -I`; 57 pass; `checks/stalker-planner-r1255/checks.py` (the parity's sequence, the rest scheme's actions), run the same way.
 - No leaked source code, derived projects or third-party documentation of the engine were used.
 
-## Gaps found in review
-
-- The rest scheme (`xr_rest`) also adds the root action "stand" (alive, enemy, rest = true, on_position →
-  on_position = false), which, like "stand2", meets the combat planner's precondition on_position = false; the table
-  of 4.3 lists only "stand2".
-- The parity of 3.2 comes from a linear congruential sequence of its own, s ← (s × 214,013 + 2,531,011) mod 2³²,
-  whose draw is bits 16 to 30 of s (a value in [0, 32,768)); whose state it advances, and that state's start, are
-  not specified (3.4.1 calls the whole generator unestablished).
