@@ -96,12 +96,7 @@ fn run_deploy() -> Result {
     };
     run(&mut git(&["init", "-q", "-b", BRANCH]))?;
     run(&mut git(&["add", "-A"]))?;
-    run(&mut git(&[
-        "commit",
-        "-q",
-        "-m",
-        &format!("Deploy {sha}\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>"),
-    ]))?;
+    run(&mut git(&["commit", "-q", "-m", &format!("Deploy {sha}")]))?;
     let remote = output(&mut cmd("git", &["remote", "get-url", "origin"]))?;
     run(&mut git(&[
         "push",

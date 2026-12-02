@@ -66,7 +66,7 @@ Dev CLI for archives: `bazel run //crates/volya-engine-formats:volya-engine-db -
 
 ### Direct3D 9 probes on real hardware
 
-The probes run on real Direct3D 9 hardware on demand: on the user's Windows PC, by a Claude Code session there (Remote Control), from these steps. The runner is a zip of `d3d9probes.exe` and `README.txt` (`bazel build //tests/d3d9probes:runner`), published as the asset `d3d9probes.zip` of a GitHub prerelease of this repository tagged `d3d9probes-<12 hex digits of its SHA-256>`, so no binary is committed: on the Mac, `bazel run //tools/d3d9probes:release` builds it and publishes it unless that release exists, then prints the tag and the download URL. Run it after changing the probes, from `main`. The results come to the Mac over the local network (`frames-receive --into d3d9probes`, as The original on Windows, step 4, sends), and a session there commits them: synthetic frames, no game data.
+The probes run on real Direct3D 9 hardware on demand: on the user's Windows PC, by an agent session there, from these steps. The runner is a zip of `d3d9probes.exe` and `README.txt` (`bazel build //tests/d3d9probes:runner`), published as the asset `d3d9probes.zip` of a GitHub prerelease of this repository tagged `d3d9probes-<12 hex digits of its SHA-256>`, so no binary is committed: on the Mac, `bazel run //tools/d3d9probes:release` builds it and publishes it unless that release exists, then prints the tag and the download URL. Run it after changing the probes, from `main`. The results come to the Mac over the local network (`frames-receive --into d3d9probes`, as The original on Windows, step 4, sends), and a session there commits them: synthetic frames, no game data.
 
 On the Windows PC, in PowerShell, with `gh` signed in, from the desktop of the logged-in user (the program opens a small window for its device):
 
@@ -119,7 +119,7 @@ The original runs unmodified on the user's Windows PC, on its real Direct3D 9 dr
 
 The runner zip (`bazel build //tools/wincapture:runner`: the programs and libraries above, `plan.txt`, `README.txt`, `dynamorio\`, and `--mojoal`'s `OpenAL32.dll` and `SDL3.dll` with MojoAL's and SDL's licences in `mojoal\` and `sdl3\`) is published as the asset `wincapture.zip` of a prerelease tagged `wincapture-<12 hex digits of its SHA-256>` by `bazel run //tools/wincapture:release`, as the probes' is.
 
-On the Windows PC, by the Claude Code session there, in PowerShell from the logged-in user's desktop, with `gh` signed in (the game takes the screen in full screen at 1920 × 1080 for the run; nothing else may come to the front meanwhile):
+On the Windows PC, by the agent session there, in PowerShell from the logged-in user's desktop, with `gh` signed in (the game takes the screen in full screen at 1920 × 1080 for the run; nothing else may come to the front meanwhile):
 
 1. The newest runner (or the one the requester named), unpacked into a fresh folder:
    `$tag = gh release list --repo mmotorny/volya-engine --json tagName --jq '.[].tagName' | Where-Object { $_ -like 'wincapture-*' } | Select-Object -First 1`
