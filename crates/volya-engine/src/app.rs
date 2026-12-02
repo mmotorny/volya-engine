@@ -5405,7 +5405,7 @@ mod tests {
     /// pda-window.md 4–6: P opens the PDA on the tasks tab over the
     /// running level, the cursor shown and keys passed on; the inventory
     /// key does nothing under it; Escape closes it without the menu. The
-    /// touch PDA button and a gamepad's d-pad left open it, east closes it
+    /// touch PDA button and a gamepad's View open it, east closes it
     /// (our design).
     #[test]
     fn the_pda_keys_open_and_close_the_window() {

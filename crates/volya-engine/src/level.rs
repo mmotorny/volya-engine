@@ -36,7 +36,7 @@ use crate::core::artefacts::{
 use crate::core::autosave::Schedule;
 use crate::core::camera::{self, Angles, Mat4, Vec3};
 use crate::core::character::active_slot::{
-    ALL_SLOTS, BANDAGE_CLASS, MEDKIT_CLASS, RIFLE_SLOT_MASK, SLOT_KEYS,
+    ALL_SLOTS, BANDAGE_CLASS, MEDKIT_CLASS, RIFLE_SLOT_MASK,
 };
 use crate::core::character::condition::Activity;
 use crate::core::character::hits::{Hit, HitType, TYPE_COUNT};
@@ -3853,7 +3853,7 @@ impl LevelScreen {
             self.player.sync_xr_yaw(view_camera.yaw, view_camera.pitch);
         }
         let player = self.player.state();
-        let (mut request, back) = self.controls.request(input, &player);
+        let (mut request, back) = self.controls.request(input, &player, dt);
         // weapon-firing.md 2.2: a `wpn_fire` press also clears the sprint
         // request (player-movement.md 4.3), from every input path.
         let weapon_actions = self.controls.fire_actions(input);
@@ -6614,12 +6614,6 @@ impl LevelScreen {
                     c.inventory.slot_key(key);
                     continue;
                 }
-                SlotAction::ActiveKey => {
-                    if let Some(slot) = c.inventory.active_slot.filter(|&s| s < SLOT_KEYS) {
-                        c.inventory.slot_key(slot + 1);
-                    }
-                    continue;
-                }
                 SlotAction::Next | SlotAction::Prev => {
                     c.inventory.cycle(action == SlotAction::Next);
                     continue;
@@ -7805,8 +7799,9 @@ mod tests {
         );
     }
 
-    /// docs/behavior/active-slot.md: the slot keys, cycling (by keys, the
-    /// gamepad and the wheel), the touch slot buttons and quick use reach
+    /// docs/behavior/active-slot.md: the slot keys, cycling (by the
+    /// wheel), the touch slot buttons and quick use (by the gamepad's
+    /// d-pad, gamepad-layout.md 2) reach
     /// the player's inventory with no window open while it is alive (4.1,
     /// 5, 9); the inventory screen and climbing block slots (6); the
     /// inventory's update switches the item in the hands (3).
@@ -7820,8 +7815,7 @@ mod tests {
             ("wpn_ak74", 2, 0),
             ("medkit", 3, 3),
         ]);
-        let bindings =
-            Bindings::read(&[b"bind wpn_2 k2\nbind wpn_3 k3\nbind use_medkit kLBRACKET\n"]);
+        let bindings = Bindings::read(&[b"bind wpn_2 k2\nbind wpn_3 k3\n"]);
         let controls = Controls::new(bindings, Settings::default());
         let mut level = LevelScreen::empty(controls, 0).with_character(character);
         let mut input = Input::new();
@@ -7853,9 +7847,9 @@ mod tests {
         // The wheel turned down: prev_slot.
         input.handle(Event::Wheel { steps: 1 });
         assert_eq!(frame(&mut level, &mut input), Some(1));
-        pad(&mut input, GamepadButton::DpadRight, true);
+        // Turned up: next_slot.
+        input.handle(Event::Wheel { steps: -1 });
         assert_eq!(frame(&mut level, &mut input), Some(2), "next_slot");
-        pad(&mut input, GamepadButton::DpadRight, false);
         for pressed in [true, false] {
             let button = TouchButton::Slot(2);
             input.handle(Event::TouchButton { button, pressed });
@@ -7869,17 +7863,16 @@ mod tests {
             level.slot_buttons().slots,
             [None, Some(true), Some(false), None, None, None]
         );
-        // Left + right shoulder: the active slot's key puts it away.
-        pad(&mut input, GamepadButton::LeftShoulder, true);
-        pad(&mut input, GamepadButton::RightShoulder, true);
+        // The active slot's key puts it away.
+        key(&mut input, "k2");
         assert_eq!(frame(&mut level, &mut input), None);
-        pad(&mut input, GamepadButton::LeftShoulder, false);
-        pad(&mut input, GamepadButton::RightShoulder, false);
         frame(&mut level, &mut input);
-        // Quick use: the medkit used, its message's item taken.
+        // Quick use by the gamepad's d-pad right: the medkit used, its
+        // message's item taken.
         assert!(level.slot_buttons().medkit);
-        key(&mut input, "kLBRACKET");
+        pad(&mut input, GamepadButton::DpadRight, true);
         frame(&mut level, &mut input);
+        pad(&mut input, GamepadButton::DpadRight, false);
         let used = level.take_quick_used();
         assert_eq!(used.len(), 1);
         assert_eq!(used[0].config.section, "medkit");

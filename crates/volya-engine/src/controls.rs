@@ -10,28 +10,36 @@
 //! ([`Bindings::read`], section 2.1), and mouse look from relative motion
 //! (pointer lock on the web), one count per screen unit (our choice).
 //!
-//! **Gamepad and touch are our design** (the original has neither, section
-//! 2.1), mapped onto the same actions and kept conservative:
+//! **Touch is our design** (the original has neither gamepad nor touch,
+//! section 2.1); **the gamepad follows the console release's default
+//! layout** on foot (docs/behavior/gamepad-layout.md section 2; Xbox names,
+//! the browser's Standard gamepad mapping). Both are mapped onto the same
+//! actions:
 //!
 //! | Action | Gamepad | Touch |
 //! |---|---|---|
 //! | move | left stick | the move stick (left half) |
 //! | walk instead of run | the stick pushed less than [`RUN_DEFLECTION`], kept after it is released | the same |
 //! | look | right stick, at `rot_speed` at full deflection (8.2) | a drag on the right half, or one begun on Jump or Crouch, as mouse counts (8.1) through [`look_gain`] |
-//! | jump | south (A / cross) | Jump |
-//! | crouch | east (B / circle), as `crouch_toggle` | Crouch, as `crouch_toggle` |
-//! | sprint | left stick pressed, as `sprint_toggle` | the stick pushed forward past its rim, kept by the sprint lock ([`SprintLock`]) |
-//! | `use` | west (X / square) | Use, above Jump while an object under the crosshair has a hint (#874) |
-//! | open the menu | Menu (Start / Options), as the key bound to `quit` | Menu |
-//! | open the inventory screen | north (Y / triangle) | Inventory, at the top right |
-//! | `torch` (docs/behavior/torch.md 8) | right stick pressed (`R3`) | Torch, at the top right beside Inventory (#363) |
-//! | `night_vision` (15.3) | left shoulder + right stick pressed (`LB + R3`) | Night vision, beside Torch, shown while it can act (#363) |
-//! | open and close the PDA as `active_jobs` (docs/behavior/pda-window.md 4.1) | View (Select / Share); in the window, east (B / circle) or Menu closes it as the key bound to `quit` | PDA, at the top right beside Inventory, shown over the open window too (#730) |
-//! | `next_slot`, `prev_slot` (docs/behavior/active-slot.md 5.1) | d-pad right, left | the slot buttons below (each selects its slot directly) |
-//! | `wpn_1` … `wpn_6` (active-slot.md 4) | right shoulder as `wpn_6` (the bolt); left shoulder + right shoulder as the key of the active slot (puts the item in the hands away) | a row of slot buttons 1 … 6 under the top right buttons, each shown while its slot holds an item and lit while it is the active slot |
-//! | `use_medkit`, `use_bandage` (active-slot.md 9) | d-pad up, down | Medkit and Bandage, left of Night vision, each shown while one can be used |
-//! | `wpn_fire` (docs/behavior/weapon-firing.md 2.2) | right trigger, held past half its travel | Fire, above Crouch, shown while the weapon in the hands fires; held while touched, a drag from it looks |
+//! | jump | A (south) | Jump |
+//! | crouch | B (east), as `crouch_toggle` | Crouch, as `crouch_toggle` |
+//! | low crouch | B held [`CROUCH_LOW_HOLD`]: crouched, the left stick's latch walking | Crouch swiped down |
+//! | sprint | LS click, as `sprint_toggle` | the stick pushed forward past its rim, kept by the sprint lock ([`SprintLock`]) |
+//! | `use` | X (west) | Use, above Jump while an object under the crosshair has a hint (#874) |
+//! | open the menu | Menu, as the key bound to `quit` | Menu |
+//! | open the inventory screen | Y (north) | Inventory, at the top right |
+//! | `torch` (docs/behavior/torch.md 8) | RS click | Torch, at the top right beside Inventory (#363) |
+//! | `night_vision` (15.3) | LB held + RS click (our design: the layout's context for it is unestablished) | Night vision, beside Torch, shown while it can act (#363) |
+//! | open and close the PDA as `active_jobs` (docs/behavior/pda-window.md 4.1) | View; in the window, B or Menu closes it as the key bound to `quit` | PDA, at the top right beside Inventory, shown over the open window too (#730) |
+//! | `wpn_1` … `wpn_6` (active-slot.md 4) | none (the layout's weapon wheel, #1834) | a row of slot buttons 1 … 6 under the top right buttons, each shown while its slot holds an item and lit while it is the active slot |
+//! | `use_bandage`, `use_medkit` (active-slot.md 9) | d-pad left, right | Medkit and Bandage, left of Night vision, each shown while one can be used |
+//! | `wpn_fire` (docs/behavior/weapon-firing.md 2.2) | RT, held past half its travel | Fire, above Crouch, shown while the weapon in the hands fires; held while touched, a drag from it looks |
 //! | `wpn_firemode_prev`, `wpn_firemode_next` (weapon-firing.md 5.2) | none yet (#1829) | Fire mode, above Use, as `wpn_firemode_next`, shown for a weapon with fire modes |
+//!
+//! The layout's other on-foot buttons do nothing yet: LT aims
+//! (TODO(#1754)), RB reloads and X reloads too (TODO(#1746); which of X's
+//! reload and action acts when is unestablished, TODO(#1829)), LB opens the
+//! weapon wheel (TODO(#1834)); the d-pad's up and down do nothing in it.
 //!
 //! Climbing ladders (docs/behavior/climbing.md) has no control of its own
 //! on any path: forward climbs up, back or looking down past 20° climbs
@@ -79,8 +87,6 @@ use volya_engine_formats::cp1251;
 pub enum SlotAction {
     /// `wpn_<n>`, `n` 1 … 6.
     Key(u8),
-    /// The key of the active slot (the gamepad's, our design).
-    ActiveKey,
     Next,
     Prev,
     Bandage,
@@ -277,6 +283,9 @@ impl Bindings {
 pub const DEAD_ZONE: f32 = 0.2;
 /// Below this deflection a stick walks, beyond it runs (our choice).
 pub const RUN_DEFLECTION: f32 = 0.6;
+/// Seconds B is held before it is the low crouch (gamepad-layout.md 2,
+/// "held: crouch low"; the time is our value, the d-pad's repeat delay).
+pub const CROUCH_LOW_HOLD: f32 = 0.4;
 /// A stick direction counts once its component is this share of the
 /// deflection: sin 22.5°, so the eight directions share the circle.
 pub const SECTOR: f32 = 0.382_683_43;
@@ -506,6 +515,9 @@ pub struct Controls {
     /// Each stick's peak deflection in the current push, 0 when released.
     peak: [f32; 2],
     pub sprint_lock: SprintLock,
+    /// Seconds the gamepad's B has been held since its press, until it
+    /// reaches [`CROUCH_LOW_HOLD`] or is released.
+    crouch_hold: Option<f32>,
     /// While a screen over the level takes the mouse (the inventory
     /// screen): only keyboard keys reach the character, not these (the keys
     /// the screen uses); mouse, wheel, gamepad and touch do not
@@ -528,6 +540,7 @@ impl Controls {
             walk: [None; 2],
             peak: [0.0; 2],
             sprint_lock: SprintLock::default(),
+            crouch_hold: None,
             keys_only: None,
             pad_fire: false,
         }
@@ -632,7 +645,8 @@ impl Controls {
     /// (pda-window.md 4.1): a press of a keyboard key bound to
     /// `active_jobs` (tab 0), `map` (1) or `contacts` (3), or, as
     /// `active_jobs`, the touch PDA button or a gamepad's View button
-    /// (#1287). The first in that order when several are pressed.
+    /// (gamepad-layout.md 2). The first in that order when several are
+    /// pressed.
     pub fn pda_pressed(&self, input: &Input) -> Option<usize> {
         let actions = [
             MoveAction::ActiveJobs,
@@ -668,7 +682,7 @@ impl Controls {
 
     /// Whether the player pressed `torch` this frame (torch.md 8): a key
     /// bound to it, a gamepad's right stick click without the left shoulder
-    /// held (#1287) or the touch Torch button; while a screen takes the
+    /// held (gamepad-layout.md 2) or the touch Torch button; while a screen takes the
     /// mouse, only keys it does not use.
     pub fn torch_pressed(&self, input: &Input) -> bool {
         let pad = !input.pad_held(GamepadButton::LeftShoulder)
@@ -680,8 +694,10 @@ impl Controls {
 
     /// Whether the player pressed `night_vision` this frame (torch.md
     /// 15.3): a key bound to it, a gamepad's left shoulder + right stick
-    /// click (#1287) or the touch Night vision button.
+    /// click (our design) or the touch Night vision button.
     pub fn night_vision_pressed(&self, input: &Input) -> bool {
+        // TODO(#1829): the layout puts night vision on RS click in a
+        // context it does not establish (gamepad-layout.md 3).
         let pad = input.pad_held(GamepadButton::LeftShoulder)
             && input
                 .pad_changes()
@@ -729,15 +745,13 @@ impl Controls {
         if only.is_some() {
             return actions;
         }
-        let shoulder = input.pad_held(GamepadButton::LeftShoulder);
+        // gamepad-layout.md 2: the d-pad's left and right (the default
+        // preset, S1); its up and down do nothing.
+        // TODO(#1834): LB, the weapon wheel, selects the slots.
         for &(button, pressed) in input.pad_changes() {
             let action = match button {
-                GamepadButton::DpadRight => SlotAction::Next,
-                GamepadButton::DpadLeft => SlotAction::Prev,
-                GamepadButton::DpadUp => SlotAction::Medkit,
-                GamepadButton::DpadDown => SlotAction::Bandage,
-                GamepadButton::RightShoulder if shoulder => SlotAction::ActiveKey,
-                GamepadButton::RightShoulder => SlotAction::Key(6),
+                GamepadButton::DpadLeft => SlotAction::Bandage,
+                GamepadButton::DpadRight => SlotAction::Medkit,
                 _ => continue,
             };
             if pressed {
@@ -781,8 +795,11 @@ impl Controls {
     }
 
     /// Whether the player pressed `use` this frame: a key bound to it, a
-    /// gamepad's west button (#1287) or the touch Use button (#874).
+    /// gamepad's X (west, gamepad-layout.md 2) or the touch Use button
+    /// (#874).
     pub fn use_pressed(&self, input: &Input) -> bool {
+        // TODO(#1746): X reloads too; which of the two acts when is
+        // unestablished (gamepad-layout.md 2, TODO(#1829)).
         let pad = input.pad_changes().contains(&(GamepadButton::West, true));
         self.command_pressed(input, MoveAction::Use, pad, TouchButton::Use)
     }
@@ -813,8 +830,9 @@ impl Controls {
     /// keyboard's key bound to `quit` is the app's: it opens the menu
     /// whatever has the keyboard, save-load-screens.md section 2). `player`
     /// is the player after the previous frame (its sprint request for the
-    /// sprint lock, its crouch toggle for the touch low crouch).
-    pub fn request(&mut self, input: &Input, player: &PlayerState) -> (Request, bool) {
+    /// sprint lock, its crouch toggle for the low crouch); `dt` the
+    /// frame's seconds.
+    pub fn request(&mut self, input: &Input, player: &PlayerState, dt: f32) -> (Request, bool) {
         let only = self.keys_only.clone();
         let keys_only = only.is_some();
         let reaches = |c: Control| match &only {
@@ -905,6 +923,24 @@ impl Controls {
             self.sprint_lock.unlock();
             self.walk[1] = Some(true);
             self.peak[1] = 0.0;
+        }
+        // B held (gamepad-layout.md 2): its press toggled the crouch; held
+        // on, the low crouch, as Crouch swiped down on touch, with the
+        // gamepad's latch walking.
+        if pad(GamepadButton::East, true) {
+            self.crouch_hold = Some(0.0);
+        } else if keys_only || !input.pad_held(GamepadButton::East) {
+            self.crouch_hold = None;
+        } else if let Some(held) = &mut self.crouch_hold {
+            *held += dt;
+            if *held >= CROUCH_LOW_HOLD {
+                self.crouch_hold = None;
+                if !(player.crouch_toggled ^ r.crouch_toggle) {
+                    r.crouch_toggle ^= true;
+                }
+                self.walk[0] = Some(true);
+                self.peak[0] = 0.0;
+            }
         }
         let [x, y] = if keys_only {
             [0.0; 2]
@@ -1005,7 +1041,7 @@ bind sprint_toggle kX\nbind wpn_fire mouse1\nbind quit kESCAPE\n";
 
     /// One frame's request for a standing player.
     fn req(c: &mut Controls, i: &Input) -> (Request, bool) {
-        c.request(i, &standing())
+        c.request(i, &standing(), 1.0 / 60.0)
     }
 
     fn key(input: &mut Input, key: Key, pressed: bool) {
@@ -1516,6 +1552,63 @@ bind sprint_toggle kX\nbind wpn_fire mouse1\nbind quit kESCAPE\n";
         assert_eq!(w.frames(30).posture, 2);
     }
 
+    /// gamepad-layout.md 2: B crouches; held, the low crouch (after
+    /// [`CROUCH_LOW_HOLD`], our value).
+    #[test]
+    fn b_crouches_and_held_is_the_low_crouch() {
+        let mut w = Walk::new();
+        let b = |w: &mut Walk, pressed| {
+            w.event(Event::GamepadButton {
+                button: GamepadButton::East,
+                pressed,
+            });
+        };
+        // A press: the crouch.
+        b(&mut w, true);
+        assert_eq!(w.frames(5).posture, 1, "crouched before the hold time");
+        b(&mut w, false);
+        let s = w.frames(30);
+        assert!(
+            s.posture == 1 && s.crouch_toggled,
+            "a press crouches: {s:?}"
+        );
+        // Another press stands up.
+        b(&mut w, true);
+        b(&mut w, false);
+        let s = w.frames(30);
+        assert!(s.posture == 0 && !s.crouch_toggled, "{s:?}");
+        // Held from standing: the crouch, then the low crouch, kept once
+        // let go.
+        b(&mut w, true);
+        assert_eq!(w.frames(20).posture, 1, "0.32 s held");
+        let s = w.frames(10);
+        assert!(s.posture == 2 && s.crouch_toggled, "0.48 s held: {s:?}");
+        b(&mut w, false);
+        assert_eq!(w.frames(30).posture, 2, "let go");
+        // A full push of the left stick runs: the crouch rises to box 1.
+        w.event(Event::GamepadAxis {
+            axis: GamepadAxis::LeftY,
+            value: -1.0,
+        });
+        assert_eq!(w.frames(2).posture, 1);
+        w.event(Event::GamepadAxis {
+            axis: GamepadAxis::LeftY,
+            value: 0.0,
+        });
+        // Held while crouched: the press stands up, the hold crouches low
+        // again.
+        b(&mut w, true);
+        let s = w.frames(40);
+        assert!(s.posture == 2 && s.crouch_toggled, "{s:?}");
+        b(&mut w, false);
+        w.frames(1);
+        // Under a screen that takes the mouse B does nothing, held or not.
+        w.c.keys_only = Some(Vec::new());
+        b(&mut w, true);
+        let s = w.frames(40);
+        assert!(s.posture == 2 && s.crouch_toggled, "{s:?}");
+    }
+
     #[test]
     fn crouch_swiped_down_is_the_low_crouch() {
         let mut c = controls();
@@ -1548,7 +1641,7 @@ bind sprint_toggle kX\nbind wpn_fire mouse1\nbind quit kESCAPE\n";
             crouch_toggled: true,
             ..standing()
         };
-        let (r, _) = c.request(&i, &toggled);
+        let (r, _) = c.request(&i, &toggled, 0.0);
         assert!(!r.crouch_toggle && r.accel);
     }
 
@@ -1691,7 +1784,7 @@ bind sprint_toggle kX\nbind wpn_fire mouse1\nbind quit kESCAPE\n";
         fn frames(&mut self, n: usize) -> PlayerState {
             for _ in 0..n {
                 self.now += 16;
-                let (r, _) = self.c.request(&self.i, &self.p.state());
+                let (r, _) = self.c.request(&self.i, &self.p.state(), 0.016);
                 self.p.frame(&self.world, self.now, &r);
                 self.i.end_frame();
             }
@@ -2006,8 +2099,7 @@ bind sprint_toggle kX\nbind wpn_fire mouse1\nbind quit kESCAPE\n";
         });
         let pad =
             |i: &mut Input, button, pressed| i.handle(Event::GamepadButton { button, pressed });
-        pad(&mut i, GamepadButton::DpadUp, true);
-        pad(&mut i, GamepadButton::RightShoulder, true);
+        pad(&mut i, GamepadButton::DpadRight, true);
         i.handle(Event::TouchButton {
             button: TouchButton::Slot(3),
             pressed: true,
@@ -2021,36 +2113,45 @@ bind sprint_toggle kX\nbind wpn_fire mouse1\nbind quit kESCAPE\n";
                 SlotAction::Bandage,
                 SlotAction::Prev,
                 SlotAction::Medkit,
-                SlotAction::Key(6),
                 SlotAction::Key(3),
             ]
         );
         assert_eq!(c.wheel_total(&i), 2, "turned up twice");
         i.end_frame();
         assert!(c.slot_actions(&i).is_empty(), "held, not pressed");
-        pad(&mut i, GamepadButton::LeftShoulder, true);
-        pad(&mut i, GamepadButton::RightShoulder, false);
+        // gamepad-layout.md 2: d-pad left a bandage, right a medkit; up,
+        // down and the shoulders select nothing.
+        for button in [
+            GamepadButton::DpadRight,
+            GamepadButton::DpadUp,
+            GamepadButton::DpadDown,
+            GamepadButton::LeftShoulder,
+            GamepadButton::RightShoulder,
+        ] {
+            pad(&mut i, button, false);
+        }
         i.end_frame();
-        pad(&mut i, GamepadButton::RightShoulder, true);
-        pad(&mut i, GamepadButton::DpadDown, true);
-        pad(&mut i, GamepadButton::DpadLeft, true);
-        pad(&mut i, GamepadButton::DpadRight, true);
+        for button in [
+            GamepadButton::DpadUp,
+            GamepadButton::DpadDown,
+            GamepadButton::LeftShoulder,
+            GamepadButton::RightShoulder,
+            GamepadButton::DpadLeft,
+            GamepadButton::DpadRight,
+        ] {
+            pad(&mut i, button, true);
+        }
         assert_eq!(
             c.slot_actions(&i),
-            [
-                SlotAction::ActiveKey,
-                SlotAction::Bandage,
-                SlotAction::Prev,
-                SlotAction::Next
-            ]
+            [SlotAction::Bandage, SlotAction::Medkit]
         );
         i.end_frame();
         // Under a screen that uses `1`: only the other keys.
         c.keys_only = Some(vec![Control::Key(Key::Digit1)]);
         key(&mut i, Key::Digit1, true);
         key(&mut i, Key::N, true);
-        pad(&mut i, GamepadButton::DpadUp, false);
-        pad(&mut i, GamepadButton::DpadUp, true);
+        pad(&mut i, GamepadButton::DpadLeft, false);
+        pad(&mut i, GamepadButton::DpadLeft, true);
         i.handle(Event::Wheel { steps: 1 });
         assert_eq!(c.slot_actions(&i), [SlotAction::Next]);
         assert_eq!(c.wheel_total(&i), 0);
