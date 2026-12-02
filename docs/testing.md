@@ -32,7 +32,10 @@ Behavior every backend must share is written once in Rust and run on each backen
 
 Tests don't read the game data; they test each rule on synthetic inputs. Only the tests allowlisted here may read it, and adding one needs the user's explicit approval:
 
-- the installer's extraction (`tools/gog-extract`).
+- the installer's extraction (`tools/gog-extract`);
+- the render suites in Chrome (`render_level`, `render_screens`, `draw_calls`);
+- the game suites (`game_level`, `game_screens`), which drive the app end to end on the imported game;
+- the memory and loading benchmarks over real levels (nightly).
 
 Every other test that reads it today is being moved to synthetic inputs (#1539).
 
