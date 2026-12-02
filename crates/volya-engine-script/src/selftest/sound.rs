@@ -55,6 +55,8 @@ pub const SECTIONS: &[(&str, Check)] = &[
     ("7 hearing and remembered sounds", hearing),
     ("9 worked examples", worked_examples),
     ("CH-25 the sound player's life", sound_player),
+    ("CH-25 4 the stalker's collections", stalker_collections),
+    ("CH-25 5.1 the monster's collections", monster_collections),
 ];
 
 /// Runs every check; `Err` lists the failures.
@@ -944,4 +946,86 @@ pub fn sound_player() -> Result<(), String> {
         key.is_some_and(|k| got.contains(&Request::Discard(k))) && gone,
         || format!("destroyed: {got:?}"),
     )
+}
+
+/// docs/behavior/creature-sounds.md (CH-25) 4: a stalker's 23
+/// collections from its section, with its sound prefix and its
+/// `bone_head`, 100 items each; every key read unconditionally.
+pub fn stalker_collections() -> Result<(), String> {
+    use crate::sound::creatures::STALKER_COLLECTIONS;
+    let t = state()?;
+    let mut text = String::from("[stalker]\r\nbone_head = bip01_neck\r\n");
+    for c in &STALKER_COLLECTIONS {
+        let value = if c.key == "sound_death" {
+            "hello, bye"
+        } else {
+            "bye"
+        };
+        text.push_str(&format!("{} = {value}\r\n", c.key));
+    }
+    let config = ltx::parse(text.as_bytes()).map_err(|e| e.to_string())?;
+    let section = config.section("stalker").ok_or("no section")?;
+    let mut s = t.sounds.borrow_mut();
+    s.creatures.players.entry(STALKER).or_default().prefix = Some(b"talk\\".to_vec());
+    s.register_stalker_collections(STALKER, section)?;
+    let player = &s.creatures.players[&STALKER];
+    let ids: Vec<u32> = player.collections.keys().copied().collect();
+    ensure(ids == (0..23).collect::<Vec<_>>(), || {
+        format!("ids {ids:?}")
+    })?;
+    let death = &player.collections[&0];
+    let names: Vec<String> = (death.sounds.iter())
+        .map(|n| String::from_utf8_lossy(n).into_owned())
+        .collect();
+    ensure(
+        names == ["talk\\hello", "talk\\hello0", "talk\\hello1", "talk\\bye"]
+            && death.bone == b"bip01_neck"
+            && (death.ai_type, death.priority, death.mask) == (0x2002_0000, 0, 0xffff_ffff),
+        || format!("sound_death {death:?}"),
+    )?;
+    let last = &player.collections[&22];
+    ensure(
+        (last.ai_type, last.priority, last.mask) == (0x2000_4000, 4, 0xd000_1000),
+        || format!("sound_enemy_killed_or_wounded {last:?}"),
+    )?;
+    // A missing key is the configuration reader's fatal error.
+    let config =
+        ltx::parse(b"[stalker]\r\nbone_head = bip01_head\r\n").map_err(|e| e.to_string())?;
+    let section = config.section("stalker").ok_or("no section")?;
+    let missing = s.register_stalker_collections(DOG, section);
+    ensure(missing.is_err(), || "a missing key registers".into())
+}
+
+/// CH-25 5.1: a monster's collections only for the keys its section has,
+/// 16 items, bone `bip01_head`, no prefix; a single kind's own after them,
+/// read unconditionally.
+pub fn monster_collections() -> Result<(), String> {
+    let t = state()?;
+    let text = "[dog]\r\nbone_head = bip01_spine\r\nsound_idle = a\r\nsound_die = b\r\n\
+        [burer]\r\nsound_gravi_attack = a\r\nsound_tele_attack = talk\\bye\r\n[bad]\r\n";
+    let config = ltx::parse(text.as_bytes()).map_err(|e| e.to_string())?;
+    let mut s = t.sounds.borrow_mut();
+    s.creatures.players.entry(DOG).or_default().prefix = Some(b"talk\\".to_vec());
+    s.register_monster_collections(DOG, "SM_DOG_S", config.section("dog"))?;
+    let player = &s.creatures.players[&DOG];
+    let ids: Vec<u32> = player.collections.keys().copied().collect();
+    ensure(ids == [1, 7], || format!("ids {ids:?}"))?;
+    let idle = &player.collections[&1];
+    let die = &player.collections[&7];
+    ensure(
+        idle.sounds == [b"a".to_vec(), b"a0".to_vec(), b"a2".to_vec()]
+            && idle.bone == b"bip01_head"
+            && (idle.ai_type, idle.priority, idle.mask) == (0x2000_4000, 32768, 0x80)
+            && die.sounds == [b"b1".to_vec()],
+        || format!("sound_idle {idle:?}, sound_die {die:?}"),
+    )?;
+    s.register_monster_collections(BOX, "SM_BURER", config.section("burer"))?;
+    let ids: Vec<u32> = (s.creatures.players[&BOX].collections.keys())
+        .copied()
+        .collect();
+    ensure(ids == [16384, 16385], || format!("burer {ids:?}"))?;
+    let missing = s.register_monster_collections(PLAYER, "SM_BLOOD", config.section("bad"));
+    ensure(missing.is_err(), || {
+        "a bloodsucker's missing key registers".into()
+    })
 }

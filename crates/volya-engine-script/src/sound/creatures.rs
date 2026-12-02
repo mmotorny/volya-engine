@@ -13,6 +13,8 @@
 
 use std::collections::{BTreeMap, HashMap};
 
+use volya_engine_core::config::Section;
+use volya_engine_formats::cp1251;
 use volya_engine_formats::model::transform_point;
 
 use super::{Context, FILE_TYPE, SoundInfo, SoundKey, arg, integer, items, number, numbered, text};
@@ -207,6 +209,302 @@ pub(crate) fn update(s: &mut super::ScriptSounds, objects: &GameObjects, id: u16
     }
 }
 
+/// What a collection is registered under and with (6.2): its internal
+/// type, AI sound type, priority and mask.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CollectionSpec {
+    pub id: u32,
+    pub ai_type: i32,
+    pub priority: i32,
+    pub mask: u32,
+}
+
+/// Registers collection `spec` on object `id`'s sound player as 6.2 does,
+/// its sounds `<prefix><item>` and `<prefix><item><i>` (`i` below `n`)
+/// for each item of `list` whose file exists, each loaded now (fatal when
+/// it can't be, S1 5). Nothing changes when a collection is already
+/// registered under its id. The number of sounds registered.
+pub(crate) fn register_collection(
+    s: &mut super::ScriptSounds,
+    id: u16,
+    spec: &CollectionSpec,
+    list: &[u8],
+    prefix: &[u8],
+    n: u32,
+    bone: Vec<u8>,
+) -> Result<usize, String> {
+    if (s.creatures.players.get(&id)).is_some_and(|p| p.collections.contains_key(&spec.id)) {
+        return Ok(0);
+    }
+    let mut sounds = Vec::new();
+    for item in items(list) {
+        let mut base = prefix.to_vec();
+        base.extend_from_slice(&item);
+        let names = std::iter::once(base.clone()).chain((0..n).map(|i| numbered(&base, i)));
+        for name in names {
+            if s.exists(&name)? {
+                s.load(&name)?;
+                sounds.push(name);
+            }
+        }
+    }
+    let count = sounds.len();
+    let collection = Collection {
+        ai_type: spec.ai_type,
+        priority: spec.priority,
+        mask: spec.mask,
+        bone,
+        sounds,
+        last: None,
+        draw: Draw::default(),
+    };
+    (s.creatures.players.entry(id).or_default().collections).insert(spec.id, collection);
+    Ok(count)
+}
+
+/// An engine collection of CH-25 4 or 5.1: its spec and the section key
+/// whose value is its list of items.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct EngineCollection {
+    pub key: &'static str,
+    pub spec: CollectionSpec,
+}
+
+const fn engine(
+    key: &'static str,
+    id: u32,
+    ai_type: u32,
+    priority: i32,
+    mask: u32,
+) -> EngineCollection {
+    EngineCollection {
+        key,
+        spec: CollectionSpec {
+            id,
+            ai_type: ai_type as i32,
+            priority,
+            mask,
+        },
+    }
+}
+
+/// The AI sound types of CH-25 4 and 5.1 (S1 7.2's names).
+const MONSTER_DIE: u32 = 0x2002_0000;
+const MONSTER_INJURE: u32 = 0x2001_0000;
+const MONSTER_TALK: u32 = 0x2000_4000;
+const MONSTER_ATTACK: u32 = 0x2000_2000;
+const MONSTER_STEP: u32 = 0x2000_8000;
+
+/// The items of each stalker collection (CH-25 4).
+pub const STALKER_ITEMS: u32 = 100;
+
+/// The stalker's 23 collections in registration order (CH-25 4).
+pub const STALKER_COLLECTIONS: [EngineCollection; 23] = [
+    engine("sound_death", 0, MONSTER_DIE, 0, 0xffff_ffff),
+    engine("sound_anomaly_death", 1, MONSTER_DIE, 0, 0xffff_ffff),
+    engine("sound_hit", 2, MONSTER_INJURE, 1, 0xffff_ffff),
+    engine("sound_friendly_fire", 12, MONSTER_INJURE, 1, 0xffff_ffff),
+    engine("sound_panic_human", 13, MONSTER_TALK, 2, 0xd000_0000),
+    engine("sound_panic_monster", 14, MONSTER_TALK, 2, 0xd000_0000),
+    engine("sound_grenade_alarm", 16, MONSTER_TALK, 3, 0xd000_0000),
+    engine(
+        "sound_friendly_grenade_alarm",
+        17,
+        MONSTER_TALK,
+        3,
+        0xd000_0000,
+    ),
+    engine("sound_tolls", 15, MONSTER_TALK, 4, 0xd000_0000),
+    engine("sound_alarm", 4, MONSTER_TALK, 5, 0xd000_0001),
+    engine("sound_attack_no_allies", 5, MONSTER_TALK, 5, 0xd000_0002),
+    engine(
+        "sound_attack_allies_single_enemy",
+        6,
+        MONSTER_TALK,
+        5,
+        0xd000_0004,
+    ),
+    engine(
+        "sound_attack_allies_several_enemies",
+        7,
+        MONSTER_TALK,
+        5,
+        0xd000_0008,
+    ),
+    engine("sound_backup", 8, MONSTER_TALK, 5, 0xd000_0010),
+    engine("sound_detour", 9, MONSTER_TALK, 5, 0xd000_0020),
+    engine("sound_search1_no_allies", 11, MONSTER_TALK, 5, 0xd000_0040),
+    engine(
+        "sound_search1_with_allies",
+        10,
+        MONSTER_TALK,
+        5,
+        0xd000_0080,
+    ),
+    engine("sound_humming", 3, MONSTER_TALK, 6, 0xe000_0001),
+    engine("sound_need_backup", 18, MONSTER_TALK, 4, 0xd000_0100),
+    engine("sound_running_in_danger", 19, MONSTER_TALK, 6, 0xd000_0200),
+    engine("sound_kill_wounded", 20, MONSTER_TALK, 5, 0xd000_0400),
+    engine(
+        "sound_enemy_critically_wounded",
+        21,
+        MONSTER_TALK,
+        4,
+        0xd000_0800,
+    ),
+    engine(
+        "sound_enemy_killed_or_wounded",
+        22,
+        MONSTER_TALK,
+        4,
+        0xd000_1000,
+    ),
+];
+
+/// The items of each monster collection (CH-25 5.1).
+pub const MONSTER_ITEMS: u32 = 16;
+
+/// The monster's 12 collections in registration order, each only when its
+/// section has the key (CH-25 5.1).
+pub const MONSTER_COLLECTIONS: [EngineCollection; 12] = [
+    engine("sound_idle", 1, MONSTER_TALK, 32768, 0x80),
+    engine("sound_distant_idle", 12, MONSTER_TALK, 32769, 0x80),
+    engine("sound_eat", 2, MONSTER_TALK, 132, 0x80),
+    engine("sound_aggressive", 3, MONSTER_ATTACK, 131, 0x80),
+    engine("sound_attack_hit", 4, MONSTER_ATTACK, 9, 0xffff_ffff),
+    engine("sound_take_damage", 5, MONSTER_INJURE, 8, 0xffff_ffff),
+    engine("sound_strike", 6, MONSTER_ATTACK, 128, 0x8000),
+    engine("sound_die", 7, MONSTER_DIE, 1, 0xffff_ffff),
+    engine("sound_die_in_anomaly", 8, MONSTER_DIE, 1, 0xffff_ffff),
+    engine("sound_threaten", 9, MONSTER_ATTACK, 128, 0x80),
+    engine("sound_steal", 10, MONSTER_STEP, 129, 0x80),
+    engine("sound_panic", 11, MONSTER_STEP, 130, 0x80),
+];
+
+/// The bloodsucker's own collections, after the monster's (CH-25 5.1).
+pub const BLOODSUCKER_COLLECTIONS: [EngineCollection; 7] = [
+    engine("Sound_Vampire_Grasp", 16384, MONSTER_ATTACK, 12, 0x80),
+    engine("Sound_Vampire_Sucking", 16385, MONSTER_ATTACK, 11, 0x80),
+    engine("Sound_Vampire_Hit", 16386, MONSTER_ATTACK, 10, 0x80),
+    engine("Sound_Vampire_StartHunt", 16387, MONSTER_ATTACK, 13, 0x80),
+    engine(
+        "Sound_Invisibility_Change_State",
+        16390,
+        MONSTER_ATTACK,
+        128,
+        0x1_0000,
+    ),
+    engine("Sound_Growl", 16389, MONSTER_ATTACK, 14, 0x80),
+    engine("Sound_Alien", 16391, MONSTER_ATTACK, 1, 0xffff_ffff),
+];
+
+/// The burer's own collections (CH-25 5.1).
+pub const BURER_COLLECTIONS: [EngineCollection; 2] = [
+    engine("sound_gravi_attack", 16384, MONSTER_ATTACK, 10, 0x80),
+    engine("sound_tele_attack", 16385, MONSTER_ATTACK, 11, 0x80),
+];
+
+/// The pseudo-dog's own collection, and that of the kinds built on it
+/// (CH-25 5.1).
+pub const PSEUDO_DOG_COLLECTIONS: [EngineCollection; 1] =
+    [engine("sound_psy_attack", 16384, MONSTER_ATTACK, 11, 0x80)];
+
+/// The single kinds' own collections by class id (CH-25 5.1): the
+/// bloodsucker (`SM_BLOOD`), the burer (`SM_BURER`), the pseudo-dog
+/// (`SM_P_DOG`) and the kinds built on it, the psy dog (`SM_DOG_P`) and its
+/// phantom (`SM_DOG_F`; that both reach it is believed).
+pub fn kind_collections(class_id: &str) -> &'static [EngineCollection] {
+    match class_id {
+        "SM_BLOOD" => &BLOODSUCKER_COLLECTIONS,
+        "SM_BURER" => &BURER_COLLECTIONS,
+        // TODO(#1528): the pseudo-dog's collection is registered only
+        // while a flag of the object is clear, which state the flag marks
+        // being unestablished (CH-25 5.1): always (our choice).
+        "SM_P_DOG" | "SM_DOG_P" | "SM_DOG_F" => &PSEUDO_DOG_COLLECTIONS,
+        _ => &[],
+    }
+}
+
+/// A configuration value as the game's text.
+fn bytes(value: &str) -> Vec<u8> {
+    cp1251::encode(value).unwrap_or_else(|| value.as_bytes().to_vec())
+}
+
+impl super::ScriptSounds {
+    /// A stalker's own collections, registered at its engine
+    /// reinitialisation (CH-25 1.2 step 2, 4) from its section `section`
+    /// of the system configuration: each of [`STALKER_COLLECTIONS`] with
+    /// [`STALKER_ITEMS`] items, the bone named by the section's `bone_head`
+    /// key and the player's sound prefix (the stalker's `snd_config`, set
+    /// before). Every key is read unconditionally: a missing one is the
+    /// configuration reader's fatal error.
+    ///
+    /// TODO(#963): the link to the speaking stalker that all but ids 1 and
+    /// 3 carry in their sounds is hearing's (CH-25 4, CH-14).
+    pub fn register_stalker_collections(
+        &mut self,
+        id: u16,
+        section: Section,
+    ) -> Result<(), String> {
+        let read = |key: &str| section.read(key).map(bytes);
+        let bone = read("bone_head").map_err(|e| e.to_string())?;
+        let prefix = (self.creatures.players.get(&id))
+            .and_then(|p| p.prefix.clone())
+            .unwrap_or_default();
+        for c in &STALKER_COLLECTIONS {
+            let list = read(c.key).map_err(|e| e.to_string())?;
+            register_collection(
+                self,
+                id,
+                &c.spec,
+                &list,
+                &prefix,
+                STALKER_ITEMS,
+                bone.clone(),
+            )?;
+        }
+        Ok(())
+    }
+
+    /// A monster's own collections, registered at the engine reload of its
+    /// section `section` after the player is cleared (CH-25 1.2 step 1,
+    /// 5.1): each of [`MONSTER_COLLECTIONS`] whose key the section has,
+    /// then the kind's own ([`kind_collections`] of `class_id`), read
+    /// unconditionally; [`MONSTER_ITEMS`] items each, the bone
+    /// [`DEFAULT_BONE`] (a fixed text) and an empty sound prefix.
+    pub fn register_monster_collections(
+        &mut self,
+        id: u16,
+        class_id: &str,
+        section: Option<Section>,
+    ) -> Result<(), String> {
+        let optional = MONSTER_COLLECTIONS.iter().filter_map(|c| {
+            let value = section.and_then(|s| s.get(c.key))?;
+            Some(Ok((c, bytes(value.unwrap_or("")))))
+        });
+        let own = kind_collections(class_id).iter().map(|c| {
+            let value = match section {
+                Some(s) => s.read(c.key).map_err(|e| e.to_string())?,
+                None => return Err(format!("no section for the key {}", c.key)),
+            };
+            Ok((c, bytes(value)))
+        });
+        for entry in optional.chain(own) {
+            let (c, list) = entry?;
+            register_collection(
+                self,
+                id,
+                &c.spec,
+                &list,
+                b"",
+                MONSTER_ITEMS,
+                DEFAULT_BONE.to_vec(),
+            )?;
+        }
+        Ok(())
+    }
+}
+
 type Results = Result<Vec<Value>, String>;
 
 fn none() -> Results {
@@ -247,40 +545,18 @@ pub(crate) fn member(ctx: &Context, maker: &ObjectMaker, op: &str, args: &[Value
                 return one(0.0);
             }
             ctx.with_sounds(op, line!(), |s| {
-                let player = s.creatures.players.entry(id).or_default();
-                if player.collections.contains_key(&internal) {
-                    return one(0.0);
-                }
                 // TODO(#1101): what an object without a sound prefix does
                 // is a review gap: the empty prefix (our choice).
-                let p = player.prefix.clone().unwrap_or_default();
-                let mut sounds = Vec::new();
-                for item in items(&prefix) {
-                    let mut base = p.clone();
-                    base.extend_from_slice(&item);
-                    let names =
-                        std::iter::once(base.clone()).chain((0..n).map(|i| numbered(&base, i)));
-                    for name in names {
-                        if s.exists(&name)? {
-                            // Created (6.2): its file loaded now, fatal when
-                            // it can't be (S1 5).
-                            s.load(&name)?;
-                            sounds.push(name);
-                        }
-                    }
-                }
-                let count = sounds.len();
-                let collection = Collection {
+                let p = (s.creatures.players.get(&id))
+                    .and_then(|p| p.prefix.clone())
+                    .unwrap_or_default();
+                let spec = CollectionSpec {
+                    id: internal,
                     ai_type,
                     priority,
                     mask,
-                    bone,
-                    sounds,
-                    last: None,
-                    draw: Draw::default(),
                 };
-                (s.creatures.players.entry(id).or_default().collections)
-                    .insert(internal, collection);
+                let count = register_collection(s, id, &spec, &prefix, &p, n, bone)?;
                 one(count as f64)
             })
         }

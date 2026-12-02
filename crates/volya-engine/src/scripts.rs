@@ -1187,20 +1187,38 @@ pub fn spawn_client_object(
     scripts.objects().borrow_mut().prepare(object.id, state);
     // The character's voice prefix (script API T 6.5). Its sound player
     // as the engine's reload of its section leaves it, cleared
-    // (creature-sounds.md 1.2 step 1); a stalker's sound prefix then its
-    // voice prefix, the empty text without one (step 2).
-    // TODO(#1216): the stalkers' and monsters' own collections (4, 5).
+    // (creature-sounds.md 1.2 step 1), then a monster's own collections
+    // registered (5.1); a stalker's sound prefix then its voice prefix,
+    // the empty text without one, and its own collections registered with
+    // it (step 2, 4).
     let voice = characters.voice_prefix(&object.record).map_err(io_fatal)?;
     {
         let mut sounds = scripts.sounds().borrow_mut();
         sounds.forget_creature(object.id);
         let voice = cp1251::encode(&voice).unwrap_or_else(|| voice.into_bytes());
-        let creatures = &mut sounds.creatures;
-        if object.record.kind() == Kind::Stalker {
-            creatures.players.entry(object.id).or_default().prefix = Some(voice.clone());
-        }
+        let name = object.record.header.section.as_str();
+        let section = system.section(name);
+        let registered = match object.record.kind() {
+            Kind::Monster => {
+                let class_id = object.record.class_id.as_str();
+                sounds.register_monster_collections(object.id, class_id, section)
+            }
+            Kind::Stalker => {
+                let player = sounds.creatures.players.entry(object.id).or_default();
+                player.prefix = Some(voice.clone());
+                match section {
+                    Some(s) => sounds.register_stalker_collections(object.id, s),
+                    None => Err(format!("no section [{name}]")),
+                }
+            }
+            _ => Ok(()),
+        };
+        registered.map_err(|message| Error {
+            kind: ErrorKind::Fatal,
+            message,
+        })?;
         if !voice.is_empty() {
-            creatures.voice_prefixes.insert(object.id, voice);
+            sounds.creatures.voice_prefixes.insert(object.id, voice);
         }
     }
     // Its shell as script API Y sees it, before its binder asks for it.
