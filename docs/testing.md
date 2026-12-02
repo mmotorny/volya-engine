@@ -36,9 +36,11 @@ Tests don't read the game data; they test each rule on synthetic inputs. Only th
 - the render suites in Chrome (`render_level`, `render_screens`, `draw_calls`);
 - the game suites (`game_level`, `game_screens`), which drive the app end to end on the imported game;
 - the comparisons with the original (`fidelity`, `audio-fidelity`);
-- the memory and loading benchmarks over real levels (`game_memory`, and natively `level_memory` and `loading_memory`; nightly).
+- the memory and loading benchmarks over real levels (`game_memory`, and natively `level_memory` and `loading_memory`; nightly);
+- the other browser suites on the imported game (`smoke`, `render`, `import`, `audio`, `game-startup`, `game-input`);
+- the native game-data tests of `volya-engine`, `volya-engine-core`, `volya-engine-formats` and `volya-engine-script` (each crate's `:gamedata`), which check rules over the game's files; nightly.
 
-The build enforces it (docs/architecture/build.md, Native tests): `build/gamedata.bzl` lists the allowlist's test sources (`ALLOWLIST`) and the tests still being moved to synthetic inputs (`TO_MIGRATE`, each naming its issue; it only shrinks), and a test that asks for the game data while on neither list fails to load.
+The build enforces it (docs/architecture/build.md, Native tests): `build/gamedata.bzl` lists the allowlist's test sources (`ALLOWLIST`), and a test that asks for the game data while not on it fails to load.
 
 Tests that need real game data (BYOA, never committed) read its location from an environment variable and skip, saying so, when it is unset (under Bazel, set it once in the main checkout's `user.bazelrc` as `common --repo_env=VOLYA_GOG_INSTALLER=<dir>`; `tools/bazel` keys the game data on the installer, so a replaced installer is picked up by itself; docs/architecture/build.md, Game data):
 
