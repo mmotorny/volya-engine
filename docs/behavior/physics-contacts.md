@@ -40,7 +40,8 @@ Conventions:
   marked **believed**; what could not be established is marked **unestablished**.
 - Bracketed ids are the checks reproducing a statement: functions of `checks.py` in the dirty workspace's
   `checks/physics-contacts/` (`python3 checks.py` runs them all); ids `SR-…` are run by `shapeless_root.py` in
-  the same folder (`python3 shapeless_root.py`), ids `CL…`, `CS…` and `CB…` by `cyl.py` there (`python3 cyl.py`).
+  the same folder (`python3 shapeless_root.py`), ids `CL…`, `CS…` and `CB…` by `cyl.py` there (`python3 cyl.py`),
+  ids `N…`, `X…` and `Q…` by `levels.py` there (`python3 levels.py`).
 
 ## 1. Which pairs are collided
 
@@ -62,9 +63,15 @@ passes [SR-B11d]. It does, in this order [P1]:
 
 **The object's box** is the bounding box of its collision space (for a shell and for a character body alike):
 its centre and its half extents per axis are what the query uses; the largest half extent is kept as its
-radius (believed: for the index's own bookkeeping) [P2]. Which objects a box query returns is the spatial
-index's own test (in the engine's executable, not read here; believed: those whose indexed bounds meet the box;
-**unestablished** in detail).
+radius [P2, Q1]. The spatial index (code of the engine's executable, `bin\XR_3DA.exe`) holds each object by a
+sphere: for a physics object, that box's centre and radius, entered again every time the box is updated (1.5)
+[Q1]. A box query returns the objects of the physics objects' kind whose sphere's bounding cube (centre ± radius
+on each world axis) overlaps the query box (centre ± half extents) on all three world axes, touching included
+(an object is skipped only when the query's minimum exceeds the cube's maximum, or the cube's minimum exceeds the
+query's maximum, on some axis) [Q2]. The index is a tree of cubic nodes, each bounding its objects with twice its
+half size, its eight children of half its size; it only narrows the search (**believed**: it leaves out no
+object meeting the test, each being entered in a node whose bounds hold its sphere) [Q2]. The order in which the
+query returns objects (the order of the pairs in a pass) is **unestablished**.
 
 ### 1.2 A pair
 
@@ -266,41 +273,93 @@ A query box around the geometry's centre with half extents per world axis `i` [L
 (`v` the body's velocity.) Each geometry keeps a list of triangles: it is fetched again, by a box query of the
 static mesh (the engine's own query of its collision model) with half extents `1.3·e_i` about the current
 centre, when the geometry has no previous centre or its query box (centre ± `e`) is not inside the box last
-fetched; otherwise the kept list is used [L3]. Every triangle of the list is then tested for overlap with the
-query box; only those passing take part (the test's exact rule: **unestablished**, believed a box–triangle
-overlap test) [L4].
+fetched; otherwise the kept list is used [L3]. Every triangle of the list is then tested against the **query
+box** (centre ± `e`, sides along the world axes); only those passing take part [L4, N2]. With `a`, `b`, `c` the
+triangle's vertices (in the mesh's order) minus the centre, the triangle passes when both hold:
+
+- on each world axis `i`, some vertex has `≥ −e_i` and some vertex `≤ e_i` (the triangle's extent meets
+  `[−e_i, e_i]`, ends included);
+- with `m = (b − a) × (c − b)` (not normalised) and `r = |m_x|·e_x + |m_y|·e_y + |m_z|·e_z`: `−r < −(m·a) < r`
+  (strict: a plane only touching the box fails).
+
+The nine axes of the triangle's edges crossed with the world axes are not tested here (3.3's closer test adds
+them).
 
 ### 3.3 Front side, crossing and push-out
 
-For each triangle, `d` is the signed distance of the geometry's centre from the triangle's plane along its
-front normal [L4]:
+Each geometry keeps, from step to step, its previous centre (1.4) and up to two **crossed-triangle records**, a
+first and a second, each holding a triangle. The sphere, the box and the cylinder follow the same rules; only
+their contacts (3.4, push-out below) and their support `s` (3.5) differ [N1 – N8]. For a triangle, `f` is its front
+normal (`(v1 − v0) × (v2 − v1)` normalised, the vertices in the mesh's order) and `d = f·centre − f·v0` the signed
+distance of the geometry's centre from its plane [L4]. `max` is the number of contacts the caller has room for.
 
-- **In front** (`d ≥ 0`): the triangle gives **ordinary contacts** (3.4), provided room for 10 more contacts is
-  left and the geometry is not *inside* (below); one more exception applies while a crossing is being found in
-  the same pass and the geometry has a previous centre (then also no ordinary contact) [L4].
-- **Behind** (`d < 0`): no ordinary contact. If the previous centre was behind the plane too (`d_prev < 0`) and
-  the geometry is not inside, the triangle is ignored (`cform` 4.1's rule). Otherwise, if the shape overlaps
-  the triangle (a second, closer test), the triangle is a **crossing candidate**: its push-out depth is
-  `p = s(n) − d`, `s(n)` the shape's support along the front normal (3.5).
+One collision of the geometry with the level does, in this order:
 
-A geometry keeps up to two **crossed-triangle records** (a first and a second), from step to step [L4]:
+1. **No previous centre** means the stored previous centre's x is −∞ (a geometry is made with all three
+   coordinates −∞, 1.4) [N1].
+2. **Kept records.** For each record held, `d` of its triangle is computed; when `d ≥ 0` (or not a number) the
+   record is dropped, otherwise its slot's **bound** is `s(f) − d`. A slot without a record starts with bound +∞.
+   The geometry is **inside** when it still holds a record. The front normal of each slot's record triangle as
+   held at the start of the collision (one just dropped included) is that slot's **reference normal** [N3].
+3. The **crossing mark** is cleared and the **list of triangles in front** emptied [N3].
+4. For each triangle passing the query-box test (3.2), in the order of the list [N4, N5, N6]:
+   - **In front** (`d ≥ 0`, or not a number), and only while at most `max − 10` contacts have been made in this
+     collision: unless the geometry is inside, and unless the crossing mark is set while the geometry has a
+     previous centre, the triangle's **ordinary contacts** (3.4) are added after those made; without a previous
+     centre the triangle is also added to the list of triangles in front, whether it gave contacts or not.
+   - **Behind** (`d < 0`): with `d_prev = f·previous centre − f·v0`, the triangle is ignored when `d_prev < 0`
+     and the geometry is not inside (`cform` 4.1's rule). Without a previous centre `d_prev` is computed from the
+     −∞ coordinates: it is −∞, so the triangle ignored, exactly when all three components of `f` are positive
+     (a zero component gives a NaN, mixed signs a NaN, all negative +∞; none of these is below 0) [N9].
+     Otherwise comes the **closer test**: the query box (3.2) against the triangle on the axes of 3.2's test and
+     on the nine axes `world axis × edge`, by the separating-axis rule (on each of those nine axes the
+     projections of the triangle's vertices, relative to the centre, must meet `[−ρ, ρ]`, ends included, `ρ` the
+     box's projected half width) [N2]. A triangle failing it is ignored; one passing it is a **crossing
+     candidate**:
+     - **Within.** A point `X` lies *within* the triangle when, for each edge `k` (from `v0` along `v1 − v0`,
+       from `v1` along `v2 − v1`, from `v2` along `v0 − v2`) with `m_k = f × edge_k`, `v_k·m_k ≤ X·m_k`: the
+       line through `X` along `f` meets the triangle, its edges included [N4]. `P` is whether the centre is
+       within the triangle.
+     - **Crossing mark.** Set when the geometry is inside; otherwise, without a previous centre, when `P` holds
+       and `s(f) > −d` (the shape reaches the plane); otherwise, when not set yet, when the point where the
+       centre's path from the previous centre crossed the plane, `previous − t·(centre − previous)` with
+       `t = d_prev / (d − d_prev)`, is within the triangle [N5].
+     - **Slot.** With `P` the candidate competes for the first slot, otherwise for the second. Its push-out
+       depth `p = s(f) − d` (compared before rounding to single precision) must be below that slot's bound,
+       and for each slot that held a record at the start of the collision, `f` · that slot's reference normal
+       must be above −0.70710677 (an angle below 135°). Then the triangle becomes that slot's triangle, `p` its
+       bound and `f` its reference normal [N6].
+5. **After the triangles**, only when the crossing mark is set (otherwise records stay as step 2 left them and
+   no push-out contacts are made) [N7]:
+   - **First slot**, when its bound is below +∞ (a candidate or a kept record). Without a previous centre it is
+     abandoned (its record left as it is) when some triangle `T` of the list in front has the centre within it
+     (by `T`'s own normal) and a vertex on or behind the slot's triangle's plane (`f·v − f·v0 ≤ 0`). Otherwise
+     its push-out contacts (below) are written from the first of the collision's contacts, over any made before;
+     the first record is held exactly when they are at least one, and then the collision's count of contacts
+     becomes their number (the ordinary contacts are discarded).
+   - **Second slot**, when its bound is below +∞. Without a previous centre the collision ends here (the second
+     record left as it is) when any triangle of the list in front has a vertex on or behind the slot's
+     triangle's plane. Otherwise, when fewer than `max − 10` contacts are counted, its push-out contacts are
+     written after the counted contacts if the first record is held, else from the first contact; the second
+     record is held exactly when they are at least one. The count becomes the sum when the first record is held,
+     else their number when there are any.
+6. The previous centre becomes the current centre, in every case [P8].
 
-- at each collision, a record whose triangle no longer has the centre behind it (`d ≥ 0`) is dropped;
-- a geometry holding a record is **inside**: it makes no ordinary contacts, only push-out contacts;
-- from the candidates, the one of least push-out depth becomes the first record, and a candidate whose front
-  normal makes with the recorded triangles' normals an angle below 135° (normal dot product above −0.70710677)
-  can become the second [L4]; the exact rules of choosing (the candidates' further tests, the second record's
-  choice, and the case of no previous centre, in which the triangles in front are also consulted) are
-  **unestablished**.
-- **push-out contacts** of a record, `f` its triangle's front normal: normal `−f` (into the mesh, 3.1), depth
-  `s(f) − d`, only when that depth is not negative: a sphere 1 contact at `centre − f·r`; a box up to 3 at its
-  vertices deepest along `−f`; a cylinder up to 3 on its rim, the second and third
-  only when `|c| ≤ 0.70710677` (`c` = axis · normal) [L7]. Two records give up to the sum, within the room
-  left.
+**Push-out contacts** of a slot, `f` its triangle's front normal: normal `−f` (into the mesh, 3.1), depth
+`s(f) − d`, only when that depth is not negative: a sphere 1 contact at `centre − f·r`; a box up to 3 at its
+vertices deepest along `−f`; a cylinder up to 3 on its rim, the second and third only when `|c| ≤ 0.70710677`
+(`c` = axis · normal); never more than `max` [L7].
 
-So a shape that crosses a triangle's plane in a step is pushed back out through that triangle, and keeps being
-pushed out until its centre is in front again. While it holds a record, every contact of that geometry, with
-the level or with objects, has infinite friction (2.3, item 6).
+So a shape whose centre passes through a triangle's plane is pushed back out through that triangle, and keeps
+being pushed out until its centre is in front again; while it holds a record it makes no ordinary contacts, and
+every contact of that geometry, with the level or with objects, has infinite friction (2.3, item 6). Both tests
+of a crossing candidate use the query box, which grows with the speed (0.04·|v_i|, 3.2), not the shape at its
+pose: a shape thinner than its step's travel is caught as well. For example (derived), a box 0.044 m thick lying
+flat (axes along the world's), falling at 5 m/s with steps of 0.01 s, moves 0.05 m per step; its query box's
+vertical half extent is 0.022 + 0.01 + 0.04 × 5 = 0.232 m, so when its centre passes from 0.03 m above a
+horizontal triangle to 0.02 m below it, both tests pass (the triangle lies 0.02 m from the centre, within the
+box), the path's crossing point is within the triangle, and the triangle becomes the first record with push-out
+depth 0.022 + 0.02 = 0.042 m [X3].
 
 ### 3.4 Ordinary contacts
 
@@ -322,15 +381,30 @@ the level or with objects, has infinite friction (2.3, item 6).
 - axes: the front normal (code 0; depth `Σ h_k·|a_k·n| − d`, none when negative); each box axis `a_k` with each
   triangle vertex (codes 1 – 9), considered only when all three vertices lie on one side of the centre along
   `a_k`; the nine products of the box axes with the triangle's edges (codes 10 – 18), whose depth, multiplied by
-  1.05, must be smaller than the best so far to be chosen; any axis that separates ends the test with no
-  contact; the axis of least depth is chosen;
-- code 0: contacts at box vertices: the vertex deepest along the normal and further vertices along the edges
-  from it, each kept only when its depth is not negative (up to 4);
-- codes 1 – 9: one contact at that triangle vertex, normal ± that box axis;
-- codes 10 – 18: one contact (its point: **unestablished**), normal the cross axis;
-- all contacts are dropped when the chosen normal points along the front normal (dot product above 0);
-- the contacts carry the depth of the chosen axis; the exact per-vertex depths of the code-0 case are
-  **unestablished**.
+  1.05, must be smaller than the best so far to be chosen, and only when its contact point (below) exists;
+  any axis that separates ends the test with no contact; the axis of least depth is chosen;
+- the chosen normal `N` (the axis, signed towards the triangle) and depth `D`;
+- code 0 [X1]: with `t_k = −(a_k·N)·2h_k` and `q_k = |t_k|` (the depth lost along the box's edge `k`), the
+  first contact is the vertex `V = centre + Σ σ_k h_k a_k`, `σ_k = +1` when `t_k ≤ 0` (else −1, a NaN
+  included), the vertex deepest along `N`, at depth `D`. Moving a point along edge `k` is `W_k(x) = x − σ_k·2h_k·a_k`.
+  Three more points follow, at the depths given:
+  - when `q1 ≤ q0`: `W_1(V)` at `D − q1`; then, when `q2 ≤ q0`, `W_2(V)` at `D − q2` and `W_1(W_2(V))` at
+    `(D − q2) − q1`; otherwise `W_0(V)` at `D − q0` and `W_1(W_0(V))` at `(D − q0) − q1`;
+  - when `q1 > q0`: `W_0(V)` at `D − q0`; then, when `q2 ≤ q1`, `W_2(V)` at `D − q2` and `W_0(W_2(V))` at
+    `(D − q2) − q0`; otherwise `W_1(V)` at `D − q1` and `W_0(W_1(V))` at `(D − q1) − q0`.
+
+  Each of the three is kept only when its depth is not negative (a NaN is not kept); a point not kept is
+  overwritten by the next one. So 1 to 4 contacts;
+- codes 1 – 9: one contact at that triangle vertex, normal ± that box axis, depth `D`;
+- codes 10 – 18 [X2]: the cross axis `L` of box axis `a_k` and the triangle's edge `e` (from `v0` along
+  `v1 − v0`, from `v1` along `v2 − v1`, or from `v2` along `v0 − v2`; `w` its start), signed by the triangle's
+  side `σ` (+1 when the triangle lies on the positive side of the centre along `L`, else −1). The box edge
+  parallel to `a_k` nearest the triangle is the one through `B = centre + σ_i h_i a_i + σ_j h_j a_j` (`i`, `j` the
+  other two axes; `σ_i = +1` when `(a_i·L)·σ ≥ 0`, else −1). With `g = w − B`, `ae = a_k·e`, `ee = e·e`,
+  `den = ee − ae²`: when `den ≠ 0`, `τ = ((a_k·g)·ae − e·g) × (1 / den)` and `u = ((e·g)·ae − (a_k·g)·ee) × (1 / den)`;
+  the contact point is `w + τ·e`, the point of the triangle's edge closest to the box edge's line, and it exists
+  only when `0 ≤ τ ≤ 1` and `−h_k ≤ u ≤ h_k` (both ends included). One contact there, normal `L·σ`, depth `D`;
+- all contacts are dropped when the chosen normal points along the front normal (dot product above 0).
 
 **Cylinder**: the same frame (query, front side, records); its ordinary per-triangle contacts are made by a
 test of the game's own whose rules are **unestablished** (up to 3 contacts, with rim points 120° apart as in
@@ -566,28 +640,27 @@ player's rules of PH-8.
 
 ## 9. Unestablished and believed
 
-- The spatial index's box and ray query tests (1.1, 1.4).
+- The spatial index's ray query test (1.4); the order of a box query's results (1.1).
 - Which objects set class bit 0x100, the character state that sets 0x20 at once, whether code outside the
   physics part of the game library runs the routine giving a marked shell bit 0x20 (1.3); which other objects get
   the ray mark (1.4).
 - The ray–cylinder test (1.4).
-- The level: the triangle overlap tests (3.2); the crossing candidates' rules and the second record's choice
-  (3.3); the box's cross-axis contact point and code-0 per-vertex depths (3.4); the cylinder's ordinary contacts
-  (3.4); which geometries carry triangle callbacks.
+- The level: the cylinder's ordinary contacts (3.4); which geometries carry triangle callbacks.
 - Cylinder–cylinder and cylinder–plane (4.3); the cylinder colliders' results when a separation or a
   normalised vector is not a number beyond what 4.3 states.
 - Which solver solves a merged group, by which object heads it (1.6); believed: an object that merged a group
   requesting the exact solver requests it from then on (the player's body after merging with the trader's door,
   section 7).
 - **Believed**: geometries offset from their body sit in geometry transforms (4.1); the liquid rule's 10⁻⁷ test
-  is on `k` (2.4); the object box's radius serves the index (1.1); no step runs inside the actor's spawn routine
-  that sets the player's material (5).
+  is on `k` (2.4); the spatial index's tree leaves out no object meeting the box query's test (1.1); no step
+  runs inside the actor's spawn routine that sets the player's material (5).
 
 ## 10. Provenance
 
-- Date: 2026-11-27; section 4.3 revised 2026-11-28; section 2.3, item 6, revised 2026-12-02.
+- Date: 2026-11-27; section 4.3 revised 2026-11-28; section 2.3, item 6, revised 2026-12-02; sections 1.1, 3.2,
+  3.3 and 3.4 (the box) revised 2026-12-02.
 - Edition: S.T.A.L.K.E.R.: Shadow of Chernobyl, Russian edition (GOG), archives `gamedata.db0` …
-  `gamedata.dbd` (merged view); binary `bin\xrGame.dll`.
+  `gamedata.dbd` (merged view); binaries `bin\xrGame.dll` and (the spatial index, 1.1) `bin\XR_3DA.exe`.
 - Data examined: `gamemtl.xr` (materials `default`, `objects\large_metal_trash`, `creatures\actor`),
   `config\creatures\actor.ltx` (section `actor`), the trader's door record and model (read with the record layouts of
   `sav.md` 7.4 and the bone data of `bone-physics.md`).
@@ -605,9 +678,19 @@ player's rules of PH-8.
   bit 0x20 and its callers, every write of the class word, the shell kind of a type-3 physics object; the
   player's body's material (its setter and every call through its slot, the section's material key, the actor's
   spawn); the "to be collided" mark's setting and clearing, the box update after a step, the entry of a shell in
-  the spatial index, waking by a contact and the merge of the groups' requests; constants read from the binary.
+  the spatial index, waking by a contact and the merge of the groups' requests; constants read from the binary;
+  the level colliders' per-collision rules for all three shapes (the record drops, both query-box tests, the
+  within-triangle test and its call arguments, the crossing mark, the slots' choice, the list of triangles in
+  front, the push-out placement and count; stack offsets of the instruction listings followed by hand), the box's
+  code-0 contact points and the cross-axis contact point; in `bin\XR_3DA.exe` (objdump instruction listing) the
+  spatial index's box query and its tree walk, with the constants it reads.
   No execution or debugging; the game was not run. The checks in `checks/physics-contacts/` reproduce every fact
   (the `SR-…` checks, moved here with sections 1.1, 1.2, 1.5, 1.6 and 7's facts from an earlier specification of
   the trader's door's shell, through `shapeless_root.py`).
 - No leaked source code, derived projects or third-party documentation of the engine were used.
 
+
+## Gaps found in review
+
+- Cylinder–cylinder contacts (4.3): their axes and contacts remain unestablished.
+- The cylinder's ordinary contacts with the level's triangles (3.4): their rules remain unestablished.
