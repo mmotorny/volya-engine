@@ -55,7 +55,9 @@ Builds on (not repeated; cited by name and section):
 - `docs/behavior/player-state.md` 3.3: slot 1 (pistol).
 - `docs/behavior/script-api-level.md` (**N**) 3.4: `level.cover_in_direction`, its heading and interpolation of a
   vertex's four cover values (with its review note on precision).
-- `docs/behavior/level-graph.md` (**LG**) 3.4: the step test in a direction.
+- `docs/behavior/level-graph.md` (**LG**): the file read in place (1.1), the vertex record (1.2), the step test in a
+  direction (3.4).
+- `docs/behavior/offline-simulation.md` (**OS**) 3: the `level.ai` header and its level identifier.
 - `docs/behavior/particle-collision.md` (**PC**) 3.1, 3.2: the engine's ray query with a mask, and the static mesh.
 - `docs/behavior/creature-vision.md` (**CV**) 6: `make_object_visible_somewhen` (with its review note).
 - SP 3.4.1's second sequence: the core library's sequence *t* (draws 0 … 32,767).
@@ -104,8 +106,9 @@ Conventions:
 **Checks.** Every claim carries a tag [C-*n*]: an assertion of `checks/stalker-combat/run_all.py` in the dirty
 workspace (`python3 -I run_all.py`), reading the full read-only decompilation and instruction listing of the game
 library made for earlier specifications, its run-time type information and initial values, the engine
-executable's ray query decompiled for `particle-collision`, the shipped binaries' strings, and the winning copies of
-`config\`, `scripts\` and `spawns\all.spawn`. All pass. Statements cited from an approved specification carry its
+executable's ray query decompiled for `particle-collision`, the core library's memory allocator decompiled from
+`bin\xrCore.dll` (856,064 bytes, MD5 `eab71f90f01575eca3500e623873e57c`), the shipped binaries' strings, the headers of
+the 18 levels' `level.ai`, and the winning copies of `config\`, `scripts\` and `spawns\all.spawn`. All pass. Statements cited from an approved specification carry its
 checks.
 
 ## 1. Data (measured)
@@ -404,11 +407,10 @@ danger position) [C-27, C-28]:
 1. When valid and set: when the cover is within 3 m of *P* (squared distance below 9), or its **value now** is at least
    the kept value + 1, it is no longer valid. The value now is the danger-cover evaluator's (5.6) for this one cover:
    given *P*, minimum 3, maximum 170, third value 3, with *s* the distance from the stalker's position to *P* and the
-   weight *w* of SD 5.2 for this cover, the value 5.6 gives it, or 1,000 when the evaluator skips it; this leaves that
-   cover (or none) as the evaluator's previous result (SD 5.2 step 1) [C-68]. **Disputed in review:** the value now
-   is also 1,000 when the value 5.6 gives the cover exceeds 1,000 (the evaluator takes only values not above its
-   starting best of 1,000); it is the smaller of that value and 1,000, and 1,000 when the cover is skipped.
-   Otherwise it stays; and when the change
+   weight *w* of SD 5.2 for this cover, the evaluator's best after valuing it: the smaller of the value 5.6 gives it
+   and 1,000 (the evaluator starts at a best of 1,000 and takes only values not above it), or 1,000 when the
+   evaluator skips it; this leaves that cover (or none) as the evaluator's previous result (SD 5.2 step 1) [C-68,
+   C-72]. Otherwise it stays; and when the change
    request is set and the cover is not the last reached one: the last reached becomes the cover, the request is cleared,
    and the cover becomes the result of the danger-cover search (SD 5.1, 5.2) with *P*, minimum 3, maximum 170, third
    value 3, around the stalker's position, radius 10 m, enemy test and reservation on (none when it finds nothing) —
@@ -457,12 +459,17 @@ specification) to *P*, and starts with no result and a **best** value of 1,000; 
 or farther than the maximum, is still valued when it is no nearer (no farther) than the search's centre is
 (**derived**). The comparison with *m* uses the root before it is rounded to single precision [C-64].
 
-**Danger-cover** [C-64]. A cover with |*w*| < 10⁻⁷ is skipped (this is SD 5.2 step 3's test). With **u** = *P* −
+**The weight test.** SD 5.2 step 3's test (a cover with |*w*| < 10⁻⁷ is skipped) is made by the danger-cover
+evaluator only, not by the search: the far, safe and best evaluators value such a cover. This corrects SD 5.2 step 3
+for those three [C-73].
+
+**Danger-cover** [C-64]. A cover with |*w*| < 10⁻⁷ is skipped (the weight test). With **u** = *P* −
 *c*, the value is (N 3.4's `cover_in_direction` of *c*'s level vertex in direction **u**, plus 10 when LG 3.4's step
 test from *c*'s vertex in direction **u** (x and z) holds) / *w*. It is taken when it is not greater than the best,
 and, when equal, only when *c* is placed no later in memory than the result (**believed**: listed no later in the
-level's cover data, SD 5.1); the result becomes *c* and the best its value. So the smallest value wins
-(**derived**). The third value takes no part.
+level's cover data, SD 5.1); the result becomes *c* and the best its value. With no result yet, a value equal to
+the best (the starting 1,000) is not taken [C-72]. So the smallest value below 1,000 wins (**derived**). The third
+value takes no part.
 
 **Far** [C-65]. Valued only when *d* < *s* + *k*; taken when *d* is less than the best (which becomes *d*). So the
 cover nearest to *P* wins, ties keeping the earlier one (**derived**). The search computes *w* but the far evaluator
@@ -477,7 +484,9 @@ SD 5.2 step 1 does not reuse the previous result), before valuing, the **safe di
 
 1. The best becomes −1.
 2. For *a* = 0, then *a* + π/180 (single precision) while *a* < 2π: the **windowed cover** *W*(*a*) of *V* (below);
-   *a*\* is the first *a* with the greatest *W* (0 when none is greater than −1).
+   *a*\* is the first *a* with the greatest *W* (0 when none is greater than −1). The greatest *W* is kept apart
+   from the best (starting at a −1 of its own) and never becomes it: the covers are valued against the best of −1
+   that step 1 sets [C-78].
 3. The safe direction **D** = (−sin *a*\*, 0, cos *a*\*), the direction whose heading in N 3.4's sense is *a*\*.
 
 A cover *c* is then valued **D** · **v**, with **v** = *c* − *P* normalised (left as it is when |**v**|² is at most
@@ -504,8 +513,24 @@ With *t* = *a* less the segment's start, *g* = 2/π, *e* = (*E* − *C*)·*g*, *
 
 That is half the integral of the squared interpolated cover (N 3.4's interpolation over the segments) from *a* − π/2
 to *a* + π/2, except that past the segment's end the cover is taken to run from *E* toward *n*3 at the slope *r*,
-which matches the next segment only in the first (**derived**). A vertex record of −1 (a record without a vertex) is
-not tested for (**unestablished** what is then read).
+which matches the next segment only in the first (**derived**).
+
+A vertex of −1 (a record without a level vertex) is not tested for: neither the detour (6.7) nor SD 4.6's search nor
+the evaluator tests it, and the evaluator reads the cover values of "vertex −1", the 21 bytes before vertex 0 in the
+`level.ai` file as it is read in place (LG 1.1, 1.2): its cover bytes 12–13 are the file's bytes 47–48, the eighth
+and ninth bytes of the level identifier (OS 3) [C-79]. The four 4-bit values so read (*n*0 … *n*3 × 15), per
+level (**measured**) [C-79]:
+
+| Level | *n*0 … *n*3 | Level | *n*0 … *n*3 | Level | *n*0 … *n*3 |
+|---|---|---|---|---|---|
+| `l01_escape` | 12, 4, 0, 10 | `l04u_labx18` | 13, 4, 15, 11 | `l10_radar` | 5, 4, 13, 8 |
+| `l02_garbage` | 11, 4, 13, 8 | `l05_bar` | 12, 4, 12, 11 | `l10u_bunker` | 15, 4, 10, 8 |
+| `l03_agroprom` | 8, 4, 13, 8 | `l06_rostok` | 2, 4, 0, 11 | `l11_pripyat` | 15, 4, 11, 11 |
+| `l03u_agr_underground` | 0, 4, 11, 10 | `l07_military` | 4, 4, 9, 11 | `l12_stancia` | 6, 4, 8, 8 |
+| `l04_darkvalley` | 12, 4, 0, 11 | `l08_yantar` | 0, 4, 2, 11 | `l12_stancia_2` | 2, 4, 12, 9 |
+| `l08u_brainlab` | 0, 4, 0, 8 | `l12u_control_monolith` | 7, 4, 15, 8 | `l12u_sarcofag` | 5, 4, 4, 9 |
+
+The safe direction is then found from these as from any vertex's (**derived**).
 
 ## 6. The actions (static)
 
@@ -525,6 +550,12 @@ is the current one. The stalker's mental state is danger. Run, when ammunition t
 above; body standing; movement walk; look 1's point becomes the enemy's position; idle with nothing. Finish as get
 item to kill.
 
+**Without a chosen enemy** (as in the 3 s after the last enemy that the enemy rule still counts, 3.1): the start, and
+the run when ammunition to take is recorded, read the position of the chosen enemy without testing that there is
+one, a read through a null object reference: a memory access fault [C-77]. Neither routine handles it, and the game
+installs a handler for faults nothing else handles (its crash report); so the fault is **believed** fatal (that no
+routine further out catches it is not established) [C-77].
+
 **The looks** [C-62]. Each time the stalker's sight is updated (**believed**: at each of its updates, SMV 6.4, from
 the routine that does it) the current look is chosen, then followed as the sight request:
 
@@ -537,9 +568,12 @@ the routine that does it) the current look is chosen, then followed as the sight
 3. A look that becomes current is started (its own start records now in a field of its own).
 
 The start time that step 1 reads is not set by any routine of the game library: the looks are made without it and
-starting a look records the time elsewhere [C-62]. What it holds is **unestablished**; unless it holds a time less
-than 3,000 ms before now, step 1 never keeps a look, so the stalker alternates between looking along its path and at
-the enemy at every sight update (but after a draw of 32,767), beginning with look 1 (**derived**).
+starting a look records the time elsewhere [C-62]. Each look is a block of the engine's memory allocator (the core
+library's pool, or the runtime's `malloc`), which neither clears the block nor sets that field, so it holds what the
+memory held from an earlier use [C-76]: it is indeterminate, and which values it takes in the running game is
+**unestablished**. Unless it holds a time less than 3,000 ms before now, step 1 never keeps a look, so the stalker
+alternates between looking along its path and at the enemy at every sight update (but after a draw of 32,767),
+beginning with look 1 (**derived**).
 
 ### 6.2 Get ready to kill (17) and to detour (18)
 
@@ -590,10 +624,9 @@ coordinator has more than one member: the sound kind `sound_backup` (8) with 0, 
   far each ray got); with none, max(50, distance + 1), so these tests hold (**derived**);
 - the vertical distance (y) to the enemy is at most 2 m;
 - the enemy is seen now and its seen record is not older than the stalker's last vision update (**believed** from
-  the time compared), or its seen record is at most 10,000 ms old and the item in the active slot has weapon type 6
-  (`ef_weapon_type`, SW 4.1). **Disputed in review:** the weapon whose type is tested is not the item in the active
-  slot but the stalker's best weapon (brought up to date, while alive; none fails the test), the same weapon SW 4.1
-  reads.
+  the time compared), or its seen record is at most 10,000 ms old and the stalker's best weapon (brought up to date,
+  while alive, SI 8.4; none fails the test), the weapon SW 4.1 reads, has weapon type 6 (`ef_weapon_type`, SW 4.1)
+  [C-74]. The item in the active slot is read only for the reach.
 
 ### 6.5 Look out (22)
 
@@ -825,11 +858,12 @@ Outside wounded mode [C-54]:
    by strength, greatest first (**believed** from the sort's comparison).
 2. Repeatedly: the first entry (in list order) that has a knowing member whose capacity is still 1 (within 10⁻⁵) is
    given the one of those members with the greatest *v* against it; that member's bit joins the assigned mask, its
-   capacity becomes that *v*, and the entry's strength is multiplied by (1 − *v*); the entry is moved down while the
-   next one's strength is greater. It ends when no entry has such a member. **Disputed in review:** the moving
-   always starts at the list's first entry, not at the entry just given a member: the first entry is exchanged with
-   the next while the next one's strength is greater, and so on down the list. An entry other than the first that
-   was given a member is not moved (with the list still sorted before it, nothing moves).
+   capacity becomes that *v*, and the entry's strength is multiplied by (1 − *v*). Then the list is moved from its
+   first entry, not from the entry just given a member: the entry at the first place is exchanged with the next
+   while the next one's strength is greater, carried down place by place, and the moving stops at the first place
+   whose next entry's strength is not greater (equal stops it) [C-75]. So an entry other than the first that was
+   given a member is not moved, and an entry given a member is moved down only when it is the first (**derived**).
+   The repetition starts again from the list's first entry. It ends when no entry has such a member [C-54, C-75].
 3. A **swap pass** [C-69]. First, for each combat member (in the coordinator's member order): its **known list** is
    the entries, in list order, whose know mask has its bit; its **entry** is the last entry whose assigned mask has
    its bit; it is **done** when the enemy list is empty or no entry assigns it. Then the pass sweeps the combat members
@@ -954,10 +988,9 @@ away becomes its chosen enemy and sees it (**derived** from the stated rules unl
 
 ## 12. Unestablished and believed
 
-- What the start time read by the kept test of make item killing's looks holds, and that the looks are chosen at
-  each sight update (6.1).
-- The tie rule of the danger-cover evaluator, the vertex of SD 4.6's safe search, and what the safe evaluator reads
-  for a record without a vertex (5.6).
+- Which values the start time read by the kept test of make item killing's looks takes (indeterminate memory), and
+  that the looks are chosen at each sight update (6.1); that the fault without a chosen enemy is fatal (6.1).
+- The tie rule of the danger-cover evaluator and the vertex of SD 4.6's safe search (5.6).
 - That the bit the distribution's step 4 reads is the member's own (8.4).
 - That a hit by the player with no player present is a script error in the combat-ignore scheme (9.4).
 - What fills the coordinator's reports (SD 6.2).
@@ -969,28 +1002,22 @@ away becomes its chosen enemy and sees it (**derived** from the stated rules unl
 ## Provenance
 
 - Date: 2026-12-02. Edition: S.T.A.L.K.E.R.: Shadow of Chernobyl, Russian edition (GOG), archives `gamedata.db0` …
-  `gamedata.dbd`; binaries `bin\xrGame.dll`, `bin\XR_3DA.exe` (its ray query only) and the other files of `bin\`
-  (strings only).
+  `gamedata.dbd`; binaries `bin\xrGame.dll`, `bin\XR_3DA.exe` (its ray query only), `bin\xrCore.dll` (its
+  memory allocator only) and the other files of `bin\` (strings only).
 - Data examined: the winning copies of `config\` (all `.ltx` files, `config\gameplay\*.xml`), `scripts\`
   (`xr_combat`, `xr_combat_zombied`, `xr_combat_camper`, `xr_combat_monolith`, `xr_combat_ignore`, `xr_logic`,
   `modules`, `mob_panic`, `lua_help`, `xr_evaluators_id`, `xr_actions_id`, every script searched for `selector_`) and
-  the custom data of `spawns\all.spawn`, as extracted for the approved `pda-scope`; the approved specifications listed
-  above.
+  the custom data of `spawns\all.spawn`, as extracted for the approved `pda-scope`; the 56-byte headers of the 18
+  levels' `levels\<level>\level.ai`; the approved specifications listed above.
 - Analysis: static analysis of `bin\xrGame.dll` (the full headless read-only Ghidra decompilation and instruction
   listing made for earlier approved specifications, run-time type information, initial values read from the file):
   the combat planner and its evaluators and actions, the kill-wounded planner, the stalker's combat cover, the group
   rating, the coordinator's update and enemy distribution, the readers of `panic_threshold`, the four cover
   evaluators, the sight's list of looks, `get_enemy`; of `bin\XR_3DA.exe`, the ray query's decompilation made for
-  the approved `particle-collision`. No debugging or execution; the game was not run.
+  the approved `particle-collision`; of `bin\xrCore.dll`, its memory allocator's decompilation made for earlier
+  investigations. No debugging or execution; the game was not run.
 - Checks: `checks/stalker-combat/run_all.py` (with the `stalker-danger`, `stalker-planner`, `creature-hearing`,
   `creature-vision`, `game-object-basics`, `characters-scope` and `pda-scope` helpers; checks C-60 – C-71 in
-  `fix1849.py`, run by it), run with `python3 -I`; all pass.
+  `fix1849.py` and C-72 – C-79 in `fix1879.py`, run by it), run with `python3 -I`; all pass.
 - No leaked source code, derived projects or third-party documentation of the engine were used.
 
-## Gaps found in review
-
-- 5.6: the test of SD 5.2 step 3 (a cover with |*w*| < 10⁻⁷ is skipped) is made only by the danger-cover evaluator;
-  the far, safe and best evaluators value such a cover. 5.6 implies this but does not say that it corrects SD 5.2
-  step 3 for those three.
-- 5.6: with no result yet, the danger-cover evaluator does not take a cover whose value equals the starting best of
-  1,000 exactly (the tie rule's "no later than the result" fails when there is no result).
