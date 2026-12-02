@@ -347,3 +347,24 @@ fn closing_the_talk_screen_drops_the_dialog_in_progress() {
     flow.click(&mut w, "ask").unwrap();
     assert_eq!(w.take_lines()[0], (PLAYER, "ask_0".to_owned()));
 }
+
+#[test]
+fn a_portion_given_or_lost_marks_a_refill_while_the_window_is_shown() {
+    // `IP` 3.4 step 4, 4.2: the questions are refilled at the window's next
+    // update; a hidden window is not marked.
+    let mut w = World::new(&[ASK, SILENT_HELLO]).draws(&[0, 0]);
+    w.list = vec!["ask".into()];
+    let mut flow = DialogFlow::new();
+    flow.set_shown(true);
+    flow.talk_start(&mut w, PLAYER, TRADER, None).unwrap();
+    flow.update(&mut w).unwrap();
+    assert!(!flow.is_refill_marked());
+    flow.dialogs_changed();
+    assert!(flow.is_refill_marked());
+    flow.update(&mut w).unwrap();
+    assert!(!flow.is_refill_marked());
+    flow.close();
+    flow.set_shown(false);
+    flow.dialogs_changed();
+    assert!(!flow.is_refill_marked(), "the window hidden");
+}

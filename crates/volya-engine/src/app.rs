@@ -645,8 +645,9 @@ fn close_talk(level: &mut LevelScreen, screen: &mut TalkScreen, sides: &mut Scri
 
 /// One frame of the open talk screen after its input `asked`
 /// (talk-window-input.md 3.4, 4): the choice taken, the death rule
-/// (inventory-screen.md 1.2 item 4), the information portions' mark, then
-/// the screen's update.
+/// (inventory-screen.md 1.2 item 4), then the screen's update. The
+/// information portions' mark (info-portions.md 3.4 step 4, 4.2) is the
+/// scripts' story frame's ([`crate::scripts::level_frame`]).
 #[allow(clippy::too_many_arguments)]
 fn talk_frame(
     tree: &dyn Vfs,
@@ -673,8 +674,6 @@ fn talk_frame(
         close_talk(level, screen, sides);
         return Ok(());
     }
-    // TODO(#1063): the information portions' rebuild mark (info-portions.md
-    // 3.4 step 4, 4.2) is the scripts' story's event; the talk takes it there.
     talk_update(tree, data, level, screen, sides, functions, now, frame)
 }
 

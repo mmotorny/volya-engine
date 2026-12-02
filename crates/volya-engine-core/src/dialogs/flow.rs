@@ -115,10 +115,18 @@ impl DialogFlow {
         self.refill
     }
 
-    /// Sets the refill mark (5.1): also when the player character is given
-    /// or loses a portion while the window is open (`IP` 3.4 step 4, 4.2).
+    /// Sets the refill mark (5.1).
     pub fn mark_refill(&mut self) {
         self.refill = true;
+    }
+
+    /// The player character given or losing an information portion: if
+    /// the talk window is shown, the refill mark set (`IP` 3.4 step 4,
+    /// 4.2).
+    pub fn dialogs_changed(&mut self) {
+        if self.shown {
+            self.refill = true;
+        }
     }
 
     /// Whether the talk window is shown: the player character hearing a

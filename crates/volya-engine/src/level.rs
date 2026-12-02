@@ -4675,6 +4675,15 @@ impl LevelScreen {
         self.talk.mark_refill();
     }
 
+    /// The information portions' `events` the scripts' story leaves to the
+    /// engine: the talk window's part ([`LevelTalk::portion_events`]).
+    pub fn talk_portion_events<'a>(
+        &mut self,
+        events: impl IntoIterator<Item = &'a crate::core::info_portions::Event>,
+    ) {
+        self.talk.portion_events(events);
+    }
+
     /// The talk window hidden (talk.md 5.2).
     pub fn talk_hidden(&mut self, sides: &mut dyn TalkSides) {
         let player = self.player_id();

@@ -31,7 +31,7 @@ use crate::core::collision::geometry::Vec3;
 use crate::core::dialogs::Dialogs;
 use crate::core::dialogs::conditions::{DialogFunctions, DialogWorld, dialog_test};
 use crate::core::dialogs::flow::{DialogFlow, TalkWorld};
-use crate::core::info_portions::InfoPortions;
+use crate::core::info_portions::{Event as PortionEvent, InfoPortions};
 use crate::core::particles::random::Shared;
 use crate::core::talk::{Speakers, TalkSides};
 #[cfg(test)]
@@ -364,6 +364,18 @@ impl LevelTalk {
         self.flow.mark_refill();
     }
 
+    /// The talk window's part of the information portions' `events`: for
+    /// each portion the player character was given or lost, the question
+    /// list marked for a refill if the window is shown (3.3; `IP` 3.4 step
+    /// 4, 4.2).
+    pub fn portion_events<'a>(&mut self, events: impl IntoIterator<Item = &'a PortionEvent>) {
+        for event in events {
+            if let PortionEvent::DialogsChanged = event {
+                self.flow.dialogs_changed();
+            }
+        }
+    }
+
     /// The window's update of the dialog flow (DG-4 5.1): when marked, the
     /// question list refilled, as text keys, and the lines said on the way
     /// (the empty-text choices said on their own, 5.2).
@@ -444,6 +456,7 @@ impl LevelTalk {
             choices: (self.flow.questions().iter())
                 .map(|q| q.id.clone())
                 .collect(),
+            refill_marked: self.flow.is_refill_marked(),
         }
     }
 }
@@ -462,6 +475,9 @@ pub struct TalkReport {
     pub first_speaker: Option<u16>,
     /// What the questions listed stand for: dialog or phrase ids.
     pub choices: Vec<String>,
+    /// Whether the question list is marked for a refill at the window's
+    /// next update (talk-window-input.md 4.3).
+    pub refill_marked: bool,
 }
 
 #[cfg(test)]
@@ -486,5 +502,31 @@ mod tests {
         scheduled_update(&mut sides, 84, 1.0);
         t.sync(&sides, &[0, 84], 0);
         assert!(t.report().talking.is_empty(), "until its scheduled update");
+    }
+
+    /// talk.md 3.3; info-portions.md 3.4 step 4, 4.2: a portion given to
+    /// or lost by the player character while the window is shown marks the
+    /// questions for a refill; the portions' other events do not, nor does
+    /// any while the window is hidden.
+    #[test]
+    fn a_portion_given_or_lost_marks_the_questions_while_shown() {
+        let mut t = LevelTalk::default();
+        t.flow.set_shown(true);
+        let others = [
+            PortionEvent::ArticleInfo {
+                article: "a".into(),
+            },
+            PortionEvent::InventoryInfo {
+                portion: "p".into(),
+            },
+        ];
+        t.portion_events(&others);
+        assert!(!t.report().refill_marked, "no dialogs changed");
+        t.portion_events(&[PortionEvent::DialogsChanged]);
+        assert!(t.report().refill_marked);
+        let mut t = LevelTalk::default();
+        t.hidden(&mut Talks::default(), 0);
+        t.portion_events(&[PortionEvent::DialogsChanged]);
+        assert!(!t.report().refill_marked, "the window hidden");
     }
 }
