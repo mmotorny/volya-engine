@@ -210,7 +210,7 @@ impl OdeSolver {
         let mut joints = Vec::new();
         for (index, j) in shell.joints.iter().enumerate() {
             let JointKind::Hinge { axis, limits } = j.kind else {
-                // TODO(#750): the other joint kinds, as PH-7 specifies.
+                // TODO(#1479): the other joint kinds (physics-joints.md 1).
                 continue;
             };
             let second = &elements[j.second];
@@ -244,7 +244,8 @@ impl OdeSolver {
                 }
                 dJointSetHingeParam(joint, param::STOP_ERP, stop_erp);
                 dJointSetHingeParam(joint, param::STOP_CFM, stop_cfm);
-                // The joint's own error reduction is PH-7's (TODO(#750)).
+                // `joints` 3.1: a hinge's own error reduction is not
+                // handed over.
                 dJointSetHingeParam(joint, param::CFM, cfm);
                 // `joints` 1: no motor at creation.
                 dJointSetHingeParam(joint, param::F_MAX, 0.0);

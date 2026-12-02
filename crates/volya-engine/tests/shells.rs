@@ -294,8 +294,15 @@ fn the_bunkers_shells_and_the_trader_door() {
     // The two awake at the start are buckets: a body of three cylinders
     // (physics-contacts.md 4.3, 3.3 – 3.4) and a handle, a box on a hinge.
     // They fall onto the floor, and the buckets' bodies rest there, still
-    // active (a woken shell does not rest again before PH-5, #946); a
-    // handle at its hinge's stop may keep bouncing off it (#1060).
+    // active (a woken shell does not rest again before PH-5, #946). A
+    // handle lying on its hinge's stop keeps bouncing off it: the stop's
+    // limit spring factor 1 and damping factor 0 give stop ERP 1 and CFM
+    // 1 / (Ks · h) (physics-joints.md 3.1, bone-physics.md 3.3); the
+    // library makes a stop's row only while the angle is at or past the
+    // stop (public 0.5.0, physics-library.md 5.1), and ERP 1 takes the
+    // handle back to the stop's angle in one step, within the solver's
+    // rounding. Whenever that lands short of the stop the next step has no
+    // row, gravity swings the handle, and the stop throws it back.
     let names: Vec<String> = awake.iter().map(|&id| name(id)).collect();
     assert_eq!(names, ["vedro_0007", "vedro_0001"]);
     let speed = |w: [f32; 3]| w.iter().map(|x| x * x).sum::<f32>().sqrt();
@@ -307,6 +314,13 @@ fn the_bunkers_shells_and_the_trader_door() {
             .collect();
         let body = &now[0];
         let handle = &now[1];
+        let (shell, _) = own.shell_of(id).unwrap();
+        let solver = own.world().solver();
+        let hinge = shell.joints().next().unwrap().1;
+        let stop = |n| solver.hinge_param(hinge, n).unwrap();
+        assert_eq!(stop(param::HI_STOP), 1.3962635);
+        assert_eq!(stop(param::STOP_ERP), 1.0);
+        assert_eq!(stop(param::STOP_CFM), 1.0 / (24_000_002.0 * 0.01));
         eprintln!(
             "{}: the body moved {:.3} m in 11 s, now at {:.1e} m/s and {:.1e} rad/s; the handle moved {:.3} m, now at {:.1e} rad/s",
             name(id),

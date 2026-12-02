@@ -353,8 +353,8 @@ pub enum JointKind {
     /// A hinge about a bone axis of the second element, with that axis's
     /// limit record.
     Hinge { axis: Axis, limits: AxisLimits },
-    /// Ball, three-axis, two-axis hinge and slider: their simulation is
-    /// PH-7's (TODO(#750)), and they are not made.
+    /// Ball, three-axis, two-axis hinge and slider: not made yet
+    /// (physics-joints.md 1, TODO(#1479)).
     Other(JointType),
 }
 

@@ -985,7 +985,7 @@ fn joint_class(ctx: &Context) -> EngineClass {
         let n = c.int(0)?;
         let kind = c.joint(j)?.kind;
         let library = |c: &PCall, axis: i32| {
-            // TODO(#750): a joint the engine hasn't made (only hinges are
+            // TODO(#1479): a joint the engine hasn't made (only hinges are
             // made) is unestablished: 0, the pose it was built in, here.
             (c.p.world.as_ref())
                 .and_then(|w| w.joint_angle(j.object, j.joint, axis))

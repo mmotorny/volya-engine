@@ -881,7 +881,7 @@ impl LevelPhysics {
     }
 
     /// The library joint made for joint `joint` (its build index) of object
-    /// `object`'s shell: only hinges are made (TODO(#750)).
+    /// `object`'s shell: only hinges are made (TODO(#1479)).
     fn made_joint(&self, object: u16, joint: usize) -> Option<JointId> {
         let (s, _) = self.ode_shell(object)?;
         s.joints().find(|(j, _)| *j == joint).map(|(_, id)| id)
