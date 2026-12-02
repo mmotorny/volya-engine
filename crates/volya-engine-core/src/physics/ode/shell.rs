@@ -30,7 +30,7 @@ use crate::physics::contacts::level::LevelState;
 use crate::physics::contacts::{self, Bounds, Class};
 use crate::physics::rest::{BodySample, RestState, RestValues};
 use crate::physics::shell::{IDENTITY, JointKind, MassPiece, Motion, Shape, Shell, turn};
-use crate::physics::{Kind, Object, Params};
+use crate::physics::{Kind, Object, ObjectId, Params};
 use volya_engine_formats::model::{Mat4, multiply, transform_point};
 
 unsafe extern "C" {
@@ -260,6 +260,11 @@ pub struct OdeShell {
     /// Per geometry, the bone and factor of the collision-damage
     /// receiver's callback it carries (collision-damage.md 4.2).
     receivers: Vec<Option<(usize, f32)>>,
+    /// Every geometry's ignored object, with the holder rule among its own
+    /// contact callbacks (physics-throwing.md 4.1).
+    ignored: Option<ObjectId>,
+    /// The ray mark (physics-contacts.md 1.4).
+    ray_mark: bool,
 }
 
 impl OdeSolver {
@@ -417,6 +422,8 @@ impl OdeSolver {
             bounds: None,
             dirty_draw: true,
             receivers: Vec::new(),
+            ignored: None,
+            ray_mark: false,
         };
         s.read(self);
         s
@@ -829,6 +836,31 @@ impl OdeShell {
         }
     }
 
+    /// physics-throwing.md 4 step 6: every element's angular velocity set
+    /// to `velocity` (rad/s, world axes).
+    pub fn set_angular_velocity(&mut self, solver: &OdeSolver, velocity: Vec3) {
+        if !solver.live(self.serial, self.group) {
+            return;
+        }
+        for e in &self.elements {
+            // SAFETY: the body lives while its group does.
+            unsafe { dBodySetAngularVel(e.body, velocity[0], velocity[1], velocity[2]) };
+        }
+    }
+
+    /// physics-throwing.md 4 step 8, 4.1: the holder rule added to every
+    /// geometry's own contact callbacks, `object` (the root holder's body,
+    /// none when it is not a living being) every geometry's ignored object.
+    pub fn set_ignored(&mut self, object: Option<ObjectId>) {
+        self.ignored = object;
+    }
+
+    /// physics-throwing.md 4 step 7: the ray mark (physics-contacts.md
+    /// 1.4).
+    pub fn set_ray_mark(&mut self) {
+        self.ray_mark = true;
+    }
+
     /// Every element's body moved by `by` (world axes), its rotation kept,
     /// through [`OdeShell::place_element`].
     pub fn translate(&mut self, solver: &OdeSolver, params: &Params, by: Vec3) {
@@ -1189,6 +1221,14 @@ impl Grouped for OdeShell {
 
     fn receiver(&self, geom: usize) -> Option<(usize, f32)> {
         self.receivers.get(geom).copied().flatten()
+    }
+
+    fn ignored(&self, _geom: usize) -> Option<ObjectId> {
+        self.ignored
+    }
+
+    fn ray_mark(&self) -> bool {
+        self.ray_mark
     }
 }
 

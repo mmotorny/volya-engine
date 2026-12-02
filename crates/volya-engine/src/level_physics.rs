@@ -205,6 +205,12 @@ impl Grouped for LevelBody {
     fn bonce_damage_factor(&self) -> Option<f32> {
         each!(self, b => b.bonce_damage_factor())
     }
+    fn ignored(&self, geom: usize) -> Option<ObjectId> {
+        each!(self, b => b.ignored(geom))
+    }
+    fn ray_mark(&self) -> bool {
+        each!(self, b => b.ray_mark())
+    }
 }
 
 /// A level object's shell in the world.
@@ -231,6 +237,17 @@ struct LevelShell {
     /// update (physics-resting.md 6.2: a physics object of a physics type
     /// other than 0), and so stops being processed once its shell rests.
     full_transform: bool,
+}
+
+/// A thrown object's launch (physics-throwing.md 2, 4): its launch
+/// transform, linear velocity (with its holder's motion) and angular
+/// velocity, and whether it is the bolt.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Thrown {
+    pub transform: Mat4,
+    pub linear: Vec3,
+    pub angular: Vec3,
+    pub bolt: bool,
 }
 
 /// What is drawn of a level object's shell (`shells` 8): the object's
@@ -318,6 +335,10 @@ pub struct LevelPhysics {
     /// holders (item-physics.md 1.3), by item (read at loading, or why
     /// not).
     item_models: HashMap<u16, Result<Rc<ShellModel>, String>>,
+    /// The models the thrown objects' shells are built from
+    /// (physics-throwing.md 4 step 5), by throwable section (read at
+    /// loading, or why not).
+    thrown_models: HashMap<String, Result<Rc<ShellModel>, String>>,
     /// The destroyable physics objects' model user data, includes
     /// resolved (or why not), by object (collision-damage.md 4.2).
     user_data: HashMap<u16, UserData>,
@@ -393,6 +414,7 @@ impl LevelPhysics {
             shells: Vec::new(),
             models: HashMap::new(),
             item_models: HashMap::new(),
+            thrown_models: HashMap::new(),
             user_data: HashMap::new(),
             materials: Vec::new(),
             collision_groups: 0,
@@ -733,6 +755,90 @@ impl LevelPhysics {
             self.item_models.insert(o.id, model);
         }
         Ok(())
+    }
+
+    /// The models of the throwables' sections `sections` (section, visual
+    /// name), for the shells of the objects they throw
+    /// (physics-throwing.md 4 step 5, item-physics.md 1.3), each file read
+    /// once. A model that fails to read fails that section's launches.
+    pub fn load_thrown_models(
+        &mut self,
+        tree: &dyn Vfs,
+        data: &GameData,
+        dir: &str,
+        sections: &[(String, String)],
+    ) -> io::Result<()> {
+        let mut models: HashMap<String, Result<Rc<ShellModel>, String>> = HashMap::new();
+        for (section, name) in sections {
+            let path = locate_model(tree, data, dir, name)?;
+            let model = models
+                .entry(path.clone())
+                .or_insert_with(|| {
+                    (vfs::read(tree, &path))
+                        .and_then(|bytes| ShellModel::read(&bytes))
+                        .map(Rc::new)
+                        .map_err(|e| format!("{path}: {e}"))
+                })
+                .clone();
+            self.thrown_models.insert(section.clone(), model);
+        }
+        Ok(())
+    }
+
+    /// Section `section`'s thrown objects built from `model` with
+    /// `materials` (tests).
+    #[cfg(test)]
+    pub(crate) fn set_thrown_model(
+        &mut self,
+        section: &str,
+        model: ShellModel,
+        materials: Vec<GameMaterial>,
+    ) {
+        self.thrown_models
+            .insert(section.to_owned(), Ok(Rc::new(model)));
+        self.materials = materials;
+    }
+
+    /// physics-throwing.md 4 steps 5 – 9: thrown object `object` of
+    /// throwable section `section`, without a shell yet, gets its shell by
+    /// the item build (item-physics.md 1.2) at the launch transform,
+    /// activated there, not switched off, every element's body with the
+    /// launch's linear and angular velocities, without the free-place
+    /// search; it carries the ray mark, its holder rule ignores the
+    /// player's body (the root holder, a living being), and its drags are
+    /// 0 / 0 (the bolt's then 0.0001 / 0.05) with velocity divisors 1.
+    /// The drags and divisors are set before the activation, which no step
+    /// separates from them. Whether one was made (none without a model
+    /// read for the section, or with a shell already). Its transform is
+    /// read back by the frame's update (section 5, item-physics.md 7).
+    pub fn launch_item(&mut self, object: u16, section: &str, launch: &Thrown) -> io::Result<bool> {
+        use crate::core::physics::launch::{BOLT_DRAGS, LAUNCH_DIVISORS, LAUNCH_DRAGS};
+        if self.shell(object).is_some() {
+            return Ok(false);
+        }
+        let Some(model) = self.thrown_models.get(section) else {
+            return Ok(false);
+        };
+        let model = model.clone().map_err(invalid)?;
+        let mut shell = shell::item(&model, ItemBuild::Item, launch.transform, &self.materials)?;
+        shell.switched_off = false;
+        shell.set_drags(if launch.bolt {
+            BOLT_DRAGS
+        } else {
+            LAUNCH_DRAGS
+        });
+        for e in &mut shell.elements {
+            (e.motion.linear_divisor, e.motion.angular_divisor) = LAUNCH_DIVISORS;
+        }
+        let params = *self.world.params();
+        let mut body = self.world.solver_mut().activate_shell(&params, &shell);
+        let solver = self.world.solver();
+        body.set_linear_velocity(solver, launch.linear);
+        body.set_angular_velocity(solver, launch.angular);
+        body.set_ray_mark();
+        body.set_ignored(self.player);
+        self.add_activated(object, body, &shell, &model, false)?;
+        Ok(true)
     }
 
     /// item-physics.md 5.3: item `object`, its transform `x`, gets its
@@ -1671,7 +1777,7 @@ fn bone_state(skeleton: &Skeleton) -> BoneState {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     #[test]
@@ -1809,7 +1915,7 @@ mod tests {
 
     /// A one-bone item model: a box of material `objects\clothes`,
     /// mass 10 (item-physics.md 8's medkit, synthetic).
-    fn item_model() -> ShellModel {
+    pub(crate) fn item_model() -> ShellModel {
         use volya_engine_formats::bone_physics::{
             AxisLimits, BonePhysics, BoxShape, Cylinder, JointType, Shape as BoneShape, ShapeType,
             Sphere,
@@ -1928,6 +2034,61 @@ mod tests {
         // Taken: deleted (4.3).
         assert!(p.destroy_shell(7).unwrap());
         assert!(p.ode_shell(7).is_none());
+    }
+
+    /// physics-throwing.md 4: a thrown object's shell is built from its
+    /// section's model and activated at the launch transform with the
+    /// launch's velocities, without the free-place search; drags 0 and
+    /// divisors 1 leave its horizontal flight untouched, the bolt's drag
+    /// slows it; it carries the ray mark and ignores the player's body.
+    #[test]
+    fn a_launched_item_flies_from_the_launch_transform() {
+        use crate::core::physics::launch::launch_transform;
+        let mut p = LevelPhysics::new(PhysicsSettings::default(), -1000.0);
+        p.materials = vec![GameMaterial {
+            name: "objects\\clothes".into(),
+            flags: volya_engine_formats::gamemtl::DYNAMIC,
+            ..GameMaterial::default()
+        }];
+        p.add_player(80.0, 1).unwrap();
+        let x = launch_transform([0.0, 50.0, 0.0], [0.0, 0.0, 1.0]);
+        let mut t = Thrown {
+            transform: x,
+            linear: [0.0, 0.0, 30.0],
+            angular: [0.0, 7.0, 0.0],
+            bolt: false,
+        };
+        // Without a model read for its section: no shell.
+        assert!(!p.launch_item(9, "grenade", &t).unwrap());
+        p.thrown_models
+            .insert("grenade".into(), Ok(Rc::new(item_model())));
+        assert!(p.launch_item(9, "grenade", &t).unwrap());
+        assert!(!p.launch_item(9, "grenade", &t).unwrap(), "only once");
+        t.bolt = true;
+        assert!(p.launch_item(10, "grenade", &t).unwrap());
+        let (body, id) = p.ode_shell(9).unwrap();
+        assert!(p.world.is_active(id));
+        assert!(body.ray_mark());
+        assert_eq!(body.ignored(0), p.player);
+        assert!(p.player.is_some());
+        let b = body.body(p.world.solver(), 0).unwrap();
+        assert_eq!(
+            (b.linear, b.angular, b.enabled),
+            (t.linear, t.angular, true)
+        );
+        assert!((0..3).all(|c| (b.position[c] - x[3][c]).abs() < 1e-5));
+        for _ in 0..10 {
+            p.world.step(0, 0);
+        }
+        let speed = |p: &LevelPhysics, id| {
+            let (body, _) = p.ode_shell(id).unwrap();
+            body.body(p.world.solver(), 0).unwrap().linear[2]
+        };
+        assert_eq!(speed(&p, 9), 30.0);
+        assert!(speed(&p, 10) < 30.0, "{}", speed(&p, 10));
+        p.frame_update();
+        let drawn = p.drawn_of(9).unwrap().transform;
+        assert!(drawn[3][2] > 2.5 && drawn[3][1] < 50.0, "{drawn:?}");
     }
 
     #[test]

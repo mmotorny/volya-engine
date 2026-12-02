@@ -275,6 +275,15 @@ pub trait Grouped {
     fn receiver(&self, _geom: usize) -> Option<(usize, f32)> {
         None
     }
+    /// physics-throwing.md 4.1: geometry `geom`'s ignored object, the
+    /// object whose contacts its holder rule drops; none without the rule.
+    fn ignored(&self, _geom: usize) -> Option<crate::physics::ObjectId> {
+        None
+    }
+    /// physics-contacts.md 1.4: whether it carries the ray mark.
+    fn ray_mark(&self) -> bool {
+        false
+    }
     /// A creature's character body's `bonce_damage_factor_for_objects`,
     /// when the creature has its ragdoll values (collision-damage.md 4.3,
     /// item 2).

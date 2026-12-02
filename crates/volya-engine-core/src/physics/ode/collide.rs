@@ -12,8 +12,10 @@
 //! Box and sphere pairs are the library's (`dCollide`, 4.2); a cylinder's
 //! with boxes and spheres the game's (4.3, `contacts::cylinder`), two
 //! cylinders none (open, TODO(#1788)).
-//! Motion rays (1.4) are not cast: only thrown missiles get the ray mark,
-//! and none is in the world.
+//! Motion rays (1.4) are not cast (TODO(#1926)): only thrown missiles
+//! get the ray mark. A thrown object's holder rule
+//! (physics-throwing.md 4.1) drops its geometries' contacts with its
+//! ignored object, among the geometry's own callbacks (2.3 item 3).
 
 use std::ffi::c_int;
 
@@ -61,6 +63,9 @@ unsafe extern "C" {
 
 /// The contacts the library is asked for in a pair (1.2).
 const ASKED_CONTACTS: usize = 810;
+/// 2.4: the material flag under which a liquid damps an object with the
+/// ray mark too (none shipped).
+const LIQUID_RAYS: u32 = 0x200;
 /// The liquid force's factor and its least `k` (2.4).
 const LIQUID_FACTOR: f32 = 10_000.0;
 const LIQUID_LEAST: f32 = 1e-7;
@@ -475,11 +480,18 @@ impl OdeSolver {
                         continue;
                     };
                     b.geometry_contact(kb, false, &mut d);
+                    // physics-throwing.md 4.1: the holder rule.
+                    if b.ignored(kb) == Some(id_a) {
+                        d.made = false;
+                    }
                     if let Some(r) = b.receiver(kb) {
                         let ids = (id_b, Some(id_a));
                         self.receive(&d, (eb, false), ea, r, bonce_a, ids);
                     }
                     a.geometry_contact(ka, true, &mut d);
+                    if a.ignored(ka) == Some(id_b) {
+                        d.made = false;
+                    }
                     if let Some(r) = a.receiver(ka) {
                         let ids = (id_a, Some(id_b));
                         self.receive(&d, (ea, true), eb, r, bonce_b, ids);
@@ -552,10 +564,13 @@ impl OdeSolver {
                     continue;
                 };
                 let m = world.material(lc.triangle);
-                // 2.4: the liquid's damping, without a crossed record.
-                // Without a body the game stops ("static - static collision
-                // !!!"): every geometry here has one.
+                // 2.4: the liquid's damping, without a crossed record,
+                // skipped for an object with the ray mark unless the
+                // material has flag 0x200. Without a body the game stops
+                // ("static - static collision !!!"): every geometry here
+                // has one.
                 if m.has(LIQUID)
+                    && (!o.ray_mark() || m.has(LIQUID_RAYS))
                     && !o.level_state(k).is_some_and(|s| s.inside())
                     && let Some(body) = g.body
                 {

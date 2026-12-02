@@ -31,8 +31,10 @@ use std::sync::Arc;
 
 use crate::character::active_slot::HandKind;
 use crate::character::inventory::{GRENADE_SLOT, Inventory, InventoryItem, Place};
+use crate::collision::geometry::Vec3;
 use crate::config::{Config, value};
 use crate::first_person_model::HudState;
+use crate::physics::launch;
 
 use super::{Cycle, ModelCycles, Played, WeaponAction};
 
@@ -144,7 +146,7 @@ impl ThrowConfig {
 
 /// What a throwable reads of its holder, the player, and of the engine:
 /// the inventory keeps it for the frame ([`Inventory::set_throw_holder`]).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct ThrowHolder {
     /// `time_global()`, milliseconds.
     pub now: u32,
@@ -154,6 +156,33 @@ pub struct ThrowHolder {
     pub dead: bool,
     /// The player's object id.
     pub id: u16,
+    /// The position and direction of the player's camera manager
+    /// (weapon-firing.md 6.1), the rotation rows R[0], R[1], R[2] of its
+    /// transform and its `missile_throw_offset` (physics-throwing.md 1,
+    /// 2).
+    pub eye: Vec3,
+    pub look: Vec3,
+    pub rows: [Vec3; 3],
+    pub offset: Vec3,
+}
+
+impl ThrowHolder {
+    /// The point and direction the player supplies a throwable in its
+    /// active slot (physics-throwing.md 2).
+    fn aim(&self) -> Aim {
+        Aim {
+            point: launch::launch_point(self.eye, self.rows, self.offset),
+            direction: self.look,
+        }
+    }
+}
+
+/// A launch's point and direction (physics-throwing.md 2).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Aim {
+    pub point: Vec3,
+    /// Not made a unit vector.
+    pub direction: Vec3,
 }
 
 /// The throwable kinds (1).
@@ -189,6 +218,10 @@ pub struct Launch {
     /// A grenade's holder, passed to its explosive part (believed the
     /// explosion's initiator, WP-16); none for the bolt.
     pub initiator: Option<u16>,
+    /// Its point and direction from the player, the throwable being in
+    /// its active slot; none otherwise, the throwable's own position and
+    /// third axis giving them (physics-throwing.md 2).
+    pub aim: Option<Aim>,
 }
 
 /// What the player's throwables hand the level.
@@ -370,7 +403,8 @@ impl Throwable {
                 self.constant_force = false;
                 self.force = 0.0;
             }
-            self.throw(holder);
+            // Not the active item: no aim (physics-throwing.md 2).
+            self.throw(holder, false);
         }
         self.request(HIDING);
         self.state = HIDDEN;
@@ -541,7 +575,7 @@ impl Throwable {
                 self.request(next);
             }
             THROW_ACT => {
-                self.throw(holder);
+                self.throw(holder, true);
                 self.switch(THROW_END, holder);
             }
             THROW_END => match self.kind {
@@ -566,8 +600,9 @@ impl Throwable {
         }
     }
 
-    /// **The throw** (5.2), the holder being the player.
-    fn throw(&mut self, holder: &ThrowHolder) {
+    /// **The throw** (5.2), the holder being the player, the throwable in
+    /// its active slot when `in_hands` (physics-throwing.md 2).
+    fn throw(&mut self, holder: &ThrowHolder, in_hands: bool) {
         let Some(object) = self.held else {
             return;
         };
@@ -592,6 +627,7 @@ impl Throwable {
             force,
             destroy_time,
             initiator: self.grenade().then_some(holder.id),
+            aim: in_hands.then(|| holder.aim()),
         }));
         // Step 4; the bolt's spawn tests only the spawn's own conditions
         // (disputed in review), which hold here.

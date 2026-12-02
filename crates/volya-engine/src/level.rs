@@ -514,6 +514,8 @@ pub struct LevelScreen {
     /// The throwables' keys and motions by section, as loaded
     /// (throwing-hands.md 1).
     throw_configs: HashMap<String, Arc<ThrowConfig>>,
+    /// The player's thrown grenades and bolts (physics-throwing.md).
+    thrown: thrown::ThrownObjects,
     /// `time_delta` (script API B 3.3), milliseconds: the throwables'
     /// (throwing-hands.md 4).
     time_delta: u32,
@@ -1021,11 +1023,15 @@ pub struct CharacterReport {
 }
 
 /// Without a simulation (unit tests), an id above every one inventory
-/// `inv` holds, its throwables' held objects too.
-fn free_id(inv: &character::inventory::Inventory) -> io::Result<u16> {
+/// `inv` holds, its throwables' held objects too, and above `others`.
+fn free_id(
+    inv: &character::inventory::Inventory,
+    others: impl Iterator<Item = u16>,
+) -> io::Result<u16> {
     let held = (inv.items.iter())
         .flat_map(|i| [Some(i.id), i.throwable.as_ref().and_then(|t| t.held)])
         .flatten()
+        .chain(others)
         .max()
         .unwrap_or(0);
     held.checked_add(1)
@@ -2163,6 +2169,13 @@ pub struct NewGameLoad {
     movement: Option<MovementConfig>,
     /// The actor section's `material` (physics-contacts.md 5).
     player_material: Option<String>,
+    /// The actor section's `missile_throw_offset` (physics-throwing.md 1).
+    missile_throw_offset: Option<Vec3>,
+    /// The throwable sections, whose visuals the level loads for the
+    /// thrown objects, and the first of their instances
+    /// (physics-throwing.md).
+    thrown_sections: Vec<thrown::ThrownSection>,
+    thrown_first: Option<usize>,
     controls: Option<Controls>,
     weather: Option<Weathers>,
     clock: Option<GameClock>,
@@ -2957,6 +2970,10 @@ impl NewGameLoad {
                         .trim()
                         .to_owned(),
                 );
+                self.missile_throw_offset = Some(thrown::missile_throw_offset(
+                    &data.system,
+                    spawn::ACTOR_SECTION,
+                )?);
                 self.controls = Some(data.controls.clone());
                 // The environment's weathers, in the level's start weather
                 // bracketed by the time of day
@@ -3081,6 +3098,13 @@ impl NewGameLoad {
                     .cloned()
                     .collect();
                 (physics.borrow_mut()).load_item_models(tree, data, &dir, &items)?;
+                // physics-throwing.md 4 step 5: the thrown objects' models,
+                // by throwable section.
+                self.thrown_sections = thrown::thrown_sections(&data.system);
+                let visuals: Vec<(String, String)> = (self.thrown_sections.iter())
+                    .map(|t| (t.section.clone(), t.visual.clone()))
+                    .collect();
+                (physics.borrow_mut()).load_thrown_models(tree, data, &dir, &visuals)?;
                 let doors = LevelDoors::load(tree, data, &self.level_objects, &physics.borrow())?;
                 self.doors = Some(doors);
                 self.talk = Some(LevelTalk::default());
@@ -3134,6 +3158,14 @@ impl NewGameLoad {
                     .find(|o| o.record.kind() == record::Kind::Player)
                     .cloned();
                 let huds = if player.is_some() { huds } else { Vec::new() };
+                // physics-throwing.md: the thrown objects' visuals, before
+                // the first-person models.
+                let mut thrown_count = 0;
+                if let Some(player) = &player {
+                    let thrown = thrown::thrown_objects(player, &self.thrown_sections);
+                    thrown_count = thrown.len();
+                    level_objects.extend(thrown);
+                }
                 if let Some(player) = &player {
                     let hud_objects =
                         first_person_models::hud_objects(&data.system, player, &huds)?;
@@ -3148,6 +3180,7 @@ impl NewGameLoad {
                     &mut keep,
                 )?;
                 let first_hud = spawned.instances.len() - huds.len();
+                self.thrown_first = (thrown_count > 0).then(|| first_hud - thrown_count);
                 self.hud_instances = (huds.into_iter().enumerate())
                     .map(|(j, hud)| (hud, first_hud + j))
                     .collect();
@@ -3586,12 +3619,23 @@ impl NewGameLoad {
         let attached_items = earlier(self.attached_items, "objects")?;
         let held: HashSet<u16> = self.held_items.iter().map(|o| o.id).collect();
         let first_person = FirstPersonModels::new(std::mem::take(&mut self.hud_instances));
+        let thrown = match self.thrown_first {
+            Some(first) => thrown::ThrownObjects::new(
+                &self.thrown_sections,
+                first,
+                earlier(self.missile_throw_offset, "actor")?,
+            ),
+            None => thrown::ThrownObjects::default(),
+        };
         let instances = objects
             .instances
             .iter()
             .enumerate()
             .filter(|(k, i)| {
-                !attached_items.holds(i.id) && !held.contains(&i.id) && !first_person.holds(*k)
+                !attached_items.holds(i.id)
+                    && !held.contains(&i.id)
+                    && !first_person.holds(*k)
+                    && !thrown.holds(*k)
             })
             .map(|(k, i)| (i.id, k))
             .collect();
@@ -3697,6 +3741,7 @@ impl NewGameLoad {
             },
             frame_time: 0.0,
             throw_configs: HashMap::new(),
+            thrown,
             time_delta: 0,
             log: Vec::new(),
             crosshair: CrosshairRecord::default(),
@@ -4302,6 +4347,7 @@ impl LevelScreen {
         let fire = self.fire_frame();
         self.weapon_frame(&weapon_actions, fire);
         self.aim_frame();
+        let mut launches = Vec::new();
         if let Some(c) = &mut self.character {
             if self.player.jump_started() {
                 c.jump();
@@ -4342,21 +4388,24 @@ impl LevelScreen {
                 match event {
                     // 5.1: the held object made and come to its throwable
                     // (event 1) at once (our choice).
-                    ThrowEvent::SpawnHeld { throwable, .. } => {
+                    ThrowEvent::SpawnHeld { throwable, section } => {
                         let id = match self.simulation.borrow_mut().simulation.as_mut() {
                             Some(s) => s.take_id(),
-                            None => free_id(&c.inventory),
+                            None => free_id(&c.inventory, self.thrown.objects()),
                         };
                         match id {
-                            Ok(id) => c.inventory.held_arrived(throwable, id),
+                            Ok(id) => {
+                                c.inventory.held_arrived(throwable, id);
+                                self.thrown.held_made(id, &section);
+                            }
                             Err(e) => {
                                 self.fatal.get_or_insert(e.to_string());
                             }
                         }
                     }
-                    // TODO(#1841): the held object leaves its throwable and
-                    // flies (PH-17).
-                    ThrowEvent::Launched(_) => {}
+                    // physics-throwing.md 3: the held object leaves its
+                    // throwable and flies, below.
+                    ThrowEvent::Launched(launch) => launches.push(launch),
                     // TODO(#141): `snd_checkout` (S18).
                     ThrowEvent::Checkout { .. } => {}
                     ThrowEvent::Destroyed { id } => {
@@ -4425,6 +4474,12 @@ impl LevelScreen {
                 (self.object_events).push((c.owner.id, ObjectEvent::Death { killer: None }));
             }
         }
+        // physics-throwing.md 3 – 5: the held objects released fly; the
+        // thrown objects' scheduled updates.
+        for launch in launches {
+            self.launch_thrown(launch);
+        }
+        self.thrown_frame(self.global_ms as u32);
         self.first_person_frame();
         self.shot_effects_frame();
         self.back |= back;
@@ -7717,16 +7772,23 @@ impl LevelScreen {
             self.block_player_slots(RIFLE_SLOT_MASK, climbing);
         }
         let frame = self.frame;
+        let x = self.player_transform();
         let Some(c) = &mut self.character else {
             return;
         };
         c.inventory.set_frame(frame);
-        // throwing-hands.md: what the throwables read of the player.
+        // throwing-hands.md: what the throwables read of the player;
+        // physics-throwing.md 2: its camera manager (weapon-firing.md 6.1)
+        // and its transform's rows.
         c.inventory.set_throw_holder(ThrowHolder {
             now: self.global_ms as u32,
             time_delta: self.time_delta,
             dead: !c.conditions.alive(),
             id: c.owner.id,
+            eye: fire.origin,
+            look: fire.direction,
+            rows: std::array::from_fn(|r| [x[r][0], x[r][1], x[r][2]]),
+            offset: self.thrown.offset,
         });
         // TODO(#1533): nor while the player-input switch is on.
         if self.controls.keys_only.is_some() || !c.conditions.alive() {
@@ -8467,7 +8529,7 @@ impl LevelScreen {
             return s.take_id();
         }
         match &self.character {
-            Some(c) => free_id(&c.inventory),
+            Some(c) => free_id(&c.inventory, self.thrown.objects()),
             None => Ok(1),
         }
     }
@@ -9194,6 +9256,7 @@ impl LevelScreen {
             bullets: LevelBullets::default(),
             frame_time: 0.0,
             throw_configs: HashMap::new(),
+            thrown: thrown::ThrownObjects::default(),
             time_delta: 0,
             log: Vec::new(),
             crosshair: CrosshairRecord::default(),
@@ -9288,6 +9351,8 @@ impl LevelScreen {
         }
     }
 }
+
+mod thrown;
 
 #[cfg(test)]
 mod tests {

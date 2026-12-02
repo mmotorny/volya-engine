@@ -18,6 +18,7 @@ pub mod bone_callbacks;
 pub mod collision_damage;
 pub mod contact_events;
 pub mod contacts;
+pub mod launch;
 pub mod ode;
 pub mod rest;
 pub mod shell;

@@ -529,3 +529,70 @@ fn the_free_place_search_gives_back_the_kept_states() {
     assert_eq!(s.give_back(&solver, &p, &kept), Some(true));
     assert!(!s.body(&solver, 0).unwrap().enabled);
 }
+
+/// A one-box shell of half sizes `half`, its centre at `at`, built as
+/// [`flat_box_drop`]'s.
+fn box_shell(half: Vec3, at: Vec3) -> Shell {
+    use crate::physics::shell::ShellModel;
+    use crate::physics::shell::tests::{bone, header, physics};
+    use volya_engine_formats::bone_physics::{JointType, ShapeType};
+    let mut p = physics(ShapeType::Box, JointType::None, 1.0);
+    p.shape.cuboid.centre = [0.0; 3];
+    p.shape.cuboid.half_size = half;
+    p.centre_of_mass = [0.0; 3];
+    let model = ShellModel {
+        header: header(10),
+        bones: vec![bone("item", None, [0.0; 3], p)],
+        user_data: None,
+    };
+    let mut r = record(3, "", None);
+    r.skeleton_flags = SKELETON_ACTIVE;
+    r.transform = transform(at, [0.0; 3]);
+    physics_object(&model, &r, &materials()).unwrap().unwrap()
+}
+
+/// physics-throwing.md 4.1: a shell whose holder rule ignores another
+/// object passes through it, leaving it untouched; without the rule it
+/// pushes it. The launch's angular velocity reaches every body (4 step 6).
+#[test]
+fn the_holder_rule_drops_the_contacts_with_the_ignored_object() {
+    let pushed = |ignore: bool| {
+        let mut world: World<OdeShell, OdeSolver> =
+            World::new(OdeSolver::new(), INITIAL_STEP, LIBRARY_ITERATIONS, -100.0);
+        let mut m = materials();
+        for g in &mut m {
+            (g.friction, g.spring, g.damping) = (1.0, 1.0, 1.0);
+        }
+        world.solver_mut().set_materials(m);
+        let params = *world.params();
+        let holder = (world.solver_mut()).activate_shell(&params, &box_shell([0.3; 3], [0.0; 3]));
+        let holder = world.add(holder);
+        world.activate(holder).unwrap();
+        let thrown = box_shell([0.05; 3], [-0.5, 0.0, 0.0]);
+        let mut s = world.solver_mut().activate_shell(&params, &thrown);
+        s.set_linear_velocity(world.solver(), [10.0, 0.0, 0.0]);
+        s.set_angular_velocity(world.solver(), [0.0, 7.0, 0.0]);
+        assert_eq!(s.body(world.solver(), 0).unwrap().angular, [0.0, 7.0, 0.0]);
+        s.set_ray_mark();
+        assert!(s.ray_mark());
+        if ignore {
+            s.set_ignored(Some(holder));
+        }
+        let thrown = world.add(s);
+        world.activate(thrown).unwrap();
+        for _ in 0..20 {
+            world.step(0, 0);
+        }
+        let (h, solver) = world.with_solver(holder);
+        let h = h.unwrap().body(solver, 0).unwrap();
+        let (t, solver) = world.with_solver(thrown);
+        let t = t.unwrap().body(solver, 0).unwrap();
+        (h.linear[0], t.position[0])
+    };
+    let (holder_v, thrown_x) = pushed(true);
+    assert_eq!(holder_v, 0.0);
+    assert!(thrown_x > 1.0, "passed through: {thrown_x}");
+    let (holder_v, thrown_x) = pushed(false);
+    assert!(holder_v > 0.1, "pushed: {holder_v}");
+    assert!(thrown_x < 1.0, "{thrown_x}");
+}

@@ -110,6 +110,10 @@ impl Rig {
             time_delta,
             dead: self.dead,
             id: PLAYER,
+            eye: [1.0, 2.0, 3.0],
+            look: [0.0, 0.0, 2.0],
+            rows: [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
+            offset: [0.3, 0.5, 0.5],
         }
     }
 
@@ -253,6 +257,12 @@ fn the_bolt_is_thrown_with_wpn_fire() {
             force: 20.0,
             destroy_time: launches[0].destroy_time,
             initiator: None,
+            // physics-throwing.md 2: the eye moved by the offset along the
+            // player's rows; the camera's direction as it is.
+            aim: Some(Aim {
+                point: [1.3, 2.5, 3.5],
+                direction: [0.0, 0.0, 2.0],
+            }),
         }]
     );
     // End's end (200 ms): showing at once, then idle.
@@ -422,7 +432,10 @@ fn a_grenade_put_away_during_a_throw_is_thrown() {
     // motion, then hidden and 6.2.
     r.frame(16);
     assert_eq!(r.inv.in_hands(), Some(2));
-    assert_eq!(r.launches()[0].force, force);
+    let launch = r.launches()[0];
+    assert_eq!(launch.force, force);
+    // Not the active item: no aim from the player (physics-throwing.md 2).
+    assert_eq!(launch.aim, None);
     assert_eq!(r.t(1).state, HIDING);
     r.run(400);
     assert!(r.inv.item(1).is_none());
@@ -503,7 +516,7 @@ fn a_release_clears_only_its_own_object() {
     let mut t = Throwable::new(ThrowKind::Bolt, 1);
     t.arrive(5);
     t.state = THROW_ACT;
-    t.throw(&ThrowHolder::default());
+    t.throw(&ThrowHolder::default(), true);
     assert_eq!(t.effects, [Effect::SpawnHeld]);
     t.arrive(6);
     t.update(&ThrowHolder::default());
