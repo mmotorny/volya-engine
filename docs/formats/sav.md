@@ -351,8 +351,31 @@ the chunk wrapping.
 **Which objects, in which order.** Every object of the world (online or offline, on any level) that
 has no parent and can be saved is written, in increasing order of object id; each such object is
 immediately followed by its children (objects whose parent id is its id, e.g. the items in an
-inventory), recursively, in the order the parent lists them, each child only if it too can be
-saved. `c` counts all records written.
+inventory), recursively, in the order of the parent's **child list** (below), each child only if it too
+can be saved and is an object of the simulation [XC1]. `c` counts all records written.
+
+**The child list** (static). Bracketed labels X… in this revision are the assertions of
+`checks/sav-gaps-1416/checks.py` in the dirty workspace (`python3 -I checks.py`). Each object keeps the ids
+of its children in a list, which records do not store:
+
+- A child is appended at the end of its parent's list whenever it gets that parent: when an inventory
+  item that has a parent is registered with the simulation (on creation, e.g. an owner's starting
+  items), when the server receives an object spawned with a parent, when an object takes ownership of
+  it, and when it is transferred from another parent (it is first removed from the old parent's list)
+  [XC2, XC4].
+- A child that leaves its parent (rejected, detached) is removed from the list; the other children keep
+  their order [XC4, XC5].
+- On load the lists are rebuilt: the first pass over all objects (section 11.2, step 5) registers them
+  in increasing id order and appends each inventory item that has a parent to its parent's list [XC3].
+  Right after a load every list is therefore in increasing id order and holds only inventory items
+  (believed: only inventory items have a parent).
+- At a New Game no record of `spawns\all.spawn` has a parent [XC7]; the children are items created for
+  their owners, appended in creation order. A fresh id pool hands out ids in increasing order until an id
+  is first released [XC6], so in the New Game save each list is in increasing id order (believed: no
+  object is destroyed before that save).
+
+A writer that does not track attachment order writes children in increasing id order, the order the
+game itself has after a load and at a New Game.
 
 The **player's object must be the first record**: the load menu reads only the first record and
 treats it as the player character (its health and level, section 11.4); a writer must therefore
@@ -585,6 +608,19 @@ reach the simulation in a single-player game is **believed**, not traced).
 | position | `float3` (the same value as the spawn packet's position) |
 | model yaw, yaw, pitch, roll | 4 × `float` |
 | team, squad, group | 3 × `u8` |
+
+**The player's angles at an ordinary save** (static) [XA1–XA3]:
+
+- The player record's update holds what the online player last sent: its model yaw, then its yaw, pitch
+  and roll, each wrapped into 0 … 2π (2π = 6.2831855) [XA2]. When the player comes online it takes its
+  model yaw and its yaw from the update's yaw and its pitch from the update's pitch, with roll 0; while
+  it is online its yaw and pitch follow the active camera [XA3] (believed: the fields the online player
+  takes are the update's yaw and pitch, from their positions in the simulation's object).
+- The spawn packet's angles `a0, a1, a2` are not changed by the player's updates: the simulation's
+  reading of an update stores none of them [XA1]. Apart from the level-change save (section 1.2, which
+  changes them only in the save it writes) no writer of the player's spawn angles was found (believed),
+  so an ordinary save keeps them as they were last read: from `spawns\all.spawn` after a New Game,
+  otherwise from the save last loaded.
 
 **Monster-like update** = Creature update, `u16` next game vertex, `u16` previous game vertex, `float`
 distance from the previous vertex, `float` distance to the next vertex (offline movement).
@@ -868,7 +904,7 @@ Rows marked (believed) were read statically in an earlier pass and not re-checke
 
 | Kind | Engine part |
 |---|---|
-| player | physics flag, player condition block, inventory-owner block, `u8` |
+| player | physics flag, player condition block, inventory-owner block, `u8` level-border flag (below) [XP1] |
 | trader | physics flag, condition block, inventory-owner block |
 | monster | physics flag, condition block; if its health is above 0: AI memory (**unestablished**) |
 | stalker | monster part, inventory-owner block, further AI state (**unestablished**) |
@@ -876,11 +912,12 @@ Rows marked (believed) were read statically in an earlier pass and not re-checke
 | plain objects, restrictors, zones, level changers, inventory boxes, projectors, script objects | — (empty) (believed) |
 | physics object, skeleton object, stationary and mounted guns, hanging lamp; also vehicle, breakable, climbable, crow | physics flag (believed) |
 | item, artefact, outfit, explosive, grenade, scope, silencer, launcher, detector, food, medkit | physics flag, item block (believed) |
-| knife | physics flag, item block, `u32`, `u8`, `u32`, `u8` (weapon state; meanings **unestablished**) (believed) |
-| magazine weapon, shotgun | knife part, then `u32`, `u32`, `u32` (believed) |
-| weapon with grenade launcher | magazine-weapon part, `u8`, `u32` (count of loaded grenades; **unestablished**) (believed) |
-| binoculars | magazine-weapon part, `u32` (believed) |
-| PDA | physics flag, item block, `stringZ` (believed) |
+| torch, ammunition | physics flag, item block [XI1] |
+| knife | physics flag, item block, `u32` rounds in the magazine, `u8` installed addons, `u32` ammunition type, `u8` zoomed in (weapon parts, below) [XI2] |
+| magazine weapon, shotgun (also the shotgun with rocket launcher) | knife part, then `u32` shots per burst, `u32` shots fired in the current burst, `u32` fire-mode index [XI3] |
+| weapon with grenade launcher | magazine-weapon part, `u8` launcher mode, `u32` grenades loaded in the launcher [XI4] |
+| binoculars | magazine-weapon part, then 4 bytes: the remembered zoom factor, a `float` [XI5] |
+| PDA | physics flag, item block, `stringZ` display name (below) [XI6] |
 | helicopter | **unestablished** |
 
 Item block: `u8` item place, `float` condition (believed), then [M19, M20, M21]:
@@ -902,10 +939,67 @@ load (static).
 
 Condition block: `bool8` alive; if alive: 4 × `float` (believed: power, health-related values,
 radiation), `u8` wound count `w`, then `w` wound records (**unestablished**). Player condition
-block: the condition block, then `float`, `u16`, `float` (**unestablished**) (believed).
+block: the condition block, then `float`, `u16` flags, `float` [XP7] (player-state specification,
+section 6: alcohol, flags, satiety). The flags (static) [XP8, XP8b, XP9]:
 
-Inventory-owner block: `u8` active slot (0xFF none), `stringZ`, `stringZ`, `u32` (meanings
-**unestablished**: believed to hold the talk/dialog and character name state).
+| Bit | Set when | Cleared |
+|---|---|---|
+| 0x01 | power below the `power` threshold; the script function `on_actor_critical_power` is called | never |
+| 0x02 | maximum power below `max_power`; `on_actor_critical_max_power` | never |
+| 0x04 | bleeding above `bleeding`; `on_actor_bleeding` | never |
+| 0x08 | satiety below `satiety`; `on_actor_satiety` | never |
+| 0x10 | radiation above `radiation`; `on_actor_radiation` | never |
+| 0x20 | bit 0x80 set, and the condition of the item in the active slot (a weapon) below `weapon_jammed`; `on_actor_weapon_jammed` | never |
+| 0x40 | never (tested only: while clear, the condition block's fourth value, psy health, above `psy_health` calls `on_actor_psy` each time) | — |
+| 0x80 | at each weight check, in a single-player game: while the inventory's total weight exceeds `max_walk_weight` of the player's condition configuration plus `additional_inventory_weight` of the worn outfit (a further condition of the program was not traced) | at each weight check, otherwise |
+
+The thresholds are the keys of section `[tutorial_conditions_thresholds]` of the configuration. The
+tutorial check runs with the condition update in a single-player game, tests in the order 0x01, 0x02,
+0x04, 0x08, 0x10, 0x40, 0x80, 0x20 and acts on the first condition met: it sets that bit (0x01 … 0x20)
+and calls the named function of the scripts' global table; when it reaches bit 0x80 clear it calls
+`on_actor_cant_walk_weight` without setting a bit. Bits 0x0100 … 0x8000 are never set (believed: no
+other writer of the flags was found). On load the flags are taken as stored. A writer gives
+0 at a New Game (player-state specification, section 6) and otherwise the bits the player's history set.
+
+Inventory-owner block (static) [XP3–XP5]:
+
+| Field | Type | Meaning |
+|---|---|---|
+| active slot | `u8` | the inventory slot whose item is in hand, numbered as the `slot` key of item sections (player-state specification, section 3.3); 0xFF none. On load the slot is requested to become active, not made active at once. **Disputed in review:** this holds for a slot number only; 0xFF sets the active slot to none at once |
+| start dialog | `stringZ` | the character information's start dialog (character-talk-state specification, section 6.2) |
+| name | `stringZ` | the owner's name text: set only in multiplayer games; in this game it is empty (the single byte 0) |
+| money | `u32` | the owner's money: the same value as the Trader-like block's money, which the online owner reports to the simulation's object |
+
+**The player's `u8`** is the level-border flag: 1 while the player is in the level-border state, else
+0; entering the state calls the player's script callback `level_border_exit`, leaving it
+`level_border_enter` (names of the scripts' `callback` table). It is read back as 0 or 1 (any non-zero
+value is 1) [XP2].
+
+**The player's physics flag** is 2: the flag is 2 without a physics shell, the player's shell is
+removed when the player comes online, and a shell is activated for the player only on the paths taken at
+death (health at or below 0) [XP6] (believed: no other path gives the living player a shell). The save
+command and the automatic save require the player's health above 0 (section 1.1).
+
+**Weapon parts** (static) [XI2–XI5]. The knife part's four values are the ones the weapon's update
+carries as `u16` ammo in magazine, `u8` addons, `u8` ammo type and `u8` zoom (section 7.4.1, Weapon
+update), widened to `u32` for the rounds and the ammunition type; on load they replace the online
+weapon's (the addon state is updated; zoom 0 zooms out, any other value zooms in). The magazine part
+holds the current fire mode: shots per burst (−1 automatic, 1 single shot), shots already fired in the
+current burst, and the index of the fire mode among the weapon's fire modes; on load the burst length is
+applied and the other two values restored. The launcher mode is 1 while the grenade launcher is the
+active mode (the flag the weapon's update switches); on load the mode is switched if it differs, and
+grenades are loaded until the launcher holds the stored count. The binoculars' zoom factor is set,
+when the binoculars come online, to the weapon's scope zoom factor (`scope_zoom_factor`); it is used as
+the zoom when zooming in and remembered when zooming out (how the zoom controls change it is not part of
+this specification).
+
+**The PDA's display name** (static) [XI6]: when the PDA's state names a specific character (section
+7.4.2), its name is composed the first time it is needed and kept in this text (how it is composed is not
+part of this specification); otherwise the item's own name is used and the text stays empty. On load a
+non-empty text is used as the name. A writer may write the empty text: the name is then composed again.
+
+Client data written by a writer for torches, ammunition, weapons and the PDA must follow these layouts;
+an empty block (above) remains acceptable.
 
 Because the block is length-prefixed in the spawn packet, a reader can always skip it.
 
@@ -922,7 +1016,7 @@ value; entries are in increasing id order.
 | 3 | talk contacts, per object | `u32` count, then per contact 16 raw bytes: `u64` game time, `u16` object id (0xFFFF none), 6 padding bytes (content arbitrary; write 0) |
 | 4 | encyclopedia articles, per object | `u32` count, then per article: `u64` game time received, `stringZ` article id, `u8` read flag, `u32` article type |
 | 5 | news, per object | `u32` count, then per item: `u32` news type, `stringZ` text, `u64` game time, `stringZ` texture, 4 × `float` texture rectangle |
-| 6 | named counters | `u32` count, then per entry `stringZ` name and `s32` value (keyed by name, not object id; order not defined; meaning **unestablished**) |
+| 6 | named counters | `u32` count, then per entry `stringZ` name and `s32` value (keyed by name, not object id; order below; meaning **unestablished**) |
 | 7 | map locations, per object | `u32` count `n`, then `n` × (`u16` object id, `stringZ` location type, `u8` 0, location state: `u16` object id, `stringZ` hint, `u32` flags) |
 | 8 | game tasks, per object | `u32` count, then per task the task record (9.8) |
 | — | active task | `stringZ` id of the active task (empty if none), `u16` active objective index (0xFFFF none) |
@@ -931,6 +1025,19 @@ value; entries are in increasing id order.
 Map locations: only the locations whose flags have bit 0x01 set are written (and counted in `n`);
 bit 0x01 is therefore set in every written location's `u32` flags. An object whose locations are all
 unflagged still has its entry, with `n` = 0.
+
+**Order of part 6** (static) [XR3]: the game keeps the entries keyed by its own shared copy of each
+name, compared by the copy's address in memory, and writes them in that order. The order therefore depends
+on memory placement, which a save does not determine. A reader must accept any order; a writer may use
+any (e.g. increasing byte order of the names).
+
+**On load** (static) [XR1–XR4]:
+
+- Parts 1 … 5, 7 and 8 are each cleared, then every entry is read and inserted into a map ordered by
+  object id; part 6 likewise into its map ordered as above. Entries therefore need not be in increasing
+  order. When an id (part 6: a name) occurs twice, the first entry is kept and the later one is read and
+  dropped. The game's next save writes each part in its map's order. Part 9 was not examined.
+- Map locations: the `u8` after the location type is read and its value ignored; the game writes 0.
 
 The types and order of all fields of this section are established; the field names are believed
 from how the values are used (e.g. the XML element a task field is filled from). Which objects own
@@ -970,6 +1077,13 @@ Objective record:
 | info portions set on fail | `u32` count + `stringZ` each | `<infoportion_set_fail>` |
 | has functions | `u8` | 1 if any of the four function lists is non-empty |
 | function lists | 4 × (`u32` count + `stringZ` each) | only if "has functions": `<function_complete>`, `<function_fail>`, `<function_call_complete>`, `<function_call_fail>` |
+
+On load (static) [XR5, XR6]: both state fields are read into the same place, so the second one's value
+is kept. "Has functions" is tested for non-zero: any non-zero value means the four lists follow; 1 with
+all four lists empty reads four empty lists. The writer computes the byte from the lists (1 if any is
+non-empty, else 0) and writes the lists only then, so the game's next save of such a record writes 0 and
+no lists. Each function name read is looked up among the scripts' functions; a name not found is only
+logged ("Cannot find script function described in task objective").
 
 ### 9.10 Statistics record
 
@@ -1144,7 +1258,20 @@ command `load <name>` (used by the load screen then) first checks that the file 
 the first `/`) and has the client either reload the simulation in place, when the save's level
 (section 11.4) is the current level, or restart the server with the rewritten options (static on
 the server and on the client; that the request passes between them as for the level change of
-section 1.2 is believed; how the in-place reload differs is **unestablished**).
+section 1.2 is believed).
+
+**The in-place reload** (static) [XQ1–XQ4]: the client compares the save's level (read from the file
+as for the load menu, section 11.4) with the current level; when they are equal and the name is not
+empty it reloads in place, otherwise it disconnects and starts the server with the rewritten options
+(a full level load). The in-place reload, in this order: unpauses the game if paused; removes every
+object of the level (processing the network messages of 6 frames while doing so); destroys the
+simulation; resets the server's id pool to a fresh one (section 7.1); shows the loading screen; creates a
+new simulation from the server options, which loads `<name>.sav` (reading the save, below) (believed:
+the new simulation loads the save as a load started from outside a game does); shows the loading stage
+text `st_client_synchronising`; pre-caches 30 frames; ends the loading screen. It does not disconnect,
+load the level's data again or recreate the client level, so the client level's automatic-save schedule
+(automatic-save timing specification, section 2.2), with its last-save time and suppression counter, is
+kept.
 
 **Reading the save**, in this order:
 
@@ -1314,11 +1441,13 @@ a bolt.
 - The order of the player update's quaternion components (believed: scalar last, section 7.4.2).
 - Skeleton flags bit 0x01's use when an object comes online; the meanings of a vehicle door's state
   values other than 3; the senders of the simulation's request for a state collection (section 7.4.1).
-- Most of the client data (section 8): wound records, AI memory, helicopter state, inventory-owner
-  strings; the rows marked believed; the script binders' data is defined by the shipped scripts.
+- Most of the client data (section 8): wound records, AI memory, helicopter state; the rows marked
+  believed; the script binders' data is defined by the shipped scripts. How the PDA's display name is
+  composed and how the zoom controls change the binoculars' zoom factor.
 - Whether anything depends on an object's spawn id (section 10.3; believed: nothing beyond the two
   creations that copy it); the exact level-selection rule on load (believed:
-  the player's game vertex); what the in-place reload of section 11.2 skips.
+  the player's game vertex).
+- What loading does with a repeated or out-of-order entry of chunk 9's part 9 (statistics).
 - The inverse of the game-time conversion.
 - When a save fails (section 1.4): what a record longer than 8,192 bytes does; which bytes a file whose write
   failed keeps and what loading such a file does; whether the last save set before a fatal error reaches the
@@ -1394,6 +1523,19 @@ a bolt.
   truncation, size-checked string functions invoking the invalid-parameter handler, the release runtime
   passing no texts to it) is from its public documentation. Checks: `checks/sav-save-failures/checks.py`
   (36 assertions). No debugging or execution.
+- The parent's child list (section 7.1), the player's angles at an ordinary save (section 7.4.1), the client
+  data of torches, ammunition, weapons and the PDA and the player's client data (section 8), chunk 9 on load
+  and the order of its part 6 (sections 9, 9.8) and the in-place reload (section 11.2) were established on
+  2026-12-02: static analysis (the existing headless Ghidra decompilation and instruction listing of the whole
+  of `bin\xrGame.dll`, its run-time type information for the kinds' tables, its strings) of the object record
+  writer and the simulation's registration of objects, the server's spawn, ownership, transfer and reject
+  handling, the detaching of items, the id pool, the chunk 9 writer and reader with their map insertions,
+  the map location and task objective readers and writers, the `load` command, the server's and the client's
+  handling of the load request, the in-place reload, the client data writers and readers of every item kind
+  and of the player (inventory owner, player condition with its tutorial and weight checks, physics shell
+  handling), the online player's update writer and coming online, and the simulation's reading of the
+  player's update; data: `spawns\all.spawn` (parent ids). Checks: `checks/sav-gaps-1416/checks.py`
+  (36 assertions). No debugging or execution.
 - No leaked source code, derived projects or third-party documentation of the engine were used.
   LZO1X and DDS are public formats.
 
@@ -1405,3 +1547,5 @@ a bolt.
   components and which orientation they encode are not given.
 - When a save fails (section 1.4): what a failure to create or to write the picture file (section 13)
   does is not given (only that a folder refusing the save is believed to refuse the picture too).
+- When the tutorial check of the player condition flags (section 8) runs: besides a single-player game it
+  runs only while the player's health is above 0, with a further condition of the program not given.
