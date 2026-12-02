@@ -5,8 +5,8 @@
 //! (docs/behavior/physics-contacts.md section 3): the triangles near it and
 //! their cache (3.2), the front side, the crossed-triangle records and the
 //! push-out contacts (3.3), the ordinary contacts (3.4) and the supports
-//! (3.5). A cylinder's ordinary contacts and its closer overlap test are
-//! open (TODO(#957)): ours stand in.
+//! (3.5). A cylinder's ordinary contacts are open (TODO(#1788)): ours stand
+//! in.
 //! Every contact's normal points from the shape towards the surface: the
 //! level is its first geometry (3.1).
 
@@ -25,7 +25,8 @@ const BOX_MARGIN: f32 = 0.01;
 const FETCH_GROWTH: f32 = 1.3;
 /// Ordinary contacts need room for this many more (3.3).
 const ORDINARY_ROOM: usize = 10;
-/// A second record's normal makes an angle below 135° with the first's.
+/// A candidate's normal makes an angle below 135° with the reference
+/// normals of the slots that held records (3.3).
 const SECOND_RECORD_DOT: f32 = -0.707_106_77;
 /// Cross axes must be this much better to be chosen (3.4).
 const CROSS_AXIS_FACTOR: f32 = 1.05;
@@ -46,10 +47,11 @@ pub struct LevelState {
     fetched: Option<Bounds>,
     triangles: Vec<u32>,
     /// The first and second record.
-    pub records: Vec<Record>,
+    pub records: [Option<Record>; 2],
     /// Scratch lists kept empty outside [`collide`] so `PartialEq` sees only
-    /// persistent state while avoiding per-step heap allocations.
-    candidates: Vec<(f32, u32, Vec3)>,
+    /// persistent state while avoiding per-step heap allocations: the
+    /// triangles in front (3.3) and the sphere's marks (3.4).
+    in_front: Vec<u32>,
     marked_edges: Vec<(u32, u32)>,
     marked_vertices: Vec<u32>,
 }
@@ -57,7 +59,7 @@ pub struct LevelState {
 impl LevelState {
     /// Whether it holds a crossed-triangle record (2.3, item 6).
     pub fn inside(&self) -> bool {
-        !self.records.is_empty()
+        self.records.iter().any(Option::is_some)
     }
 
     /// The rest pass's emptying of the cached data (physics-world.md 4.4):
@@ -87,6 +89,25 @@ pub fn query_reach(shape: &Shape, velocity: Option<Vec3>) -> Vec3 {
     std::array::from_fn(|i| e[i] + VELOCITY_REACH * v[i].abs())
 }
 
+/// 3.3: a slot during a collision: its triangle (none: bound +∞), its
+/// bound, its reference normal and whether it held a record at the start.
+#[derive(Clone, Copy)]
+struct Slot {
+    triangle: Option<u32>,
+    bound: f32,
+    reference: Vec3,
+    held: bool,
+}
+
+impl Slot {
+    const EMPTY: Self = Self {
+        triangle: None,
+        bound: f32::INFINITY,
+        reference: [0.0; 3],
+        held: false,
+    };
+}
+
 /// 3.2 – 3.4: the contacts of `shape` (world space) moving at `velocity`
 /// with the level's mesh, at most `room` of them, its `state` kept from
 /// collision to collision; appended to `out`.
@@ -113,113 +134,205 @@ pub fn collide(
         world.query(fetched.0, fetched.1, &mut state.triangles);
         state.fetched = Some(fetched);
     }
-    let axes = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
-    // A record whose triangle no longer has the centre behind it goes.
-    state.records.retain(|r| {
-        let t = world.corners(r.triangle);
-        geometry::front_normal(&t).is_some_and(|f| dot(sub(centre, t[0]), f) < 0.0)
-    });
+    // 3.3, step 1: no previous centre is one stored as −∞.
+    let has_previous = state.previous.is_some();
+    let previous = state.previous.unwrap_or([f32::NEG_INFINITY; 3]);
+    // Step 2: the kept records, their bounds and reference normals.
+    let mut slots = [Slot::EMPTY; 2];
+    for (slot, record) in slots.iter_mut().zip(state.records.iter_mut()) {
+        let Some(r) = *record else {
+            continue;
+        };
+        slot.held = true;
+        let c = world.corners(r.triangle);
+        let Some(f) = geometry::front_normal(&c) else {
+            *record = None;
+            continue;
+        };
+        slot.reference = f;
+        let d = distance(f, c[0], centre);
+        if d < 0.0 {
+            slot.triangle = Some(r.triangle);
+            slot.bound = support(shape, f) - d;
+        } else {
+            *record = None;
+        }
+    }
+    let inside = state.inside();
+    // Step 3.
+    let mut crossing = false;
+    let mut in_front = std::mem::take(&mut state.in_front);
+    in_front.clear();
     let start = out.len();
-    let mut candidates = std::mem::take(&mut state.candidates);
-    candidates.clear();
     let mut marks = Marks {
         edges: std::mem::take(&mut state.marked_edges),
         vertices: std::mem::take(&mut state.marked_vertices),
     };
     marks.edges.clear();
     marks.vertices.clear();
+    // Step 4.
     for &t in &state.triangles {
         let c = world.corners(t);
-        // The overlap test with the query box (believed a box–triangle
-        // test, TODO(#957)).
-        if !geometry::box_intersects(centre, axes, e, &c) {
+        let rel = c.map(|p| sub(p, centre));
+        if !meets_query_box(&rel, e) {
             continue;
         }
+        // A degenerate triangle has no front normal: it gives nothing
+        // (our reading).
         let Some(f) = geometry::front_normal(&c) else {
             continue;
         };
-        let d = dot(sub(centre, c[0]), f);
-        let inside = !state.records.is_empty();
-        if d >= 0.0 {
-            // While a crossing is found in the pass and there is a
-            // previous centre, no ordinary contact either.
-            let crossing = !candidates.is_empty() && state.previous.is_some();
-            if inside || crossing || out.len() - start + ORDINARY_ROOM > room {
-                continue;
+        let d = distance(f, c[0], centre);
+        // In front: `d ≥ 0` or not a number.
+        if d >= 0.0 || d.is_nan() {
+            if out.len() - start + ORDINARY_ROOM <= room {
+                if !inside && !(crossing && has_previous) {
+                    ordinary(shape, &c, f, d, world.triangle(t), t, &mut marks, out);
+                }
+                if !has_previous {
+                    in_front.push(t);
+                }
             }
-            ordinary(shape, &c, f, d, world.triangle(t), t, &mut marks, out);
             continue;
         }
-        if let Some(p) = state.previous
-            && dot(sub(p, c[0]), f) < 0.0
-            && !inside
-        {
+        let d_previous = dot(f, previous) - dot(f, c[0]);
+        if d_previous < 0.0 && !inside {
             continue;
         }
-        if overlaps(shape, &c) {
-            candidates.push((support(shape, f) - d, t, f));
-        }
-    }
-    // The records from the candidates: the least push-out depth first, a
-    // second at an angle below 135° from the first (the further rules are
-    // open, TODO(#957)).
-    candidates.sort_by(|a, b| a.0.total_cmp(&b.0));
-    let normal_of = |r: &Record| geometry::front_normal(&world.corners(r.triangle));
-    for &(_, t, f) in &candidates {
-        if state.records.len() >= 2 || state.records.iter().any(|r| r.triangle == t) {
+        if !meets_closer(&rel, e) {
             continue;
         }
-        if state
-            .records
+        let centre_within = within(centre, &c, f);
+        let s = support(shape, f);
+        if inside {
+            crossing = true;
+        } else if !has_previous {
+            crossing |= centre_within && s > -d;
+        } else if !crossing {
+            let k = d_previous / (d - d_previous);
+            let x = sub(previous, scale(sub(centre, previous), k));
+            crossing = within(x, &c, f);
+        }
+        let which = if centre_within { 0 } else { 1 };
+        let p = f64::from(s) - f64::from(d);
+        let turned = slots
             .iter()
-            .all(|r| normal_of(r).is_some_and(|g| dot(f, g) > SECOND_RECORD_DOT))
-        {
-            state.records.push(Record { triangle: t });
+            .all(|o| !o.held || dot(f, o.reference) > SECOND_RECORD_DOT);
+        if p < f64::from(slots[which].bound) && turned {
+            let slot = &mut slots[which];
+            slot.triangle = Some(t);
+            slot.bound = p as f32;
+            slot.reference = f;
         }
     }
-    for rec in &state.records {
-        let tri = rec.triangle;
-        let c = world.corners(tri);
-        let Some(f) = geometry::front_normal(&c) else {
-            continue;
+    // Step 5: the records and push-out contacts, only with the crossing
+    // mark.
+    if crossing {
+        let behind = |t: u32, plane: &[Vec3; 3], f: Vec3| {
+            world
+                .corners(t)
+                .iter()
+                .any(|&v| dot(f, v) - dot(f, plane[0]) <= 0.0)
         };
-        let d = dot(sub(centre, c[0]), f);
-        push_out(
-            shape,
-            f,
-            d,
-            tri,
-            room.saturating_sub(out.len() - start),
-            out,
-        );
+        let mut first = false;
+        if let Some(t) = slots[0].triangle {
+            let c = world.corners(t);
+            let f = geometry::front_normal(&c).expect("a slot's triangle has a normal");
+            let abandoned = !has_previous
+                && in_front.iter().any(|&u| {
+                    let cu = world.corners(u);
+                    geometry::front_normal(&cu).is_some_and(|g| within(centre, &cu, g))
+                        && behind(u, &c, f)
+                });
+            if !abandoned {
+                let at = out.len();
+                push_out(shape, f, distance(f, c[0], centre), t, room, out);
+                first = out.len() > at;
+                if first {
+                    out.drain(start..at);
+                }
+                state.records[0] = first.then_some(Record { triangle: t });
+            }
+        }
+        if let Some(t) = slots[1].triangle {
+            let c = world.corners(t);
+            let f = geometry::front_normal(&c).expect("a slot's triangle has a normal");
+            let ended = !has_previous && in_front.iter().any(|&u| behind(u, &c, f));
+            let count = out.len() - start;
+            if !ended && count + ORDINARY_ROOM < room {
+                let at = out.len();
+                let limit = if first { room - count } else { room };
+                push_out(shape, f, distance(f, c[0], centre), t, limit, out);
+                let second = out.len() > at;
+                if second && !first {
+                    out.drain(start..at);
+                }
+                state.records[1] = second.then_some(Record { triangle: t });
+            }
+        }
     }
-    candidates.clear();
+    in_front.clear();
     marks.edges.clear();
     marks.vertices.clear();
-    state.candidates = candidates;
+    state.in_front = in_front;
     state.marked_edges = marks.edges;
     state.marked_vertices = marks.vertices;
+    // Step 6.
     state.previous = Some(centre);
 }
 
-/// The second, closer overlap test of a crossing candidate (3.3): a
-/// sphere's distance, a box's separating axes.
-fn overlaps(shape: &Shape, t: &[Vec3; 3]) -> bool {
-    match *shape {
-        Shape::Sphere { centre, radius } => {
-            length(sub(geometry::closest_point(centre, t), centre)) <= radius
-        }
-        Shape::Box {
-            axes,
-            centre,
-            half_size,
-        } => geometry::box_intersects(centre, axes, half_size, t),
-        // Open (TODO(#957)): ours is the box about it in its own frame.
-        Shape::Cylinder { .. } => {
-            let c = super::cylinder_of(shape).expect("a cylinder");
-            geometry::box_intersects(c.p, [c.c0, c.a, c.c2], [c.r, 0.5 * c.l, c.r], t)
-        }
+/// 3.3: the signed distance `f·p − f·v0` of `p` from the plane through `v0`
+/// with front normal `f`.
+fn distance(f: Vec3, v0: Vec3, p: Vec3) -> f32 {
+    dot(f, p) - dot(f, v0)
+}
+
+/// 3.3: whether the line through `x` along `t`'s front normal `f` meets
+/// the triangle, its edges included.
+fn within(x: Vec3, t: &[Vec3; 3], f: Vec3) -> bool {
+    (0..3).all(|k| {
+        let m = cross(f, sub(t[(k + 1) % 3], t[k]));
+        dot(t[k], m) <= dot(x, m)
+    })
+}
+
+/// 3.2: whether a triangle (its vertices `rel` minus the centre) passes
+/// the query box's test (half extents `e`): the world axes, ends included,
+/// and its plane, strictly.
+fn meets_query_box(rel: &[Vec3; 3], e: Vec3) -> bool {
+    let reaches =
+        (0..3).all(|i| rel.iter().any(|v| v[i] >= -e[i]) && rel.iter().any(|v| v[i] <= e[i]));
+    if !reaches {
+        return false;
     }
+    let [a, b, c] = *rel;
+    let m = cross(sub(b, a), sub(c, b));
+    let r: f32 = (0..3).map(|i| m[i].abs() * e[i]).sum();
+    let s = -dot(m, a);
+    -r < s && s < r
+}
+
+/// 3.3: the closer test: 3.2's, and the nine axes `world axis × edge`
+/// (ends included).
+fn meets_closer(rel: &[Vec3; 3], e: Vec3) -> bool {
+    if !meets_query_box(rel, e) {
+        return false;
+    }
+    let edges = [
+        sub(rel[1], rel[0]),
+        sub(rel[2], rel[1]),
+        sub(rel[0], rel[2]),
+    ];
+    (0..3).all(|i| {
+        let mut axis = [0.0; 3];
+        axis[i] = 1.0;
+        edges.iter().all(|&edge| {
+            let l = cross(axis, edge);
+            let p = rel.map(|v| dot(v, l));
+            let rho: f32 = (0..3).map(|j| e[j] * l[j].abs()).sum();
+            p[0].max(p[1]).max(p[2]) >= -rho && p[0].min(p[1]).min(p[2]) <= rho
+        })
+    })
 }
 
 /// 3.3: the push-out contacts of a record with front normal `f`, the
@@ -489,10 +602,11 @@ fn cuboid(
             point = Some(t[j]);
         }
     }
-    // Codes 10 – 18: a box axis crossed with an edge.
+    // Codes 10 – 18: a box axis crossed with an edge, chosen only where its
+    // contact point exists.
     for k in 0..3 {
         for m in 0..3 {
-            let e = sub(t[(m + 1) % 3], t[m]);
+            let (w, e) = (t[m], sub(t[(m + 1) % 3], t[m]));
             let Some(a) = geometry::normalize(cross(axes[k], e)) else {
                 continue;
             };
@@ -503,60 +617,110 @@ fn cuboid(
                 return;
             }
             // The deeper side's overlap, the axis pointing from the box
-            // towards the triangle.
+            // towards the triangle (`σ`, the triangle's side).
             let (depth, sign) = if radius - lo < hi + radius {
                 (radius - lo, 1.0)
             } else {
                 (hi + radius, -1.0)
             };
-            if depth * CROSS_AXIS_FACTOR < best {
+            if depth * CROSS_AXIS_FACTOR < best
+                && let Some(q) = cross_point(centre, axes, h, k, scale(a, sign), w, e)
+            {
                 best = depth;
                 normal = scale(a, sign);
                 code = 10 + 3 * k + m;
-                // Its point is open (TODO(#957)): the edge's point nearest
-                // the box's centre.
-                point = Some(closest_on_segment(centre, t[m], t[(m + 1) % 3]));
+                point = Some(q);
             }
         }
     }
     if dot(normal, f) > 0.0 {
         return;
     }
-    let contact = |position| LevelContact {
-        contact: RawContact {
-            position,
-            normal,
-            depth: best,
-        },
-        triangle,
+    let mut emit = |position, depth| {
+        out.push(LevelContact {
+            contact: RawContact {
+                position,
+                normal,
+                depth,
+            },
+            triangle,
+        })
     };
     if code > 0 {
         if let Some(p) = point {
-            out.push(contact(p));
+            emit(p, best);
         }
         return;
     }
-    // Code 0: the vertex deepest along the normal and those along its
-    // edges, each behind the plane (their own depths are open, TODO(#957):
-    // each carries the axis's).
-    let deepest: [f32; 3] = std::array::from_fn(|k| {
-        if dot(axes[k], normal) > 0.0 {
-            1.0
+    // Code 0: the vertex deepest along the normal, then three more along
+    // its edges, each at its own depth, kept when not negative.
+    let tk: [f32; 3] = std::array::from_fn(|k| -dot(axes[k], normal) * 2.0 * h[k]);
+    let q = tk.map(f32::abs);
+    let sigma = tk.map(|x| if x <= 0.0 { 1.0 } else { -1.0 });
+    let v = (0..3).fold(centre, |p, k| add(p, scale(axes[k], sigma[k] * h[k])));
+    let along = |k: usize, x: Vec3| sub(x, scale(axes[k], sigma[k] * 2.0 * h[k]));
+    let d = best;
+    let more = if q[1] <= q[0] {
+        if q[2] <= q[0] {
+            [
+                (along(1, v), d - q[1]),
+                (along(2, v), d - q[2]),
+                (along(1, along(2, v)), (d - q[2]) - q[1]),
+            ]
         } else {
-            -1.0
+            [
+                (along(1, v), d - q[1]),
+                (along(0, v), d - q[0]),
+                (along(1, along(0, v)), (d - q[0]) - q[1]),
+            ]
         }
-    });
-    let vertex = |s: [f32; 3]| (0..3).fold(centre, |p, k| add(p, scale(axes[k], s[k] * h[k])));
-    let signs = [
-        deepest,
-        [-deepest[0], deepest[1], deepest[2]],
-        [deepest[0], -deepest[1], deepest[2]],
-        [deepest[0], deepest[1], -deepest[2]],
-    ];
-    for s in signs {
-        let p = vertex(s);
-        if dot(sub(p, t[0]), f) <= 0.0 {
-            out.push(contact(p));
+    } else if q[2] <= q[1] {
+        [
+            (along(0, v), d - q[0]),
+            (along(2, v), d - q[2]),
+            (along(0, along(2, v)), (d - q[2]) - q[0]),
+        ]
+    } else {
+        [
+            (along(0, v), d - q[0]),
+            (along(1, v), d - q[1]),
+            (along(0, along(1, v)), (d - q[1]) - q[0]),
+        ]
+    };
+    emit(v, d);
+    for (p, depth) in more {
+        if depth >= 0.0 {
+            emit(p, depth);
         }
     }
+}
+
+/// 3.4, codes 10 – 18: the contact point of box axis `k` and the triangle's
+/// edge from `w` along `e`, the cross axis `l` signed towards the triangle:
+/// the edge's point closest to the box edge's line, when it lies on both.
+fn cross_point(
+    centre: Vec3,
+    axes: [Vec3; 3],
+    h: Vec3,
+    k: usize,
+    l: Vec3,
+    w: Vec3,
+    e: Vec3,
+) -> Option<Vec3> {
+    let b = [(k + 1) % 3, (k + 2) % 3].into_iter().fold(centre, |p, i| {
+        let s = if dot(axes[i], l) >= 0.0 { 1.0 } else { -1.0 };
+        add(p, scale(axes[i], s * h[i]))
+    });
+    let g = sub(w, b);
+    let a = axes[k];
+    let (ae, ee) = (dot(a, e), dot(e, e));
+    let den = ee - ae * ae;
+    if den == 0.0 {
+        return None;
+    }
+    let inv = 1.0 / den;
+    let (ag, eg) = (dot(a, g), dot(e, g));
+    let tau = (ag * ae - eg) * inv;
+    let u = (eg * ae - ag * ee) * inv;
+    ((0.0..=1.0).contains(&tau) && (-h[k]..=h[k]).contains(&u)).then(|| add(w, scale(e, tau)))
 }

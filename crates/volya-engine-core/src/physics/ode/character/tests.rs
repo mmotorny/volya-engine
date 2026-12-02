@@ -321,7 +321,7 @@ fn an_active_leaf_is_met_once() {
 
 /// 4.2: a pair's contacts point from the second geometry towards the
 /// first, either way round, the game's cylinder colliders' too (4.3); two
-/// cylinders get none (open, TODO(#957)).
+/// cylinders get none (open, TODO(#1788)).
 #[test]
 fn pair_normals_point_to_the_first() {
     let mut s = OdeSolver::new();

@@ -248,9 +248,95 @@ fn a_crossing_is_pushed_out() {
     // Started behind with a previous centre behind and no record: ignored.
     let mut state = LevelState::default();
     level_contacts(&world, &below, &mut state);
-    state.records.clear();
+    state.records = [None; 2];
     let c = level_contacts(&world, &below, &mut state);
     assert!(c.is_empty() && !state.inside(), "{c:?}");
+}
+
+fn flat_box(centre: Vec3) -> Shape {
+    Shape::Box {
+        axes: [X, Y, Z],
+        centre,
+        half_size: [0.15, 0.022, 0.08],
+    }
+}
+
+fn falling(
+    world: &crate::collision::CollisionWorld,
+    shape: &Shape,
+    state: &mut LevelState,
+) -> Vec<LevelContact> {
+    let mut out = Vec::new();
+    level::collide(world, shape, Some([0.0, -5.0, 0.0]), state, 809, &mut out);
+    out
+}
+
+/// 3.3's example (X3): a box 0.044 m thick lying flat, falling at 5 m/s,
+/// its centre passing from 0.03 m above the floor to 0.02 m below: the
+/// query box reaches 0.232 m, the path's crossing point lies within the
+/// triangle under the centre, which becomes the first record with push-out
+/// depth 0.042 m; the other triangle (the centre not within it) the second.
+#[test]
+fn a_thin_box_crossing_the_floor_in_one_step() {
+    let world = floor();
+    let e = level::query_reach(&flat_box([0.0; 3]), Some([0.0, -5.0, 0.0]));
+    assert!((e[1] - 0.232).abs() < 1e-6, "{e:?}");
+    let mut state = LevelState::default();
+    assert!(falling(&world, &flat_box([0.3, 0.03, 0.2]), &mut state).is_empty());
+    assert!(!state.inside());
+    let c = falling(&world, &flat_box([0.3, -0.02, 0.2]), &mut state);
+    // The floor's triangles: 0 where z ≥ x, 1 where z < x.
+    let held = state.records.map(|r| r.map(|r| r.triangle));
+    assert_eq!(held, [Some(1), Some(0)]);
+    assert_eq!(c.len(), 6, "{c:?}");
+    for (k, lc) in c.iter().enumerate() {
+        assert_eq!(lc.triangle, if k < 3 { 1 } else { 0 });
+        assert!((lc.contact.depth - 0.042).abs() < 1e-5, "{lc:?}");
+        assert_eq!(lc.contact.normal, [0.0, -1.0, 0.0]);
+        assert!((lc.contact.position[1] + 0.042).abs() < 1e-5, "{lc:?}");
+    }
+    // Without a previous centre (N9: the floor's normal has zero
+    // components, so the −∞ centre ignores nothing), a box reaching the
+    // plane is pushed out; one whose centre is beyond its reach is not.
+    let mut state = LevelState::default();
+    assert_eq!(
+        falling(&world, &flat_box([0.3, -0.02, 0.2]), &mut state).len(),
+        6
+    );
+    assert!(state.inside());
+    let mut state = LevelState::default();
+    assert!(falling(&world, &flat_box([0.3, -0.03, 0.2]), &mut state).is_empty());
+    assert!(!state.inside());
+}
+
+/// 3.4, code 0 (X1): a box turned about z, pressed 0.05 m into the floor:
+/// its deepest vertex and three more, each at its own depth.
+#[test]
+fn a_tilted_box_on_the_floor_has_its_own_depths() {
+    let world = floor();
+    let (s, c) = 0.1f32.sin_cos();
+    let b = Shape::Box {
+        axes: [[c, s, 0.0], [-s, c, 0.0], Z],
+        centre: [0.3, 0.2 * s + 0.2 * c - 0.05, 0.2],
+        half_size: [0.2, 0.2, 0.2],
+    };
+    let found = level_contacts(&world, &b, &mut LevelState::default());
+    let mut depths: Vec<f32> = found
+        .iter()
+        .filter(|lc| lc.triangle == 1)
+        .map(|lc| lc.contact.depth)
+        .collect();
+    depths.sort_by(f32::total_cmp);
+    let low = 0.05 - 0.4 * s;
+    let want = [low, low, 0.05, 0.05];
+    assert_eq!(depths.len(), 4, "{found:?}");
+    for (d, w) in depths.iter().zip(want) {
+        assert!((d - w).abs() < 1e-5, "{depths:?}");
+    }
+    for lc in &found {
+        let p = lc.contact.position;
+        assert!((p[1] + lc.contact.depth).abs() < 1e-5, "{lc:?}");
+    }
 }
 
 fn upright(centre: Vec3, height: f32, radius: f32) -> cylinder::Cylinder {

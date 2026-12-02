@@ -418,3 +418,78 @@ fn a_falling_leaf_strikes_the_level_and_its_receiver_is_hit() {
     // The library normal: from the leaf towards the level.
     assert!(h.hit.direction[1] < -0.99, "{:?}", h.hit.direction);
 }
+
+/// A one-box shell of half sizes `half`, lying flat with its centre at
+/// `at` and moving at `velocity`, over a flat two-triangle floor at y = 0:
+/// after each of `steps` steps, the box's centre height, its speed and
+/// whether its geometry holds a crossed-triangle record.
+fn flat_box_drop(half: Vec3, at: Vec3, velocity: Vec3, steps: usize) -> Vec<(f32, f32, bool)> {
+    use crate::collision::test_world::Builder;
+    use crate::physics::shell::ShellModel;
+    use crate::physics::shell::tests::{bone, header, physics};
+    use volya_engine_formats::bone_physics::{JointType, ShapeType};
+    let mut p = physics(ShapeType::Box, JointType::None, 1.0);
+    p.shape.cuboid.centre = [0.0; 3];
+    p.shape.cuboid.half_size = half;
+    p.centre_of_mass = [0.0; 3];
+    let model = ShellModel {
+        header: header(10),
+        bones: vec![bone("item", None, [0.0; 3], p)],
+        user_data: None,
+    };
+    let mut r = record(3, "", None);
+    r.skeleton_flags = SKELETON_ACTIVE;
+    r.transform = transform(at, [0.0; 3]);
+    let shell = physics_object(&model, &r, &materials()).unwrap().unwrap();
+    let mut level = Builder::default();
+    level.floor([-5.0, 5.0], [-5.0, 5.0], 0.0, true);
+    let mut world: World<OdeShell, OdeSolver> =
+        World::new(OdeSolver::new(), INITIAL_STEP, LIBRARY_ITERATIONS, -100.0);
+    world
+        .solver_mut()
+        .set_level(std::sync::Arc::new(level.world()));
+    let params = *world.params();
+    let mut s = world.solver_mut().activate_shell(&params, &shell);
+    s.set_linear_velocity(world.solver(), velocity);
+    let id = world.add(s);
+    world.activate(id).unwrap();
+    (0..steps)
+        .map(|_| {
+            world.step(0, 0);
+            let s = world.get(id).unwrap();
+            let b = s.body(world.solver(), 0).unwrap();
+            let inside = s.level.iter().any(LevelState::inside);
+            (
+                b.position[1],
+                crate::collision::geometry::length(b.linear),
+                inside,
+            )
+        })
+        .collect()
+}
+
+/// physics-contacts.md 3.3's example (#1775): a box 0.044 m thick lying
+/// flat, falling at 5 m/s with steps of 0.01 s, whose centre passes the
+/// floor's plane within one step, gets a crossed-triangle record and
+/// push-out contacts; holding the record, its contacts have infinite
+/// friction (2.3, item 6), which the library's friction bounds and
+/// non-finite guard turn into no force (physics-library.md), so it falls
+/// through the floor, never thrown up. One whose contacts catch it before
+/// its centre crosses lands and rests.
+#[test]
+fn a_thin_box_whose_centre_crosses_the_floor_falls_through_it() {
+    let half = [0.15, 0.022, 0.08];
+    let t = flat_box_drop(half, [0.13, 0.03, 0.27], [0.0, -5.0, 0.0], 150);
+    // Step 1 moves the centre to about 0.02 m below; step 2's collision
+    // finds the crossing.
+    assert!(t[0].0 < 0.0 && !t[0].2, "{:?}", &t[..3]);
+    assert!(t.iter().skip(1).all(|x| x.2), "the record is kept");
+    assert!(t.windows(2).all(|w| w[1].0 < w[0].0), "never pushed up");
+    let (y, v, _) = *t.last().unwrap();
+    assert!(y < -10.0 && v > 10.0, "{y} {v}");
+    // Slower, it meets the floor with its centre in front: it rests.
+    let t = flat_box_drop(half, [0.13, 0.05, 0.27], [0.0, -1.0, 0.0], 150);
+    assert!(t.iter().all(|x| !x.2 && x.0 > 0.0));
+    let (y, v, _) = *t.last().unwrap();
+    assert!((y - 0.022).abs() < 0.005 && v < 0.01, "{y} {v}");
+}

@@ -8,7 +8,7 @@
 //! normal range (physics-harness-3.md's definition), so it is computed as
 //! one: below the normal range our results may differ from the game's in
 //! the last place. Cylinder–cylinder and cylinder–plane are open
-//! (TODO(#957)): none.
+//! (TODO(#1788)): none.
 //!
 //! Also the cylinder's rim points the level's contacts use (3.3).
 

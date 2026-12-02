@@ -11,7 +11,7 @@
 //!
 //! Box and sphere pairs are the library's (`dCollide`, 4.2); a cylinder's
 //! with boxes and spheres the game's (4.3, `contacts::cylinder`), two
-//! cylinders none (open, TODO(#957)).
+//! cylinders none (open, TODO(#1788)).
 //! Motion rays (1.4) are not cast: only thrown missiles get the ray mark,
 //! and none is in the world.
 
@@ -403,9 +403,11 @@ impl OdeSolver {
             return false;
         };
         if let Some(world) = &self.level {
-            state
-                .records
-                .retain(|r| !world.material(r.triangle).has(PASS_THROUGH));
+            for r in &mut state.records {
+                if r.is_some_and(|r| world.material(r.triangle).has(PASS_THROUGH)) {
+                    *r = None;
+                }
+            }
         }
         state.inside()
     }
@@ -660,7 +662,8 @@ impl OdeSolver {
                 for j in 0..objects.len() {
                     if j != i && objects.indexed(j) && !passed.contains(&objects.id(j)) {
                         let o = objects.at(j);
-                        if o.bounds().is_some_and(|b| overlap(&bounds, &b))
+                        if o.bounds()
+                            .is_some_and(|b| overlap(&bounds, &contacts::index_cube(&b)))
                             && !class.excludes(o.class())
                         {
                             others.push(objects.id(j));

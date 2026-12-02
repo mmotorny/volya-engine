@@ -137,6 +137,15 @@ pub fn overlap(a: &Bounds, b: &Bounds) -> bool {
     (0..3).all(|k| a.0[k] <= b.1[k] && b.0[k] <= a.1[k])
 }
 
+/// 1.1: the cube a box query of the spatial index meets an object by: the
+/// bounding cube of its sphere, the box's centre and its largest half
+/// extent.
+pub fn index_cube(b: &Bounds) -> Bounds {
+    let c: Vec3 = std::array::from_fn(|k| 0.5 * (b.0[k] + b.1[k]));
+    let r = (0..3).map(|k| 0.5 * (b.1[k] - b.0[k])).fold(0.0, f32::max);
+    (c.map(|x| x - r), c.map(|x| x + r))
+}
+
 /// The union of two boxes.
 pub fn union(a: &Bounds, b: &Bounds) -> Bounds {
     (
