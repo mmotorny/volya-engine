@@ -28,7 +28,8 @@ use std::collections::{BTreeMap, HashMap};
 use std::io;
 use std::rc::Rc;
 
-use volya_engine_core::config::Config;
+use volya_engine_core::config::{Config, PathAliases};
+use volya_engine_core::particles::random::Shared;
 use volya_engine_core::simulation::{NO_ID, Simulation, server_objects};
 use volya_engine_core::switching::SwitchDistances;
 use volya_engine_formats::cp1251;
@@ -36,7 +37,7 @@ use volya_engine_formats::object::{Kind, Object, ObjectRecord};
 
 use crate::classes::{EngineClass, Objects, Operand};
 use crate::entry_points::lua_text;
-use crate::files::FileSystem;
+use crate::files::{FileSystem, GAME_CONFIG};
 use crate::game_object::GameObjects;
 use crate::loader::{Scripts, Trees};
 use crate::services::{EngineServices, Fatal, report_fatal};
@@ -80,15 +81,22 @@ struct AlifePart;
 
 /// Where `create` gets a new object's record (7.1 step 1, 7.2 step 1):
 /// the engine's server objects of a section and of a spawn file record
-/// ([`volya_engine_core::simulation::server_objects`]). A kind whose
-/// state at creation no spec gives is [`io::ErrorKind::Unsupported`] (a
+/// ([`volya_engine_core::simulation::server_objects`]). A state at
+/// creation no spec establishes is [`io::ErrorKind::Unsupported`] (a
 /// script error); any other error is fatal.
 pub trait ServerObjects {
     /// The server object of configuration section `section` of `system`
-    /// (spec C section 6) as a record with its configuration's values;
-    /// `None` when no class makes one.
-    fn of_section(&mut self, system: &Config, section: &str) -> io::Result<Option<ObjectRecord>> {
-        server_objects::of_section(system, section)
+    /// (spec C section 6) as a record with its configuration's values,
+    /// log lines given to `log`; `None` when no class makes one. Without
+    /// the game's files and shared generator (the default), a section
+    /// that needs them fails.
+    fn of_section(
+        &mut self,
+        system: &Config,
+        section: &str,
+        log: &mut dyn FnMut(&str),
+    ) -> io::Result<Option<ObjectRecord>> {
+        server_objects::of_section(system, section, &mut server_objects::Unavailable(log))
     }
     /// The object of the spawn file's record `spawn_id` (`OS` 8.1), its
     /// class from `system`; `None` when the spawn file has no such record.
@@ -100,14 +108,60 @@ pub trait ServerObjects {
 }
 
 /// The engine's server objects of a game: sections' from the system
-/// configuration, spawn records' from the game's spawn file, the file at
-/// `spawn_path` of the trees' archive tree, opened for each `create`.
+/// configuration, their custom data files from `$game_config$` of the
+/// trees' archive tree, drawing from the engine's shared generator
+/// `random`; spawn records' from the game's spawn file, the file at
+/// `spawn_path` of the archive tree, opened for each `create`.
 pub struct GameServerObjects {
     pub trees: Rc<dyn Trees>,
+    pub aliases: PathAliases,
+    pub random: Shared,
     pub spawn_path: String,
 }
 
+/// A construction's surroundings in a game ([`GameServerObjects`]).
+struct GameSurroundings<'a> {
+    objects: &'a GameServerObjects,
+    log: &'a mut dyn FnMut(&str),
+}
+
+impl server_objects::Surroundings for GameSurroundings<'_> {
+    fn config_file(&mut self, name: &str) -> io::Result<Option<Vec<u8>>> {
+        let path = self.objects.aliases.path(GAME_CONFIG, name)?;
+        let mut read = Err(io::Error::other("the game's files are unavailable"));
+        self.objects.trees.with_trees(&mut |tree, _| {
+            read = match tree.open(&path) {
+                Ok(mut file) => {
+                    let mut bytes = Vec::new();
+                    io::Read::read_to_end(&mut file, &mut bytes).map(|_| Some(bytes))
+                }
+                Err(_) if !tree.exists(&path) => Ok(None),
+                Err(e) => Err(e),
+            };
+        })?;
+        read
+    }
+
+    fn draw(&mut self) -> io::Result<u32> {
+        Ok(self.objects.random.next_k())
+    }
+
+    fn log(&mut self, line: &str) {
+        (self.log)(line)
+    }
+}
+
 impl ServerObjects for GameServerObjects {
+    fn of_section(
+        &mut self,
+        system: &Config,
+        section: &str,
+        log: &mut dyn FnMut(&str),
+    ) -> io::Result<Option<ObjectRecord>> {
+        let mut surroundings = GameSurroundings { objects: self, log };
+        server_objects::of_section(system, section, &mut surroundings)
+    }
+
     fn of_spawn_record(
         &mut self,
         system: &Config,
@@ -589,9 +643,14 @@ fn create(ctx: &Context, name: &str, o: &Objects, args: &[Value]) -> Results {
         }
     };
     // Step 1: the server object of the section.
+    let mut log = |line: &str| ctx.log(line);
     let made = match state.server_objects.as_mut() {
-        Some(source) => source.of_section(&system, &section),
-        None => server_objects::of_section(&system, &section),
+        Some(source) => source.of_section(&system, &section, &mut log),
+        None => server_objects::of_section(
+            &system,
+            &section,
+            &mut server_objects::Unavailable(&mut log),
+        ),
     };
     let made = made.map_err(|e| made_error(ctx, name, e))?;
     let Some(mut record) = made else {
@@ -603,10 +662,12 @@ fn create(ctx: &Context, name: &str, o: &Objects, args: &[Value]) -> Results {
         .map_err(|_| ctx.failed_check(name, "Not enough IDs", &[]))?;
     record.header.id = id;
     record.header.parent_id = parent;
-    record.header.position = [position.x, position.y, position.z];
-    let block = record.object.object_block_mut();
-    block.game_graph_vertex = game_vertex;
-    block.level_graph_node = level_vertex;
+    server_objects::place(
+        &mut record,
+        [position.x, position.y, position.z],
+        level_vertex,
+        game_vertex,
+    );
     // Step 3.
     record.header.name = created_name(&section, id).into();
     if let (Some(count), Object::Ammunition(a)) = (count, &mut record.object) {

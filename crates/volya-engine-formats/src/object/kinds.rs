@@ -1554,6 +1554,18 @@ impl Object {
         })
     }
 
+    /// The Creature update, to change, for kinds that have one.
+    pub fn creature_update_mut(&mut self) -> Option<&mut CreatureUpdate> {
+        Some(match self {
+            Self::Player(o) => &mut o.update.creature,
+            Self::Stalker(o) => &mut o.update.creature,
+            Self::Monster(o) => &mut o.update.creature,
+            Self::CrowOrPhantom(o) => &mut o.update,
+            Self::MonsterGroup(o) => &mut o.update.creature,
+            _ => return None,
+        })
+    }
+
     /// The Monster-like block (stalkers, monsters, monster groups).
     pub fn monster_like(&self) -> Option<&MonsterLike> {
         Some(match self {

@@ -644,6 +644,11 @@ impl Loading {
         self.load.spawn_path()
     }
 
+    /// The engine's shared generator ([`NewGameLoad::random`]).
+    pub fn random(&self) -> crate::core::particles::random::Shared {
+        self.load.random()
+    }
+
     /// The caption shown.
     pub fn stage(&self) -> Stage {
         self.stages[self.current]

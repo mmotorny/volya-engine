@@ -2077,6 +2077,12 @@ impl NewGameLoad {
         &self.spawn_path
     }
 
+    /// The engine's shared generator (original-determinism.md 2.2), which
+    /// the level takes over: a handle drawing from the same state.
+    pub fn random(&self) -> Shared {
+        self.random.clone()
+    }
+
     /// The files the original has mapped and open under `stage`, once it
     /// has run, with their sizes in `tree` (docs/architecture/memory.md,
     /// File-backed data): `all.spawn` while `st_creating_new_game` reads

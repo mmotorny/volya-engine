@@ -429,10 +429,13 @@ pub fn creating_new_game(
     creation: Creation,
 ) -> Result<(), Error> {
     loading.share_simulation(Rc::clone(scripts.simulation()));
-    // Script API K 7.1, 7.2: `create`'s server objects, a spawn record's
-    // from this game's spawn file.
+    // Script API K 7.1, 7.2: `create`'s server objects, a section's with
+    // its custom data from the game's files and draws from the engine's
+    // shared generator, a spawn record's from this game's spawn file.
     scripts.simulation().borrow_mut().server_objects = Some(Box::new(GameServerObjects {
         trees: Rc::clone(scripts.trees()),
+        aliases: data.aliases.clone(),
+        random: loading.random(),
         spawn_path: loading.spawn_path().to_owned(),
     }));
     // Script API N: the game's patrol paths, the simulation's from the

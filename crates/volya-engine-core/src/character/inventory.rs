@@ -250,11 +250,7 @@ impl ItemConfig {
     /// The Visual block's model (3.1): `visual` with everything from its
     /// last `.` removed, lowercased.
     pub fn model(&self) -> String {
-        let v = self
-            .visual
-            .rfind('.')
-            .map_or(&*self.visual, |i| &self.visual[..i]);
-        v.to_lowercase()
+        model(&self.visual)
     }
 
     fn food_or_drink(&self) -> bool {
@@ -285,6 +281,13 @@ impl ItemConfig {
     pub fn is_bolt(&self) -> bool {
         self.class_id.as_str() == "II_BOLT"
     }
+}
+
+/// The Visual block's model of `visual` (3.1): everything from its last
+/// `.` removed, lowercased.
+pub fn model(visual: &str) -> String {
+    let v = visual.rfind('.').map_or(visual, |i| &visual[..i]);
+    v.to_lowercase()
 }
 
 /// The order of the screen's backpack and of the belt test (screen 4.3):
