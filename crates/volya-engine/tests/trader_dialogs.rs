@@ -101,7 +101,7 @@ end
 function volya_probe_give(section, holder)
   local h = level.object_by_id(holder)
   local ok, e = pcall(function()
-    return real_alife():create(section, h:position(), h:level_vertex_id(), h:game_vertex_id(), holder):id()
+    return real_alife():create(section, h:position(), h:level_vertex_id(), h:game_vertex_id(), holder).id
   end)
   if ok then return true, e end
   return false, tostring(e)
@@ -557,8 +557,9 @@ fn search(run: &mut Run, d: &Searched) -> BTreeSet<String> {
 /// phrases the search can't say.
 fn dialogs(trader: u16) -> [(&'static str, u16, u16, &'static [&'static str]); 5] {
     [
-        // TODO(#1504): 521111 and 5211111 need `esc_wounded_flash`, 19 to
-        // 19111 `dar_document4` in the player's inventory.
+        // TODO(#1899): 521111 and 5211111 need `esc_wounded_flash`, 19 to
+        // 19111 `dar_document4` in the player's inventory, which `create`
+        // makes but doesn't put there.
         (
             "escape_trader_start_dialog",
             trader,
@@ -567,7 +568,7 @@ fn dialogs(trader: u16) -> [(&'static str, u16, u16, &'static [&'static str]); 5
         ),
         ("escape_trader_talk_info", PLAYER, trader, &[]),
         ("escape_trader_jobs", PLAYER, trader, &[]),
-        // TODO(#1504): its own precondition needs `quest_case_01`.
+        // TODO(#1899): its own precondition needs `quest_case_01`.
         (
             "escape_trader_done_blockpost_box",
             PLAYER,
@@ -606,8 +607,9 @@ const CALLED: [&str; 19] = [
 /// generated `tm_trader_dialog` and `tm_trader_reward` (#1458): each phrase
 /// said along some path from phrase 0 in the game's world, the player's
 /// portions set as the conditions ask. None of the functions reached
-/// raises; the phrases left need items script API K's `create` can't give
-/// yet (#1119).
+/// raises; the phrases left need items script API K's `create` makes in
+/// the player but that don't reach its inventory (#1899). First, the start
+/// dialog's novice answer in the New Game's world.
 #[test]
 fn every_reachable_phrase_of_the_traders_dialogs() {
     let Some((mut run, mut files)) = new_game() else {
@@ -625,6 +627,7 @@ fn every_reachable_phrase_of_the_traders_dialogs() {
             other => panic!("{other:?}"),
         }
     };
+    novice_answer(&mut run, &mut files, trader);
     for (id, first, second, unsaid) in dialogs(trader) {
         let tree = &run.trees.tree;
         let dialog = files.dialogs.load(tree, &files.aliases, id).unwrap();
@@ -643,13 +646,72 @@ fn every_reachable_phrase_of_the_traders_dialogs() {
     let called: Vec<&str> = run.notes.called.iter().map(String::as_str).collect();
     assert_eq!(called, CALLED);
     assert_eq!(run.notes.errors, BTreeSet::new(), "the functions' errors");
-    // TODO(#1504): the items, once `create` makes server objects (#1119).
-    let not_given: Vec<&str> = run.notes.not_given.keys().map(String::as_str).collect();
+    assert_eq!(run.notes.not_given, BTreeMap::new(), "the items not given");
+}
+
+/// The start dialog along the novice answer in the New Game's world: the
+/// trader says 0 and the player character can say only 12 (dialog-flow.md
+/// 9.2), the trader 3, the player character 31 or 32; 31 gives
+/// `esc_trader_newbie` and `esc_trader_tutorial_chosen`, stops the talk and
+/// starts the tutorial `part_1_pda` (dialog-conditions.md 7.3, 8), and the
+/// trader still says 311, which finishes the dialog. TODO(#1900): the
+/// tutorial plays and its end resumes the talk at 321.
+fn novice_answer(run: &mut Run, files: &mut Files, trader: u16) {
+    let id = "escape_trader_start_dialog";
+    let dialog = (files.dialogs)
+        .load(&run.trees.tree, &files.aliases, id)
+        .unwrap();
+    let phrases = dialog.phrases();
+    let index = |id: &str| phrases.iter().position(|p| p.id == id).unwrap();
+    let ids =
+        |list: &[usize]| -> Vec<String> { list.iter().map(|&i| phrases[i].id.clone()).collect() };
+    let tutorial = |run: &mut Run| {
+        let s = run.app.game_scripts().unwrap().scripts();
+        s.exec("=tutorial", b"return game.has_active_tutorial()")
+            .unwrap()
+    };
     assert_eq!(
-        not_given,
-        ["dar_document4", "esc_wounded_flash", "quest_case_01"]
+        tutorial(run),
+        [Value::Boolean(false)],
+        "a tutorial at the start"
     );
-    for e in run.notes.not_given.values() {
-        assert!(e.contains("no server objects"), "{e}");
+    let mut p = run.probe();
+    let mut talk = DialogInProgress::start(Arc::clone(&dialog), trader, PLAYER);
+    for (said, sayable) in [
+        ("0", &["12"][..]),
+        ("12", &["3"]),
+        ("3", &["31", "32"]),
+        ("31", &["311"]),
+        ("311", &[]),
+    ] {
+        talk.say(index(said), &mut p).unwrap();
+        assert_eq!(ids(talk.sayable()), sayable, "sayable after {said}");
     }
+    assert!(talk.is_finished(), "311 finishes the dialog");
+    assert_eq!(
+        p.notes.errors,
+        BTreeSet::new(),
+        "the novice answer's errors"
+    );
+    let called: Vec<&str> = p.notes.called.iter().map(String::as_str).collect();
+    assert_eq!(
+        called,
+        [
+            "dialogs.break_dialog",
+            "escape_dialog.is_not_tutorial",
+            "escape_dialog.is_tutorial",
+            "escape_dialog.run_tutorial_pda",
+            "escape_dialog.trader_give_extra_job",
+        ],
+        "the novice answer's functions"
+    );
+    let held = run.held();
+    for portion in ["esc_trader_newbie", "esc_trader_tutorial_chosen"] {
+        assert!(held.contains(portion), "{portion} given");
+    }
+    assert!(
+        !held.contains("esc_trader_experienced"),
+        "32's portion given"
+    );
+    assert_eq!(tutorial(run), [Value::Boolean(true)], "part_1_pda started");
 }
