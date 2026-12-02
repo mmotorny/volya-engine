@@ -23,7 +23,7 @@ const START_TIMEOUT: Duration = Duration::from_secs(120);
 /// at the phone's size took over 2 minutes).
 const STOP_TIMEOUT: Duration = Duration::from_secs(1200);
 /// The longest recording: the path, with room (a stop that never came).
-const TIME_LIMIT: &str = "120s";
+const TIME_LIMIT: &str = "300s";
 /// The table of the GPU's intervals.
 const GPU_INTERVALS: &str =
     r#"/trace-toc/run[@number="1"]/data/table[@schema="metal-gpu-intervals"]"#;

@@ -17,7 +17,9 @@
 //! ([`PhoneLock`]). It changes nothing on the phone beyond the session's
 //! own (ephemeral) store.
 
+mod steps;
 mod trace;
+mod usbmux;
 mod webdriver;
 
 use std::fs;
@@ -38,7 +40,9 @@ use webdriver::{Driver, Session};
 const USAGE: &str = "\
 Usage: bazel run //tools/iphone [-- [--sessions N] [--trace] [--console LINE]...
                                      [--rev REV [--rounds N]] [--extra LINE]...]
-       bazel run //tools/iphone -- --summarise XML
+       bazel run //tools/iphone -- --serve
+       bazel run //tools/iphone -- --do COMMAND... [--trace] [--process NAME]
+       bazel run //tools/iphone -- --summarise XML [--process NAME]
 
 Drives Safari on the tethered iPhone (paired, Developer Mode, Web
 Inspector and Remote Automation on, unlocked) for N sessions (default 1):
@@ -56,7 +60,14 @@ through the level, then reports the import time and the frames.
 --trace         records a Metal System Trace of the phone while the path
                 runs, exports its GPU intervals and prints Safari's GPU
                 process's per-pass GPU times with the frames' WebGL passes.
---summarise XML prints the per-pass GPU times of such an export again.";
+--summarise XML prints the per-pass GPU times of such an export again.
+--serve         starts the UI runner on the phone (an XCUITest server built
+                from runner/ and signed by this Mac's Xcode account) and
+                holds the phone until it quits; it drives any app, such as
+                the Home Screen web app (com.apple.webapp).
+--do COMMAND    sends a command to the serving runner (runner/Steps/Steps.swift
+                lists them: app, button, tap, drag, typeslow, shot...).
+--process NAME  the process whose GPU times are summarised.";
 
 /// The suite page each session runs.
 const SUITE: &str = "tethered";
@@ -94,6 +105,13 @@ struct Options {
     rounds: u32,
     /// Lines each of which makes one more run of this tree's build.
     extras: Vec<String>,
+    /// Whether to start the UI runner serving on the phone ([`steps`]),
+    /// instead of a Safari session.
+    serve: bool,
+    /// Commands sent to the serving runner.
+    commands: Vec<String>,
+    /// The process whose GPU intervals are summarised.
+    process: String,
 }
 
 /// One load of the page in a session.
@@ -150,6 +168,9 @@ fn parse(args: &[&str]) -> Result<Options> {
         rev: None,
         rounds: 1,
         extras: Vec::new(),
+        serve: false,
+        commands: Vec::new(),
+        process: GPU_PROCESS.to_owned(),
     };
     let mut args = args.iter();
     while let Some(&arg) = args.next() {
@@ -182,6 +203,15 @@ fn parse(args: &[&str]) -> Result<Options> {
                 let line = args.next().ok_or("--console: expected a line")?;
                 options.console.push((*line).to_owned());
             }
+            "--serve" => options.serve = true,
+            "--do" => {
+                let line = args.next().ok_or("--do: expected a command")?;
+                options.commands.push((*line).to_owned());
+            }
+            "--process" => {
+                let name = args.next().ok_or("--process: expected a process name")?;
+                (*name).clone_into(&mut options.process);
+            }
             "--summarise" => {
                 let xml = args
                     .next()
@@ -190,7 +220,7 @@ fn parse(args: &[&str]) -> Result<Options> {
             }
             _ => {
                 return Err(format!(
-                    "unexpected {arg}: expected [--sessions N] [--trace] [--console LINE]... [--rev REV [--rounds N]] [--extra LINE]... or --summarise XML"
+                    "unexpected {arg}: expected [--sessions N] [--trace] [--console LINE]... [--rev REV [--rounds N]] [--extra LINE]..., --serve, --do COMMAND... [--trace] [--process NAME] or --summarise XML [--process NAME]"
                 ));
             }
         }
@@ -204,7 +234,10 @@ fn parse(args: &[&str]) -> Result<Options> {
 fn run(args: &[&str]) -> Result {
     let options = parse(args)?;
     if let Some(xml) = &options.summarise {
-        return summarise(&root().join(xml), None).map(drop);
+        return summarise(&root().join(xml), None, &options.process).map(drop);
+    }
+    if !options.commands.is_empty() {
+        return play(&options);
     }
     let sessions = options.sessions;
     // Another revision's build, served as the server's next build.
@@ -215,6 +248,10 @@ fn run(args: &[&str]) -> Result {
     machine::wait_memory()?;
     let _lock = PhoneLock::acquire()?;
     let udid = phone()?;
+    if options.serve {
+        wait_unlocked(&udid)?;
+        return steps::serve(&udid);
+    }
     let address = cable_address()?;
     step("The test site, over HTTPS on the phone's cable");
     let site = volya_engine_common::data("VOLYA_SITE")?;
@@ -281,7 +318,7 @@ fn run(args: &[&str]) -> Result {
                 trace::export(&trace, &xml)?;
                 println!("==> The trace: {}", trace.display());
                 println!("==> Its GPU intervals: {}", xml.display());
-                let lines = summarise(&xml, Some(&report))?;
+                let lines = summarise(&xml, Some(&report), &options.process)?;
                 summaries.push((format!("session {n}, {}", r.label), lines));
             }
             if let Some(import) = import_note(&report) {
@@ -309,14 +346,39 @@ fn run(args: &[&str]) -> Result {
     Ok(())
 }
 
+/// Sends the commands to the serving runner (the `--serve` run holds the
+/// phone's lock), recording a Metal System Trace meanwhile when asked.
+fn play(options: &Options) -> Result {
+    let udid = steps::served()?;
+    let out = std::env::temp_dir().join(format!("volya-engine-iphone-{}", std::process::id()));
+    fs::create_dir_all(&out).map_err(|e| format!("{}: {e}", out.display()))?;
+    let recording = if options.trace {
+        // As in a session: devicectl first, or xctrace may not find it.
+        devicectl(&["device", "info", "details", "--device", &udid])?;
+        Some(Recording::start(&udid, &out.join("commands.trace"))?)
+    } else {
+        None
+    };
+    let played = steps::play(&udid, &options.commands, &out);
+    if let Some(recording) = recording {
+        let trace = recording.stop()?;
+        step("The commands' GPU intervals");
+        let xml = trace.with_extension("xml");
+        trace::export(&trace, &xml)?;
+        println!("==> The trace: {}", trace.display());
+        println!("==> Its GPU intervals: {}", xml.display());
+        summarise(&xml, None, &options.process)?;
+    }
+    played
+}
 /// Prints the per-pass GPU times of Safari's GPU process in exported GPU
 /// intervals `xml`, and the WebGL passes of the session's commonest frames
 /// from its `report` where given, which its render commands follow; the
 /// per-pass lines.
-fn summarise(xml: &Path, report: Option<&str>) -> Result<Vec<String>> {
+fn summarise(xml: &Path, report: Option<&str>, process: &str) -> Result<Vec<String>> {
     let text = fs::read_to_string(xml).map_err(|e| format!("{}: {e}", xml.display()))?;
-    let intervals = trace::intervals(&text, GPU_PROCESS)?;
-    println!("==> Per-pass GPU times of {GPU_PROCESS} (Vertex, Fragment, Compute)");
+    let intervals = trace::intervals(&text, process)?;
+    println!("==> Per-pass GPU times of {process} (Vertex, Fragment, Compute)");
     let lines = trace::summary(&intervals);
     for line in &lines {
         println!("    {line}");
@@ -621,6 +683,9 @@ mod tests {
             rev: None,
             rounds: 1,
             extras: Vec::new(),
+            serve: false,
+            commands: Vec::new(),
+            process: GPU_PROCESS.into(),
         };
         assert_eq!(parse(&[]), Ok(sessions(1)));
         assert_eq!(parse(&["--sessions", "3"]), Ok(sessions(3)));
@@ -640,6 +705,9 @@ mod tests {
                 rev: None,
                 rounds: 1,
                 extras: Vec::new(),
+                serve: false,
+                commands: Vec::new(),
+                process: GPU_PROCESS.into(),
             })
         );
         assert!(parse(&["--rounds", "2"]).is_err());

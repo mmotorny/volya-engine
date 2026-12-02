@@ -13,7 +13,9 @@ rust_binary(
     name = "iphone",
     srcs = [
         "src/main.rs",
+        "src/steps.rs",
         "src/trace.rs",
+        "src/usbmux.rs",
         "src/webdriver.rs",
     ],
     aliases = aliases(),
