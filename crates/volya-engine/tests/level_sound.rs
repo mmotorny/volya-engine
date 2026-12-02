@@ -103,7 +103,9 @@ fn first_level_sounds_from_game_data() {
     assert_eq!(sound.occlusion_scale, 0.4);
 
     // S4 5.1: the default weather uses 7 sets, at 05:30 `tuman` (A) and
-    // `morning` (B) at t = 0.5.
+    // `morning` (B) at t = 0.5; the level reads the sets of every cycle
+    // and effect it may switch to (script-api-effects-and-weather.md 7),
+    // 4 more.
     let mut sets: Vec<&str> = sound.sets.keys().map(String::as_str).collect();
     sets.sort_unstable();
     assert_eq!(
@@ -112,10 +114,14 @@ fn first_level_sounds_from_game_data() {
             "ambient_env_0",
             "ambient_env_day",
             "ambient_env_evening",
+            "ambient_env_indoor",
             "ambient_env_morning",
             "ambient_env_night",
             "ambient_env_rain",
+            "ambient_env_stancia1",
+            "ambient_env_stancia2",
             "ambient_env_tuman",
+            "ambient_env_x18",
         ]
     );
     let inputs = level.sound_inputs();

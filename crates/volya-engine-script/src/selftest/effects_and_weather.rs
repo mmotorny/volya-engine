@@ -17,7 +17,7 @@ use super::ensure;
 use super::files::Tree;
 use super::game_object::{PLAYER, data};
 use super::services::run;
-use crate::effects_and_weather::{EffectorParams, EffectsAndWeather};
+use crate::effects_and_weather::{EffectorParams, EffectsAndWeather, WeatherChange};
 use crate::files::FileSystem;
 use crate::game_object::{GameObjects, ObjectClass};
 use crate::loader::{Prefix, Scripts};
@@ -65,7 +65,9 @@ const FSGAME: &[u8] = b"$game_data$ = false| true | $fs_root$ | gamedata\\\r\n\
     $game_anims$ = true | false| $game_data$ | anims\\\r\n";
 
 const SYSTEM: &[u8] = b"[weathers]\r\ndefault = default_cycle\r\n\
-    [weather_effects]\r\nsurge_day = surge_cycle\r\n\
+    [weather_effects]\r\nsurge_day = surge_cycle\r\nshort = short_cycle\r\n\
+    [surge_cycle]\r\n00:01:00 = v1\r\n00:02:00 = v2\r\n\
+    [short_cycle]\r\n00:01:00 = v1\r\n\
     [complex_pp]\r\npp_eff_name = blink.ppe\r\npp_eff_cyclic = true\r\n\
     [complex_cam]\r\ncam_eff_name = camera_effects\\earthquake.anm\r\ncam_eff_cyclic = false\r\n\
     [complex_none]\r\nx = 1\r\n\
@@ -427,7 +429,9 @@ level.remove_pp_effector(5)
     )
 }
 
-/// 7: the weather's names checked, the environment's values read.
+/// 7: the weather's names checked, the switches queued for the engine with
+/// the current name and whether an effect plays changed at once, the
+/// environment's values read.
 pub fn weather() -> Result<(), String> {
     let mut t = state(false)?;
     run(
@@ -438,9 +442,35 @@ eq(level.get_weather(), nil, "no weather")
 eq(level.is_wfx_playing(), false, "no effect")
 eq(level.rain_factor(), 0, "no rain")
 eq(level.set_weather("rainy", true), nil, "not a cycle")
-raises(function() level.set_weather("default", false) end, "(#1195)", "a cycle")
-raises(function() level.set_weather_fx("surge_day") end, "(#1195)", "an effect")
+eq(level.get_weather(), nil, "nothing changes")
+eq(level.set_weather("default", false), nil, "a cycle")
+eq(level.get_weather(), "default", "the cycle's name")
+raises(function() level.set_weather_fx("short") end, "(#1152)", "one section")
+eq(level.set_weather_fx("surge_day"), true, "an effect starts")
+eq(level.get_weather(), "surge_day", "the effect's name")
+eq(level.is_wfx_playing(), true, "it plays")
+eq(level.set_weather_fx("surge_day"), false, "one plays")
+eq(level.set_weather("default", false), nil, "the set weather only")
+eq(level.get_weather(), "surge_day", "the effect plays on")
+eq(level.set_weather("default", true), nil, "now")
+eq(level.is_wfx_playing(), false, "the effect stops")
+eq(level.get_weather(), "default", "the cycle again")
 "#,
+    )?;
+    let changes = t.state.borrow_mut().take_weather_changes();
+    let cycle = |now| WeatherChange::Weather {
+        name: "default".into(),
+        now,
+    };
+    ensure(
+        changes
+            == [
+                cycle(false),
+                WeatherChange::Effect("surge_day".into()),
+                cycle(false),
+                cycle(true),
+            ],
+        || format!("queued: {changes:?}"),
     )?;
     let log = t.services.borrow().console.log().join("\n");
     ensure(log.contains("! Invalid weather name: rainy"), || {

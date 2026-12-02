@@ -41,6 +41,7 @@ use crate::loading_screen::{GAME_TYPE, Loading, Stage};
 use crate::objects::{LoadedModel, Names};
 use crate::script::classes::OverrideFailure;
 use crate::script::dialogs::{Event as DialogEvent, SharedDialog, TraderMotion, offer_talk};
+use crate::script::effects_and_weather::WeatherChange;
 use crate::script::entry_points::{GameScripts, Startup};
 use crate::script::files::FileSystem;
 use crate::script::game_object::callbacks::ObjectEvent;
@@ -532,7 +533,7 @@ pub fn client_spawning(
     // the simulation's spawn data, before any object's binder reads them).
     scripts.level().borrow_mut().patrol_paths = Some(paths);
     // Script API U 7.4: the current name is the start weather's, the
-    // cycle the level shows (TODO(#1195): the set weather and its changes).
+    // cycle the level's weathers start in; `effects_frame` keeps it.
     if let Some(name) = &spawning.level_name {
         let weather = crate::level::start_weather(tree, data, name).map_err(io_fatal)?;
         scripts.effects_and_weather().borrow_mut().environment.name = Some(weather.into_bytes());
@@ -717,9 +718,26 @@ fn place_characters(scripts: &GameScripts, level: &mut LevelScreen) {
 /// folder (4.1, 6.1), then the player's manager's camera update of its
 /// screen effects (2.4). Their set is not drawn yet (TODO(#1197)). A
 /// failing override is fatal.
-fn effects_frame(scripts: &mut GameScripts, level: &LevelScreen) -> Result<(), Error> {
+fn effects_frame(scripts: &mut GameScripts, level: &mut LevelScreen) -> Result<(), Error> {
     {
         let mut state = scripts.effects_and_weather().borrow_mut();
+        // U 7.1, 7.2: the switches the scripts asked for, in order, before
+        // the level's next frame; the current name and whether an effect
+        // plays as the weathers now stand (an effect ends in a frame, 7.3).
+        let weathers = level.weathers_mut();
+        for change in state.take_weather_changes() {
+            match change {
+                WeatherChange::Weather { name, now } => {
+                    weathers.set_weather(&name, now);
+                }
+                WeatherChange::Effect(name) => {
+                    // The scripts checked the name and that none plays.
+                    let _ = weathers.set_weather_fx(&name);
+                }
+            }
+        }
+        state.environment.name = cp1251::encode(weathers.name());
+        state.environment.effect_playing = weathers.playing();
         let (rain, far_plane, fog_density) = level.script_environment();
         state.environment.rain_density = rain;
         state.environment.far_plane = far_plane;

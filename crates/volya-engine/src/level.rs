@@ -79,7 +79,8 @@ use crate::core::sound::player_body::{
 use crate::core::talk::TalkSides;
 use crate::core::vfs::{self, Vfs};
 use crate::core::visibility::{Frustum, Sectors};
-use crate::core::weather::{Environment, Weather, texture_name as weather_texture_name};
+use crate::core::weather::weathers::Weathers;
+use crate::core::weather::{Environment, texture_name as weather_texture_name};
 use crate::core::zones::{
     AutosaveTask, Behaviour, SoundEvent, Target, ZoneRecord, ZoneSection, Zones,
 };
@@ -493,7 +494,9 @@ pub struct LevelScreen {
     /// 0 … 1 (`docs/architecture/vr.md` §Camera, movement and comfort);
     /// 0 in flat play.
     head_fade: f32,
-    weather: Weather,
+    /// The environment's weathers (script-api-effects-and-weather.md 7):
+    /// the current list, the pair A, B and a playing weather effect.
+    weathers: Weathers,
     /// The game clock (sav.md sections 5, 12).
     clock: GameClock,
     modifiers: Vec<EnvModifier>,
@@ -1875,7 +1878,7 @@ pub struct NewGameLoad {
     /// The actor section's `material` (physics-contacts.md 5).
     player_material: Option<String>,
     controls: Option<Controls>,
-    weather: Option<Weather>,
+    weather: Option<Weathers>,
     clock: Option<GameClock>,
     character: Option<CharacterState>,
     surfaces: Vec<Surface<String>>,
@@ -2642,13 +2645,18 @@ impl NewGameLoad {
                         .to_owned(),
                 );
                 self.controls = Some(data.controls.clone());
+                // The environment's weathers, in the level's start weather
+                // bracketed by the time of day
+                // (script-api-effects-and-weather.md 7).
                 let weather_name = start_weather(tree, data, name)?;
-                let weather = Weather::load(&data.system, &weather_name)?;
+                let clock = earlier(self.clock.as_ref(), "game clock")?;
+                let (tau, factor) = (clock.time_of_day(), clock.time_factor());
+                let weather = Weathers::new(&data.system, &weather_name, tau, factor)?;
                 // The level's sound data (docs/behavior/level-sound-scope.md),
                 // placed under this caption by us, with the weather it needs.
                 // Its files are checked now, with or without audio output
                 // (S1 section 5: fatal at level load).
-                let mut sound = LevelSoundData::read(tree, data, &dir, name, &weather)?;
+                let mut sound = LevelSoundData::read(tree, data, &dir, name, &weather.sections)?;
                 // The player's footsteps (S11) on its cycles (S10), placed
                 // under this caption by us, with the player's movement.
                 let pairs = earlier(self.pairs.clone(), "gamemtl.xr")?;
@@ -2933,13 +2941,13 @@ impl NewGameLoad {
                 self.not_drawn = resolved.not_drawn;
                 self.objects_not_drawn = resolved.objects_not_drawn;
                 let definitions = resolved.definitions;
-                // The sky's textures for every hourly section of the cycle
-                // (sky.md 3.2; the weather effects' are not, our choice):
-                // cube maps, cloud textures and the sun sprites of their
-                // lens-flare sections, as the clock moves through the day.
-                // A texture of any section that resolves nowhere fails the
-                // load, as any texture of the level does (static-shading.md
-                // 4.2; for the sections not yet in use, our choice).
+                // The sky's textures for every section of every weather
+                // cycle and weather effect (sky.md 3.2): cube maps, cloud
+                // textures and the sun sprites of their lens-flare
+                // sections. A texture of any section that resolves nowhere
+                // fails the load, as any texture of the level does
+                // (static-shading.md 4.2; for the sections not yet in use,
+                // our choice).
                 let weather = earlier(self.weather.as_ref(), "weather")?;
                 let mut located: HashMap<String, String> = HashMap::new();
                 let mut locate = |name: &str| -> io::Result<String> {
@@ -2952,7 +2960,7 @@ impl NewGameLoad {
                 };
                 let mut sections = Vec::with_capacity(weather.sections.len());
                 let mut flares = Vec::with_capacity(weather.sections.len());
-                for (_, s) in &weather.sections {
+                for s in &weather.sections {
                     let mut f = Flares::read(&data.system, &s.flares)?;
                     if let Some(sun) = &mut f.sun {
                         sun.texture = locate(&sun.texture)?;
@@ -3091,11 +3099,12 @@ impl NewGameLoad {
             // choice: the game retests them, the sun's ray as the sun moves).
             Stage::ClientSynchronising => {
                 let collision = earlier(self.collision.as_deref(), "level.cform")?;
-                let weather = earlier(self.weather.as_ref(), "weather")?;
+                let weather = earlier(self.weather.as_mut(), "weather")?;
                 let clock = earlier(self.clock.as_ref(), "game clock")?;
                 let actor = earlier(self.actor.as_ref(), "actor")?;
                 let spawned = earlier(self.spawned.as_ref(), "objects")?;
-                let (a, b, t) = weather.bracket(clock.time_of_day());
+                weather.frame(clock.time_of_day(), clock.time_factor());
+                let (a, b, t) = weather.bracket();
                 let sun = Environment::blend(a, b, t, &[], actor.position, VIS_DISTANCE).sun_dir;
                 // The sun-visibility ray goes along −d_B, the direction of
                 // the sun's record B (dynamic-lights.md 3.1, 11).
@@ -3185,7 +3194,7 @@ impl NewGameLoad {
         let collision = earlier(self.collision, "level.cform")?;
         let movement = earlier(self.movement, "actor")?;
         let controls = earlier(self.controls, "controls")?;
-        let weather = earlier(self.weather, "weather")?;
+        let mut weathers = earlier(self.weather, "weather")?;
         let sky = earlier(self.sky, "sky")?;
         let clock = earlier(self.clock, "game clock")?;
         let character = earlier(self.character, "player character")?;
@@ -3270,7 +3279,8 @@ impl NewGameLoad {
             doors.sync(&physics);
         }
         let eye = player.view().eye;
-        let (a, b, t) = weather.bracket(clock.time_of_day());
+        weathers.frame(clock.time_of_day(), clock.time_factor());
+        let (a, b, t) = weathers.bracket();
         let environment = Environment::blend(a, b, t, &self.modifiers, eye, VIS_DISTANCE);
         let name_for_torches = name.clone();
         let mut screen = LevelScreen {
@@ -3329,7 +3339,7 @@ impl NewGameLoad {
             near: camera::NEAR,
             head_fade: 0.0,
             environment,
-            weather,
+            weathers,
             clock,
             modifiers: self.modifiers,
             shown: now,
@@ -3710,7 +3720,7 @@ impl LevelScreen {
             ..
         } = self.camera();
         let eye = view.eye;
-        let (a, b, t) = self.weather.bracket(self.clock.time_of_day());
+        let (a, b, t) = self.weathers.bracket();
         self.environment = Environment::blend(a, b, t, &self.modifiers, eye, self.vis_distance);
         let c = camera::NEAR_CLEARANCE;
         let mut found = std::mem::take(&mut self.pass_lists.near_triangles);
@@ -3803,6 +3813,8 @@ impl LevelScreen {
         self.zones.clear_events();
         self.clock.set_paused(false);
         self.clock.advance(elapsed);
+        self.weathers
+            .frame(self.clock.time_of_day(), self.clock.time_factor());
         self.deliver_portions();
         let view_camera = self.camera();
         if view_camera.head_tracked {
@@ -4005,7 +4017,7 @@ impl LevelScreen {
             self.sync_zone_lights();
         });
         // sky.md 7.3, k_t from the game clock.
-        let (a, b, t) = self.weather.bracket_indices(self.clock.time_of_day());
+        let (a, b, t) = self.weathers.bracket_indices();
         self.sun_fade.frame(
             sky::flares_in_effect(a, b, t),
             &self.world.flares,
@@ -4455,12 +4467,22 @@ impl LevelScreen {
         self.collision.clone()
     }
 
+    /// The environment's weathers (script-api-effects-and-weather.md 7).
+    pub fn weathers(&self) -> &Weathers {
+        &self.weathers
+    }
+
+    /// The environment's weathers, to switch (script API U 7.1, 7.2).
+    pub fn weathers_mut(&mut self) -> &mut Weathers {
+        &mut self.weathers
+    }
+
     /// What script API U's environment reads of this frame's blend
     /// (script-api-effects-and-weather.md 7.5, 7.6): the rain density ρ =
     /// lerp(A, B, t) (sound-rain-thunder.md 2.3), the blended far plane and
     /// fog density.
     pub fn script_environment(&self) -> (f32, f32, f32) {
-        let (a, b, t) = self.weather.bracket(self.clock.time_of_day());
+        let (a, b, t) = self.weathers.bracket();
         let rain = a.rain_density * (1.0 - t) + b.rain_density * t;
         (
             rain,
@@ -4473,7 +4495,7 @@ impl LevelScreen {
     pub fn sound_inputs(&mut self) -> SoundInputs<'_> {
         let sky_visibility = self.read_sky_visibility();
         let eye = self.camera().view.eye;
-        let (a, b, t) = self.weather.bracket(self.clock.time_of_day());
+        let (a, b, t) = self.weathers.bracket();
         SoundInputs {
             tau: (self.clock.time() % crate::core::clock::DAY_MS) as u32,
             sections: [a, b],
@@ -4490,7 +4512,7 @@ impl LevelScreen {
     pub fn sound_frame_parts(&mut self) -> (SoundInputs<'_>, WeatherParticles<'_>) {
         let sky_visibility = self.read_sky_visibility();
         let eye = self.camera().view.eye;
-        let (a, b, t) = self.weather.bracket(self.clock.time_of_day());
+        let (a, b, t) = self.weathers.bracket();
         let inputs = SoundInputs {
             tau: (self.clock.time() % crate::core::clock::DAY_MS) as u32,
             sections: [a, b],
@@ -6843,7 +6865,7 @@ impl LevelScreen {
             // menu closed in it, a camera placed) runs it here.
             self.details_pass(target, eye, fov_y_degrees, &view, &projection)
         };
-        let (a, _, _) = self.weather.bracket_indices(self.clock.time_of_day());
+        let (a, b, _) = self.weathers.bracket_indices();
         let sun = self.sun_fade.taken.and_then(|s| {
             let sun = self.world.flares.get(s)?.sun.as_ref()?;
             Some((s, sun))
@@ -6878,6 +6900,7 @@ impl LevelScreen {
             sky: Some(sky::sky_frame(
                 &self.environment,
                 a,
+                b,
                 &SkyCamera {
                     eye,
                     forward: d,
@@ -6908,8 +6931,8 @@ impl LevelScreen {
             ..
         } = self.camera();
         let tau = self.clock.time_of_day();
-        let (a, b, t) = self.weather.bracket_indices(tau);
-        let section = |i: usize| self.weather.sections[i].1.name.clone();
+        let (a, b, t) = self.weathers.bracket_indices();
+        let section = |i: usize| self.weathers.sections[i].name.clone();
         LevelState {
             name: self.world.name.clone(),
             draws: self.world.draw_items.len(),
@@ -7069,7 +7092,13 @@ impl LevelScreen {
     pub fn empty(controls: Controls, now: u64) -> Self {
         use crate::core::collision::body::BodyConfig;
         use crate::core::movement::Bobbing;
-        let weather = Weather::load(
+        let alife = volya_engine_formats::ltx::parse(
+            b"[alife]\ntime_factor = 10\nnormal_time_factor = 10\nstart_date = 01.05.2012\n\
+              start_time = 05:30:00\n",
+        )
+        .expect("alife");
+        let clock = GameClock::new_game(&alife).expect("clock");
+        let weathers = Weathers::new(
             &volya_engine_formats::ltx::parse(
                 b"[weathers]\ndefault = cycle\n[cycle]\n00:00:00 = w\n[w]\nfar_plane = 100\n\
                   ambient = 0\nhemi_color = 0\nsun_color = 0\nsun_dir = 0\nfog_color = 0\n\
@@ -7078,14 +7107,10 @@ impl LevelScreen {
             )
             .expect("weather"),
             "default",
+            clock.time_of_day(),
+            clock.time_factor(),
         )
         .expect("weather");
-        let alife = volya_engine_formats::ltx::parse(
-            b"[alife]\ntime_factor = 10\nnormal_time_factor = 10\nstart_date = 01.05.2012\n\
-              start_time = 05:30:00\n",
-        )
-        .expect("alife");
-        let clock = GameClock::new_game(&alife).expect("clock");
         let movement = MovementConfig {
             walk_accel: 17.0,
             run_coef: 2.1,
@@ -7123,7 +7148,7 @@ impl LevelScreen {
             Angles::default(),
             now,
         );
-        let (a, b, t) = weather.bracket(clock.time_of_day());
+        let (a, b, t) = weathers.bracket();
         let environment = Environment::blend(a, b, t, &[], player.view().eye, VIS_DISTANCE);
         LevelScreen {
             world: Arc::new(LevelWorld {
@@ -7190,7 +7215,7 @@ impl LevelScreen {
             near: camera::NEAR,
             head_fade: 0.0,
             environment,
-            weather,
+            weathers,
             clock,
             modifiers: Vec::new(),
             shown: now,

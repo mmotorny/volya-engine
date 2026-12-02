@@ -24,7 +24,7 @@ use volya_engine_core::vfs::db::DbVfs;
 use volya_engine_core::vfs::{EntryKind, StdVfs, Vfs, read};
 use volya_engine_formats::model::transform;
 use volya_engine_script::Value;
-use volya_engine_script::effects_and_weather::EffectsAndWeather;
+use volya_engine_script::effects_and_weather::{EffectsAndWeather, WeatherChange};
 use volya_engine_script::entry_points::{GameScripts, Startup};
 use volya_engine_script::files::FileSystem;
 use volya_engine_script::game_object::{GameObjects, ObjectClass, SpawnData};
@@ -185,20 +185,31 @@ fn the_games_effects_and_weather() {
         "#,
     )
     .unwrap();
-    // The shipped files are found: what follows is the issues'. `default`
-    // is a cycle and `surge_day` an effect of `environment.ltx`.
-    for (f, issue) in [
-        ("animated", "(#1193)"),
-        ("camera", "(#1194)"),
-        ("weather", "(#1195)"),
-        ("weather_fx", "(#1195)"),
-    ] {
+    // The shipped files are found: what follows is the issues'.
+    for (f, issue) in [("animated", "(#1193)"), ("camera", "(#1194)")] {
         let error = match s.call(f, &[]).unwrap().as_slice() {
             [Value::String(e)] => String::from_utf8_lossy(e).into_owned(),
             other => panic!("{f}: {other:?}"),
         };
         assert!(error.ends_with(issue), "{f}: {error}");
     }
+    // 7.1, 7.2: `default` is a cycle and `surge_day` an effect of
+    // `environment.ltx`, queued for the engine.
+    for f in ["weather", "weather_fx"] {
+        let r = s.call(f, &[]).unwrap();
+        assert_eq!(r, [Value::String(b"no error".to_vec())], "{f}");
+    }
+    assert_eq!(
+        state.borrow_mut().take_weather_changes(),
+        [
+            WeatherChange::Weather {
+                name: "default".into(),
+                now: true
+            },
+            WeatherChange::Effect("surge_day".into()),
+        ]
+    );
+    assert!(state.borrow().environment.effect_playing);
     assert_eq!(s.call("invalid", &[]).unwrap(), []);
     let log = services.borrow().console.log().join("\n");
     assert!(

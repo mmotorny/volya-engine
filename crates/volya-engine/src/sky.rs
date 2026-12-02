@@ -194,13 +194,14 @@ pub struct SkyCamera {
     pub right: Vec3,
 }
 
-/// The sky's values for `environment`, blended from hourly section
-/// `section` and the one after it, seen from `camera`; the sun sprite from
+/// The sky's values for `environment`, blended from sections `section`
+/// (A) and `section_b` (B), seen from `camera`; the sun sprite from
 /// `sun` (with the hourly section whose lens-flare section it is) faded by
 /// `fade` (0 … 1).
 pub fn sky_frame(
     environment: &Environment,
     section: usize,
+    section_b: usize,
     camera: &SkyCamera,
     sun: Option<(usize, &SunSource)>,
     fade: f32,
@@ -210,6 +211,7 @@ pub fn sky_frame(
         .then(|| (cloud_directions(), bytes(e.clouds_color, e.clouds_opacity)));
     SkyFrame {
         section,
+        section_b,
         sun_section: sun.map_or(section, |(s, _)| s),
         color: bytes(e.sky_color, e.t),
         rotation: e.sky_rotation,
@@ -294,8 +296,8 @@ mod tests {
             forward: [0.984797, -0.0043165, 0.173655],
             right: [0.173657, 0.0, -0.984806],
         };
-        let f = sky_frame(&environment(), 4, &start, Some((5, &sun)), 0.0);
-        assert_eq!((f.section, f.sun_section), (4, 5));
+        let f = sky_frame(&environment(), 4, 5, &start, Some((5, &sun)), 0.0);
+        assert_eq!((f.section, f.section_b, f.sun_section), (4, 5, 5));
         assert_eq!(f.color, [173, 177, 181, 127]);
         assert_eq!(f.clouds, Some(([37, 217, 176, 9], [113, 84, 80, 127])));
         assert_eq!(f.sun, None, "the sun is behind the player");
@@ -310,7 +312,7 @@ mod tests {
                 r.map(|c| c / l)
             },
         };
-        let (corners, color) = sky_frame(&environment(), 4, &toward, Some((4, &sun)), 1.0)
+        let (corners, color) = sky_frame(&environment(), 4, 5, &toward, Some((4, &sun)), 1.0)
             .sun
             .unwrap();
         assert_eq!(color, [193, 96, 26, 255]);
@@ -324,7 +326,7 @@ mod tests {
         assert!((side - 2.0 * half).abs() < 1e-3);
         let mut e = environment();
         e.clouds_opacity = 0.0005;
-        assert_eq!(sky_frame(&e, 4, &start, None, 0.0).clouds, None);
+        assert_eq!(sky_frame(&e, 4, 5, &start, None, 0.0).clouds, None);
     }
 
     /// ltx-config.md 11: a missing lens-flare section or key is fatal; a
@@ -411,7 +413,7 @@ mod tests {
             forward,
             right,
         };
-        let (corners, _) = sky_frame(&env, 0, &cam, Some((0, &sun)), 1.0)
+        let (corners, _) = sky_frame(&env, 0, 1, &cam, Some((0, &sun)), 1.0)
             .sun
             .expect("sun visible");
         // Horizontal edge (`corners[0] - corners[2]`) aligns with rolled `right`;

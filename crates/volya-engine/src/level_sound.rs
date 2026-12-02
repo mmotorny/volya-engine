@@ -36,7 +36,7 @@ use crate::core::sound::static_sources::{self, SourceRecord, StaticSources};
 use crate::core::sound::system::{PlayFlags, SoundId, SoundSystem, Vec3};
 use crate::core::torch::NightVisionSection;
 use crate::core::vfs::{self, Vfs};
-use crate::core::weather::Weather;
+use crate::core::weather::WeatherSection;
 use crate::core::weather::wind::Wind;
 use crate::core::zones::{self, SoundEvent};
 use crate::data::GameData;
@@ -97,17 +97,18 @@ pub struct LevelSoundData {
 pub type ZoneSoundNames = [Option<String>; 8];
 
 impl LevelSoundData {
-    /// Reads the sound data of level `name` in `dir` under `weather`:
-    /// `level.snd_static` and `level.som` (both optional), the track list of
-    /// `config\game.ltx`, the weather's ambient sets and thunderbolt
-    /// collections and `[thunderbolt_common]` of the system configuration,
-    /// and `[sound] occlusion_scale`.
+    /// Reads the sound data of level `name` in `dir` under the weather
+    /// sections `weather` (every cycle's and effect's): `level.snd_static`
+    /// and `level.som` (both optional), the track list of `config\game.ltx`,
+    /// the sections' ambient sets and thunderbolt collections and
+    /// `[thunderbolt_common]` of the system configuration, and `[sound]
+    /// occlusion_scale`.
     pub fn read(
         tree: &dyn Vfs,
         data: &GameData,
         dir: &str,
         name: &str,
-        weather: &Weather,
+        weather: &[WeatherSection],
     ) -> io::Result<Self> {
         let statics = match optional(tree, dir, static_sources::FILE)? {
             Some(bytes) => static_sources::parse(&bytes)
@@ -128,7 +129,7 @@ impl LevelSoundData {
         let system = &data.system;
         let mut sets = HashMap::new();
         let mut collections = HashMap::new();
-        for (_, section) in &weather.sections {
+        for section in weather {
             if let Some(set) = &section.env_ambient
                 && !sets.contains_key(set)
             {

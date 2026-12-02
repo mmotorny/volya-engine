@@ -141,9 +141,9 @@ pub struct SkySection<T> {
     pub sun: Option<T>,
 }
 
-/// The textures of the sky passes: every hourly section of the weather
-/// cycle, in time order. A frame binds the textures of a section and of the
-/// one after it, wrapping (sky.md 3.3).
+/// The textures of the sky passes: every section of every weather cycle
+/// and weather effect (sky.md 3.2). A frame binds the textures of its
+/// sections A and B (sky.md 3.3).
 #[derive(Clone, Debug)]
 pub struct SkyTextures<T> {
     pub sections: Vec<SkySection<T>>,
@@ -152,8 +152,9 @@ pub struct SkyTextures<T> {
 /// The sky's values in one frame (bytes as the specs give them).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct SkyFrame {
-    /// Section A of [`SkyTextures::sections`]; B is the one after it.
+    /// Sections A and B of [`SkyTextures::sections`].
     pub section: usize,
+    pub section_b: usize,
     /// The section whose sun sprite is drawn.
     pub sun_section: usize,
     /// Bytes of C_sky and of the hourly blend weight t (5.3).

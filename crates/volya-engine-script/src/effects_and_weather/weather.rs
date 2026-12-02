@@ -2,10 +2,11 @@
 // SPDX-License-Identifier: BSD-3-Clause
 
 //! The weather's `level` functions and the two environment classes
-//! (script API U 7): the names checked as 7.1 and 7.2 state, switching to
-//! them #1195's; the current name, whether an effect plays, the rain
-//! density and the environment's blended values as the level last blended
-//! them ([`super::Environment`]).
+//! (script API U 7): the names checked as 7.1 and 7.2 state, the switch
+//! queued for the engine ([`super::WeatherChange`]) with the current name
+//! and whether an effect plays changed at once as the switch changes them;
+//! the rain density and the environment's blended values as the level last
+//! blended them ([`super::Environment`]).
 
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -13,8 +14,8 @@ use std::rc::Rc;
 use volya_engine_formats::cp1251;
 
 use super::{
-    Context, EffectsAndWeather, Results, WEATHER_SWITCHING_ISSUE, boolean, forms, not_implemented,
-    text,
+    Context, EffectsAndWeather, Results, WEATHER_GAPS_ISSUE, WeatherChange, boolean, forms,
+    not_implemented, text,
 };
 use crate::classes::{EngineClass, EnginePart};
 use crate::loader::Scripts;
@@ -47,7 +48,7 @@ pub(super) fn raw(ctx: &Context, op: &str, args: &[Value]) -> Results {
         "set_weather" => {
             forms(args, &[2], what)?;
             let name = text(args, 0, what)?;
-            boolean(args, 1, what)?;
+            let now = boolean(args, 1, what)?;
             if name.is_empty() {
                 return Err(ctx.fatal(
                     what,
@@ -57,17 +58,27 @@ pub(super) fn raw(ctx: &Context, op: &str, args: &[Value]) -> Results {
                     &["! Empty weather name"],
                 ));
             }
-            let name = cp1251::decode(&name);
-            if system.get("weathers", &name).is_none() {
-                let line = format!("! Invalid weather name: {name}");
+            let decoded = cp1251::decode(&name);
+            if system.get("weathers", &decoded).is_none() {
+                let line = format!("! Invalid weather name: {decoded}");
                 ctx.services.borrow_mut().console.log_mut().write(&line);
                 return Ok(Vec::new());
             }
-            Err(not_implemented(
-                what,
-                "weather changes",
-                WEATHER_SWITCHING_ISSUE,
-            ))
+            // Steps 3 – 5: `now` stops a playing effect; with none playing
+            // the current name becomes the cycle's.
+            let mut state = ctx.state.borrow_mut();
+            let e = &mut state.environment;
+            if now {
+                e.effect_playing = false;
+            }
+            if !e.effect_playing {
+                e.name = Some(name);
+            }
+            let name = decoded;
+            state
+                .weather_changes
+                .push(WeatherChange::Weather { name, now });
+            Ok(Vec::new())
         }
         // 7.2.
         "set_weather_fx" => {
@@ -85,10 +96,8 @@ pub(super) fn raw(ctx: &Context, op: &str, args: &[Value]) -> Results {
                     &["! Empty weather effect name"],
                 ));
             }
-            if system
-                .get("weather_effects", &cp1251::decode(&name))
-                .is_none()
-            {
+            let decoded = cp1251::decode(&name);
+            let Some(list) = system.get("weather_effects", &decoded) else {
                 return Err(ctx.fatal(
                     what,
                     line!(),
@@ -96,12 +105,25 @@ pub(super) fn raw(ctx: &Context, op: &str, args: &[Value]) -> Results {
                     "Invalid weather effect name.",
                     &[],
                 ));
+            };
+            let sections =
+                (list.and_then(|l| system.section(l.trim()))).map_or(0, |l| l.entries().len());
+            if sections < 2 {
+                // TODO(#1152): 7.2 does not state the outcome (its review
+                // gap 3); the shipped effects have 3 and 5 sections.
+                return Err(not_implemented(
+                    what,
+                    "weather effects of fewer than two sections",
+                    WEATHER_GAPS_ISSUE,
+                ));
             }
-            Err(not_implemented(
-                what,
-                "weather effects",
-                WEATHER_SWITCHING_ISSUE,
-            ))
+            // Steps 2, 3: the effect's name is the current name, and it
+            // plays.
+            let mut state = ctx.state.borrow_mut();
+            state.environment.name = Some(name);
+            state.environment.effect_playing = true;
+            state.weather_changes.push(WeatherChange::Effect(decoded));
+            Ok(vec![Value::Boolean(true)])
         }
         // 7.4.
         "get_weather" => {

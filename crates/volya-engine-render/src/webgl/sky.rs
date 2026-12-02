@@ -234,10 +234,10 @@ impl SkyResources {
         crate::stats::pipeline();
         gl.use_program(sky_prog);
         gl.set_raster(&raster(None));
-        let a = frame.section % n;
+        let (a, b) = (frame.section % n, frame.section_b % n);
         crate::stats::bind_group();
         gl.bind_texture(units::OTHER, &self.cubes[a], &p.clamp);
-        gl.bind_texture(units::OTHER + 1, &self.cubes[(a + 1) % n], &p.clamp);
+        gl.bind_texture(units::OTHER + 1, &self.cubes[b], &p.clamp);
         crate::stats::buffer();
         gl.bind_vertex_array(&self.box_array);
         crate::stats::draw();
@@ -262,7 +262,7 @@ impl SkyResources {
             gl.set_raster(&raster(Some(ALPHA_BLENDING)));
             crate::stats::bind_group();
             gl.bind_texture(units::OTHER, &self.clouds[a], &p.wrap);
-            gl.bind_texture(units::OTHER + 1, &self.clouds[(a + 1) % n], &p.wrap);
+            gl.bind_texture(units::OTHER + 1, &self.clouds[b], &p.wrap);
             crate::stats::buffer();
             gl.bind_vertex_array(&self.dome_array);
             crate::stats::draw();

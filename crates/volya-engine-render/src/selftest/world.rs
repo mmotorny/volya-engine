@@ -405,8 +405,9 @@ pub async fn sky_shows_where_the_world_does_not(make: Make<'_>) -> Outcome {
     let mut r = make();
     // Cube maps of rgb (100, 50, 26) and (200, 100, 52), blended half and
     // half (t byte 127 ≈ 0.5), times 2 × 127/255 (sky.md 5.4).
-    // Section 1 blends with section 2; section 0 is not bound. Sections 0
-    // and 1 have a white sun texture, section 2 a black one.
+    // Section 1 blends with section 0 (B is any section, sky.md 3.3);
+    // section 2 is not bound. Sections 0 and 1 have a white sun texture,
+    // section 2 a black one.
     let white = dds_texture(&r, false, [255; 4])?;
     let black = dds_texture(&r, false, [0, 0, 0, 255])?;
     let section = |cube, sun: &Texture| SkySection {
@@ -416,9 +417,9 @@ pub async fn sky_shows_where_the_world_does_not(make: Make<'_>) -> Outcome {
     };
     let sky = SkyTextures {
         sections: vec![
-            section(dds_texture(&r, true, [0, 0, 0, 255])?, &white),
+            section(dds_texture(&r, true, [52, 100, 200, 255])?, &white),
             section(dds_texture(&r, true, [26, 50, 100, 255])?, &white),
-            section(dds_texture(&r, true, [52, 100, 200, 255])?, &black),
+            section(dds_texture(&r, true, [0, 0, 0, 255])?, &black),
         ],
     };
     let g = geom(Layout::VertexLit, 0, 0, [0; 8]);
@@ -428,6 +429,7 @@ pub async fn sky_shows_where_the_world_does_not(make: Make<'_>) -> Outcome {
     ensure_eq!(world.sky_error(), None, "sky error");
     let sky_frame = SkyFrame {
         section: 1,
+        section_b: 0,
         sun_section: 2,
         color: [127, 127, 127, 127],
         rotation: 0.0,
@@ -3071,6 +3073,7 @@ pub async fn direct_stereo_world_matches_offscreen_and_falls_back_on_effects(
         };
         let sky_frame = SkyFrame {
             section: 0,
+            section_b: 0,
             sun_section: 0,
             color: [127, 127, 127, 0],
             rotation: 0.0,
@@ -3747,6 +3750,7 @@ pub(super) async fn single_pass_multiview_matches_two_pass_and_halves_world_draw
         };
         let sky_frame = SkyFrame {
             section: 0,
+            section_b: 0,
             sun_section: 0,
             color: [127, 127, 127, 0],
             rotation: 0.0,

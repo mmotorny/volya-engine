@@ -17,8 +17,9 @@
 //! environment as the level blends it ([`Environment`]). Where the engine
 //! lacks the effect itself, the function checks what the spec states
 //! before it and then raises a script error naming the issue that adds it:
-//! animated screen effects (#1193), camera effects (#1194), weather
-//! switching (#1195) and particle objects (#1196). The functions are set
+//! animated screen effects (#1193), camera effects (#1194) and particle
+//! objects (#1196). Weather switching is the engine's: the functions queue
+//! [`WeatherChange`]s it applies to its weathers. The functions are set
 //! on `level` by the Lua side (`effects_and_weather.lua`) over one hidden
 //! Rust function. See docs/architecture/scripts.md, Effects and weather.
 
@@ -53,8 +54,8 @@ fn not_implemented(function: &str, what: &str, issue: u32) -> String {
 pub const ANIMATED_EFFECTS_ISSUE: u32 = 1193;
 /// The issue adding camera effects (6).
 pub const CAMERA_EFFECTS_ISSUE: u32 = 1194;
-/// The issue adding weather switching (7.1 – 7.3).
-pub const WEATHER_SWITCHING_ISSUE: u32 = 1195;
+/// The issue of U 7's review gaps 1 – 3 (7.1, 7.2).
+pub const WEATHER_GAPS_ISSUE: u32 = 1152;
 /// The issue adding particle objects (9).
 pub const PARTICLE_OBJECTS_ISSUE: u32 = 1196;
 
@@ -198,13 +199,24 @@ pub struct ScreenEffect {
 pub struct Environment {
     /// The current name (7.4): the cycle in force; `None` before any.
     pub name: Option<Vec<u8>>,
-    /// Whether a weather effect plays (7.4). Nothing starts one (#1195).
+    /// Whether a weather effect plays (7.4).
     pub effect_playing: bool,
     /// The blended rain density ρ of the last frame (7.5).
     pub rain_density: f32,
     /// The blended far plane and fog density of the last frame (7.6).
     pub far_plane: f32,
     pub fog_density: f32,
+}
+
+/// A weather change a script asked for (7.1, 7.2), past the checks the
+/// spec states, for the engine to apply to the environment's weathers
+/// before its next frame.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum WeatherChange {
+    /// `level.set_weather(name, now)` of a cycle.
+    Weather { name: String, now: bool },
+    /// `level.set_weather_fx(name)` of an effect, none playing.
+    Effect(String),
 }
 
 /// What script API U keeps: the player's manager's screen effects and
@@ -222,6 +234,8 @@ pub struct EffectsAndWeather {
     pub level_dir: Option<String>,
     /// The colour animation library (8), read at first use.
     animations: Option<Rc<ColourAnimations>>,
+    /// The weather changes asked for since the engine last took them.
+    weather_changes: Vec<WeatherChange>,
 }
 
 impl Default for EffectsAndWeather {
@@ -238,6 +252,7 @@ impl EffectsAndWeather {
             environment: Environment::default(),
             level_dir: None,
             animations: None,
+            weather_changes: Vec::new(),
         }
     }
 
@@ -258,6 +273,11 @@ impl EffectsAndWeather {
         self.screen_effects.clear();
         self.set = EffectorParams::IDENTITY;
         self.level_dir = None;
+    }
+
+    /// The weather changes asked for since the last call, in order.
+    pub fn take_weather_changes(&mut self) -> Vec<WeatherChange> {
+        std::mem::take(&mut self.weather_changes)
     }
 
     /// Removes the first screen effect of number `n` (2.4).

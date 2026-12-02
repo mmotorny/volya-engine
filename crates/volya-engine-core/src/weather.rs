@@ -6,6 +6,7 @@
 //! weather cycle, their blending at a time of day, and the environment
 //! modifiers of `level.env_mod` around the camera.
 
+pub mod weathers;
 pub mod wind;
 
 use std::io;
