@@ -44,11 +44,10 @@ const ENTRY: &str = "volya.entry_points";
 /// The engine bases of script API A (its 1.3) the shipped scripts derive
 /// from that no implemented spec registers yet. Startup registers each one
 /// still undefined as an engine class without members, so the scripts
-/// deriving from it load. The other 28 of A 1.3's 33 bases are their specs'
-/// classes. TODO(#1022): each is replaced by its spec's class:
-/// `CUIListItemEx` by G1's (#1506), the `game_…` bases by Z's (#227).
-pub const STAND_IN_BASES: [&str; 5] = [
-    "CUIListItemEx",
+/// deriving from it load. The other 29 of A 1.3's 33 bases are their specs'
+/// classes. TODO(#1022): each is replaced by its spec's class,
+/// the `game_…` bases by Z's (#227).
+pub const STAND_IN_BASES: [&str; 4] = [
     "game_sv_mp_script",
     "game_PlayerState",
     "game_cl_mp_script",

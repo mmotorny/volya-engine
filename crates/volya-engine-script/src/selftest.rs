@@ -6,7 +6,7 @@
 //! and files, the data streams, game objects, object binders, script and smart zones, object event callbacks, the
 //! story state, the engine's entry points, the dialog files' functions, the
 //! dialogs and trade, time, the sound, the simulation registry, the
-//! scripted actions, the window description files, movement, sight
+//! scripted actions, the window description files, script windows, movement, sight
 //! and memory, relations, community and ranking, the level, effects and
 //! weather, the action planner and the in-game interface,
 //! checked on every target: natively by `cargo test`, in the browser by
@@ -65,6 +65,7 @@ pub mod object_callbacks;
 pub mod object_factory;
 pub mod physics;
 pub mod relations;
+pub mod script_windows;
 pub mod script_zones;
 pub mod scripted_actions;
 pub mod services;
@@ -160,6 +161,9 @@ pub fn check() -> Result<(), String> {
         fail(e);
     }
     if let Err(e) = window_files::check() {
+        fail(e);
+    }
+    if let Err(e) = script_windows::check() {
         fail(e);
     }
     if let Err(e) = relations::check() {

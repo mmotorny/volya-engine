@@ -9,7 +9,7 @@
 //! [`classes`] gives scripts classes deriving from engine classes,
 //! [`object_factory`] keeps the class ids and creates objects by them,
 //! [`services`], [`values`], [`files`], [`data_streams`], [`game_object`], [`story`],
-//! [`dialogs`], [`sound`], [`simulation`], [`window_files`] and
+//! [`dialogs`], [`sound`], [`simulation`], [`window_files`], [`script_windows`] and
 //! [`effects_and_weather`]
 //! register the engine's names of the script API, and [`entry_points`]
 //! calls into scripts as the engine does, in its order. See
@@ -40,6 +40,7 @@ mod libc;
 pub mod loader;
 pub mod object_factory;
 pub mod relations;
+pub mod script_windows;
 pub mod scripted_actions;
 pub mod selftest;
 pub mod services;
@@ -239,6 +240,16 @@ impl Lua {
             .map(drop)
     }
 
+    /// Runs `f` as Rust code the state is running: engine behaviour that
+    /// calls scripts from Rust ([`call_kept_within`],
+    /// [`classes::dispatch_within`]) as members do.
+    pub(crate) fn within<R>(&mut self, f: impl FnOnce() -> R) -> R {
+        let running = Running::enter(self.state.as_ptr());
+        let result = f();
+        drop(running);
+        result
+    }
+
     /// Calls the global `function` with `args`.
     pub fn call(&mut self, function: &str, args: &[Value]) -> Result<Vec<Value>, Error> {
         let function = cstring(function)?;
@@ -415,6 +426,11 @@ impl Drop for Running {
     }
 }
 
+/// The state (or thread) innermost running Rust code, if any.
+fn running_state() -> Option<*mut LuaState> {
+    RUNNING.with(|r| r.borrow().last().copied())
+}
+
 /// Calls the function [`Lua::exec_kept`] kept at `key` with `args` from
 /// inside a Rust function Lua is calling or a default implementation an
 /// engine call runs (re-entering the state running it): for engine
@@ -422,7 +438,7 @@ impl Drop for Running {
 /// one.
 pub(crate) fn call_kept_within(key: &str, args: &[Value]) -> Result<Vec<Value>, Error> {
     let key = cstring(key)?;
-    let Some(l) = RUNNING.with(|r| r.borrow().last().copied()) else {
+    let Some(l) = running_state() else {
         return Err(api_error("no Lua state is running Rust code"));
     };
     // SAFETY: a state in `RUNNING` is open: it is running the Rust code

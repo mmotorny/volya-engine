@@ -54,7 +54,7 @@ fn started() -> Option<(GameScripts, Rc<RefCell<EngineServices>>)> {
         textures: ui::load_texture_descriptions(tree, &aliases, &system, XGA).unwrap(),
         strings: None,
         fonts_created: true,
-        windows: Vec::new(),
+        ..WindowFiles::default()
     };
     let console = Console::new(ConsoleFiles {
         default_controls: Vec::new(),

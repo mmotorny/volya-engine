@@ -48,6 +48,17 @@ type GetFn = Rc<dyn Fn(&dyn Any, &Objects) -> Result<Value, String>>;
 type SetFn = Rc<dyn Fn(&mut dyn Any, &Objects, &Value) -> Result<(), String>>;
 type ScoreFn = Rc<dyn Fn(&ObjectMaker, &[Value]) -> Option<u32>>;
 type MakeFn = Rc<dyn Fn(EnginePart, &ObjectMaker, &[Value]) -> Result<Box<dyn Any>, String>>;
+/// A copy of a handle part ([`EngineClass::handle_method`]), or `None`
+/// for a part of another type.
+type CopyFn = Rc<dyn Fn(&dyn Any) -> Option<Box<dyn Any>>>;
+
+/// A method's implementation: `f`, given the part borrowed, or a copy of it
+/// for a handle part (`copy`).
+#[derive(Clone)]
+struct Implementation {
+    f: PartFn,
+    copy: Option<CopyFn>,
+}
 
 struct Constructor {
     params: usize,
@@ -61,6 +72,8 @@ struct Method {
     default: Option<PartFn>,
     /// Returns an engine object ([`EngineClass::object_method`]).
     object: bool,
+    /// Called with a copy of a handle part ([`EngineClass::handle_method`]).
+    copy: Option<CopyFn>,
 }
 
 struct Property {
@@ -322,6 +335,7 @@ impl EngineClass {
             call: Rc::new(move |part, objects, args| call(downcast_mut(part)?, objects, args)),
             default: None,
             object: false,
+            copy: None,
         });
         self
     }
@@ -340,6 +354,7 @@ impl EngineClass {
             call: Rc::new(move |part, objects, args| call(downcast_mut(part)?, objects, args)),
             default: Some(part_fn(default)),
             object: false,
+            copy: None,
         });
         self
     }
@@ -359,6 +374,7 @@ impl EngineClass {
             call: Rc::clone(&call),
             default: Some(call),
             object: false,
+            copy: None,
         });
         self
     }
@@ -393,6 +409,7 @@ impl EngineClass {
             call: part_fn(call),
             default: None,
             object: false,
+            copy: None,
         });
         self
     }
@@ -410,6 +427,7 @@ impl EngineClass {
             call: Rc::clone(&f),
             default: Some(f),
             object: false,
+            copy: None,
         });
         self
     }
@@ -438,6 +456,7 @@ impl EngineClass {
             call: part_fn(call),
             default: Some(part_fn(default)),
             object: false,
+            copy: None,
         });
         self
     }
@@ -458,6 +477,46 @@ impl EngineClass {
             call: Rc::clone(&f),
             default: Some(f),
             object: true,
+            copy: None,
+        });
+        self
+    }
+
+    /// A method of a part that is a handle (a copyable reference to state
+    /// kept elsewhere), without a separate default: called with a copy of
+    /// the part, which stays unborrowed during the call, so the method can
+    /// call scripts that use the same object ([`Objects::get`] of it gives
+    /// [`Operand::This`]).
+    pub fn handle_method<T: Any + Clone>(
+        mut self,
+        name: &str,
+        call: impl Fn(T, &Objects, &[Value]) -> Result<Vec<Value>, String> + 'static,
+    ) -> Self {
+        self.methods.push(Method {
+            name: name.to_owned(),
+            call: handle_fn(call),
+            default: None,
+            object: false,
+            copy: Some(copy_fn::<T>()),
+        });
+        self
+    }
+
+    /// A method script classes override for the engine (5.1) on a handle
+    /// part, as [`EngineClass::handle_method`]: `call` is both the member
+    /// and the default implementation.
+    pub fn handle_overridable<T: Any + Clone>(
+        mut self,
+        name: &str,
+        call: impl Fn(T, &Objects, &[Value]) -> Result<Vec<Value>, String> + 'static,
+    ) -> Self {
+        let call = handle_fn(call);
+        self.methods.push(Method {
+            name: name.to_owned(),
+            call: Rc::clone(&call),
+            default: Some(call),
+            object: false,
+            copy: Some(copy_fn::<T>()),
         });
         self
     }
@@ -496,6 +555,50 @@ impl EngineClass {
     }
 }
 
+fn handle_fn<T: Any + Clone>(
+    call: impl Fn(T, &Objects, &[Value]) -> Result<Vec<Value>, String> + 'static,
+) -> PartFn {
+    Rc::new(move |part, objects, args| call(downcast_mut::<T>(part)?.clone(), objects, args))
+}
+
+fn copy_fn<T: Any + Clone>() -> CopyFn {
+    Rc::new(|part| {
+        part.downcast_ref::<T>()
+            .map(|t| Box::new(t.clone()) as Box<dyn Any>)
+    })
+}
+
+/// Runs `f` on part `id` (`part`): borrowed, or a copy of it when `copy`
+/// is given.
+fn run_on_part(
+    state: &State,
+    id: u64,
+    part: &Part,
+    f: &PartFn,
+    copy: Option<&CopyFn>,
+    args: &[Value],
+) -> Result<Vec<Value>, String> {
+    match copy {
+        Some(copy) => {
+            let mut data = {
+                let data = part
+                    .try_borrow()
+                    .map_err(|_| "the engine part is in use".to_owned())?;
+                copy(&**data).ok_or_else(|| "the engine part isn't of this class".to_owned())?
+            };
+            let objects = state.objects(id, part, &*data);
+            f(&mut *data, &objects, args)
+        }
+        None => {
+            let mut data = part
+                .try_borrow_mut()
+                .map_err(|_| "the engine part is in use".to_owned())?;
+            let objects = state.objects(id, part, &**data);
+            f(&mut **data, &objects, args)
+        }
+    }
+}
+
 /// An engine part as an object result: its id, which C turns into its
 /// object, or nil.
 fn object_value(part: Option<EnginePart>) -> Value {
@@ -529,7 +632,7 @@ pub(crate) struct State {
     /// Each part with its engine class's name.
     parts: RefCell<HashMap<u64, (Rc<str>, Part)>>,
     /// Engine class name -> method -> default implementation.
-    defaults: RefCell<HashMap<String, HashMap<String, PartFn>>>,
+    defaults: RefCell<HashMap<String, HashMap<String, Implementation>>>,
 }
 
 impl State {
@@ -734,11 +837,15 @@ impl Lua {
         };
         for method in methods {
             let m_name = cstring(&method.name)?;
-            let call = self.part_function(method.call.clone());
+            let call = self.part_function(method.call.clone(), method.copy.clone());
             let default = match &method.default {
                 Some(f) => {
-                    defaults.insert(method.name.clone(), Rc::clone(f));
-                    self.part_function(Rc::clone(f))
+                    let implementation = Implementation {
+                        f: Rc::clone(f),
+                        copy: method.copy.clone(),
+                    };
+                    defaults.insert(method.name.clone(), implementation);
+                    self.part_function(Rc::clone(f), method.copy.clone())
                 }
                 None => {
                     defaults.remove(&method.name);
@@ -754,7 +861,7 @@ impl Lua {
             names.push(m_name);
         }
         for (name, f) in engine_own {
-            defaults.insert(name, f);
+            defaults.insert(name, Implementation { f, copy: None });
         }
         let mut c_properties = Vec::new();
         for property in properties {
@@ -906,15 +1013,11 @@ impl Lua {
     }
 
     /// A Rust function C calls with an engine part's id, then arguments.
-    fn part_function(&mut self, f: PartFn) -> ffi::RustFn {
+    fn part_function(&mut self, f: PartFn, copy: Option<CopyFn>) -> ffi::RustFn {
         let state = Rc::clone(&self.classes);
         self.keep(move |args| {
             let (id, part) = state.part_of(args)?;
-            let mut data = part
-                .try_borrow_mut()
-                .map_err(|_| "the engine part is in use".to_owned())?;
-            let objects = state.objects(id, &part, &**data);
-            f(&mut **data, &objects, &args[1..])
+            run_on_part(&state, id, &part, &f, copy.as_ref(), &args[1..])
         })
     }
 
@@ -929,52 +1032,11 @@ impl Lua {
         args: &[Value],
         conversion: Conversion,
     ) -> Result<Value, OverrideFailure> {
-        let c_method = cstring(method)?;
-        let mut flat = Vec::new();
-        for arg in args {
-            flatten(arg, &mut flat)?;
-        }
-        let mut results = Results::default();
-        let mut d = ffi::Dispatch {
-            part: part.value(),
-            method: c_method.as_ptr(),
-            args: flat.as_ptr(),
-            nargs: args.len(),
-            conversion: match conversion {
-                Conversion::Nothing => ffi::VOLYA_NOTHING,
-                Conversion::Value => ffi::VOLYA_VALUE,
-                Conversion::Integer => ffi::VOLYA_INTEGER,
-            },
-            outcome: ffi::VOLYA_CALLED,
-            read: read_results,
-            ctx: (&mut results as *mut Results).cast(),
-        };
-        // SAFETY: the state is open; everything `d` points to outlives the call.
-        let status = unsafe { ffi::volya_dispatch_protected(self.state.as_ptr(), &mut d) };
-        self.check(status)?;
-        if let Some(message) = results.error {
-            return Err(api_error(message).into());
-        }
-        let first = results.values.into_iter().next().unwrap_or(Value::Nil);
-        match d.outcome {
-            ffi::VOLYA_CALLED => Ok(first),
-            ffi::VOLYA_FAILED => {
-                let message = match first {
-                    Value::String(s) => String::from_utf8_lossy(&s).into_owned(),
-                    v => format!("{v:?}"),
-                };
-                Err(OverrideFailure {
-                    log: (message != NOT_LOGGED).then(|| message.clone()),
-                    error: Error {
-                        kind: ErrorKind::Fatal,
-                        message: format!("LUA error: {message}"),
-                    },
-                })
-            }
-            ffi::VOLYA_NO_OBJECT | ffi::VOLYA_NOT_OVERRIDDEN => {
-                self.run_default(part, method, args, conversion)
-            }
-            outcome => Err(api_error(format!("unknown engine call outcome {outcome}")).into()),
+        // SAFETY: the state is open.
+        let called = unsafe { dispatch_on(self.state.as_ptr(), part, method, args, conversion)? };
+        match called {
+            Some(value) => Ok(value),
+            None => self.run_default(part, method, args, conversion),
         }
     }
 
@@ -1003,12 +1065,15 @@ impl Lua {
             .and_then(|methods| methods.get(method))
             .cloned()
             .ok_or_else(|| api_error(format!("{class}.{method} has no default implementation")))?;
-        let mut borrowed = data
-            .try_borrow_mut()
-            .map_err(|_| api_error("the engine part is in use"))?;
-        let objects = self.classes.objects(part.0, &data, &**borrowed);
         let running = crate::Running::enter(self.state.as_ptr());
-        let results = default(&mut **borrowed, &objects, args);
+        let results = run_on_part(
+            &self.classes,
+            part.0,
+            &data,
+            &default.f,
+            default.copy.as_ref(),
+            args,
+        );
         drop(running);
         let results = results.map_err(api_error)?;
         Ok(match conversion {
@@ -1028,4 +1093,86 @@ impl Lua {
     pub fn engine_parts(&self) -> usize {
         self.classes.parts.borrow().len()
     }
+}
+
+/// Makes engine call `method` on `part` on `l` (5.2): the override's
+/// result as `conversion` makes it (5.3), or `None` when the script object
+/// is gone or its class doesn't override the method.
+///
+/// # Safety
+/// `l` is an open state (or a thread of one).
+unsafe fn dispatch_on(
+    l: *mut ffi::LuaState,
+    part: EnginePart,
+    method: &str,
+    args: &[Value],
+    conversion: Conversion,
+) -> Result<Option<Value>, OverrideFailure> {
+    let c_method = cstring(method)?;
+    let mut flat = Vec::new();
+    for arg in args {
+        flatten(arg, &mut flat)?;
+    }
+    let mut results = Results::default();
+    let mut d = ffi::Dispatch {
+        part: part.value(),
+        method: c_method.as_ptr(),
+        args: flat.as_ptr(),
+        nargs: args.len(),
+        conversion: match conversion {
+            Conversion::Nothing => ffi::VOLYA_NOTHING,
+            Conversion::Value => ffi::VOLYA_VALUE,
+            Conversion::Integer => ffi::VOLYA_INTEGER,
+        },
+        outcome: ffi::VOLYA_CALLED,
+        read: read_results,
+        ctx: (&mut results as *mut Results).cast(),
+    };
+    // SAFETY: the caller's contract; everything `d` points to outlives the
+    // call.
+    let status = unsafe { ffi::volya_dispatch_protected(l, &mut d) };
+    // SAFETY: the caller's contract.
+    unsafe { crate::check_status(l, status)? };
+    if let Some(message) = results.error {
+        return Err(api_error(message).into());
+    }
+    let first = results.values.into_iter().next().unwrap_or(Value::Nil);
+    match d.outcome {
+        ffi::VOLYA_CALLED => Ok(Some(first)),
+        ffi::VOLYA_FAILED => {
+            let message = match first {
+                Value::String(s) => String::from_utf8_lossy(&s).into_owned(),
+                v => format!("{v:?}"),
+            };
+            Err(OverrideFailure {
+                log: (message != NOT_LOGGED).then(|| message.clone()),
+                error: Error {
+                    kind: ErrorKind::Fatal,
+                    message: format!("LUA error: {message}"),
+                },
+            })
+        }
+        ffi::VOLYA_NO_OBJECT | ffi::VOLYA_NOT_OVERRIDDEN => Ok(None),
+        outcome => Err(api_error(format!("unknown engine call outcome {outcome}")).into()),
+    }
+}
+
+/// Makes engine call `method` on `part` (5.2) from inside a Rust function
+/// Lua is calling or a default implementation an engine call runs,
+/// re-entering the state as [`crate::call_kept_within`] does: the
+/// override's result as `conversion` makes it (5.3), or `None` when the
+/// script object is gone or its class doesn't override the method, for the
+/// caller to run the engine's own behaviour. `Err` outside one.
+pub(crate) fn dispatch_within(
+    part: EnginePart,
+    method: &str,
+    args: &[Value],
+    conversion: Conversion,
+) -> Result<Option<Value>, OverrideFailure> {
+    let Some(l) = crate::running_state() else {
+        return Err(api_error("no Lua state is running Rust code").into());
+    };
+    // SAFETY: a running state is open: it is running the Rust code that
+    // called this.
+    unsafe { dispatch_on(l, part, method, args, conversion) }
 }

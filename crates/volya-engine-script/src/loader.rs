@@ -261,6 +261,8 @@ pub struct Scripts {
     pub(crate) relations_state: Option<crate::relations::Registered>,
     /// The action planner, once registered ([`crate::action_planner`]).
     pub(crate) action_planner_state: Option<crate::action_planner::Registered>,
+    /// Script API G1's context ([`crate::script_windows`]).
+    pub(crate) script_windows_state: Option<crate::script_windows::Registered>,
 }
 
 impl Scripts {
@@ -342,6 +344,7 @@ impl Scripts {
             effects_and_weather_state: None,
             relations_state: None,
             action_planner_state: None,
+            script_windows_state: None,
         })
     }
 

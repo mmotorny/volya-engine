@@ -1003,11 +1003,24 @@ impl Console {
     /// of the single-player game (Volya Engine plays no other); an index
     /// into [`ACTIONS`].
     pub fn bound_action(&self, code: u16) -> Option<usize> {
+        self.bound_action_in(code, true)
+    }
+
+    /// The action of the key with code `code` as rule 1 of
+    /// console-key-bindings.md section 5 finds it in a single-player game
+    /// (`single`, also before any game) or a multiplayer one: counting only
+    /// actions of any game and of that game's kind.
+    pub fn bound_action_in(&self, code: u16, single: bool) -> Option<usize> {
         let key = KEYS.iter().position(|(_, c)| *c == code)?;
+        let other = if single {
+            ActionKind::Multi
+        } else {
+            ActionKind::Single
+        };
         self.slots
             .iter()
             .zip(ACTIONS)
-            .position(|(slots, (_, kind))| *kind != ActionKind::Multi && slots.contains(&Some(key)))
+            .position(|(slots, (_, kind))| *kind != other && slots.contains(&Some(key)))
     }
 
     /// The primary and secondary key names of action `action` (an index

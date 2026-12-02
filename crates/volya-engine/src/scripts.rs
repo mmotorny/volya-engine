@@ -229,7 +229,7 @@ fn window_files(data: &GameData, resolution: Resolution) -> WindowFiles {
         textures: data.descriptions.clone(),
         strings: Some(Arc::clone(&data.strings)),
         fonts_created: true,
-        windows: Vec::new(),
+        ..WindowFiles::default()
     }
 }
 

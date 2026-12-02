@@ -328,8 +328,8 @@ struct CustomStaticPart {
     key: u64,
 }
 
-/// A `CDialogHolder`'s engine part. TODO(#1506): G1's `GetHolder` hands
-/// these to scripts.
+/// A `CDialogHolder`'s engine part, as G1's `GetHolder` hands it to
+/// scripts.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct HolderPart(pub Holder);
 

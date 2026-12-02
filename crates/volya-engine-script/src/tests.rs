@@ -1841,3 +1841,131 @@ mod hud {
         assert!(failures.is_empty(), "{}", failures.join("\n"));
     }
 }
+
+/// The script windows' checks, one test per section of
+/// docs/behavior/script-api-script-windows-base-events-and-keys.md (all of
+/// them run in [`selftest`] too, on every target).
+mod script_windows {
+    use crate::selftest::script_windows as checks;
+
+    fn section(f: fn() -> Result<(), String>) {
+        if let Err(failures) = f() {
+            panic!("{failures}");
+        }
+    }
+
+    #[test]
+    fn registered() {
+        section(checks::registered);
+    }
+
+    #[test]
+    fn ui_events() {
+        section(checks::ui_events);
+    }
+
+    #[test]
+    fn dik() {
+        section(checks::dik);
+    }
+
+    #[test]
+    fn bindings() {
+        section(checks::bindings);
+    }
+
+    #[test]
+    fn dik_to_bind() {
+        section(checks::dik_to_bind);
+    }
+
+    #[test]
+    fn initial() {
+        section(checks::initial);
+    }
+
+    #[test]
+    fn rectangle() {
+        section(checks::rectangle);
+    }
+
+    #[test]
+    fn shown() {
+        section(checks::shown);
+    }
+
+    #[test]
+    fn children() {
+        section(checks::children);
+    }
+
+    #[test]
+    fn name_and_font() {
+        section(checks::name_and_font);
+    }
+
+    #[test]
+    fn post_process() {
+        section(checks::post_process);
+    }
+
+    #[test]
+    fn updates() {
+        section(checks::updates);
+    }
+
+    #[test]
+    fn keyboard() {
+        section(checks::keyboard);
+    }
+
+    #[test]
+    fn mouse() {
+        section(checks::mouse);
+    }
+
+    #[test]
+    fn messages() {
+        section(checks::messages);
+    }
+
+    #[test]
+    fn dialogs() {
+        section(checks::dialogs);
+    }
+
+    #[test]
+    fn making() {
+        section(checks::making);
+    }
+
+    #[test]
+    fn register() {
+        section(checks::register);
+    }
+
+    #[test]
+    fn callbacks() {
+        section(checks::callbacks);
+    }
+
+    #[test]
+    fn lookups() {
+        section(checks::lookups);
+    }
+
+    #[test]
+    fn load() {
+        section(checks::load);
+    }
+
+    #[test]
+    fn overridable() {
+        section(checks::overridable);
+    }
+
+    #[test]
+    fn never_called() {
+        section(checks::never_called);
+    }
+}

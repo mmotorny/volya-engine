@@ -217,5 +217,5 @@ fn a_new_games_calls_into_the_shipped_scripts() {
     for f in &failures {
         eprintln!("not loaded: {} ({})", f.name, f.message);
     }
-    assert_eq!(STAND_IN_BASES.len(), 5);
+    assert_eq!(STAND_IN_BASES.len(), 4);
 }

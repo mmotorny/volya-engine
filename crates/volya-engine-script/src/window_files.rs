@@ -11,9 +11,11 @@
 //!
 //! The windows the readers build are records in [`WindowFiles::windows`]:
 //! which kind, the description read, the rectangle, font and name of the
-//! window reading (W), where each is attached. What each window then does
-//! with its description belongs to specs G1, G2 and G5, as the window
-//! classes' members do (TODO(#207), TODO(#208)).
+//! window reading (W), where each is attached. What a window does as a
+//! window (its members, updates, keys, mouse and messages) is G1's
+//! ([`crate::script_windows`], which registers `CUIWindow` and
+//! `CUIScriptWnd`); what each control does with its description belongs to
+//! specs G2 and G5 (TODO(#208)).
 
 use std::cell::RefCell;
 use std::io;
@@ -26,6 +28,7 @@ use volya_engine_core::ui::{find_ui_file, read_ui_file};
 use volya_engine_formats::cp1251;
 use volya_engine_formats::text::font::UiFont;
 use volya_engine_formats::text::string_table::StringTable;
+use volya_engine_formats::ui::Color;
 use volya_engine_formats::ui::layout::{FontDesc, Rect, StaticDesc, WindowDesc, font_attr};
 use volya_engine_formats::ui::texture_desc::{TextureDesc, TextureDescriptions};
 use volya_engine_formats::ui::{ColorDefs, Resolution, float_attr};
@@ -34,6 +37,7 @@ use volya_engine_formats::xml::{self, Document, Element};
 use crate::classes::{EngineClass, EnginePart, ObjectMaker, Objects, Operand};
 use crate::hud::Holder;
 use crate::loader::{Scripts, Trees};
+use crate::script_windows::Dialog;
 use crate::services::{EngineServices, Fatal, report_fatal};
 use crate::values::Frect;
 use crate::{Error, Value};
@@ -76,15 +80,52 @@ pub enum WindowKind {
     TextItem,
 }
 
+impl WindowKind {
+    /// The engine class scripts see a window of this kind as (3.2; `None`
+    /// for a scroll view's text item, which no method returns).
+    pub fn class(self) -> Option<&'static str> {
+        use WindowKind::*;
+        Some(match self {
+            Window | KeyBindingList => "CUIWindow",
+            ScriptWindow => "CUIScriptWnd",
+            Static | AnimatedStatic => "CUIStatic",
+            CheckButton => "CUICheckButton",
+            Button => "CUIButton",
+            ThreeStateButton => "CUI3tButton",
+            EditBox | KeyEntryBox => "CUIEditBox",
+            FrameWindow => "CUIFrameWindow",
+            FrameLine => "CUIFrameLineWnd",
+            Label => "CUILabel",
+            IntegerSpinBox => "CUISpinNum",
+            NumberSpinBox => "CUISpinFlt",
+            TextSpinBox => "CUISpinText",
+            ComboBox => "CUIComboBox",
+            ListWindow => "CUIListWnd",
+            ScrollView => "CUIScrollView",
+            TabControl => "CUITabControl",
+            TrackBar => "CUITrackBar",
+            ProgressBar => "CUIProgressBar",
+            TitleMenuItemList => "CUIMMShniaga",
+            ServerList => "CServerList",
+            MapList => "CUIMapList",
+            MapInformation => "CUIMapInfo",
+            TextItem => return None,
+        })
+    }
+}
+
 /// One window the readers built or scripts constructed.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Window {
     pub kind: WindowKind,
     /// The rectangle relative to the parent (UL 4.1).
     pub rect: Rect,
-    /// The font of the window reading (UL 4.2).
-    pub font: Option<FontDesc>,
-    /// The window name: `window_name`'s value, or `auto_static_<n>`.
+    /// The font (UL 4.2, G1 3.5): the window reading's, or `SetFont`'s.
+    pub font: Option<UiFont>,
+    /// The font colour of the window reading (UL 4.2).
+    pub font_color: Option<Color>,
+    /// The window name: `window_name`'s value, `auto_static_<n>`, or
+    /// `SetWindowName`'s (G1 3.5).
     pub name: Option<String>,
     /// The element the window was read from, as G1, G2 and G5 interpret it.
     pub description: Option<Element>,
@@ -105,16 +146,38 @@ pub struct Window {
     pub shown: bool,
     pub enabled: bool,
     /// The holder that started the dialog window (G1 4.1; G4 5.2 step 5),
-    /// until stopped.
+    /// until stopped, or the one `SetHolder` set.
     pub holder: Option<Holder>,
+    /// Marked for post-process mode (G1 3.6).
+    pub post_process: bool,
+    /// The window `Register` made its message target (G1 3.7, 5.2); none:
+    /// the parent.
+    pub message_target: Option<WindowId>,
+    /// The child holding the window's keyboard capture, and its mouse
+    /// capture (G1 3.7; controls set them, G2).
+    pub keyboard_capture: Option<WindowId>,
+    pub mouse_capture: Option<WindowId>,
+    /// "Cursor over": the engine time it began (G1 3.7).
+    pub cursor_over: Option<u32>,
+    /// The engine time of the previous left press (G1 3.7).
+    pub left_press: Option<u32>,
+    /// A dialog window's state (G1 4).
+    pub dialog: Option<Dialog>,
+    /// A script window's script object (G1 5.1), which engine calls look
+    /// overrides up on.
+    pub script: Option<EnginePart>,
+    /// Destroyed (G1 3.4); the record stays.
+    pub destroyed: bool,
 }
 
 impl Window {
-    fn new(kind: WindowKind) -> Self {
+    /// A window in the initial state of G1 3.1.
+    pub fn new(kind: WindowKind) -> Self {
         Window {
             kind,
             rect: Rect::default(),
             font: None,
+            font_color: None,
             name: None,
             description: None,
             parent: None,
@@ -125,6 +188,26 @@ impl Window {
             shown: kind != WindowKind::ScriptWindow,
             enabled: kind != WindowKind::ScriptWindow,
             holder: None,
+            post_process: false,
+            message_target: None,
+            keyboard_capture: None,
+            mouse_capture: None,
+            cursor_over: None,
+            left_press: None,
+            dialog: None,
+            script: None,
+            destroyed: false,
+        }
+    }
+
+    /// The font and colour of a window reading (UL 4.2): a font given
+    /// replaces the window's, the colour is the reading's.
+    fn read_font(&mut self, font: Option<&FontDesc>) {
+        if let Some(d) = font {
+            if d.font.is_some() {
+                self.font = d.font;
+            }
+            self.font_color = Some(d.color);
         }
     }
 }
@@ -148,6 +231,16 @@ pub struct WindowFiles {
     /// Every window built or constructed, by [`WindowId`]; none is ever
     /// removed (believed, 3.1: a window with a nil parent stays allocated).
     pub windows: Vec<Window>,
+    /// The main-menu object's list of windows in post-process mode (G1
+    /// 3.6), in order.
+    pub post_process: Vec<WindowId>,
+    /// The mouse cursor's position in UI units (UL 3), which the engine
+    /// keeps, and whether it is shown (G1 3.7).
+    pub cursor: [f32; 2],
+    pub cursor_shown: bool,
+    /// The device frame in which a left press last became a double click
+    /// (G1 3.7).
+    pub double_click_frame: Option<u32>,
 }
 
 impl Default for WindowFiles {
@@ -160,6 +253,10 @@ impl Default for WindowFiles {
             strings: None,
             fonts_created: false,
             windows: Vec::new(),
+            post_process: Vec::new(),
+            cursor: [0.0, 0.0],
+            cursor_shown: false,
+            double_click_frame: None,
         }
     }
 }
@@ -756,7 +853,7 @@ fn build(
         .map_err(|err| c.stop(function, line!(), &err.to_string(), &[&e.name]))?;
     let mut window = Window::new(kind);
     window.rect = r.rect;
-    window.font = r.font;
+    window.read_font(r.font.as_ref());
     window.name = r.name;
     window.description = Some(e.clone());
     let id = files.add(window);
@@ -785,7 +882,7 @@ fn add_auto_statics(
     {
         let mut window = Window::new(WindowKind::Static);
         window.rect = s.window.rect();
-        window.font = s.window.font.clone();
+        window.read_font(s.window.font.as_ref());
         window.name = Some(format!("auto_static_{n}"));
         window.description = Some(element.clone());
         window.owned = true;
@@ -935,9 +1032,7 @@ fn reader_class(ctx: &Context) -> EngineClass {
             .map_err(|err| c.stop(function, line!(), &err.to_string(), &[&path]))?;
         let target = &mut files.windows[window];
         target.rect = w.rect();
-        if w.font.is_some() {
-            target.font = w.font.clone();
-        }
+        target.read_font(w.font.as_ref());
         if w.window_name.is_some() {
             target.name = w.window_name.clone();
         }
@@ -1001,29 +1096,13 @@ fn tex_info_class() -> EngineClass {
         })
 }
 
-/// `CUIWindow` and `CUIScriptWnd`, constructible as windows of their own
-/// (scripts derive from them and pass their objects as windows, 3.3), and
-/// the classes of [`WINDOW_CLASSES`]. Their members and the rest of their
-/// hierarchy are G1's and G2's (TODO(#207), TODO(#208)).
-fn window_classes(ctx: &Context) -> Vec<EngineClass> {
-    let constructed = |kind: WindowKind| {
-        let c = ctx.clone();
-        move |_: EnginePart, _: &[Value]| -> Result<WindowPart, String> {
-            Ok(WindowPart(c.files.borrow_mut().add(Window::new(kind))))
-        }
-    };
-    let mut classes = vec![
-        EngineClass::new("CUIWindow").constructor(0, |_| Some(0), constructed(WindowKind::Window)),
-        EngineClass::new("CUIScriptWnd")
-            .base("CUIWindow")
-            .constructor(0, |_| Some(0), constructed(WindowKind::ScriptWindow)),
-    ];
-    classes.extend(
-        WINDOW_CLASSES
-            .iter()
-            .map(|name| EngineClass::new(name).base("CUIWindow")),
-    );
-    classes
+/// The classes of [`WINDOW_CLASSES`], derived from G1's `CUIWindow`. Their
+/// members and the rest of their hierarchy are G2's (TODO(#208)).
+fn window_classes() -> Vec<EngineClass> {
+    WINDOW_CLASSES
+        .iter()
+        .map(|name| EngineClass::new(name).base("CUIWindow"))
+        .collect()
 }
 
 /// Moves the hidden registration into `game`, made unless another spec
@@ -1050,7 +1129,8 @@ fn texture<'a>(
 }
 
 fn register(scripts: &mut Scripts, ctx: &Context) -> Result<(), Error> {
-    for class in window_classes(ctx) {
+    crate::script_windows::register(scripts, Rc::clone(&ctx.services), Rc::clone(&ctx.files))?;
+    for class in window_classes() {
         scripts.register_class(class)?;
     }
     scripts.register_class(reader_class(ctx))?;
@@ -1148,7 +1228,9 @@ impl Scripts {
 
     /// Registers the window description files' names (1) over `files`,
     /// reading the game's files over `trees` and reporting fatal errors to
-    /// the console of `services`: before [`Scripts::load_globals`].
+    /// the console of `services`: before [`Scripts::load_globals`]. The
+    /// windows' own names (script API G1, [`crate::script_windows`]) come
+    /// first, over the same windows.
     pub fn register_window_files(
         &mut self,
         services: Rc<RefCell<EngineServices>>,
