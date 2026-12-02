@@ -1,6 +1,7 @@
 # SPDX-FileCopyrightText: 2026 Maksym Motorny
 # SPDX-License-Identifier: BSD-3-Clause
 
+load("@crates//:defs.bzl", "all_crate_deps")
 load("@rules_rust//rust:defs.bzl", "rust_binary", "rust_library", "rust_test")
 
 package(default_visibility = ["//visibility:public"])
@@ -13,6 +14,7 @@ rust_library(
         ["src/**/*.rs"],
         exclude = ["src/main.rs"],
     ),
+    deps = all_crate_deps(normal = True),
 )
 
 rust_test(
@@ -26,7 +28,7 @@ rust_binary(
     # `bazel run //tools/devserver` serves the dev site.
     data = ["//platforms/web:site_dev"],
     env = {"VOLYA_SITE": "$(rootpath //platforms/web:site_dev)"},
-    deps = [":volya-engine-devserver"],
+    deps = all_crate_deps(normal = True) + [":volya-engine-devserver"],
 )
 
 # This package's files, for the checks that read the tree (//:all_files).

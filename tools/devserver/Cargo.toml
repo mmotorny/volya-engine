@@ -12,3 +12,7 @@ publish = false
 [lints]
 workspace = true
 
+
+[dependencies]
+rcgen.workspace = true
+rustls.workspace = true

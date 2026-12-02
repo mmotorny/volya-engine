@@ -5,11 +5,13 @@ use std::net::TcpListener;
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::Arc;
+use std::thread;
 
-use volya_engine_devserver::{BASE, Server};
+use volya_engine_devserver::{BASE, Server, tls};
 
 const USAGE: &str = "\
 Usage: volya-engine-devserver [--root DIR] [--tests DIR] [--installer DIR] [--port PORT]
+       [--https-port PORT]
 
 Serves --root (default: dist; under `bazel run //tools/devserver`, the dev
 site) under /volya-engine/ like GitHub Pages, and the
@@ -18,7 +20,10 @@ browser test suites (default: tests/browser, if present) under
 and print its report here. --installer serves a GOG installer directory to
 tests (default: $VOLYA_GOG_INSTALLER, if set). Frames suites dump are written
 under $VOLYA_DUMP_DIR, if set, and an earlier run's dumps in
-$VOLYA_COMPARE_DIR, if set, are served for suites to compare with.";
+$VOLYA_COMPARE_DIR, if set, are served for suites to compare with.
+--https-port also serves the same over HTTPS on PORT at every address of
+this computer, for a tethered iPhone, with a self-signed certificate made at
+start (a driven session accepts it with acceptInsecureCerts).";
 
 fn main() -> ExitCode {
     match run() {
@@ -43,6 +48,7 @@ fn run() -> Result<(), String> {
     ))
     .filter(|d| d.is_dir());
     let mut port = 8080u16;
+    let mut https_port = None;
     let mut installer = std::env::var_os("VOLYA_GOG_INSTALLER").map(PathBuf::from);
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
@@ -52,6 +58,13 @@ fn run() -> Result<(), String> {
             "--tests" => tests = Some(value()?.into()),
             "--installer" => installer = Some(value()?.into()),
             "--port" => port = value()?.parse().map_err(|e| format!("--port: {e}"))?,
+            "--https-port" => {
+                https_port = Some(
+                    value()?
+                        .parse::<u16>()
+                        .map_err(|e| format!("--https-port: {e}"))?,
+                );
+            }
             "-h" | "--help" => {
                 println!("{USAGE}");
                 return Ok(());
@@ -87,9 +100,24 @@ fn run() -> Result<(), String> {
     };
     let listener = TcpListener::bind(("localhost", port))
         .map_err(|e| format!("bind localhost:{port}: {e}"))?;
+    let server = Arc::new(server);
+    if let Some(https_port) = https_port {
+        let (config, _) = tls::self_signed()?;
+        // The unspecified IPv6 address takes IPv4 too (dual-stack), so the
+        // phone reaches it at the Mac's LAN or cable link-local address.
+        let tls_listener = TcpListener::bind(("::", https_port))
+            .map_err(|e| format!("bind port {https_port}: {e}"))?;
+        let server = Arc::clone(&server);
+        thread::spawn(move || {
+            if let Err(error) = server.run_tls(tls_listener, config) {
+                eprintln!("volya-engine-devserver: HTTPS: {error}");
+            }
+        });
+        println!("Serving HTTPS at https://<this computer's address>:{https_port}{BASE}");
+    }
     println!(
         "Serving {} at http://localhost:{port}{BASE}",
         root.display()
     );
-    server.run(listener).map_err(|e| e.to_string())
+    server.run_shared(listener).map_err(|e| e.to_string())
 }
