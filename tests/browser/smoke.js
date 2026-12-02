@@ -1014,6 +1014,66 @@ export const tests = {
     }
   },
 
+  "Settings offers Keep screen awake (off by default): on, it takes the wake lock and again at the next activation once lost; off, releases it": async () => {
+    localStorage.removeItem("volya-engine.keep-awake");
+    assertEqual(volya.wakeLock.keepAwakeEnabled(), false, "Keep screen awake should default to off");
+    // A stand-in lock: Safari's refusal without a gesture, and the browser's
+    // release when hidden, are the cases to see.
+    let grant = true;
+    const requests = [];
+    const sentinels = [];
+    Object.defineProperty(navigator, "wakeLock", {
+      configurable: true,
+      value: {
+        request: async (type) => {
+          requests.push(type);
+          if (!grant) throw new DOMException("no user activation", "NotAllowedError");
+          const sentinel = { released: false, release: async () => void (sentinel.released = true) };
+          sentinels.push(sentinel);
+          return sentinel;
+        },
+      },
+    });
+    try {
+      await volya.showSettings();
+      const panel = [...document.querySelectorAll("#game .panel")].find((p) => p.querySelector(".label")?.textContent === "Screen");
+      assert(panel, "no Screen panel");
+      const toggle = panel.querySelector('.switch input[type="checkbox"]');
+      assertEqual(panel.querySelector(".switch strong")?.textContent, "Keep screen awake", "the option's name");
+      assertEqual(panel.querySelector(".note")?.textContent, "Stops the screen from dimming and locking while the app is open.", "the description");
+      assertEqual(toggle.checked, false, "unchecked by default");
+      dispatchEvent(new Event("click"));
+      assertEqual(requests.length, 0, "asked while off");
+
+      toggle.click();
+      await until(() => volya.wakeLock.wakeLockHeld(), "the lock taken when turned on");
+      assertEqual([requests, localStorage.getItem("volya-engine.keep-awake")], [["screen"], "1"], "turned on");
+
+      // Lost (the page hidden): refused without a gesture, taken at the next one.
+      sentinels[0].released = true;
+      grant = false;
+      dispatchEvent(new KeyboardEvent("keydown", { key: "a" }));
+      await until(() => requests.length === 2, "asked again at a key");
+      await sleep(0);
+      assert(!volya.wakeLock.wakeLockHeld(), "held though refused");
+      grant = true;
+      dispatchEvent(new Event("touchend"));
+      await until(() => volya.wakeLock.wakeLockHeld(), "the lock taken again at a tap");
+      dispatchEvent(new Event("pointerup"));
+      await sleep(0);
+      assertEqual(requests.length, 3, "asked while held");
+
+      toggle.click();
+      assertEqual([sentinels[1].released, localStorage.getItem("volya-engine.keep-awake"), volya.wakeLock.wakeLockHeld()], [true, "0", false], "turned off");
+      dispatchEvent(new Event("click"));
+      await sleep(0);
+      assertEqual(requests.length, 3, "asked after turned off");
+    } finally {
+      delete navigator.wakeLock;
+      localStorage.removeItem("volya-engine.keep-awake");
+    }
+  },
+
   "diagnostic log: it records; logs builds a DEFLATE .zip with its trace and the game's log": async () => {
     const panel = await openSettingsLogs();
     assert(sendLogsToggle(panel) && !panel.hidden, "no Logs panel");

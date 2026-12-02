@@ -64,6 +64,12 @@ if (state.logUpload) {
   delete globalThis.volyaUploadStatus;
 }
 
+// Keep screen awake (#1437): shown, off unless the state says; the board
+// never takes the real lock.
+globalThis.volyaWakeLockSupported = true;
+globalThis.volyaKeepAwake = Boolean(state.keepAwake);
+Object.defineProperty(navigator, "wakeLock", { configurable: true, value: undefined });
+
 // Whether an import finished here before (the localStorage mark in game-ui.js).
 globalThis.volyaImportedBefore = Boolean(state.deleted);
 

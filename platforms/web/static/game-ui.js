@@ -12,12 +12,13 @@
 // menu's last item).
 //
 // Home holds Play only; secondary actions (an update offer, Settings) sit at
-// the bottom, away from it. Settings holds updates, the logs and,
+// the bottom, away from it. Settings holds updates, the screen, the logs and,
 // in a danger zone, deleting the game's saves and settings
 // and deleting the import.
 
 import { SHARE_ICON, canOffer, chromium, install, installed, platform } from "./install.js";
 import * as diagnostics from "./diagnostics.js";
+import { keepAwakeEnabled, setKeepAwake, wakeLockSupported } from "./wake-lock.js";
 import { clearPendingLogs, onUploadStatus, sendLogsEnabled, setSendLogsEnabled, uploadStatus } from "./log-upload.js";
 import {
   DEFAULT_VR_FOVEATION,
@@ -1088,6 +1089,23 @@ function vrPanel(onChanged = () => {}) {
 }
 
 /**
+ * Screen (#1437): Keep screen awake, off by default, shown only where the
+ * Screen Wake Lock API exists (wake-lock.js).
+ */
+function screenPanel() {
+  if (!wakeLockSupported()) return null;
+  const toggleInput = element("input", { type: "checkbox", checked: keepAwakeEnabled() });
+  toggleInput.addEventListener("change", () => setKeepAwake(toggleInput.checked));
+  return element(
+    "div",
+    { className: "panel" },
+    element("p", { className: "label", textContent: "Screen" }),
+    element("label", { className: "switch" }, toggleInput, element("span", {}, element("strong", { textContent: "Keep screen awake" }))),
+    element("p", { className: "note", textContent: "Stops the screen from dimming and locking while the app is open." }),
+  );
+}
+
+/**
  * Logs (#1298, #1307): opt-in automatic upload of each gameplay session's game
  * and performance logs when a game ends (always shown in Settings so the player
  * can opt in before launching), with live upload status and last-sent timestamp
@@ -1247,7 +1265,8 @@ function importSection(status, hasUserData) {
 }
 
 /**
- * Settings: updates, VR (where supported), the logs and, in a danger zone,
+ * Settings: updates, the screen (where the wake lock exists), VR (where
+ * supported), the logs and, in a danger zone,
  * the player's saves and settings and the game files.
  */
 async function showSettings() {
@@ -1321,6 +1340,7 @@ async function showSettings() {
         : null,
       check,
     ),
+    screenPanel(),
     vrSettings?.panel ?? null,
     logs.panel,
   );

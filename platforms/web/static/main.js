@@ -16,6 +16,7 @@ import "./install.js";
 import { startUpdates, versionText } from "./update.js";
 import * as diagnostics from "./diagnostics.js";
 import * as logUpload from "./log-upload.js";
+import * as wakeLock from "./wake-lock.js";
 import { ensureIsolated } from "./isolation.js";
 import { createRing, ringTarget } from "./audio-ring.js";
 import { createXr } from "./xr.js";
@@ -483,6 +484,7 @@ globalThis.volya = {
   audioState: () => audio?.state,
   diagnostics,
   logUpload,
+  wakeLock,
   updates,
   get engineBuild() {
     return engineBuild;
@@ -665,6 +667,8 @@ try {
   if (isolated) output = await connectAudio(audio);
   const resume = () => document.visibilityState === "visible" && !xr?.isHidden() && audio.state !== "running" && audio.resume();
   for (const event of ["pointerdown", "keydown", "touchend"]) addEventListener(event, resume);
+  // Keep screen awake, where the player turned it on (#1437).
+  wakeLock.startWakeLock();
   await import("./game-ui.js").then((ui) => ui.start(call, updates, { isolated }));
 } catch (error) {
   // The same panel as the interface's other problems, drawn without the engine.
