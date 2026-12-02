@@ -61,6 +61,24 @@ impl FlightSettings {
     }
 }
 
+/// A weapon section's `hit_probability_gd_novice`, `_gd_stalker`,
+/// `_gd_veteran` and `_gd_master`, each 1 when absent (4.4, values); an
+/// error without the section.
+pub fn weapon_hit_probabilities(system: &Config, section: &str) -> io::Result<[f32; 4]> {
+    let s = system.section(section).ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("no section [{section}]"),
+        )
+    })?;
+    Ok(
+        ["gd_novice", "gd_stalker", "gd_veteran", "gd_master"].map(|d| {
+            let key = format!("hit_probability_{d}");
+            s.get(&key).flatten().map_or(1.0, value::float)
+        }),
+    )
+}
+
 /// A bullet in flight (1.2).
 #[derive(Clone, Debug, PartialEq)]
 pub struct FlyingBullet {

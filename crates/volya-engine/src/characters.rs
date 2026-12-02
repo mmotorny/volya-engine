@@ -310,6 +310,17 @@ impl<'a> Characters<'a> {
         }
     }
 
+    /// The `hit_probability_factor` of `record`'s specific character
+    /// (bullet-flight.md 4.4 step 1; 1 when the element is absent), as
+    /// `start_dialog` finds it; 1 for a record without one, as for an
+    /// absent element.
+    pub fn hit_probability_factor(&mut self, record: &ObjectRecord) -> io::Result<f32> {
+        match trader_like(record).map(|t| t.specific_character.as_str()) {
+            Some(id) if !id.is_empty() => Ok(self.specific_character(id)?.hit_probability_factor),
+            _ => Ok(1.0),
+        }
+    }
+
     /// The voice prefix of `record`'s character as it comes online (script
     /// API T 6.5): its specific character's `snd_config`
     /// (character-descriptions.md), as `start_dialog` finds it; empty for

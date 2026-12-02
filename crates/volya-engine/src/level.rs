@@ -2268,6 +2268,9 @@ pub struct NewGameLoad {
     /// Its model, not drawn, as its game object in the scripts carries it
     /// ([`objects::undrawn_model`]).
     player_model: Option<Rc<(LoadedModel, Names)>>,
+    /// The stalkers' `hit_probability_factor` as they came online
+    /// ([`LevelBullets::factors`]).
+    hit_probability_factors: HashMap<u16, f32>,
     footsteps: Option<PlayerFootsteps>,
     /// The level's lights, glows and their shaders
     /// (docs/behavior/dynamic-lights.md, glows.md), and chunk 7's records
@@ -2433,6 +2436,12 @@ impl NewGameLoad {
     /// it.
     pub fn game_time(&self) -> Option<u64> {
         self.clock.as_ref().map(GameClock::time)
+    }
+
+    /// Stalker `id`'s `hit_probability_factor` as it comes online
+    /// (bullet-flight.md 4.4 step 1).
+    pub fn set_hit_probability_factor(&mut self, id: u16, factor: f32) {
+        self.hit_probability_factors.insert(id, factor);
     }
 
     /// Shares the simulation with the scripts' `alife()` (script API K):
@@ -3737,6 +3746,7 @@ impl NewGameLoad {
                 flight: Some(BulletFlight::new(flight)),
                 impacts: Some(impacts),
                 tracers: Some(tracers),
+                factors: std::mem::take(&mut self.hit_probability_factors),
                 ..LevelBullets::default()
             },
             frame_time: 0.0,
@@ -4746,9 +4756,6 @@ impl LevelScreen {
         }
     }
 
-    /// `g_game_difficulty` is `name` (player-hits.md 3 items 1, 2): the
-    /// character's immunities are read again when it changes; a missing
-    /// immunity section is fatal.
     /// The console's physics values before a frame (physics-world.md 2.3,
     /// 2.4), with the display frame time as it stands.
     pub fn set_physics_settings(&mut self, settings: PhysicsSettings) {
@@ -4794,6 +4801,16 @@ impl LevelScreen {
         self.physics.borrow_mut().take_timers()
     }
 
+    /// Stalker `id`'s `hit_probability_factor` as it comes online
+    /// (bullet-flight.md 4.4 step 1).
+    pub fn set_hit_probability_factor(&mut self, id: u16, factor: f32) {
+        self.bullets.factors.insert(id, factor);
+    }
+
+    /// `g_game_difficulty` is `name` (player-hits.md 3 items 1, 2): the
+    /// character's immunities and hit probability (bullet-flight.md 4.4)
+    /// are read again when it changes; a missing immunity section is
+    /// fatal.
     pub fn set_difficulty(&mut self, name: &str) {
         if self.difficulty.as_deref() == Some(name) {
             return;
@@ -5314,6 +5331,7 @@ impl LevelScreen {
     /// on the milliseconds the global timer advanced since the previous
     /// one.
     fn bullets_frame(&mut self) {
+        let transform = self.player_transform();
         let Some(flight) = &mut self.bullets.flight else {
             return;
         };
@@ -5337,6 +5355,16 @@ impl LevelScreen {
             })
             .collect();
         let physics = self.physics.borrow();
+        // The player, by its model where its transform places it.
+        let player = self.character.as_ref().and_then(|c| {
+            let (model, _) = self.player_model.as_deref()?;
+            Some(PlayerTarget {
+                id: c.owner.id,
+                model,
+                transform,
+                character: c,
+            })
+        });
         let mut world = BulletTargets {
             collision: &self.collision,
             world: &self.world,
@@ -5345,6 +5373,8 @@ impl LevelScreen {
             physics: &physics,
             online: &online,
             characters,
+            player,
+            factors: &self.bullets.factors,
             impacts: self.bullets.impacts.as_ref().map(|i| &i.settings),
             random: &self.random,
             crt: &mut self.dispersion.crt,
@@ -8119,6 +8149,8 @@ impl LevelScreen {
                 self.dispersion.player = Some(PlayerDispersion::read(&data.system, actor)?);
             }
             let section = &item.config.section;
+            // bullet-flight.md 4.4: its hit probabilities.
+            w.hit_probability = flight::weapon_hit_probabilities(&data.system, section)?;
             // weapon-dispersion.md 1: every weapon's dispersion keys.
             if !self.dispersion.weapons.contains_key(section) {
                 let config = Arc::new(DispersionConfig::read(&data.system, section)?);
@@ -8921,6 +8953,9 @@ struct LevelBullets {
     playing: Vec<usize>,
     /// The collide sounds the hand-overs played (4.5), for the app.
     sounds: Vec<impacts::Sound>,
+    /// Each stalker's `hit_probability_factor` (character-descriptions.md),
+    /// read as it came online (bullet-flight.md 4.4 step 1).
+    factors: HashMap<u16, f32>,
 }
 
 /// What the bullets' impacts read (bullet-impacts.md).
@@ -8966,12 +9001,24 @@ impl LevelImpacts {
 /// their instance indices.
 const SHELL_KEYS: usize = 1 << 31;
 
+/// The player's key in [`BulletTargets`].
+const PLAYER_KEY: usize = usize::MAX;
+
+/// The player as a bullet's target (bullet-flight.md 3.2 step 2, 4.2 –
+/// 4.4): its model (a skeleton form) where its transform places it, and
+/// its character with the hit probability and the weapons.
+struct PlayerTarget<'a> {
+    id: u16,
+    model: &'a LoadedModel,
+    transform: Mat4,
+    character: &'a CharacterState,
+}
+
 /// What a bullet's ray meets (bullet-flight.md 3.2): the level mesh and,
 /// of the objects with a skeleton collision form (particle-collision.md
-/// 3.3), those the crosshair's pick tests ([`crosshair`]): the online
-/// characters by their bones' shapes in their current poses and the
-/// shells by their boxes where their bodies hold them.
-// TODO(#1843): the player as a target, with the pre-test's values for it.
+/// 3.3), the player and those the crosshair's pick tests ([`crosshair`]):
+/// the online characters by their bones' shapes in their current poses and
+/// the shells by their boxes where their bodies hold them.
 struct BulletTargets<'a> {
     collision: &'a CollisionWorld,
     world: &'a LevelWorld,
@@ -8982,6 +9029,9 @@ struct BulletTargets<'a> {
     /// The online characters' instance indices, and whether each is a
     /// living stalker.
     characters: Vec<(usize, bool)>,
+    player: Option<PlayerTarget<'a>>,
+    /// The stalkers' `hit_probability_factor`, by id.
+    factors: &'a HashMap<u16, f32>,
     impacts: Option<&'a ImpactSettings>,
     /// The shared generator and the C runtime `rand` the impact response
     /// draws from (bullet-impacts.md 2.9).
@@ -8998,6 +9048,33 @@ impl BulletTargets<'_> {
         let i = volya_engine_formats::bone_physics::material(name, self.collision.materials());
         i.ok().map(|i| i as u32)
     }
+    /// The bone elements of `model` placed by `placement` in `poses` (at
+    /// rest without) that the ray from `o` along `d` enters, to `push`.
+    fn bone_elements(
+        &self,
+        model: &LoadedModel,
+        placement: &Mat4,
+        poses: Option<&[Mat4]>,
+        o: Vec3,
+        d: Vec3,
+        mut push: impl FnMut(f32, usize, u32, Vec3),
+    ) {
+        for b in 0..model.bone_count() {
+            let Some(shape) = model.bone_shape(b) else {
+                continue;
+            };
+            let bone = poses.and_then(|p| p.get(b).copied());
+            let bone = bone.unwrap_or_else(|| model.bind(b));
+            // Entered from outside: a ray starting inside a shape does not
+            // hit it (particle-collision.md 3.3).
+            let shape = PickShape::of_bone(shape, &bone, placement);
+            if let Some(at) = shape.ray(o, d).filter(|&at| at > 0.0)
+                && let Some(material) = self.bone_material(model, b)
+            {
+                push(at, b, material, shape.centre());
+            }
+        }
+    }
 }
 
 impl FlightWorld for BulletTargets<'_> {
@@ -9006,6 +9083,20 @@ impl FlightWorld for BulletTargets<'_> {
     }
 
     fn targets(&self, o: Vec3, d: Vec3, s: f32, out: &mut Vec<BulletTarget>) {
+        if let Some(p) = &self.player {
+            let h = &p.model.header;
+            let c = model_math::transform_point(&p.transform, h.sphere_centre);
+            let sphere = [c[0], c[1], c[2], h.sphere_radius];
+            if flight::sphere_distance(o, d, sphere, s).is_some() {
+                // 4.2: the living player is tested further.
+                let alive = p.character.conditions.alive();
+                out.push(BulletTarget {
+                    id: p.id,
+                    key: PLAYER_KEY,
+                    living: alive.then_some((Living::Player, sphere)),
+                });
+            }
+        }
         let objects = &self.world.objects;
         for &(k, stalker) in &self.characters {
             let i = &objects.instances[k];
@@ -9036,7 +9127,7 @@ impl FlightWorld for BulletTargets<'_> {
     }
 
     fn elements(&self, target: &BulletTarget, o: Vec3, d: Vec3, s: f32, out: &mut Vec<ElementHit>) {
-        let mut push = |distance: f32, bone: usize, material: u32, centre: Vec3| {
+        let push = |distance: f32, bone: usize, material: u32, centre: Vec3| {
             if distance <= s {
                 out.push(ElementHit {
                     distance,
@@ -9046,6 +9137,14 @@ impl FlightWorld for BulletTargets<'_> {
                 });
             }
         };
+        if target.key == PLAYER_KEY {
+            // TODO(#1893): the player's model plays no motions; its bones
+            // are at rest.
+            if let Some(p) = &self.player {
+                self.bone_elements(p.model, &p.transform, None, o, d, push);
+            }
+            return;
+        }
         if target.key >= SHELL_KEYS {
             self.physics
                 .shell_entries(target.key - SHELL_KEYS, o, d, push);
@@ -9058,36 +9157,28 @@ impl FlightWorld for BulletTargets<'_> {
             return;
         };
         let poses = self.motions.bone_poses(k);
-        for b in 0..model.bone_count() {
-            let Some(shape) = model.bone_shape(b) else {
-                continue;
-            };
-            let bone = poses.and_then(|p| p.get(b).copied());
-            let bone = bone.unwrap_or_else(|| model.bind(b));
-            // Entered from outside: a ray starting inside a shape does not
-            // hit it (particle-collision.md 3.3).
-            let shape = PickShape::of_bone(shape, &bone, &placement);
-            if let Some(at) = shape.ray(o, d).filter(|&at| at > 0.0)
-                && let Some(material) = self.bone_material(model, b)
-            {
-                push(at, b, material, shape.centre());
-            }
-        }
+        self.bone_elements(model, &placement, poses, o, d, push);
     }
 
-    // Only the player fires (TODO(#1777): a stalker holder's
-    // `hit_probability_factor`), and the player is no target yet
-    // (TODO(#1843)): the three values below are read for the player only.
-    fn holder_factor(&self, _: u16) -> f32 {
-        1.0
+    /// 4.4 step 1: a stalker holder's `hit_probability_factor`, else 1.
+    fn holder_factor(&self, holder: u16) -> f32 {
+        self.factors.get(&holder).copied().unwrap_or(1.0)
     }
 
-    fn weapon_hit_probability(&self, _: u16) -> Option<f32> {
-        None
+    /// 4.4 step 2: the weapon objects are the player's weapons, the knife
+    /// among them. TODO(#1132): the stalkers' weapons, once they fire.
+    fn weapon_hit_probability(&self, weapon: u16) -> Option<f32> {
+        let c = self.player.as_ref()?.character;
+        let item = c.inventory.items.iter().find(|i| i.id == weapon)?;
+        item.weapon.as_ref().map(|w| w.hit_probability[0])
     }
 
+    /// 4.4, values: `[actor]`'s `hit_probability_<d>` for the difficulty
+    /// set. TODO(#1913): its value where the key is absent; 1 stands in.
     fn player_hit_probability(&self) -> f32 {
-        1.0
+        let p = self.player.as_ref();
+        p.and_then(|p| p.character.hits.hit_probability)
+            .unwrap_or(1.0)
     }
 
     /// bullet-impacts.md 2: the surface normal from the triangle's
@@ -10119,6 +10210,129 @@ mod tests {
         // Stopped: factor 0 of 0 gives no piercing, and head on no
         // ricochet.
         assert!(level.bullets.flight.as_ref().unwrap().bullets().is_empty());
+    }
+
+    /// bullet-flight.md 3.2 step 2, 4.2 – 4.4: a stalker's bullet whose
+    /// ray crosses the player's bone element reaches it with the
+    /// threshold the values give: the player's hit probability (no weapon
+    /// object), the weapon's `hit_probability_gd_novice` (a weapon of the
+    /// player's) and the holder's `hit_probability_factor`.
+    #[test]
+    fn a_stalker_s_bullet_reaches_the_player_by_the_hit_probability() {
+        use crate::controls::Bindings;
+        use crate::core::movement::Settings;
+        use crate::core::weapons::{Bullet, BulletFlight, FlightSettings};
+        use volya_engine_formats::bone_physics::{Sphere, UsedShape};
+        use volya_engine_formats::gamemtl::{DYNAMIC, GameMaterial};
+        const STALKER: u16 = 7;
+        const RIFLE: u16 = 2;
+        // (player's hit probability, the rifle's gd_novice, the stalker's
+        // factor, the bullet's weapon id): whether the player is reached.
+        let reached = |player: Option<f32>, rifle: f32, factor: Option<f32>, weapon: u16| {
+            let materials = vec![GameMaterial {
+                name: "materials\\flesh".into(),
+                flags: DYNAMIC,
+                ..GameMaterial::default()
+            }];
+            let cform = volya_engine_formats::level_cform::Cform {
+                bbox_min: [-1000.0; 3],
+                bbox_max: [1000.0; 3],
+                ..Default::default()
+            };
+            let mut character = crate::inventory_screen::tests::character(&[("wpn_ak74", 2, 0)]);
+            character.hits.hit_probability = player;
+            let w = character.inventory.items[0].weapon.as_mut().unwrap();
+            w.hit_probability[0] = rifle;
+            let controls = Controls::new(Bindings::default(), Settings::default());
+            let mut level = LevelScreen::empty(controls, 0).with_character(character);
+            level.collision = Arc::new(CollisionWorld::new(cform, materials).unwrap());
+            // The player's model: one bone, a sphere of 0.5 m 1 m above its
+            // feet (at the origin).
+            let mut names = Names::default();
+            let bone = names.add("bip01");
+            let identity: Mat4 =
+                std::array::from_fn(|r| std::array::from_fn(|c| f32::from(r == c)));
+            let header = volya_engine_formats::model::Header {
+                kind: 10,
+                shader: 0,
+                box_min: [-1.0, 0.0, -1.0],
+                box_max: [1.0, 2.0, 1.0],
+                sphere_centre: [0.0, 1.0, 0.0],
+                sphere_radius: 1.0,
+            };
+            let shape = UsedShape::Sphere(Sphere {
+                centre: [0.0, 1.0, 0.0],
+                radius: 0.5,
+            });
+            let model = LoadedModel::new(
+                names.add("actor"),
+                header,
+                Box::default(),
+                &[(bone, identity)],
+            )
+            .with_shapes(Box::new([Some(shape)]))
+            .with_materials(Box::new(["materials\\flesh".into()]));
+            level.player_model = Some(Rc::new((model, names)));
+            if let Some(f) = factor {
+                level.set_hit_probability_factor(STALKER, f);
+            }
+            let mut flight = BulletFlight::new(FlightSettings {
+                time_step: 33,
+                gravity: 0.0,
+                air_resistance: 0.0,
+                min_speed: 3.0,
+                hit_probability_max_dist: 10.0,
+            });
+            flight.fire(
+                Bullet {
+                    origin: [0.0, 1.0, -20.0],
+                    direction: [0.0, 0.0, 1.0],
+                    speed: 600.0,
+                    power: 0.5,
+                    impulse: 50.0,
+                    distance: 1000.0,
+                    hit_type: 8,
+                    k_pierce: 1.0,
+                    k_ap: 0.0,
+                    air_resistance: 0.0,
+                    wm_size: 0.05,
+                    tracer: false,
+                    tracer_color: 0,
+                    explosive: false,
+                    ricochets: true,
+                    hit: true,
+                    holder: STALKER,
+                    weapon,
+                    aimed: false,
+                    material: impacts::BULLET_MATERIAL,
+                },
+                level.frame + 1,
+            );
+            level.bullets.flight = Some(flight);
+            level.set_global_clock(33);
+            level.update(33, &Input::new());
+            let contacts = level.bullets.flight.as_mut().unwrap().hand_over();
+            let player = level.character().unwrap().owner.id;
+            contacts.iter().any(|c| {
+                c.struck
+                    == Struck::Object {
+                        id: player,
+                        bone: 0,
+                    }
+                    && (c.point[2] + 0.5).abs() < 1e-3
+            })
+        };
+        // The player's hit probability, unset: threshold 1.
+        assert!(reached(None, 0.0, None, 20));
+        // 0: passed through (the draw is above 0).
+        assert!(!reached(Some(0.0), 1.0, None, 20));
+        // A weapon object of the player's: its gd_novice at k = 1 (20 m
+        // away), whatever the player's.
+        assert!(!reached(None, 0.0, None, RIFLE));
+        assert!(reached(Some(0.0), 1.0, None, RIFLE));
+        // The stalker's factor.
+        assert!(!reached(None, 1.0, Some(0.0), 20));
+        assert!(reached(None, 1.0, Some(1.0), 20));
     }
 
     /// weapon-reloading.md 4.3: the boxes returned rounds ask for are made

@@ -635,10 +635,36 @@ pub fn client_spawning(
     scripts.story().borrow_mut().info_portions = spawning.info_portions;
     scripts.story().borrow_mut().news = spawning.news;
     scripts.scripts().exec("=fake_player", FAKE_PLAYER)?;
+    let mut factors = Vec::new();
     for object in spawning.objects {
+        factors.extend(hit_probability_factor(
+            &mut characters,
+            &object.record,
+            object.id,
+        )?);
         spawn_client_object(scripts, &data.system, &mut characters, object)?;
     }
+    for (id, factor) in factors {
+        loading.set_hit_probability_factor(id, factor);
+    }
     Ok(())
+}
+
+/// A stalker's `hit_probability_factor` as it comes online, for the
+/// bullets' pre-test (bullet-flight.md 4.4 step 1); `None` for another
+/// object. A specific character no list registers is fatal (CH-1 3.2).
+fn hit_probability_factor(
+    characters: &mut Characters,
+    record: &ObjectRecord,
+    id: u16,
+) -> Result<Option<(u16, f32)>, Error> {
+    if record.kind() != Kind::Stalker {
+        return Ok(None);
+    }
+    let factor = characters
+        .hit_probability_factor(record)
+        .map_err(io_fatal)?;
+    Ok(Some((id, factor)))
 }
 
 /// The scripts' part of a level frame, after the level's update: the
@@ -751,7 +777,11 @@ pub fn level_frame(
     for &id in &changes.online {
         if let Some(object) = level.client_object(id) {
             let mut characters = Characters::new(tree, data);
+            let factor = hit_probability_factor(&mut characters, &object.record, id)?;
             spawn_client_object(scripts, &data.system, &mut characters, object)?;
+            if let Some((id, factor)) = factor {
+                level.set_hit_probability_factor(id, factor);
+            }
         }
     }
     if let Some(target) = level.take_used()

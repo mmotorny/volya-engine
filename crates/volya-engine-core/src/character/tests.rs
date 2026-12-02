@@ -17,6 +17,8 @@ const SYSTEM: &str = concat!(
     "\
     [actor]\nclass = O_ACTOR\ncondition_sect = actor_condition\nmoney = 40\n\
     immunities_sect = actor_immunities_gd_master\ndamage = actor_damage\n\
+    hit_probability_gd_novice = 0.20\nhit_probability_gd_stalker = 0.30\n\
+    hit_probability_gd_master = 0.50\n\
     [actor_immunities_gd_master]\nburn_immunity = 1.0\nstrike_immunity = 1.0\n\
     shock_immunity = 1.0\nwound_immunity = 1.0\nradiation_immunity = 1.0\n\
     telepatic_immunity = 1.0\nchemical_burn_immunity = 1.0\nexplosion_immunity = 1.0\n\

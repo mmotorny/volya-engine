@@ -290,6 +290,24 @@ fn reads_immunities_and_the_difficulty() {
     assert!(read_immunities(config.section("i").unwrap()).is_err());
 }
 
+/// bullet-flight.md 4.4: the player's hit probability is `[actor]`'s
+/// `hit_probability_<d>` of the difficulty set; none before one is set or
+/// where the key is absent.
+#[test]
+fn the_hit_probability_follows_the_difficulty() {
+    let system = system();
+    let mut s = new_game(&record(), &system);
+    assert_eq!(s.hits.hit_probability, None);
+    s.set_difficulty("gd_novice").unwrap();
+    assert_eq!(s.hits.hit_probability, Some(0.20));
+    s.set_difficulty("gd_master").unwrap();
+    assert_eq!(s.hits.hit_probability, Some(0.50));
+    // gd_veteran's key is absent from this configuration (its immunity
+    // section too, an error).
+    let _ = s.set_difficulty("gd_veteran");
+    assert_eq!(s.hits.hit_probability, None);
+}
+
 #[test]
 fn the_damage_table_against_the_model() {
     let config = ltx::parse(

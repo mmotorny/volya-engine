@@ -598,3 +598,18 @@ fn clearing_discards_bullets_and_contacts() {
     assert!(f.bullets().is_empty());
     assert!(f.hand_over().is_empty());
 }
+
+#[test]
+fn a_weapon_reads_its_hit_probabilities() {
+    let system = ltx::parse(
+        b"[w]\nhit_probability_gd_novice = 0.2\nhit_probability_gd_veteran = 0.4\n[k]\n",
+    )
+    .unwrap();
+    // 4.4, values: each 1 when absent.
+    assert_eq!(
+        weapon_hit_probabilities(&system, "w").unwrap(),
+        [0.2, 1.0, 0.4, 1.0]
+    );
+    assert_eq!(weapon_hit_probabilities(&system, "k").unwrap(), [1.0; 4]);
+    assert!(weapon_hit_probabilities(&system, "none").is_err());
+}

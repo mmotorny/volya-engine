@@ -463,8 +463,8 @@ pub fn add_model(
 }
 
 /// The model file at `path` loaded as a visual that is not drawn: its
-/// header and bones (`model::skeleton`), each bone at its bind matrix, no
-/// meshes; its names its own. The player's (`OV` 2: its specific
+/// header and bones (`model::skeleton`), each bone at its bind matrix with
+/// its shape and material, no meshes; its names its own. The player's (`OV` 2: its specific
 /// character's visual; `OV` 3: the first-person view draws no body), which
 /// its game object in the scripts carries as any object with a model does
 /// (script API M 4: `center`, `bone_position`).
@@ -479,8 +479,16 @@ pub fn undrawn_model(
         .map(|(b, m)| (names.add(&b.name), m))
         .collect();
     let parents = (bones.iter()).map(|b| b.parent.map(|p| p as u16)).collect();
-    let loaded =
-        LoadedModel::new(names.add(path), header, Box::default(), &named).with_parents(parents);
+    // Its bones' shapes and materials, which a bullet's ray tests
+    // (bullet-flight.md 3.2 step 2).
+    let shapes = (bones.iter()).map(|b| b.physics.shape.used()).collect();
+    let materials = (bones.iter())
+        .map(|b| b.physics.material.as_str().into())
+        .collect();
+    let loaded = LoadedModel::new(names.add(path), header, Box::default(), &named)
+        .with_parents(parents)
+        .with_shapes(shapes)
+        .with_materials(materials);
     names.seal();
     Ok((loaded, names))
 }

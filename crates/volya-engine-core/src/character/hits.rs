@@ -408,6 +408,13 @@ pub struct HitConfig {
     /// `actor_immunities_<d>` of each difficulty, read with the
     /// character; an error is kept to be met when that difficulty is set.
     difficulties: Vec<(String, Result<PerType, String>)>,
+    /// `[actor]`'s `hit_probability_<d>` of each difficulty, read with the
+    /// character (`None` where the key is absent).
+    hit_probabilities: Vec<(String, Option<f32>)>,
+    /// The player's hit probability (bullet-flight.md 4.4): that of the
+    /// difficulty last set; `None` before one is set or where its key is
+    /// absent.
+    pub hit_probability: Option<f32>,
     pub damage: DamageTable,
     /// `health_hit_part` `H` and `power_hit_part` `Q` (4.5).
     pub health_hit_part: f32,
@@ -423,6 +430,8 @@ impl Default for HitConfig {
             difficulties: (crate::console::DIFFICULTIES.iter())
                 .map(|(d, _)| ((*d).to_owned(), Ok([1.0; TYPE_COUNT])))
                 .collect(),
+            hit_probabilities: Vec::new(),
+            hit_probability: None,
             damage: DamageTable::default(),
             health_hit_part: 1.0,
             power_hit_part: 0.0,
@@ -449,6 +458,12 @@ impl HitConfig {
                 ((*d).to_owned(), read)
             })
             .collect();
+        let hit_probabilities = (crate::console::DIFFICULTIES.iter())
+            .map(|(d, _)| {
+                let key = format!("hit_probability_{d}");
+                ((*d).to_owned(), a.get(&key).flatten().map(value::float))
+            })
+            .collect();
         let damage = match a.get("damage").flatten() {
             Some(name) => DamageTable::read(section(system, name.trim())?),
             None => DamageTable::default(),
@@ -456,6 +471,8 @@ impl HitConfig {
         Ok(Self {
             immunities,
             difficulties,
+            hit_probabilities,
+            hit_probability: None,
             damage,
             health_hit_part: value::float(c.read("health_hit_part")?),
             power_hit_part: value::float(c.read("power_hit_part")?),
@@ -463,8 +480,13 @@ impl HitConfig {
     }
 
     /// The immunities of difficulty `name` (3 items 1–3): an error when its
-    /// section was missing or incomplete.
+    /// section was missing or incomplete. At the same moment the player's
+    /// hit probability becomes `hit_probability_<name>` (3;
+    /// bullet-flight.md 4.4).
     pub fn set_difficulty(&mut self, name: &str) -> io::Result<()> {
+        self.hit_probability = (self.hit_probabilities.iter())
+            .find(|(d, _)| d == name)
+            .and_then(|(_, p)| *p);
         let (_, read) = (self.difficulties.iter())
             .find(|(d, _)| d == name)
             .ok_or_else(|| invalid(format!("no difficulty {name}")))?;

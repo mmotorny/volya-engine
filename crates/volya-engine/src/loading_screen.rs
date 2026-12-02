@@ -633,6 +633,12 @@ impl Loading {
         self.load.client_objects()
     }
 
+    /// Stalker `id`'s `hit_probability_factor` as it comes online
+    /// ([`NewGameLoad::set_hit_probability_factor`]).
+    pub fn set_hit_probability_factor(&mut self, id: u16, factor: f32) {
+        self.load.set_hit_probability_factor(id, factor);
+    }
+
     /// Shares the simulation with the scripts' `alife()`
     /// ([`NewGameLoad::share_simulation`]).
     pub fn share_simulation(&mut self, shared: crate::level::SharedSimulation) {

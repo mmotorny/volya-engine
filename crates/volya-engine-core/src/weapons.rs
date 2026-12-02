@@ -504,6 +504,9 @@ pub struct Weapon {
     /// The knife's swing mark, second-attack flag and current values
     /// (knife.md 2, 3.1).
     pub strike: Strike,
+    /// `hit_probability_gd_novice` … `_gd_master`, read when it is loaded
+    /// (bullet-flight.md 4.4; each 1 when absent).
+    pub hit_probability: [f32; 4],
 }
 
 impl Weapon {
@@ -547,6 +550,7 @@ impl Weapon {
             mount: attachment::Mount::default(),
             knife: None,
             strike: Strike::default(),
+            hit_probability: [1.0; 4],
         }
     }
 
