@@ -192,6 +192,10 @@ pub fn client_classes() -> impl Iterator<Item = &'static str> {
         .chain(["CSpaceRestrictor", "CPhysicObject"])
 }
 
+/// The id text of the destroyable physics object's engine entry (2.2,
+/// spec C 2.2), whose client class scripts can't name.
+pub const DESTROYABLE_PHYSICS_OBJECT: &[u8] = b"P_DSTRBL";
+
 /// The engine class the client classes derive from (10.1).
 pub const CLIENT_BASE: &str = "CGameObject";
 
@@ -212,7 +216,8 @@ pub enum ObjectClass {
     Player,
     /// An object of an engine entry's kind (spec C 2.2, 6.1) other than
     /// the player's, whose class scripts can't name: its entry's class id.
-    /// Which kinds such an object has is outside the specs: none
+    /// The destroyable physics object ([`DESTROYABLE_PHYSICS_OBJECT`]) is
+    /// physical (2.2); which kinds the others have is unestablished: none
     /// (TODO(#1070)).
     Unnamed(u64),
 }
@@ -225,6 +230,10 @@ impl ObjectClass {
         let name = match self {
             ObjectClass::Named(name) => name,
             ObjectClass::Player => return Kinds::OF_PLAYER,
+            // 2.2: it answers the kind queries as a `CPhysicObject` does.
+            ObjectClass::Unnamed(id) if id == class_id(DESTROYABLE_PHYSICS_OBJECT) => {
+                return Kinds::PHYSICAL;
+            }
             ObjectClass::Unnamed(_) => return Kinds::NONE,
         };
         // Script API X 2: every creature class is scripted, the 17 but the

@@ -29,8 +29,17 @@ use volya_engine_formats::object::Object;
 /// (`physics-scope` 1.2).
 const BONE_DATA_SHELL: u32 = 3;
 
-/// The class id of `CPhysicObject` (spec C's factory table).
-const PHYSICS_OBJECT_CLASS: &str = "O_PHYS_S";
+/// The class ids of the physics objects physical to the scripts (script
+/// API M 2.2): `CPhysicObject`'s (spec C's factory table) and the
+/// destroyable physics object's. The scheme on a destroyable door once a
+/// hit destroys it is unestablished (TODO(#1805)).
+const PHYSICAL_CLASSES: [&str; 2] = ["O_PHYS_S", "P_DSTRBL"];
+
+/// Whether a physics object of section class `class` has the shell the
+/// door scheme's start needs (script API M 2.2, 12; Y 11 step 1).
+fn physical_class(class: Option<&str>) -> bool {
+    class.is_some_and(|c| PHYSICAL_CLASSES.contains(&c.trim()))
+}
 
 /// The door scheme's name: a logic section `ph_door` or `ph_door@…`.
 const SCHEME: &str = "ph_door";
@@ -88,16 +97,9 @@ impl LevelDoors {
             let Object::PhysicsObject(p) = &o.record.object else {
                 continue;
             };
-            // Only the physics objects' own class, `CPhysicObject`, is
-            // physical to the scripts (script API M 2.2), so only its
-            // objects have the shell the scheme's start needs (script API Y
-            // 11 step 1). The destroyable objects under the scheme are left
-            // out (TODO(#1123)).
             let section = o.record.header.section.as_str();
             let class = data.system.get(section, "class").flatten();
-            if p.physics_type != BONE_DATA_SHELL
-                || class.map(str::trim) != Some(PHYSICS_OBJECT_CLASS)
-            {
+            if p.physics_type != BONE_DATA_SHELL || !physical_class(class) {
                 continue;
             }
             // How the scripts read malformed custom data is theirs; such a
@@ -173,5 +175,13 @@ mod tests {
         assert!(!starts_door_scheme(Some("ph_idle@x")));
         assert!(!starts_door_scheme(Some("ph_doors")));
         assert!(!starts_door_scheme(None));
+    }
+
+    #[test]
+    fn physics_objects_and_destroyable_physics_objects_are_physical() {
+        assert!(physical_class(Some("O_PHYS_S")));
+        assert!(physical_class(Some(" P_DSTRBL ")));
+        assert!(!physical_class(Some("SPACE_RS")));
+        assert!(!physical_class(None));
     }
 }

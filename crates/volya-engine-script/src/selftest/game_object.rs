@@ -336,6 +336,10 @@ raises(function() return held:id() end, "no engine part", "a member on a freed h
         ObjectClass::Named("CPhysicObject").kinds() == Kinds::PHYSICAL,
         || "CPhysicObject is physical only".into(),
     )?;
+    let destroyable = ObjectClass::Unnamed(class_id(b"P_DSTRBL")).kinds();
+    ensure(destroyable == Kinds::PHYSICAL, || {
+        format!("the destroyable physics object's kinds {destroyable:?}")
+    })?;
     let player = ObjectClass::Player.kinds();
     ensure(
         player == Kinds::OF_PLAYER && !player.has(Kinds::FIGHTER) && !player.has(Kinds::ITEM),

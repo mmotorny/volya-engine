@@ -53,6 +53,7 @@ pub const SECTIONS: &[(&str, Check)] = &[
     ("8 CHelicopter", helicopter),
     ("9 hanging_lamp", lamp),
     ("11 the door scheme", door_scheme),
+    ("script API M 12 a destroyable door", destroyable_door),
 ];
 
 /// Runs every check; `Err` lists the failures.
@@ -359,6 +360,7 @@ const HELICOPTER: u16 = 92;
 const LAMP: u16 = 93;
 const GRENADE: u16 = 94;
 const HELD_GRENADE: u16 = 95;
+const DESTROYABLE_DOOR: u16 = 97;
 const STALKER: u16 = 10;
 
 const SYSTEM: &str = concat!(
@@ -1070,6 +1072,62 @@ eq(joint:get_axis_angle(90) <= low, true, "closed at the pose the hinge was made
         r#"
 local joint = obj(90):get_physics_shell():get_joint_by_bone_name("door")
 local low = joint:get_limits(0, 0, 0)
+eq(joint:get_axis_angle(90) < 0.01, true, "the closing motor holds it closed")
+"#,
+    )
+}
+
+/// Script API M 2.2, 12: a destroyable physics object, of a class scripts
+/// can't name, is physical; its shell, with the door's bones, gives the
+/// door scheme its start (11) as `CPhysicObject`'s does.
+pub fn destroyable_door() -> Result<(), String> {
+    let mut t = state()?;
+    let mut d = data(
+        DESTROYABLE_DOOR,
+        "destroyable_door",
+        "physic_destroyable_object",
+        "P_DSTRBL",
+    );
+    d.placement[3] = [8.0, 5.0, 6.0, 1.0];
+    t.s.spawn_engine_object(ObjectClass::Unnamed(class_id(b"P_DSTRBL")), d)
+        .map_err(|e| e.to_string())?;
+    run(
+        &mut t.s,
+        "M 12 before its shell",
+        r#"eq(obj(97):get_physics_shell(), nil, "no shell yet")"#,
+    )?;
+    let model = door_model();
+    let shell = door_shell(&model, [8.0, 5.0, 6.0])?;
+    t.world.0.borrow_mut().add(DESTROYABLE_DOOR, &shell);
+    {
+        let mut p = t.physics.borrow_mut();
+        let h = t.world.0.borrow().world.params().step;
+        p.shells.insert(
+            DESTROYABLE_DOOR,
+            PhysicsShell::of_shell(&shell, Some(&model), h),
+        );
+    }
+    run(
+        &mut t.s,
+        "M 12",
+        r#"
+local ph_shell = obj(97):get_physics_shell()
+eq(type(ph_shell), "userdata", "the destroyable door's shell")
+eq(obj(97):get_car(), nil, "no car")
+local joint = ph_shell:get_joint_by_bone_name("door")
+eq(joint:get_axes_number(), 1, "the door bone's hinge")
+local low, hi = 0, 0
+low, hi = joint:get_limits(low, hi, 0)
+joint:set_max_force_and_velocity(10000, 1, 0)
+eq(joint:get_axis_angle(90) <= low, true, "closed at the pose the hinge was made in")
+"#,
+    )?;
+    step(&t.world, 10);
+    run(
+        &mut t.s,
+        "M 12 closed",
+        r#"
+local joint = obj(97):get_physics_shell():get_joint_by_bone_name("door")
 eq(joint:get_axis_angle(90) < 0.01, true, "the closing motor holds it closed")
 "#,
     )

@@ -182,8 +182,10 @@ fn the_bunkers_shells_and_the_trader_door() {
     // 10, item 4: the exact solver requested.
     assert!(solver.marked_exact(shell.group()));
     // The player meets the leaf's box (physics-shells.md 10, physics-contacts.md 7).
+    // The trader's door's box first, then the other doors' leaves: the
+    // six destroyable doors among them (script API M 12).
     let boxes = level.doors().boxes();
-    assert_eq!(boxes.len(), 4);
+    assert_eq!(boxes.len(), 10);
     for (got, want) in boxes[0].half_size.into_iter().zip([0.6902, 1.3225, 0.1254]) {
         assert!((got - want).abs() < 1e-3, "{:?}", boxes[0].half_size);
     }
