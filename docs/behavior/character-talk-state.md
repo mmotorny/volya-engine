@@ -7,8 +7,8 @@ of each character with its initial value, what changes it and what reads it, the
 (the talk flag and the partner) as state, the character's current start dialog and default start dialog as state,
 what of all this a save holds, and the character's part while it talks: what the engine does (nothing of its own
 beyond the rules of the talk) and, as worked examples, what the shipped scripts do with the state through the
-script interface (the stalkers under `xr_meet` and `xr_wounded`, the trader under `mob_trader`, the binders and the
-dialog functions).
+script interface (the stalkers under `xr_meet` and `xr_wounded`, the trader under `mob_trader`, the binders, the
+dialog functions and the use of a stalker whose talk is disabled under `xr_use`).
 
 Builds on (not repeated; cited by name and section):
 
@@ -36,6 +36,9 @@ Builds on (not repeated; cited by name and section):
 - `docs/behavior/trader-and-crows-scope.md` 1.1 (the trader's logic file and `mob_trader`, the start chain and its
   `can_talk`), `docs/behavior/use-action.md` 6.2 (the use action's talk), `docs/behavior/script-loading.md` (scripts
   load when named), `docs/formats/dialog-files.md` 3.2 (loading a dialog by an id no listed file defines is fatal).
+- `docs/behavior/use-action.md` 3 and 4 (the use action's steps and the use callback, cited as `use-action`),
+  `docs/behavior/creature-sounds.md` 7 (the scripts' sound playing), `docs/behavior/stalker-planner.md` (the
+  planner that runs the abuse and meet actions), `docs/behavior/hud-tutorials.md` (what a tutorial shows).
 
 Conventions:
 
@@ -50,7 +53,7 @@ Conventions:
   reason) or **unestablished**. What a shipped script does is measured from its text; that it runs as read is
   believed wherever it depends on the script runtime and on approved specifications of other systems.
 - **Checks**: every claim carries a label in brackets, an assertion of `checks/character-talk-state/checks.py` in
-  the dirty workspace (`python3 -I checks.py`; `B` from the static analysis, `D` from the data). All 27 pass.
+  the dirty workspace (`python3 -I checks.py`; `B` from the static analysis, `D` from the data). All 32 pass.
   Statements cited from an approved specification carry that specification's checks.
 
 ## 1. Which objects can talk
@@ -155,7 +158,7 @@ partner, 4) the engine does nothing to a stalker or a trader because it talks: i
 its motions or sounds, or hold its decisions [B8]. The trader's head turns toward the level's controlled object (the
 player character) whether he talks or not: the head callback reads only the two positions and the trader's heading
 (`TC4` 3). Whatever else a character does while it talks comes from the shipped scripts, through the script
-interface; 4.2 to 4.6 give them as worked examples. The scripts named in `scope` 1.7 that call the talk members are
+interface; 4.2 to 4.7 give them as worked examples. The scripts named in `scope` 1.7 that call the talk members are
 [D4]:
 
 | Member | Callers (comments removed) |
@@ -184,6 +187,14 @@ At each update of its meet manager (while the meet scheme's contact evaluator ru
   the pick is `self`;
 - while asleep (`xr_sleeper`) disables talk and stops its side;
 - when the planner's enemy property is true, disables talk.
+
+The meet manager also keeps a **weapon refusal mark** [D19]: set when the player character holds a weapon and
+`use_wpn` picks `false`; cleared when the player character holds no weapon and while the stalker is asleep; left as
+it is otherwise (a weapon held and `use_wpn` picking anything but `false`). While the meet action runs, at each of
+its updates, if the mark is set and the player character has not been given the info `tutorial_part_15_hide_weapon`,
+the action starts the tutorial `part_15_hide_weapon` (`game.start_tutorial`; what it shows is `hud-tutorials`'s) and
+gives the player character that info, so the tutorial starts at most once while the info stays given [D19, D20].
+Nothing else reads the mark [D19].
 
 While the stalker talks [D8]:
 
@@ -229,6 +240,47 @@ manager's state; the monster binder saves the logic state and, for the trader, t
 holds a talk value [D14]. **Believed** (from the logic state holding the active section): after a load the active
 section is entered again, so `mob_trader` and `xr_meet` set the talk state again; how a section is re-entered on
 load is `xr_logic`'s and `scope` CH-27's.
+
+### 4.7 Using a stalker whose talk is disabled (`xr_use`)
+
+The stalker binder's use callback (`use-action` 3, 4: it runs at the use action's step 4, before the talk is tried at
+step 7) calls `xr_use.notify_on_use` with the used stalker while it is alive; the monster binder sets no use
+callback, so the trader gets none of this [D16]. For a living stalker [D16]:
+
+1. talk enabled (`is_talk_enabled` true): nothing;
+2. otherwise, nothing if the stalker is playing a sound (`active_sound_count` not 0) or its abuse is off (below);
+3. otherwise the first that holds of:
+   - it has a best enemy: the sound `use_no_fight` if its relation to the player character is not enemy, nothing
+     if it is;
+   - it is wounded (`xr_wounded`: its wound manager's state is set): nothing;
+   - it is asleep (`xr_sleeper`: its state manager's animation state is `sleep`): the sound `use_no_sleep`;
+   - it refuses by weapon: the sound `use_no_weapon`, and 1 is added to its abuse value;
+   - its active scheme is `kamp`: nothing;
+   - otherwise: the sound `use_no_default`, and 1 is added to its abuse value.
+
+**Refuses by weapon** [D18]: the stalker has meet settings, the player character holds a weapon, the meet settings'
+`use` does not pick `false` and `use_wpn` picks `false`.
+
+**Sounds**: each is played by `xr_sound.set_sound_play`, which first stops the stalker's queued sounds (`creature-sounds`
+7); the themes `use_no_fight`, `use_no_sleep`, `use_no_weapon`, `use_no_default` (and `use_abuse` below) have only a
+`stalker` line in `config\misc\script_sound.ltx`, the collections `talk\use\no_fight_`, `talk\use\no_sleep_`,
+`talk\use\no_weapon_`, `talk\use\no_default_` and `talk\use\abuse_` of the stalker's own voice [D20].
+
+**Abuse** (`xr_abuse`) [D17]: every stalker whose logic sets up its generic schemes (`xr_logic`) has an abuse
+manager, on from its making; at each set-up of the meet settings `xr_meet` turns it on or off by their `abuse`
+value: a meet section's own `abuse`, else the default of the set of defaults `xr_meet` picks (`true` in the set used
+with no scheme, as for `default_meet`, and in the set for stalkers of other communities; `false` in the `kamp`
+scheme's set and in the set for stalkers of the communities `military`, `monolith`, `killer`, `bandit` and
+`zombied`), and always `false` for `no_meet`. **Disputed in review:** `default_meet` does not always take the
+set used with no scheme: under the `kamp` scheme it takes the `kamp` scheme's set (`abuse` `false`); under any other
+scheme, or with no scheme, the set used with no scheme (`abuse` `true`). "Abuse off" in step 2 means the manager is off or the stalker has
+none. Adding abuse while it is on raises the abuse value by 1 (times a rate of 1 that no shipped
+script changes); the value falls by 0.00005 per millisecond (0.05 per second) while above 0; while it is 5 or
+more the stalker's abuse property is true, and its abuse action (planned while it is alive, not in danger and not
+wounded; the planner's, `stalker-planner`) clears its desired position and direction, takes the state `punch`
+looking at the player character and plays `use_abuse`.
+
+Besides this, `xr_use`'s `on_use` switch (a section's `on_use` condition list) reads no talk value [D16].
 
 ## 5. Being in a talk, end to end
 
@@ -325,8 +377,8 @@ specification.
 
 - What the talk flag and the partner hold before a character's first talk (3; believed not talking).
 - The routine of the player character's own that reads its talk flag with the `cant_walk` hints (3).
-- That the scripts run as read (4, 8), in particular the stalker's state while talking under `xr_meet` (4.2) and the
-  talk state being set again after a load (4.6).
+- That the scripts run as read (4, 8), in particular the stalker's state while talking under `xr_meet` (4.2), the
+  talk state being set again after a load (4.6) and the reactions to using a stalker whose talk is disabled (4.7).
 - That the character information's start dialog always equals the description's (6.2).
 - Whether a record of `bar_svoboda_attack_commander` or `gar_bandit_novice_wounded` gets the specific character with
   the undefined start dialog (6.3; `CH-2`).
@@ -338,7 +390,9 @@ specification.
 - Data examined: the winning copies of `config\`, `scripts\` and `spawns\all.spawn` as extracted for the approved
   `pda-scope`: the character and dialog files, `system.ltx` and its includes, the shipped scripts (`xr_meet`,
   `xr_wounded`, `xr_logic`, `xr_motivator`, `bind_monster`, `bind_stalker`, `mob_trader`, `mob_remark`, `dialogs`,
-  `dialog_manager`, `trade_manager`, `modules`, `class_registrator` and the others named in 4.1).
+  `dialog_manager`, `trade_manager`, `modules`, `class_registrator`, `xr_use`, `xr_abuse`, `xr_sleeper`, `xr_sound`,
+  `sound_theme` and the others named in 4.1), `config\misc\script_sound.ltx`, `config\ui\game_tutorials.xml` and
+  `config\gameplay\info_portions.xml`.
 - Analysis: static analysis of `bin\xrGame.dll` (the full headless Ghidra decompilation and instruction listing made
   for earlier approved specifications; run-time type information read from the file bytes): the inventory owner's
   construction, spawn, reset, client-data write and read, the talk-enabled routines and query of every creature
@@ -347,14 +401,13 @@ specification.
   factory's engine entries for the two class ids, and the start-dialog part and the character information's writers.
   No debugging or execution; the game was not run.
 - Checks: `checks/character-talk-state/checks.py` (with the `talk-window`, `game-object-basics`, `characters-scope`
-  and `dialogue-scope` helpers), run with `python3 -I`; 27 pass.
+  and `dialogue-scope` helpers), run with `python3 -I`; 32 pass.
 - No leaked source code, derived projects or third-party documentation of the engine were used.
 
 ## Gaps found in review
 
-- What `xr_use` does when the player character uses a living character whose talk is disabled (it reads
-  `is_talk_enabled` on the used character and, when false, may react with sounds depending on the character's
-  enemies and relation to the player character): not stated in 4.
-- What `xr_meet` does when its `use_wpn` pick is `false` while the player character holds a weapon beyond disabling
-  talk (it marks the meet manager and starts the tutorial `part_15_hide_weapon` unless the info
-  `tutorial_part_15_hide_weapon` is given): not stated in 4.2.
+- What the abuse action's `punch` state does beyond what 4.7 states: its animation (`state_mgr_animation_list`)
+  calls `xr_effects.actor_punch` (when the player character is within 2 m and its active slot is 1 or 2: it drops
+  its active item, its input is blocked for a time, a fist-hit sound and a camera effect play) and then
+  `xr_effects.clearAbuse`, which sets the stalker's abuse value back to 0: not stated in 4.7, whose abuse value only
+  falls by time.
