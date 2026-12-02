@@ -158,7 +158,19 @@ fn cmd_pull(mut args: &[&str]) -> Result {
         None => default_out_dir()?,
     };
     let (cfg, secret) = Config::load(&cfg_path)?;
-    pull_logs(&cfg, &secret, &out, delete).map(|_| ())
+    let pulled = pull_logs(&cfg, &secret, &out, delete)?;
+    match pulled.skipped.len() {
+        0 => Ok(()),
+        n => Err(format!("skipped {n} upload(s) that couldn't be decoded")),
+    }
+}
+
+/// What one `pull` did: the archives it saved, and the uploads it couldn't
+/// decode, left unsaved and on the relay.
+#[derive(Debug, Default)]
+struct Pulled {
+    saved: Vec<PathBuf>,
+    skipped: Vec<String>,
 }
 
 fn pull_logs(
@@ -166,7 +178,7 @@ fn pull_logs(
     secret: &p256::SecretKey,
     out_dir: &Path,
     delete: bool,
-) -> Result<Vec<PathBuf>> {
+) -> Result<Pulled> {
     fs::create_dir_all(out_dir).map_err(|e| format!("{}: {e}", out_dir.display()))?;
 
     let list_url = format!("{}/v1/logs", cfg.endpoint);
@@ -174,7 +186,7 @@ fn pull_logs(
     let listed: ListLogsResponse = serde_json::from_slice(&list_bytes)
         .map_err(|e| format!("invalid JSON from {list_url}: {e}"))?;
 
-    let mut saved = Vec::new();
+    let mut pulled = Pulled::default();
     for entry in &listed.keys {
         let filename = archive_filename_for_key(&entry.name)?;
         let dest = out_dir.join(&filename);
@@ -184,19 +196,25 @@ fn pull_logs(
 
         let item_url = format!("{}/v1/logs/{}", cfg.endpoint, percent_encode(&entry.name));
         let envelope = curl_authed("GET", &item_url, &cfg.admin_token)?;
-        let zip_bytes =
-            open_to_zip(secret, &envelope).map_err(|e| format!("{}: {e}", entry.name))?;
+        let zip_bytes = match open_to_zip(secret, &envelope) {
+            Ok(bytes) => bytes,
+            Err(e) => {
+                eprintln!("skipped {}: {e}", entry.name);
+                pulled.skipped.push(entry.name.clone());
+                continue;
+            }
+        };
 
         write_atomic(&dest, &zip_bytes)?;
         if delete {
             curl_authed("DELETE", &item_url, &cfg.admin_token)?;
         }
         println!("{}", dest.display());
-        saved.push(dest);
+        pulled.saved.push(dest);
     }
 
-    println!("Pulled {} new log(s).", saved.len());
-    Ok(saved)
+    println!("Pulled {} new log(s).", pulled.saved.len());
+    Ok(pulled)
 }
 
 fn archive_filename_for_key(key: &str) -> Result<String> {
@@ -839,7 +857,8 @@ mod tests {
 
         // First pull without --delete pulls both and leaves remote keys intact.
         let pulled = pull_logs(&cfg, &secret, &out_dir, false).unwrap();
-        assert_eq!(pulled.len(), 2);
+        assert_eq!(pulled.saved.len(), 2);
+        assert!(pulled.skipped.is_empty());
         check_saved_zip(
             out_dir.join("volya-log-1764460000001-a1b2c3d4.zip"),
             &game_one,
@@ -854,7 +873,7 @@ mod tests {
 
         // Second pull skips already-downloaded files.
         let pulled_again = pull_logs(&cfg, &secret, &out_dir, false).unwrap();
-        assert!(pulled_again.is_empty());
+        assert!(pulled_again.saved.is_empty());
 
         // Add a third key and pull with --delete: pulls only the third and deletes it remotely.
         store.lock().unwrap().insert(
@@ -862,7 +881,7 @@ mod tests {
             seal(&recipient_pub, &bundle_one).unwrap(),
         );
         let pulled_third = pull_logs(&cfg, &secret, &out_dir, true).unwrap();
-        assert_eq!(pulled_third.len(), 1);
+        assert_eq!(pulled_third.saved.len(), 1);
         assert!(
             !store
                 .lock()
@@ -870,23 +889,50 @@ mod tests {
                 .contains_key("logs:1764460000003:99887766")
         );
 
-        // Add a fourth key with invalid LogBundle plaintext: pull fails and does not save or delete it.
+        // Add a fourth key with invalid LogBundle plaintext, then a good fifth: pull with
+        // --delete skips the fourth (neither saved nor deleted) and pulls and deletes the fifth.
         store.lock().unwrap().insert(
             "logs:1764460000004:bad00001".to_owned(),
             seal(&recipient_pub, b"not a valid log bundle").unwrap(),
         );
-        assert!(pull_logs(&cfg, &secret, &out_dir, true).is_err());
+        store.lock().unwrap().insert(
+            "logs:1764460000005:600d0001".to_owned(),
+            seal(&recipient_pub, &bundle_two).unwrap(),
+        );
+        let pulled_past_bad = pull_logs(&cfg, &secret, &out_dir, true).unwrap();
+        assert_eq!(pulled_past_bad.skipped, ["logs:1764460000004:bad00001"]);
+        assert_eq!(
+            pulled_past_bad.saved,
+            [out_dir.join("volya-log-1764460000005-600d0001.zip")]
+        );
+        check_saved_zip(
+            out_dir.join("volya-log-1764460000005-600d0001.zip"),
+            &game_two,
+            &trace_two,
+        );
         assert!(
             !out_dir
                 .join("volya-log-1764460000004-bad00001.zip")
                 .exists()
         );
-        assert!(
-            store
-                .lock()
-                .unwrap()
-                .contains_key("logs:1764460000004:bad00001")
+        {
+            let guard = store.lock().unwrap();
+            assert!(guard.contains_key("logs:1764460000004:bad00001"));
+            assert!(!guard.contains_key("logs:1764460000005:600d0001"));
+        }
+
+        // An envelope that isn't a Protobuf at all is skipped the same way, every pull.
+        store.lock().unwrap().insert(
+            "logs:1764460000006:bad00002".to_owned(),
+            b"\x0e not an envelope".to_vec(),
         );
+        let pulled_bad_only = pull_logs(&cfg, &secret, &out_dir, true).unwrap();
+        assert!(pulled_bad_only.saved.is_empty());
+        assert_eq!(
+            pulled_bad_only.skipped,
+            ["logs:1764460000004:bad00001", "logs:1764460000006:bad00002"]
+        );
+        assert_eq!(store.lock().unwrap().len(), 4);
 
         // Shut down mock server cleanly.
         if let Ok(mut conn) = std::net::TcpStream::connect(addr) {
