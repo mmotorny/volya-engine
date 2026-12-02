@@ -156,6 +156,9 @@ const CHECKS: &[(&str, Run)] = &[
     ("glows add after the world", |m| {
         Box::pin(world::glows_add_after_the_world(m))
     }),
+    ("tracers add after the world", |m| {
+        Box::pin(world::tracers_add_after_the_world(m))
+    }),
     (
         "stereo world views draw into an external framebuffer",
         |m| Box::pin(world::stereo_world_views_draw_into_external_framebuffer(m)),

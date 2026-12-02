@@ -41,6 +41,7 @@ fn program_slot(p: ParticleProgram) -> usize {
         ParticleProgram::Distort => 4,
         ParticleProgram::Glow => 5,
         ParticleProgram::Flare => 6,
+        ParticleProgram::Tracer => 7,
     }
 }
 
@@ -90,15 +91,15 @@ struct Vertices {
 
 /// Programs and fixed resources for drawing particles.
 pub(crate) struct ParticlePrograms {
-    programs: [gl::Program; 7],
-    programs_mv: Option<[gl::Program; 7]>,
+    programs: [gl::Program; 8],
+    programs_mv: Option<[gl::Program; 8]>,
     /// `s_base` clamped and wrapped (anisotropic, linear mip), `s_distort`
     /// (wrap, linear).
     clamp: gl::Sampler,
     wrap: gl::Sampler,
     linear: gl::Sampler,
-    /// The glows' texture: clamped, linear minification, magnification
-    /// and mip filtering.
+    /// The glows' and tracers' texture: clamped, linear minification,
+    /// magnification and mip filtering.
     glow: gl::Sampler,
     /// (0, 0, 0, 1): `s_distort` without a texture.
     black: gl::Texture,
@@ -270,7 +271,7 @@ impl ParticlePrograms {
 
     /// The programs of vertex stage `vs`, one per fragment stage, in
     /// [`program_slot`] order.
-    fn programs(gl: &Gl, vs: &str) -> [gl::Program; 7] {
+    fn programs(gl: &Gl, vs: &str) -> [gl::Program; 8] {
         [
             "fs_set",
             "fs_portal",
@@ -279,6 +280,7 @@ impl ParticlePrograms {
             "fs_distort",
             "fs_glow",
             "fs_flare",
+            "fs_tracer",
         ]
         .map(|fs| link(gl, "particle", vs, fs, &[(1, 0), (1, 2)], points::PARTICLES))
     }
@@ -417,7 +419,7 @@ impl ParticlePrograms {
             let b = p.batch;
             let base_sampler = if matches!(
                 b.pass.program,
-                ParticleProgram::Glow | ParticleProgram::Flare
+                ParticleProgram::Glow | ParticleProgram::Flare | ParticleProgram::Tracer
             ) {
                 &self.glow
             } else if b.pass.clamp {

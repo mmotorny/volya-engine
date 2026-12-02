@@ -203,6 +203,9 @@ pub struct WorldScene {
     /// [`crate::level::LevelWorld::glow_shaders`].
     #[serde(skip)]
     pub glows: Arc<Vec<crate::core::glows::GlowSprite>>,
+    /// The bullet tracers (docs/behavior/bullet-tracers.md 4).
+    #[serde(skip)]
+    pub tracers: Arc<Vec<crate::core::weapons::Tracer>>,
     /// The detail objects drawn (docs/behavior/detail-objects.md).
     #[serde(skip)]
     pub details: Option<crate::level_details::DetailsScene>,
@@ -247,6 +250,7 @@ impl PartialEq for WorldScene {
             && self.particle_vertices == other.particle_vertices
             && self.lights == other.lights
             && self.glows == other.glows
+            && self.tracers == other.tracers
             // The lists are refilled in place: the same lists are those of
             // the same pass.
             && self.seen.as_ref().map(|s| (Arc::as_ptr(s), s.pass))

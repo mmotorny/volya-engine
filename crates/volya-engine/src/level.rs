@@ -88,6 +88,7 @@ use crate::core::weapons::flight::{
 };
 use crate::core::weapons::impacts::{self, ImpactSettings, Response};
 use crate::core::weapons::throwing::{ThrowConfig, ThrowEvent, ThrowHolder};
+use crate::core::weapons::tracers::{self, Tracer, TracerBullet, TracerCamera, Tracers};
 use crate::core::weapons::{
     self, DispersionConfig, FireConfig, FireEffect, FireFrame, PlayerAim, PlayerDispersion,
     WeaponAction, WeaponMotions,
@@ -228,6 +229,9 @@ pub struct LevelWorld {
     /// The presentation's noise texture `fx\fx_noise2` as a file path
     /// (frame-presentation.md 3.4).
     pub presentation_noise: Option<String>,
+    /// The bullet tracers' texture `fx\fx_tracer` as a file path
+    /// (bullet-tracers.md 4.7).
+    pub tracer_texture: Option<String>,
     /// The detail models, their texture and shader (detail-objects.md 6);
     /// `None` for a level without `level.details`.
     pub details: Option<DetailsWorld>,
@@ -344,10 +348,13 @@ impl LevelWorld {
             paths.push(d.texture.clone());
         }
         billboard_texture_paths(&mut paths, self.billboards.as_ref());
-        if let Some(t) = &self.presentation_noise
-            && !paths.contains(t)
+        for t in [&self.presentation_noise, &self.tracer_texture]
+            .into_iter()
+            .flatten()
         {
-            paths.push(t.clone());
+            if !paths.contains(t) {
+                paths.push(t.clone());
+            }
         }
         paths
     }
@@ -401,6 +408,7 @@ struct SceneLists {
     particle_vertices: Arc<Vec<crate::render::particles::ParticleVertex>>,
     lights: Arc<Vec<crate::core::lights::LightPass>>,
     glows: Arc<Vec<crate::core::glows::GlowSprite>>,
+    tracers: Arc<Vec<Tracer>>,
     /// The effect objects drawn of the origins drawn.
     records: Vec<usize>,
 }
@@ -2076,6 +2084,8 @@ pub struct NewGameLoad {
     /// The light passes' attenuation textures (dynamic-lights.md 6.4).
     light_textures: Option<[String; 3]>,
     presentation_noise: Option<String>,
+    /// The bullet tracers' texture (bullet-tracers.md 4.7).
+    tracer_texture: Option<String>,
     /// The player's torches' data (torch.md 1, 3).
     torches: Option<PlayerTorchData>,
     /// The player's detectors' sections (sound-detector.md 2.1).
@@ -2089,6 +2099,9 @@ pub struct NewGameLoad {
     take_dist: Option<f32>,
     /// `[bullet_manager]` (bullet-flight.md 1.3), read with the objects.
     flight: Option<FlightSettings>,
+    /// The tracers' settings and colour table (bullet-tracers.md 1), read
+    /// with the objects.
+    tracers: Option<Tracers>,
     /// `[bullet_manager]`'s impact keys (bullet-impacts.md 1.1), read with
     /// the objects.
     impacts: Option<ImpactSettings>,
@@ -2460,10 +2473,13 @@ impl NewGameLoad {
             paths.push(d.texture.clone());
         }
         billboard_texture_paths(&mut paths, self.billboards_world.as_ref());
-        if let Some(t) = &self.presentation_noise
-            && !paths.contains(t)
+        for t in [&self.presentation_noise, &self.tracer_texture]
+            .into_iter()
+            .flatten()
         {
-            paths.push(t.clone());
+            if !paths.contains(t) {
+                paths.push(t.clone());
+            }
         }
         paths
     }
@@ -2888,7 +2904,12 @@ impl NewGameLoad {
                 self.take_dist = Some(volya_engine_formats::ltx::value::float(take_dist));
                 // bullet-flight.md 1.3: at the end of the level's loading
                 // (ours: with the objects), the bullet list empty.
-                self.flight = Some(FlightSettings::read(&data.system)?);
+                let flight = FlightSettings::read(&data.system)?;
+                // bullet-tracers.md 1: the colour table at the level
+                // object's creation, the settings with the bullets' (ours:
+                // both here).
+                self.tracers = Some(Tracers::read(&data.system, flight.time_step)?);
+                self.flight = Some(flight);
                 self.impacts = Some(ImpactSettings::read(&data.system)?);
                 self.hint_config = Some(HintConfig::read(&data.system));
                 sound.check(tree, &data.aliases)?;
@@ -3161,6 +3182,8 @@ impl NewGameLoad {
                 }
                 // The presentation's noise (frame-presentation.md 3.4).
                 self.presentation_noise = Some(locate("fx\\fx_noise2")?);
+                // The bullet tracers' (bullet-tracers.md 4.7).
+                self.tracer_texture = Some(locate("fx\\fx_tracer")?);
                 self.flares = flares;
                 // The shaders of the effects the level can show
                 // (particle-drawing.md 5.1), their textures located like
@@ -3328,6 +3351,7 @@ impl NewGameLoad {
         let mut doors = earlier(self.doors, "objects")?;
         let take_dist = earlier(self.take_dist, "objects")?;
         let flight = earlier(self.flight, "objects")?;
+        let tracers = earlier(self.tracers, "objects")?;
         let impacts = earlier(self.impacts, "objects")?;
         let impacts = LevelImpacts::new(impacts, footsteps.pairs().clone(), &collision);
         let hint_config = earlier(self.hint_config, "objects")?;
@@ -3426,6 +3450,7 @@ impl NewGameLoad {
                 glow_shaders,
                 light_textures: self.light_textures,
                 presentation_noise: self.presentation_noise,
+                tracer_texture: self.tracer_texture,
                 details: self.details_world,
                 billboards: self.billboards_world,
             }),
@@ -3447,6 +3472,7 @@ impl NewGameLoad {
             bullets: LevelBullets {
                 flight: Some(BulletFlight::new(flight)),
                 impacts: Some(impacts),
+                tracers: Some(tracers),
                 ..LevelBullets::default()
             },
             frame_time: 0.0,
@@ -4656,7 +4682,9 @@ impl LevelScreen {
             return;
         };
         let contacts = flight.hand_over();
-        // TODO(#1751): the copy of the bullets the tracers draw (WP-8).
+        // The copy the frames' tracers are drawn from (bullet-tracers.md
+        // 3).
+        tracers::copy(flight.bullets(), &mut self.bullets.copy);
         for contact in &contacts {
             self.bullet_contact(contact);
         }
@@ -7514,6 +7542,30 @@ impl LevelScreen {
         })
     }
 
+    /// The frame's bullet tracers (bullet-tracers.md 3, 4) into `out`: of
+    /// the copy taken at the hand-over, with the frame's camera as drawn
+    /// and the camera pass's frustum of its view-projection.
+    fn tracers_frame(&self, frame: &FrameCamera, out: &mut Vec<Tracer>) {
+        let Some(t) = &self.bullets.tracers else {
+            return;
+        };
+        if self.bullets.copy.is_empty() {
+            return;
+        }
+        let v = &frame.view;
+        let camera = TracerCamera {
+            eye: frame.eye,
+            forward: [v[0][2], v[1][2], v[2][2]],
+            up: [v[0][1], v[1][1], v[2][1]],
+            right: [v[0][0], v[1][0], v[2][0]],
+        };
+        let frustum = Frustum::view(&crate::render::world::multiply(
+            &frame.view,
+            &frame.projection,
+        ));
+        t.frame(&self.bullets.copy, &camera, &frustum, out);
+    }
+
     fn compose(&self, resolution: Resolution, covered: bool) -> Scene {
         // The scene's lists are the renderer's pool's, as the passes'.
         crate::core::memory_manager::frame_lists(|| self.composed(resolution, covered))
@@ -7548,12 +7600,14 @@ impl LevelScreen {
         self.particle_draws(resolution, &frame, &mut lists);
         refilled(&mut lists.lights).extend_from_slice(self.lights.passes());
         refilled(&mut lists.glows).extend_from_slice(self.lights.sprites());
+        self.tracers_frame(&frame, refilled(&mut lists.tracers));
         let mut scene = Scene::new(resolution);
         scene.world = Some(WorldScene {
             particles: lists.particles.clone(),
             particle_vertices: lists.particle_vertices.clone(),
             lights: lists.lights.clone(),
             glows: lists.glows.clone(),
+            tracers: lists.tracers.clone(),
             covered,
             details,
             world: self.world.clone(),
@@ -7722,6 +7776,11 @@ impl LevelScreen {
 #[derive(Default)]
 struct LevelBullets {
     flight: Option<BulletFlight>,
+    /// The tracers' settings and colours (bullet-tracers.md 1).
+    tracers: Option<Tracers>,
+    /// The bullets with a tracer of the copy taken at the latest
+    /// hand-over (bullet-tracers.md 3).
+    copy: Vec<TracerBullet>,
     /// The global clock at the previous bullet update, ms.
     clock: Option<u64>,
     impacts: Option<LevelImpacts>,
@@ -8059,6 +8118,7 @@ impl LevelScreen {
                 glow_shaders: Vec::new(),
                 light_textures: None,
                 presentation_noise: None,
+                tracer_texture: None,
                 details: None,
                 billboards: None,
             }),
@@ -8450,6 +8510,88 @@ mod tests {
         assert_eq!(rounds(&level), 24);
         let inv = &level.character().unwrap().inventory;
         assert_eq!(inv.weapon_in_hands().unwrap().state, hand::IDLE);
+    }
+
+    /// bullet-tracers.md 3: the frames draw the tracers of the copy taken
+    /// at the hand-over, so a tracer bullet fired in frame F shows from
+    /// frame F + 1, after its first step; one without the flag never does.
+    #[test]
+    fn a_tracer_bullet_shows_from_the_frame_after_its_shot() {
+        use crate::controls::Bindings;
+        use crate::core::movement::Settings;
+        use crate::core::weapons::tracers::{TracerColours, TracerSettings};
+        use crate::core::weapons::{Bullet, BulletFlight, FlightSettings};
+        let mut level =
+            LevelScreen::empty(Controls::new(Bindings::default(), Settings::default()), 0);
+        // A level box the bullets stay in, without triangles.
+        let cform = volya_engine_formats::level_cform::Cform {
+            bbox_min: [-1000.0; 3],
+            bbox_max: [1000.0; 3],
+            ..Default::default()
+        };
+        level.collision = Arc::new(CollisionWorld::new(cform, Vec::new()).unwrap());
+        level.bullets.tracers = Some(Tracers {
+            settings: TracerSettings {
+                width: 0.08,
+                length_max: 10.0,
+                length_min: 2.0,
+            },
+            colours: TracerColours(vec![0xffff_8900]),
+            time_step: 33,
+        });
+        let mut flight = BulletFlight::new(FlightSettings {
+            time_step: 33,
+            gravity: 0.0,
+            air_resistance: 0.0,
+            min_speed: 3.0,
+            hit_probability_max_dist: 10.0,
+        });
+        let v = level.player.view();
+        let ahead = |k: f32| std::array::from_fn(|i| v.eye[i] + v.direction[i] * k);
+        let bullet = |tracer, origin| Bullet {
+            origin,
+            direction: v.direction,
+            speed: 400.0,
+            power: 0.5,
+            impulse: 50.0,
+            distance: 1000.0,
+            hit_type: 8,
+            k_pierce: 1.0,
+            k_ap: 0.0,
+            air_resistance: 0.0,
+            wm_size: 0.05,
+            tracer,
+            tracer_color: 0,
+            explosive: false,
+            ricochets: true,
+            hit: true,
+            holder: 0,
+            weapon: 20,
+            aimed: false,
+        };
+        flight.fire(bullet(true, ahead(30.0)), level.frame + 1);
+        flight.fire(bullet(false, ahead(40.0)), level.frame + 1);
+        level.bullets.flight = Some(flight);
+        let input = Input::new();
+        let tracers = |level: &LevelScreen| {
+            let scene = level.scene(Resolution::new(1024, 768));
+            scene.world.map(|w| w.tracers.as_ref().clone())
+        };
+        level.set_global_clock(33);
+        level.update(33, &input);
+        assert_eq!(tracers(&level).map(|t| t.len()), Some(0));
+        level.set_global_clock(66);
+        level.update(66, &input);
+        let shown = tracers(&level).unwrap();
+        assert_eq!(shown.len(), 1);
+        assert_eq!(shown[0].colour, 0xffff_8900);
+        // The head at the bullet after one step of 13.2 m.
+        let head: Vec3 = std::array::from_fn(|i| (shown[0].head[0][i] + shown[0].head[3][i]) / 2.0);
+        let expected = ahead(43.2);
+        assert!(
+            (0..3).all(|i| (head[i] - expected[i]).abs() < 1e-3),
+            "{head:?} {expected:?}"
+        );
     }
 
     /// bullet-impacts.md 2, 3, 4.5: a bullet meeting a concrete wall head

@@ -48,6 +48,10 @@ pub enum ParticleProgram {
     Glow,
     /// `effects\flare`: alpha test A · 255 > 2, depth test off.
     Flare,
+    /// The bullet tracers' `S_SET   ` pass of `effects\bullet_tracer`
+    /// (bullet-tracers.md 4.7): as [`ParticleProgram::Glow`] with alpha
+    /// test A · 255 > 32.
+    Tracer,
 }
 
 /// Face culling during the effect's draw (section 4.5).
@@ -75,6 +79,9 @@ pub enum ParticleQueue {
     Distortion,
     /// The glows, after the strict-sorted passes (glows.md section 4).
     Glow,
+    /// The bullet tracers, after every step of static-shading.md 10.3
+    /// (bullet-tracers.md 3).
+    Tracer,
 }
 
 /// One pass of an effect's shader.
@@ -502,7 +509,7 @@ pub(crate) fn can_coalesce_strict(
     prev_key == next_key && prev_indices.end == next_indices.start
 }
 
-/// Groups non-sorted queues (`Early`, `Late`, `Fade`, `Glow`) by first-seen
+/// Groups non-sorted queues (`Early`, `Late`, `Fade`, `Glow`, `Tracer`) by first-seen
 /// [`PassKey`], sorts `Strict` and `Distortion` back-to-front (preserving queue
 /// order on equal keys), merges consecutive same-pass `Distortion` draws, and
 /// packs 4-vertex quads contiguously into `vertex_bytes`.
@@ -517,7 +524,7 @@ pub(crate) fn plan_batches_with<'a>(
     let total_quads: usize = batches.iter().map(|b| b.vertices.len() / 4).sum();
     let mut vertex_bytes = Vec::with_capacity(total_quads * SPRITE_BYTES as usize);
     let mut next_in_group = vec![u32::MAX; batches.len()];
-    let mut groups: [Vec<(PassKey, u32, u32)>; 4] = Default::default();
+    let mut groups: [Vec<(PassKey, u32, u32)>; 5] = Default::default();
     let mut strict: Vec<(&'a ParticleBatch, PassKey)> = Vec::new();
     let mut distort: Vec<(&'a ParticleBatch, PassKey)> = Vec::new();
 
@@ -528,6 +535,7 @@ pub(crate) fn plan_batches_with<'a>(
             ParticleQueue::Late => 1,
             ParticleQueue::Fade => 2,
             ParticleQueue::Glow => 3,
+            ParticleQueue::Tracer => 4,
             ParticleQueue::Strict => {
                 strict.push((b, pk));
                 continue;

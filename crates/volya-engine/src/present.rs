@@ -16,6 +16,8 @@ use crate::core::glows::{CORNER_UV, GlowSprite};
 use crate::core::texture_quality::TextureQuality;
 use crate::core::vfs::Vfs;
 use crate::core::vfs::read_ahead::ReadAhead;
+use crate::core::weapons::Tracer;
+use crate::core::weapons::tracers::{HEAD_UV, TRAIL_UV};
 use crate::level::LevelWorld;
 use crate::level_visibility::Seen;
 use crate::particle_drawing::{ParticleDraw, ParticleShader};
@@ -378,6 +380,9 @@ pub struct Presenter {
     /// The level's glow shaders with their textures (glows.md 6), loaded
     /// with the world; `None` for one whose texture failed.
     glow_shaders: Vec<Option<(Texture, bool)>>,
+    /// The bullet tracers' texture (bullet-tracers.md 4.7), loaded with
+    /// the world; `None` when it failed.
+    tracer_texture: Option<Texture>,
     /// A level's geometry uploaded while it loaded
     /// ([`Presenter::prepare_world`]).
     prepared: Option<PreparedWorld>,
@@ -516,6 +521,7 @@ impl Presenter {
                 self.posed = None;
                 self.particle_shaders.clear();
                 self.glow_shaders.clear();
+                self.tracer_texture = None;
                 renderer.clear_level_textures();
                 // The effects' textures first: the world's upload drops the
                 // prepared textures it leaves.
@@ -524,6 +530,11 @@ impl Presenter {
                 // now rather than while the level runs.
                 renderer.reserve_particles(scene.world.particle_capacity);
                 self.load_lights(renderer, tree, &scene.world);
+                if let Some(path) = &scene.world.tracer_texture {
+                    self.tracer_texture = load_texture(renderer, tree, &quality, path)
+                        .map_err(|e| self.errors.push(format!("{path}: {e}")))
+                        .ok();
+                }
                 // The detail models with the world (detail-objects.md 6), so
                 // nothing is made while the level runs.
                 renderer.clear_details();
@@ -597,6 +608,7 @@ impl Presenter {
                 let mut batches = std::mem::take(&mut self.spares.batches);
                 self.particle_batches(scene, &mut batches);
                 self.glow_batches(&scene.glows, &mut batches);
+                self.tracer_batch(&scene.tracers, &mut batches);
                 let fade = scene.seen.as_ref().map_or(&[][..], |s| &s.fade[..]);
                 batches.extend(fade_batch(fade, || self.spares.vertices()));
                 batches
@@ -808,6 +820,49 @@ impl Presenter {
                 );
         }
         self.spares.glows = order;
+    }
+
+    /// The renderer's batch of the frame's bullet tracers
+    /// (bullet-tracers.md 4.6, 4.7): the head and then the trail of each,
+    /// in their order, with `effects\bullet_tracer`'s states: blending
+    /// source alpha / one, the alpha test against 32, the texture clamped,
+    /// depth tested, not written, culling off. None without a tracer.
+    fn tracer_batch(&mut self, tracers: &[Tracer], out: &mut Vec<ParticleBatch>) {
+        let Some(texture) = &self.tracer_texture else {
+            return;
+        };
+        if tracers.is_empty() {
+            return;
+        }
+        let mut vertices = self.spares.vertices();
+        for t in tracers {
+            for (corners, uvs) in [(&t.head, &HEAD_UV), (&t.trail, &TRAIL_UV)] {
+                vertices.extend(
+                    corners
+                        .iter()
+                        .zip(uvs)
+                        .map(|(&position, &uv)| ParticleVertex {
+                            position,
+                            colour: t.colour,
+                            uv,
+                        }),
+                );
+            }
+        }
+        out.push(ParticleBatch {
+            pass: RenderPass {
+                program: ParticleProgram::Tracer,
+                blend: ParticleBlend::AlphaAdd,
+                depth_write: false,
+                clamp: true,
+                base: Some(texture.clone()),
+                distort: None,
+            },
+            queue: ParticleQueue::Tracer,
+            cull: ParticleCull::None,
+            key: 0.0,
+            vertices,
+        });
     }
 
     /// Every effect shader's textures, each file read once; one that fails
@@ -1221,6 +1276,7 @@ impl Presenter {
                 }
                 self.particle_shaders.clear();
                 self.glow_shaders.clear();
+                self.tracer_texture = None;
             }
         }
         // The quads of the sprites before the lens's (some may have no

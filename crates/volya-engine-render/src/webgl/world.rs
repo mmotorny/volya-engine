@@ -3092,6 +3092,16 @@ impl Renderer {
                 multiview,
                 &mut particle_state,
             );
+            // The bullet tracers, after every step of 10.3
+            // (bullet-tracers.md 3; TODO(#1734): the depth they are tested
+            // against).
+            prepared.draw_queue_with_state(
+                &gl,
+                &self.particles,
+                ParticleQueue::Tracer,
+                multiview,
+                &mut particle_state,
+            );
         }
         match depth_retain {
             DepthRetain::None => gl.invalidate_depth(),

@@ -37,11 +37,13 @@ pub mod flight;
 pub mod impacts;
 pub mod reloading;
 pub mod throwing;
+pub mod tracers;
 
 pub use dispersion::{DispersionConfig, PdmFactors, PlayerAim, PlayerDispersion};
 pub use firing::{Bullet, FireConfig, FireEffect, FireFrame, FiringKind, Round, Trigger};
 pub use flight::{BulletFlight, FlightSettings, FlightWorld, FlyingBullet};
 pub use reloading::{AmmoBox, ShownAmmo, Step};
+pub use tracers::{Tracer, TracerBullet, TracerCamera, Tracers};
 
 fn invalid(message: impl Into<String>) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, message.into())

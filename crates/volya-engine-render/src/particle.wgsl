@@ -124,6 +124,17 @@ fn fs_flare(in: Out) -> @location(0) vec4<f32> {
     return c;
 }
 
+// The bullet tracers' fixed-function pass (bullet-tracers.md 4.7,
+// static-shading.md 7.5): as a glow's, alpha test A · 255 > 32.
+@fragment
+fn fs_tracer(in: Out) -> @location(0) vec4<f32> {
+    let c = particle(in);
+    if c.a * 255.0 <= 32.0 {
+        discard;
+    }
+    return c;
+}
+
 // The portal fade (portal-fade.md 4): simple_color.ps's vertex colour,
 // then the fog unit (static-shading.md 9.3), alpha unchanged.
 @fragment

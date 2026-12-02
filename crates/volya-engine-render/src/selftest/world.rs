@@ -1515,6 +1515,68 @@ pub async fn glows_add_after_the_world(make: Make<'_>) -> Outcome {
     Ok(String::new())
 }
 
+/// bullet-tracers.md 4.7: tracers add texel · colour · A after the world,
+/// with culling off, the alpha test against 32 and the depth test on.
+pub async fn tracers_add_after_the_world(make: Make<'_>) -> Outcome {
+    let mut r = make();
+    let white = r.create_rgba_texture(1, 1, &[255; 4]);
+    let world = black_world(&mut r)?;
+    let tracer = |z, argb, reversed: bool| {
+        let (x0, x1) = if reversed {
+            (0.25, -0.25)
+        } else {
+            (-0.25, 0.25)
+        };
+        ParticleBatch {
+            pass: ParticlePass {
+                program: ParticleProgram::Tracer,
+                blend: ParticleBlend::AlphaAdd,
+                depth_write: false,
+                clamp: true,
+                base: Some(white.clone()),
+                distort: None,
+            },
+            queue: ParticleQueue::Tracer,
+            cull: ParticleCull::None,
+            key: 0.0,
+            vertices: sprite(x0, x1, -0.25, 0.25, z, argb),
+        }
+    };
+    let cases = [
+        (
+            tracer(0.5, 0xff80_8080, false),
+            [128, 128, 128],
+            "a tracer in front",
+        ),
+        (
+            tracer(0.5, 0xff80_8080, true),
+            [128, 128, 128],
+            "wound the other way",
+        ),
+        (
+            tracer(2.0, 0xff80_8080, false),
+            [0, 0, 0],
+            "behind the triangle",
+        ),
+        (
+            tracer(0.5, 0x20ff_ffff, false),
+            [0, 0, 0],
+            "alpha 32 fails the test",
+        ),
+        (
+            tracer(0.5, 0x22ff_ffff, false),
+            [34, 34, 34],
+            "alpha 34 passes",
+        ),
+    ];
+    for (batch, expected, what) in cases {
+        let mut f = frame(world.clone(), None);
+        f.particles = vec![batch];
+        expect_near(centre(&mut r, f).await?, expected, what)?;
+    }
+    Ok(String::new())
+}
+
 /// vr.md §Stereo rendering: a 3D world with two horizontally offset eyes and
 /// asymmetric off-centre projections draws sequentially through one shared
 /// single-sampled eye target into left/right viewports of an external
