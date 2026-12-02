@@ -13,29 +13,40 @@
 //! import times. One run at a time holds the phone ([`PhoneLock`]). It
 //! changes nothing on the phone beyond the session's own (ephemeral) store.
 
+mod trace;
 mod webdriver;
 
 use std::fs;
 use std::net::{IpAddr, Ipv4Addr, TcpListener};
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::mpsc::Receiver;
 use std::thread;
 use std::time::{Duration, Instant};
 
 use serde_json::Value;
+use trace::Recording;
 use volya_engine_common::machine::{self, PhoneLock};
 use volya_engine_common::{Result, cmd, output, root, step};
 use volya_engine_devserver::{BASE, tls};
 use webdriver::{Driver, Session};
 
 const USAGE: &str = "\
-Usage: bazel run //tools/iphone [-- --sessions N]
+Usage: bazel run //tools/iphone [-- [--sessions N] [--trace] [--console LINE]...]
+       bazel run //tools/iphone -- --summarise XML
 
 Drives Safari on the tethered iPhone (paired, Developer Mode, Web
 Inspector and Remote Automation on, unlocked) for N sessions (default 1):
 each imports what a New Game reads from VOLYA_GOG_INSTALLER, served from
 this Mac over HTTPS on the cable, starts a New Game and runs a fixed path
-through the level, then reports the import time and the frames.";
+through the level, then reports the import time and the frames.
+
+--console LINE  typed into the game's console in the level before the
+                path, in order (e.g. `_preset Extreme`, `vid_restart`).
+--trace         records a Metal System Trace of the phone while the path
+                runs, exports its GPU intervals and prints Safari's GPU
+                process's per-pass GPU times with the frames' WebGL passes.
+--summarise XML prints the per-pass GPU times of such an export again.";
 
 /// The suite page each session runs.
 const SUITE: &str = "tethered";
@@ -46,27 +57,73 @@ const REPORT_TIMEOUT: Duration = Duration::from_secs(1500);
 const UNLOCK_WAIT: Duration = Duration::from_secs(180);
 /// How often the page's wake lock is checked.
 const POLL: Duration = Duration::from_secs(2);
+/// Safari's GPU process, whose GPU intervals are the page's.
+const GPU_PROCESS: &str = "com.apple.WebKit.GPU";
 /// The report's line of the import, its note the import's size and time.
 const IMPORT_TEST: &str = "ok imports what a New Game reads from the Mac's installer";
+/// The report's line of the frames' WebGL passes, its note their JSON.
+const PASSES_TEST: &str = "ok each frame's WebGL passes in order";
 
 fn main() -> std::process::ExitCode {
     volya_engine_common::main(USAGE, |args| Some(run(args)))
 }
 
-fn parse(args: &[&str]) -> Result<u32> {
-    match args {
-        [] => Ok(1),
-        ["--sessions", n] => n
-            .parse()
-            .ok()
-            .filter(|&n| n > 0)
-            .ok_or_else(|| format!("--sessions: expected a positive number, got {n}")),
-        _ => Err("expected [--sessions N]".into()),
+/// What a run does.
+#[derive(Debug, PartialEq)]
+struct Options {
+    sessions: u32,
+    /// Whether each session's path is traced ([`trace`]).
+    trace: bool,
+    /// The console lines typed in the level before the path.
+    console: Vec<String>,
+    /// An exported trace's GPU intervals to summarise, instead of a run.
+    summarise: Option<String>,
+}
+
+fn parse(args: &[&str]) -> Result<Options> {
+    let mut options = Options {
+        sessions: 1,
+        trace: false,
+        console: Vec::new(),
+        summarise: None,
+    };
+    let mut args = args.iter();
+    while let Some(&arg) = args.next() {
+        match arg {
+            "--sessions" => {
+                let n = args.next().ok_or("--sessions: expected a number")?;
+                options.sessions =
+                    n.parse().ok().filter(|&n| n > 0).ok_or_else(|| {
+                        format!("--sessions: expected a positive number, got {n}")
+                    })?;
+            }
+            "--trace" => options.trace = true,
+            "--console" => {
+                let line = args.next().ok_or("--console: expected a line")?;
+                options.console.push((*line).to_owned());
+            }
+            "--summarise" => {
+                let xml = args
+                    .next()
+                    .ok_or("--summarise: expected an exported trace")?;
+                options.summarise = Some((*xml).to_owned());
+            }
+            _ => {
+                return Err(format!(
+                    "unexpected {arg}: expected [--sessions N] [--trace] [--console LINE]... or --summarise XML"
+                ));
+            }
+        }
     }
+    Ok(options)
 }
 
 fn run(args: &[&str]) -> Result {
-    let sessions = parse(args)?;
+    let options = parse(args)?;
+    if let Some(xml) = &options.summarise {
+        return summarise(&root().join(xml), None);
+    }
+    let sessions = options.sessions;
     machine::wait_memory()?;
     let _lock = PhoneLock::acquire()?;
     let udid = phone()?;
@@ -87,21 +144,36 @@ fn run(args: &[&str]) -> Result {
     thread::spawn(move || server.run_tls(listener, config));
     let driver = Driver::start()?;
     let mut imports = Vec::new();
+    let traces = std::env::temp_dir().join(format!("volya-engine-iphone-{}", std::process::id()));
+    if options.trace {
+        fs::create_dir_all(&traces).map_err(|e| format!("{}: {e}", traces.display()))?;
+    }
     for n in 1..=sessions {
         wait_unlocked(&udid)?;
         step(&format!("Session {n} of {sessions} on the iPhone"));
         let id = volya_engine_suite::run_id("tethered", "iphone");
         let url = format!("https://{address}:{port}{BASE}__test/run/{id}/{SUITE}.html");
         let session = driver.session(&udid)?;
-        let report = run_session(&session, &url, &id, &reports);
+        let trace = options
+            .trace
+            .then(|| (udid.as_str(), traces.join(format!("session-{n}.trace"))));
+        let report = run_session(&session, &url, &id, &reports, &options.console, trace);
         // Released before the session goes (its window closing drops it too).
         let _ = session.execute(
             "globalThis.volyaTethered?.release(); return null;",
             Duration::from_secs(30),
         );
         drop(session);
-        let report = report?;
+        let (report, trace) = report?;
         println!("{report}");
+        if let Some(trace) = trace {
+            step(&format!("Session {n}'s GPU intervals"));
+            let xml = trace.with_extension("xml");
+            trace::export(&trace, &xml)?;
+            println!("==> The trace: {}", trace.display());
+            println!("==> Its GPU intervals: {}", xml.display());
+            summarise(&xml, Some(&report))?;
+        }
         if let Some(import) = import_note(&report) {
             imports.push(import.to_owned());
         }
@@ -113,6 +185,53 @@ fn run(args: &[&str]) -> Result {
         println!("==> Session {}: imported {import}", n + 1);
     }
     Ok(())
+}
+
+/// Prints the per-pass GPU times of Safari's GPU process in exported GPU
+/// intervals `xml`, and the WebGL passes of the session's commonest frames
+/// from its `report` where given, which its render commands follow.
+fn summarise(xml: &Path, report: Option<&str>) -> Result {
+    let text = fs::read_to_string(xml).map_err(|e| format!("{}: {e}", xml.display()))?;
+    let intervals = trace::intervals(&text, GPU_PROCESS)?;
+    println!("==> Per-pass GPU times of {GPU_PROCESS} (Vertex, Fragment, Compute)");
+    for line in trace::summary(&intervals) {
+        println!("    {line}");
+    }
+    if let Some(report) = report {
+        println!("==> The page's WebGL passes in a frame, in order");
+        for line in webgl_passes(report) {
+            println!("    {line}");
+        }
+    }
+    Ok(())
+}
+
+/// The report's frames' WebGL passes, the commonest sequences first: each
+/// pass's target and viewport, clears and draws, and other calls.
+fn webgl_passes(report: &str) -> Vec<String> {
+    let json = report
+        .lines()
+        .find_map(|l| l.strip_prefix(PASSES_TEST)?.strip_prefix('\t'))
+        .and_then(|j| serde_json::from_str::<Value>(j).ok());
+    let Some(Value::Array(shapes)) = json else {
+        return vec!["none reported".into()];
+    };
+    let mut lines = Vec::new();
+    for shape in &shapes {
+        lines.push(format!("{} frames:", shape["frames"]));
+        for (n, pass) in shape["passes"].as_array().into_iter().flatten().enumerate() {
+            lines.push(format!(
+                "  {}. {} {}: {} clears, {} draws; calls {}",
+                n + 1,
+                pass["target"].as_str().unwrap_or("?"),
+                pass["viewport"].as_str().unwrap_or("?"),
+                pass["clears"],
+                pass["draws"],
+                pass["order"].as_str().unwrap_or("?"),
+            ));
+        }
+    }
+    lines
 }
 
 /// The tethered iPhone's UDID: the one physical iPhone connected by cable
@@ -234,13 +353,18 @@ fn usb_link_local(text: &str) -> Vec<(String, Ipv4Addr)> {
 }
 
 /// Opens the suite page `url` of run `id` in `session` and keeps the
-/// screen's wake lock taken until its report arrives; the report.
+/// screen's wake lock taken until its report arrives. In the level it
+/// answers the page's stages: the `console` lines to type, then the path's
+/// start, recording `trace` (the device and the trace's path) meanwhile
+/// when given. The report, and the trace recorded.
 fn run_session(
     session: &Session,
     url: &str,
     id: &str,
     reports: &Receiver<String>,
-) -> Result<String> {
+    console: &[String],
+    trace: Option<(&str, PathBuf)>,
+) -> Result<(String, Option<PathBuf>)> {
     let started = Instant::now();
     session.open(url)?;
     let header = format!("run {id}");
@@ -248,9 +372,16 @@ fn run_session(
     let mut seen = String::new();
     let mut failing = None;
     let mut taps = 0u32;
+    let mut recording = None;
+    let mut recorded = None;
     loop {
         match reports.recv_timeout(POLL) {
-            Ok(report) if report.lines().next() == Some(header.as_str()) => return Ok(report),
+            Ok(report) if report.lines().next() == Some(header.as_str()) => {
+                if let Some(r) = recording.take() {
+                    recorded = Some(Recording::stop(r)?);
+                }
+                return Ok((report, recorded));
+            }
             Ok(_) => continue,
             Err(_) if Instant::now() > deadline => {
                 return Err(format!("no report within {} s", REPORT_TIMEOUT.as_secs()));
@@ -258,8 +389,8 @@ fn run_session(
             Err(_) => {}
         }
         // The page may be loading or busy; a failed check is tried again.
-        match keep_awake(session, &mut taps) {
-            Ok(now) => {
+        let state = match keep_awake(session, &mut taps) {
+            Ok((now, stage)) => {
                 if now != seen {
                     println!(
                         "==> {} s: the screen's wake lock {now} ({taps} taps so far)",
@@ -268,40 +399,81 @@ fn run_session(
                     seen = now;
                 }
                 failing = None;
+                stage
             }
             Err(e) => {
                 if failing.as_ref() != Some(&e) {
                     println!("==> Checking the wake lock: {e}");
                     failing = Some(e);
                 }
+                None
             }
+        };
+        match state.as_deref() {
+            Some("level") => {
+                let options = serde_json::json!({ "console": console });
+                let answered = session.execute(
+                    &format!("return globalThis.volyaTethered.go({options});"),
+                    Duration::from_secs(60),
+                )?;
+                if answered == true && !console.is_empty() {
+                    println!("==> In the level: typed {}", console.join(", "));
+                }
+            }
+            Some("path") => {
+                if let (Some((udid, path)), None, None) = (&trace, &recording, &recorded) {
+                    step("Recording the GPU's trace");
+                    // xctrace saw the phone offline ("Waiting for device to
+                    // boot") until a devicectl request about it connected
+                    // its tunnel (measured, Xcode 27.2).
+                    devicectl(&["device", "info", "details", "--device", udid])?;
+                    recording = Some(Recording::start(udid, path)?);
+                }
+                let answered = session.execute(
+                    "return globalThis.volyaTethered.start();",
+                    Duration::from_secs(60),
+                )?;
+                if answered == true {
+                    println!("==> {} s: the path started", started.elapsed().as_secs());
+                }
+            }
+            Some("path done") => {
+                if let Some(r) = recording.take() {
+                    println!("==> {} s: the path ended", started.elapsed().as_secs());
+                    recorded = Some(r.stop()?);
+                }
+            }
+            _ => {}
         }
     }
 }
 
 /// Taps the page's wake lock target unless the lock is held, counting the
 /// taps in `taps` (the page's first tap may lack a user activation, so
-/// taps repeat until it is held); the lock's state before the tap, in words.
-fn keep_awake(session: &Session, taps: &mut u32) -> Result<String> {
+/// taps repeat until it is held); the lock's state before the tap, in
+/// words, and the page's stage.
+fn keep_awake(session: &Session, taps: &mut u32) -> Result<(String, Option<String>)> {
     let state = session.execute(
         "return globalThis.volyaTethered?.wakeLock() ?? null;",
         Duration::from_secs(60),
     )?;
     if state.is_null() {
-        return Ok("not offered yet".into());
+        return Ok(("not offered yet".into(), None));
     }
+    let stage = state["stage"].as_str().map(str::to_owned);
     if state["held"] == true {
-        return Ok("held".into());
+        return Ok(("held".into(), stage));
     }
     let (Some(x), Some(y)) = (state["x"].as_f64(), state["y"].as_f64()) else {
         return Err(format!("no tap target in {state}"));
     };
     session.tap(x, y)?;
     *taps += 1;
-    Ok(match state["error"].as_str() {
+    let words = match state["error"].as_str() {
         Some(error) => format!("not held: {error}"),
         None => "not held".into(),
-    })
+    };
+    Ok((words, stage))
 }
 
 /// The import's note in a session's `report`: its size and time.
@@ -316,9 +488,31 @@ mod tests {
     use super::*;
 
     #[test]
-    fn parses_sessions() {
-        assert_eq!(parse(&[]), Ok(1));
-        assert_eq!(parse(&["--sessions", "3"]), Ok(3));
+    fn parses_options() {
+        let sessions = |n| Options {
+            sessions: n,
+            trace: false,
+            console: Vec::new(),
+            summarise: None,
+        };
+        assert_eq!(parse(&[]), Ok(sessions(1)));
+        assert_eq!(parse(&["--sessions", "3"]), Ok(sessions(3)));
+        assert_eq!(
+            parse(&[
+                "--trace",
+                "--console",
+                "_preset Extreme",
+                "--console",
+                "vid_restart"
+            ]),
+            Ok(Options {
+                sessions: 1,
+                trace: true,
+                console: vec!["_preset Extreme".into(), "vid_restart".into()],
+                summarise: None,
+            })
+        );
+        assert!(parse(&["--console"]).is_err());
         assert!(parse(&["--sessions", "0"]).is_err());
         assert!(parse(&["--sessions"]).is_err());
         assert!(parse(&["3"]).is_err());

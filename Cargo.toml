@@ -74,6 +74,8 @@ cc = "1"
 # certificate made at start, and TLS, both on ring.
 rcgen = { version = "0.14", default-features = false, features = ["crypto", "ring"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+# tools/iphone reads xctrace's exported GPU intervals (#1391).
+quick-xml = { version = "0.42", default-features = false }
 
 [workspace.lints.rust]
 unsafe_code = "deny"

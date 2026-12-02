@@ -13,6 +13,7 @@ rust_binary(
     name = "iphone",
     srcs = [
         "src/main.rs",
+        "src/trace.rs",
         "src/webdriver.rs",
     ],
     aliases = aliases(),
