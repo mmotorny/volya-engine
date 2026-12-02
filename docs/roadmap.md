@@ -19,8 +19,6 @@ The large systems, in order:
 3. Dialogs and trade.
 4. Characters, monsters, their motions and AI.
 
-Two milestones lead across these systems, each built with no stubs: the trader's full dialog tree (every branch, condition, action and the trade), and the Rookie Village stalkers at their campfire (sitting, playing the guitar, telling jokes). Work they need goes first within its system.
-
 ## Fidelity against the original
 
 Every system is built first; comparing the running game with the original (captures on Windows, frame, audio and walk comparisons) starts once they all exist: until then missing systems dominate every comparison, and a missing door or AI keeps a walk from getting anywhere. Until then no comparison runs against captures of the original; the capture tooling is kept working but not extended, and fidelity issues wait, blocked by the systems they need. Specs, unit tests and game-data tests still check each system as it's built.
