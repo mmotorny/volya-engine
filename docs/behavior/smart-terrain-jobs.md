@@ -321,10 +321,12 @@ exclusive place (OS-5's) [SJ-8g]. A member is released:
 - when it is pushed out by a newcomer that no free job suits (OS-5's joining; the first non-exclusive member whose job
   suits the newcomer, "first" in the runtime's `pairs` traversal of the table of members keyed by simulation id, not
   the order of joining [SJ-35]; if there is none, a fatal error `[smart_terrain %s] can't add npc, all are exclusive or there
-  are no suitable jobs`) [SJ-8g]; **Disputed in review:** the test reads each traversed member's job without
-  checking that it has one, so a non-exclusive member without a job reached before a suitable one makes the scripts'
-  call fail (indexing a missing job) instead of being skipped; what the engine does with that script error is
-  `script-environment`'s;
+  are no suitable jobs`) [SJ-8g]. Exclusive members are passed over before their job is looked at, but a non-exclusive
+  member's job is read without checking that it has one: a non-exclusive member without a job (one the last update's
+  distribution, 4.4, left without a job, for example because no job's predicate accepts it) reached in that
+  traversal before a member whose job suits the newcomer is not skipped; the scripts' call fails with a script error
+  (indexing a missing job), so no one is pushed out and the newcomer is not added [SJ-39]; what the engine does with
+  that script error is `script-environment`'s;
 - when the gulag is removed (4.7), with every member [SJ-8h];
 - when the creature is unregistered from the simulation (3.3).
 
