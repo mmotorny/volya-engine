@@ -210,6 +210,8 @@ pub fn control_state(
         bandage: lc.is_some_and(|c| c.slot_buttons.bandage),
         fire: lc.is_some_and(|c| c.slot_buttons.fire),
         fire_mode: lc.is_some_and(|c| c.slot_buttons.fire_mode),
+        reload: lc.is_some_and(|c| c.slot_buttons.reload),
+        ammo_type: lc.is_some_and(|c| c.slot_buttons.ammo_type),
         cursor_shown: cursor_shown(),
         console_open: console_open(),
         console_opens_over_menu: console_opens_over_menu(),

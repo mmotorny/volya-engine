@@ -112,6 +112,8 @@ pub(crate) struct AtlasRects {
     pub bandage: [f32; 4],
     pub fire: [f32; 4],
     pub fire_mode: [f32; 4],
+    pub reload: [f32; 4],
+    pub ammo_type: [f32; 4],
 }
 
 impl AtlasRects {
@@ -134,6 +136,8 @@ impl AtlasRects {
             ButtonGlyph::Bandage => self.bandage,
             ButtonGlyph::Fire => self.fire,
             ButtonGlyph::FireMode => self.fire_mode,
+            ButtonGlyph::Reload => self.reload,
+            ButtonGlyph::AmmoType => self.ammo_type,
         }
     }
 }
@@ -603,6 +607,8 @@ fn pack_atlas(
     let bandage = p.push(rasterize_vector_glyph(VectorGlyph::Bandage), true);
     let fire = p.push(rasterize_vector_glyph(VectorGlyph::Fire), true);
     let fire_mode = p.push(rasterize_vector_glyph(VectorGlyph::FireMode), true);
+    let reload = p.push(rasterize_vector_glyph(VectorGlyph::Reload), true);
+    let ammo_type = p.push(rasterize_vector_glyph(VectorGlyph::AmmoType), true);
 
     let atlas = p.finish();
     (
@@ -629,6 +635,8 @@ fn pack_atlas(
             bandage,
             fire,
             fire_mode,
+            reload,
+            ammo_type,
         },
     )
 }
@@ -728,6 +736,8 @@ enum VectorGlyph {
     Bandage,
     Fire,
     FireMode,
+    Reload,
+    AmmoType,
 }
 
 /// The slot buttons' labels: the numbers of the keys `wpn_1` … `wpn_6`.
@@ -813,6 +823,31 @@ fn rasterize_vector_glyph(glyph: VectorGlyph) -> Rgba {
                 in_round_rect(p, [x, 9.0, 4.0, 11.0, 0.8])
                     || in_polygon(p, &[[x, 9.0], [x + 2.0, 4.0], [x + 4.0, 9.0]])
             }),
+            // A circular arrow: a ring open at the top right, its head
+            // pointing up there.
+            VectorGlyph::Reload => {
+                let (dx, dy) = (p[0] - 12.0, p[1] - 12.0);
+                let d = dx.hypot(dy);
+                let open = dx > 0.0 && dy < 0.0 && dy.abs() > dx * 0.3;
+                let ring = (d - 7.0).abs() <= 1.2 && !open;
+                ring || in_polygon(p, &[[14.5, 1.5], [21.0, 5.5], [14.5, 9.5]])
+            }
+            // A round and a chevron to the next type.
+            VectorGlyph::AmmoType => {
+                in_round_rect(p, [5.0, 10.0, 5.0, 11.0, 0.8])
+                    || in_polygon(p, &[[5.0, 10.0], [7.5, 4.0], [10.0, 10.0]])
+                    || in_polygon(
+                        p,
+                        &[
+                            [13.0, 7.0],
+                            [15.0, 7.0],
+                            [20.0, 13.0],
+                            [15.0, 19.0],
+                            [13.0, 19.0],
+                            [18.0, 13.0],
+                        ],
+                    )
+            }
         };
         if hit { 1.0 } else { 0.0 }
     })

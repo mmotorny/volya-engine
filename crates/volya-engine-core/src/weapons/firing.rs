@@ -12,9 +12,8 @@
 //! and of firing stopping (WP-5) and the bullets made (WP-6). The player's
 //! second trigger (7) is not here: `wpn_zoom` is always taken by zooming
 //! first (every shotgun section has `zoom_enabled`), so the player never
-//! pulls it.
-// TODO(#1708): a refused `wpn_fire` press offered to the shotguns' own
-// handling (2.2, a review gap).
+//! pulls it. A `wpn_fire` press refused while busy is offered to the
+//! cartridge-by-cartridge reload (weapon-reloading.md 6).
 
 use std::io;
 
@@ -79,6 +78,10 @@ pub struct Round {
     pub tracer: bool,
     /// Off when absent (bullet-impacts.md).
     pub explosive: bool,
+    /// `box_size`: the rounds of a full box (weapon-reloading.md 4.3); a
+    /// missing key is fatal, as for an ammunition item
+    /// (script-api-inventory.md 7.5).
+    pub box_size: u16,
 }
 
 impl Round {
@@ -108,6 +111,7 @@ impl Round {
             wm_size: float("wm_size")?,
             tracer: value::bool(s.read("tracer")?),
             explosive: get("explosive").is_some_and(value::bool),
+            box_size: value::int(s.read("box_size")?) as u16,
         })
     }
 }
@@ -143,6 +147,12 @@ pub struct FireConfig {
     /// The round of each ammunition type, by its number in `ammo_class`
     /// (weapon-reloading.md 1).
     pub rounds: Vec<Round>,
+    /// The magazine's size, `ammo_mag_size`, 0 when absent
+    /// (weapon-reloading.md 1).
+    pub magazine_size: u16,
+    /// `tri_state_reload`, read by the double-barrel and shotgun kinds,
+    /// false when absent and for the others (weapon-reloading.md 6).
+    pub tri_state_reload: bool,
 }
 
 /// `hit_power`'s values by difficulty (6.2): *v1* fills all four; *v2*,
@@ -185,6 +195,8 @@ impl FireConfig {
             _ => Vec::new(),
         };
         let use_aim_bullet = value::bool(s.read("use_aim_bullet")?);
+        let kind_of = super::WeaponKind::of(s.read("class")?.trim());
+        let tri_state_reload = kind_of.is_some_and(|k| super::reloading::tri_state_reload(k, s));
         let rounds = value::list(s.read("ammo_class")?)
             .map(str::trim)
             .filter(|n| !n.is_empty())
@@ -211,6 +223,8 @@ impl FireConfig {
             tracers: get("tracers").is_none_or(value::bool),
             tracers_color: get("tracers_color_ID").map_or(255, |v| value::int(v) as u8),
             rounds,
+            magazine_size: get("ammo_mag_size").map_or(0, |v| value::int(v).clamp(0, 65535) as u16),
+            tri_state_reload,
         })
     }
 }
@@ -330,12 +344,14 @@ fn normalized(d: [f32; 3]) -> [f32; 3] {
 impl Weapon {
     /// Its firing keys, once loaded: the queue is set as the weapon is
     /// taken by its holder, the player (5.2): the current fire mode, the
-    /// last of the list.
+    /// last of the list; the shown ammunition name as the weapon reads its
+    /// section (weapon-reloading.md 1).
     pub fn set_fire(&mut self, config: std::sync::Arc<FireConfig>) {
         if let Some(&mode) = config.fire_modes.last() {
             self.trigger.mode_index = config.fire_modes.len() - 1;
             self.trigger.queue = mode;
         }
+        self.read_shown_ammo(&config);
         self.fire = Some(config);
     }
 
@@ -372,10 +388,16 @@ impl Weapon {
         std::mem::take(&mut self.effects)
     }
 
-    /// A weapon action of the player offered to the weapon (2.2, 5.2);
-    /// those refused while busy are refused (`WS` 4).
+    /// A weapon action of the player offered to the weapon (2.2, 5.2;
+    /// weapon-reloading.md 3.1, 5); those refused while busy are refused
+    /// (`WS` 4), a refused `wpn_fire` press then offered to the
+    /// cartridge-by-cartridge reload (weapon-reloading.md 6).
     pub fn action(&mut self, action: WeaponAction, holder: &mut Holder<'_>) {
+        self.sync_magazine(holder);
         if self.refuses(action) {
+            if action == WeaponAction::FirePress {
+                self.refused_fire_press(holder);
+            }
             return;
         }
         match action {
@@ -383,9 +405,10 @@ impl Weapon {
             WeaponAction::FireRelease => self.fire_release(holder),
             WeaponAction::FiremodePrev => self.change_fire_mode(false),
             WeaponAction::FiremodeNext => self.change_fire_mode(true),
-            // TODO(#1746, #1754): `wpn_next`, `wpn_reload` and `wpn_zoom`
-            // (WP-3, WP-11).
-            _ => {}
+            WeaponAction::Reload => self.reload_step(holder),
+            WeaponAction::NextPress => self.next_press(holder),
+            // TODO(#1754): `wpn_zoom` (WP-11).
+            WeaponAction::ZoomPress | WeaponAction::ZoomRelease => {}
         }
     }
 
@@ -460,8 +483,7 @@ impl Weapon {
         }
         self.stop_firing();
         if holder.rounds == 0 && self.state != RELOAD {
-            // TODO(#1746): WP-3's reload step (`wpn_reload`'s, zooming out
-            // first except with `tri_state_reload`).
+            self.reload_step(holder);
         }
     }
 
@@ -523,16 +545,17 @@ impl Weapon {
         }
     }
 
-    /// The empty entry (3.4): the weapon zooms out, then WP-3's reload
-    /// attempt.
+    /// The empty entry (3.4; weapon-reloading.md 3.3): the weapon zooms
+    /// out, then the common reload attempt: when it reloads, firing stops;
+    /// when it fails (idle requested), the empty click.
     // TODO(#1754): zooming out (WP-11) beyond the flag.
-    // TODO(#1746): WP-3's reload attempt: when a reload can start, busy is
-    // set, reload requested, the trigger cleared and firing stopped. No
-    // reload can start before WP-3 lands.
-    pub(super) fn empty_entry(&mut self) {
+    pub(super) fn empty_entry(&mut self, holder: &mut Holder<'_>) {
         self.zoomed = false;
-        self.request(IDLE);
-        self.effects.push(FireEffect::Sound("snd_empty"));
+        if self.common_attempt(holder) {
+            self.stop_firing();
+        } else {
+            self.effects.push(FireEffect::Sound("snd_empty"));
+        }
     }
 
     /// The SVD's end handler for a recorded fire state (3.1): busy cleared.
@@ -656,9 +679,9 @@ impl Weapon {
         (o, d): ([f32; 3], [f32; 3]),
         holder: &mut Holder<'_>,
     ) {
-        // TODO(#1746, #251): the magazine's own rounds (WP-3, PS-7); its
-        // rounds of the current type stand in.
-        let round = config.rounds.get(usize::from(holder.ammo_type));
+        // The last round in the magazine (step 1).
+        let fired = self.magazine.pop();
+        let round = fired.and_then(|t| config.rounds.get(usize::from(t)));
         if let Some(round) = round {
             let tracer = round.tracer && config.tracers;
             let tracer_color = if config.tracers_color == 255 {
@@ -702,7 +725,7 @@ impl Weapon {
                 }));
             }
         }
-        holder.rounds -= 1;
+        holder.rounds = holder.rounds.saturating_sub(1);
     }
 }
 

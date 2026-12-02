@@ -458,6 +458,9 @@ pub struct InventoryItem {
     /// A weapon's states in the hands (weapon-states.md), for the 17
     /// weapon class ids.
     pub weapon: Option<Weapon>,
+    /// An emptied ammunition box's mark: dropped at the next inventory
+    /// update (weapon-reloading.md 2).
+    pub drop_marked: bool,
 }
 
 /// The states in the hands of an item of `config` with `state`
@@ -700,6 +703,7 @@ impl InventoryItem {
             place: Place::None,
             state,
             hand: Hand::default(),
+            drop_marked: false,
         }
     }
 
@@ -737,6 +741,7 @@ impl InventoryItem {
             place: Place::None,
             state,
             hand: Hand::default(),
+            drop_marked: false,
         })
     }
 
@@ -1050,7 +1055,12 @@ impl Inventory {
         place
     }
 
-    fn attach(&mut self, item: InventoryItem) {
+    fn attach(&mut self, mut item: InventoryItem) {
+        // A weapon taken by a holder has no pending ammunition type
+        // (weapon-reloading.md 1).
+        if let Some(w) = &mut item.weapon {
+            w.pending_type = None;
+        }
         let place = item.place;
         if place == Place::Belt {
             self.belt.push(item.id);

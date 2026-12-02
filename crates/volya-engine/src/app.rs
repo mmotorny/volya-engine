@@ -2169,6 +2169,11 @@ impl App {
             if let Err(e) = level.load_weapon_motions(tree, &self.data) {
                 self.failed.get_or_insert(e.to_string());
             }
+            // weapon-reloading.md 4.3: the boxes returned rounds made in the
+            // last frame; an error is fatal.
+            if let Err(e) = level.make_returned_boxes(&self.data.system) {
+                self.failed.get_or_insert(e.to_string());
+            }
             // weather-ambient-effects.md 4.3: the wind as the sound rules
             // last updated it (without audio output they do not run, #352).
             level_settings(

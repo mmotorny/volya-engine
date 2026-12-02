@@ -39,10 +39,10 @@ fn motions(keys: &[ListKey]) -> Arc<WeaponMotions> {
 
 const AMMO: &str = "[bullet_manager]\nair_resistance_k = 0.4\n\
     [ammo_a]\nk_dist = 1\nk_disp = 1\nk_hit = 1\nk_impulse = 1\nk_pierce = 1\n\
-    buck_shot = 1\nimpair = 1\nwm_size = 0.05\ntracer = on\n\
+    buck_shot = 1\nimpair = 1\nwm_size = 0.05\ntracer = on\nbox_size = 30\n\
     [ammo_b]\nk_dist = 0.5\nk_disp = 2\nk_hit = 2\nk_impulse = 3\nk_pierce = 0.7\nk_ap = 0.1\n\
     tracer_color_ID = 4\nk_air_resistance = 0.2\nbuck_shot = 3\nimpair = 1\nwm_size = 0.1\n\
-    tracer = off\nexplosive = on\n";
+    tracer = off\nexplosive = on\nbox_size = 10\n";
 
 /// A weapon section of class `class` with `rpm` and `extra` lines.
 fn section(class: &str, rpm: u32, extra: &str) -> String {
@@ -90,6 +90,7 @@ struct Run {
     frame: FireFrame,
     ammo_type: u8,
     silencer: bool,
+    boxes: Vec<crate::weapons::AmmoBox>,
 }
 
 impl Run {
@@ -103,6 +104,7 @@ impl Run {
             },
             ammo_type: 0,
             silencer: false,
+            boxes: Vec::new(),
         }
     }
 
@@ -118,6 +120,7 @@ impl Run {
             ammo_type: self.ammo_type,
             silencer: self.silencer,
             weapon: 7,
+            boxes: &mut self.boxes,
         };
         f(&mut h);
         self.rounds = h.rounds;
@@ -390,7 +393,8 @@ fn an_empty_magazine_clicks_in_idle_and_asks_for_empty_otherwise() {
     run.act(&mut w, WeaponAction::FirePress);
     run.act(&mut w, WeaponAction::FirePress);
     assert_eq!(w.requested().collect::<Vec<_>>(), [EMPTY]);
-    // The empty entry: zoomed out, idle requested, the empty click.
+    // The empty entry: zoomed out; with no box to reload from, idle
+    // requested and the empty click (weapon-reloading.md 3.3).
     w.zoomed = true;
     run.frame(&mut w);
     assert_eq!(w.state, EMPTY);

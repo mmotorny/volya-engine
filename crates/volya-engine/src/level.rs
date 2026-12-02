@@ -446,6 +446,9 @@ pub struct LevelScreen {
     /// The items quick use used since last taken
     /// ([`LevelScreen::take_quick_used`]).
     quick_used: Vec<InventoryItem>,
+    /// The boxes the player's weapons' returned rounds make, section and
+    /// rounds, not yet made ([`LevelScreen::make_returned_boxes`]).
+    boxes_made: Vec<(String, u16)>,
     /// The weapons' motion lists by weapon section, as loaded
     /// ([`LevelScreen::load_weapon_motions`]).
     weapon_motions: HashMap<String, Arc<WeaponMotions>>,
@@ -949,6 +952,10 @@ pub struct SlotButtons {
     pub fire: bool,
     /// That weapon has fire modes (`wpn_firemode_next`).
     pub fire_mode: bool,
+    /// That weapon has a magazine (`wpn_reload`).
+    pub reload: bool,
+    /// That weapon lists more than one ammunition type (`wpn_next`).
+    pub ammo_type: bool,
 }
 
 /// The player's money and identity as the engine interface reports them.
@@ -3347,6 +3354,7 @@ impl NewGameLoad {
             inventory_screen_open: false,
             climbing: false,
             quick_used: Vec::new(),
+            boxes_made: Vec::new(),
             weapon_motions: HashMap::new(),
             weapon_fire: HashMap::new(),
             frame_time: 0.0,
@@ -3961,6 +3969,8 @@ impl LevelScreen {
             // objects; our order).
             let random = &self.random;
             (c.inventory).update_weapons(time_global, sprint, fire, &mut || random.next_k());
+            // weapon-reloading.md 4.3: the boxes returned rounds make.
+            self.boxes_made.extend(c.inventory.take_boxes_made());
             // What the shots handed on.
             for effect in c.inventory.take_fire_effects() {
                 match effect {
@@ -4984,10 +4994,15 @@ impl LevelScreen {
         let (direction, offset) = if held == Held::Weapon {
             let hand_dependence =
                 (system.get(own, "hand_dependence").flatten()).map_or(0, config::value::int);
-            // TODO(#1746): a weapon reloading (state 3). TODO(#1132): its
-            // strapped mark, which only a stalker holder's answer sets.
+            // TODO(#1132): its strapped mark, which only a stalker
+            // holder's answer sets. Reloading (state 3): the player's
+            // weapons' hand states are the only ones held here.
             let health = self.holder_health(holder, holder_record);
-            let third = dropped::weapon_uses_third(hand_dependence, false, health);
+            let reloading = (self.character.as_ref())
+                .filter(|c| c.owner.id == holder)
+                .and_then(|c| c.inventory.item(item)?.weapon.as_ref())
+                .is_some_and(|w| w.state == crate::core::weapons::hand::RELOAD);
+            let third = dropped::weapon_uses_third(hand_dependence, reloading, health);
             let direction = if third { t } else { d };
             (direction, dropped::weapon_offset(system, own, false))
         } else {
@@ -6678,6 +6693,29 @@ impl LevelScreen {
         }
     }
 
+    /// The boxes the player's weapons' returned rounds asked for since the
+    /// last call, made as items of the player (weapon-reloading.md 4.3,
+    /// believed a short time later: here before the next frame) with ids
+    /// from the level and placed by player-state.md 3.3, each holding its
+    /// rounds. A section that is not an item's is an error, fatal as in the
+    /// original.
+    pub fn make_returned_boxes(&mut self, system: &Config) -> io::Result<()> {
+        use crate::core::character::inventory::{ItemConfig, ItemState};
+        for (section, rounds) in std::mem::take(&mut self.boxes_made) {
+            let config = ItemConfig::read(system, &section)?;
+            let id = self.take_item_id()?;
+            let Some(c) = &mut self.character else {
+                return Ok(());
+            };
+            let mut item = InventoryItem::create(config, id, None, c.owner.id, "");
+            item.state = ItemState::Ammunition {
+                rounds_left: rounds,
+            };
+            c.inventory.take(item);
+        }
+        Ok(())
+    }
+
     /// `f_time_delta` (script API B 3.3), seconds, before a frame: the
     /// weapons' frame time.
     pub fn set_frame_time(&mut self, seconds: f32) {
@@ -6761,8 +6799,9 @@ impl LevelScreen {
     /// design): each slot key's, `None` while its slot is empty, else
     /// whether it is the active slot; whether a medkit and a bandage can be
     /// used (active-slot.md 9); whether the weapon in the hands fires and
-    /// has fire modes (weapon-firing.md 1, 5.1). All hidden while the player
-    /// is dead.
+    /// has fire modes (weapon-firing.md 1, 5.1), has a magazine to reload
+    /// and more than one ammunition type (weapon-reloading.md 3.1, 5). All
+    /// hidden while the player is dead.
     pub fn slot_buttons(&self) -> SlotButtons {
         let Some(c) = self.character.as_ref().filter(|c| c.conditions.alive()) else {
             return SlotButtons::default();
@@ -6774,6 +6813,10 @@ impl LevelScreen {
             bandage: inv.quick_use_item(BANDAGE_CLASS).is_some(),
             fire: inv.weapon_in_hands().is_some_and(|w| w.fire.is_some()),
             fire_mode: inv.weapon_in_hands().is_some_and(|w| w.has_fire_modes()),
+            reload: (inv.weapon_in_hands().and_then(|w| w.fire.as_ref()))
+                .is_some_and(|f| f.magazine_size > 0),
+            ammo_type: (inv.weapon_in_hands().and_then(|w| w.fire.as_ref()))
+                .is_some_and(|f| f.rounds.len() > 1),
         }
     }
 
@@ -7382,6 +7425,7 @@ impl LevelScreen {
             inventory_screen_open: false,
             climbing: false,
             quick_used: Vec::new(),
+            boxes_made: Vec::new(),
             weapon_motions: HashMap::new(),
             weapon_fire: HashMap::new(),
             frame_time: 0.0,
@@ -7667,6 +7711,7 @@ mod tests {
             wm_size: 0.05,
             tracer: false,
             explosive: false,
+            box_size: 30,
         };
         let fire = FireConfig {
             kind: FiringKind::AutomaticCapable,
@@ -7685,6 +7730,8 @@ mod tests {
             tracers: true,
             tracers_color: 255,
             rounds: vec![round],
+            magazine_size: 30,
+            tri_state_reload: false,
         };
         let item = &mut character.inventory.items[0];
         let ItemState::Weapon(state) = &mut item.state else {
@@ -7734,6 +7781,35 @@ mod tests {
         assert_eq!(inv.weapon_in_hands().unwrap().state, hand::IDLE);
     }
 
+    /// weapon-reloading.md 4.3: the boxes returned rounds ask for are made
+    /// as the player's items holding their rounds, placed by
+    /// player-state.md 3.3; a section of no item fails.
+    #[test]
+    fn returned_rounds_make_the_player_s_boxes() {
+        use crate::controls::Bindings;
+        use crate::core::character::inventory::ItemState;
+        use crate::core::movement::Settings;
+        let level = LevelScreen::empty(Controls::new(Bindings::default(), Settings::default()), 0);
+        let character = crate::inventory_screen::tests::character(&[("wpn_ak74", 2, 0)]);
+        let mut level = level.with_character(character);
+        let system = volya_engine_formats::ltx::parse(
+            b"[fmj]\nclass = AMMO\ninv_weight = 0.3\nbox_size = 30\n",
+        )
+        .unwrap();
+        level.boxes_made = vec![("fmj".into(), 30), ("fmj".into(), 12)];
+        level.make_returned_boxes(&system).unwrap();
+        assert!(level.boxes_made.is_empty());
+        let inv = &level.character().unwrap().inventory;
+        let boxes: Vec<_> = (inv.items.iter())
+            .filter(|i| i.config.section == "fmj")
+            .map(|i| (i.id, i.place, i.state.clone()))
+            .collect();
+        let made = |id, rounds_left| (id, Place::Backpack, ItemState::Ammunition { rounds_left });
+        assert_eq!(boxes, [made(3, 30), made(4, 12)]);
+        level.boxes_made = vec![("nothing".into(), 1)];
+        assert!(level.make_returned_boxes(&system).is_err());
+    }
+
     /// weapon-states.md 3.1: a player's weapon's lists are read from its
     /// hud section and its first-person model's motions, once per section;
     /// a list the model lacks fails.
@@ -7779,7 +7855,7 @@ mod tests {
               ammo_class = ammo\nhit_power = 0.35\nhit_impulse = 50\nfire_distance = 1000\n\
               bullet_speed = 400\nuse_aim_bullet = false\nfire_dispersion_base = 0.5\n\
               [ammo]\nk_dist = 1\nk_disp = 1\nk_hit = 1\nk_impulse = 1\nk_pierce = 1\nbuck_shot = 1\n\
-              impair = 1\nwm_size = 0.05\ntracer = off\nexplosive = off\n\
+              impair = 1\nwm_size = 0.05\ntracer = off\nexplosive = off\nbox_size = 30\n\
               [bullet_manager]\nair_resistance_k = 0.4\n\
               [wpn_ak74_hud]\nvisual = weapons\\ak74_hud\nanim_idle = idle\nanim_reload = reload\n\
               anim_draw = draw\nanim_holster = holster\nanim_shoot = shoot\n",

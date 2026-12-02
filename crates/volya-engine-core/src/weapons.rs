@@ -9,7 +9,7 @@
 //! binoculars' and the RPG-7's additions (7). `sprint_allowed` and
 //! `control_inertion_factor` (8) are the items' configuration's
 //! ([`crate::character::inventory::ItemConfig`]). Firing is [`firing`]'s
-//! (WP-2).
+//! (WP-2), reloading [`reloading`]'s (WP-3).
 //!
 //! The holder here is always the player, the level's current view object,
 //! so a weapon's first-person model is always active (3.2 step 2): what it
@@ -32,8 +32,10 @@ use crate::config::Config;
 use crate::motion_playback::{KEY_TIME, STOP_AT_END, speed_value};
 
 pub mod firing;
+pub mod reloading;
 
 pub use firing::{Bullet, FireConfig, FireEffect, FireFrame, FiringKind, Round, Trigger};
+pub use reloading::{AmmoBox, ShownAmmo, Step};
 
 fn invalid(message: impl Into<String>) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, message.into())
@@ -213,8 +215,10 @@ impl WeaponMotions {
     /// reading the configuration, an empty list an assertion failure. A
     /// list built only when its key exists, or when `zoom_enabled` is true,
     /// is absent otherwise.
+    /// The double-barrel and shotgun kinds with `tri_state_reload` on
+    /// also build the cartridge-by-cartridge lists (weapon-reloading.md
+    /// 6).
     // TODO(#1755): the launcher-capable rifles' launcher lists (WP-12).
-    // TODO(#1746): the shotguns' cartridge reload lists (WP-3).
     // TODO(#1763): the knife's attack lists (WP-20).
     pub fn read(
         system: &Config,
@@ -282,6 +286,11 @@ impl WeaponMotions {
             }
             _ => {}
         }
+        if reloading::tri_state_reload(kind, weapon) {
+            for key in reloading::CARTRIDGE_LISTS {
+                add(key, false)?;
+            }
+        }
         Ok(Self { lists })
     }
 
@@ -326,8 +335,7 @@ pub enum WeaponAction {
     FireRelease,
     ZoomPress,
     ZoomRelease,
-    /// Any `wpn_reload` (36), `wpn_firemode_prev` (38) or
-    /// `wpn_firemode_next` (39).
+    /// A press of `wpn_reload` (36); its releases do nothing.
     Reload,
     FiremodePrev,
     FiremodeNext,
@@ -356,6 +364,19 @@ pub struct Holder<'a> {
     pub silencer: bool,
     /// The weapon's object id.
     pub weapon: u16,
+    /// The holder's ammunition boxes, its belt's then its backpack's, each
+    /// in list order (weapon-reloading.md 2).
+    pub boxes: &'a mut [AmmoBox],
+}
+
+/// A request's event 19 (section 2): the state asked for, with the
+/// cartridge-by-cartridge step and the pending ammunition type as they
+/// were when it was made (weapon-reloading.md 5).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Request {
+    state: u8,
+    step: Step,
+    pending: Option<u8>,
 }
 
 /// A weapon held by the player: its hand state and the rest of its state
@@ -368,7 +389,7 @@ pub struct Weapon {
     /// The next state, which a request records (section 2).
     pub next: u8,
     /// Event 19s sent and not yet come back, oldest first.
-    events: VecDeque<u8>,
+    events: VecDeque<Request>,
     /// The busy flag (section 4).
     pub busy: bool,
     report: Option<EndReport>,
@@ -390,8 +411,24 @@ pub struct Weapon {
     pub fire: Option<Arc<FireConfig>>,
     /// The trigger and fire mode (WP-2).
     pub trigger: Trigger,
-    /// What firing handed on and was not yet taken.
+    /// What firing and reloading handed on and was not yet taken.
     effects: Vec<FireEffect>,
+    /// The magazine's rounds, the first loaded first, each its ammunition
+    /// type's number (weapon-reloading.md 1); it follows the count the
+    /// holder reads ([`Weapon::sync_magazine`]).
+    pub magazine: Vec<u8>,
+    /// The pending ammunition type (weapon-reloading.md 1, 5).
+    pub pending_type: Option<u8>,
+    /// The cartridge-by-cartridge step (weapon-reloading.md 6).
+    pub step: Step,
+    /// Jammed (WP-10: the state a misfire leaves). TODO(#1753): misfires
+    /// set it.
+    pub jammed: bool,
+    /// The ammunition name the weapon panel shows (weapon-reloading.md 1).
+    pub shown_ammo: Option<ShownAmmo>,
+    /// The boxes returned rounds make, section and rounds, not yet made
+    /// (weapon-reloading.md 4.3).
+    boxes_made: Vec<(String, u16)>,
 }
 
 impl Weapon {
@@ -414,18 +451,29 @@ impl Weapon {
             fire: None,
             trigger: Trigger::default(),
             effects: Vec::new(),
+            magazine: Vec::new(),
+            pending_type: None,
+            step: Step::Open,
+            jammed: false,
+            shown_ammo: None,
+            boxes_made: Vec::new(),
         }
     }
 
-    /// A request (section 2): the next state recorded and event 19 sent.
+    /// A request (section 2): the next state recorded and event 19 sent,
+    /// carrying the step and the pending type (weapon-reloading.md 5).
     pub fn request(&mut self, state: u8) {
         self.next = state;
-        self.events.push_back(state);
+        self.events.push_back(Request {
+            state,
+            step: self.step,
+            pending: self.pending_type,
+        });
     }
 
     /// The states requested and not yet come back, oldest first.
     pub fn requested(&self) -> impl Iterator<Item = u8> + '_ {
-        self.events.iter().copied()
+        self.events.iter().map(|r| r.state)
     }
 
     /// Whether an end report is armed, and when it is due.
@@ -481,14 +529,19 @@ impl Weapon {
     }
 
     /// The weapon's **client update** (3.2) at `holder.now`: first the event
-    /// 19s sent before it come back, each switching the hand state and
-    /// running its entry (section 2); then, with an end report armed and
+    /// 19s sent before it come back, each setting the step and the pending
+    /// type it carries (weapon-reloading.md 5), then switching the hand
+    /// state and running its entry (section 2); then, with an end report
+    /// armed and
     /// `time_global()` above its due time (unsigned), it is disarmed and the
     /// receiver's end handler gets the recorded state; then the fire step
     /// (weapon-firing.md 3.2).
     pub fn update(&mut self, holder: &mut Holder<'_>) {
-        for state in std::mem::take(&mut self.events) {
-            self.switch(state, holder);
+        self.sync_magazine(holder);
+        for r in std::mem::take(&mut self.events) {
+            self.step = r.step;
+            self.pending_type = r.pending;
+            self.switch(r.state, holder);
         }
         if let Some(r) = self.report
             && holder.now > r.due
@@ -520,26 +573,34 @@ impl Weapon {
         } else {
             self.entry(state, holder);
         }
+        self.show_rocket(holder.rounds);
+    }
+
+    /// The RPG-7's rocket bone (section 7): shown while the magazine is
+    /// not empty, in the first-person model also in reload.
+    fn show_rocket(&mut self, rounds: u16) {
         if self.kind == WeaponKind::Rpg7 {
-            // Section 7: shown while the magazine is not empty, in the
-            // first-person model also in reload.
-            let loaded = holder.rounds > 0;
-            self.rocket_shown = (loaded || state == RELOAD, loaded);
+            let loaded = rounds > 0;
+            self.rocket_shown = (loaded || self.state == RELOAD, loaded);
         }
     }
 
     /// The entries of every kind but the knife (section 4); fire (1) and
-    /// empty (8) are weapon-firing.md's (3.1, 3.4).
+    /// empty (8) are weapon-firing.md's (3.1, 3.4); the
+    /// cartridge-by-cartridge shotguns enter reload their own way
+    /// (weapon-reloading.md 6).
     // TODO(#1752): the fire points updated in reload, showing and hiding
-    // (WP-9). TODO(#142): `snd_reload`, `snd_draw`, `snd_holster` and the
-    // open pistol's `snd_close` (S19).
+    // (WP-9). TODO(#142): `snd_draw`, `snd_holster` and the open pistol's
+    // `snd_close` (S19).
     fn entry(&mut self, state: u8, holder: &mut Holder<'_>) {
         match state {
             IDLE => self.idle(holder),
             FIRE => self.fire_entry(),
-            EMPTY => self.empty_entry(),
+            EMPTY => self.empty_entry(holder),
+            RELOAD if self.cartridge_by_cartridge() => self.cartridge_entry(holder),
             RELOAD => {
                 self.stop_firing();
+                self.effects.push(FireEffect::Sound("snd_reload"));
                 let key = self.reload_list(holder);
                 self.play(key, true, true, holder);
                 self.busy = true;
@@ -608,13 +669,7 @@ impl Weapon {
         }
         match recorded {
             IDLE => self.idle(holder),
-            RELOAD => {
-                // TODO(#1746): the magazine is filled first (WP-3); the
-                // shotgun kind handles reload's end itself.
-                if self.kind != WeaponKind::Shotgun {
-                    self.request(IDLE);
-                }
-            }
+            RELOAD => self.reload_end(holder),
             SHOWING => self.request(IDLE),
             HIDING => {
                 if self.kind == WeaponKind::Pistol {
@@ -712,13 +767,21 @@ impl Weapon {
         }
     }
 
-    /// The reload list (4.2; a pistol's by 5.2).
-    // TODO(#1746): the list of WP-3's choice for the other kinds; TODO(#1755):
-    // with a grenade launcher, WP-12's (5.4).
-    fn reload_list(&self, holder: &Holder<'_>) -> ListKey {
+    /// The reload list (4.2; a pistol's by 5.2; the double-barrel's by
+    /// weapon-reloading.md 4.1).
+    // TODO(#1755): with a grenade launcher, WP-12's (5.4).
+    fn reload_list(&mut self, holder: &mut Holder<'_>) -> ListKey {
         match self.kind {
             WeaponKind::Pistol if self.slide_open => ("anim_reload_empty", holder.in_vehicle),
             WeaponKind::Pistol => ("anim_reload", holder.in_vehicle),
+            WeaponKind::DoubleBarrel => {
+                let key = if self.one_barrel_reload(holder) {
+                    "anim_reload_1"
+                } else {
+                    "anim_reload"
+                };
+                (key, false)
+            }
             _ => ("anim_reload", false),
         }
     }
@@ -764,15 +827,21 @@ fn magazine(item: &InventoryItem) -> (u16, u8, bool) {
     }
 }
 
-/// Runs `f` on `item`'s weapon, if it is one, with its holder, the player,
-/// at `now` with sprint flag `sprint` and frame `frame`; the rounds the
-/// weapon leaves in its magazine are written back.
-fn with_holder(
-    item: &mut InventoryItem,
+/// What the holder, the player, gives a weapon's call.
+struct Call<'a> {
     now: u32,
     sprint: bool,
     frame: FireFrame,
-    draw: &mut dyn FnMut() -> u32,
+    draw: &'a mut dyn FnMut() -> u32,
+}
+
+/// Runs `f` on `item`'s weapon, if it is one, with its holder, the player,
+/// and the holder's ammunition boxes `boxes`; the rounds and the
+/// ammunition type the weapon leaves are written back.
+fn with_holder(
+    item: &mut InventoryItem,
+    call: &mut Call<'_>,
+    boxes: &mut [AmmoBox],
     f: impl FnOnce(&mut Weapon, &mut Holder<'_>),
 ) {
     let (rounds, ammo_type, silencer) = magazine(item);
@@ -780,24 +849,45 @@ fn with_holder(
         return;
     };
     let mut holder = Holder {
-        now,
-        sprint,
+        now: call.now,
+        sprint: call.sprint,
         // TODO(#1057, #1762): the player in a vehicle (`use` 8).
         in_vehicle: false,
         rounds,
-        draw,
-        frame,
+        draw: &mut *call.draw,
+        frame: call.frame,
         ammo_type,
         silencer,
         weapon: item.id,
+        boxes,
     };
     f(w, &mut holder);
+    let (rounds, ammo_type) = (holder.rounds, holder.ammo_type);
     if let ItemState::Weapon(state) = &mut item.state {
-        state.ammo_in_magazine = holder.rounds;
+        state.ammo_in_magazine = rounds;
+        state.ammo_type = ammo_type;
     }
 }
 
 impl Inventory {
+    /// Runs `f` on the items `ids` that are weapons, in turn, with the
+    /// holder's ammunition boxes, which then take what the weapons left of
+    /// them.
+    fn with_weapons(
+        &mut self,
+        ids: &[u16],
+        mut call: Call<'_>,
+        mut f: impl FnMut(&mut Weapon, &mut Holder<'_>),
+    ) {
+        let mut boxes = self.ammo_boxes();
+        for &id in ids {
+            if let Some(item) = self.items.iter_mut().find(|i| i.id == id) {
+                with_holder(item, &mut call, &mut boxes, &mut f);
+            }
+        }
+        self.apply_boxes(boxes);
+    }
+
     /// The client updates (3.2) of the player's weapons, every one in the
     /// inventory, at `time_global()` `now`, the player's sprint flag
     /// `sprint` and frame `frame`, drawing from `draw`.
@@ -808,9 +898,17 @@ impl Inventory {
         frame: FireFrame,
         draw: &mut dyn FnMut() -> u32,
     ) {
-        for item in &mut self.items {
-            with_holder(item, now, sprint, frame, draw, |w, h| w.update(h));
-        }
+        let ids: Vec<u16> = (self.items.iter())
+            .filter(|i| i.weapon.is_some())
+            .map(|i| i.id)
+            .collect();
+        let call = Call {
+            now,
+            sprint,
+            frame,
+            draw,
+        };
+        self.with_weapons(&ids, call, |w, h| w.update(h));
     }
 
     /// The player's sprint flag changed to `sprint` in a movement update
@@ -821,7 +919,7 @@ impl Inventory {
     }
 
     /// A weapon action of the player, offered to the item in the hands
-    /// (`AS` 4.1; weapon-firing.md 2.2, 5.2).
+    /// (`AS` 4.1; weapon-firing.md 2.2, 5.2; weapon-reloading.md 3.1, 5).
     pub fn weapon_action(
         &mut self,
         action: WeaponAction,
@@ -844,17 +942,36 @@ impl Inventory {
         let Some(id) = self.in_hands() else {
             return;
         };
-        if let Some(item) = self.items.iter_mut().find(|i| i.id == id) {
-            with_holder(item, now, sprint, frame, draw, f);
-        }
+        let call = Call {
+            now,
+            sprint,
+            frame,
+            draw,
+        };
+        let mut f = Some(f);
+        self.with_weapons(&[id], call, |w, h| {
+            if let Some(f) = f.take() {
+                f(w, h);
+            }
+        });
     }
 
-    /// What the player's weapons' firing handed on since last taken, weapon
-    /// by weapon in inventory order.
+    /// What the player's weapons' firing and reloading handed on since
+    /// last taken, weapon by weapon in inventory order.
     pub fn take_fire_effects(&mut self) -> Vec<FireEffect> {
         (self.items.iter_mut())
             .filter_map(|i| i.weapon.as_mut())
             .flat_map(Weapon::take_fire_effects)
+            .collect()
+    }
+
+    /// The boxes the player's weapons' returned rounds make since last
+    /// taken, section and rounds, weapon by weapon in inventory order
+    /// (weapon-reloading.md 4.3): the game's object creation makes them.
+    pub fn take_boxes_made(&mut self) -> Vec<(String, u16)> {
+        (self.items.iter_mut())
+            .filter_map(|i| i.weapon.as_mut())
+            .flat_map(|w| std::mem::take(&mut w.boxes_made))
             .collect()
     }
 

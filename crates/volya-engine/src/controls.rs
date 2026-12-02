@@ -35,11 +35,13 @@
 //! | `use_bandage`, `use_medkit` (active-slot.md 9) | d-pad left, right | Medkit and Bandage, left of Night vision, each shown while one can be used |
 //! | `wpn_fire` (docs/behavior/weapon-firing.md 2.2) | RT, held past half its travel | Fire, above Crouch, shown while the weapon in the hands fires; held while touched, a drag from it looks |
 //! | `wpn_firemode_prev`, `wpn_firemode_next` (weapon-firing.md 5.2) | none yet (#1829) | Fire mode, above Use, as `wpn_firemode_next`, shown for a weapon with fire modes |
+//! | `wpn_reload` (docs/behavior/weapon-reloading.md 3.1) | right shoulder (gamepad-layout.md 2) | Reload, left of Fire mode, shown for a weapon with a magazine |
+//! | `wpn_next` (weapon-reloading.md 5) | none yet (#1829) | Ammo type, left of Reload, shown for a weapon of more than one ammunition type |
 //!
 //! The layout's other on-foot buttons do nothing yet: LT aims
-//! (TODO(#1754)), RB reloads and X reloads too (TODO(#1746); which of X's
-//! reload and action acts when is unestablished, TODO(#1829)); the d-pad's
-//! up and down do nothing in it. While the weapon wheel is open the right
+//! (TODO(#1754)); X reloads too, but which of X's reload and action acts
+//! when is unestablished (TODO(#1829)), so it stays `use`; the d-pad's up
+//! and down do nothing in it. While the weapon wheel is open the right
 //! stick points at its sectors and does not look.
 //!
 //! Climbing ladders (docs/behavior/climbing.md) has no control of its own
@@ -140,10 +142,12 @@ pub enum MoveAction {
     UseMedkit,
     WpnFiremodePrev,
     WpnFiremodeNext,
+    WpnReload,
+    WpnNext,
 }
 
 impl MoveAction {
-    pub const ALL: [MoveAction; 34] = [
+    pub const ALL: [MoveAction; 36] = [
         MoveAction::Forward,
         MoveAction::Back,
         MoveAction::LStrafe,
@@ -178,6 +182,8 @@ impl MoveAction {
         MoveAction::UseMedkit,
         MoveAction::WpnFiremodePrev,
         MoveAction::WpnFiremodeNext,
+        MoveAction::WpnReload,
+        MoveAction::WpnNext,
     ];
 
     /// The action's name in `bind` lines.
@@ -217,6 +223,8 @@ impl MoveAction {
             MoveAction::UseMedkit => "use_medkit",
             MoveAction::WpnFiremodePrev => "wpn_firemode_prev",
             MoveAction::WpnFiremodeNext => "wpn_firemode_next",
+            MoveAction::WpnReload => "wpn_reload",
+            MoveAction::WpnNext => "wpn_next",
         }
     }
 }
@@ -555,14 +563,17 @@ impl Controls {
     }
 
     /// The weapon actions this frame (docs/behavior/weapon-firing.md 2.2,
-    /// 5.2), in order: the keys and mouse buttons bound to `wpn_fire`,
-    /// `wpn_firemode_prev` and `wpn_firemode_next`, the gamepad's right
-    /// trigger (`wpn_fire`) and the touch Fire and Fire mode
-    /// (`wpn_firemode_next`) buttons. While a screen takes the mouse, only
-    /// presses of keys it does not use; releases of `wpn_fire` always
-    /// (TODO(#1831): whether a release reaches the player with a window
-    /// open).
-    // TODO(#1829): the gamepad's fire-mode bindings.
+    /// 5.2; weapon-reloading.md 3.1, 5), in order: the keys and mouse
+    /// buttons bound to `wpn_fire`, `wpn_firemode_prev`,
+    /// `wpn_firemode_next`, `wpn_reload` and `wpn_next`, the gamepad's
+    /// right trigger (`wpn_fire`) and right shoulder (`wpn_reload`,
+    /// gamepad-layout.md 2) and the touch Fire, Fire mode (`wpn_firemode_next`),
+    /// Reload and Ammo type (`wpn_next`) buttons. While a screen takes the
+    /// mouse, only presses of keys it does not use; releases of `wpn_fire`
+    /// always (TODO(#1831): whether a release reaches the player with a
+    /// window open).
+    // TODO(#1829): the gamepad's fire-mode and ammunition-type bindings
+    // (unestablished contexts).
     pub fn fire_actions(&mut self, input: &Input) -> Vec<WeaponAction> {
         let only = self.keys_only.as_ref();
         let keys_only = only.is_some();
@@ -579,6 +590,8 @@ impl Controls {
                     (MoveAction::WpnFire, false) => WeaponAction::FireRelease,
                     (MoveAction::WpnFiremodePrev, true) if reaches => WeaponAction::FiremodePrev,
                     (MoveAction::WpnFiremodeNext, true) if reaches => WeaponAction::FiremodeNext,
+                    (MoveAction::WpnReload, true) if reaches => WeaponAction::Reload,
+                    (MoveAction::WpnNext, true) if reaches => WeaponAction::NextPress,
                     _ => continue,
                 };
                 actions.push(action);
@@ -593,6 +606,13 @@ impl Controls {
                 actions.push(WeaponAction::FirePress);
             }
         }
+        if !keys_only
+            && input
+                .pad_changes()
+                .contains(&(GamepadButton::RightShoulder, true))
+        {
+            actions.push(WeaponAction::Reload);
+        }
         for a in input.actions() {
             let action = match a {
                 Action::Press {
@@ -606,6 +626,14 @@ impl Controls {
                     control: Control::Touch(TouchButton::FireMode),
                     ..
                 } if !keys_only => WeaponAction::FiremodeNext,
+                Action::Press {
+                    control: Control::Touch(TouchButton::Reload),
+                    ..
+                } if !keys_only => WeaponAction::Reload,
+                Action::Press {
+                    control: Control::Touch(TouchButton::AmmoType),
+                    ..
+                } if !keys_only => WeaponAction::NextPress,
                 _ => continue,
             };
             actions.push(action);
@@ -830,8 +858,8 @@ impl Controls {
     /// gamepad's X (west, gamepad-layout.md 2) or the touch Use button
     /// (#874).
     pub fn use_pressed(&self, input: &Input) -> bool {
-        // TODO(#1746): X reloads too; which of the two acts when is
-        // unestablished (gamepad-layout.md 2, TODO(#1829)).
+        // X reloads too; which of the two acts when is unestablished
+        // (gamepad-layout.md 2, TODO(#1829)): it stays `use`.
         let pad = input.pad_changes().contains(&(GamepadButton::West, true));
         self.command_pressed(input, MoveAction::Use, pad, TouchButton::Use)
     }
@@ -2324,5 +2352,41 @@ bind sprint_toggle kX\nbind wpn_fire mouse1\nbind quit kESCAPE\n";
         pad(&mut i, GamepadButton::LeftShoulder, false);
         c.wheel_frame(&i, all);
         assert!(c.slot_actions(&i).is_empty());
+    }
+
+    /// docs/behavior/weapon-reloading.md 3.1, 5: `wpn_reload` and `wpn_next`
+    /// presses by the bindings, `wpn_reload` by the gamepad's right
+    /// shoulder (gamepad-layout.md 2), also with the left shoulder held
+    /// for the weapon wheel, and the touch Reload and Ammo type buttons;
+    /// releases do nothing.
+    #[test]
+    fn reload_actions_follow_the_bindings_the_gamepad_and_touch() {
+        use WeaponAction::*;
+        let mut c = controls();
+        c.bindings = Bindings::read(&[DEFAULTS, b"bind wpn_reload kR\nbind wpn_next kY\n"]);
+        let mut i = Input::new();
+        let pad =
+            |i: &mut Input, button, pressed| i.handle(Event::GamepadButton { button, pressed });
+        let touch =
+            |i: &mut Input, button, pressed| i.handle(Event::TouchButton { button, pressed });
+        key(&mut i, Key::R, true);
+        key(&mut i, Key::Y, true);
+        pad(&mut i, GamepadButton::RightShoulder, true);
+        touch(&mut i, TouchButton::Reload, true);
+        touch(&mut i, TouchButton::AmmoType, true);
+        assert_eq!(
+            c.fire_actions(&i),
+            [Reload, NextPress, Reload, Reload, NextPress]
+        );
+        i.end_frame();
+        key(&mut i, Key::R, false);
+        key(&mut i, Key::Y, false);
+        pad(&mut i, GamepadButton::RightShoulder, false);
+        touch(&mut i, TouchButton::Reload, false);
+        assert!(c.fire_actions(&i).is_empty(), "releases");
+        i.end_frame();
+        pad(&mut i, GamepadButton::LeftShoulder, true);
+        pad(&mut i, GamepadButton::RightShoulder, true);
+        assert_eq!(c.fire_actions(&i), [Reload], "with the wheel open");
     }
 }

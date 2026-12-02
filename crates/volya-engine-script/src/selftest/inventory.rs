@@ -913,6 +913,25 @@ pub fn ammunition() -> Result<(), String> {
     t.lua(
         "above",
         "eq(obj(107):get_ammo_total(), 30, 'at most the box size')",
+    )?;
+    // The player's boxes hold the rounds the engine's reloading left them
+    // (weapon-reloading.md 4).
+    t.take(PLAYER, 107)?;
+    t.take(PLAYER, 109)?;
+    let mut inventory = {
+        let inventories = t.inventories();
+        let inventories = inventories.borrow();
+        let player = inventories.owner(PLAYER).ok_or("no player inventory")?;
+        player.inventory.clone()
+    };
+    for i in inventory.items.iter_mut().filter(|i| i.id == 109) {
+        i.state = volya_engine_core::character::inventory::ItemState::Ammunition { rounds_left: 7 };
+    }
+    t.s.set_owner_inventory(PLAYER, &inventory)
+        .map_err(message)?;
+    t.lua(
+        "reloaded",
+        "eq(obj(107):get_ammo_total(), 7, 'the rounds the engine left')",
     )
 }
 

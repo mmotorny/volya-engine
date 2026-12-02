@@ -302,6 +302,20 @@ impl ViewportLayout {
                 44.0,
                 44.0,
             ],
+            // Left of Fire mode, above Fire.
+            ButtonId::Reload => [
+                w - safe.right - EDGE - 74.0 - 44.0,
+                h - safe.bottom - EDGE - 176.0 - 44.0,
+                44.0,
+                44.0,
+            ],
+            // Left of Reload.
+            ButtonId::AmmoType => [
+                w - safe.right - EDGE - 130.0 - 44.0,
+                h - safe.bottom - EDGE - 176.0 - 44.0,
+                44.0,
+                44.0,
+            ],
             // A second row under the top row, slot 6 under Inventory.
             ButtonId::Slot1
             | ButtonId::Slot2
@@ -394,10 +408,14 @@ pub enum ButtonId {
     Fire,
     /// `wpn_firemode_next` (weapon-firing.md 5.2).
     FireMode,
+    /// `wpn_reload` (weapon-reloading.md 3.1).
+    Reload,
+    /// `wpn_next`, the next ammunition type (weapon-reloading.md 5).
+    AmmoType,
 }
 
 impl ButtonId {
-    pub const ALL: [ButtonId; 19] = [
+    pub const ALL: [ButtonId; 21] = [
         ButtonId::Menu,
         ButtonId::Console,
         ButtonId::Inventory,
@@ -417,6 +435,8 @@ impl ButtonId {
         ButtonId::Bandage,
         ButtonId::Fire,
         ButtonId::FireMode,
+        ButtonId::Reload,
+        ButtonId::AmmoType,
     ];
 
     /// The slot key `wpn_<n>` of a slot button, `n` 1 … 6.
@@ -453,6 +473,8 @@ impl ButtonId {
             ButtonId::Bandage => "bandage",
             ButtonId::Fire => "fire",
             ButtonId::FireMode => "fire_mode",
+            ButtonId::Reload => "reload",
+            ButtonId::AmmoType => "ammo_type",
         }
     }
 
@@ -472,7 +494,9 @@ impl ButtonId {
             | ButtonId::Slot6
             | ButtonId::Medkit
             | ButtonId::Bandage
-            | ButtonId::FireMode => 44.0,
+            | ButtonId::FireMode
+            | ButtonId::Reload
+            | ButtonId::AmmoType => 44.0,
             ButtonId::Use | ButtonId::Crouch => 64.0,
             ButtonId::Jump | ButtonId::Fire => 80.0,
         }
@@ -583,6 +607,11 @@ pub struct EngineControlState {
     pub fire: bool,
     /// The Fire mode button: that weapon has fire modes.
     pub fire_mode: bool,
+    /// The Reload button: that weapon has a magazine.
+    pub reload: bool,
+    /// The Ammo type button: that weapon lists more than one ammunition
+    /// type.
+    pub ammo_type: bool,
     pub cursor_shown: bool,
     pub console_open: bool,
     pub console_opens_over_menu: bool,
@@ -617,6 +646,8 @@ impl EngineControlState {
             bandage: lc.is_some_and(|c| c.slot_buttons.bandage),
             fire: lc.is_some_and(|c| c.slot_buttons.fire),
             fire_mode: lc.is_some_and(|c| c.slot_buttons.fire_mode),
+            reload: lc.is_some_and(|c| c.slot_buttons.reload),
+            ammo_type: lc.is_some_and(|c| c.slot_buttons.ammo_type),
             cursor_shown: app.cursor_shown(),
             console_open: app.console_open(),
             console_opens_over_menu: app.console_opens_over_menu(),
@@ -718,6 +749,8 @@ pub enum ButtonGlyph {
     Bandage,
     Fire,
     FireMode,
+    Reload,
+    AmmoType,
 }
 
 impl ButtonGlyph {
@@ -736,9 +769,11 @@ impl ButtonGlyph {
             }
             // The console strip's labels at 1.5 times their size.
             ButtonGlyph::Slot(_) | ButtonGlyph::SlotOn(_) => [12.0, 21.0],
-            ButtonGlyph::Medkit | ButtonGlyph::Bandage | ButtonGlyph::FireMode => {
-                [44.0 * 0.56, 44.0 * 0.56]
-            }
+            ButtonGlyph::Medkit
+            | ButtonGlyph::Bandage
+            | ButtonGlyph::FireMode
+            | ButtonGlyph::Reload
+            | ButtonGlyph::AmmoType => [44.0 * 0.56, 44.0 * 0.56],
             ButtonGlyph::Fire => [80.0 * 0.56, 80.0 * 0.56],
         }
     }
@@ -754,7 +789,9 @@ impl ButtonGlyph {
             | ButtonGlyph::Slot(_)
             | ButtonGlyph::Medkit
             | ButtonGlyph::Bandage
-            | ButtonGlyph::FireMode => GlyphColor::Grey,
+            | ButtonGlyph::FireMode
+            | ButtonGlyph::Reload
+            | ButtonGlyph::AmmoType => GlyphColor::Grey,
             ButtonGlyph::Use
             | ButtonGlyph::Jump
             | ButtonGlyph::CrouchNormal
@@ -1326,6 +1363,8 @@ impl TouchControls {
                 ButtonId::Bandage => !self.state.bandage,
                 ButtonId::Fire => !self.state.fire,
                 ButtonId::FireMode => !self.state.fire_mode,
+                ButtonId::Reload => !self.state.reload,
+                ButtonId::AmmoType => !self.state.ammo_type,
                 _ => id
                     .slot_key()
                     .is_some_and(|k| self.state.slots[usize::from(k - 1)].is_none()),
@@ -1672,6 +1711,8 @@ impl TouchControls {
             ButtonId::Bandage => self.view == View::Level && self.state.bandage,
             ButtonId::Fire => self.view == View::Level && self.state.fire,
             ButtonId::FireMode => self.view == View::Level && self.state.fire_mode,
+            ButtonId::Reload => self.view == View::Level && self.state.reload,
+            ButtonId::AmmoType => self.view == View::Level && self.state.ammo_type,
             ButtonId::Slot1
             | ButtonId::Slot2
             | ButtonId::Slot3
@@ -2345,6 +2386,8 @@ impl TouchControls {
             ButtonId::Bandage => TouchButton::Bandage,
             ButtonId::Fire => TouchButton::Fire,
             ButtonId::FireMode => TouchButton::FireMode,
+            ButtonId::Reload => TouchButton::Reload,
+            ButtonId::AmmoType => TouchButton::AmmoType,
             ButtonId::Slot1
             | ButtonId::Slot2
             | ButtonId::Slot3
@@ -2558,6 +2601,8 @@ impl TouchControls {
                 ButtonId::Bandage => ButtonGlyph::Bandage,
                 ButtonId::Fire => ButtonGlyph::Fire,
                 ButtonId::FireMode => ButtonGlyph::FireMode,
+                ButtonId::Reload => ButtonGlyph::Reload,
+                ButtonId::AmmoType => ButtonGlyph::AmmoType,
                 ButtonId::Slot1
                 | ButtonId::Slot2
                 | ButtonId::Slot3
@@ -2944,6 +2989,66 @@ mod tests {
                 pressed: true
             }]
         );
+    }
+
+    /// Reload and Ammo type show for a weapon with a magazine and with
+    /// more than one ammunition type, clear of the other buttons, and press
+    /// `wpn_reload` and `wpn_next` (weapon-reloading.md, our design).
+    #[test]
+    fn the_reload_buttons_follow_the_weapon_in_the_hands() {
+        let mut tc = TouchControls::new(true);
+        let mut state = EngineControlState {
+            capture: true,
+            level: true,
+            fire: true,
+            fire_mode: true,
+            reload: true,
+            ..EngineControlState::default()
+        };
+        tc.sync_state(state, 0.0);
+        let snap = tc.snapshot(0.0);
+        assert!(snap.button("reload").is_some());
+        assert!(snap.button("ammo_type").is_none());
+        state.ammo_type = true;
+        tc.sync_state(state, 10.0);
+        let snap = tc.snapshot(10.0);
+        let rect = |name| snap.button(name).unwrap().rect;
+        for (a, b) in [
+            ("reload", "fire"),
+            ("reload", "fire_mode"),
+            ("reload", "use"),
+            ("ammo_type", "fire"),
+            ("ammo_type", "reload"),
+            ("ammo_type", "crouch"),
+        ] {
+            if snap.button(b).is_none() {
+                continue;
+            }
+            let (r, o) = (rect(a), rect(b));
+            let apart = r[0] + r[2] <= o[0]
+                || o[0] + o[2] <= r[0]
+                || r[1] + r[3] <= o[1]
+                || o[1] + o[3] <= r[1];
+            assert!(apart, "{a} and {b}");
+        }
+        for (k, (name, button)) in [
+            ("reload", TouchButton::Reload),
+            ("ammo_type", TouchButton::AmmoType),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let at = rect_centre(rect(name));
+            let t = 20.0 + 10.0 * k as f64;
+            assert_eq!(
+                tc.on_pointer(k as i32 + 1, PointerKind::Touch, PointerPhase::Down, at, t)
+                    .events,
+                vec![Event::TouchButton {
+                    button,
+                    pressed: true
+                }]
+            );
+        }
     }
 
     #[test]

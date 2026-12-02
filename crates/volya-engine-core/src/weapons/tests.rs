@@ -111,6 +111,7 @@ impl Run {
             ammo_type: 0,
             silencer: false,
             weapon: 0,
+            boxes: &mut [],
         });
         self.draws = draws.collect();
     }
@@ -611,7 +612,8 @@ fn a_dropped_weapon_requests_idle() {
 }
 
 /// 4.6: the launcher-capable rifles request idle after the grenade-mode
-/// switch's motion; other recorded states do nothing.
+/// switch's motion, every kind after reload's (weapon-reloading.md 4.1);
+/// other recorded states do nothing.
 #[test]
 fn the_end_handler_by_recorded_state() {
     let mut rifle = Weapon::new(WeaponKind::LauncherCapableRifle, IDLE);
@@ -623,10 +625,9 @@ fn the_end_handler_by_recorded_state() {
         run.with(|h| magazine.end(state, h));
     }
     assert_eq!(magazine.requested().count(), 0);
-    // The shotgun handles reload's end itself (WP-3).
     let mut shotgun = Weapon::new(WeaponKind::Shotgun, IDLE);
     run.with(|h| shotgun.end(RELOAD, h));
-    assert_eq!(shotgun.requested().count(), 0);
+    assert_eq!(shotgun.requested().collect::<Vec<_>>(), [IDLE]);
 }
 
 fn items() -> Config {

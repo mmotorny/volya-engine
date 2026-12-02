@@ -1244,10 +1244,10 @@ fn box_size(ctx: &Context, system: &Config, section: &str) -> Result<u16, String
     Ok(value::int(v) as u16)
 }
 
-/// Ammunition item `item`'s rounds now (7.5): those its spawn data set,
-/// else its box size. Nothing here takes rounds from a box or fills one
-/// (no weapon loads or unloads keeping them), and the server's update data
-/// never reaches the scripts.
+/// Ammunition item `item`'s rounds now (7.5): those its spawn data set, or
+/// for the player's items those the engine's reloading left
+/// ([`Scripts::set_owner_inventory`]), else its box size. The server's
+/// update data never reaches the scripts.
 fn rounds(c: &Call, item: &InventoryItem) -> Result<u16, String> {
     match c.state.rounds.get(&item.id) {
         Some(&n) => Ok(n),
@@ -1523,6 +1523,7 @@ impl Scripts {
     /// the items no inventory holds; each item gone from it is released
     /// (it lies loose, with no parent), and these are returned in the
     /// order the inventory held them, for the engine to place or destroy.
+    /// Its ammunition items' rounds become those the engine's hold.
     pub fn set_owner_inventory(
         &mut self,
         owner: u16,
@@ -1568,6 +1569,14 @@ impl Scripts {
         let o = state.owners.get_mut(&owner).expect("made above");
         o.inventory = inventory.clone();
         o.changed = o.changed.wrapping_add(new.len() as u32);
+        // Its ammunition items hold the rounds the engine left them (7.5:
+        // reloading takes rounds from them and returns rounds to them,
+        // weapon-reloading.md 4).
+        for i in &inventory.items {
+            if let ItemState::Ammunition { rounds_left } = i.state {
+                state.rounds.insert(i.id, rounds_left);
+            }
+        }
         Ok(gone)
     }
 

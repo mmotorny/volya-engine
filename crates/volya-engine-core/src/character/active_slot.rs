@@ -300,9 +300,14 @@ impl Inventory {
     /// **The update** (3), the first step of the player's scheduled
     /// update: once the item in the hands is free, the pending slot's item
     /// is told to take itself out and the pending slot becomes the active
-    /// one. Then the grenades' and the bolt's hand-state requests come back
-    /// ([`InventoryItem::hand_request_back`]'s stand-in; the weapons' come
-    /// back in their client updates, [`Inventory::update_weapons`]).
+    /// one. Then every item marked to be dropped in a slot, on the belt or
+    /// in the backpack (an emptied ammunition box, weapon-reloading.md 2)
+    /// is dropped by its holder: it leaves the inventory (what becomes of
+    /// it is unestablished; TODO(#111): it lies where the player's dropped
+    /// items do). Then the grenades' and the bolt's hand-state requests
+    /// come back ([`InventoryItem::hand_request_back`]'s stand-in; the
+    /// weapons' come back in their client updates,
+    /// [`Inventory::update_weapons`]).
     pub fn update(&mut self) {
         let busy = (self.in_hands())
             .and_then(|id| self.item(id))
@@ -315,6 +320,13 @@ impl Inventory {
                 i.take_out();
             }
             self.active_slot = pending;
+        }
+        let marked: Vec<u16> = (self.items.iter())
+            .filter(|i| i.drop_marked && i.place != Place::None)
+            .map(|i| i.id)
+            .collect();
+        for id in marked {
+            self.remove(id);
         }
         for i in &mut self.items {
             i.hand_request_back();
