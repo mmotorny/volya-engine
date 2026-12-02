@@ -385,7 +385,7 @@ fn zones_frame_cost_from_game_data() {
             player: None,
         };
         zones
-            .frame(&f, &mut effects, &mut Artefacts::default())
+            .frame(&f, &mut effects, &mut Artefacts::default(), None)
             .unwrap();
         let e = t.elapsed();
         total += e;

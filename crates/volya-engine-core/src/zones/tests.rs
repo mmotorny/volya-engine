@@ -67,7 +67,7 @@ fn run(zone: &ZoneRecord, ms: u32, step: u32, camera: Vec3) -> (Vec<u32>, Zones,
             player: None,
         };
         zones
-            .frame(&frame, &mut fx, &mut Artefacts::default())
+            .frame(&frame, &mut fx, &mut Artefacts::default(), None)
             .unwrap();
         for e in zones.sound_events() {
             assert!(matches!(
@@ -251,7 +251,7 @@ fn the_idle_light_is_on_while_idle_and_steps_at_each_update() {
     };
     let mut expected = fx.random_mut().uniform.get();
     zones
-        .frame(&frame, &mut fx, &mut Artefacts::default())
+        .frame(&frame, &mut fx, &mut Artefacts::default(), None)
         .unwrap();
     let l = zones.lights().next().unwrap();
     assert_eq!(l.colour, Some(light_colour(0x0099_D538)));
@@ -268,7 +268,7 @@ fn the_idle_light_is_on_while_idle_and_steps_at_each_update() {
             player: None,
         };
         zones
-            .frame(&frame, &mut fx, &mut Artefacts::default())
+            .frame(&frame, &mut fx, &mut Artefacts::default(), None)
             .unwrap();
     }
     assert!(zones.lights().next().is_none());
@@ -373,7 +373,7 @@ fn the_idle_light_is_a_dynamic_light_record() {
             player: None,
         };
         zones
-            .frame(&frame, &mut fx, &mut Artefacts::default())
+            .frame(&frame, &mut fx, &mut Artefacts::default(), None)
             .unwrap();
         zones.sync_lights(&mut lights);
         if clock == 16 {
@@ -423,7 +423,7 @@ fn with_player(
             player: Some(player),
         };
         zones
-            .frame(&frame, &mut fx, &mut Artefacts::default())
+            .frame(&frame, &mut fx, &mut Artefacts::default(), None)
             .unwrap();
         out.extend(zones.take_player_effects().into_iter().map(|e| (clock, e)));
     }
@@ -618,7 +618,7 @@ fn zones_and_effects_share_one_pass_earliest_due_first() {
         player: None,
     };
     zones
-        .frame(&frame, &mut fx, &mut Artefacts::default())
+        .frame(&frame, &mut fx, &mut Artefacts::default(), None)
         .unwrap();
     // The zone first, then two effects; the pass stops before the third.
     assert_eq!(zones.zones()[0].previous, Some(16));
@@ -641,7 +641,7 @@ fn a_zone_due_at_the_clock_waits_for_a_later_pass() {
         player: None,
     };
     zones
-        .frame(&frame, &mut fx, &mut Artefacts::default())
+        .frame(&frame, &mut fx, &mut Artefacts::default(), None)
         .unwrap();
     assert_eq!(
         (zones.zones()[0].previous, zones.zones()[0].due),
@@ -649,7 +649,7 @@ fn a_zone_due_at_the_clock_waits_for_a_later_pass() {
     );
     frame.clock = 1;
     zones
-        .frame(&frame, &mut fx, &mut Artefacts::default())
+        .frame(&frame, &mut fx, &mut Artefacts::default(), None)
         .unwrap();
     assert_eq!(zones.zones()[0].previous, Some(1));
 }

@@ -33,6 +33,7 @@ use crate::controls::Controls;
 use crate::core::artefacts::{
     ArtefactRecord, ArtefactSection, Artefacts, Behaviour as ArtefactBehaviour,
 };
+use crate::core::autosave::Schedule;
 use crate::core::camera::{self, Angles, Mat4, Vec3};
 use crate::core::character::condition::Activity;
 use crate::core::character::hits::{Hit, HitType, TYPE_COUNT};
@@ -72,7 +73,9 @@ use crate::core::talk::TalkSides;
 use crate::core::vfs::{self, Vfs};
 use crate::core::visibility::{Frustum, Sectors};
 use crate::core::weather::{Environment, Weather, texture_name as weather_texture_name};
-use crate::core::zones::{Behaviour, SoundEvent, Target, ZoneRecord, ZoneSection, Zones};
+use crate::core::zones::{
+    AutosaveTask, Behaviour, SoundEvent, Target, ZoneRecord, ZoneSection, Zones,
+};
 use crate::crosshair::{self, CrosshairRecord, PickShape};
 use crate::data::GameData;
 use crate::detector::{DetectorReport, DetectorSound, PlayerDetectors};
@@ -428,6 +431,10 @@ pub struct LevelScreen {
     /// The player's hint (hud-pickup-hint.md 1), chosen after the
     /// crosshair record.
     player_hint: Option<PlayerHint>,
+    /// The periodic automatic save's schedule (autosave-timing.md 2.2),
+    /// created with the level by [`LevelScreen::create_autosave`] and
+    /// destroyed with it; `None` until then.
+    autosave: Option<Schedule>,
     /// What the dialogs and trade asked of the talk and the trader since
     /// last taken ([`LevelScreen::take_dialog_events`]).
     dialog_events: Vec<DialogEvent>,
@@ -3138,6 +3145,7 @@ impl NewGameLoad {
             tip_texts: BTreeMap::new(),
             hint_config,
             player_hint: None,
+            autosave: None,
             dialog_events: Vec::new(),
             footsteps: Some(footsteps),
             sky_visibility: SkyVisibility::default(),
@@ -3784,7 +3792,13 @@ impl LevelScreen {
                 // The artefacts' client updates in the same pass over the
                 // objects and their scheduled updates in the scheduler's
                 // (artefact-idle-effects.md 6).
-                if let Err(e) = self.zones.frame(&frame, effects, &mut self.artefacts) {
+                // autosave-timing.md 2.3: the schedule in the same pass.
+                let simulation = self.simulation.borrow().simulation.is_some();
+                let autosave = (self.autosave.as_mut()).map(|schedule| AutosaveTask {
+                    schedule,
+                    simulation,
+                });
+                if let Err(e) = (self.zones).frame(&frame, effects, &mut self.artefacts, autosave) {
                     self.fatal.get_or_insert(e);
                 }
                 // The player's detectors (sound-detector.md 3 – 5) in the same
@@ -4376,6 +4390,37 @@ impl LevelScreen {
             Ok(changes) => self.place_objects(&changes),
             Err(e) => self.record_fatal(e.to_string()),
         }
+    }
+
+    /// Creates the periodic automatic save's schedule at the world clock
+    /// of now (autosave-timing.md 2.2), its settings read from `[alife]`
+    /// (`config\alife.ltx`, [`Schedule::read`]).
+    pub fn create_autosave(&mut self, tree: &dyn Vfs, data: &GameData) -> io::Result<()> {
+        let now = self.world_clock().unwrap_or(self.global_ms as u32);
+        self.autosave = Some(Schedule::read(&*alife(tree, data)?, now)?);
+        Ok(())
+    }
+
+    /// The world clock the scheduler's pass runs on (autosave-timing.md 1,
+    /// 2.3.2), ms: the placed effects'; `None` without them.
+    pub fn world_clock(&self) -> Option<u32> {
+        self.effects.as_ref().map(PlacedEffects::clock)
+    }
+
+    /// The periodic automatic save's schedule, once created.
+    pub fn autosave(&self) -> Option<&Schedule> {
+        self.autosave.as_ref()
+    }
+
+    /// Replaces the schedule (tests: a short configured interval).
+    pub fn set_autosave(&mut self, schedule: Schedule) {
+        self.autosave = Some(schedule);
+    }
+
+    /// Whether the schedule asked for the periodic automatic save since
+    /// last taken (autosave-timing.md 2.4 step 3).
+    pub fn take_autosave_request(&mut self) -> bool {
+        self.autosave.as_mut().is_some_and(Schedule::take_request)
     }
 
     /// The save of the running game (sav.md 11.3) at the clock's game
@@ -6405,6 +6450,7 @@ impl LevelScreen {
             tip_texts: BTreeMap::new(),
             hint_config: HintConfig::default(),
             player_hint: None,
+            autosave: None,
             dialog_events: Vec::new(),
             footsteps: None,
             sky_visibility: SkyVisibility::default(),

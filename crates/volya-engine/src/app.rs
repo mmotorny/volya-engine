@@ -34,6 +34,7 @@ use crate::core::sound::Fatal;
 use crate::core::sound::system::Listener;
 use crate::core::texture_quality::{SamplerStates, TextureQuality};
 use crate::core::vfs::{self, Vfs};
+use crate::custom_statics::{self, CustomStatics};
 use crate::data::{Assets, GameData};
 use crate::draw::Ctx;
 use crate::inventory_screen::{self, InventoryScreen, InventoryState};
@@ -50,7 +51,7 @@ use crate::quick_info::{HintLine, QuickInfo};
 use crate::render::present::Presentation;
 use crate::render::world::Filtering;
 use crate::save_load::FieldFont;
-use crate::saved_games::{SavedGames, WriteFailure, save_path};
+use crate::saved_games::{SavedGames, WriteFailure, autosave_name, save_path};
 use crate::scene::{Scene, Sprite, TextureId};
 use crate::script::dialogs::Event as DialogEvent;
 use crate::script::entry_points::{EngineCall, GameScripts};
@@ -944,6 +945,9 @@ pub struct App {
     /// The hint line's state (hud-pickup-hint.md 2.2), one for the whole
     /// run.
     hint_line: HintLine,
+    /// The game interface's custom statics
+    /// (script-api-in-game-interface-hud.md 3), made empty with each level.
+    custom_statics: CustomStatics,
     /// The game's scripts, once the platform started them
     /// ([`App::start_scripts`]).
     scripts: Option<GameScripts>,
@@ -1125,6 +1129,10 @@ pub enum AppState {
         /// (hud-pickup-hint.md 2.2).
         #[serde(skip_serializing_if = "Option::is_none")]
         hint_line: Option<String>,
+        /// The names of the game interface's custom statics, in list order
+        /// (script-api-in-game-interface-hud.md 3).
+        #[serde(skip_serializing_if = "Vec::is_empty")]
+        custom_statics: Vec<String>,
     },
 }
 
@@ -1168,6 +1176,7 @@ impl App {
             menu_was_active: false,
             quick_info: None,
             hint_line: HintLine::default(),
+            custom_statics: CustomStatics::default(),
             scripts: None,
             stereo_view: None,
             xr_eye_height: None,
@@ -1436,6 +1445,33 @@ impl App {
         ));
     }
 
+    /// The periodic automatic save of this frame (autosave-timing.md 2.4
+    /// step 3): asked for by the schedule's check in the level's update,
+    /// it is written as `<user>_autosave` by the writer of every save
+    /// (sav.md 1.1, 1.4; [`App::write_game`]); TODO(#1421): then its
+    /// picture is requested (save-picture.md 1); then the HUD message
+    /// `autosave`, "Автосохранение...", is added to show until 3.0 s of the
+    /// world clock after the check (save-load-screens.md 10). Then the game
+    /// interface's update of its custom statics at the frame's global
+    /// seconds (script-api-in-game-interface-hud.md 3.4).
+    fn autosave_frame(&mut self) {
+        let Some(Phase::Level { level, .. }) = &mut self.phase else {
+            return;
+        };
+        let seconds = self.global_clock.now() as f32 / 1000.0;
+        if level.take_autosave_request() {
+            self.write_game(autosave_name());
+            let text = self
+                .data
+                .strings
+                .get(custom_statics::AUTOSAVE_TEXT)
+                .to_owned();
+            let end = seconds + custom_statics::SAVE_MESSAGE_SECONDS;
+            (self.custom_statics).add(custom_statics::AUTOSAVE, text, end);
+        }
+        self.custom_statics.update(seconds);
+    }
+
     /// The saved-games folder as the game sees it.
     pub fn saved_games(&self) -> &SavedGames {
         self.screens.saves()
@@ -1473,6 +1509,7 @@ impl App {
         let targets = self.cursor_targets();
         input.pad_cursor_frame(time_ms, &targets, !self.pda_map_shown());
         self.update_phase(tree, time_ms, input, audio);
+        self.autosave_frame();
         self.follow_menu();
         self.alt_f4(input);
         // A line the console executed ended the program (an unknown key
@@ -2247,12 +2284,21 @@ impl App {
                         // (pda-window.md 1, 3.2).
                         let video = ui_video;
                         // The talk window with them (talk-window.md 1).
-                        let interface = InventoryScreen::load(tree, data, video).and_then(|i| {
-                            let fonts = self.assets.fonts(tree, data, video.height)?;
-                            let pda = PdaWindow::load(tree, data, video, fonts)?;
-                            let talk = TalkWindow::load(tree, data, video, fonts)?;
-                            Ok((i, pda, talk))
-                        });
+                        // The periodic automatic save's schedule is created
+                        // with the client level (autosave-timing.md 2.2;
+                        // our reading: the level made as its loading ends
+                        // is the client level), and the game interface's
+                        // custom statics start empty
+                        // (script-api-in-game-interface-hud.md 2).
+                        self.custom_statics = CustomStatics::default();
+                        let interface = (level.create_autosave(tree, data))
+                            .and_then(|()| InventoryScreen::load(tree, data, video))
+                            .and_then(|i| {
+                                let fonts = self.assets.fonts(tree, data, video.height)?;
+                                let pda = PdaWindow::load(tree, data, video, fonts)?;
+                                let talk = TalkWindow::load(tree, data, video, fonts)?;
+                                Ok((i, pda, talk))
+                            });
                         match interface {
                             Ok((inventory, pda, talk)) => {
                                 self.error = None;
@@ -3192,6 +3238,9 @@ impl App {
                     let object = level.crosshair().id();
                     (self.hint_line).update(hint, object, ctx.clock_ms, |k| strings.get(k));
                 }
+                // script-api-in-game-interface-hud.md 3.4: the game
+                // interface's custom statics, with the HUD.
+                self.custom_statics.draw(&mut ctx, &mut scene, resolution)?;
                 let mut scene = compose(scene, intro, overlay.as_ref(), &mut ctx)?;
                 // inventory-screen.md 3.1: over the rendered level.
                 if let (Some(screen), Some(character)) = (inventory, level.character()) {
@@ -3575,6 +3624,9 @@ impl App {
                     .filter(|t| t.is_open())
                     .map(|t| Box::new(t.state())),
                 hint_line: (self.hint_line.shown).then(|| self.hint_line.text.clone()),
+                custom_statics: (self.custom_statics.entries().iter())
+                    .map(|e| e.name.clone())
+                    .collect(),
             },
         }
     }

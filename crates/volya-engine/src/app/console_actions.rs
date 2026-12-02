@@ -252,13 +252,9 @@ impl App {
     /// quick-save name: `N` is remembered as the last save first (step 3),
     /// a name too long for the original's path buffers ends the game
     /// ([`name_too_long`], step 4), and the running game's save is handed
-    /// to the platform to write as `<N>.sav` in the saved-games folder;
-    /// how the write went ([`App::save_written`], steps 6 and 7) is
-    /// logged when the platform reports it.
+    /// to the platform to write as `<N>.sav` in the saved-games folder
+    /// ([`App::write_game`]).
     ///
-    /// A save the engine cannot build (a state no spec describes yet, e.g.
-    /// an item kind without a described record) writes nothing and is
-    /// reported in the diagnostics only: the original has no such case.
     /// The original's fatal failures building the body (step 5: a script
     /// writer's error, #1425 and #1087; an empty object state, which every
     /// state writer here rules out; memory exhaustion) have no path here
@@ -284,6 +280,21 @@ impl App {
         // TODO(#1436): the HUD message `game_saved` (save-load-screens.md
         // 8.3) and TODO(#1421): the picture `<N>.dds` (8.4) follow the
         // save request whatever the writer did (sav.md 1.4).
+        self.write_game(name);
+    }
+
+    /// The writer (sav.md 1.4) for save `name` of the running game: `name`
+    /// is remembered as the last save first (step 3), a name too long for
+    /// the original's path buffers ends the game ([`name_too_long`], step
+    /// 4), and the running game's save is handed to the platform to write
+    /// as `<name>.sav` in the saved-games folder; how the write went
+    /// ([`App::save_written`], steps 6 and 7) is logged when the platform
+    /// reports it. Without a level, nothing.
+    ///
+    /// A save the engine cannot build (a state no spec describes yet, e.g.
+    /// an item kind without a described record) writes nothing and is
+    /// reported in the diagnostics only: the original has no such case.
+    pub(super) fn write_game(&mut self, name: String) {
         self.console.set_last_save(&name);
         if name_too_long(&name, self.screens.saves().folder()) {
             // TODO(#1012): reported as a failed check of this condition
@@ -292,6 +303,9 @@ impl App {
                 .get_or_insert("error handler is invoked!".to_owned());
             return;
         }
+        let Some(Phase::Level { level, .. }) = &mut self.phase else {
+            return;
+        };
         let bytes = match level.save().and_then(|s| s.write()) {
             Ok(bytes) => bytes,
             Err(e) => {

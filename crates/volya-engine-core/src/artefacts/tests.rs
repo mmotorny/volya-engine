@@ -44,7 +44,7 @@ fn frame(fx: &mut PlacedEffects, list: &mut Artefacts, camera: Vec3) {
         colours: &NoColourAnimations,
         player: None,
     };
-    Zones::default().frame(&f, fx, list).unwrap();
+    Zones::default().frame(&f, fx, list, None).unwrap();
 }
 
 /// `esc_af_medusa` as P10 8 gives it: *X* with row 3 at its position,
@@ -298,7 +298,9 @@ fn artefacts_share_the_scheduler_pass() {
         colours: &NoColourAnimations,
         player: None,
     };
-    Zones::default().frame(&f, &mut fx, &mut list).unwrap();
+    Zones::default()
+        .frame(&f, &mut fx, &mut list, None)
+        .unwrap();
     assert_eq!(list.get(3).unwrap().due, 0, "not taken at its due time");
     // Three particle objects due at 5.
     fx.advance(5);
@@ -309,7 +311,9 @@ fn artefacts_share_the_scheduler_pass() {
     fx.begin_frame(11);
     f.clock = fx.clock();
     f.elapsed = 11;
-    Zones::default().frame(&f, &mut fx, &mut list).unwrap();
+    Zones::default()
+        .frame(&f, &mut fx, &mut list, None)
+        .unwrap();
     // The artefact first (about 250 m away: 525 ms), then two objects;
     // the pass stops before the third.
     assert_eq!(list.get(3).unwrap().due, 16 + 525);

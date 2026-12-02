@@ -41,6 +41,7 @@ use volya_engine_formats::ltx::{Section, value};
 use volya_engine_formats::object::{Object, ObjectRecord, Shape, Zone as ZoneBlock};
 
 use crate::artefacts::Artefacts;
+use crate::autosave::Schedule;
 use crate::character::hits::{Hit, HitType, NAMES};
 use crate::lights::{LightId, Lights};
 use crate::particles::placed::{Origin, PlacedEffects};
@@ -682,12 +683,22 @@ pub struct Zones {
 
 /// A task of the scheduler's pass (autosave-timing.md 2.3.2) in the
 /// level: a particle object (level-placed-effects.md 5.2), a zone (P9
-/// 6.2) or an artefact (artefact-idle-effects.md 6.2).
+/// 6.2), an artefact (artefact-idle-effects.md 6.2) or the periodic
+/// automatic save's schedule (autosave-timing.md 2.3).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Task {
     Effect(usize),
     Zone(usize),
     Artefact(usize),
+    Autosave,
+}
+
+/// The periodic automatic save's schedule as a frame's pass takes it
+/// (autosave-timing.md 2.3, 2.4).
+pub struct AutosaveTask<'a> {
+    pub schedule: &'a mut Schedule,
+    /// A single-player simulation has been started (2.4 step 1).
+    pub simulation: bool,
 }
 
 /// What a frame's updates read.
@@ -1063,8 +1074,9 @@ impl Zones {
     /// the frame's time (P9 6.1) and every artefact its client update
     /// (artefact-idle-effects.md 6.1), then the scheduler's pass
     /// (autosave-timing.md 2.3.2, 2.3.3) over the particle objects
-    /// (level-placed-effects.md 5.2), the zones (P9 6.2) and the artefacts
-    /// (artefact-idle-effects.md 6.2) that are due, earliest due first,
+    /// (level-placed-effects.md 5.2), the zones (P9 6.2), the artefacts
+    /// (artefact-idle-effects.md 6.2) and the periodic automatic save's
+    /// schedule (autosave-timing.md 2.3) that are due, earliest due first,
     /// until it stops on its budget. `effects` has begun the frame
     /// ([`PlacedEffects::begin_frame`]). Runs only while the game is not
     /// paused.
@@ -1073,6 +1085,7 @@ impl Zones {
         frame: &Frame,
         effects: &mut PlacedEffects,
         artefacts: &mut Artefacts,
+        mut autosave: Option<AutosaveTask>,
     ) -> Result<(), String> {
         self.frames += 1;
         for i in 0..self.zones.len() {
@@ -1091,6 +1104,11 @@ impl Zones {
             }
         }
         artefacts.due_tasks(frame.clock, &mut due, Task::Artefact);
+        if let Some(a) = &autosave
+            && scheduler::is_due(a.schedule.due(), frame.clock)
+        {
+            due.push((a.schedule.due(), Task::Autosave));
+        }
         scheduler::sort_due(&mut due, frame.clock);
         let mut result = Ok(());
         for &(_, task) in &due {
@@ -1106,6 +1124,12 @@ impl Zones {
                     }
                 }
                 Task::Artefact(i) => artefacts.run_scheduled(i, frame.clock, frame.camera),
+                Task::Autosave => {
+                    if let Some(a) = &mut autosave {
+                        let alive = frame.player.as_ref().is_some_and(|p| p.alive);
+                        a.schedule.run(frame.clock, a.simulation, alive);
+                    }
+                }
             }
             pass.ran();
         }

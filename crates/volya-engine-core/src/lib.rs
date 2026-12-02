@@ -6,6 +6,7 @@
 
 pub mod artefacts;
 pub mod audio;
+pub mod autosave;
 #[cfg(target_arch = "wasm32")]
 pub use volya_engine_ode::c_heap;
 pub mod camera;

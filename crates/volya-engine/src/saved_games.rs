@@ -38,6 +38,11 @@ pub fn quick_save_name() -> String {
     format!("{USER_NAME}_quicksave")
 }
 
+/// The periodic automatic save's name `<user>_autosave` (sav.md 1.1).
+pub fn autosave_name() -> String {
+    format!("{USER_NAME}_autosave")
+}
+
 /// The file of save `name` in the folder: `<name>.sav`, lower-cased
 /// (save-load-screens.md 8.2).
 pub fn save_path(name: &str) -> String {
@@ -547,6 +552,7 @@ pub mod tests {
             Some(Rc::new(source)),
         );
         assert_eq!(quick_save_name(), "player_quicksave");
+        assert_eq!(autosave_name(), "player_autosave");
         assert_eq!(save_path("My_Save"), "my_save.sav");
         let mut bytes = VALID.to_vec();
         bytes.extend([7; 20]);

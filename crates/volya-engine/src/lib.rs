@@ -21,6 +21,7 @@ pub mod characters;
 pub mod console_window;
 pub mod controls;
 pub mod crosshair;
+pub mod custom_statics;
 pub mod data;
 pub mod detector;
 pub mod dialog;
