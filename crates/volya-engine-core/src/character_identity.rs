@@ -43,16 +43,21 @@ const IN_USE: i32 = 1;
 
 /// The in-use registry (2.1): the specific characters already taken, part 6
 /// of a save's chunk 9 ("named counters", sav.md 9). Kept, and saved, in
-/// name order: our choice, the original's saved order being unestablished
-/// (TODO(#1443)).
+/// increasing byte order of the names, an order sav.md 9 allows a writer
+/// (the original's follows its memory placement).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct InUse(BTreeMap<String, i32>);
 
 impl InUse {
     /// A registry holding `entries`, as loading chunk 9 fills it (2.1,
-    /// 4.3: emptied first).
+    /// 4.3: emptied first; sav.md 9, On load: a repeated name's first
+    /// entry kept).
     pub fn from_saved(entries: impl IntoIterator<Item = (String, i32)>) -> Self {
-        Self(entries.into_iter().collect())
+        let mut map = BTreeMap::new();
+        for (name, value) in entries {
+            map.entry(name).or_insert(value);
+        }
+        Self(map)
     }
 
     pub fn contains(&self, id: &str) -> bool {

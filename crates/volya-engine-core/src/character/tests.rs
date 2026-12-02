@@ -10,7 +10,7 @@ use volya_engine_formats::object::{
     PlayerUpdate, Skeleton, TraderLike, Visual,
 };
 
-use super::inventory::{ItemState, Place};
+use super::inventory::{ItemState, Place, WeaponItem};
 use super::*;
 
 const SYSTEM: &str = concat!(
@@ -350,9 +350,10 @@ fn client_data_blocks() {
     assert_eq!(w.into_inner(), [0]);
 }
 
-/// sav.md 8: an item's or an outfit's client data is the physics flag 2
-/// and the item block (player-state.md 6: its place first); the torch's,
-/// the weapons' and the PDA's stay empty (#1433).
+/// sav.md 8: an item's, an outfit's and a torch's client data is the
+/// physics flag 2 and the item block (player-state.md 6: its place first);
+/// the PDA's then its display name, empty; the weapons' stays empty
+/// (#251).
 #[test]
 fn items_client_data_at_a_save() {
     let system = system();
@@ -376,16 +377,16 @@ fn items_client_data_at_a_save() {
         b.push(0);
         b
     };
+    let mut pda = block(1, 1.0);
+    pda.push(0);
     assert_eq!(
         data,
-        [
-            block(1, 1.0),
-            Vec::new(),
-            block(3, 0.5),
-            Vec::new(),
-            Vec::new()
-        ]
+        [block(1, 1.0), block(1, 1.0), block(3, 0.5), Vec::new(), pda]
     );
+    // Ammunition likewise.
+    let mut ammo = s.inventory.items[0].clone();
+    ammo.state = ItemState::Ammunition { rounds_left: 30 };
+    assert_eq!(ammo.client_data(), block(1, 1.0));
     // Each a child of the owner as given, at its place (3.1).
     assert!(records.iter().all(|r| r.header.parent_id == 0
         && r.header.position == [4.0, 5.0, 6.0]
@@ -400,8 +401,9 @@ fn items_client_data_at_a_save() {
     }
 }
 
-/// The player's pose in its record (sav.md 7.2, 7.4.1, 1.2 step 2;
-/// world-coordinates.md 2), read back as the same camera.
+/// The player's pose in its record (sav.md 7.2, 7.4.1; world-coordinates.md
+/// 2): the spawn angles untouched, the update's yaw and pitch wrapped into
+/// 0 … 2π, read back as the same camera.
 #[test]
 fn pose_into_the_players_record() {
     let mut player = record();
@@ -414,14 +416,17 @@ fn pose_into_the_players_record() {
     apply_pose(&mut player, [10.0, 11.0, 12.0], camera).unwrap();
     let h = &player.header;
     assert_eq!(h.position, [10.0, 11.0, 12.0]);
-    assert_eq!(h.angles, [-0.5, -1.25, before.header.angles[2]]);
-    assert_eq!(crate::camera::Angles::from_spawn(h.angles), camera);
+    assert_eq!(h.angles, before.header.angles);
     let (Object::Player(p), Object::Player(b)) = (&player.object, &before.object) else {
         panic!()
     };
     let u = &p.update.creature;
     assert_eq!(u.position, [10.0, 11.0, 12.0]);
-    assert_eq!((u.yaw, u.pitch), (-1.25, -0.5));
+    let tau = std::f32::consts::TAU;
+    assert_eq!((u.yaw, u.pitch), (tau - 1.25, tau - 0.5));
+    let back = loaded_angles(&player).unwrap();
+    assert!((back.yaw - 1.25).abs() < 1e-6 && (back.pitch + 0.5).abs() < 1e-6);
+    assert_eq!(back.roll, 0.0);
     assert_eq!(
         (u.model_yaw, u.roll),
         (b.update.creature.model_yaw, b.update.creature.roll)
@@ -432,6 +437,17 @@ fn pose_into_the_players_record() {
         .record(&Owner::of_record(&player))
         .unwrap();
     assert!(apply_pose(&mut item.clone(), [0.0; 3], camera).is_err());
+    assert!(loaded_angles(&item).is_err());
+}
+
+/// sav.md 7.4.1: wrapped into 0 … 2π, 2π being 6.2831855.
+#[test]
+fn angles_wrap_into_a_turn() {
+    assert_eq!(std::f32::consts::TAU, 6.283_185_5);
+    assert_eq!(wrapped(0.0), 0.0);
+    assert_eq!(wrapped(1.0), 1.0);
+    assert!((wrapped(-1.0) - (std::f32::consts::TAU - 1.0)).abs() < 1e-6);
+    assert!((wrapped(7.0) - (7.0 - std::f32::consts::TAU)).abs() < 1e-6);
 }
 
 const STAND: Activity = Activity {
@@ -570,9 +586,20 @@ fn a_loaded_save_gives_the_saved_player() {
     }
     let mut records = vec![player];
     let mut items = s.item_records(&s.owner).unwrap();
-    // The binoculars stored in the backpack, the torch on, the outfit worn
-    // down; a second torch stored in the occupied torch slot.
-    items[3].header.client_data = item_client_data(3, 1.0);
+    // The binoculars stored in the backpack with 5 rounds of ammunition
+    // type 1 (the client data's knife part, then the magazine part and the
+    // zoom factor, sav.md 8), the torch on, the outfit worn down; a second
+    // torch stored in the occupied torch slot.
+    let mut binoculars = item_client_data(3, 1.0);
+    binoculars.extend(5u32.to_le_bytes());
+    binoculars.push(0);
+    binoculars.extend(1u32.to_le_bytes());
+    binoculars.push(0);
+    for v in [1u32, 0, 0] {
+        binoculars.extend(v.to_le_bytes());
+    }
+    binoculars.extend(4.0f32.to_le_bytes());
+    items[3].header.client_data = binoculars;
     if let Object::Torch(t) = &mut items[1].object {
         t.torch_flags = 1;
     }
@@ -587,6 +614,9 @@ fn a_loaded_save_gives_the_saved_player() {
     let mut other = items[0].clone();
     (other.header.id, other.header.parent_id) = (8, 9);
     items.push(other);
+    // Stored out of id order: a load rebuilds the child list in increasing
+    // id (sav.md 7.1), so the first torch still takes the slot.
+    items.reverse();
     records.extend(items);
 
     let loaded = CharacterState::loaded(&records, &system).unwrap();
@@ -610,7 +640,17 @@ fn a_loaded_save_gives_the_saved_player() {
         ]
     );
     assert_eq!(inv.items[1].state, ItemState::Torch { torch_flags: 1 });
-    assert_eq!(inv.items[3].state, s.inventory.items[3].state);
+    let ItemState::Weapon(stored) = s.inventory.items[3].state else {
+        panic!()
+    };
+    assert_eq!(
+        inv.items[3].state,
+        ItemState::Weapon(WeaponItem {
+            ammo_in_magazine: 5,
+            ammo_type: 1,
+            ..stored
+        })
+    );
     assert_eq!(inv.items[4].state, s.inventory.items[4].state);
     // No slot that can be active holds an item: none is active.
     assert_eq!(inv.active_slot, None);
@@ -620,8 +660,18 @@ fn a_loaded_save_gives_the_saved_player() {
     bad[1] = record();
     bad[1].header.parent_id = 0;
     assert!(CharacterState::loaded(&bad, &system).is_err());
+    let at = |id: u16| records.iter().position(|r| r.header.id == id).unwrap();
+    let mut bad = records.clone();
+    bad[at(1)].header.client_data = vec![2];
+    assert!(CharacterState::loaded(&bad, &system).is_err());
+    // A weapon's client data without its knife part, or with a physics
+    // state after its item block.
+    let binoculars = at(4);
+    let mut bad = records.clone();
+    bad[binoculars].header.client_data = item_client_data(3, 1.0);
+    assert!(CharacterState::loaded(&bad, &system).is_err());
     let mut bad = records;
-    bad[1].header.client_data = vec![2];
+    bad[binoculars].header.client_data[6] = 1;
     assert!(CharacterState::loaded(&bad, &system).is_err());
     assert!(CharacterState::loaded(&[], &system).is_err());
 }

@@ -209,14 +209,23 @@ fn a_new_game_saved_and_loaded_restores_the_player() {
         let mut save = sim.save(clock.game_time(), binding).unwrap();
 
         // The items' records, the binoculars stored in the backpack (item
-        // block place 3 after physics flag 2) and the outfit worn down.
+        // block place 3 after physics flag 2, then the weapon parts as the
+        // record holds them, sav.md 8) and the outfit worn down.
         let mut items = started.item_records(&started.owner).unwrap();
         for r in &mut items {
             match &mut r.object {
-                Object::MagazineWeapon(_) => {
+                Object::MagazineWeapon(w) => {
                     let mut bytes = vec![2, 3];
                     bytes.extend(1.0f32.to_le_bytes());
                     bytes.push(0);
+                    bytes.extend(u32::from(w.weapon.ammo_in_magazine).to_le_bytes());
+                    bytes.push(w.weapon.installed_addons);
+                    bytes.extend(u32::from(w.weapon.ammo_type).to_le_bytes());
+                    bytes.push(0);
+                    for v in [1u32, 0, 0] {
+                        bytes.extend(v.to_le_bytes());
+                    }
+                    bytes.extend(1.0f32.to_le_bytes());
                     r.header.client_data = bytes;
                 }
                 Object::Outfit(o) => o.item.condition = 0.5,
@@ -352,13 +361,15 @@ fn the_players_state_at_a_save() {
             panic!("{}: not the player", r.header.name)
         };
         assert_eq!(r.header.position, position);
-        assert_eq!(r.header.angles, [-0.25, -0.5, before.header.angles[2]]);
-        assert_eq!(Angles::from_spawn(r.header.angles), camera);
+        // The spawn angles as all.spawn has them (sav.md 7.4.1).
+        assert_eq!(r.header.angles, before.header.angles);
         assert_eq!(p.creature.health, 0.625);
         let u = &p.update;
         assert_eq!(u.creature.health, 0.625);
         assert_eq!(u.creature.position, position);
-        assert_eq!((u.creature.yaw, u.creature.pitch), (-0.5, -0.25));
+        // −yaw and the pitch wrapped into 0 … 2π (sav.md 7.4.1).
+        let tau = std::f32::consts::TAU;
+        assert_eq!((u.creature.yaw, u.creature.pitch), (tau - 0.5, tau - 0.25));
         // Saved × 100 (sav.md 7.4.2).
         assert_eq!(u.radiation, 25.0);
         // The movement state's bits, the acceleration and velocity as
@@ -415,13 +426,16 @@ fn the_players_state_at_a_save() {
             b.push(0);
             b
         };
-        // Physics flag 2, then the place (backpack 3) and the condition.
+        // Physics flag 2, then the place (backpack 3, slot 1) and the
+        // condition; the PDA's display name empty (sav.md 8).
         assert_eq!(items[0].header.client_data, client(3, 1.0));
+        assert_eq!(items[1].header.client_data, client(1, 1.0));
         assert_eq!(items[2].header.client_data, client(3, 0.75));
-        // TODO(#1433): the torch's, the binoculars' and the PDA's.
-        for k in [1, 3, 4] {
-            assert!(items[k].header.client_data.is_empty());
-        }
+        let mut pda = client(1, 1.0);
+        pda.push(0);
+        assert_eq!(items[4].header.client_data, pda);
+        // TODO(#251): the binoculars' weapon parts.
+        assert!(items[3].header.client_data.is_empty());
         let Object::Outfit(o) = &items[2].object else {
             panic!()
         };
@@ -522,7 +536,7 @@ fn a_saved_game_keeps_the_in_use_registry() {
             .save_running(clock.game_time(), binding, &online)
             .unwrap();
         let named: Vec<_> = (save.registries.named_counters.iter())
-            .map(|c| (c.name.as_str(), c.value))
+            .map(|(name, &value)| (name.as_str(), value))
             .collect();
         assert_eq!(named, taken.entries().collect::<Vec<_>>());
 

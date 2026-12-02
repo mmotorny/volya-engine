@@ -969,7 +969,6 @@ fn a_save_of_the_simulation_and_reading_it_back() {
 #[test]
 fn a_save_keeps_the_in_use_registry() {
     use saving::read_save;
-    use volya_engine_formats::sav::registries::NamedCounter;
     use volya_engine_formats::sav::{GameTime, Save, SpawnBinding};
 
     let mut sim = simulation(vec![actor([0.35, 0.0, 0.35], 0, 0)], config(3.0, 5.0));
@@ -987,18 +986,13 @@ fn a_save_keeps_the_in_use_registry() {
     let save = sim
         .save(time, SpawnBinding::new("all", [5; 16], 1))
         .unwrap();
-    // Part 6 in name order (our choice, #1443).
-    let entry = |name: &str| NamedCounter {
-        name: name.to_owned(),
-        value: 1,
-    };
+    // Part 6 in increasing byte order of the names (sav.md 9 allows any).
+    let names: Vec<_> = (save.registries.named_counters.iter())
+        .map(|(name, &value)| (name.as_str(), value))
+        .collect();
     assert_eq!(
-        save.registries.named_counters,
-        [
-            entry("bar_barman"),
-            entry("esc_wolf"),
-            entry("escape_trader")
-        ]
+        names,
+        [("bar_barman", 1), ("esc_wolf", 1), ("escape_trader", 1)]
     );
 
     let read = Save::read(&save.write().unwrap()).unwrap();
@@ -1007,10 +1001,7 @@ fn a_save_keeps_the_in_use_registry() {
     assert_eq!(loaded.in_use(), taken);
     // A saved value other than 1 is kept as read.
     let mut odd = read.clone();
-    odd.registries.named_counters = vec![NamedCounter {
-        name: "esc_wolf".to_owned(),
-        value: 7,
-    }];
+    odd.registries.named_counters = [("esc_wolf".to_owned(), 7)].into();
     let loaded = read_save(&odd, [5; 16], &system).unwrap();
     assert_eq!(
         loaded.in_use().entries().collect::<Vec<_>>(),

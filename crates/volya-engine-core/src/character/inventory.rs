@@ -18,6 +18,7 @@ use volya_engine_formats::object::{
     ObjectBlock, ObjectRecord, Outfit, Pda, PlainItem, Q8, Shotgun, SpawnHeader, Torch, Visual,
     WeaponState, WeaponUpdate, WeaponWithGrenadeLauncher,
 };
+use volya_engine_formats::packet::Reader;
 
 use super::condition::{DRINK_CLASS, Eatable};
 use super::hits::OutfitProtection;
@@ -671,7 +672,9 @@ impl InventoryItem {
     /// The item a loaded save's record `record` holds (section 6): its id,
     /// its configuration by section, the condition of its Item block and
     /// the weapon, torch, PDA, document and ammunition state of its kind's
-    /// blocks; not yet in a place. A
+    /// blocks; not yet in a place. A weapon's client data, when it holds
+    /// one, replaces the rounds in its magazine, its addons and its
+    /// ammunition type ([`weapon_part`]). A
     /// record of no item kind is an error. An eatable's portions are not
     /// saved (sav.md 7.4.2): its section's, as at creation.
     pub fn of_record(record: &ObjectRecord, system: &Config) -> io::Result<Self> {
@@ -681,13 +684,23 @@ impl InventoryItem {
             .item()
             .ok_or_else(|| invalid(format!("{}: a {} is no item", h.name, record.kind().name())))?;
         let config = ItemConfig::read(system, h.section.as_str())?;
+        let mut state = ItemState::of_record(&record.object).unwrap_or(ItemState::Undescribed);
+        if let ItemState::Weapon(w) = &mut state
+            && let Some(part) = weapon_part(record)?
+        {
+            let narrow = |what: &str| invalid(format!("{}: {what} out of range", h.name));
+            w.ammo_in_magazine =
+                u16::try_from(part.rounds).map_err(|_| narrow("rounds in the magazine"))?;
+            w.installed_addons = part.addons;
+            w.ammo_type = u8::try_from(part.ammo_type).map_err(|_| narrow("ammunition type"))?;
+        }
         Ok(Self {
             id: h.id,
             portions: config.eatable.map(|e| e.eat_portions_num),
             config,
             condition: item.condition,
             place: Place::None,
-            state: ItemState::of_record(&record.object).unwrap_or(ItemState::Undescribed),
+            state,
         })
     }
 
@@ -868,6 +881,50 @@ impl InventoryItem {
             object,
         })
     }
+}
+
+/// The knife part of a weapon's client data (sav.md 8, Weapon parts): the
+/// values the weapon's update carries, the rounds and the ammunition type
+/// widened to `u32`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct WeaponPart {
+    pub rounds: u32,
+    pub addons: u8,
+    pub ammo_type: u32,
+    /// 0 zoomed out, any other value zoomed in.
+    pub zoomed_in: u8,
+}
+
+/// The knife part of the client data of `record`, a weapon in an inventory
+/// (sav.md 8): after the physics flag and the item block, which for an
+/// item with a parent ends with the byte 0; `None` for empty client data.
+/// The parts after it are not read: the fire mode they restore follows the
+/// weapon's fire modes, which no spec gives (TODO(#251)); nor is the zoom,
+/// which nothing here holds. Client data cut short is an error, and so is
+/// a physics state after the item block (sav.md 8: written only for an
+/// item without a parent).
+pub fn weapon_part(record: &ObjectRecord) -> io::Result<Option<WeaponPart>> {
+    let data = record.header.client_data.as_slice();
+    if data.is_empty() {
+        return Ok(None);
+    }
+    let name = &record.header.name;
+    let r = &mut Reader::new(data);
+    let short = |e: io::Error| invalid(format!("{name}: weapon client data: {e}"));
+    let _physics = r.u8().map_err(short)?;
+    let _place = r.u8().map_err(short)?;
+    let _condition = r.float().map_err(short)?;
+    if r.u8().map_err(short)? != 0 {
+        return Err(invalid(format!(
+            "{name}: a physics state in an inventory weapon's client data"
+        )));
+    }
+    Ok(Some(WeaponPart {
+        rounds: r.u32().map_err(short)?,
+        addons: r.u8().map_err(short)?,
+        ammo_type: r.u32().map_err(short)?,
+        zoomed_in: r.u8().map_err(short)?,
+    }))
 }
 
 /// What an item's record takes from the player that holds it (3.1).

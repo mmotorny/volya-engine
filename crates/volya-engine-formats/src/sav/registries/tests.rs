@@ -60,7 +60,6 @@ fn objective(with_functions: bool) -> Objective {
         state: 2,
         text: "text".into(),
         map_location_type: "green_location".into(),
-        state_again: 2,
         object_id: 7,
         map_location_hidden: 1,
         map_location_hint: "hint".into(),
@@ -71,7 +70,6 @@ fn objective(with_functions: bool) -> Objective {
         infoportions_fail: vec!["if1".into(), "if2".into()],
         infoportions_set_complete: vec![],
         infoportions_set_fail: vec!["isf".into()],
-        has_functions: u8::from(with_functions),
         functions_complete: f("fc"),
         functions_fail: vec![],
         functions_call_complete: f("fcc"),
@@ -142,7 +140,6 @@ fn location(object_id: u16, flags: u32) -> MapLocation {
     MapLocation {
         object_id,
         location_type: "blue_location".into(),
-        after_type: 0,
         state_object_id: object_id,
         hint: "spot".into(),
         flags,
@@ -200,17 +197,14 @@ fn full() -> Registries {
             }],
         )]
         .into(),
-        named_counters: vec![NamedCounter {
-            name: "counter".into(),
-            value: -2,
-        }],
+        named_counters: [("counter".into(), -2)].into(),
         map_locations: [(0, vec![location(3, 0x01), location(4, 0x02)])].into(),
         tasks: [(0, vec![task()])].into(),
         active_task: ActiveTask {
             id: "esc_task".into(),
             objective: 1,
         },
-        statistics: [(0, vec![statistics()])].into(),
+        statistics: vec![(0, vec![statistics()])],
     }
 }
 
@@ -302,7 +296,7 @@ fn every_part_matches_hand_built_bytes() {
     assert_eq!(bytes, full_bytes());
     // Read back, the unflagged location is not there.
     let mut expected = full();
-    expected.map_locations[0].1.pop();
+    expected.map_locations.get_mut(&0).unwrap().pop();
     assert_eq!(
         Registries::read(&bytes, SIMULATION_VERSION).unwrap(),
         expected
@@ -326,7 +320,7 @@ fn empty_registries() {
 fn each_part_round_trips() {
     let full = full();
     let mut expected = full.clone();
-    expected.map_locations[0].1.pop();
+    expected.map_locations.get_mut(&0).unwrap().pop();
     let parts: [fn(&mut Registries, &Registries); 10] = [
         |r, f| r.info_portions = f.info_portions.clone(),
         |r, f| r.relations = f.relations.clone(),
@@ -352,26 +346,84 @@ fn each_part_round_trips() {
     }
 }
 
-/// Per-object entries are read and written in the order stored, repeated
-/// ids included: the spec gives no check on their order.
+/// Per-object entries are read into a map ordered by object id, a
+/// repeated id's first entry kept and the later one read and dropped, and
+/// written in increasing id (section 9, On load).
 #[test]
-fn objects_as_stored() {
-    let r = Registries {
-        info_portions: vec![(9, vec![]), (2, vec![]), (2, vec![])],
-        ..Default::default()
+fn objects_by_id_first_kept() {
+    let portion = |id: &str| InfoPortion {
+        id: id.into(),
+        received: 1,
     };
-    let bytes = r.write(SIMULATION_VERSION).unwrap();
-    let head = Bytes::default()
+    let bytes = Bytes::default()
         .u32(3)
         .u16(9)
         .u32(0)
         .u16(2)
-        .u32(0)
+        .u32(1)
+        .z("first")
+        .u64(1)
         .u16(2)
+        .u32(1)
+        .z("second")
+        .u64(1)
+        .raw(&[0; 28])
+        .u8(0)
+        .u16(0xFFFF)
         .u32(0)
         .0;
-    assert_eq!(bytes[..head.len()], head);
-    assert_eq!(Registries::read(&bytes, SIMULATION_VERSION).unwrap(), r);
+    let read = Registries::read(&bytes, SIMULATION_VERSION).unwrap();
+    assert_eq!(
+        read.info_portions,
+        [(2, vec![portion("first")]), (9, vec![])].into()
+    );
+    let written = read.write(SIMULATION_VERSION).unwrap();
+    let head = Bytes::default()
+        .u32(2)
+        .u16(2)
+        .u32(1)
+        .z("first")
+        .u64(1)
+        .u16(9)
+        .u32(0)
+        .0;
+    assert_eq!(written[..head.len()], head);
+}
+
+/// Part 6 in any order is read, a repeated name's first entry kept; it is
+/// written in increasing byte order of the names (section 9, Order of part
+/// 6).
+#[test]
+fn named_counters_by_name_first_kept() {
+    let bytes = Bytes::default()
+        .raw(&[0; 20])
+        .u32(3)
+        .z("esc_wolf")
+        .s32(1)
+        .z("bar_barman")
+        .s32(1)
+        .z("esc_wolf")
+        .s32(7)
+        .raw(&[0; 8])
+        .u8(0)
+        .u16(0xFFFF)
+        .u32(0)
+        .0;
+    let read = Registries::read(&bytes, SIMULATION_VERSION).unwrap();
+    assert_eq!(
+        read.named_counters,
+        [("bar_barman".into(), 1), ("esc_wolf".into(), 1)].into()
+    );
+    let written = read.write(SIMULATION_VERSION).unwrap();
+    let part = Bytes::default()
+        .raw(&[0; 20])
+        .u32(2)
+        .z("bar_barman")
+        .s32(1)
+        .z("esc_wolf")
+        .s32(1)
+        .0;
+    assert_eq!(written[..part.len()], part);
 }
 
 /// Only map locations with flag bit 0x01 are written and counted; an object
@@ -389,17 +441,16 @@ fn map_locations_with_bit_0x01_only() {
     let read = Registries::read(&r.write(SIMULATION_VERSION).unwrap(), SIMULATION_VERSION)
         .unwrap()
         .map_locations;
-    assert_eq!(read, vec![(1, vec![location(2, 0x03)]), (2, vec![])]);
-    // The byte after the location type: 0 as the game writes it, and
-    // another value kept as stored.
+    assert_eq!(read, [(1, vec![location(2, 0x03)]), (2, vec![])].into());
+    // The byte after the location type: written 0, and another value read
+    // and ignored (section 9, On load).
     let bytes = r.write(SIMULATION_VERSION).unwrap();
     let at = 4 * 6 + 4 + 2 + 4 + 2 + "blue_location".len() + 1;
     assert_eq!(bytes[at], 0);
     let mut other = bytes.clone();
     other[at] = 1;
     let read = Registries::read(&other, SIMULATION_VERSION).unwrap();
-    assert_eq!(read.map_locations[0].1[0].after_type, 1);
-    assert_eq!(read.write(SIMULATION_VERSION).unwrap(), other);
+    assert_eq!(read.write(SIMULATION_VERSION).unwrap(), bytes);
 }
 
 /// The talk contact's 6 padding bytes are not read and are written as 0.
@@ -427,30 +478,39 @@ fn task_record() {
     assert_eq!(Task::read(&mut r).unwrap(), task());
     assert!(r.is_empty());
 
-    // Differing state copies are kept as stored.
+    // Differing state fields: the second one's value is kept, and written
+    // to both (9.8, On load).
     let mut other = w.data.clone();
-    let second_state = "esc_task".len() + 1 + 24 + "title".len() + 1 + 4 + 8 + 5 + 15 + 2;
+    let first_state = "esc_task".len() + 1 + 24 + "title".len() + 1 + 4 + 4;
+    let second_state = first_state + 4 + 5 + 15 + 2;
+    assert_eq!(other[first_state..first_state + 4], 2u32.to_le_bytes());
     assert_eq!(other[second_state..second_state + 4], 2u32.to_le_bytes());
+    other[first_state] = 5;
     other[second_state] = 3;
     let read = Task::read(&mut Reader::new(&other)).unwrap();
-    assert_eq!(
-        (read.objectives[0].state, read.objectives[0].state_again),
-        (2, 3)
-    );
+    assert_eq!(read.objectives[0].state, 3);
     let mut w = Writer::new();
     read.write(&mut w).unwrap();
+    other[first_state] = 3;
     assert_eq!(w.data, other);
 
-    // "Has functions" set with every list empty: kept, the lists written.
-    let mut flagged = task();
-    flagged.objectives[0].has_functions = 1;
+    // "Has functions" of any non-zero value with all four lists empty:
+    // four empty lists read; the next write gives 0 and no lists (9.8).
+    let plain = {
+        let mut w = Writer::new();
+        let mut t = task();
+        t.objectives.truncate(1);
+        t.write(&mut w).unwrap();
+        w.data
+    };
+    let mut flagged = plain[..plain.len() - 1].to_vec();
+    flagged.push(7);
+    flagged.extend([0; 16]);
+    let read = Task::read(&mut Reader::new(&flagged)).unwrap();
+    assert_eq!(read.objectives, [objective(false)]);
     let mut w = Writer::new();
-    flagged.write(&mut w).unwrap();
-    assert_eq!(Task::read(&mut Reader::new(&w.data)).unwrap(), flagged);
-    // Lists without it cannot be written as held.
-    let mut unflagged = task();
-    unflagged.objectives[1].has_functions = 0;
-    assert!(unflagged.write(&mut Writer::new()).is_err());
+    read.write(&mut w).unwrap();
+    assert_eq!(w.data, plain);
 }
 
 /// Statistics record (section 9.10) by simulation header version: 3 and

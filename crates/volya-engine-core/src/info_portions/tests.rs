@@ -295,14 +295,14 @@ fn the_registry_round_trips_through_the_saved_part() {
     s.give(TRADER, "second", 300).unwrap();
     s.take_events();
     let part = s.saved();
-    let holders: Vec<u16> = part.iter().map(|(h, _)| *h).collect();
+    let holders: Vec<u16> = part.keys().copied().collect();
     let mut increasing = holders.clone();
     increasing.sort_unstable();
     assert_eq!(holders, increasing);
-    let trader = &part.iter().find(|(h, _)| *h == TRADER).unwrap().1;
+    let trader = &part[&TRADER];
     assert_eq!(
         trader,
-        &[
+        &vec![
             InfoPortion {
                 id: "plain".into(),
                 received: 100

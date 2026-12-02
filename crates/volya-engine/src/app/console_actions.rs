@@ -448,8 +448,8 @@ impl App {
     /// released with it, and the save loads as the server's start does
     /// ([`App::start_load`]): the server options' game name becomes
     /// `<name>` (sav.md 11.2). A save of the current level loads so too
-    /// (TODO(#1416): how the original's reload in place differs is not
-    /// established). Otherwise nothing happens (TODO(#1435): the line the
+    /// (TODO(#1503): the original reloads the simulation in place, keeping
+    /// the level and its automatic-save schedule). Otherwise nothing happens (TODO(#1435): the line the
     /// original logs is not given).
     fn load_save(&mut self, name: &str, input: &Input, audio: &mut dyn AudioOut) {
         let saves = self.screens.saves();

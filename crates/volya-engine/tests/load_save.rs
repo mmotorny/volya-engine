@@ -179,7 +179,10 @@ fn save_of(run: &mut Run) -> (Save, [f32; 3]) {
     p.creature.health = HEALTH;
     p.update.creature.health = HEALTH;
     p.trader.money = MONEY;
-    player.header.angles[1] = YAW_ANGLE;
+    // The update's yaw is the one the player takes (sav.md 7.4.1); the
+    // spawn angles are not.
+    p.update.creature.yaw = YAW_ANGLE;
+    player.header.angles[1] = -2.0;
     let (spawn, update) = player.write().unwrap();
     save.objects[0] = RawRecord { spawn, update };
     (save, player.header.position)
@@ -322,7 +325,7 @@ fn a_saved_game_loads_into_its_level_time_objects_and_player() {
         .map(|i| i.config.section.to_string())
         .collect();
     assert_eq!(sections, player_items);
-    // At its saved angles (sav.md 7.2, world-coordinates.md 2).
+    // At its update's yaw (sav.md 7.4.1, world-coordinates.md 2).
     let yaw = Angles::from_spawn([0.0, YAW_ANGLE, 0.0]).yaw;
     assert!(
         (screen.camera().yaw - yaw).abs() < 1e-3,

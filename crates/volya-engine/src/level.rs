@@ -1270,7 +1270,8 @@ pub struct LoadedGame {
 /// ([`CharacterState::loaded`]) and holds the player's items, as at a New
 /// Game: they are not the simulation's, their ids kept from its pool. The
 /// level is that of the player's game-graph vertex, the player at its
-/// record's position and angles (sav.md 7.2, 11.2).
+/// record's position (sav.md 7.2, 11.2) and looking as its update's yaw and
+/// pitch give ([`character::loaded_angles`], sav.md 7.4.1).
 pub fn read_loaded_game(tree: &dyn Vfs, data: &GameData, file: &[u8]) -> io::Result<LoadedGame> {
     let mut spawn = None;
     let save = Save::read_binding(file, |binding| {
@@ -1299,11 +1300,13 @@ pub fn read_loaded_game(tree: &dyn Vfs, data: &GameData, file: &[u8]) -> io::Res
     let player = &saved.records[0];
     let h = &player.header;
     let block = player.object.object_block();
+    // As stored angles a0 = pitch, a1 = −yaw (world-coordinates.md 2).
+    let camera = character::loaded_angles(player)?;
     let actor = spawn::ActorStart {
         index: u32::from(h.spawn_id),
         name: h.name.to_string(),
         position: h.position,
-        angles: h.angles,
+        angles: [camera.pitch, -camera.yaw, 0.0],
         game_graph_vertex: block.game_graph_vertex,
         level_graph_node: block.level_graph_node,
     };
@@ -2340,7 +2343,7 @@ impl NewGameLoad {
                             clock,
                             sim,
                             character,
-                            Vec::new(),
+                            PerObject::new(),
                         )
                     };
                 self.spawn_binding = Some(binding);

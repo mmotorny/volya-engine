@@ -19,7 +19,6 @@ use volya_engine_formats::object::{
     CompressedVector, FLAG_LOCAL, FLAG_PLAYER, FLAG_VERSION, Kind, NOT_IN_SAVES, Object,
     ObjectRecord, PlayerPhysics, PlayerUpdate, SCRIPT_VERSION, section,
 };
-use volya_engine_formats::sav::registries::NamedCounter;
 use volya_engine_formats::sav::{
     GameTime, RawRecord, Registries, SIMULATION_VERSION, Save, SpawnBinding, empty_registries,
 };
@@ -77,19 +76,17 @@ impl Simulation {
     /// saved, in increasing id, each followed by its children recursively,
     /// each child only if it can be saved too. The player's record must be
     /// the first (7.1), an error otherwise. Chunk 9 part 6 holds the in-use
-    /// registry (character-identity.md 2.1), in name order: our choice, the
-    /// order the original writes being unestablished (sav.md 9;
-    /// TODO(#1443)). Each record is written as it
-    /// stands, its client data as it holds it (section 8), with flags bits
-    /// 0x20 and 0x01 set, version 118 and script version 7 (7.2); the
+    /// registry (character-identity.md 2.1), in increasing byte order of
+    /// the names, which sav.md 9 allows a writer. Each record is written as
+    /// it stands, its client data as it holds it (section 8), with flags
+    /// bits 0x20 and 0x01 set, version 118 and script version 7 (7.2); the
     /// player's update with physics element count 0 (7.4.2: a writer
     /// writes `m` = 0, the save being of a single-player game).
     ///
-    /// A parent's children are written in increasing id: 7.1 writes them
-    /// in the order the parent lists them, which no spec gives beyond
-    /// creation order at a New Game (offline-simulation.md 8.1, where ids
-    /// follow it); the loader needs only that a child follows its parent
-    /// (11.3).
+    /// A parent's children are written in the order of its child list
+    /// (7.1): an object of the simulation gets no parent after it is
+    /// registered here, so every list is in increasing id, the order the
+    /// game's has after a load and at a New Game (7.1, The child list).
     pub fn save(&self, game_time: GameTime, spawn_binding: SpawnBinding) -> io::Result<Save> {
         self.save_with(game_time, spawn_binding, &[])
     }
@@ -97,9 +94,10 @@ impl Simulation {
     /// The save of a New Game (sav.md 1.1), written as soon as the new
     /// simulation is made: [`Self::save`] with `character`'s items, the
     /// player's supplies (10.3), right after the player's record, children
-    /// of the player as its record stands, in the order it lists them
-    /// (7.1). Nothing has been online yet, so their client data is empty
-    /// like every other record's (section 8).
+    /// of the player as its record stands, in the order of its child list
+    /// (7.1: creation order, which is increasing id). Nothing has been
+    /// online yet, so their client data is empty like every other record's
+    /// (section 8).
     pub fn save_new_game(
         &self,
         game_time: GameTime,
@@ -119,7 +117,9 @@ impl Simulation {
     /// player's state goes into the records ([`Self::collect_player`]),
     /// then the save as [`Self::save`] writes it, with the player's items
     /// right after the player's record, in the order its character lists
-    /// them (7.1), before any child the simulation holds for it.
+    /// them (its child list, 7.1: increasing id after a load or a New
+    /// Game, an item it takes appended), before any child the simulation
+    /// holds for it.
     pub fn save_running(
         &mut self,
         game_time: GameTime,
@@ -212,10 +212,7 @@ impl Simulation {
             // the level's (its information portions).
             registries: Registries {
                 named_counters: (self.in_use.entries())
-                    .map(|(name, value)| NamedCounter {
-                        name: name.to_owned(),
-                        value,
-                    })
+                    .map(|(name, value)| (name.to_owned(), value))
                     .collect(),
                 ..empty_registries()
             },
@@ -283,9 +280,7 @@ impl SavedGame {
     /// The in-use registry chunk 9 part 6 holds (character-identity.md 2.1,
     /// 4.3), each entry with its saved value.
     pub fn in_use(&self) -> InUse {
-        InUse::from_saved(
-            (self.registries.named_counters.iter()).map(|c| (c.name.clone(), c.value)),
-        )
+        InUse::from_saved(self.registries.named_counters.clone())
     }
 }
 

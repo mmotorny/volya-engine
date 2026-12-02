@@ -506,8 +506,8 @@ impl InfoPortions {
 
     /// Restores the registry a save holds (2, `sav` 9 part 1) as
     /// [`Self::restore`] does: each entry's id and received time, in stored
-    /// order, nothing else. An object id stored twice is unestablished
-    /// (the format keeps ids increasing); its last entry is kept.
+    /// order, nothing else (the part as loaded: one entry per object id,
+    /// `sav` 9, On load).
     pub fn restore_saved(&mut self, part: &PerObject<Vec<InfoPortion>>) {
         let registry = (part.iter())
             .map(|(holder, list)| {

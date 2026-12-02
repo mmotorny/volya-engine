@@ -4,9 +4,11 @@
 //! Chunk 9: the registries (docs/formats/sav.md section 9), read and written
 //! by part: a flat byte stream of nine parts and the active task. Fields
 //! whose meaning the spec leaves unestablished are kept as stored and named
-//! by their place; whatever the spec gives no check for is read as stored
-//! and written back unchanged (TODO(#1430): what the original does with it).
+//! by their place. Read as the game loads them (section 9, On load): parts
+//! 1 … 5, 7 and 8 into maps ordered by object id, part 6 into one keyed by
+//! name, a repeated key's first entry kept; written in the maps' order.
 
+use std::collections::BTreeMap;
 use std::io;
 
 use crate::packet::{Reader, Writer, count, invalid};
@@ -17,10 +19,10 @@ pub const NONE: u16 = 0xFFFF;
 /// Map-location flag bit: only locations with it set are written (section 9).
 pub const MAP_LOCATION_SAVED: u32 = 0x01;
 
-/// A registry keyed by object id: (object id, value) entries, read and
-/// written in the order held. The game writes them in increasing id order,
-/// so a builder holds them that way.
-pub type PerObject<T> = Vec<(u16, T)>;
+/// A registry keyed by object id (parts 1 … 5, 7 and 8), written in
+/// increasing id (section 9, On load: the game's next save writes each part
+/// in its map's order).
+pub type PerObject<T> = BTreeMap<u16, T>;
 
 /// Part 1: a known info portion.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -69,21 +71,12 @@ pub struct News {
     pub texture_rectangle: [f32; 4],
 }
 
-/// Part 6: a named counter: an entry of the in-use registry of specific
-/// characters (docs/behavior/character-identity.md 2.1).
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct NamedCounter {
-    pub name: String,
-    pub value: i32,
-}
-
-/// Part 7: a map location.
+/// Part 7: a map location. The `u8` after its location type is read and
+/// ignored, and written 0 (section 9, On load).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct MapLocation {
     pub object_id: u16,
     pub location_type: String,
-    /// The `u8` after the location type, as stored (the game writes 0).
-    pub after_type: u8,
     /// The location state's object id.
     pub state_object_id: u16,
     pub hint: String,
@@ -95,12 +88,11 @@ pub struct MapLocation {
 pub struct Objective {
     /// The first `u32` (meaning unestablished).
     pub first: u32,
-    /// Objective state (values unestablished).
+    /// Objective state (values unestablished): both state fields are read
+    /// into it, so the second one's value is kept; written to both (9.8).
     pub state: u32,
     pub text: String,
     pub map_location_type: String,
-    /// The second state field, as stored (the game writes [`Self::state`]).
-    pub state_again: u32,
     /// Target of the map location, [`NONE`] for none.
     pub object_id: u16,
     /// As stored (its values are not given).
@@ -114,9 +106,8 @@ pub struct Objective {
     pub infoportions_fail: Vec<String>,
     pub infoportions_set_complete: Vec<String>,
     pub infoportions_set_fail: Vec<String>,
-    /// "Has functions", as stored: the game writes 1 if any function list
-    /// is non-empty; the lists are present when it is not 0.
-    pub has_functions: u8,
+    /// The four function lists: read when "has functions" is not 0; written
+    /// with it 1 when any is non-empty, else 0 and no lists (9.8).
     pub functions_complete: Vec<String>,
     pub functions_fail: Vec<String>,
     pub functions_call_complete: Vec<String>,
@@ -188,14 +179,18 @@ pub struct Registries {
     pub talk_contacts: PerObject<Vec<TalkContact>>,
     pub articles: PerObject<Vec<Article>>,
     pub news: PerObject<Vec<News>>,
-    /// Keyed by name; kept in the order read (the order is not defined).
-    pub named_counters: Vec<NamedCounter>,
+    /// Part 6, name → value. The game's order is its memory placement's
+    /// (section 9, Order of part 6); this one writes them in increasing
+    /// byte order of the names, which the spec allows.
+    pub named_counters: BTreeMap<String, i32>,
     /// All of an object's locations; only those with [`MAP_LOCATION_SAVED`]
     /// are written.
     pub map_locations: PerObject<Vec<MapLocation>>,
     pub tasks: PerObject<Vec<Task>>,
     pub active_task: ActiveTask,
-    pub statistics: PerObject<Vec<Statistics>>,
+    /// Part 9, (object id, records) as stored: what loading does with a
+    /// repeated or out-of-order entry is unestablished (TODO(#1500)).
+    pub statistics: Vec<(u16, Vec<Statistics>)>,
 }
 
 fn strings(r: &mut Reader) -> io::Result<Vec<String>> {
@@ -211,23 +206,36 @@ fn rectangle(r: &mut Reader) -> io::Result<[f32; 4]> {
     Ok([r.float()?, r.float()?, r.float()?, r.float()?])
 }
 
-/// A per-object map, entries as stored.
+/// A `u32` count of entries, each read and inserted into a map: an entry
+/// whose key the map holds already is read and dropped (section 9, On
+/// load).
+fn map<K: Ord, T>(
+    r: &mut Reader,
+    mut entry: impl FnMut(&mut Reader) -> io::Result<(K, T)>,
+) -> io::Result<BTreeMap<K, T>> {
+    let mut map = BTreeMap::new();
+    for (key, value) in r.list(&mut entry)? {
+        map.entry(key).or_insert(value);
+    }
+    Ok(map)
+}
+
+/// A per-object map (section 9, On load).
 fn per_object<T>(
     r: &mut Reader,
     mut value: impl FnMut(&mut Reader) -> io::Result<T>,
 ) -> io::Result<PerObject<T>> {
-    r.list(|r| Ok((r.u16()?, value(r)?)))
+    map(r, |r| Ok((r.u16()?, value(r)?)))
 }
 
-fn write_per_object<T>(
+fn write_per_object<'a, T: 'a>(
     w: &mut Writer,
-    map: &PerObject<T>,
+    map: impl ExactSizeIterator<Item = (&'a u16, &'a T)>,
     what: &str,
     mut value: impl FnMut(&mut Writer, &T) -> io::Result<()>,
 ) -> io::Result<()> {
     w.u32(count(map.len(), what)?);
-    for (id, v) in map {
-        let id = *id;
+    for (&id, v) in map {
         w.u16(id);
         value(w, v)?;
     }
@@ -247,11 +255,12 @@ fn write_list<T>(
 
 fn read_objective(r: &mut Reader) -> io::Result<Objective> {
     let first = r.u32()?;
-    let state = r.u32()?;
+    // Both state fields are read into the same place (9.8, On load).
+    let _ = r.u32()?;
     let text = r.string()?;
     let map_location_type = r.string()?;
     let object_id = r.u16()?;
-    let state_again = r.u32()?;
+    let state = r.u32()?;
     let map_location_hidden = r.u8()?;
     let map_location_hint = r.string()?;
     let icon_texture = r.string()?;
@@ -261,9 +270,9 @@ fn read_objective(r: &mut Reader) -> io::Result<Objective> {
     let infoportions_fail = strings(r)?;
     let infoportions_set_complete = strings(r)?;
     let infoportions_set_fail = strings(r)?;
-    let has_functions = r.u8()?;
     let mut functions: [Vec<String>; 4] = Default::default();
-    if has_functions != 0 {
+    // Any non-zero value means the four lists follow (9.8, On load).
+    if r.u8()? != 0 {
         for list in &mut functions {
             *list = strings(r)?;
         }
@@ -279,7 +288,6 @@ fn read_objective(r: &mut Reader) -> io::Result<Objective> {
         state,
         text,
         map_location_type,
-        state_again,
         object_id,
         map_location_hidden,
         map_location_hint,
@@ -290,7 +298,6 @@ fn read_objective(r: &mut Reader) -> io::Result<Objective> {
         infoportions_fail,
         infoportions_set_complete,
         infoportions_set_fail,
-        has_functions,
         functions_complete,
         functions_fail,
         functions_call_complete,
@@ -304,7 +311,7 @@ fn write_objective(w: &mut Writer, o: &Objective) -> io::Result<()> {
     w.string(&o.text)?;
     w.string(&o.map_location_type)?;
     w.u16(o.object_id);
-    w.u32(o.state_again);
+    w.u32(o.state);
     w.u8(o.map_location_hidden);
     w.string(&o.map_location_hint)?;
     w.string(&o.icon_texture)?;
@@ -320,13 +327,12 @@ fn write_objective(w: &mut Writer, o: &Objective) -> io::Result<()> {
         &o.functions_call_complete,
         &o.functions_call_fail,
     ];
-    w.u8(o.has_functions);
-    if o.has_functions != 0 {
+    // "Has functions" computed from the lists, which follow only with it
+    // (9.8).
+    let has_functions = functions.iter().any(|f| !f.is_empty());
+    w.u8(u8::from(has_functions));
+    if has_functions {
         functions.iter().try_for_each(|f| write_strings(w, f))?;
-    } else if functions.iter().any(|f| !f.is_empty()) {
-        return Err(invalid(
-            "task objective: function lists without \"has functions\"",
-        ));
     }
     Ok(())
 }
@@ -449,20 +455,16 @@ impl Registries {
                 })
             })
         })?;
-        let named_counters = r.list(|r| {
-            Ok(NamedCounter {
-                name: r.string()?,
-                value: r.s32()?,
-            })
-        })?;
+        let named_counters = map(r, |r| Ok((r.string()?, r.s32()?)))?;
         let map_locations = per_object(r, |r| {
             r.list(|r| {
                 let object_id = r.u16()?;
                 let location_type = r.string()?;
+                // Read and its value ignored (section 9, On load).
+                let _ = r.u8()?;
                 Ok(MapLocation {
                     object_id,
                     location_type,
-                    after_type: r.u8()?,
                     state_object_id: r.u16()?,
                     hint: r.string()?,
                     flags: r.u32()?,
@@ -474,7 +476,7 @@ impl Registries {
             id: r.string()?,
             objective: r.u16()?,
         };
-        let statistics = per_object(r, |r| r.list(|r| Statistics::read(r, version)))?;
+        let statistics = r.list(|r| Ok((r.u16()?, r.list(|r| Statistics::read(r, version))?)))?;
         Ok(Self {
             info_portions,
             relations,
@@ -492,14 +494,14 @@ impl Registries {
     /// Writes chunk 9's payload for simulation header `version`.
     pub fn write(&self, version: u32) -> io::Result<Vec<u8>> {
         let w = &mut Writer::new();
-        write_per_object(w, &self.info_portions, "info portions", |w, list| {
+        write_per_object(w, self.info_portions.iter(), "info portions", |w, list| {
             write_list(w, list, "info portions", |w, i| {
                 w.string(&i.id)?;
                 w.u64(i.received);
                 Ok(())
             })
         })?;
-        write_per_object(w, &self.relations, "relations", |w, r| {
+        write_per_object(w, self.relations.iter(), "relations", |w, r| {
             w.list(&r.personal, |w, &(id, goodwill)| {
                 w.u16(id);
                 w.s32(goodwill);
@@ -509,14 +511,14 @@ impl Registries {
                 w.s32(goodwill);
             })
         })?;
-        write_per_object(w, &self.talk_contacts, "talk contacts", |w, list| {
+        write_per_object(w, self.talk_contacts.iter(), "talk contacts", |w, list| {
             w.list(list, |w, c| {
                 w.u64(c.time);
                 w.u16(c.object_id);
                 w.bytes(&[0; 6]);
             })
         })?;
-        write_per_object(w, &self.articles, "articles", |w, list| {
+        write_per_object(w, self.articles.iter(), "articles", |w, list| {
             write_list(w, list, "articles", |w, a| {
                 w.u64(a.received);
                 w.string(&a.id)?;
@@ -525,7 +527,7 @@ impl Registries {
                 Ok(())
             })
         })?;
-        write_per_object(w, &self.news, "news", |w, list| {
+        write_per_object(w, self.news.iter(), "news", |w, list| {
             write_list(w, list, "news", |w, n| {
                 w.u32(n.news_type);
                 w.string(&n.text)?;
@@ -535,12 +537,12 @@ impl Registries {
                 Ok(())
             })
         })?;
-        write_list(w, &self.named_counters, "named counters", |w, c| {
-            w.string(&c.name)?;
-            w.s32(c.value);
-            Ok(())
-        })?;
-        write_per_object(w, &self.map_locations, "map locations", |w, list| {
+        w.u32(count(self.named_counters.len(), "named counters")?);
+        for (name, &value) in &self.named_counters {
+            w.string(name)?;
+            w.s32(value);
+        }
+        write_per_object(w, self.map_locations.iter(), "map locations", |w, list| {
             let saved: Vec<_> = list
                 .iter()
                 .filter(|l| l.flags & MAP_LOCATION_SAVED != 0)
@@ -548,19 +550,20 @@ impl Registries {
             write_list(w, &saved, "map locations", |w, l| {
                 w.u16(l.object_id);
                 w.string(&l.location_type)?;
-                w.u8(l.after_type);
+                w.u8(0);
                 w.u16(l.state_object_id);
                 w.string(&l.hint)?;
                 w.u32(l.flags);
                 Ok(())
             })
         })?;
-        write_per_object(w, &self.tasks, "tasks", |w, list| {
+        write_per_object(w, self.tasks.iter(), "tasks", |w, list| {
             write_list(w, list, "tasks", |w, t| t.write(w))
         })?;
         w.string(&self.active_task.id)?;
         w.u16(self.active_task.objective);
-        write_per_object(w, &self.statistics, "statistics", |w, list| {
+        let statistics = self.statistics.iter().map(|(id, list)| (id, list));
+        write_per_object(w, statistics, "statistics", |w, list| {
             write_list(w, list, "statistics", |w, s| s.write(w, version))
         })?;
         Ok(std::mem::take(&mut w.data))

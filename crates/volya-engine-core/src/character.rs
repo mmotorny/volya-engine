@@ -217,8 +217,8 @@ impl CharacterState {
     /// chunk 2's in stored order (sav.md 7.1), the player's first. Health
     /// comes from its record (the money and identity of its Trader-like
     /// block stay the record's, the simulation's object holding them); the
-    /// items are its children's records in the order the save lists them
-    /// (the order the player lists them, sav.md 7.1), each with the
+    /// items are its children's records in increasing id (sav.md 7.1: a
+    /// load rebuilds every child list in increasing id), each with the
     /// condition and the kind's state of its record, and each taken into the
     /// place its client-data item block stores ([`Inventory::take_stored`],
     /// instead of 3.3; empty client data follows 3.3). The other conditions
@@ -237,7 +237,11 @@ impl CharacterState {
         let (condition_config, hits) = configs(system, player)?;
         let owner = Owner::of(player);
         let mut inventory = Inventory::new(InventoryConfig::read(system)?);
-        for r in records.iter().filter(|r| r.header.parent_id == owner.id) {
+        let mut children: Vec<_> = (records.iter())
+            .filter(|r| r.header.parent_id == owner.id)
+            .collect();
+        children.sort_by_key(|r| r.header.id);
+        for r in children {
             let code = InventoryItem::stored_place(r)?;
             inventory.take_stored(InventoryItem::of_record(r, system)?, code);
         }
@@ -590,22 +594,32 @@ impl InventoryItem {
     }
 
     /// The client data a save collects from the item in the player's
-    /// inventory (sav.md 8): for an item or an outfit, the physics flag 2
-    /// (it has no physics shell there) and the item block. Empty for the
-    /// other kinds, which an empty block always allows (sav.md 8): the
-    /// torch's and ammunition's parts are not given, and the weapons' and
-    /// the PDA's hold further fields whose values are unestablished
-    /// (TODO(#1433)).
+    /// inventory (sav.md 8): for an item, an outfit, a torch or ammunition,
+    /// the physics flag 2 (it has no physics shell there) and the item
+    /// block; for the PDA, then its display name, written empty (the name
+    /// is then composed again). Empty for the weapons, which an empty block
+    /// always allows (sav.md 8): their magazine part's shots per burst and
+    /// fire-mode index follow the weapon's fire modes, which no spec gives
+    /// (TODO(#251)), and the binoculars' and the launcher's parts follow
+    /// it. Empty for documents too: section 8 gives no part for them.
     pub fn client_data(&self) -> Vec<u8> {
+        let mut w = Writer::new();
         match self.state {
-            ItemState::Plain | ItemState::Outfit => {
-                let mut w = Writer::new();
+            ItemState::Plain
+            | ItemState::Outfit
+            | ItemState::Torch { .. }
+            | ItemState::Ammunition { .. } => {
                 w.u8(NO_PHYSICS_SHELL);
                 self.item_block(&mut w);
-                w.into_inner()
             }
-            _ => Vec::new(),
+            ItemState::Pda { .. } => {
+                w.u8(NO_PHYSICS_SHELL);
+                self.item_block(&mut w);
+                w.u8(0);
+            }
+            ItemState::Weapon(_) | ItemState::Document { .. } | ItemState::Undescribed => {}
         }
+        w.into_inner()
     }
 }
 
@@ -630,13 +644,14 @@ impl Owner {
 /// Writes the player's pose into its record `record` as a save collects it
 /// (sav.md 8; 1.2 step 1): its feet `position` as the spawn packet's
 /// position and the Creature update's (sav.md 7.4.1: the same value), and
-/// the first-person `camera`'s yaw and pitch as the stored angles they are
-/// read from (world-coordinates.md 2: yaw = −a1, pitch = a0) and as the
-/// Creature update's yaw and pitch (sav.md 1.2 step 2: the update's yaw is
-/// the direction's y, its pitch the direction's x). The stored a2 (not
-/// used by the camera), the update's model yaw and its roll stay as the
-/// record holds them: their values at a save are unestablished
-/// (TODO(#1433)).
+/// the first-person `camera`'s yaw and pitch as the Creature update's yaw
+/// and pitch, each wrapped into 0 … 2π (sav.md 7.4.1, The player's angles
+/// at an ordinary save; the update's yaw is −yaw and its pitch the pitch,
+/// as the spawn angles a1 and a0 they stand for at a level change, 1.2 step
+/// 2, and world-coordinates.md 2). The spawn packet's angles stay as last
+/// read: no update changes them (7.4.1). The update's model yaw and roll
+/// stay as the record holds them: which of the online player's values
+/// they are is not given (TODO(#1501)).
 pub fn apply_pose(
     record: &mut ObjectRecord,
     position: [f32; 3],
@@ -648,15 +663,46 @@ pub fn apply_pose(
             record.header.name
         )));
     };
-    let h = &mut record.header;
-    h.position = position;
-    h.angles[0] = camera.pitch;
-    h.angles[1] = -camera.yaw;
+    record.header.position = position;
     let u = &mut p.update.creature;
     u.position = position;
-    u.yaw = h.angles[1];
-    u.pitch = h.angles[0];
+    u.yaw = wrapped(-camera.yaw);
+    u.pitch = wrapped(camera.pitch);
     Ok(())
+}
+
+/// `angle` wrapped into 0 … 2π (sav.md 7.4.1: 2π = 6.2831855, the `f32`
+/// τ).
+pub fn wrapped(angle: f32) -> f32 {
+    angle.rem_euclid(std::f32::consts::TAU)
+}
+
+/// The camera angles the player takes from its record `record` when it
+/// comes online after a load (sav.md 7.4.1): yaw and pitch from the
+/// Creature update's yaw and pitch (as [`apply_pose`] writes them), roll 0;
+/// each brought into −π … π, the same orientation, the camera limiting its
+/// pitch (world-coordinates.md 2). The player's record only.
+pub fn loaded_angles(record: &ObjectRecord) -> io::Result<crate::camera::Angles> {
+    let Object::Player(p) = &record.object else {
+        return Err(invalid(format!(
+            "{}: not the player's record",
+            record.header.name
+        )));
+    };
+    let near = |a: f32| {
+        let a = wrapped(a);
+        if a > std::f32::consts::PI {
+            a - std::f32::consts::TAU
+        } else {
+            a
+        }
+    };
+    let u = &p.update.creature;
+    Ok(crate::camera::Angles {
+        yaw: -near(u.yaw),
+        pitch: near(u.pitch),
+        roll: 0.0,
+    })
 }
 
 #[cfg(test)]
