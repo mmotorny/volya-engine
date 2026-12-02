@@ -3427,6 +3427,7 @@ impl App {
     fn compose_scene(&mut self, tree: &dyn Vfs, resolution: Resolution) -> io::Result<Scene> {
         let effective_supersample = self.effective_supersample();
         let game_view = self.game_view_for_picture();
+        let wheel_shown = self.level_controls().is_some();
         let mut ctx = Ctx {
             tree,
             data: &self.data,
@@ -3531,6 +3532,11 @@ impl App {
                 let pda_shown = pda.as_ref().is_some_and(|p| p.is_open());
                 let animations = level.level_lights().animations();
                 (self.game_log).frame(&mut ctx, &mut scene, animations, !pda_shown)?;
+                // The gamepad's weapon wheel (#1834), while the level's
+                // controls are live.
+                if wheel_shown && let Some((wheel, slots)) = level.weapon_wheel() {
+                    crate::weapon_wheel::draw(&mut ctx, &mut scene, &wheel, &slots)?;
+                }
                 let mut scene = compose(scene, intro, overlay.as_ref(), &mut ctx)?;
                 // inventory-screen.md 3.1: over the rendered level.
                 if let (Some(screen), Some(character)) = (inventory, level.character()) {

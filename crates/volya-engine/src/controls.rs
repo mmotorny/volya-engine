@@ -31,15 +31,16 @@
 //! | `torch` (docs/behavior/torch.md 8) | RS click | Torch, at the top right beside Inventory (#363) |
 //! | `night_vision` (15.3) | LB held + RS click (our design: the layout's context for it is unestablished) | Night vision, beside Torch, shown while it can act (#363) |
 //! | open and close the PDA as `active_jobs` (docs/behavior/pda-window.md 4.1) | View; in the window, B or Menu closes it as the key bound to `quit` | PDA, at the top right beside Inventory, shown over the open window too (#730) |
-//! | `wpn_1` … `wpn_6` (active-slot.md 4) | none (the layout's weapon wheel, #1834) | a row of slot buttons 1 … 6 under the top right buttons, each shown while its slot holds an item and lit while it is the active slot |
+//! | `wpn_1` … `wpn_6` (active-slot.md 4) | the weapon wheel ([`crate::weapon_wheel`]): LB held, the right stick points at a slot's sector, releasing LB presses its key | a row of slot buttons 1 … 6 under the top right buttons, each shown while its slot holds an item and lit while it is the active slot |
 //! | `use_bandage`, `use_medkit` (active-slot.md 9) | d-pad left, right | Medkit and Bandage, left of Night vision, each shown while one can be used |
 //! | `wpn_fire` (docs/behavior/weapon-firing.md 2.2) | RT, held past half its travel | Fire, above Crouch, shown while the weapon in the hands fires; held while touched, a drag from it looks |
 //! | `wpn_firemode_prev`, `wpn_firemode_next` (weapon-firing.md 5.2) | none yet (#1829) | Fire mode, above Use, as `wpn_firemode_next`, shown for a weapon with fire modes |
 //!
 //! The layout's other on-foot buttons do nothing yet: LT aims
 //! (TODO(#1754)), RB reloads and X reloads too (TODO(#1746); which of X's
-//! reload and action acts when is unestablished, TODO(#1829)), LB opens the
-//! weapon wheel (TODO(#1834)); the d-pad's up and down do nothing in it.
+//! reload and action acts when is unestablished, TODO(#1829)); the d-pad's
+//! up and down do nothing in it. While the weapon wheel is open the right
+//! stick points at its sectors and does not look.
 //!
 //! Climbing ladders (docs/behavior/climbing.md) has no control of its own
 //! on any path: forward climbs up, back or looking down past 20° climbs
@@ -80,6 +81,7 @@ use crate::core::input::{
 };
 use crate::core::movement::{PlayerState, Request, Settings};
 use crate::core::weapons::WeaponAction;
+use crate::weapon_wheel::{SECTORS, WeaponWheel};
 use volya_engine_formats::cp1251;
 
 /// A press of docs/behavior/active-slot.md's actions (1).
@@ -518,6 +520,10 @@ pub struct Controls {
     /// Seconds the gamepad's B has been held since its press, until it
     /// reaches [`CROUCH_LOW_HOLD`] or is released.
     crouch_hold: Option<f32>,
+    /// The gamepad's weapon wheel.
+    pub wheel: WeaponWheel,
+    /// The slot key the wheel chose this frame ([`Controls::wheel_frame`]).
+    wheel_choice: Option<u8>,
     /// While a screen over the level takes the mouse (the inventory
     /// screen): only keyboard keys reach the character, not these (the keys
     /// the screen uses); mouse, wheel, gamepad and touch do not
@@ -541,6 +547,8 @@ impl Controls {
             peak: [0.0; 2],
             sprint_lock: SprintLock::default(),
             crouch_hold: None,
+            wheel: WeaponWheel::default(),
+            wheel_choice: None,
             keys_only: None,
             pad_fire: false,
         }
@@ -710,6 +718,29 @@ impl Controls {
         )
     }
 
+    /// The weapon wheel's frame ([`crate::weapon_wheel`]), before
+    /// [`Controls::request`] and [`Controls::slot_actions`]: LB, the right
+    /// stick and RS click, `selectable` the slot keys whose slots hold an
+    /// item. A screen taking the gamepad closes it.
+    pub fn wheel_frame(&mut self, input: &Input, selectable: [bool; SECTORS]) {
+        self.wheel_choice = None;
+        if self.keys_only.is_some() {
+            self.wheel.close();
+            return;
+        }
+        let changes = input.pad_changes();
+        self.wheel_choice = self.wheel.frame(
+            changes.contains(&(GamepadButton::LeftShoulder, true)),
+            input.pad_held(GamepadButton::LeftShoulder),
+            [
+                input.axis(GamepadAxis::RightX),
+                input.axis(GamepadAxis::RightY),
+            ],
+            changes.contains(&(GamepadButton::RightStick, true)),
+            selectable,
+        );
+    }
+
     /// The active slot's and quick use's presses this frame
     /// (docs/behavior/active-slot.md 1), in order: the keys bound to them,
     /// then the gamepad's and touch buttons (see the module docs); while a
@@ -745,9 +776,10 @@ impl Controls {
         if only.is_some() {
             return actions;
         }
+        // The weapon wheel's choice: its slot key.
+        actions.extend(self.wheel_choice.map(SlotAction::Key));
         // gamepad-layout.md 2: the d-pad's left and right (the default
         // preset, S1); its up and down do nothing.
-        // TODO(#1834): LB, the weapon wheel, selects the slots.
         for &(button, pressed) in input.pad_changes() {
             let action = match button {
                 GamepadButton::DpadLeft => SlotAction::Bandage,
@@ -984,7 +1016,9 @@ impl Controls {
                 self.peak[i] = 0.0;
             }
         }
-        let dead = |v: f32| if v.abs() < DEAD_ZONE { 0.0 } else { v };
+        // The open weapon wheel takes the right stick.
+        let wheel = self.wheel.is_open();
+        let dead = |v: f32| if wheel || v.abs() < DEAD_ZONE { 0.0 } else { v };
         r.turn[0] = (r.turn[0] + dead(axis(GamepadAxis::RightX))).clamp(-1.0, 1.0);
         r.turn[1] = (r.turn[1] + dead(axis(GamepadAxis::RightY))).clamp(-1.0, 1.0);
         // Touch look: mouse counts through the look curve.
@@ -2220,5 +2254,75 @@ bind sprint_toggle kX\nbind wpn_fire mouse1\nbind quit kESCAPE\n";
         i.end_frame();
         mouse(&mut i, false);
         assert_eq!(c.fire_actions(&i), [FireRelease]);
+    }
+
+    /// The weapon wheel (#1834): LB held opens it and takes the right
+    /// stick from the look; releasing LB presses the pointed slot's key;
+    /// a screen taking the gamepad closes it.
+    #[test]
+    fn the_weapon_wheel_on_lb_presses_the_pointed_slots_key() {
+        let mut c = controls();
+        let mut i = Input::new();
+        let pad =
+            |i: &mut Input, button, pressed| i.handle(Event::GamepadButton { button, pressed });
+        let stick = |i: &mut Input, x: f32, y: f32| {
+            i.handle(Event::GamepadAxis {
+                axis: GamepadAxis::RightX,
+                value: x,
+            });
+            i.handle(Event::GamepadAxis {
+                axis: GamepadAxis::RightY,
+                value: y,
+            });
+        };
+        let all = [true; SECTORS];
+        // Pointed right and down: slot 3's sector; the look stays still.
+        pad(&mut i, GamepadButton::LeftShoulder, true);
+        stick(&mut i, 0.9, 0.5);
+        c.wheel_frame(&i, all);
+        assert!(c.wheel.is_open());
+        assert_eq!(c.wheel.highlighted(), Some(3));
+        assert_eq!(req(&mut c, &i).0.turn, [0.0, 0.0]);
+        assert!(c.slot_actions(&i).is_empty());
+        i.end_frame();
+        stick(&mut i, 0.0, 0.0);
+        pad(&mut i, GamepadButton::LeftShoulder, false);
+        c.wheel_frame(&i, all);
+        assert!(!c.wheel.is_open());
+        assert_eq!(c.slot_actions(&i), [SlotAction::Key(3)]);
+        i.end_frame();
+        c.wheel_frame(&i, all);
+        assert!(c.slot_actions(&i).is_empty(), "once");
+        // Closed, the right stick looks again.
+        stick(&mut i, 0.9, 0.0);
+        assert_eq!(req(&mut c, &i).0.turn, [0.9, 0.0]);
+        i.end_frame();
+        // A screen taking the gamepad closes it; released after, nothing.
+        pad(&mut i, GamepadButton::LeftShoulder, true);
+        stick(&mut i, 0.0, -1.0);
+        c.wheel_frame(&i, all);
+        assert_eq!(c.wheel.highlighted(), Some(1));
+        i.end_frame();
+        c.keys_only = Some(Vec::new());
+        c.wheel_frame(&i, all);
+        assert!(!c.wheel.is_open());
+        c.keys_only = None;
+        i.end_frame();
+        pad(&mut i, GamepadButton::LeftShoulder, false);
+        c.wheel_frame(&i, all);
+        assert!(c.slot_actions(&i).is_empty());
+        i.end_frame();
+        // LB + RS click: night vision, the wheel closed without a choice.
+        pad(&mut i, GamepadButton::LeftShoulder, true);
+        c.wheel_frame(&i, all);
+        i.end_frame();
+        pad(&mut i, GamepadButton::RightStick, true);
+        c.wheel_frame(&i, all);
+        assert!(c.night_vision_pressed(&i));
+        assert!(!c.wheel.is_open());
+        i.end_frame();
+        pad(&mut i, GamepadButton::LeftShoulder, false);
+        c.wheel_frame(&i, all);
+        assert!(c.slot_actions(&i).is_empty());
     }
 }

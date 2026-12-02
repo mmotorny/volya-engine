@@ -116,6 +116,7 @@ use crate::scripts::{ClientObject, ClientSpawning};
 use crate::shading::{self, ShaderLibrary};
 use crate::sky::{self, Flares, SkyCamera, SunFade};
 use crate::torch::{PlayerTorchData, PlayerTorches, TorchReport, TorchSound};
+use crate::weapon_wheel::{WeaponWheel, WheelSlot};
 use std::collections::{HashMap, HashSet};
 use volya_engine_formats::env_mod::{self, EnvModifier};
 use volya_engine_formats::game_graph::GameGraph;
@@ -3853,6 +3854,7 @@ impl LevelScreen {
             self.player.sync_xr_yaw(view_camera.yaw, view_camera.pitch);
         }
         let player = self.player.state();
+        self.wheel_frame(input);
         let (mut request, back) = self.controls.request(input, &player, dt);
         // weapon-firing.md 2.2: a `wpn_fire` press also clears the sprint
         // request (player-movement.md 4.3), from every input path.
@@ -6775,6 +6777,33 @@ impl LevelScreen {
         }
     }
 
+    /// The weapon wheel's frame, before the controls' request: the slots
+    /// holding an item are those it can choose.
+    fn wheel_frame(&mut self, input: &Input) {
+        let selectable = self.slot_buttons().slots.map(|s| s.is_some());
+        self.controls.wheel_frame(input, selectable);
+    }
+
+    /// The open weapon wheel and what it shows of slot keys 1 … 6's slots
+    /// ([`crate::weapon_wheel`]); `None` while it is closed.
+    pub fn weapon_wheel(&self) -> Option<(WeaponWheel, [WheelSlot; 6])> {
+        let wheel = self.controls.wheel;
+        if !wheel.is_open() {
+            return None;
+        }
+        let buttons = self.slot_buttons();
+        let inv = self.character.as_ref().map(|c| &c.inventory);
+        let slots = std::array::from_fn(|s| WheelSlot {
+            held: buttons.slots[s].is_some(),
+            active: buttons.slots[s] == Some(true),
+            icon: inv
+                .and_then(|inv| inv.slots[s])
+                .and_then(|id| inv?.item(id))
+                .and_then(|i| i.config.inv_grid),
+        });
+        Some((wheel, slots))
+    }
+
     /// Queues what script API R's members, or the use action's accepted
     /// talk offer, asked of the talk ([`crate::scripts::apply_events`]; the
     /// trader members' are the motion channels').
@@ -7800,7 +7829,8 @@ mod tests {
     }
 
     /// docs/behavior/active-slot.md: the slot keys, cycling (by the
-    /// wheel), the touch slot buttons and quick use (by the gamepad's
+    /// wheel), the touch slot buttons, the gamepad's weapon wheel and quick
+    /// use (by the gamepad's
     /// d-pad, gamepad-layout.md 2) reach
     /// the player's inventory with no window open while it is alive (4.1,
     /// 5, 9); the inventory screen and climbing block slots (6); the
@@ -7808,7 +7838,7 @@ mod tests {
     #[test]
     fn the_player_handles_the_slot_actions() {
         use crate::controls::Bindings;
-        use crate::core::input::{Event, GamepadButton, Key, TouchButton};
+        use crate::core::input::{Event, GamepadAxis, GamepadButton, Key, TouchButton};
         use crate::core::movement::Settings;
         let character = crate::inventory_screen::tests::character(&[
             ("wpn_pm", 1, 0),
@@ -7821,6 +7851,7 @@ mod tests {
         let mut input = Input::new();
         // One frame: the actions, then the player's update.
         let frame = |level: &mut LevelScreen, input: &mut Input| {
+            level.wheel_frame(input);
             level.slot_frame(input);
             level.character_mut().unwrap().inventory.update();
             input.end_frame();
@@ -7867,6 +7898,44 @@ mod tests {
         key(&mut input, "k2");
         assert_eq!(frame(&mut level, &mut input), None);
         frame(&mut level, &mut input);
+        // The gamepad's weapon wheel (#1834): LB held, the right stick
+        // pointing right (slot key 2's sector, the pistol's), LB released.
+        pad(&mut input, GamepadButton::LeftShoulder, true);
+        input.handle(Event::GamepadAxis {
+            axis: GamepadAxis::RightX,
+            value: 1.0,
+        });
+        input.handle(Event::GamepadAxis {
+            axis: GamepadAxis::RightY,
+            value: -0.4,
+        });
+        assert_eq!(frame(&mut level, &mut input), None);
+        let (wheel, slots) = level.weapon_wheel().expect("open");
+        assert_eq!(wheel.highlighted(), Some(2));
+        assert_eq!(
+            slots.map(|s| (s.held, s.active)),
+            [
+                (false, false),
+                (true, false),
+                (true, false),
+                (false, false),
+                (false, false),
+                (false, false)
+            ]
+        );
+        input.handle(Event::GamepadAxis {
+            axis: GamepadAxis::RightX,
+            value: 0.0,
+        });
+        input.handle(Event::GamepadAxis {
+            axis: GamepadAxis::RightY,
+            value: 0.0,
+        });
+        pad(&mut input, GamepadButton::LeftShoulder, false);
+        assert_eq!(frame(&mut level, &mut input), Some(1), "the wheel's slot 2");
+        assert!(level.weapon_wheel().is_none());
+        key(&mut input, "k2");
+        assert_eq!(frame(&mut level, &mut input), None);
         // Quick use by the gamepad's d-pad right: the medkit used, its
         // message's item taken.
         assert!(level.slot_buttons().medkit);

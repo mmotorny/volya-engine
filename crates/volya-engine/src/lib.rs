@@ -75,6 +75,7 @@ pub mod torch;
 pub mod touch_art;
 pub mod touch_controls;
 pub mod ui_image;
+pub mod weapon_wheel;
 
 /// Engine version, taken from the crate manifest.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
