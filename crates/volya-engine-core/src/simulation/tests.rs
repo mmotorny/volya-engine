@@ -837,7 +837,7 @@ fn the_level_vertex_for_a_point() {
 /// order, as written; and read back for loading (11.2).
 #[test]
 fn a_save_of_the_simulation_and_reading_it_back() {
-    use saving::{SpawnPlayerUpdate, read_save};
+    use saving::read_save;
     use volya_engine_formats::object::{CompressedVector, PlayerPhysics, PlayerUpdate};
     use volya_engine_formats::sav::{GameTime, Save, SpawnBinding};
 
@@ -851,16 +851,12 @@ fn a_save_of_the_simulation_and_reading_it_back() {
             _ => unreachable!(),
         }
     }
-    // The player's update as the simulation holds it, and as all.spawn
-    // does (sav.md 7.4.2): the save takes the movement and physics fields
-    // from all.spawn, the Creature update and the radiation from the
-    // player.
+    // The player's update as the simulation holds it: a save writes it as
+    // held, with physics element count 0 (sav.md 7.4.2: a writer writes
+    // `m` = 0).
     let mut player = actor([0.35, 0.0, 0.35], 0, 0);
-    player_update(&mut player).radiation = 0.25;
-    let mut spawn_player = actor([0.0; 3], 0, 0);
-    let u = player_update(&mut spawn_player);
-    u.creature.health = 0.5;
-    u.radiation = 0.75;
+    let u = player_update(&mut player);
+    u.radiation = 0.25;
     u.movement_state = 0x0102;
     u.acceleration = CompressedVector {
         direction: 0x0304,
@@ -876,9 +872,6 @@ fn a_save_of_the_simulation_and_reading_it_back() {
         vectors: [[1.0, 2.0, 3.0]; 5],
         floats: [4.0; 4],
     };
-    let spawn_update = u.clone();
-    let spawn_player = SpawnPlayerUpdate::new(&spawn_player).unwrap();
-    assert!(SpawnPlayerUpdate::new(&bread(1, 3)).is_err());
     let records = vec![
         player,
         saved(bread(1, 3), 0x207),
@@ -899,7 +892,7 @@ fn a_save_of_the_simulation_and_reading_it_back() {
         normal_time_factor: 10.0,
     };
     let binding = SpawnBinding::new("all", [5; 16], 9);
-    let save = sim.save(time, binding.clone(), &spawn_player).unwrap();
+    let save = sim.save(time, binding.clone()).unwrap();
     assert_eq!(save.simulation_version, 3);
     assert_eq!(save.game_time, time);
     assert_eq!(save.spawn_binding, binding);
@@ -924,12 +917,7 @@ fn a_save_of_the_simulation_and_reading_it_back() {
         expected.header.flags |= 0x21;
         expected.header.script_version = 7;
         if r.header.id == ACTOR_ID {
-            let u = player_update(&mut expected);
-            *u = PlayerUpdate {
-                creature: u.creature.clone(),
-                radiation: 0.25,
-                ..spawn_update.clone()
-            };
+            player_update(&mut expected).physics = PlayerPhysics::None;
         }
         assert_eq!(*r, expected);
     }
@@ -943,10 +931,7 @@ fn a_save_of_the_simulation_and_reading_it_back() {
     let paths = PatrolPaths::from_paths(Vec::new());
     let mut again = Simulation::new(Graph::new(world()), paths, config(3.0, 5.0));
     again.load(loaded.records, &system).unwrap();
-    assert_eq!(
-        again.save(time, binding.clone(), &spawn_player).unwrap(),
-        save
-    );
+    assert_eq!(again.save(time, binding.clone()).unwrap(), save);
 
     // Another spawn file's identifier.
     let err = read_save(&read, [6; 16], &system).unwrap_err();
@@ -975,5 +960,47 @@ fn a_save_of_the_simulation_and_reading_it_back() {
     let mut sim = Simulation::new(Graph::new(world()), paths, config(3.0, 5.0));
     let boxed = saved(inventory_box(3, 0, 0, [0.0; 3]), 0x207);
     sim.load(vec![boxed], &system).unwrap();
-    assert!(sim.save(time, binding, &spawn_player).is_err());
+    assert!(sim.save(time, binding).is_err());
+}
+
+/// sav.md 7.4.2: the player update block's movement state, one bit per
+/// movement state flag (player-movement.md 3); the hard landing's flag
+/// instead of the landing's.
+#[test]
+fn the_player_updates_movement_state() {
+    use crate::movement::Flags;
+    use saving::movement_state;
+
+    let none = Flags::default();
+    assert_eq!(movement_state(&none), 0);
+    let bit = |set: fn(&mut Flags)| {
+        let mut f = none;
+        set(&mut f);
+        movement_state(&f)
+    };
+    assert_eq!(bit(|f| f.forward = true), 0x0001);
+    assert_eq!(bit(|f| f.back = true), 0x0002);
+    assert_eq!(bit(|f| f.left = true), 0x0004);
+    assert_eq!(bit(|f| f.right = true), 0x0008);
+    assert_eq!(bit(|f| f.crouch = true), 0x0010);
+    assert_eq!(bit(|f| f.accel = true), 0x0020);
+    assert_eq!(bit(|f| f.jump = true), 0x0080);
+    assert_eq!(bit(|f| f.falling = true), 0x0100);
+    assert_eq!(bit(|f| f.landing = true), 0x0200);
+    assert_eq!(
+        bit(|f| {
+            f.landing = true;
+            f.hard_landing = true;
+        }),
+        0x0400
+    );
+    assert_eq!(bit(|f| f.climbing = true), 0x0800);
+    assert_eq!(bit(|f| f.sprint = true), 0x1000);
+    let running = Flags {
+        forward: true,
+        accel: true,
+        sprint: true,
+        ..none
+    };
+    assert_eq!(movement_state(&running), 0x1021);
 }

@@ -61,7 +61,6 @@ use crate::core::particles::random::Shared;
 use crate::core::physics::Timers;
 use crate::core::simulation::graph::Graph;
 use crate::core::simulation::navigation::Navigation;
-use crate::core::simulation::saving::SpawnPlayerUpdate;
 use crate::core::simulation::{AlifeConfig, Changes, Simulation};
 use crate::core::sound::Fatal;
 use crate::core::sound::ambient::AmbientParticles;
@@ -1033,13 +1032,6 @@ pub(crate) fn start_weather(tree: &dyn Vfs, data: &GameData, level: &str) -> io:
 /// record).
 pub fn player_record(spawn_file: &[u8], index: u32, system: &Config) -> io::Result<ObjectRecord> {
     player_record_in(&mut io::Cursor::new(spawn_file), index, system)
-}
-
-/// The player's update as its record in `spawn_file` holds it, for the
-/// fields a save takes from it (sav.md 7.4.2; a fake until #1409).
-pub fn spawn_player_update(spawn_file: &[u8], system: &Config) -> io::Result<SpawnPlayerUpdate> {
-    let actor = spawn::actor_start(spawn_file)?;
-    SpawnPlayerUpdate::new(&player_record(spawn_file, actor.index, system)?)
 }
 
 /// As [`player_record`], reading the spawn file from `spawn_file`.
@@ -4224,25 +4216,27 @@ impl LevelScreen {
     }
 
     /// The save of the running game (sav.md 11.3) at the clock's game
-    /// time, with `spawn_binding` as chunk 1 and `spawn_player`'s fields
-    /// of the player update ([`spawn_player_update`]): the player's state,
-    /// its feet and its camera collected into the records first (sav.md 8,
-    /// 1.2 step 1; [`Simulation::save_running`]).
+    /// time, with `spawn_binding` as chunk 1: the player's state, its
+    /// feet, its camera and its movement collected into the records first
+    /// (sav.md 8, 1.2 step 1, 7.4.2; [`Simulation::save_running`]).
     // TODO(#1413): the `save` command writes it to the saved-games folder.
     pub fn save(
         &mut self,
         spawn_binding: volya_engine_formats::sav::SpawnBinding,
-        spawn_player: &SpawnPlayerUpdate,
     ) -> io::Result<volya_engine_formats::sav::Save> {
         let character = (self.character.as_ref()).ok_or_else(|| invalid("no player character"))?;
         let mut shared = self.simulation.borrow_mut();
         let sim = (shared.simulation.as_mut()).ok_or_else(|| invalid("no simulation"))?;
+        let state = self.player.state();
         let player = crate::core::simulation::saving::OnlinePlayer {
             character,
-            position: self.player.state().position,
+            position: state.position,
             camera: self.player.angles(),
+            movement: state.flags,
+            acceleration: self.player.acceleration(),
+            velocity: state.velocity,
         };
-        sim.save_running(self.clock.game_time(), spawn_binding, spawn_player, &player)
+        sim.save_running(self.clock.game_time(), spawn_binding, &player)
     }
 
     /// The holders' information portions (info-portions.md), shared with

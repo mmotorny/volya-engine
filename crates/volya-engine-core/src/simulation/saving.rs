@@ -8,15 +8,16 @@
 //! Every record is written as the simulation holds it (each is changed in
 //! place, docs/architecture/simulation.md): the records of systems not
 //! built yet carry the original's values, all.spawn's or the last a built
-//! system applied. The player update block's movement and physics fields
-//! are all.spawn's ([`SpawnPlayerUpdate`], a fake until #1409).
+//! system applied. The player's update block takes the online player's
+//! movement state, acceleration, velocity and active slot when a save
+//! collects it (7.4.2).
 
 use std::collections::HashMap;
 use std::io;
 
 use volya_engine_formats::object::{
-    FLAG_LOCAL, FLAG_PLAYER, FLAG_VERSION, Kind, NOT_IN_SAVES, Object, ObjectRecord, PlayerUpdate,
-    SCRIPT_VERSION, section,
+    CompressedVector, FLAG_LOCAL, FLAG_PLAYER, FLAG_VERSION, Kind, NOT_IN_SAVES, Object,
+    ObjectRecord, PlayerPhysics, PlayerUpdate, SCRIPT_VERSION, section,
 };
 use volya_engine_formats::sav::{
     GameTime, RawRecord, Registries, SIMULATION_VERSION, Save, SpawnBinding, empty_registries,
@@ -28,6 +29,7 @@ use crate::camera::Angles;
 use crate::character::inventory::Owner;
 use crate::character::{CharacterState, apply_pose};
 use crate::config::Config;
+use crate::movement::Flags;
 
 /// The spawn binding (sav.md 6) of spawn file `spawn_file` named `name`:
 /// its first identifier and one spawn point per object of its object list
@@ -40,40 +42,30 @@ pub fn spawn_binding(name: &str, spawn_file: &[u8]) -> io::Result<SpawnBinding> 
     ))
 }
 
-/// The player update block as the player's record in all.spawn holds it
-/// (sav.md 7.4.2, 10.2), for the fields a save writes from it: the
-/// movement state, acceleration, velocity, active weapon, and the physics
-/// element count with what follows. The Creature update and the radiation
-/// are the player's own.
-// TODO(#1409): a lightweight fake of sav.md 7.4.2's player update block:
-// a save writes all.spawn's values for these fields instead of the
-// player's movement state, acceleration and velocity (compressed
-// direction), active slot and `m` = 0, which 7.4.2 states; loading reads
-// past them (7.4.2: the online player takes none of them on load).
-#[derive(Clone, Debug, PartialEq)]
-pub struct SpawnPlayerUpdate(PlayerUpdate);
-
-impl SpawnPlayerUpdate {
-    /// From the player's record in all.spawn.
-    pub fn new(spawn_player: &ObjectRecord) -> io::Result<Self> {
-        match &spawn_player.object {
-            Object::Player(p) => Ok(Self(p.update.clone())),
-            _ => Err(invalid(format!(
-                "{}: not the player's record",
-                spawn_player.header.name
-            ))),
-        }
-    }
-
-    /// `update` with all.spawn's movement and physics fields.
-    fn apply(&self, update: &mut PlayerUpdate) {
-        let s = &self.0;
-        update.movement_state = s.movement_state;
-        update.acceleration = s.acceleration;
-        update.velocity = s.velocity;
-        update.active_weapon = s.active_weapon;
-        update.physics = s.physics.clone();
-    }
+/// The player update block's movement state (sav.md 7.4.2) of the
+/// movement state `flags` (player-movement.md 3). Turning (0x0040) is never
+/// set: the body's heading stays within π/4 of the view's yaw
+/// ([`crate::movement::HEADING_SLACK`]), and 7.4.2 sets it only beyond
+/// that; nor are the lean flags (0x2000, 0x4000), as leaning is out of
+/// scope (player-movement.md 10).
+pub fn movement_state(flags: &Flags) -> u16 {
+    [
+        (flags.forward, 0x0001),
+        (flags.back, 0x0002),
+        (flags.left, 0x0004),
+        (flags.right, 0x0008),
+        (flags.crouch, 0x0010),
+        (flags.accel, 0x0020),
+        (flags.jump, 0x0080),
+        (flags.falling, 0x0100),
+        (flags.landing && !flags.hard_landing, 0x0200),
+        (flags.hard_landing, 0x0400),
+        (flags.climbing, 0x0800),
+        (flags.sprint, 0x1000),
+    ]
+    .into_iter()
+    .filter(|(set, _)| *set)
+    .fold(0, |state, (_, bit)| state | bit)
 }
 
 impl Simulation {
@@ -85,20 +77,16 @@ impl Simulation {
     /// the first (7.1), an error otherwise. Each record is written as it
     /// stands, its client data as it holds it (section 8), with flags bits
     /// 0x20 and 0x01 set, version 118 and script version 7 (7.2); the
-    /// player's update with `spawn_player`'s movement and physics fields.
+    /// player's update with physics element count 0 (7.4.2: a writer
+    /// writes `m` = 0, the save being of a single-player game).
     ///
     /// A parent's children are written in increasing id: 7.1 writes them
     /// in the order the parent lists them, which no spec gives beyond
     /// creation order at a New Game (offline-simulation.md 8.1, where ids
     /// follow it); the loader needs only that a child follows its parent
     /// (11.3).
-    pub fn save(
-        &self,
-        game_time: GameTime,
-        spawn_binding: SpawnBinding,
-        spawn_player: &SpawnPlayerUpdate,
-    ) -> io::Result<Save> {
-        self.save_with(game_time, spawn_binding, spawn_player, &[])
+    pub fn save(&self, game_time: GameTime, spawn_binding: SpawnBinding) -> io::Result<Save> {
+        self.save_with(game_time, spawn_binding, &[])
     }
 
     /// The save of the running game (sav.md 11.3): first the online
@@ -110,18 +98,18 @@ impl Simulation {
         &mut self,
         game_time: GameTime,
         spawn_binding: SpawnBinding,
-        spawn_player: &SpawnPlayerUpdate,
         player: &OnlinePlayer,
     ) -> io::Result<Save> {
         let items = self.collect_player(player)?;
-        self.save_with(game_time, spawn_binding, spawn_player, &items)
+        self.save_with(game_time, spawn_binding, &items)
     }
 
     /// What a save collects from the online player before it is written
     /// (sav.md 8, 1.2 step 1; player-state.md 6): its character's state
     /// into its record ([`CharacterState::apply_to_record`]) and its pose
-    /// ([`apply_pose`]), in place; then its items' records, children of
-    /// the player as its record now stands, with their client data
+    /// ([`apply_pose`]) and its update block's movement fields (sav.md
+    /// 7.4.2), in place; then its items' records, children of the player
+    /// as its record now stands, with their client data
     /// ([`CharacterState::item_records`]). The player's client data stays
     /// as held (TODO(#1412)).
     pub fn collect_player(&mut self, player: &OnlinePlayer) -> io::Result<Vec<ObjectRecord>> {
@@ -131,6 +119,9 @@ impl Simulation {
             .ok_or_else(|| invalid(format!("no player object {id}")))?;
         player.character.apply_to_record(&mut o.record)?;
         apply_pose(&mut o.record, player.position, player.camera)?;
+        if let Object::Player(p) = &mut o.record.object {
+            apply_movement(&mut p.update, player);
+        }
         let owner = Owner::of_record(&o.record);
         player.character.item_records(&owner)
     }
@@ -141,7 +132,6 @@ impl Simulation {
         &self,
         game_time: GameTime,
         spawn_binding: SpawnBinding,
-        spawn_player: &SpawnPlayerUpdate,
         held: &[ObjectRecord],
     ) -> io::Result<Save> {
         let mut children: HashMap<u16, Vec<u16>> = HashMap::new();
@@ -167,10 +157,10 @@ impl Simulation {
                         record.header.name
                     )));
                 }
-                objects.push(saved_record(record, player.then_some(spawn_player))?);
+                objects.push(saved_record(record)?);
                 if player {
                     for item in held {
-                        objects.push(saved_record(item, None)?);
+                        objects.push(saved_record(item)?);
                     }
                 }
                 if let Some(c) = children.get(&id) {
@@ -207,18 +197,33 @@ pub struct OnlinePlayer<'a> {
     pub position: [f32; 3],
     /// Its first-person camera's angles (world-coordinates.md 2).
     pub camera: Angles,
+    /// Its movement state (player-movement.md 3).
+    pub movement: Flags,
+    /// The desired acceleration the latest movement update left
+    /// (player-movement.md 5), world axes.
+    pub acceleration: [f32; 3],
+    /// Its velocity after the latest physics step, m/s, world axes.
+    pub velocity: [f32; 3],
+}
+
+/// The player update block's fields a save collects from the online
+/// player (sav.md 7.4.2): its movement state, its desired acceleration and
+/// its velocity (world axes) as compressed vectors, and its active slot
+/// (0xFF none).
+fn apply_movement(update: &mut PlayerUpdate, player: &OnlinePlayer) {
+    update.movement_state = movement_state(&player.movement);
+    update.acceleration = CompressedVector::new(player.acceleration);
+    update.velocity = CompressedVector::new(player.velocity);
+    update.active_weapon = player.character.active_slot_byte();
 }
 
 /// `record` as a save writes it (7.2): flags bits 0x20 and 0x01 set, the
-/// other bits as it has them, script version 7; the player's (with
-/// `spawn_player`) with all.spawn's movement and physics fields.
-fn saved_record(
-    record: &ObjectRecord,
-    spawn_player: Option<&SpawnPlayerUpdate>,
-) -> io::Result<RawRecord> {
+/// other bits as it has them, script version 7; the player's with
+/// physics element count 0 (7.4.2).
+fn saved_record(record: &ObjectRecord) -> io::Result<RawRecord> {
     let mut record = record.clone();
-    if let (Some(s), Object::Player(p)) = (spawn_player, &mut record.object) {
-        s.apply(&mut p.update);
+    if let Object::Player(p) = &mut record.object {
+        p.update.physics = PlayerPhysics::None;
     }
     record.header.flags |= FLAG_VERSION | FLAG_LOCAL;
     record.header.script_version = SCRIPT_VERSION;

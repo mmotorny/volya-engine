@@ -218,15 +218,44 @@ pub struct PlayerUpdate {
     pub physics: PlayerPhysics,
 }
 
-/// A vector as a compressed direction (encoding unestablished, kept raw) and
-/// a length.
+/// A vector as a compressed direction and a length (sav.md 7.4.2,
+/// Compressed direction).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct CompressedVector {
     pub direction: u16,
     pub magnitude: f32,
 }
 
+/// At or below this length a vector is written as direction (0, 0, 1) and
+/// length 0 (sav.md 7.4.2).
+pub const COMPRESSED_TINY: f32 = 1e-7;
+
 impl CompressedVector {
+    /// `v` as a writer writes it, in single precision: its length `L`
+    /// (the squares summed in the order x, y, z) and its direction, `v`
+    /// times `1 / L`; (0, 0, 1) and 0 if `L` ≤ [`COMPRESSED_TINY`].
+    pub fn new(v: [f32; 3]) -> Self {
+        let [x, y, z] = v;
+        let length = (x * x + y * y + z * z).sqrt();
+        if length <= COMPRESSED_TINY {
+            return Self {
+                direction: compress_direction([0.0, 0.0, 1.0]),
+                magnitude: 0.0,
+            };
+        }
+        let inverse = 1.0 / length;
+        Self {
+            direction: compress_direction(v.map(|c| c * inverse)),
+            magnitude: length,
+        }
+    }
+
+    /// The vector a reader recovers: the decoded direction times the
+    /// length.
+    pub fn vector(&self) -> [f32; 3] {
+        decompress_direction(self.direction).map(|c| c * self.magnitude)
+    }
+
     fn read(r: &mut Reader) -> io::Result<Self> {
         Ok(Self {
             direction: r.u16()?,
@@ -240,7 +269,47 @@ impl CompressedVector {
     }
 }
 
-/// The player's physics, by element count `m` (meanings unestablished).
+/// The compressed direction of unit vector `d` (sav.md 7.4.2): the sign
+/// bits of its components in bits 15, 14, 13 (−0 counts as negative), then
+/// `X` in bits 7–12 and `Y` in bits 0–6, with `k = 126 / ((|dz| + |dy|) +
+/// |dx|)`, `X = ⌊|dx| · k⌋`, `Y = ⌊|dy| · k⌋`, both taken from 127 when `X`
+/// ≥ 64.
+pub fn compress_direction(d: [f32; 3]) -> u16 {
+    let sign = |c: f32, bit: u16| if c.is_sign_negative() { bit } else { 0 };
+    let signs = sign(d[0], 0x8000) | sign(d[1], 0x4000) | sign(d[2], 0x2000);
+    let [a, b, c] = d.map(f32::abs);
+    let k = 126.0 / ((c + b) + a);
+    let (mut x, mut y) = ((a * k).floor() as u16, (b * k).floor() as u16);
+    if x >= 64 {
+        x = 127 - x;
+        y = 127 - y;
+    }
+    signs | x << 7 | y
+}
+
+/// The unit direction of compressed direction `v` (sav.md 7.4.2): `X` =
+/// bits 7–12 and `Y` = bits 0–6, both taken from 127 when `X + Y` > 126,
+/// `Z = 126 − X − Y`, (X, Y, Z) normalised, each component negative when
+/// its sign bit is set.
+pub fn decompress_direction(v: u16) -> [f32; 3] {
+    let (mut x, mut y) = ((v >> 7) & 0x3F, v & 0x7F);
+    if x + y > 126 {
+        x = 127 - x;
+        y = 127 - y;
+    }
+    let z = 126 - x - y;
+    let [x, y, z] = [x, y, z].map(f32::from);
+    let inverse = 1.0 / (x * x + y * y + z * z).sqrt();
+    let signed = |c: f32, bit: u16| if v & bit != 0 { -c } else { c };
+    [
+        signed(x * inverse, 0x8000),
+        signed(y * inverse, 0x4000),
+        signed(z * inverse, 0x2000),
+    ]
+}
+
+/// The player's physics, by element count `m` (sav.md 7.4.2: a writer
+/// writes `m` = 0, a reader accepts all three forms).
 #[derive(Clone, Debug, PartialEq)]
 pub enum PlayerPhysics {
     /// `m` = 0.

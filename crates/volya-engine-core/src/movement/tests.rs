@@ -1110,3 +1110,23 @@ fn a_hard_landing_makes_one_damage_fraction() {
     assert!(!d[0].deadly);
     assert!(d[0].fraction > 1.0 && d[0].fraction < 1.7, "{d:?}");
 }
+
+/// Section 5: the desired acceleration the latest movement update left,
+/// 0 at creation (sav.md 7.4.2's acceleration field).
+#[test]
+fn the_latest_desired_acceleration() {
+    let world = floor();
+    let p = Player::new(config(), settings(), [0.0; 3], Angles::default(), 0);
+    assert_eq!(p.acceleration(), [0.0; 3]);
+    let (mut p, now) = player(&world);
+    assert_eq!(p.acceleration(), [0.0; 3]);
+    // Running forward along +z: 17 × 2.1.
+    let now = run(&mut p, &world, now, &FORWARD, 0.1);
+    let a = p.acceleration();
+    assert!(
+        a[0].abs() < 1e-5 && a[1] == 0.0 && (a[2] - 35.7).abs() < 1e-4,
+        "{a:?}"
+    );
+    run(&mut p, &world, now, &Request::default(), 0.016);
+    assert_eq!(p.acceleration(), [0.0; 3]);
+}

@@ -587,3 +587,66 @@ fn spawn_packets_mark_the_object_state_and_the_scripted_additions() {
     assert_eq!(p.object_state, zone.len() - restrictor.len());
     assert_eq!(p.scripted_additions, zone.len());
 }
+
+/// sav.md 7.4.2, Compressed direction: the encoding of the axes, the sign
+/// bits (−0 included), 0x0000 as (0, 0, 1), and the decoded directions of
+/// length 1 within 0.034 rad of the encoded ones.
+#[test]
+fn compressed_directions() {
+    // (1, 0, 0): k = 126, X = 126 ≥ 64, so X = 1 and Y = 127.
+    assert_eq!(compress_direction([1.0, 0.0, 0.0]), 0x00FF);
+    assert_eq!(compress_direction([0.0, 1.0, 0.0]), 126);
+    assert_eq!(compress_direction([0.0, 0.0, 1.0]), 0x0000);
+    assert_eq!(compress_direction([-1.0, 0.0, 0.0]), 0x80FF);
+    assert_eq!(compress_direction([0.0, -1.0, 0.0]), 0x407E);
+    assert_eq!(compress_direction([0.0, 0.0, -1.0]), 0x2000);
+    assert_eq!(compress_direction([-0.0, -0.0, 1.0]), 0xC000);
+    assert_eq!(decompress_direction(0x0000), [0.0, 0.0, 1.0]);
+    assert_eq!(decompress_direction(0x00FF), [1.0, 0.0, 0.0]);
+    assert_eq!(decompress_direction(126), [0.0, 1.0, 0.0]);
+    assert_eq!(decompress_direction(0x80FF), [-1.0, 0.0, 0.0]);
+    assert_eq!(decompress_direction(0x2000), [0.0, 0.0, -1.0]);
+
+    // Unit vectors from a fixed generator of our own.
+    let mut seed = 1u32;
+    let mut next = || {
+        seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+        (seed >> 8) as f32 / (1u32 << 24) as f32 * 2.0 - 1.0
+    };
+    let mut n = 0;
+    while n < 300_000 {
+        let v = [next(), next(), next()];
+        let l = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt();
+        if !(0.1..=1.0).contains(&l) {
+            continue;
+        }
+        n += 1;
+        let d = v.map(|c| c / l);
+        let e = decompress_direction(compress_direction(d));
+        let length = (e[0] * e[0] + e[1] * e[1] + e[2] * e[2]).sqrt();
+        assert!((length - 1.0).abs() < 1e-6, "{d:?}: {e:?}");
+        let cos = (d[0] * e[0] + d[1] * e[1] + d[2] * e[2]).min(1.0);
+        assert!(cos.acos() < 0.034, "{d:?}: {e:?}");
+    }
+}
+
+/// sav.md 7.4.2: a vector written as its direction and its length; one of
+/// length at most 1e−7 as (0, 0, 1) and 0; a reader multiplies the decoded
+/// direction by the length.
+#[test]
+fn compressed_vectors() {
+    let v = CompressedVector::new([3.0, 0.0, -4.0]);
+    assert_eq!(v.magnitude, 5.0);
+    let r = v.vector();
+    assert!((r[0] - 3.0).abs() < 0.1 && r[1] == 0.0 && (r[2] + 4.0).abs() < 0.1);
+    let zero = CompressedVector {
+        direction: 0,
+        magnitude: 0.0,
+    };
+    assert_eq!(CompressedVector::new([0.0; 3]), zero);
+    assert_eq!(CompressedVector::new([1e-8, -1e-8, 0.0]), zero);
+    assert_eq!(
+        CompressedVector::new([0.0, 2.0, 0.0]).vector(),
+        [0.0, 2.0, 0.0]
+    );
+}

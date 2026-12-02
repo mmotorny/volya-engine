@@ -468,6 +468,9 @@ pub struct Player {
     slowdown: f32,
     /// The physics steps the latest frame ran (6.1).
     steps: u32,
+    /// The desired acceleration `a` the latest movement update left (5),
+    /// before the slowdown's factor: 0 when the character comes online.
+    acceleration: Vec3,
 }
 
 /// One movement update's step of the slowdown `s` over `dt_m`
@@ -529,6 +532,7 @@ impl Player {
             sprint_request: false,
             slowdown: 0.0,
             steps: 0,
+            acceleration: [0.0; 3],
             jump_request: false,
             crouch_toggle: false,
             jump_released: true,
@@ -729,6 +733,13 @@ impl Player {
         self.slowdown
     }
 
+    /// The desired acceleration `a` (5, and 3.1 on air frames) the latest
+    /// movement update left, world axes; the slowdown's factor
+    /// (player-hits.md 4.1 item 2) is applied after it, before the physics.
+    pub fn acceleration(&self) -> Vec3 {
+        self.acceleration
+    }
+
     /// One rendered frame at engine clock `now` (ms) with `request`.
     pub fn frame(&mut self, world: &CollisionWorld, now: u64, request: &Request) -> View {
         self.frame_with(world, now, request, &mut ())
@@ -761,6 +772,7 @@ impl Player {
         self.clock = self.next_clock.take().unwrap_or(now as u32);
         self.look(request, dt_f);
         let (a, take_off) = self.movement_update(world, now, request, dt_m);
+        self.acceleration = a;
         self.damage = self.damage_fraction(world, dt_f);
         let a = scale(a, slowdown_step(&mut self.slowdown, dt_m));
         self.jump_started = take_off;
