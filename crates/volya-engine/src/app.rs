@@ -2191,6 +2191,11 @@ impl App {
             if let Some(difficulty) = self.services.console().status("g_game_difficulty") {
                 level.set_difficulty(&difficulty);
             }
+            // weapon-dispersion.md 3: the crosshair's value follows
+            // `cl_dynamiccrosshair`.
+            if let Some(on) = self.services.console().status("cl_dynamiccrosshair") {
+                level.set_dynamic_crosshair(on == "on");
+            }
         }
         let now = self.clock;
         let title = self.opening(false);

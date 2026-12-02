@@ -127,6 +127,8 @@ impl Run {
             in_vehicle: false,
             rounds: self.rounds,
             draw: &mut draw,
+            rand: &mut || 0,
+            condition: 1.0,
             frame: FireFrame {
                 dt: 0.016,
                 ..FireFrame::default()
@@ -569,7 +571,7 @@ fn the_inventory_gives_its_boxes_and_drops_the_emptied_ones() {
     let mut frames = |inv: &mut Inventory, n| {
         for _ in 0..n {
             now += 16;
-            inv.update_weapons(now, false, FireFrame::default(), &mut || 0);
+            inv.update_weapons(now, false, FireFrame::default(), &mut || 0, &mut || 0);
         }
         now
     };
@@ -580,6 +582,7 @@ fn the_inventory_gives_its_boxes_and_drops_the_emptied_ones() {
         now,
         false,
         FireFrame::default(),
+        &mut || 0,
         &mut || 0,
     );
     frames(&mut inv, 15);

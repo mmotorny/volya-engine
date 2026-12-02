@@ -20,7 +20,7 @@ use std::io;
 use crate::config::{Config, Section, value};
 
 use super::hand::*;
-use super::{Holder, ListKey, Weapon, WeaponAction, WeaponKind, invalid};
+use super::{Holder, ListKey, Weapon, WeaponAction, WeaponKind, dispersion, invalid};
 
 /// The three ways weapons fire (section 1).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -279,6 +279,9 @@ pub struct FireFrame {
     pub difficulty: Option<u8>,
     /// The holder's object id.
     pub holder: u16,
+    /// The holder's dispersion term, radians (weapon-dispersion.md 1.4,
+    /// 1.5).
+    pub dispersion: f32,
 }
 
 impl Default for FireFrame {
@@ -289,6 +292,7 @@ impl Default for FireFrame {
             direction: [0.0, 0.0, 1.0],
             difficulty: Some(3),
             holder: 0,
+            dispersion: 0.0,
         }
     }
 }
@@ -668,7 +672,6 @@ impl Weapon {
     /// **The trace** (4.2) from `(o, d)`.
     // TODO(#1753): the condition falls by the wear times the round's
     // `impair` (step 3), and the misfire test (step 8; WP-10).
-    // TODO(#1747): the dispersion angle (step 4) turning each bullet.
     // TODO(#1752): the shot's particles and light (step 6).
     // TODO(#253): the silencer section's factors (6.3): `hit_power` ×
     // `bullet_hit_power_k`, `hit_impulse` and `bullet_speed` ×
@@ -696,6 +699,12 @@ impl Weapon {
                 config.hit_power[usize::from(g.min(3))]
             });
             let now = holder.now as f32 / 1000.0;
+            // Step 4 (weapon-dispersion.md 1.3, 2.1): θ once for the
+            // trace, with the fired round's `k_disp` (the magazine's last
+            // until step 7 removes it).
+            self.k_disp = round.k_disp;
+            let theta = self.theta(holder);
+            let d = normalized(d);
             for _ in 0..round.buck_shot {
                 let t = &mut self.trigger;
                 let aimed = config.use_aim_bullet
@@ -706,7 +715,7 @@ impl Weapon {
                 // and the holder (unestablished).
                 self.effects.push(FireEffect::Bullet(Bullet {
                     origin: o,
-                    direction: normalized(d),
+                    direction: dispersion::deviate(d, theta, holder.draw, holder.rand),
                     speed: config.bullet_speed,
                     power: round.k_hit * power,
                     impulse: round.k_impulse * config.hit_impulse,

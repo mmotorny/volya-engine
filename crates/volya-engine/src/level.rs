@@ -62,7 +62,7 @@ use crate::core::object_light::{self, SkyVisibility};
 use crate::core::occlusion::object_box;
 use crate::core::occlusion::{OcclusionMesh, View};
 use crate::core::particles::placed::{Origin, PlacedEffect, PlacedEffects, particle_capacity};
-use crate::core::particles::random::Shared;
+use crate::core::particles::random::{Generator, Shared};
 use crate::core::physics::Timers;
 use crate::core::physics::collision_damage::CollisionConstants;
 use crate::core::physics::contact_events::{CollideVolume, ContactSound};
@@ -79,7 +79,11 @@ use crate::core::sound::player_body::{
 use crate::core::talk::TalkSides;
 use crate::core::vfs::{self, Vfs};
 use crate::core::visibility::{Frustum, Sectors};
-use crate::core::weapons::{self, FireConfig, FireEffect, FireFrame, WeaponAction, WeaponMotions};
+use crate::core::weapons::dispersion::{self, CameraSpeed};
+use crate::core::weapons::{
+    self, DispersionConfig, FireConfig, FireEffect, FireFrame, PlayerAim, PlayerDispersion,
+    WeaponAction, WeaponMotions,
+};
 use crate::core::weather::weathers::Weathers;
 use crate::core::weather::{Environment, texture_name as weather_texture_name};
 use crate::core::zones::{
@@ -455,6 +459,9 @@ pub struct LevelScreen {
     /// The weapons' firing keys by weapon section, as loaded (`None` for
     /// a class that does not fire, weapon-firing.md 1).
     weapon_fire: HashMap<String, Option<Arc<FireConfig>>>,
+    /// The shot dispersion's keys and the player's state for it
+    /// (weapon-dispersion.md).
+    dispersion: LevelDispersion,
     /// `f_time_delta` (script API B 3.3), seconds: the weapons' frame time
     /// (weapon-firing.md, conventions).
     frame_time: f32,
@@ -1428,6 +1435,37 @@ pub fn read_loaded_game(tree: &dyn Vfs, data: &GameData, file: &[u8]) -> io::Res
 /// their records and instances then placed as the simulation's records
 /// stand. An object without a model is left as stored: its sphere centre
 /// is unestablished (4.1 step 4; our choice).
+/// The shot dispersion's keys and the player's state for it
+/// (weapon-dispersion.md).
+struct LevelDispersion {
+    /// The weapons' keys by weapon section, as loaded.
+    weapons: HashMap<String, Arc<DispersionConfig>>,
+    /// The player's keys, once read (1.5).
+    player: Option<PlayerDispersion>,
+    /// The player's camera speed (1.7).
+    camera_speed: CameraSpeed,
+    /// The main thread's C runtime `rand` (original-determinism.md 4): 1
+    /// as the thread first uses it.
+    crt: Generator,
+    /// `cl_dynamiccrosshair`, on by default (3).
+    dynamic_crosshair: bool,
+    /// The crosshair's value *x*, radians (3).
+    crosshair: f32,
+}
+
+impl Default for LevelDispersion {
+    fn default() -> Self {
+        Self {
+            weapons: HashMap::new(),
+            player: None,
+            camera_speed: CameraSpeed::default(),
+            crt: Generator::new(1),
+            dynamic_crosshair: true,
+            crosshair: 0.0,
+        }
+    }
+}
+
 fn come_online_at_start(
     shared: &mut AlifeSimulator,
     level_objects: &mut [objects::LevelObject],
@@ -3357,6 +3395,7 @@ impl NewGameLoad {
             boxes_made: Vec::new(),
             weapon_motions: HashMap::new(),
             weapon_fire: HashMap::new(),
+            dispersion: LevelDispersion::default(),
             frame_time: 0.0,
             crosshair: CrosshairRecord::default(),
             take_dist,
@@ -3941,13 +3980,17 @@ impl LevelScreen {
         // change of its sprint flag is told to the item in the active slot.
         let sprint = self.player.state().flags.sprint;
         let (time_global, random) = (self.global_ms as u32, &self.random);
+        let crt = &mut self.dispersion.crt;
         if sprint != sprinted
             && let Some(c) = &mut self.character
         {
             c.inventory
-                .sprint_changed(time_global, sprint, &mut || random.next_k());
+                .sprint_changed(time_global, sprint, &mut || random.next_k(), &mut || {
+                    crt.next_k()
+                });
         }
         self.slot_frame(input);
+        self.dispersion_frame();
         let fire = self.fire_frame();
         self.weapon_frame(&weapon_actions, fire);
         if let Some(c) = &mut self.character {
@@ -3967,8 +4010,14 @@ impl LevelScreen {
             // weapon-states.md 3.2: the client updates of the player's
             // weapons, after its scheduled update (the pass over the game's
             // objects; our order).
-            let random = &self.random;
-            (c.inventory).update_weapons(time_global, sprint, fire, &mut || random.next_k());
+            let (random, crt) = (&self.random, &mut self.dispersion.crt);
+            (c.inventory).update_weapons(
+                time_global,
+                sprint,
+                fire,
+                &mut || random.next_k(),
+                &mut || crt.next_k(),
+            );
             // weapon-reloading.md 4.3: the boxes returned rounds make.
             self.boxes_made.extend(c.inventory.take_boxes_made());
             // What the shots handed on.
@@ -6675,7 +6724,57 @@ impl LevelScreen {
             direction: view.direction,
             difficulty,
             holder: self.character.as_ref().map_or(0, |c| c.owner.id),
+            dispersion: (self.dispersion.player).map_or(0.0, |p| p.term(&self.player_aim())),
         }
+    }
+
+    /// The player's inputs to its dispersion term (weapon-dispersion.md
+    /// 1.5): the aiming flag set when the item in the active slot is a
+    /// zoomed weapon.
+    fn player_aim(&self) -> PlayerAim {
+        let weapon = (self.character.as_ref()).and_then(|c| c.inventory.weapon_in_hands());
+        let aiming = weapon.is_some_and(|w| w.zoomed);
+        let state = self.player.state();
+        let v = state.velocity;
+        PlayerAim {
+            aiming,
+            weapon: weapon.map(|w| {
+                let factors = (w.dispersion.as_ref()).map_or_else(Default::default, |c| c.factors);
+                (factors, w.zoom_progress)
+            }),
+            crouched: state.flags.crouch,
+            runs: dispersion::runs(self.player.settings.always_run, &state.flags, aiming),
+            body_speed: (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt(),
+            camera_speed: self.dispersion.camera_speed.speed,
+        }
+    }
+
+    /// The player's client update's part in the dispersion
+    /// (weapon-dispersion.md 1.7, 3): the camera speed (its eye before
+    /// camera effects, believed), then the crosshair's value.
+    // TODO(#1057, #1762): not while the player is in a holder.
+    fn dispersion_frame(&mut self) {
+        let eye = self.player.base_eye();
+        (self.dispersion.camera_speed).update(eye, self.player.frame_time());
+        let fire = self.fire_frame();
+        let theta = (self.character.as_mut()).and_then(|c| c.inventory.dispersion_in_hands(fire));
+        self.dispersion.crosshair = match theta {
+            None => 0.0,
+            Some(theta) if self.dispersion.dynamic_crosshair => theta,
+            Some(_) => dispersion::STATIC_CROSSHAIR,
+        };
+    }
+
+    /// The crosshair's value *x* (weapon-dispersion.md 3), radians: the
+    /// one its target radius follows
+    /// ([`dispersion::crosshair_radius`]; drawn by HUD 6).
+    pub fn crosshair_dispersion(&self) -> f32 {
+        self.dispersion.crosshair
+    }
+
+    /// `cl_dynamiccrosshair` is `on` (weapon-dispersion.md 3).
+    pub fn set_dynamic_crosshair(&mut self, on: bool) {
+        self.dispersion.dynamic_crosshair = on;
     }
 
     /// The player's weapon actions of a frame (weapon-firing.md 2.2, 5.2),
@@ -6685,11 +6784,13 @@ impl LevelScreen {
     fn weapon_frame(&mut self, actions: &[WeaponAction], fire: FireFrame) {
         let sprint = self.player.state().flags.sprint;
         let (now, random) = (self.global_ms as u32, &self.random);
+        let crt = &mut self.dispersion.crt;
         let Some(c) = self.character.as_mut().filter(|c| c.conditions.alive()) else {
             return;
         };
         for &action in actions {
-            (c.inventory).weapon_action(action, now, sprint, fire, &mut || random.next_k());
+            let draw = &mut || random.next_k();
+            (c.inventory).weapon_action(action, now, sprint, fire, draw, &mut || crt.next_k());
         }
     }
 
@@ -6736,7 +6837,19 @@ impl LevelScreen {
             let Some(w) = item.weapon.as_mut().filter(|w| w.motions.is_none()) else {
                 continue;
             };
+            // weapon-dispersion.md 1.5: the player's keys, read here with
+            // its first weapon's.
+            if self.dispersion.player.is_none() {
+                let actor = spawn::ACTOR_SECTION;
+                self.dispersion.player = Some(PlayerDispersion::read(&data.system, actor)?);
+            }
             let section = &item.config.section;
+            // weapon-dispersion.md 1: every weapon's dispersion keys.
+            if !self.dispersion.weapons.contains_key(section) {
+                let config = Arc::new(DispersionConfig::read(&data.system, section)?);
+                self.dispersion.weapons.insert(section.clone(), config);
+            }
+            w.dispersion = self.dispersion.weapons.get(section).cloned();
             if !self.weapon_motions.contains_key(section) {
                 let visual = weapons::hud_visual(&data.system, section)?;
                 let path = crate::objects::locate_model(tree, data, &self.world.dir, &visual)?;
@@ -6759,6 +6872,7 @@ impl LevelScreen {
             if let Some(Some(fire)) = self.weapon_fire.get(section) {
                 w.set_fire(Arc::clone(fire));
             }
+            weapons::came_online(item);
         }
         Ok(())
     }
@@ -7428,6 +7542,7 @@ impl LevelScreen {
             boxes_made: Vec::new(),
             weapon_motions: HashMap::new(),
             weapon_fire: HashMap::new(),
+            dispersion: LevelDispersion::default(),
             frame_time: 0.0,
             crosshair: CrosshairRecord::default(),
             take_dist: 2.0,
@@ -7741,6 +7856,14 @@ mod tests {
         let w = item.weapon.as_mut().unwrap();
         w.motions = Some(Arc::new(WeaponMotions::new(lists.into_iter().collect())));
         w.set_fire(Arc::new(fire));
+        w.dispersion = Some(Arc::new(DispersionConfig {
+            base: 0.5 * dispersion::DEGREES,
+            condition_factor: 5.0,
+            silencer_k: 1.0,
+            factors: Default::default(),
+            min_radius: 30.0,
+            max_radius: 100.0,
+        }));
         let mut level = level.with_character(character);
         level.set_frame_time(1.0 / 60.0);
         let mut input = Input::new();
@@ -7758,9 +7881,17 @@ mod tests {
                 ItemState::Weapon(w) => w.ammo_in_magazine,
                 _ => 0,
             };
+        assert_eq!(level.crosshair_dispersion(), 0.0);
         frames(&mut level, &mut input, 12);
         let buttons = level.slot_buttons();
         assert!(buttons.fire && buttons.fire_mode);
+        // weapon-dispersion.md 3: the crosshair follows the weapon's θ
+        // (without the player's keys, its part alone), else 0.02.
+        let theta = level.crosshair_dispersion();
+        assert!((theta - 0.5 * dispersion::DEGREES).abs() < 1e-7, "{theta}");
+        level.set_dynamic_crosshair(false);
+        frames(&mut level, &mut input, 1);
+        assert_eq!(level.crosshair_dispersion(), dispersion::STATIC_CROSSHAIR);
         input.handle(Event::GamepadAxis {
             axis: GamepadAxis::RightTrigger,
             value: 1.0,
@@ -7854,7 +7985,11 @@ mod tests {
             b"[wpn_ak74]\nclass = WP_AK74\nhud = wpn_ak74_hud\nrpm = 600\nfire_modes = 1, -1\n\
               ammo_class = ammo\nhit_power = 0.35\nhit_impulse = 50\nfire_distance = 1000\n\
               bullet_speed = 400\nuse_aim_bullet = false\nfire_dispersion_base = 0.5\n\
-              [ammo]\nk_dist = 1\nk_disp = 1\nk_hit = 1\nk_impulse = 1\nk_pierce = 1\nbuck_shot = 1\n\
+              fire_dispersion_condition_factor = 5\nmin_radius = 30\nmax_radius = 100\n\
+              PDM_disp_base = 1.25\n\
+              [actor]\ndisp_base = 0.8\ndisp_aim = 0.04\ndisp_vel_factor = 2\n\
+              disp_accel_factor = 2\ndisp_crouch_factor = -0.2\ndisp_crouch_no_acc_factor = -0.4\n\
+              [ammo]\nk_dist = 1\nk_disp = 1.5\nk_hit = 1\nk_impulse = 1\nk_pierce = 1\nbuck_shot = 1\n\
               impair = 1\nwm_size = 0.05\ntracer = off\nexplosive = off\nbox_size = 30\n\
               [bullet_manager]\nair_resistance_k = 0.4\n\
               [wpn_ak74_hud]\nvisual = weapons\\ak74_hud\nanim_idle = idle\nanim_reload = reload\n\
@@ -7902,6 +8037,14 @@ mod tests {
             (fire(0).fire_modes.clone(), w.trigger.queue),
             (vec![1, -1], -1)
         );
+        // weapon-dispersion.md 1: the dispersion keys, once per section;
+        // the remembered `k_disp` 1 with an empty magazine (1.3).
+        let weapon = |i: usize| inv.items[i].weapon.as_ref().unwrap();
+        let disp = |i: usize| weapon(i).dispersion.clone().unwrap();
+        assert!(Arc::ptr_eq(&disp(0), &disp(1)));
+        assert_eq!((disp(0).factors.base, w.k_disp), (1.25, 1.0));
+        let p = level.dispersion.player.unwrap();
+        assert_eq!((p.vel_factor, p.crouch_factor), (2.0, -0.2));
     }
 
     /// docs/behavior/active-slot.md: the slot keys, cycling (by the

@@ -116,6 +116,8 @@ impl Run {
             in_vehicle: false,
             rounds: self.rounds,
             draw: &mut draw,
+            rand: &mut || 0,
+            condition: 1.0,
             frame: self.frame,
             ammo_type: self.ammo_type,
             silencer: self.silencer,

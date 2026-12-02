@@ -31,9 +31,11 @@ use crate::character::inventory::{ADDON_SILENCER, Inventory, InventoryItem, Item
 use crate::config::Config;
 use crate::motion_playback::{KEY_TIME, STOP_AT_END, speed_value};
 
+pub mod dispersion;
 pub mod firing;
 pub mod reloading;
 
+pub use dispersion::{DispersionConfig, PdmFactors, PlayerAim, PlayerDispersion};
 pub use firing::{Bullet, FireConfig, FireEffect, FireFrame, FiringKind, Round, Trigger};
 pub use reloading::{AmmoBox, ShownAmmo, Step};
 
@@ -355,6 +357,10 @@ pub struct Holder<'a> {
     pub rounds: u16,
     /// One draw of the shared generator (`original-determinism.md` 2.2).
     pub draw: &'a mut dyn FnMut() -> u32,
+    /// One draw of the C runtime's `rand` (`original-determinism.md` 4).
+    pub rand: &'a mut dyn FnMut() -> u32,
+    /// The weapon's condition, 0 … 1 (weapon-dispersion.md 1.2).
+    pub condition: f32,
     /// What the holder gives a shot and the frame time (WP-2).
     pub frame: FireFrame,
     /// The weapon's current ammunition type (PS-7).
@@ -411,6 +417,13 @@ pub struct Weapon {
     pub fire: Option<Arc<FireConfig>>,
     /// The trigger and fire mode (WP-2).
     pub trigger: Trigger,
+    /// Its dispersion keys, once loaded (WP-4).
+    pub dispersion: Option<Arc<DispersionConfig>>,
+    /// The remembered `k_disp` (weapon-dispersion.md 1.3).
+    pub k_disp: f32,
+    /// The zoom progress *r*, 0 … 1 (weapon-dispersion.md 1.6).
+    // TODO(#1754): its advance in the aim step (weapon-zoom.md 5).
+    pub zoom_progress: f32,
     /// What firing and reloading handed on and was not yet taken.
     effects: Vec<FireEffect>,
     /// The magazine's rounds, the first loaded first, each its ammunition
@@ -450,6 +463,9 @@ impl Weapon {
             motions: None,
             fire: None,
             trigger: Trigger::default(),
+            dispersion: None,
+            k_disp: 1.0,
+            zoom_progress: 0.0,
             effects: Vec::new(),
             magazine: Vec::new(),
             pending_type: None,
@@ -833,6 +849,7 @@ struct Call<'a> {
     sprint: bool,
     frame: FireFrame,
     draw: &'a mut dyn FnMut() -> u32,
+    rand: &'a mut dyn FnMut() -> u32,
 }
 
 /// Runs `f` on `item`'s weapon, if it is one, with its holder, the player,
@@ -855,6 +872,8 @@ fn with_holder(
         in_vehicle: false,
         rounds,
         draw: &mut *call.draw,
+        rand: &mut *call.rand,
+        condition: item.condition,
         frame: call.frame,
         ammo_type,
         silencer,
@@ -866,6 +885,15 @@ fn with_holder(
     if let ItemState::Weapon(state) = &mut item.state {
         state.ammo_in_magazine = rounds;
         state.ammo_type = ammo_type;
+    }
+}
+
+/// Weapon `item` comes online (weapon-dispersion.md 1.3): its remembered
+/// `k_disp` from its magazine.
+pub fn came_online(item: &mut InventoryItem) {
+    let (rounds, ammo_type, _) = magazine(item);
+    if let Some(w) = &mut item.weapon {
+        w.came_online(rounds, ammo_type);
     }
 }
 
@@ -890,13 +918,15 @@ impl Inventory {
 
     /// The client updates (3.2) of the player's weapons, every one in the
     /// inventory, at `time_global()` `now`, the player's sprint flag
-    /// `sprint` and frame `frame`, drawing from `draw`.
+    /// `sprint` and frame `frame`, drawing from the shared generator `draw`
+    /// and the C runtime's `rand`.
     pub fn update_weapons(
         &mut self,
         now: u32,
         sprint: bool,
         frame: FireFrame,
         draw: &mut dyn FnMut() -> u32,
+        rand: &mut dyn FnMut() -> u32,
     ) {
         let ids: Vec<u16> = (self.items.iter())
             .filter(|i| i.weapon.is_some())
@@ -907,15 +937,22 @@ impl Inventory {
             sprint,
             frame,
             draw,
+            rand,
         };
         self.with_weapons(&ids, call, |w, h| w.update(h));
     }
 
     /// The player's sprint flag changed to `sprint` in a movement update
     /// (5.1): the item in the active slot is told.
-    pub fn sprint_changed(&mut self, now: u32, sprint: bool, draw: &mut dyn FnMut() -> u32) {
+    pub fn sprint_changed(
+        &mut self,
+        now: u32,
+        sprint: bool,
+        draw: &mut dyn FnMut() -> u32,
+        rand: &mut dyn FnMut() -> u32,
+    ) {
         let frame = FireFrame::default();
-        self.with_weapon_in_hands(now, sprint, frame, draw, |w, h| w.sprint_changed(h));
+        self.with_weapon_in_hands(now, sprint, frame, draw, rand, |w, h| w.sprint_changed(h));
     }
 
     /// A weapon action of the player, offered to the item in the hands
@@ -927,8 +964,22 @@ impl Inventory {
         sprint: bool,
         frame: FireFrame,
         draw: &mut dyn FnMut() -> u32,
+        rand: &mut dyn FnMut() -> u32,
     ) {
-        self.with_weapon_in_hands(now, sprint, frame, draw, |w, h| w.action(action, h));
+        self.with_weapon_in_hands(now, sprint, frame, draw, rand, |w, h| w.action(action, h));
+    }
+
+    /// The dispersion θ of the weapon in the hands with the player's frame
+    /// `frame` (weapon-dispersion.md 1, 3), which updates its remembered
+    /// `k_disp`; `None` when the active slot holds no weapon.
+    pub fn dispersion_in_hands(&mut self, frame: FireFrame) -> Option<f32> {
+        let mut theta = None;
+        // The dispersion draws nothing.
+        let (mut draw, mut rand) = (|| 0, || 0);
+        self.with_weapon_in_hands(0, false, frame, &mut draw, &mut rand, |w, h| {
+            theta = Some(w.dispersion(h));
+        });
+        theta
     }
 
     fn with_weapon_in_hands(
@@ -937,6 +988,7 @@ impl Inventory {
         sprint: bool,
         frame: FireFrame,
         draw: &mut dyn FnMut() -> u32,
+        rand: &mut dyn FnMut() -> u32,
         f: impl FnOnce(&mut Weapon, &mut Holder<'_>),
     ) {
         let Some(id) = self.in_hands() else {
@@ -947,6 +999,7 @@ impl Inventory {
             sprint,
             frame,
             draw,
+            rand,
         };
         let mut f = Some(f);
         self.with_weapons(&[id], call, |w, h| {
