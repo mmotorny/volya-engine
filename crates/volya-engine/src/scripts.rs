@@ -1385,9 +1385,10 @@ pub fn stalker_motions_frame(
 /// (spec L 3.1; an empty value finds none), a door under the door scheme,
 /// whose binder (`bind_physic_object.init`, L 8) runs on the script
 /// interface implemented so far, the trader, whose binder
-/// (`bind_monster.bind`) runs his scheme `mob_trader`, or the player, under
-/// the fake of its binding (TODO(#1120)). TODO(#1077): every object, once
-/// the interface the other binders call is implemented.
+/// (`bind_monster.bind`) runs his scheme `mob_trader`, the smart terrains
+/// and respawners ([`SMART_ZONE_CLASS_IDS`]), or the player, under the fake
+/// of its binding (TODO(#1120)). TODO(#1077): every object, once the
+/// interface the other binders call is implemented.
 fn binding_runs(system: &Config, object: &ClientObject) -> bool {
     let section = object.record.header.section.as_str();
     match system.get(section, "script_binding") {
@@ -1397,9 +1398,16 @@ fn binding_runs(system: &Config, object: &ClientObject) -> bool {
                 || object.door
                 || object.id == ACTOR_ID
                 || object.record.kind() == Kind::Trader
+                || SMART_ZONE_CLASS_IDS.contains(&object.record.class_id.as_str())
         }
     }
 }
+
+/// The class ids whose client side is `ce_smart_zone` (script API C, class
+/// id table rows 90 and 95): respawners and smart terrains, whose binders
+/// (`bind_respawn.bind`, `bind_smart_terrain.bind`) run on the interface
+/// implemented so far.
+pub const SMART_ZONE_CLASS_IDS: [&str; 2] = ["RE_SPAWN", "SMRTTRRN"];
 
 /// Applies the events the scripts' members raised (spec M): the player's
 /// forced placement and camera angles (4), hits on the player (5.6,

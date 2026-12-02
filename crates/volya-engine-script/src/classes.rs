@@ -87,6 +87,9 @@ pub struct EngineClass {
     methods: Vec<Method>,
     properties: Vec<Property>,
     constants: Vec<(String, i32)>,
+    /// The engine's own implementations of calls that are no member
+    /// ([`EngineClass::engine_own`]).
+    engine_own: Vec<(String, PartFn)>,
 }
 
 fn downcast_mut<T: Any>(part: &mut dyn Any) -> Result<&mut T, String> {
@@ -251,6 +254,7 @@ impl EngineClass {
             methods: Vec::new(),
             properties: Vec::new(),
             constants: Vec::new(),
+            engine_own: Vec::new(),
         }
     }
 
@@ -407,6 +411,18 @@ impl EngineClass {
             default: Some(f),
             object: false,
         });
+        self
+    }
+
+    /// The engine's own implementation of the engine call `name`, which is
+    /// no member: scripts don't see it, [`Lua::dispatch`] runs it for an
+    /// object of the class (5.1: no override is looked for).
+    pub fn engine_own<T: Any>(
+        mut self,
+        name: &str,
+        f: impl Fn(&mut T, &[Value]) -> Result<Vec<Value>, String> + 'static,
+    ) -> Self {
+        self.engine_own.push((name.to_owned(), part_fn(f)));
         self
     }
 
@@ -650,6 +666,7 @@ impl Lua {
             methods,
             properties,
             constants,
+            engine_own,
         } = class;
         let c_name = cstring(&name)?;
         let c_base = base.as_deref().map(cstring).transpose()?;
@@ -735,6 +752,9 @@ impl Lua {
                 object: c_int::from(method.object),
             });
             names.push(m_name);
+        }
+        for (name, f) in engine_own {
+            defaults.insert(name, f);
         }
         let mut c_properties = Vec::new();
         for property in properties {

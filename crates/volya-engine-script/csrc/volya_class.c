@@ -956,6 +956,14 @@ static int dispatch(lua_State *L)
   obj = lua_gettop(L) - 1;
   lua_getfenv(L, -1);
   env = lua_gettop(L);
+  /* 5.1: only a script object reaches overrides; an engine class's own
+  ** object (its class is its own engine class) gets the engine's own. */
+  lua_getfield(L, env, "engine");
+  if (lua_rawequal(L, -1, obj + 1)) {
+    d->outcome = VOLYA_NO_OBJECT;
+    return 0;
+  }
+  lua_pop(L, 1);
   /* Step 2: the method among the class's members. */
   lua_getfield(L, env, "members");
   lua_getfield(L, -1, d->method);

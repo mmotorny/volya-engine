@@ -212,12 +212,23 @@ fn a_new_games_calls_into_scripts_before_the_first_frame() {
         .map(|o| {
             let binding = system.get(o.record.header.section.as_str(), "script_binding");
             let binding = binding.flatten().map(|b| b.trim().to_owned());
-            // The doors, the player under the fake of its binding (#1120)
-            // and the trader, whose binder runs his scheme.
+            // The doors, the player under the fake of its binding (#1120),
+            // the trader, whose binder runs his scheme, and the smart
+            // terrains and respawners (#1688).
             let trader = o.record.kind() == volya_engine_formats::object::Kind::Trader;
-            let runs = level.doors().holds(o.id) || o.id == 0 || trader;
+            let smart_zone =
+                volya_engine::scripts::SMART_ZONE_CLASS_IDS.contains(&o.record.class_id.as_str());
+            let runs = level.doors().holds(o.id) || o.id == 0 || trader || smart_zone;
             (o.id, binding.filter(|b| !b.is_empty() && !runs))
         })
+        .collect();
+    let smart_zones: Vec<u16> = (sim.level_list())
+        .filter_map(|id| sim.object(id))
+        .filter(|o| o.online && o.record.header.parent_id == NO_ID)
+        .filter(|o| {
+            volya_engine::scripts::SMART_ZONE_CLASS_IDS.contains(&o.record.class_id.as_str())
+        })
+        .map(|o| o.id)
         .collect();
     let door = (sim.level_list())
         .filter_map(|id| sim.object(id))
@@ -284,6 +295,19 @@ fn a_new_games_calls_into_scripts_before_the_first_frame() {
         spawning.1 / 1024
     );
     assert_eq!(spawned, expected, "the online objects spawned");
+    // #1688: the smart terrains and respawners (client class
+    // `ce_smart_zone`) spawn with their binders.
+    assert!(
+        !smart_zones.is_empty(),
+        "smart terrains and respawners online"
+    );
+    for &id in &smart_zones {
+        assert!(
+            scripts.scripts().attached_binder(id).is_some(),
+            "object {id}'s binder"
+        );
+    }
+    eprintln!("{} smart terrains and respawners bound", smart_zones.len());
     // Script API S 2.2: an item an inventory owner in the scripts carries
     // is in its inventory, so `npc:object` finds it; one whose carrier is
     // left out isn't in the scripts.

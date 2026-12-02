@@ -195,6 +195,43 @@ fn hit_class(ctx: &Context) -> EngineClass {
         .fold(class, |class, (name, value)| class.constant(name, value))
 }
 
+/// The engine's own `net_Spawn` (10.2): makes the engine object of the
+/// spawning in progress from its data (spec L 5.1's general spawning).
+fn engine_spawn(
+    spawn: Context,
+) -> impl Fn(&mut ClientObject, &[Value]) -> Result<Vec<Value>, String> + 'static {
+    move |c: &mut ClientObject, args| {
+        spawn.stopped()?;
+        // The engine spawns from the data of the spawning in progress;
+        // `data`, its simulation object, is the scripts'. Outside a
+        // spawning there is none (our choice: false).
+        let _ = args;
+        let token = spawn.objects.borrow().spawning(c.part);
+        let Some(token) = token else {
+            return Ok(vec![Value::Boolean(false)]);
+        };
+        let spawned = spawn.objects.borrow_mut().spawn_pending(
+            token,
+            ObjectClass::Named(c.class),
+            &spawn.factory,
+            Some(c.part),
+        );
+        if spawned.is_some() {
+            c.object = spawned;
+        }
+        Ok(vec![Value::Boolean(spawned.is_some())])
+    }
+}
+
+/// `ce_script_zone` or `ce_smart_zone` (10.3): `DLL_Pure` as its base, so
+/// no `net_Spawn` member. Its objects are no script objects, so the
+/// engine's call spawns them by the engine's own spawning (spec A 5.1),
+/// the general one (spec L 5.1) of an object with the restrictor kind
+/// (2.2). TODO(#1692): what their own spawning does beyond the general one.
+fn script_zone_class(ctx: &Context, name: &'static str) -> EngineClass {
+    client_class(name, "DLL_Pure").engine_own("net_Spawn", engine_spawn(ctx.clone()))
+}
+
 /// `CGameObject` (10.1): its methods, with the engine's own
 /// implementations of the overrides it dispatches (10.2).
 fn game_object_base(ctx: &Context) -> EngineClass {
@@ -242,27 +279,7 @@ fn game_object_base(ctx: &Context) -> EngineClass {
                 .is_some_and(|o| o.visible);
             Ok(vec![Value::Number(f64::from(u8::from(on)))])
         })
-        .overridable("net_Spawn", move |c: &mut ClientObject, args| {
-            spawn.stopped()?;
-            // The engine spawns from the data of the spawning in progress;
-            // `data`, its simulation object, is the scripts'. Outside a
-            // spawning there is none (our choice: false).
-            let _ = args;
-            let token = spawn.objects.borrow().spawning(c.part);
-            let Some(token) = token else {
-                return Ok(vec![Value::Boolean(false)]);
-            };
-            let spawned = spawn.objects.borrow_mut().spawn_pending(
-                token,
-                ObjectClass::Named(c.class),
-                &spawn.factory,
-                Some(c.part),
-            );
-            if spawned.is_some() {
-                c.object = spawned;
-            }
-            Ok(vec![Value::Boolean(spawned.is_some())])
-        })
+        .overridable("net_Spawn", engine_spawn(spawn))
         .overridable("net_Export", |_: &mut ClientObject, _| Ok(Vec::new()))
         .overridable("net_Import", |_: &mut ClientObject, _| Ok(Vec::new()))
         .overridable("use", move |c: &mut ClientObject, args| {
@@ -313,7 +330,7 @@ pub(super) fn classes(ctx: &Context) -> Vec<EngineClass> {
     out.extend(
         SCRIPT_ZONE_CLASSES
             .into_iter()
-            .map(|name| client_class(name, "DLL_Pure")),
+            .map(|name| script_zone_class(ctx, name)),
     );
     let c = ctx.clone();
     out.push(

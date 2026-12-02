@@ -284,12 +284,28 @@ pub fn spawning() -> Result<(), String> {
         t.s.spawn_saved(saved, data(11, "bound"), Value::from("reader"))
             .map_err(|e| e.to_string())?;
     ensure(spawned && loaded, || format!("spawns {spawned} {loaded}"))?;
+    // `ce_smart_zone`'s objects are no script objects and the class has no
+    // `net_Spawn` member (M 10.3): the engine's own spawning (A 5.1), the
+    // general one, binds them; their binder updates (5.2).
+    let zone = client(&mut t, "ce_smart_zone")?;
+    let zoned =
+        t.s.spawn(zone, data(14, "bound"))
+            .map_err(|e| e.to_string())?;
+    ensure(zoned, || "ce_smart_zone's spawning failed".into())?;
+    let restrictor = t.objects.borrow().get(14).map(|o| o.restrictor.is_some());
+    ensure(restrictor == Some(true), || {
+        format!("ce_smart_zone's object, a restrictor: {restrictor:?}")
+    })?;
+    t.s.scheduled_update(14, 50).map_err(|e| e.to_string())?;
     run(
         &mut t.s,
         "5.1",
         r#"
 eq(binders.taken(), "bind 10, reload bound, reinit, net_spawn nil, "
-  .. "bind 11, reload bound, reinit, load reader, net_spawn nil", "spawning's calls")
+  .. "bind 11, reload bound, reinit, load reader, net_spawn nil, "
+  .. "bind 14, reload bound, reinit, net_spawn nil, update 50", "spawning's calls")
+eq(ce_smart_zone.net_Spawn, nil, "ce_smart_zone has no net_Spawn member")
+eq(obj(14):binded_object().mark, 14, "ce_smart_zone's object is bound")
 binders.spawn_result = false
 "#,
     )?;
