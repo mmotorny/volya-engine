@@ -4920,11 +4920,12 @@ mod tests {
         assert!(pictures(&mut app).is_empty());
     }
 
-    /// Save-picture.md 1, 2, 5: a request replaces a pending one, whose save
-    /// gets no picture; without full screen (`rs_fullscreen`) the capture
-    /// writes nothing and logs why; a frame not drawn gives no file.
+    /// Save-picture.md 1, 2: a request replaces a pending one, whose save
+    /// gets no picture; a frame not drawn gives no file; outside full screen
+    /// (`rs_fullscreen off`) the picture is written all the same, nothing
+    /// logged (our deviation from section 2, docs/architecture/screens.md).
     #[test]
-    fn a_save_picture_needs_full_screen_and_the_last_request_wins() {
+    fn a_save_picture_is_written_outside_full_screen_and_the_last_request_wins() {
         let (tree, mut app, mut input, mut audio) = in_level_with_inventory();
         let mut t = 32.0;
         let mut frame = |app: &mut App, input: &mut Input| {
@@ -4951,9 +4952,11 @@ mod tests {
         frame(&mut app, &mut input);
         give_frame(&mut app);
         frame(&mut app, &mut input);
-        assert!(pictures(&mut app).is_empty());
+        let written = pictures(&mut app);
+        let paths: Vec<&str> = written.iter().map(|(p, _)| p.as_str()).collect();
+        assert_eq!(paths, ["windowed.dds"]);
         let line = "~ Can't capture screen while in windowed mode...";
-        assert_eq!(logged(&app, line), 1);
+        assert_eq!(logged(&app, line), 0);
     }
 
     /// Save-picture.md 3 (save-load-screens.md 8.4): with the menu shown at

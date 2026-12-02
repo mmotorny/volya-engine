@@ -524,7 +524,6 @@ pub async fn a_save_writes_its_picture(cx: &Context<'_>) -> Outcome {
             ..
         }
     ));
-    ensure!(game.app.console().on("rs_fullscreen"));
     let mut r = cx.renderer();
     let mut presenter = Presenter::new();
     game.app.take_written_saves();

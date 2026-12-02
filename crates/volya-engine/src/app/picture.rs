@@ -58,9 +58,9 @@ impl App {
 
     /// The frame update's capture (section 2): once the counter has passed
     /// the request's frame, the request ends and the console shows again if
-    /// it was shown; in full screen (`rs_fullscreen`, the page's full
-    /// screen here) the frame's image becomes the picture file, otherwise
-    /// the log says why there is none. Without an image (the frame was not
+    /// it was shown, and the frame's image becomes the picture file, in full
+    /// screen or not (a deviation from section 2's windowed-mode limit:
+    /// docs/architecture/screens.md). Without an image (the frame was not
     /// drawn) nothing is written (4.5).
     pub(super) fn capture_picture(&mut self) {
         let Some(request) = self.picture.take_if(|r| r.frame < self.frames) else {
@@ -69,11 +69,6 @@ impl App {
         let image = self.picture_image.take();
         if request.console {
             self.window.open(&mut self.services.console_mut());
-        }
-        if !self.services.console().on("rs_fullscreen") {
-            (self.services.console_mut().log_mut())
-                .message("~ Can't capture screen while in windowed mode...");
-            return;
         }
         let Some((width, height, rgba)) = image else {
             return;
