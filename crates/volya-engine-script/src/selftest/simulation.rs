@@ -11,12 +11,16 @@ use std::io;
 use std::rc::Rc;
 use std::sync::Arc;
 
+use volya_engine_core::character_identity::{self, Identities, NO_COMMUNITY};
 use volya_engine_core::config::{Config, PathAliases};
 use volya_engine_core::console::{Console, ConsoleFiles};
 use volya_engine_core::info_portions::{Declarations, InfoPortions};
+use volya_engine_core::particles::random::Shared;
 use volya_engine_core::simulation::graph::Graph;
 use volya_engine_core::simulation::{AlifeConfig, NO_ID, Simulation};
 use volya_engine_core::switching::SwitchDistances;
+use volya_engine_core::text::StringTable;
+use volya_engine_formats::character_descriptions::{NOT_SET, Profile, SpecificCharacter};
 use volya_engine_formats::game_graph::{GameGraph, GraphEdge, GraphLevel, GraphVertex};
 use volya_engine_formats::ltx;
 use volya_engine_formats::object::{
@@ -35,7 +39,7 @@ use crate::game_object::GameObjects;
 use crate::loader::{Common, Prefix, Scripts};
 use crate::services::EngineServices;
 use crate::simulation::story_ids::{CLASSES, constants};
-use crate::simulation::{AlifeSimulator, Event, ServerObjects, created_name};
+use crate::simulation::{AlifeSimulator, Event, IdentitySource, ServerObjects, created_name};
 use crate::story::Story;
 use crate::{Error, Value};
 
@@ -52,6 +56,7 @@ pub const SECTIONS: &[(&str, Check)] = &[
     ("6 switching", switching),
     ("7 creating and releasing", creating_and_releasing),
     ("7.4 registration", registration),
+    ("7.4 a stalker's registration", stalker_registration),
     ("8 restrictions", restrictions),
     ("9 kill_entity", kill_entity),
     ("10 the game graph", game_graph),
@@ -89,7 +94,11 @@ const SYSTEM: &str = "[flesh]\r\nclass = AI_FLESH\r\ngoing_speed = 2\r\n\
 current_level_going_speed = 1\r\nsmart_terrain_choose_interval = 00:15:00\r\n\
 terrain = 255,255,255,255\r\n[bread]\r\nclass = II_FOOD\r\n[box]\r\nclass = O_INVBOX\r\n\
 [ammo_9x18_fmj]\r\nclass = AMMO\r\n[restrictor]\r\nclass = SPC_RS_S\r\n\
-[smart]\r\nclass = SMRTTRRN\r\n[scripted]\r\nclass = TS_ITEM\r\n";
+[smart]\r\nclass = SMRTTRRN\r\n[scripted]\r\nclass = TS_ITEM\r\n\
+[test_stalker]\r\nclass = AI_STL_S\r\ngoing_speed = 2\r\nsmart_terrain_choose_interval = 00:15:00\r\n\
+terrain = 255,255,255,255\r\n[test_stalker_named]\r\nclass = AI_STL_S\r\ngoing_speed = 2\r\n\
+smart_terrain_choose_interval = 00:15:00\r\nterrain = 255,255,255,255\r\n\
+[novice_terrain]\r\n1,2,3,4\r\n[game_relations]\r\ncommunities = stalker, 5, dolg, 10\r\n";
 
 /// The class registrator and the script class of section `scripted`: a
 /// torch (an item class whose registration calls the engine dispatches, J
@@ -97,7 +106,10 @@ terrain = 255,255,255,255\r\n[bread]\r\nclass = II_FOOD\r\n[box]\r\nclass = O_IN
 const SCRIPTS: &[(&str, &str)] = &[
     (
         "gamedata/scripts/reg.script",
-        r#"function register(f) f:register("objs.item", "TS_ITEM", "test_item") end"#,
+        r#"function register(f)
+  f:register("objs.item", "TS_ITEM", "test_item")
+  f:register("objs.stalker", "AI_STL_S", "test_stalker")
+end"#,
     ),
     (
         "gamedata/scripts/objs.script",
@@ -121,6 +133,12 @@ function item:on_register()
   note("on_register " .. tostring(alife():object(self.id) == self))
 end
 function item:on_spawn() cse_alife_item_torch.on_spawn(self) note("on_spawn") end
+class "stalker" (cse_alife_human_stalker)
+function stalker:__init(section) super(section) end
+function stalker:on_register()
+  cse_alife_human_stalker.on_register(self)
+  note("on_register " .. self:community() .. " " .. self:rank())
+end
 "#,
     ),
 ];
@@ -390,6 +408,7 @@ impl ServerObjects for Objects {
         match section {
             // An unestablished state at creation: a script error.
             "stalker" => Err(io::Error::new(io::ErrorKind::Unsupported, "no state")),
+            "test_stalker" | "test_stalker_named" => Ok(Some(test_stalker(section))),
             _ => Ok(matches!(section, "bread" | "scripted").then(|| {
                 let mut r = bread(NO_ID, NO_ID);
                 r.header.section = section.into();
@@ -414,6 +433,106 @@ impl ServerObjects for Objects {
                 r
             }),
             _ => None,
+        })
+    }
+}
+
+/// A stalker of section `section` as created by section: profile
+/// `novice_profile` and its identity unset (character-identity.md 1.1),
+/// except `test_stalker_named`'s, whose specific character `named` and
+/// community `stalker` (position 0) are set.
+fn test_stalker(section: &str) -> ObjectRecord {
+    let mut r = super::relations::records("novice_profile").swap_remove(1);
+    r.header.section = section.into();
+    r.header.name = section.into();
+    r.header.id = NO_ID;
+    if let Object::Stalker(s) = &mut r.object {
+        let named = section == "test_stalker_named";
+        s.trader.specific_character = if named { "named" } else { "" }.into();
+        s.trader.community = if named { 0 } else { NO_COMMUNITY };
+        s.trader.rank = NOT_SET;
+        s.trader.reputation = NOT_SET;
+        s.trader.character_name = String::new().into();
+    }
+    r
+}
+
+/// The descriptions of the test: profile `novice_profile` of class
+/// `novice`, whose one description is `novice`.
+struct Descriptions {
+    profile: Profile,
+    novice: SpecificCharacter,
+}
+
+impl character_identity::Descriptions for Descriptions {
+    fn profile(&mut self, id: &str) -> io::Result<&Profile> {
+        (id == self.profile.id)
+            .then_some(&self.profile)
+            .ok_or_else(|| io::Error::other(format!("no profile {id}")))
+    }
+    fn count(&self) -> usize {
+        1
+    }
+    fn at(&mut self, _: usize) -> io::Result<&SpecificCharacter> {
+        Ok(&self.novice)
+    }
+    fn find(&mut self, id: &str) -> io::Result<&SpecificCharacter> {
+        (id == self.novice.id)
+            .then_some(&self.novice)
+            .ok_or_else(|| io::Error::other(format!("no specific character {id}")))
+    }
+}
+
+/// The engine's identities of the test: [`Descriptions`], the
+/// communities `stalker` 5 and `dolg` 10, the novice's name.
+struct TestIdentities {
+    descriptions: Descriptions,
+    strings: StringTable,
+    random: Shared,
+}
+
+impl TestIdentities {
+    fn new() -> Self {
+        TestIdentities {
+            descriptions: Descriptions {
+                profile: Profile {
+                    id: "novice_profile".into(),
+                    specific_character: None,
+                    class: Some("novice".into()),
+                    rank: NOT_SET,
+                    reputation: NOT_SET,
+                },
+                novice: SpecificCharacter {
+                    id: "novice".into(),
+                    team_default: true,
+                    name: "novice_name".into(),
+                    classes: vec!["novice".into()],
+                    community: "dolg".into(),
+                    rank: 100,
+                    reputation: 5,
+                    terrain_sect: "novice_terrain".into(),
+                    ..SpecificCharacter::default()
+                },
+            },
+            strings: StringTable::new([("novice_name".to_owned(), "Novice".to_owned())]),
+            random: Shared::new(1),
+        }
+    }
+}
+
+impl IdentitySource for TestIdentities {
+    fn with(
+        &mut self,
+        system: &Config,
+        f: &mut dyn FnMut(&mut Identities) -> io::Result<()>,
+    ) -> io::Result<()> {
+        let communities = [("stalker".to_owned(), 5), ("dolg".to_owned(), 10)];
+        f(&mut Identities {
+            descriptions: &mut self.descriptions,
+            system,
+            strings: &self.strings,
+            communities: &communities,
+            random: &self.random,
         })
     }
 }
@@ -875,6 +994,63 @@ eq(objs.taken(), "on_before_register 8 true, on_register true", "online parent")
     ensure(logged(&t, "failed in on_register") == 1, || {
         "the failure's log line".into()
     })
+}
+
+/// 7.4 with spec J 5.3 and character-identity.md 4.1: the registration of
+/// a stalker created by section makes the choice in the engine's
+/// `on_register`, so its script's `on_register` reads the chosen
+/// community; one whose specific character is set keeps it, without the
+/// engine's identities; one without them can't choose, a fatal error.
+pub fn stalker_registration() -> Result<(), String> {
+    let mut t = state(true)?;
+    t.alife.borrow_mut().identities = Some(Box::new(TestIdentities::new()));
+    lua(
+        &mut t,
+        "chosen",
+        r#"
+local s = alife():create("test_stalker", vector(), 6, 1)
+eq(objs.taken(), "on_register dolg 100", "the choice before the script's reading")
+eq(s:community(), "dolg", "community")
+eq(s:reputation(), 5, "reputation")
+eq(s:profile_name(), "novice_profile", "profile")
+"#,
+    )?;
+    {
+        let alife = t.alife.borrow();
+        let sim = alife.simulation.as_ref().expect("running");
+        let o = sim.object(5).ok_or("no object 5")?;
+        let Object::Stalker(s) = &o.record.object else {
+            return Err("not a stalker".into());
+        };
+        ensure(s.trader.specific_character.as_str() == "novice", || {
+            format!("specific character {:?}", s.trader.specific_character)
+        })?;
+        ensure(s.monster.creature.team == 10, || {
+            format!("team {}", s.monster.creature.team)
+        })?;
+        ensure(s.trader.character_name.as_str() == "Novice", || {
+            format!("name {:?}", s.trader.character_name)
+        })?;
+        ensure(sim.in_use().contains("novice"), || "in use".into())?;
+        let masks = o.travel.as_ref().map(|t| t.config.masks.clone());
+        ensure(masks == Some(vec![[255; 4], [1, 2, 3, 4]]), || {
+            format!("terrain masks {masks:?}")
+        })?;
+    }
+    t.alife.borrow_mut().identities = None;
+    lua(
+        &mut t,
+        "kept",
+        r#"
+alife():create("test_stalker_named", vector(), 6, 1)
+eq(objs.taken(), "on_register stalker -2147483647", "kept")
+"#,
+    )?;
+    fatal(
+        &mut t,
+        r#"alife():create("test_stalker", vector(), 6, 1)"#,
+        "the character descriptions are unavailable",
+    )
 }
 
 /// 8: the dynamic restrictions.

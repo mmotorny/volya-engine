@@ -15,13 +15,13 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use crate::attached_items::Holdings;
-use crate::characters::Characters;
+use crate::characters::{CharacterData, CharacterFiles, Characters, ReadEntries, communities_in};
 use crate::console_window::ConsoleWindow;
 use crate::core::camera;
 use crate::core::character::active_slot::ALL_SLOTS;
 use crate::core::character::hits::{Hit, HitType};
 use crate::core::character::inventory::{Inventory, ItemState, Place};
-use crate::core::character_identity::owner_trader_like;
+use crate::core::character_identity::{Identities, owner_trader_like};
 use crate::core::collision::CollisionWorld;
 use crate::core::collision::geometry::{self, Vec3};
 use crate::core::config::{self, Config, PathAliases};
@@ -59,7 +59,7 @@ use crate::script::loader::{Prefix, Trees};
 use crate::script::object_factory::{CreatedObject, GameTypeKind, Sides};
 use crate::script::services::{Camera as DeviceCamera, EngineServices};
 use crate::script::simulation::Event as SimulationEvent;
-use crate::script::simulation::GameServerObjects;
+use crate::script::simulation::{GameServerObjects, IdentitySource};
 use crate::script::simulation_objects::Creation;
 use crate::script::sound::creatures;
 use crate::script::story::{Event as StoryEvent, Icon, SharedInfoPortions, SharedNews, Story};
@@ -460,6 +460,17 @@ pub fn creating_new_game(
         random: loading.random(),
         spawn_path: loading.spawn_path().to_owned(),
     }));
+    // character-identity.md 4.1: the choices the server objects' calls
+    // make (a stalker's registration), with the engine's shared generator.
+    scripts.simulation().borrow_mut().identities = Some(Box::new(GameIdentities {
+        trees: Rc::clone(scripts.trees()),
+        aliases: data.aliases.clone(),
+        files: data.characters.clone(),
+        strings: Arc::clone(&data.strings),
+        random: loading.random(),
+        communities: None,
+        read: ReadEntries::default(),
+    }));
     // Script API N: the game's patrol paths, the simulation's from the
     // spawn file, which the registration calls read (`patrol`; our
     // placement, as at the level's spawning).
@@ -494,6 +505,58 @@ pub fn creating_new_game(
     // during the post-registration step switch by its job-online value at
     // the first switch pass (`st_loading_ai_objects`).
     scripted_switching(scripts)
+}
+
+/// The engine's character identities as the scripts' simulation reaches
+/// them (character-identity.md, [`IdentitySource`]): the descriptions
+/// (CH-1) read from the game's trees, each entry once for the game's length
+/// (as the original reads each once per run), the string table, the
+/// communities (1.3) and the engine's shared generator.
+struct GameIdentities {
+    trees: Rc<dyn Trees>,
+    aliases: PathAliases,
+    files: CharacterFiles,
+    strings: Arc<crate::core::text::StringTable>,
+    random: crate::core::particles::random::Shared,
+    communities: Option<Vec<(String, i32)>>,
+    read: ReadEntries,
+}
+
+impl IdentitySource for GameIdentities {
+    fn with(
+        &mut self,
+        system: &Config,
+        f: &mut dyn FnMut(&mut Identities) -> io::Result<()>,
+    ) -> io::Result<()> {
+        let trees = Rc::clone(&self.trees);
+        let mut result = Err(io::Error::other("the game's files are unavailable"));
+        trees.with_trees(&mut |tree, _| {
+            result = (|| {
+                if self.communities.is_none() {
+                    self.communities = Some(communities_in(tree, &self.aliases, system)?);
+                }
+                let data = CharacterData {
+                    aliases: &self.aliases,
+                    system,
+                    strings: &self.strings,
+                    files: &self.files,
+                };
+                let mut descriptions =
+                    Characters::resume(tree, data, std::mem::take(&mut self.read));
+                let mut identities = Identities {
+                    descriptions: &mut descriptions,
+                    system,
+                    strings: &self.strings,
+                    communities: self.communities.as_deref().unwrap_or_default(),
+                    random: &self.random,
+                };
+                let chosen = f(&mut identities);
+                self.read = descriptions.into_read();
+                chosen
+            })();
+        })?;
+        result
+    }
 }
 
 /// The scripted classes' switch predicates for the simulation's next

@@ -989,8 +989,6 @@ end
     // through the factory, held for the simulation's object, and `create`
     // runs its `on_before_register` (not in the simulation yet), its
     // `on_register` (the simulation running) and its `on_spawn` last.
-    // TODO(#1844): a stalker's, once its registration makes the
-    // specific-character choice its `on_register` reads.
     let monster = {
         let level = app.level().unwrap();
         let sim = level.simulation().unwrap();
@@ -1029,6 +1027,66 @@ end
         ],
         "a monster created during play"
     );
+    // character-identity.md 4.1, 4.4 (#1844): a stalker the scripts create
+    // by section during play, of a New Game stalker's scripted section with
+    // a `character_profile` at its place, makes the specific-character
+    // choice in its registration, so the shipped `se_stalker:on_register`
+    // reads the chosen community; the chosen specific character is in the
+    // in-use registry.
+    let (stalker, profile) = {
+        let level = app.level().unwrap();
+        let sim = level.simulation().unwrap();
+        (sim.objects())
+            .find_map(|o| {
+                let section = o.record.header.section.as_str();
+                let profile = system.get(section, "character_profile").flatten()?;
+                (o.record.class_id.as_str() == "AI_STL_S")
+                    .then(|| (o.id, profile.trim().to_owned()))
+            })
+            .expect("a scripted stalker with a profile")
+    };
+    let taken = {
+        let level = app.level().unwrap();
+        level.simulation().unwrap().in_use().len()
+    };
+    let scripts = app.game_scripts().unwrap();
+    let code = format!(
+        "local sim = alife() local model = sim:object({stalker})\n\
+         local f, read = se_stalker.se_stalker.on_register\n\
+         se_stalker.se_stalker.on_register = function(self, ...)\n\
+           local r = f(self, ...) read = self:community() return r\n\
+         end\n\
+         local o = sim:create(model:section_name(), model.position, \
+           model.m_level_vertex_id, model.m_game_vertex_id)\n\
+         se_stalker.se_stalker.on_register = f\n\
+         return o.id, o:clsid() == model:clsid(), sim:object(o.id) == o, \
+           o:profile_name(), read, o:community()"
+    );
+    let created = scripts.scripts().exec("=t", code.as_bytes()).unwrap();
+    let id = number(&created[0]) as u16;
+    assert_eq!(
+        created[1..4],
+        [Value::Boolean(true), true.into(), profile.as_str().into()],
+        "a stalker created during play, of its section's profile"
+    );
+    assert!(
+        matches!(&created[4], Value::String(s) if !s.is_empty()) && created[4] == created[5],
+        "the community its on_register read {:?}, then {:?}",
+        created[4],
+        created[5]
+    );
+    let level = app.level().unwrap();
+    let sim = level.simulation().unwrap();
+    let chosen = sim
+        .object(id)
+        .and_then(|o| volya_engine::core::character_identity::trader_like(&o.record))
+        .map(|t| t.specific_character.to_string())
+        .expect("the stalker's Trader-like block");
+    assert!(
+        !chosen.is_empty() && sim.in_use().contains(&chosen),
+        "specific character {chosen:?} chosen and in use"
+    );
+    assert!(sim.in_use().len() <= taken + 1, "one id taken at most");
     eprintln!(
         "scripts: startup {startup_ms:.1} ms, game scripts' pool {} K; the New Game's frames \
          with calls into scripts {script_ms:.1} ms, the pool after it {} K",

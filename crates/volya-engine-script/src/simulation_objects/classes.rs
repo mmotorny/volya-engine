@@ -964,10 +964,40 @@ fn add_member(
         }),
         // TODO(#1115): `cse_alife_online_offline_group`'s step.
         "on_before_register" => c.overridable(name, |_: &mut SimulationObject, _| Ok(Vec::new())),
-        "on_register" => c.overridable(name, |o: &mut SimulationObject, _| {
-            o.ran.on_register = true;
-            Ok(Vec::new())
-        }),
+        "on_register" => {
+            let ctx = ctx.clone();
+            c.overridable(name, move |o: &mut SimulationObject, _| {
+                o.ran.on_register = true;
+                // character-identity.md 4.1: a stalker's makes the choice
+                // after its other work, the client-data rule (5.3), which
+                // asks the scripts and so runs once this call returns (our
+                // order: the rule reads no identity, and the choice no
+                // client data).
+                let stalker =
+                    matches!(o.state().as_deref(), Ok(r) if matches!(r.object, Object::Stalker(_)));
+                if let (true, Some((id, alife))) = (stalker, &o.simulation) {
+                    let system = Rc::clone(&ctx.files.borrow().system);
+                    let mut alife = (alife.try_borrow_mut())
+                        .map_err(|_| "the simulation is in use".to_owned())?;
+                    if let Err(e) = alife.choose_identity(*id, &system) {
+                        drop(alife);
+                        return Err(report_fatal(
+                            &ctx.services,
+                            &ctx.fatal,
+                            Fatal {
+                                function: "on_register",
+                                file: file!(),
+                                line: line!(),
+                                expression: "fatal error",
+                                description: "<no expression>",
+                                arguments: &[&e.to_string()],
+                            },
+                        ));
+                    }
+                }
+                Ok(Vec::new())
+            })
+        }
         "on_unregister" => c.overridable(name, |o: &mut SimulationObject, _| {
             o.ran.on_unregister = true;
             Ok(Vec::new())

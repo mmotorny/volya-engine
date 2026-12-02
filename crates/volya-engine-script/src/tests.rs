@@ -1340,6 +1340,11 @@ mod simulation {
     }
 
     #[test]
+    fn stalker_registration() {
+        section(checks::stalker_registration);
+    }
+
+    #[test]
     fn restrictions() {
         section(checks::restrictions);
     }

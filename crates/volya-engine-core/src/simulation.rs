@@ -608,6 +608,22 @@ impl Simulation {
         self.in_use = in_use;
     }
 
+    /// The choice (character-identity.md 2) on object `id`, a set
+    /// appending to its terrain masks (3 step 4) and changing the in-use
+    /// registry (2.1): its specific character, `None` for an object of
+    /// another kind or one the simulation doesn't hold.
+    pub fn choose_identity(
+        &mut self,
+        id: u16,
+        identities: &mut Identities,
+    ) -> io::Result<Option<String>> {
+        let Some(o) = self.objects.get_mut(&id) else {
+            return Ok(None);
+        };
+        let masks = o.travel.as_mut().map(|t| &mut t.config.masks);
+        identities.choose(&mut o.record, masks, Some(&mut self.in_use))
+    }
+
     /// An id from the pool for an object created after the New Game's
     /// records (the bolt the online player receives, player-state.md 3.2;
     /// held by its owner's state, not registered here).

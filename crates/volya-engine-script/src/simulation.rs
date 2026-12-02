@@ -28,6 +28,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::io;
 use std::rc::Rc;
 
+use volya_engine_core::character_identity::{Identities, owner_trader_like};
 use volya_engine_core::config::{Config, PathAliases};
 use volya_engine_core::particles::random::Shared;
 use volya_engine_core::simulation::{NO_ID, Simulation, server_objects};
@@ -177,6 +178,21 @@ impl ServerObjects for GameServerObjects {
     }
 }
 
+/// The engine's character identities (docs/behavior/character-identity.md):
+/// what the choice of a specific character reads besides the object and
+/// the simulation's in-use registry (the descriptions, the string table,
+/// the communities and the shared generator), lent for each choice.
+pub trait IdentitySource {
+    /// Runs `f` with the identities over the system configuration
+    /// `system`; an error of `f`, or of the descriptions' reading, is
+    /// returned.
+    fn with(
+        &mut self,
+        system: &Config,
+        f: &mut dyn FnMut(&mut Identities) -> io::Result<()>,
+    ) -> io::Result<()>;
+}
+
 /// What the members ask of the engine, in order
 /// ([`AlifeSimulator::take_events`]).
 #[derive(Clone, Debug, PartialEq)]
@@ -205,6 +221,9 @@ pub struct AlifeSimulator {
     pub spawn_story_ids: BTreeMap<i32, u16>,
     /// The engine's server objects `create` makes.
     pub server_objects: Option<Box<dyn ServerObjects>>,
+    /// The engine's character identities, for the choices the server
+    /// objects' calls make ([`AlifeSimulator::choose_identity`]).
+    pub identities: Option<Box<dyn IdentitySource>>,
     /// Each offline character's brain state not kept by the simulation
     /// (12), made at its first use.
     pub(crate) brains: HashMap<u16, BrainState>,
@@ -230,6 +249,7 @@ impl AlifeSimulator {
             normal_time_factor: 1.0,
             spawn_story_ids: BTreeMap::new(),
             server_objects: None,
+            identities: None,
             brains: HashMap::new(),
             random: 0,
             relations: Default::default(),
@@ -249,6 +269,29 @@ impl AlifeSimulator {
         self.relations = Default::default();
         self.events.clear();
         self.simulation.take()
+    }
+
+    /// The choice (character-identity.md 2) on the simulation's object
+    /// `id`, over the system configuration `system`, with its terrain masks
+    /// and the simulation's in-use registry. One whose specific character
+    /// is set keeps it (2 step 2), which needs no descriptions; otherwise
+    /// the choice needs the engine's [`IdentitySource`], whose absence is
+    /// an error. Nothing without a simulation.
+    pub fn choose_identity(&mut self, id: u16, system: &Config) -> io::Result<()> {
+        let Some(sim) = self.simulation.as_mut() else {
+            return Ok(());
+        };
+        let unset = (sim.object(id))
+            .and_then(|o| owner_trader_like(&o.record))
+            .is_some_and(|t| t.specific_character.is_empty());
+        if !unset {
+            return Ok(());
+        }
+        let source = (self.identities.as_mut())
+            .ok_or_else(|| io::Error::other("the character descriptions are unavailable"))?;
+        source.with(system, &mut |identities| {
+            sim.choose_identity(id, identities).map(drop)
+        })
     }
 
     /// The generator's next point index among `n` (9): *s* ← *s* ·

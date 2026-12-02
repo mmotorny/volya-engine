@@ -24,6 +24,7 @@ use crate::core::character;
 use crate::core::character::inventory::Supplies;
 use crate::core::character_identity::{Descriptions, owner_trader_like, trader_like};
 use crate::core::config::{self, Config, PathAliases};
+use crate::core::text::StringTable;
 use crate::core::vfs::{self, Vfs};
 use crate::data::GameData;
 use volya_engine_formats::character_descriptions::{
@@ -90,14 +91,26 @@ impl CharacterFiles {
 /// system configuration, or `config\creatures\game_relations.ltx` when it
 /// does not hold the section.
 pub fn communities(tree: &dyn Vfs, data: &GameData) -> io::Result<Vec<(String, i32)>> {
-    let relations = match data.system.section("game_relations") {
-        Some(_) => data.system.clone(),
-        None => config::load(
-            tree,
-            &data
-                .aliases
-                .path("$game_config$", "creatures\\game_relations.ltx")?,
-        )?,
+    communities_in(tree, &data.aliases, &data.system)
+}
+
+/// [`communities`] from the configuration `system` and the path aliases
+/// `aliases`.
+pub fn communities_in(
+    tree: &dyn Vfs,
+    aliases: &PathAliases,
+    system: &Config,
+) -> io::Result<Vec<(String, i32)>> {
+    let loaded;
+    let relations = match system.section("game_relations") {
+        Some(_) => system,
+        None => {
+            loaded = config::load(
+                tree,
+                &aliases.path("$game_config$", "creatures\\game_relations.ltx")?,
+            )?;
+            &loaded
+        }
     };
     Ok(character::communities(
         relations
@@ -114,11 +127,30 @@ enum List {
     SpecificCharacters,
 }
 
-/// Entries loaded by id or registration index (3.2), each read once.
-pub struct Characters<'a> {
-    tree: &'a dyn Vfs,
-    data: &'a GameData,
-    documents: HashMap<(List, usize), Document>,
+/// What a [`Characters`] reads: the game data's parts it needs.
+#[derive(Clone, Copy)]
+pub struct CharacterData<'a> {
+    pub aliases: &'a PathAliases,
+    pub system: &'a Config,
+    pub strings: &'a StringTable,
+    pub files: &'a CharacterFiles,
+}
+
+impl<'a> From<&'a GameData> for CharacterData<'a> {
+    fn from(data: &'a GameData) -> Self {
+        Self {
+            aliases: &data.aliases,
+            system: &data.system,
+            strings: &data.strings,
+            files: &data.characters,
+        }
+    }
+}
+
+/// The entries a [`Characters`] has read, each once, which an owner keeps
+/// between its uses of the trees ([`Characters::resume`]).
+#[derive(Default)]
+pub struct ReadEntries {
     communities: Option<Vec<String>>,
     profiles: HashMap<usize, Profile>,
     specific_characters: HashMap<usize, SpecificCharacter>,
@@ -126,21 +158,36 @@ pub struct Characters<'a> {
     supplies: HashMap<String, Supplies>,
 }
 
+/// Entries loaded by id or registration index (3.2), each read once.
+pub struct Characters<'a> {
+    tree: &'a dyn Vfs,
+    data: CharacterData<'a>,
+    documents: HashMap<(List, usize), Document>,
+    read: ReadEntries,
+}
+
 impl<'a> Characters<'a> {
     pub fn new(tree: &'a dyn Vfs, data: &'a GameData) -> Self {
+        Self::resume(tree, data.into(), ReadEntries::default())
+    }
+
+    /// Over `tree` and `data`, with the entries `read` already read.
+    pub fn resume(tree: &'a dyn Vfs, data: CharacterData<'a>, read: ReadEntries) -> Self {
         Self {
             tree,
             data,
             documents: HashMap::new(),
-            communities: None,
-            profiles: HashMap::new(),
-            specific_characters: HashMap::new(),
-            supplies: HashMap::new(),
+            read,
         }
     }
 
+    /// The entries read, for [`Characters::resume`]; the parsed files go.
+    pub fn into_read(self) -> ReadEntries {
+        self.read
+    }
+
     fn registry(&self, list: List) -> &'a Registry {
-        let files = &self.data.characters;
+        let files = &self.data.files;
         match list {
             List::Profiles => &files.profiles,
             List::SpecificCharacters => &files.specific_characters,
@@ -160,7 +207,7 @@ impl<'a> Characters<'a> {
         let item = &registry.files()[at.file];
         let doc = match documents.entry((list, at.file)) {
             Entry::Occupied(e) => e.into_mut(),
-            Entry::Vacant(e) => e.insert(document(self.tree, &self.data.aliases, item)?),
+            Entry::Vacant(e) => e.insert(document(self.tree, self.data.aliases, item)?),
         };
         let entry = match list {
             List::Profiles => PROFILE,
@@ -177,15 +224,15 @@ impl<'a> Characters<'a> {
     /// The profile `id` (sections 3.2, 4).
     pub fn profile(&mut self, id: &str) -> io::Result<&Profile> {
         let index = self.registry(List::Profiles).find(id)?.index;
-        if !self.profiles.contains_key(&index) {
+        if !self.read.profiles.contains_key(&index) {
             let mut documents = std::mem::take(&mut self.documents);
             let read = self
                 .element(&mut documents, List::Profiles, index)
                 .map(Profile::read);
             self.documents = documents;
-            self.profiles.insert(index, read?);
+            self.read.profiles.insert(index, read?);
         }
-        Ok(&self.profiles[&index])
+        Ok(&self.read.profiles[&index])
     }
 
     /// The number of specific characters; the last registration index is
@@ -202,24 +249,22 @@ impl<'a> Characters<'a> {
 
     /// The specific character of registration index `index` (3.1, 5).
     pub fn specific_character_at(&mut self, index: usize) -> io::Result<&SpecificCharacter> {
-        if !self.specific_characters.contains_key(&index) {
-            if self.communities.is_none() {
-                let names = communities(self.tree, self.data)?;
-                self.communities = Some(names.into_iter().map(|(n, _)| n).collect());
+        if !self.read.specific_characters.contains_key(&index) {
+            if self.read.communities.is_none() {
+                let names = communities_in(self.tree, self.data.aliases, self.data.system)?;
+                self.read.communities = Some(names.into_iter().map(|(n, _)| n).collect());
             }
             let mut documents = std::mem::take(&mut self.documents);
-            let names = self.communities.as_deref().unwrap_or_default();
+            let names = self.read.communities.as_deref().unwrap_or_default();
             let read = self
                 .element(&mut documents, List::SpecificCharacters, index)
                 .and_then(|e| {
-                    SpecificCharacter::read(e, &self.data.strings, &|c| {
-                        names.iter().any(|n| n == c)
-                    })
+                    SpecificCharacter::read(e, self.data.strings, &|c| names.iter().any(|n| n == c))
                 });
             self.documents = documents;
-            self.specific_characters.insert(index, read?);
+            self.read.specific_characters.insert(index, read?);
         }
-        Ok(&self.specific_characters[&index])
+        Ok(&self.read.specific_characters[&index])
     }
 
     /// The character information's start dialog of `record` as it comes
@@ -308,13 +353,13 @@ impl Descriptions for Characters<'_> {
     /// Read once per description, includes under `$game_config$`
     /// (new-game-supplies.md 1.1: believed the folder itself).
     fn supplies(&mut self, id: &str) -> io::Result<Supplies> {
-        if let Some(s) = self.supplies.get(id) {
+        if let Some(s) = self.read.supplies.get(id) {
             return Ok(s.clone());
         }
         let text = Supplies::bytes(&self.specific_character(id)?.supplies);
         let base = self.data.aliases.path("$game_config$", "")?;
         let read = Supplies::of(&config::parse_in(self.tree, &text, &base)?);
-        self.supplies.insert(id.to_owned(), read.clone());
+        self.read.supplies.insert(id.to_owned(), read.clone());
         Ok(read)
     }
 }
