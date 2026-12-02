@@ -33,24 +33,32 @@ use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap};
 use std::rc::Rc;
 
-pub use world::{PropertyStorage, WorldProperty, WorldState};
+pub use world::{Beyond, PastEnd, PropertyStorage, WorldProperty, WorldState};
 
 use crate::classes::{EngineClass, EnginePart, NOT_LOGGED, ObjectMaker, Objects, Operand};
 use crate::game_object::members::Handle;
 use crate::game_object::sight::EvaluationFunctions;
 use crate::game_object::{GameObjects, Kinds};
 use crate::loader::Scripts;
-use crate::services::EngineServices;
+use crate::services::{EngineServices, Fatal, report_fatal};
 use crate::values::{lua_number, to_flags32};
 use crate::{Error, ErrorKind, Value, call_kept_within};
 
 type Results = Result<Vec<Value>, String>;
 
-/// The spec's open outcomes: a member reaching one raises a script error
+/// The spec's open outcomes, leftover memory and when an add replaces a
+/// list's storage (6.4, 6.5): a member reaching one raises a script error
 /// naming it.
-const GAP: &str = "#1222";
+const LEFTOVER: &str = "#1698";
 /// The review marks, which leave their statements unestablished.
 const REVIEW: &str = "#1213";
+/// The review's gaps.
+const REVIEW_GAPS: &str = "#1696";
+
+/// The script error of an outcome that reads leftover memory (6.4, 6.5).
+fn leftover(what: &str) -> String {
+    format!("{what}: reads leftover memory, the outcome is unestablished (TODO({LEFTOVER}))")
+}
 
 /// The registry key of the Lua side's entry function.
 const ENTRY: &str = "volya.action_planner";
@@ -179,7 +187,7 @@ pub const STALKER_IDS: [(&str, i32); 119] = [
     ("sound_kill_wounded", 20),
     ("sound_enemy_critically_wounded", 21),
     ("sound_script", 23),
-    // The 32-bit pattern D0001000 as a signed integer (believed, 9).
+    // The 32-bit pattern D0001000, read as a signed integer (9).
     ("sound_enemy_killed_or_wounded", -805_302_272),
 ];
 
@@ -200,6 +208,10 @@ pub enum Evaluation {
     Constant(bool),
     /// An evaluator the engine made itself.
     Engine(EngineEvaluate),
+    /// No evaluator: the handle a lookup past the end gives for a position
+    /// with no object (6.2), whose members are access violations
+    /// (believed).
+    NoObject,
 }
 
 /// A property evaluator's part (4).
@@ -259,60 +271,96 @@ pub struct HeldAction {
     pub action: Rc<RefCell<Action>>,
 }
 
+/// What a lookup of an action or evaluator finds (6.2, 6.4): an entry's
+/// object, or what the position past the end holds.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Found {
+    Object(EnginePart),
+    /// A position whose object was deleted.
+    NoObject,
+    /// The list has no storage: an access violation.
+    NoStorage,
+    /// Leftover memory (unestablished, #1698).
+    Leftover,
+}
+
+impl Found {
+    fn past_end(beyond: &Beyond<Option<EnginePart>>) -> Found {
+        match beyond.past_end() {
+            PastEnd::NoStorage => Found::NoStorage,
+            PastEnd::Written(Some(object)) => Found::Object(object),
+            PastEnd::Written(None) => Found::NoObject,
+            PastEnd::Leftover => Found::Leftover,
+        }
+    }
+}
+
 /// A planner (6.1).
 #[derive(Default)]
 pub struct Planner {
-    /// Whether `setup` has run: the actual flag, the object and the
-    /// current action id are unset before it.
+    /// Whether `setup` has run: the object is leftover memory before it
+    /// (6.5).
     set_up: bool,
     pub object: Option<EnginePart>,
     pub storage: PropertyStorage,
     /// By id, increasing.
     pub evaluators: Vec<(u32, EnginePart)>,
+    /// The positions past the evaluators (6.4): each the object an entry
+    /// there holds, if any.
+    evaluators_beyond: Beyond<Option<EnginePart>>,
     /// By id, increasing.
     pub actions: Vec<HeldAction>,
+    actions_beyond: Beyond<Option<EnginePart>>,
     pub goal: WorldState,
     /// The world values the last planning computed (7.2).
     pub cached: BTreeMap<u32, bool>,
     pub plan: Vec<u32>,
-    current: u32,
+    /// The first id of the most recent plan with a step (6.3): what the
+    /// first position of the plan's storage holds; `None` while the plan
+    /// has no storage.
+    plan_first: Option<u32>,
+    /// `None` while leftover memory (6.5).
+    current: Option<u32>,
     pub initialized: bool,
-    actual: bool,
+    /// `None` while leftover memory (6.5).
+    actual: Option<bool>,
 }
 
 impl Planner {
-    /// `setup(object)`'s default (6.2).
+    /// `setup(object)`'s default (6.2): the plan and the store are emptied
+    /// without being cleared (6.3, 3).
     pub fn setup(&mut self, object: Option<EnginePart>) {
         self.goal.clear();
         self.cached.clear();
         self.plan.clear();
-        self.actual = true;
-        self.current = NONE;
+        self.actual = Some(true);
+        self.current = Some(NONE);
         self.object = object;
         self.storage.clear();
         self.initialized = false;
         self.set_up = true;
     }
 
-    fn require_setup(&self, what: &str) -> Result<(), String> {
+    /// The object, or the error of reading it before `setup` (6.5).
+    fn the_object(&self, what: &str) -> Result<Option<EnginePart>, String> {
         if self.set_up {
-            Ok(())
+            Ok(self.object)
         } else {
-            Err(format!(
-                "{what}: the planner isn't set up, what it reads is unestablished (TODO({GAP}))"
-            ))
+            Err(leftover(what))
         }
     }
 
     /// `set_goal_world_state`'s rule (6.2).
     pub fn set_goal(&mut self, goal: &WorldState) {
-        self.actual = self.actual && self.goal.same(goal);
+        if !self.goal.same(goal) {
+            self.actual = Some(false);
+        }
         self.goal = goal.clone();
     }
 
-    /// The current action id (6.2), once set up.
+    /// The current action id (6.2), unless it is leftover memory (6.5).
     pub fn current_action_id(&self) -> Option<u32> {
-        self.set_up.then_some(self.current)
+        self.current
     }
 
     /// The place of the first action whose id is not below `id` (6.2).
@@ -321,43 +369,82 @@ impl Planner {
         (at < self.actions.len()).then_some(at)
     }
 
-    fn action_from(&self, id: u32, what: &str) -> Result<HeldAction, String> {
-        self.action_at(id)
-            .map(|at| self.actions[at].clone())
-            .ok_or_else(|| {
-                format!("{what}: no action's id is at least {id}, the outcome is unestablished (TODO({GAP}))")
-            })
+    /// `action(id)`'s lookup (6.2): the first action whose id is not below
+    /// `id`, else the position past the end.
+    pub fn action_found(&self, id: u32) -> Found {
+        match self.action_at(id) {
+            Some(at) => Found::Object(self.actions[at].object),
+            None => Found::past_end(&self.actions_beyond),
+        }
     }
 
-    fn evaluator_of(&self, id: u32) -> Option<EnginePart> {
-        self.evaluators
-            .binary_search_by_key(&id, |e| e.0)
-            .ok()
-            .map(|at| self.evaluators[at].1)
+    fn evaluator_at(&self, id: u32) -> Option<usize> {
+        self.evaluators.binary_search_by_key(&id, |e| e.0).ok()
+    }
+
+    /// `evaluator(id)`'s lookup (6.2), also planning's (7.2): the
+    /// evaluator of exactly that id, else the position past the end.
+    pub fn evaluator_found(&self, id: u32) -> Found {
+        match self.evaluator_at(id) {
+            Some(at) => Found::Object(self.evaluators[at].1),
+            None => Found::past_end(&self.evaluators_beyond),
+        }
+    }
+
+    /// The actuality test's lookup (7.2): the first evaluator whose id is
+    /// not below `id`, else the position past the end.
+    fn evaluator_from(&self, id: u32) -> Found {
+        let at = self.evaluators.partition_point(|e| e.0 < id);
+        match self.evaluators.get(at) {
+            Some(e) => Found::Object(e.1),
+            None => Found::past_end(&self.evaluators_beyond),
+        }
     }
 
     /// Adds `evaluator` under `id`, replacing one already there (6.1).
     pub fn put_evaluator(&mut self, id: u32, evaluator: EnginePart) {
         match self.evaluators.binary_search_by_key(&id, |e| e.0) {
             Ok(at) => self.evaluators[at].1 = evaluator,
-            Err(at) => self.evaluators.insert(at, (id, evaluator)),
+            Err(at) => {
+                self.evaluators.insert(at, (id, evaluator));
+                self.evaluators_beyond.added();
+            }
         }
     }
 
     /// Adds `action` under its id, making the plan invalid (6.2). An id
-    /// already there is the review's (TODO(#1213)).
+    /// already there is the review's gap (TODO(#1696)).
     pub fn put_action(&mut self, action: HeldAction) -> Result<(), String> {
         match self.actions.binary_search_by_key(&action.id, |a| a.id) {
             Ok(_) => Err(format!(
-                "add_action: an action of id {} is there already, the outcome is unestablished (TODO({REVIEW}))",
+                "add_action: an action of id {} is there already, the outcome is unestablished (TODO({REVIEW_GAPS}))",
                 action.id
             )),
             Err(at) => {
                 self.actions.insert(at, action);
-                self.actual = false;
+                self.actions_beyond.added();
+                self.actual = Some(false);
                 Ok(())
             }
         }
+    }
+
+    /// Removes the action at `at` (6.2, 6.4): its id.
+    fn remove_action_at(&mut self, at: usize) -> u32 {
+        let removed = self.actions.remove(at);
+        let held = self.actions.get(at..).and_then(|rest| rest.last());
+        self.actions_beyond.vacated(held.map(|a| a.object));
+        self.actual = Some(false);
+        removed.id
+    }
+
+    /// Removes the evaluator at `at` (6.2, 6.4): its id.
+    fn remove_evaluator_at(&mut self, at: usize) -> u32 {
+        let (id, _) = self.evaluators.remove(at);
+        let held = self.evaluators.get(at..).and_then(|rest| rest.last());
+        self.evaluators_beyond.vacated(held.map(|e| e.1));
+        self.actual = Some(false);
+        id
     }
 }
 
@@ -383,8 +470,22 @@ impl PlanPart {
         }
     }
 
-    fn the_action(&self, what: &str) -> Result<Rc<RefCell<Action>>, String> {
-        (self.action.clone()).ok_or_else(|| format!("{what}: not called on an action"))
+    /// The handle to no object a lookup past the end gives (6.2).
+    fn no_object() -> Self {
+        PlanPart {
+            action: None,
+            planner: None,
+        }
+    }
+
+    /// The action; using a member of a handle to no object is an access
+    /// violation (6.2, believed).
+    fn the_action(&self, ctx: &Context, what: &str) -> Result<Rc<RefCell<Action>>, String> {
+        match (&self.action, &self.planner) {
+            (Some(action), _) => Ok(Rc::clone(action)),
+            (None, None) => Err(ctx.access_violation(what)),
+            (None, Some(_)) => Err(format!("{what}: not called on an action")),
+        }
     }
 
     fn the_planner(&self, what: &str) -> Result<Rc<RefCell<Planner>>, String> {
@@ -419,6 +520,43 @@ impl Context {
         match &*self.fatal.borrow() {
             Some(message) => Err(message.clone()),
             None => Ok(()),
+        }
+    }
+
+    /// An access violation (conventions): what follows isn't the spec's
+    /// (believed: the program ends), so a fatal error (our wording); an
+    /// earlier fatal error stands. The error to raise.
+    #[track_caller]
+    fn access_violation(&self, what: &str) -> String {
+        if let Some(earlier) = self.fatal.borrow().clone() {
+            return earlier;
+        }
+        report_fatal(
+            &self.services,
+            &self.fatal,
+            Fatal {
+                function: what,
+                file: file!(),
+                line: std::panic::Location::caller().line(),
+                expression: "fatal error",
+                description: "<no expression>",
+                arguments: &["access violation"],
+            },
+        )
+    }
+
+    /// Calls `method` on what a lookup found (6.3, 7.2): its first result.
+    fn call_found(
+        &self,
+        found: Found,
+        method: &str,
+        args: &[Value],
+        what: &str,
+    ) -> Result<Value, String> {
+        match found {
+            Found::Object(object) => self.call(object, method, args),
+            Found::NoObject | Found::NoStorage => Err(self.access_violation(what)),
+            Found::Leftover => Err(leftover(what)),
         }
     }
 
@@ -626,7 +764,21 @@ fn other_state(
     }
 }
 
-fn world_state_class() -> EngineClass {
+/// `remove_property(c)` (2.2) on `state`: with no condition at least `c`,
+/// always an access violation.
+fn remove_property(ctx: &Context, state: &mut WorldState, args: &[Value], what: &str) -> Results {
+    let c = id(args, 0, what)?;
+    match state.at_least(c) {
+        Some(at) => {
+            state.remove_at(at);
+            Ok(Vec::new())
+        }
+        None => Err(ctx.access_violation(what)),
+    }
+}
+
+fn world_state_class(ctx: &Context) -> EngineClass {
+    let c = ctx.clone();
     EngineClass::new("world_state")
         .constructible()
         .constructor(0, |_| Some(0), |_, _| Ok(WorldState::new()))
@@ -643,17 +795,8 @@ fn world_state_class() -> EngineClass {
             s.add(p);
             Ok(Vec::new())
         })
-        .method("remove_property", |s: &mut WorldState, args| {
-            let c = id(args, 0, "world_state:remove_property")?;
-            match s.at_least(c) {
-                Some(at) => {
-                    s.remove_at(at);
-                    Ok(Vec::new())
-                }
-                None => Err(format!(
-                    "world_state:remove_property: no condition is at least {c}, the outcome is unestablished (TODO({GAP}))"
-                )),
-            }
+        .method("remove_property", move |s: &mut WorldState, args| {
+            remove_property(&c, s, args, "world_state:remove_property")
         })
         .method_with_objects("property", |s: &mut WorldState, o, args| {
             let c = id(args, 0, "world_state:property")?;
@@ -683,7 +826,8 @@ fn world_state_class() -> EngineClass {
         })
 }
 
-fn property_storage_class() -> EngineClass {
+fn property_storage_class(ctx: &Context) -> EngineClass {
+    let c = ctx.clone();
     EngineClass::new("property_storage")
         .constructible()
         .constructor(0, |_| Some(0), |_, _| Ok(PropertyStorage::default()))
@@ -692,14 +836,17 @@ fn property_storage_class() -> EngineClass {
             st.set(i, truth(arg(args, 1)));
             Ok(Vec::new())
         })
-        .method("property", |st: &mut PropertyStorage, args| {
-            let i = id(args, 0, "property_storage:property")?;
-            match st.get(i) {
-                Some(v) => Ok(vec![v.into()]),
-                None => Err(format!(
-                    "property_storage:property: {i} isn't stored, the outcome is unestablished (TODO({GAP}))"
-                )),
-            }
+        .method("property", move |st: &mut PropertyStorage, args| {
+            const WHAT: &str = "property_storage:property";
+            let i = id(args, 0, WHAT)?;
+            // An id not stored reads the pair just past the last (3).
+            let v = match (st.get(i), st.past_end()) {
+                (Some(v), _) => v,
+                (None, PastEnd::Written((_, v))) => v,
+                (None, PastEnd::NoStorage) => return Err(c.access_violation(WHAT)),
+                (None, PastEnd::Leftover) => return Err(leftover(WHAT)),
+            };
+            Ok(vec![v.into()])
         })
 }
 
@@ -710,7 +857,19 @@ fn storage_value(o: &Objects, storage: &Option<PropertyStorage>) -> Value {
     }
 }
 
-fn evaluator_classes() -> [EngineClass; 2] {
+impl Evaluator {
+    /// Fails for a handle to no object: using a member of it is an access
+    /// violation (6.2, believed).
+    fn present(&self, ctx: &Context, what: &str) -> Result<(), String> {
+        match self.evaluation {
+            Evaluation::NoObject => Err(ctx.access_violation(what)),
+            _ => Ok(()),
+        }
+    }
+}
+
+fn evaluator_classes(ctx: &Context) -> [EngineClass; 2] {
+    let (c1, c2, c3, c4) = (ctx.clone(), ctx.clone(), ctx.clone(), ctx.clone());
     let evaluator = three_constructors(
         EngineClass::new("property_evaluator").constructible(),
         |object| Evaluator {
@@ -721,24 +880,34 @@ fn evaluator_classes() -> [EngineClass; 2] {
     )
     .property_with_objects(
         "object",
-        |e: &Evaluator, _| Ok(object_value(e.object)),
+        move |e: &Evaluator, _| {
+            e.present(&c1, "property_evaluator.object")?;
+            Ok(object_value(e.object))
+        },
         None,
     )
     .property_with_objects(
         "storage",
-        |e: &Evaluator, o| Ok(storage_value(o, &e.storage)),
+        move |e: &Evaluator, o| {
+            e.present(&c2, "property_evaluator.storage")?;
+            Ok(storage_value(o, &e.storage))
+        },
         None,
     )
-    .overridable_with_objects("setup", |e: &mut Evaluator, o, args| {
+    .overridable_with_objects("setup", move |e: &mut Evaluator, o, args| {
+        e.present(&c3, "property_evaluator:setup")?;
         e.object = handle_arg(o, args, 0, "property_evaluator:setup")?;
         e.storage = storage_arg(o, args, 1, "property_evaluator:setup")?;
         Ok(Vec::new())
     })
-    .overridable("evaluate", |e: &mut Evaluator, _| {
+    .overridable("evaluate", move |e: &mut Evaluator, _| {
         let v = match &e.evaluation {
             Evaluation::Default => false,
             Evaluation::Constant(v) => *v,
             Evaluation::Engine(f) => f()?,
+            Evaluation::NoObject => {
+                return Err(c4.access_violation("property_evaluator:evaluate"));
+            }
         };
         Ok(vec![v.into()])
     });
@@ -761,13 +930,14 @@ fn evaluator_classes() -> [EngineClass; 2] {
 
 /// The members `add_precondition` … `remove_effect` and `set_weight` (5),
 /// of an action and a planner action alike.
-fn condition_members(class: EngineClass, name: &'static str) -> EngineClass {
+fn condition_members(class: EngineClass, name: &'static str, ctx: &Context) -> EngineClass {
     let mut class = class;
     for (member, effects) in [("add_precondition", false), ("add_effect", true)] {
         let what = format!("{name}:{member}");
+        let c = ctx.clone();
         class = class.method_with_objects(member, move |part: &mut PlanPart, o, args| {
             let p = property_arg(o, args, &what)?;
-            let action = part.the_action(&what)?;
+            let action = part.the_action(&c, &what)?;
             let mut a = action.borrow_mut();
             let state = if effects {
                 &mut a.effects
@@ -780,29 +950,26 @@ fn condition_members(class: EngineClass, name: &'static str) -> EngineClass {
     }
     for (member, effects) in [("remove_precondition", false), ("remove_effect", true)] {
         let what = format!("{name}:{member}");
+        let c = ctx.clone();
         class = class.method(member, move |part: &mut PlanPart, args| {
-            let c = id(args, 0, &what)?;
-            let action = part.the_action(&what)?;
+            let action = part.the_action(&c, &what)?;
             let mut a = action.borrow_mut();
-            let state = if effects { &mut a.effects } else { &mut a.preconditions };
-            match state.at_least(c) {
-                Some(at) => {
-                    state.remove_at(at);
-                    Ok(Vec::new())
-                }
-                None => Err(format!(
-                    "{what}: no condition is at least {c}, the outcome is unestablished (TODO({GAP}))"
-                )),
-            }
+            let state = if effects {
+                &mut a.effects
+            } else {
+                &mut a.preconditions
+            };
+            remove_property(&c, state, args, &what)
         });
     }
     let what = format!("{name}:set_weight");
+    let c = ctx.clone();
     class.method("set_weight", move |part: &mut PlanPart, args| {
         let w = match arg(args, 0) {
             Value::Number(n) => weight_of(*n),
             _ => return Err(format!("{what}: number expected")),
         };
-        part.the_action(&what)?.borrow_mut().weight = w;
+        part.the_action(&c, &what)?.borrow_mut().weight = w;
         Ok(Vec::new())
     })
 }
@@ -813,19 +980,24 @@ fn weight_of(n: f64) -> u16 {
 }
 
 /// The properties `object` and `storage` of an action.
-fn action_properties(class: EngineClass) -> EngineClass {
+fn action_properties(class: EngineClass, ctx: &Context) -> EngineClass {
+    let (c1, c2) = (ctx.clone(), ctx.clone());
     class
         .property_with_objects(
             "object",
-            |part: &PlanPart, _| Ok(object_value(part.the_action("object")?.borrow().object)),
+            move |part: &PlanPart, _| {
+                Ok(object_value(
+                    part.the_action(&c1, "object")?.borrow().object,
+                ))
+            },
             None,
         )
         .property_with_objects(
             "storage",
-            |part: &PlanPart, o| {
+            move |part: &PlanPart, o| {
                 Ok(storage_value(
                     o,
-                    &part.the_action("storage")?.borrow().storage,
+                    &part.the_action(&c2, "storage")?.borrow().storage,
                 ))
             },
             None,
@@ -863,38 +1035,44 @@ fn action_base_class(ctx: &Context) -> EngineClass {
     let class = three_constructors(EngineClass::new("action_base").constructible(), |object| {
         PlanPart::action(Action::new(object))
     });
-    let class = action_properties(class);
-    let class = condition_members(class, "action_base");
-    let c = ctx.clone();
+    let class = action_properties(class, ctx);
+    let class = condition_members(class, "action_base", ctx);
+    let (c1, c2, c3, c4, c5) = (
+        ctx.clone(),
+        ctx.clone(),
+        ctx.clone(),
+        ctx.clone(),
+        ctx.clone(),
+    );
     class
-        .overridable_with_objects("setup", |part: &mut PlanPart, o, args| {
+        .overridable_with_objects("setup", move |part: &mut PlanPart, o, args| {
+            let action = part.the_action(&c1, "action_base:setup")?;
             let object = handle_arg(o, args, 0, "action_base:setup")?;
             let storage = storage_arg(o, args, 1, "action_base:setup")?;
-            let action = part.the_action("action_base:setup")?;
             let mut a = action.borrow_mut();
             a.object = object;
             a.storage = storage;
             Ok(Vec::new())
         })
         .overridable("initialize", move |part: &mut PlanPart, _| {
-            initialize_default(&c, &part.the_action("action_base:initialize")?)?;
+            initialize_default(&c2, &part.the_action(&c2, "action_base:initialize")?)?;
             Ok(Vec::new())
         })
-        .overridable("execute", |part: &mut PlanPart, _| {
-            execute_default(&part.the_action("action_base:execute")?)?;
+        .overridable("execute", move |part: &mut PlanPart, _| {
+            execute_default(&part.the_action(&c3, "action_base:execute")?)?;
             Ok(Vec::new())
         })
-        .overridable("finalize", |part: &mut PlanPart, _| {
-            finalize_default(&part.the_action("action_base:finalize")?)?;
+        .overridable("finalize", move |part: &mut PlanPart, _| {
+            finalize_default(&part.the_action(&c4, "action_base:finalize")?)?;
             Ok(Vec::new())
         })
-        .overridable("weight", |part: &mut PlanPart, _| {
-            let w = part.the_action("action_base:weight")?.borrow().weight;
+        .overridable("weight", move |part: &mut PlanPart, _| {
+            let w = part.the_action(&c5, "action_base:weight")?.borrow().weight;
             Ok(vec![Value::Number(f64::from(w))])
         })
 }
 
-fn planner_classes() -> [EngineClass; 2] {
+fn planner_classes(ctx: &Context) -> [EngineClass; 2] {
     let planner = EngineClass::new("action_planner")
         .constructible()
         .constructor(
@@ -906,9 +1084,8 @@ fn planner_classes() -> [EngineClass; 2] {
             "object",
             |part: &PlanPart, _| {
                 let planner = part.the_planner("object")?;
-                let p = planner.borrow();
-                p.require_setup("action_planner.object")?;
-                Ok(object_value(p.object))
+                let object = planner.borrow().the_object("action_planner.object")?;
+                Ok(object_value(object))
             },
             None,
         )
@@ -934,8 +1111,8 @@ fn planner_classes() -> [EngineClass; 2] {
             planner: Some(Rc::new(RefCell::new(Planner::default()))),
         },
     );
-    let planner_action = action_properties(planner_action);
-    let planner_action = condition_members(planner_action, "planner_action");
+    let planner_action = action_properties(planner_action, ctx);
+    let planner_action = condition_members(planner_action, "planner_action", ctx);
     [planner, planner_action]
 }
 
@@ -972,7 +1149,7 @@ fn raw(ctx: &Context, maker: &ObjectMaker, args: &[Value]) -> Results {
     match op {
         "pa_setup" => {
             let w = what("setup");
-            let action = part.the_action(&w)?;
+            let action = part.the_action(ctx, &w)?;
             let planner = part.the_planner(&w)?;
             let handle = handle_of(maker, arg(rest, 0), &w)?;
             let storage = match arg(rest, 1) {
@@ -995,12 +1172,12 @@ fn raw(ctx: &Context, maker: &ObjectMaker, args: &[Value]) -> Results {
             Ok(Vec::new())
         }
         "pa_initialize" => {
-            initialize_default(ctx, &part.the_action(&what("initialize"))?)?;
+            initialize_default(ctx, &part.the_action(ctx, &what("initialize"))?)?;
             Ok(Vec::new())
         }
         "pa_execute" => {
             let w = what("execute");
-            let action = part.the_action(&w)?;
+            let action = part.the_action(ctx, &w)?;
             let engine = {
                 let mut a = action.borrow_mut();
                 a.first_execution = false;
@@ -1016,15 +1193,14 @@ fn raw(ctx: &Context, maker: &ObjectMaker, args: &[Value]) -> Results {
             let planner = part.the_planner(&w)?;
             let current = {
                 let p = planner.borrow();
-                p.require_setup(&w)?;
-                p.action_from(p.current, &w)?
+                p.action_found(p.current.ok_or_else(|| leftover(&w))?)
             };
-            ctx.call(current.object, "finalize", &[])?;
+            ctx.call_found(current, "finalize", &[], &w)?;
             planner.borrow_mut().initialized = false;
             Ok(Vec::new())
         }
         "pa_weight" => {
-            let w = part.the_action(&what("weight"))?.borrow().weight;
+            let w = part.the_action(ctx, &what("weight"))?.borrow().weight;
             Ok(vec![Value::Number(f64::from(w))])
         }
         _ => {
@@ -1048,11 +1224,10 @@ fn motivation_action_manager(ctx: &Context, maker: &ObjectMaker, this: &Value) -
         return Err(format!("{WHAT}: game object expected"));
     };
     if !object.kinds.has(Kinds::STALKER) {
-        // The text goes to M 2.3's routine, which returns at once; what
-        // follows is unestablished.
-        return Err(format!(
-            "{WHAT}: not a stalker, the outcome is unestablished (TODO({GAP}))"
-        ));
+        // The text goes to M 2.3's routine, which returns at once; the
+        // planner is then read through an absent object.
+        drop(objects);
+        return Err(ctx.access_violation(WHAT));
     }
     match ctx.roots.borrow().get(&object.id) {
         Some(root) => Ok(vec![Value::Object(root.planner)]),
@@ -1073,20 +1248,39 @@ impl Call<'_> {
         self.maker.new_object("property_storage", storage)
     }
 
-    /// `part:setup(pl.object, pl.storage)` for a part added (6.2).
+    /// `part:setup(pl.object, pl.storage)` for a part added (6.2); before
+    /// the planner's `setup` its object is leftover memory (6.5).
     fn set_up_part(
         &self,
         planner: &Rc<RefCell<Planner>>,
         part: EnginePart,
         what: &str,
     ) -> Result<(), String> {
-        let object = {
-            let p = planner.borrow();
-            p.require_setup(what)?;
-            object_value(p.object)
-        };
+        let object = object_value(planner.borrow().the_object(what)?);
         let storage = self.storage_value(planner);
         self.ctx.call(part, "setup", &[object, storage]).map(drop)
+    }
+
+    /// What `action` or `evaluator` gives a script for what a lookup found
+    /// (6.2): the object, or for a position with no object a handle to no
+    /// object (`class`'s), not nil.
+    fn found_value(&self, found: Found, evaluator: bool, what: &str) -> Results {
+        match found {
+            Found::Object(object) => Ok(vec![Value::Object(object)]),
+            Found::NoObject if evaluator => Ok(vec![self.maker.new_object(
+                "property_evaluator",
+                Evaluator {
+                    object: None,
+                    storage: None,
+                    evaluation: Evaluation::NoObject,
+                },
+            )]),
+            Found::NoObject => Ok(vec![
+                self.maker.new_object("action_base", PlanPart::no_object()),
+            ]),
+            Found::NoStorage => Err(self.ctx.access_violation(what)),
+            Found::Leftover => Err(leftover(what)),
+        }
     }
 
     fn planner_op(&self, op: &str, planner: &Rc<RefCell<Planner>>, args: &[Value]) -> Results {
@@ -1111,7 +1305,7 @@ impl Call<'_> {
                 let Value::Object(part) = value else {
                     return Err(format!("{what}: action_base expected"));
                 };
-                planner.borrow().require_setup(what)?;
+                planner.borrow().the_object(what)?;
                 planner.borrow_mut().put_action(HeldAction {
                     id: i,
                     object: *part,
@@ -1123,17 +1317,18 @@ impl Call<'_> {
             "remove_action" => {
                 let i = id(args, 0, what)?;
                 let mut p = planner.borrow_mut();
-                let at = p.action_at(i).ok_or_else(|| {
-                    format!("{what}: no action's id is at least {i}, the outcome is unestablished (TODO({GAP}))")
-                })?;
-                let removed = p.actions.remove(at);
-                p.actual = false;
-                Ok(vec![number_value(removed.id)])
+                // With no action's id at least `i`, the removal acts on the
+                // position past the end: always an access violation.
+                let Some(at) = p.action_at(i) else {
+                    drop(p);
+                    return Err(self.ctx.access_violation(what));
+                };
+                Ok(vec![number_value(p.remove_action_at(at))])
             }
             "action" => {
                 let i = id(args, 0, what)?;
-                let a = planner.borrow().action_from(i, what)?;
-                Ok(vec![Value::Object(a.object)])
+                let found = planner.borrow().action_found(i);
+                self.found_value(found, false, what)
             }
             "add_evaluator" => {
                 let i = id(args, 0, what)?;
@@ -1144,7 +1339,7 @@ impl Call<'_> {
                 if !self.maker.is::<Evaluator>(value) {
                     return Err(format!("{what}: property_evaluator expected"));
                 }
-                planner.borrow().require_setup(what)?;
+                planner.borrow().the_object(what)?;
                 planner.borrow_mut().put_evaluator(i, *part);
                 self.set_up_part(planner, *part, what)?;
                 Ok(vec![number_value(i)])
@@ -1152,55 +1347,38 @@ impl Call<'_> {
             "remove_evaluator" => {
                 let i = id(args, 0, what)?;
                 let mut p = planner.borrow_mut();
-                match p.evaluators.binary_search_by_key(&i, |e| e.0) {
-                    Ok(at) => {
-                        p.evaluators.remove(at);
-                        p.actual = false;
-                        Ok(vec![number_value(i)])
-                    }
-                    Err(at) if at < p.evaluators.len() => Err(format!(
-                        "{what}: no evaluator of id {i}, the outcome is unestablished (TODO({REVIEW}))"
-                    )),
-                    Err(_) => Err(format!(
-                        "{what}: no evaluator of id {i}, the outcome is unestablished (TODO({GAP}))"
-                    )),
-                }
+                // With no evaluator of that id, the removal acts on the
+                // position past the end: always an access violation.
+                let Some(at) = p.evaluator_at(i) else {
+                    drop(p);
+                    return Err(self.ctx.access_violation(what));
+                };
+                Ok(vec![number_value(p.remove_evaluator_at(at))])
             }
             "evaluator" => {
                 let i = id(args, 0, what)?;
-                match planner.borrow().evaluator_of(i) {
-                    Some(e) => Ok(vec![Value::Object(e)]),
-                    None => Err(format!(
-                        "{what}: no evaluator of id {i}, the outcome is unestablished (TODO({GAP}))"
-                    )),
-                }
+                let found = planner.borrow().evaluator_found(i);
+                self.found_value(found, true, what)
             }
             "set_goal_world_state" => {
                 let goal = (self.maker.get::<WorldState>(arg(args, 0)))
                     .ok_or_else(|| format!("{what}: world_state expected"))?;
-                let mut p = planner.borrow_mut();
-                p.require_setup(what)?;
-                p.set_goal(&goal);
+                planner.borrow_mut().set_goal(&goal);
                 Ok(Vec::new())
             }
             "current_action_id" => {
-                let p = planner.borrow();
-                p.require_setup(what)?;
-                Ok(vec![number_value(p.current)])
+                let current = planner.borrow().current.ok_or_else(|| leftover(what))?;
+                Ok(vec![number_value(current)])
             }
             "current_action" => {
-                let a = {
+                let found = {
                     let p = planner.borrow();
-                    p.require_setup(what)?;
-                    p.action_from(p.current, what)?
+                    p.action_found(p.current.ok_or_else(|| leftover(what))?)
                 };
-                Ok(vec![Value::Object(a.object)])
+                self.found_value(found, false, what)
             }
             "initialized" => Ok(vec![planner.borrow().initialized.into()]),
-            "actual" => {
-                planner.borrow().require_setup(what)?;
-                Ok(vec![self.actual(planner)?.into()])
-            }
+            "actual" => Ok(vec![self.actual(planner, what)?.into()]),
             "clear" => {
                 let p = planner.borrow();
                 if p.actions.is_empty() && p.evaluators.is_empty() {
@@ -1215,77 +1393,78 @@ impl Call<'_> {
         }
     }
 
-    /// The actuality test (6.3 step 1).
-    fn actual(&self, planner: &Rc<RefCell<Planner>>) -> Result<bool, String> {
+    /// The actuality test (6.3 step 1): each cached condition's value
+    /// compared with the first evaluator whose id is not below it, or the
+    /// position past the end (7.2).
+    fn actual(&self, planner: &Rc<RefCell<Planner>>, what: &str) -> Result<bool, String> {
         let cached: Vec<(u32, bool)> = {
             let p = planner.borrow();
-            if !p.actual {
-                return Ok(false);
+            match p.actual {
+                None => return Err(leftover(what)),
+                Some(false) => return Ok(false),
+                Some(true) => p.cached.iter().map(|(c, v)| (*c, *v)).collect(),
             }
-            p.cached.iter().map(|(c, v)| (*c, *v)).collect()
         };
         for (c, v) in cached {
-            if self.evaluate(planner, c)? != v {
+            let found = planner.borrow().evaluator_from(c);
+            if self.evaluate(found, what)? != v {
                 return Ok(false);
             }
         }
         Ok(true)
     }
 
-    /// Condition `c`'s evaluator's `evaluate` (4), read as a truth value.
-    fn evaluate(&self, planner: &Rc<RefCell<Planner>>, c: u32) -> Result<bool, String> {
-        let evaluator = planner.borrow().evaluator_of(c).ok_or_else(|| {
-            format!("action_planner: no evaluator of condition {c}, the outcome is unestablished (TODO({GAP}))")
-        })?;
-        Ok(truth(&self.ctx.call(evaluator, "evaluate", &[])?))
+    /// The `evaluate` (4) of what a lookup found, read as a truth value.
+    fn evaluate(&self, found: Found, what: &str) -> Result<bool, String> {
+        Ok(truth(&self.ctx.call_found(found, "evaluate", &[], what)?))
     }
 
     /// `update()`'s default (6.3).
     fn update(&self, planner: &Rc<RefCell<Planner>>) -> Result<(), String> {
-        planner.borrow().require_setup("action_planner:update")?;
-        if !self.actual(planner)? {
+        const WHAT: &str = "action_planner:update";
+        if !self.actual(planner, WHAT)? {
             {
                 let mut p = planner.borrow_mut();
-                p.actual = true;
+                p.actual = Some(true);
                 p.cached.clear();
             }
             if let Some(plan) = self.plan(planner)? {
-                planner.borrow_mut().plan = plan;
+                let mut p = planner.borrow_mut();
+                if let Some(&first) = plan.first() {
+                    p.plan_first = Some(first);
+                }
+                p.plan = plan;
             }
         }
-        let first = planner.borrow().plan.first().copied().ok_or_else(|| {
-            format!("action_planner:update: the plan is empty, the outcome is unestablished (TODO({GAP}))")
-        })?;
+        // The plan's first id, read from its storage without testing that
+        // the plan has a step: with none, the first id of the most recent
+        // plan with one; with no storage, an access violation.
+        let Some(first) = planner.borrow().plan_first else {
+            return Err(self.ctx.access_violation(WHAT));
+        };
         let (initialized, current) = {
             let p = planner.borrow();
             (p.initialized, p.current)
         };
+        let found = |id: u32| planner.borrow().action_found(id);
         if !initialized {
             {
                 let mut p = planner.borrow_mut();
                 p.initialized = true;
-                p.current = first;
+                p.current = Some(first);
             }
-            let a = planner
-                .borrow()
-                .action_from(first, "action_planner:update")?;
-            self.ctx.call(a.object, "initialize", &[])?;
-        } else if current != first {
-            let a = planner
-                .borrow()
-                .action_from(current, "action_planner:update")?;
-            self.ctx.call(a.object, "finalize", &[])?;
-            planner.borrow_mut().current = first;
-            let a = planner
-                .borrow()
-                .action_from(first, "action_planner:update")?;
-            self.ctx.call(a.object, "initialize", &[])?;
+            self.ctx.call_found(found(first), "initialize", &[], WHAT)?;
+        } else {
+            // Only an update sets initialized, and it sets the id too.
+            let current = current.ok_or_else(|| leftover(WHAT))?;
+            if current != first {
+                self.ctx.call_found(found(current), "finalize", &[], WHAT)?;
+                planner.borrow_mut().current = Some(first);
+                self.ctx.call_found(found(first), "initialize", &[], WHAT)?;
+            }
         }
-        let current = planner.borrow().current;
-        let a = planner
-            .borrow()
-            .action_from(current, "action_planner:update")?;
-        self.ctx.call(a.object, "execute", &[])?;
+        let current = planner.borrow().current.unwrap_or(first);
+        self.ctx.call_found(found(current), "execute", &[], WHAT)?;
         Ok(())
     }
 
@@ -1333,7 +1512,9 @@ impl search::Planning for Planning<'_, '_> {
         if let Some(v) = self.planner.borrow().cached.get(&condition) {
             return Ok(*v);
         }
-        let v = self.call.evaluate(self.planner, condition)?;
+        // The evaluator of exactly that id, else the position past the end.
+        let found = self.planner.borrow().evaluator_found(condition);
+        let v = self.call.evaluate(found, "action_planner:update")?;
         self.planner.borrow_mut().cached.insert(condition, v);
         Ok(v)
     }
@@ -1362,13 +1543,13 @@ impl search::Planning for Planning<'_, '_> {
 /// object basics (`game_object`, `cef_storage`).
 fn register(scripts: &mut Scripts, ctx: &Context) -> Result<(), Error> {
     scripts.register_class(world_property_class())?;
-    scripts.register_class(world_state_class())?;
-    scripts.register_class(property_storage_class())?;
-    for class in evaluator_classes() {
+    scripts.register_class(world_state_class(ctx))?;
+    scripts.register_class(property_storage_class(ctx))?;
+    for class in evaluator_classes(ctx) {
         scripts.register_class(class)?;
     }
     scripts.register_class(action_base_class(ctx))?;
-    for class in planner_classes() {
+    for class in planner_classes(ctx) {
         scripts.register_class(class)?;
     }
     scripts.register_class(stalker_ids_class())?;

@@ -166,6 +166,22 @@ function make_planner(goal)
 end
 "##;
 
+/// `code`, run in a fresh [`state`], must end in an access violation: a
+/// fatal error with it in the log.
+fn access_violation(code: &str) -> Result<(), String> {
+    let t = state()?;
+    let mut s = t.s;
+    let result = s.exec("=fatal", format!("pcall(function() {code} end)").as_bytes());
+    ensure(
+        matches!(&result, Err(e) if e.kind == ErrorKind::Fatal),
+        || format!("{code}: {result:?}, not fatal"),
+    )?;
+    let log = t.services.borrow().console.log().join("\n");
+    ensure(log.contains("access violation"), || {
+        format!("{code}: no access violation in the log:\n{log}")
+    })
+}
+
 /// Section 1: the names registered, and the listed ones that aren't.
 fn registered() -> Result<(), String> {
     let mut t = state()?;
@@ -237,12 +253,15 @@ eq(a == b, true, "== by hash")
 local d = world_state() d:add_property(world_property(1, true))
 eq(d < a, true, "a beginning is the smaller")
 eq(a < d, false, "not the larger")
-raises(function() s:remove_property(6) end, "#1222", "remove past the end")
 s:clear()
 eq(s:property(0), nil, "cleared")
 eq(s == world_state(), true, "cleared: hash 0")
 "##,
-    )
+    )?;
+    access_violation(
+        "local s = world_state() s:add_property(world_property(1, true)) s:remove_property(2)",
+    )?;
+    access_violation("world_state():remove_property(0)")
 }
 
 /// Section 3: the property store.
@@ -258,9 +277,19 @@ st:set_property(8, false)
 st:set_property(7, false)
 eq(st:property(7), false, "replaced")
 eq(st:property(8), false, "appended")
-raises(function() st:property(9) end, "#1222", "an id not stored")
+raises(function() st:property(9) end, "#1698", "an id not stored: leftover memory")
+-- A planner's setup empties its store without clearing it.
+local pl = action_planner()
+pl:setup(obj(10))
+pl.storage:set_property(3, false)
+pl.storage:set_property(4, true)
+pl:setup(obj(10))
+eq(pl.storage:property(4), false, "past the end: the first pair before setup")
+pl.storage:set_property(5, true)
+raises(function() pl.storage:property(4) end, "#1698", "an add since")
 "##,
-    )
+    )?;
+    access_violation("property_storage():property(1)")
 }
 
 /// Section 4: evaluators, their defaults and overrides.
@@ -307,7 +336,6 @@ a:set_weight(-1)
 eq(a:weight(), 65535, "unsigned")
 a:add_precondition(world_property(3, true))
 a:add_effect(world_property(4, true))
-raises(function() a:remove_effect(5) end, "#1222", "remove_effect past the end")
 a:remove_effect(1)
 a:remove_precondition(3)
 eq(action_base(obj(10)).object:id(), 10, "(object)")
@@ -329,7 +357,10 @@ probe = a
     });
     ensure(got == Some((1234, false, 0, 0)), || {
         format!("start time, flag, conditions: {got:?}")
-    })
+    })?;
+    access_violation(
+        "local a = action_base() a:add_effect(world_property(4, true)) a:remove_effect(5)",
+    )
 }
 
 /// Section 6.2: the planner's members.
@@ -341,8 +372,14 @@ fn planner_members() -> Result<(), String> {
         r##"
 local pl = action_planner()
 eq(pl:initialized(), false, "not initialized")
-raises(function() pl:current_action_id() end, "#1222", "before setup")
-raises(function() pl:actual() end, "#1222", "actual before setup")
+raises(function() pl:current_action_id() end, "#1698", "before setup")
+raises(function() pl:actual() end, "#1698", "actual before setup")
+raises(function() return pl.object end, "#1698", "object before setup")
+raises(function() pl:update() end, "#1698", "update before setup")
+raises(function() pl:add_action(1, test_action("z")) end, "#1698", "add_action before setup")
+local g1 = world_state() g1:add_property(world_property(1, true))
+pl:set_goal_world_state(g1)
+eq(pl:actual(), false, "before setup: a new goal clears actual")
 pl:setup(obj(10))
 eq(pl.object:id(), 10, "object")
 eq(pl:current_action_id(), 4294967295, "none")
@@ -356,22 +393,31 @@ eq(a.storage:property(3), true, "and store")
 eq(pl:actual(), false, "add_action: not actual")
 eq(pl:action(4), a, "action: the first id at least")
 eq(pl:action(5), a, "action")
-raises(function() pl:action(6) end, "#1222", "action past the end")
-raises(function() pl:add_action(5, test_action("b")) end, "#1213", "an id already there")
+raises(function() pl:action(6) end, "#1698", "action past the end: leftover memory")
+raises(function() pl:add_action(5, test_action("b")) end, "#1696", "an id already there")
 local e = test_eval("e", true)
 pl:add_evaluator(9, e)
 eq(e.object:id(), 10, "add_evaluator sets the evaluator up")
 eq(pl:evaluator(9), e, "evaluator")
-raises(function() pl:evaluator(8) end, "#1222", "evaluator: exactly the id")
+raises(function() pl:evaluator(8) end, "#1698", "evaluator: exactly the id")
 local e2 = property_evaluator_const(false)
 pl:add_evaluator(9, e2)
 eq(pl:evaluator(9), e2, "replaced")
-raises(function() pl:remove_evaluator(8) end, "#1213", "remove_evaluator: the next")
-raises(function() pl:remove_evaluator(10) end, "#1222", "remove_evaluator past the end")
+local e3 = test_eval("e3", true)
+pl:add_evaluator(3, e3)
+pl:remove_evaluator(3)
+eq(pl:evaluator(4), e2, "past the end after a removal: a copy of the last")
 pl:remove_evaluator(9)
+local none = pl:evaluator(8)
+eq(none ~= nil and not rawequal(none, e2), true, "past the end after removing the last: a handle to no object")
 raises(function() pl:clear() end, "#1213", "clear with parts")
+local a7 = test_action("a7")
+pl:add_action(7, a7)
 pl:remove_action(4)
-raises(function() pl:remove_action(4) end, "#1222", "remove_action past the end")
+eq(pl:action(8), a7, "remove_action: the first id at least; then a copy of the last")
+pl:remove_action(7)
+local no_action = pl:action(8)
+eq(no_action ~= nil and not rawequal(no_action, a7), true, "a handle to no action")
 pl:clear()
 -- set_goal_world_state's rule.
 local q = action_planner() q:setup(obj(10))
@@ -383,7 +429,25 @@ q:set_goal_world_state(world_state())
 eq(q:actual(), true, "the same goal")
 eq(action_planner.update ~= nil, true, "the default update")
 "##,
-    )
+    )?;
+    let planner = "local pl = action_planner() pl:setup(obj(10)) ";
+    access_violation(&format!("{planner} pl:action(1)"))?;
+    access_violation(&format!("{planner} pl:evaluator(1)"))?;
+    access_violation(&format!(
+        "{planner} pl:add_evaluator(9, test_eval('a', true)) pl:remove_evaluator(8)"
+    ))?;
+    access_violation(&format!(
+        "{planner} pl:add_evaluator(9, test_eval('a', true)) pl:remove_evaluator(10)"
+    ))?;
+    access_violation(&format!(
+        "{planner} pl:add_action(3, test_action('a')) pl:remove_action(4)"
+    ))?;
+    access_violation(&format!(
+        "{planner} pl:add_evaluator(9, test_eval('a', true)) pl:remove_evaluator(9) pl:evaluator(1):evaluate()"
+    ))?;
+    access_violation(&format!(
+        "{planner} pl:add_action(3, test_action('a')) pl:remove_action(3) local h = pl:action(1) return h.object"
+    ))
 }
 
 /// Section 6.3: an update runs one action, the plan's first.
@@ -412,8 +476,18 @@ pl:update()
 eq(taken(), "e1 e2 e1 e2 fA iB xB", "replans, finalizes A, initializes B")
 eq(pl:current_action():weight(), 1, "current_action")
 e1.value = true
-raises(function() pl:update() end, "#1222", "an empty plan")
+taken()
+pl:update()
+eq(taken(), "e1 e1 xB", "an empty plan: the first id of the last plan with a step")
+pl:setup(obj(10))
+pl:update()
+eq(taken(), "iB xB", "setup keeps the plan's storage")
 "##,
+    )?;
+    // The goal holds from the start: the plan never had a step.
+    access_violation(
+        "local pl = make_planner({{1, true}}) pl:add_evaluator(1, test_eval('1', true)) \
+         pl:add_action(2, test_action('A')) pl:update()",
     )
 }
 
@@ -442,10 +516,22 @@ pl:add_action(4, make_action("C", {{5, true}}, {{1, true}}))
 taken()
 pl:update()
 eq(taken(), "e1 wtruetrue e5 wtruefalse iB xB", "the cheaper route; weight's states")
--- A condition no evaluator gives.
+-- A condition no evaluator gives: the position past the end.
 local q = make_planner({{7, true}})
-raises(function() q:add_action(1, make_action("D", {}, {{7, true}})) q:update() end,
-  "#1222", "no evaluator")
+q:add_evaluator(1, test_eval("1", false))
+q:add_action(1, make_action("D", {}, {{7, true}}))
+raises(function() q:update() end, "#1698", "no evaluator: leftover memory")
+local u = make_planner({{3, true}})
+u:add_evaluator(1, test_eval("1", false))
+u:add_evaluator(4, test_eval("4", false))
+u:add_evaluator(9, test_eval("9", false))
+u:remove_evaluator(1)
+u:add_action(1, make_action("D", {}, {{3, true}}))
+taken()
+u:update()
+eq(taken(), "e9 iD xD", "no evaluator: a copy of the last")
+u:update()
+eq(taken(), "e4 xD", "the actuality test: the first evaluator at least")
 -- No route: the previous plan stays.
 local r = make_planner({{1, true}})
 local e = test_eval("1", false)
@@ -563,7 +649,6 @@ eq(m, obj(10):motivation_action_manager(), "the same planner")
 eq(m.object:id(), 10, "set up with the stalker")
 eq(m:initialized(), false, "not initialized")
 eq(m:current_action_id(), 4294967295, "no current action")
-raises(function() obj(20):motivation_action_manager() end, "#1222", "not a stalker")
 for _, id in ipairs({2, 56, 57, 58, 59, 60}) do
   eq(m:action(id) ~= nil, true, "action " .. id)
 end
@@ -577,7 +662,8 @@ m:add_evaluator(stalker_ids.property_anomaly, property_evaluator_const(false))
 eq(m:evaluator(42):evaluate(), false, "replaced by a constant")
 eq(ef_storage(), ef_storage(), "ef_storage: one object")
 "##,
-    )
+    )?;
+    access_violation("obj(20):motivation_action_manager()")
 }
 
 /// Section 11: the store as a planner saves it.
@@ -593,8 +679,8 @@ fn saving() -> Result<(), String> {
     let loaded = crate::action_planner::PropertyStorage::default();
     loaded.set(300, true);
     ensure(loaded.load(&out) == Some(out.len()), || "loaded".into())?;
-    ensure(*loaded.0.borrow() == [(300, false), (7, true)], || {
-        format!("load sets each pair: {:?}", loaded.0.borrow())
+    ensure(loaded.pairs() == [(300, false), (7, true)], || {
+        format!("load sets each pair: {:?}", loaded.pairs())
     })
 }
 

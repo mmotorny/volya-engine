@@ -86,7 +86,7 @@ fn seen(t: &State, planner: EnginePart) -> Result<Seen, String> {
             })
             .collect(),
         parts: p.actions.iter().map(|a| a.object).collect(),
-        stored: p.storage.0.borrow().clone(),
+        stored: p.storage.pairs(),
         current: p.current_action_id(),
         plan: p.plan.clone(),
     })

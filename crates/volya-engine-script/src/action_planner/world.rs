@@ -145,35 +145,125 @@ impl WorldState {
     }
 }
 
+/// What the position just past a list's last entry holds (6.4).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PastEnd<T> {
+    /// The list has never held an entry, so it has no storage: reading the
+    /// position is an access violation.
+    NoStorage,
+    /// What a removal or an emptying left there.
+    Written(T),
+    /// Leftover memory (unestablished), or, after an entry was added, not
+    /// known: when an add replaces the storage is open (#1698).
+    Leftover,
+}
+
+/// The positions past a list's last entry (6.4): whether the list has
+/// storage, and what the positions from the one just past its end hold,
+/// as far as known; any after them are [`PastEnd::Leftover`].
+#[derive(Clone, Debug)]
+pub struct Beyond<T> {
+    storage: bool,
+    written: Vec<T>,
+}
+
+impl<T> Default for Beyond<T> {
+    fn default() -> Self {
+        Beyond {
+            storage: false,
+            written: Vec::new(),
+        }
+    }
+}
+
+impl<T: Clone> Beyond<T> {
+    /// An entry was added: the list has storage; an add never writes past
+    /// the new last entry but may replace the storage (6.4), so what lies
+    /// past the end is no longer known (#1698).
+    pub fn added(&mut self) {
+        self.storage = true;
+        self.written.clear();
+    }
+
+    /// A removal vacated the position now just past the end, which keeps
+    /// `held` (6.4).
+    pub fn vacated(&mut self, held: T) {
+        self.written.insert(0, held);
+    }
+
+    /// The list, whose entries were `entries`, was emptied without being
+    /// cleared (6.4): its positions keep what they held.
+    pub fn emptied(&mut self, entries: impl IntoIterator<Item = T>) {
+        let mut written: Vec<T> = entries.into_iter().collect();
+        written.append(&mut self.written);
+        self.written = written;
+    }
+
+    /// What the position just past the end holds.
+    pub fn past_end(&self) -> PastEnd<T> {
+        match self.written.first() {
+            _ if !self.storage => PastEnd::NoStorage,
+            Some(t) => PastEnd::Written(t.clone()),
+            None => PastEnd::Leftover,
+        }
+    }
+}
+
 /// A property store (3): (id, value) pairs in the order added, shared by
 /// the planner that owns it and the parts it hands it to.
 #[derive(Clone, Debug, Default)]
-pub struct PropertyStorage(pub Rc<RefCell<Vec<(u32, bool)>>>);
+pub struct PropertyStorage(pub Rc<RefCell<Pairs>>);
+
+/// A store's pairs and the positions past them (3, 6.4).
+#[derive(Clone, Debug, Default)]
+pub struct Pairs {
+    pub pairs: Vec<(u32, bool)>,
+    pub beyond: Beyond<(u32, bool)>,
+}
 
 impl PropertyStorage {
     /// `set_property` (3): the id's value replaced, else appended.
     pub fn set(&self, id: u32, value: bool) {
-        let mut pairs = self.0.borrow_mut();
-        match pairs.iter_mut().find(|(i, _)| *i == id) {
+        let mut store = self.0.borrow_mut();
+        match store.pairs.iter_mut().find(|(i, _)| *i == id) {
             Some(pair) => pair.1 = value,
-            None => pairs.push((id, value)),
+            None => {
+                store.pairs.push((id, value));
+                store.beyond.added();
+            }
         }
     }
 
     /// `property` (3): the id's value, `None` for an id not stored.
     pub fn get(&self, id: u32) -> Option<bool> {
-        self.0.borrow().iter().find(|(i, _)| *i == id).map(|p| p.1)
+        let store = self.0.borrow();
+        store.pairs.iter().find(|(i, _)| *i == id).map(|p| p.1)
     }
 
+    /// The pair just past the last (3, 6.4), which `property` reads for an
+    /// id not stored.
+    pub fn past_end(&self) -> PastEnd<(u32, bool)> {
+        self.0.borrow().beyond.past_end()
+    }
+
+    /// The pairs, in order.
+    pub fn pairs(&self) -> Vec<(u32, bool)> {
+        self.0.borrow().pairs.clone()
+    }
+
+    /// Empties the store without clearing it, as a planner's `setup` does
+    /// (3, 6.4).
     pub fn clear(&self) {
-        self.0.borrow_mut().clear();
+        let mut store = self.0.borrow_mut();
+        let pairs = std::mem::take(&mut store.pairs);
+        store.beyond.emptied(pairs);
     }
 
     /// The store as a planner saves it (11): a 32-bit count, then each
     /// pair's id (32 bits) and value (8 bits), little-endian as save
     /// packets are.
     pub fn save(&self, out: &mut Vec<u8>) {
-        let pairs = self.0.borrow();
+        let pairs = &self.0.borrow().pairs;
         out.extend_from_slice(&(pairs.len() as u32).to_le_bytes());
         for (id, value) in pairs.iter() {
             out.extend_from_slice(&id.to_le_bytes());
