@@ -303,7 +303,7 @@ const MOVIES: &str = r#"<intro_logo>
   <video_wnd x="0" y="0" width="1024" height="768" stretch="1"><texture x="0" y="0" width="512" height="288">intro\intro_stalker</texture></video_wnd></item>
 </intro_game>"#;
 
-const STRINGS: [(&str, &str); 27] = [
+const STRINGS: [(&str, &str); 28] = [
     // The PDA's tab captions (pda-window.md 3.1).
     ("pda_btn_quests", "Задачи"),
     ("pda_btn_map", "План"),
@@ -328,6 +328,8 @@ const STRINGS: [(&str, &str); 27] = [
     ("ui_mm_credits", "Титры"),
     ("ui_mm_quit2windows", "Выйти в Windows"),
     ("ui_mm_novice", "Новичок"),
+    // A manual save's HUD message (save-load-screens.md 8.3).
+    ("st_game_saved", "игра сохранена"),
     ("ui_mm_stalker", "Сталкер"),
     ("ui_mm_veteran", "Ветеран"),
     ("ui_mm_master", "Мастер"),
@@ -392,6 +394,12 @@ pub fn tree() -> MemVfs {
             .into(),
     );
     add(&format!("{c}ui/message_box.xml"), message_boxes().into());
+    // A manual save's HUD message static (save-load-screens.md 8.3).
+    add(
+        &format!("{c}ui/ui_custom_msgs.xml"),
+        br#"<w><game_saved x="100" y="730" width="800" height="30"><text font="graffiti22" r="240" g="217" b="182" a="255" align="c"/></game_saved></w>"#
+            .into(),
+    );
     add(
         &format!("{c}ui/ui_mm_save_dlg.xml"),
         save_load_dialog(true).into(),

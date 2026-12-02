@@ -7,7 +7,7 @@
 // few video modes (`level_stats`), transcoding costs where textures are
 // transcoded; a talk with the trader started and ended; the trader's locked
 // door stopping the player, its hint shown; the console's save written to
-// the saved-games folder.
+// the saved-games folder with its HUD message.
 
 import { assert, assertEqual, skip } from "./harness.js";
 import {
@@ -479,7 +479,7 @@ export const tests = {
     return `talked with ${name} (object ${trader}), ${sweeps} sweeps to aim`;
   },
 
-  "the console's save writes <name>.sav to the saved-games folder: listed at once, written to OPFS, read back as a save; the name remembered as the last save": async () => {
+  "the console's save writes <name>.sav to the saved-games folder: listed at once, written to OPFS, read back as a save; the name remembered as the last save; the HUD's game_saved message for 3 s of play": async () => {
     needsGame();
     if (coarse()) skip("typed on the desktop keyboard: the touch screen's console has its own test");
     await until((s) => s.phase === "level" && !s.intro && !s.menu && !s.talk, "the level's controls");
@@ -487,10 +487,15 @@ export const tests = {
     key("Backquote");
     await until((s) => s.console.open, "the console");
     let f;
+    // save-load-screens.md 8.3: the HUD's message in the static `game_saved`.
+    const saved = (s) => s.custom_statics?.includes("game_saved");
+    let shown;
     try {
       for (const code of ["KeyS", "KeyA", "KeyV", "KeyE", "Space", "KeyP", "KeyR", "KeyO", "KeyB", "KeyE"]) key(code);
       await until((s) => s.console.line === "save probe", "the typed line");
       key("Enter");
+      await until(saved, "the game_saved message");
+      shown = performance.now();
       for (const deadline = performance.now() + 10000; performance.now() < deadline; await sleep(100)) {
         f = await volya.call("debug_saved_file", { path: "probe.sav" });
         if (f.stored) break;
@@ -501,12 +506,17 @@ export const tests = {
       // The kept profile as it was.
       if (f?.stored) await volya.call("debug_delete_saved_file", { path: "probe.sav" });
     }
+    // Gone 3 s of the world clock later; the console's pause, if any, adds
+    // to the real time.
+    await until((s) => !saved(s), "the message gone", 15000);
+    const lasted = performance.now() - shown;
+    assert(lasted > 2500, `shown ${Math.round(lasted)} ms`);
     assert(f.rows.includes("probe") && f.valid, `listed as a valid save: ${JSON.stringify(f)}`);
     assertEqual(f.last_save, "probe", "the last save");
     assert(f.stored > 0 && f.same, `in OPFS as the game reads it: ${f.stored} bytes, same ${f.same}`);
     assertEqual(f.save.spawn, "all", "the spawn file");
     assert(f.save.records > 1, `${f.save.records} records`);
-    return `probe.sav: ${f.stored} bytes, ${f.save.records} records, game time ${f.save.game_time_ms} ms`;
+    return `probe.sav: ${f.stored} bytes, ${f.save.records} records, game time ${f.save.game_time_ms} ms; message ${Math.round(lasted)} ms`;
   },
 
   "the physics world: made with the level, stepped 100 times a second of play": async () => {

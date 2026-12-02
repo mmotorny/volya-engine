@@ -4434,6 +4434,89 @@ mod tests {
         assert_eq!(app.console().last_save(), None);
     }
 
+    /// The text of the save's HUD message while it shows.
+    fn game_saved(app: &App) -> Option<String> {
+        (app.custom_statics.entries().iter())
+            .find(|e| e.name == crate::custom_statics::GAME_SAVED)
+            .map(|e| e.text.clone())
+    }
+
+    /// save-load-screens.md 8.3: after `save N` the HUD shows
+    /// "<st_game_saved>: N" in the static `game_saved`, drawn in its
+    /// rectangle, colour and alignment, for 3 s of the world clock, which
+    /// stands still under the menu; a new save's message replaces it and
+    /// restarts the 3 s. A refused save shows none (sav.md 1.4 step 1).
+    #[test]
+    fn save_shows_the_game_saved_message_for_three_seconds_of_play() {
+        let (tree, mut app, mut input, mut audio) = in_level_with_inventory();
+        app.exec("save a:b");
+        app.update(&tree, 32.0, &mut input, &mut audio);
+        assert_eq!(game_saved(&app), None, "refused");
+        app.exec("save Probe");
+        app.update(&tree, 48.0, &mut input, &mut audio);
+        let start = app.global_clock.now();
+        // The name as the command receives it: the console lower-cases
+        // its argument (TODO(#1469): the case 8.3 gives).
+        assert_eq!(game_saved(&app).as_deref(), Some("игра сохранена: probe"));
+        let AppState::Level { custom_statics, .. } = app.state() else {
+            panic!("not in the level")
+        };
+        assert_eq!(custom_statics, ["game_saved"]);
+        let scene = app.scene(&tree, Resolution::new(1024, 768)).unwrap();
+        let glyphs: Vec<_> = (scene.sprites.iter())
+            .filter(|s| s.layer == crate::custom_statics::LAYER)
+            .collect();
+        // A glyph for each of "игра сохранена: probe"'s characters.
+        assert_eq!(glyphs.len(), "игра сохранена: probe".chars().count());
+        let colour = volya_engine_formats::ui::Color::rgba(240, 217, 182, 255);
+        let first = glyphs[0].color;
+        assert!(glyphs.iter().all(|g| g.color == colour), "{first:?}");
+        let xs = glyphs.iter().flat_map(|g| g.corners.iter().map(|c| c[0]));
+        let (left, right) = xs.fold((f32::MAX, f32::MIN), |(l, r), x| (l.min(x), r.max(x)));
+        assert!(left > 100.0 && right < 900.0, "{left}..{right}");
+        // Centred in (100, 730, 800, 30): equal margins either side.
+        let (margin_left, margin_right) = (left - 100.0, 900.0 - right);
+        assert!((margin_left - margin_right).abs() < 1.0, "{left}..{right}");
+        let ys = glyphs.iter().flat_map(|g| g.corners.iter().map(|c| c[1]));
+        let top = ys.fold(f32::MAX, f32::min);
+        assert!((730.0..760.0).contains(&top), "{top}");
+
+        // Under the menu the world clock stands still: still shown after
+        // returning to the game.
+        app.exec("main_menu on");
+        app.update(&tree, 1048.0, &mut input, &mut audio);
+        assert!(menu_open(&app));
+        app.update(&tree, 20_000.0, &mut input, &mut audio);
+        app.exec("main_menu off");
+        app.update(&tree, 20_016.0, &mut input, &mut audio);
+        assert!(!menu_open(&app));
+        assert!(app.global_clock.now() < start + 3000);
+        assert!(game_saved(&app).is_some(), "the paused time is not counted");
+        // A new save replaces the message and restarts its 3 s.
+        app.exec("save second");
+        app.update(&tree, 20_032.0, &mut input, &mut audio);
+        let restart = app.global_clock.now();
+        let mut t = 20_032.0;
+        while app.global_clock.now() < start + 3100 {
+            t += 16.0;
+            app.update(&tree, t, &mut input, &mut audio);
+        }
+        assert_eq!(game_saved(&app).as_deref(), Some("игра сохранена: second"));
+        assert_eq!(app.custom_statics.entries().len(), 1, "replaced");
+        while app.global_clock.now() < restart + 2900 {
+            assert!(game_saved(&app).is_some());
+            t += 16.0;
+            app.update(&tree, t, &mut input, &mut audio);
+        }
+        for _ in 0..20 {
+            t += 16.0;
+            app.update(&tree, t, &mut input, &mut audio);
+        }
+        assert_eq!(game_saved(&app), None, "gone 3 s after the save");
+        let scene = app.scene(&tree, Resolution::new(1024, 768)).unwrap();
+        assert!(!(scene.sprites.iter()).any(|s| s.layer == crate::custom_statics::LAYER));
+    }
+
     /// Console actions (console_actions.rs): a bound key's `main_menu`
     /// opens the in-game menu, `main_menu off` closes it, `disconnect`
     /// leaves the game for the title menu.

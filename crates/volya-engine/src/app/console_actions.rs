@@ -12,6 +12,7 @@ use crate::audio::AudioOut;
 use crate::core::console::{ActionLine, DIFFICULTIES};
 use crate::core::diagnostics;
 use crate::core::input::Input;
+use crate::custom_statics;
 use crate::saved_games::{FORBIDDEN, quick_save_name, save_path};
 use crate::scripts::SERVER_OPTIONS;
 use crate::title_menu::TitleMenu;
@@ -286,10 +287,23 @@ impl App {
             "" => quick_save_name(),
             n => n.to_owned(),
         };
-        // TODO(#1436): the HUD message `game_saved` (save-load-screens.md
-        // 8.3) and TODO(#1421): the picture `<N>.dds` (8.4) follow the
-        // save request whatever the writer did (sav.md 1.4).
-        self.write_game(name);
+        // The HUD message `game_saved` (save-load-screens.md 8.3) and
+        // TODO(#1421): the picture `<N>.dds` (8.4) follow the save request
+        // whatever the writer did (sav.md 1.4).
+        self.write_game(name.clone());
+        self.game_saved_message(&name);
+    }
+
+    /// save-load-screens.md 8.3: the HUD shows `<translation of
+    /// st_game_saved>: <N>`, `N` as given, in the static `game_saved` until
+    /// 3 s of the world clock from now, a new save message replacing the
+    /// previous one and restarting the 3 s.
+    fn game_saved_message(&mut self, name: &str) {
+        let translation = self.data.strings.get(custom_statics::GAME_SAVED_TEXT);
+        let text = format!("{translation}: {name}");
+        let seconds = self.global_clock.now() as f32 / 1000.0;
+        let end = seconds + custom_statics::SAVE_MESSAGE_SECONDS;
+        (self.custom_statics).set_single(custom_statics::GAME_SAVED, text, end);
     }
 
     /// The writer (sav.md 1.4) for save `name` of the running game: `name`
