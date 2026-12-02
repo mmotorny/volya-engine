@@ -195,10 +195,7 @@ fn the_keys_and_motions_are_read() {
 fn taking_out_shows_the_throwable() {
     let mut r = Rig::new(&["grenade_f1", "bolt"]);
     let g = r.t(1);
-    assert_eq!(
-        (g.state, g.visible, g.model_hidden),
-        (SHOWING, false, false)
-    );
+    assert_eq!((g.state, g.visible, g.hud.hidden), (SHOWING, false, false));
     assert_eq!(g.played.as_ref().unwrap().motion, "draw");
     assert!(!g.played.as_ref().unwrap().mixing && g.busy);
     assert_eq!(g.report_due(), Some(1000 + 367));

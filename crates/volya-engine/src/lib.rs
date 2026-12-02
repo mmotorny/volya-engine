@@ -29,6 +29,7 @@ pub mod detector;
 pub mod dialog;
 pub mod draw;
 pub mod dropped_items;
+pub mod first_person_models;
 #[cfg(test)]
 mod fixture;
 pub mod footsteps;

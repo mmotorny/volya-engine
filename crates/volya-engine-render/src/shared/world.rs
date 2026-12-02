@@ -510,7 +510,27 @@ pub struct WorldFrame {
     /// world frame (`docs/architecture/vr.md` §Stereo rendering); `None` for
     /// a single-view frame.
     pub stereo: Option<[crate::xr::EyeView; 2]>,
+    /// The first-person models submitted (hud-first-person-model.md 5.3);
+    /// `None` submits none.
+    pub first_person: Option<FirstPersonFrame>,
 }
+
+/// The first-person list of a frame (hud-first-person-model.md 5.3): its
+/// draws, each placed by its transform *H*, drawn first in the frame
+/// after the depth clear with `projection` (view-projection.md 4) and the
+/// depth range [0, 0.02], without a frustum test; a strict-sorted one is
+/// drawn in the frame's strict-sorted step with the frame's projection
+/// instead. They are left out of every other pass of the frame.
+#[derive(Clone, Debug, PartialEq)]
+pub struct FirstPersonFrame {
+    pub projection: Mat4,
+    /// Indices among the draws the world was created with.
+    pub draws: Vec<usize>,
+}
+
+/// The upper end of the depth range the first-person list is drawn with
+/// (hud-first-person-model.md 5.3 step 2).
+pub const FIRST_PERSON_DEPTH: f32 = 0.02;
 
 /// Active camera parameters for one world pass (the primary view of a
 /// [`WorldFrame`], or one stereo [`crate::xr::EyeView`]).

@@ -30,6 +30,7 @@ pub mod dialogs;
 pub mod display;
 pub mod evaluation_functions;
 pub mod file_cache;
+pub mod first_person_model;
 pub mod footsteps;
 pub mod glows;
 pub mod head_bone_turning;

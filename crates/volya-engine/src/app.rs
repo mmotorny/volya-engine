@@ -1057,7 +1057,8 @@ fn geometry_lod(console: &Console) -> [f32; 3] {
 /// (`supersample`, as the device was last made or reset with), the view
 /// distance, the geometry detail level (object-detail-level.md 1) and the
 /// grass density (detail-objects.md 7), with `wind` the wind's strength,
-/// and the physics values (physics-world.md 2.3, 2.4).
+/// the physics values (physics-world.md 2.3, 2.4) and `hud_weapon`
+/// (hud-first-person-model.md 5.1).
 pub fn level_settings(
     level: &mut LevelScreen,
     console: &Console,
@@ -1079,6 +1080,8 @@ pub fn level_settings(
     level.set_geometry_lod(lod, a, b);
     level.set_detail_settings(console.number("r__detail_density"), wind);
     level.set_physics_settings(PhysicsSettings::from_console(console));
+    // hud-first-person-model.md 5.1: HUD flag 0x04.
+    level.set_hud_weapon(console.on("hud_weapon"));
 }
 
 /// What a frame takes from the console besides the display colour's ramp

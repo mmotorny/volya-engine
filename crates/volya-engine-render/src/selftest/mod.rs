@@ -138,6 +138,11 @@ const CHECKS: &[(&str, Run)] = &[
     ("placed draws hide, show and move", |m| {
         Box::pin(world::placed_draws_hide_show_and_move(m))
     }),
+    ("first-person models draw first in their depth range", |m| {
+        Box::pin(world::first_person_models_draw_first_in_their_depth_range(
+            m,
+        ))
+    }),
     ("environment-mapped models", |m| {
         Box::pin(world::environment_mapped_models(m))
     }),

@@ -22,8 +22,8 @@ use crate::particles::{
 use crate::present::{Presentation, ScreenEffects};
 use crate::sky::{SkyFrame, SkySection, SkyTextures};
 use crate::world::{
-    Blend, LightElement, LightPass, LightProgram, LightTextures, Mat4, ObjectGeometry, Program,
-    Surface, TreeLight, WorldLight, model_vertex,
+    Blend, FirstPersonFrame, LightElement, LightPass, LightProgram, LightTextures, Mat4,
+    ObjectGeometry, Program, Surface, TreeLight, WorldLight, model_vertex,
 };
 use crate::{DrawList, Renderer, Texture, World, WorldDraw, WorldFrame};
 
@@ -250,6 +250,7 @@ fn frame(world: World, sky: Option<SkyFrame>) -> WorldFrame {
         geometry_lod: 1.0,
         drawn: None,
         stereo: None,
+        first_person: None,
     }
 }
 
@@ -936,6 +937,76 @@ pub async fn placed_draws_hide_show_and_move(make: Make<'_>) -> Outcome {
     // A draw left out, or beyond the list, is ignored.
     r.place_draw(&world, 0, &IDENTITY, [0.0; 4]);
     r.place_draw(&world, 7, &IDENTITY, [0.0; 4]);
+    Ok(String::new())
+}
+
+/// The first-person list (hud-first-person-model.md 5.3): a world object
+/// (red) and a first-person one (green), each the screen-covering triangle
+/// of [`object_geometry`], self-lit. The first-person draw is drawn first
+/// with its own projection in the depth range [0, 0.02] and left out of
+/// the world's steps: behind the red at depth 5 it still shows; the world
+/// in front of depth 0.02 (nearer than about 0.102 m here) still covers
+/// it; with its projection moving it off the centre, the red shows there,
+/// it not being drawn again by the world's steps.
+pub async fn first_person_models_draw_first_in_their_depth_range(make: Make<'_>) -> Outcome {
+    let mut r = make();
+    let red = r.create_rgba_texture(1, 1, &[255, 0, 0, 255]);
+    let green = r.create_rgba_texture(1, 1, &[0, 255, 0, 255]);
+    let g = geom(Layout::VertexLit, 0, 0, [0; 8]);
+    let surfaces = [
+        surface(Program::ModelSelfLight, Some(red)),
+        surface(Program::ModelSelfLight, Some(green)),
+    ];
+    let world_at = |r: &mut Renderer, z: f32| {
+        let draws = [
+            object_draw_at(0, [0.0; 4], z),
+            WorldDraw {
+                sphere: [0.0, 0.0, 5.0, 10.0],
+                ..object_draw_at(1, [0.0; 4], 5.0)
+            },
+        ];
+        r.create_world_with(&g, &object_geometry(TOWARDS), &surfaces, &draws, None)
+            .map_err(fail("world"))
+    };
+    let world = world_at(&mut r, 1.0)?;
+    let plain = frame(world.clone(), None);
+    let projection = plain.projection;
+    expect_near(
+        centre(&mut r, plain).await?,
+        [255, 0, 0],
+        "without the list",
+    )?;
+    let first_person = |world: World, projection: Mat4| WorldFrame {
+        first_person: Some(FirstPersonFrame {
+            projection,
+            draws: vec![1],
+        }),
+        ..frame(world, None)
+    };
+    expect_near(
+        centre(&mut r, first_person(world.clone(), projection)).await?,
+        [0, 255, 0],
+        "drawn first, in front of the world",
+    )?;
+    // Clip x moved by 4 w: the green triangle (x + y < 6 at depth 1, in
+    // view units) starts right of the screen.
+    let mut moved = projection;
+    for row in &mut moved {
+        row[0] += 4.0 * row[3];
+    }
+    expect_near(
+        centre(&mut r, first_person(world, moved)).await?,
+        [255, 0, 0],
+        "its own projection, not drawn again",
+    )?;
+    // The world at depth 0.1001 is at depth about 0.001, in front of the
+    // first-person list's 0.0196.
+    let near = world_at(&mut r, 0.1001)?;
+    expect_near(
+        centre(&mut r, first_person(near, projection)).await?,
+        [255, 0, 0],
+        "the depth range [0, 0.02]",
+    )?;
     Ok(String::new())
 }
 

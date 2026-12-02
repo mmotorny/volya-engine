@@ -19,10 +19,11 @@
 //! grenade at once: our choices, the spec leaving when they come back
 //! unestablished (12). A change of the player's sprint flag does nothing
 //! to a throwable (2).
+//! The motions played are started on the first-person model through the
+//! throwable's hud state ([`HudState`], hud-first-person-model.md), which
+//! the level's first-person model takes and places.
 // TODO(#1712): the review gaps: a thrown grenade's own physics shell
-// deleted before 6.2, the first-person model placed from the player's
-// camera in each client update. TODO(#196): the first-person model's
-// playback of what is played.
+// deleted before 6.2.
 
 use std::collections::VecDeque;
 use std::io;
@@ -31,6 +32,7 @@ use std::sync::Arc;
 use crate::character::active_slot::HandKind;
 use crate::character::inventory::{GRENADE_SLOT, Inventory, InventoryItem, Place};
 use crate::config::{Config, value};
+use crate::first_person_model::HudState;
 
 use super::{Cycle, ModelCycles, Played, WeaponAction};
 
@@ -250,10 +252,10 @@ pub struct Throwable {
     pub thrown: bool,
     /// The visible flag.
     pub visible: bool,
-    /// The first-person model's hidden mark.
-    pub model_hidden: bool,
-    /// What the first-person model last started (the holder is the player,
-    /// so its model is active, weapon-states.md 3.2).
+    /// The first-person model's hud state and marks
+    /// (hud-first-person-model.md 1.3, 2).
+    pub hud: HudState,
+    /// The motion last played.
     pub played: Option<Played>,
     /// Its keys and motions, once loaded; without them it plays nothing
     /// and its forces are 0.
@@ -291,7 +293,7 @@ impl Throwable {
             held: None,
             thrown: false,
             visible: false,
-            model_hidden: true,
+            hud: HudState::new(),
             played: None,
             config: None,
             effects: Vec::new(),
@@ -349,7 +351,7 @@ impl Throwable {
         self.request(SHOWING);
         self.state = IDLE;
         self.next = IDLE;
-        self.model_hidden = false;
+        self.hud.hidden = false;
     }
 
     /// **Put away** (2): a grenade first runs section 7, requests hiding,
@@ -373,7 +375,7 @@ impl Throwable {
         self.request(HIDING);
         self.state = HIDDEN;
         self.next = HIDDEN;
-        self.model_hidden = true;
+        self.hud.hidden = true;
     }
 
     /// The force indicator's progress (9): in throw idle with the throw
@@ -483,7 +485,7 @@ impl Throwable {
                     self.effects.push(Effect::ThrownHidden);
                 }
                 self.report = None;
-                self.model_hidden = true;
+                self.hud.hidden = true;
                 // It has a holder: invisible and disabled.
                 self.visible = false;
                 self.busy = false;
@@ -609,6 +611,7 @@ impl Throwable {
             return;
         };
         let delay = cycle.delay();
+        self.hud.play(&cycle.name, mixing);
         self.played = Some(Played {
             motion: cycle.name.clone(),
             mixing,

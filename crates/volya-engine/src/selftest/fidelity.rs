@@ -171,6 +171,9 @@ async fn new_game(
     while now < end {
         now = (now + if now < fine { COARSE_MS } else { FINE_MS }).min(end);
         samplers.follow(&console);
+        // As the app before each update: the motion lists, keys and
+        // first-person records of the player's items.
+        (screen.load_weapon_motions(tree, data)).map_err(|e| format!("weapons: {e}"))?;
         let wind = screen.wind();
         app::level_settings(&mut screen, &console, (SIZE, supersample), wind);
         if let Some((eye, angles)) = at {
@@ -194,6 +197,10 @@ async fn new_game(
     if let Some((eye, angles)) = at {
         screen.set_camera(eye, angles);
     }
+    // The capture's frame is the camera recorder's screenshot, drawn with
+    // the whole HUD flag word cleared: no first-person model
+    // (hud-first-person-model.md 5.1; steering-the-original.md 5.1).
+    screen.set_hud_weapon(false);
     let mut scene = screen.scene(SIZE);
     let quality = TextureQuality::new(
         console.number("texture_lod").max(0.0) as u32,

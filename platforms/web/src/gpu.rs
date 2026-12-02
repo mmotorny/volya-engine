@@ -1871,6 +1871,7 @@ pub fn debug_draw_particles(case: &str) -> Result<serde_json::Value, JsValue> {
                 geometry_lod: 1.0,
                 drawn: None,
                 stereo: None,
+                first_person: None,
             }),
             ..Default::default()
         };
@@ -2045,6 +2046,7 @@ pub fn debug_draw_lights(case: &str) -> Result<serde_json::Value, JsValue> {
                 geometry_lod: 1.0,
                 drawn: None,
                 stereo: None,
+                first_person: None,
             }),
             ..Default::default()
         };
@@ -2220,6 +2222,7 @@ pub fn debug_draw_stereo_world() -> Result<serde_json::Value, JsValue> {
                 geometry_lod: 1.0,
                 drawn: None,
                 stereo: None,
+                first_person: None,
             }),
             ..Default::default()
         };

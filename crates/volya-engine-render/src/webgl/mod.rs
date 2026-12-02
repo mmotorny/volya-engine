@@ -563,6 +563,27 @@ pub(crate) struct KeptChunk {
     pub(crate) index_count: u32,
 }
 
+/// The first-person projection of `frame` for a target of `size`, as the
+/// world's projections are adjusted (`flipped`: for a bottom-up external
+/// framebuffer), for a single view of a frame that is not stereo.
+// TODO(#1861): the first-person models in stereo views.
+fn first_person_projection(
+    frame: &WorldFrame,
+    views: usize,
+    size: (u32, u32),
+    flipped: bool,
+) -> Option<world::Mat4> {
+    let f = frame.first_person.as_ref()?;
+    if views != 1 || frame.stereo.is_some() {
+        return None;
+    }
+    Some(if flipped {
+        world::d3d9_pixel_centres_flipped_y(&f.projection, size)
+    } else {
+        world::d3d9_pixel_centres(&f.projection, size)
+    })
+}
+
 impl Renderer {
     /// A renderer drawing through `gl`.
     pub fn new(gl: Rc<Gl>) -> Self {
@@ -2510,6 +2531,7 @@ impl Renderer {
             .each_ref()
             .map(|c| world::d3d9_pixel_centres_flipped_y(&c.projection, size));
         let prepared = self.prepare_particles(frame, &cams, &projections);
+        let first_person = first_person_projection(frame, N, size, true);
         self.encode_world(
             target,
             size,
@@ -2517,6 +2539,7 @@ impl Renderer {
             prepared_world,
             &cams,
             &projections,
+            first_person.as_ref(),
             prepared.as_ref(),
         );
     }
@@ -2596,6 +2619,7 @@ impl Renderer {
         let drawn = prepared.as_ref().is_some_and(|p| p.distortion_shown);
         let shown = distort.filter(|_| distorted && drawn);
         let depth_retain = distortion_depth_retain(prepared.as_ref(), shown, size);
+        let first_person = first_person_projection(frame, N, size, false);
         self.encode_world(
             world::WorldTarget::Offscreen {
                 framebuffer,
@@ -2607,6 +2631,7 @@ impl Renderer {
             prepared_world,
             cams,
             &projections,
+            first_person.as_ref(),
             prepared.as_ref(),
         );
         let mut scissored_uv = None;

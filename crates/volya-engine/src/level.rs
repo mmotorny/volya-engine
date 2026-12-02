@@ -51,6 +51,7 @@ use crate::core::config::Config;
 use crate::core::detector::DetectorSection;
 use crate::core::dialogs::conditions::DialogFunctions;
 use crate::core::file_cache::{self, CachedFile};
+use crate::core::first_person_model;
 use crate::core::info_portions::InfoPortions;
 use crate::core::input::Input;
 use crate::core::level::{DrawItem, Level};
@@ -104,6 +105,7 @@ use crate::creature_bodies::{CreatureBodies, FrameBodies, PlayerShapes};
 use crate::crosshair::{self, CrosshairRecord, PickShape};
 use crate::data::GameData;
 use crate::detector::{DetectorReport, DetectorSound, PlayerDetectors};
+use crate::first_person_models::{self, FirstPersonModels, FirstPersonScene};
 use crate::footsteps::{self, MaterialPairs, PlayerFootsteps};
 use crate::level_details::{self, DetailsScene, DetailsWorld, LevelDetailObjects};
 use crate::level_doors::{DoorReport, LevelDoors};
@@ -474,6 +476,10 @@ pub struct LevelScreen {
     /// The weapons' motion lists by weapon section, as loaded
     /// ([`LevelScreen::load_weapon_motions`]).
     weapon_motions: HashMap<String, Arc<WeaponMotions>>,
+    /// The first-person models (hud-first-person-model.md).
+    first_person: FirstPersonModels,
+    /// `hud_weapon` (hud-first-person-model.md 5.1: HUD flag 0x04).
+    hud_weapon: bool,
     /// The weapons' firing keys by weapon section, as loaded (`None` for
     /// a class that does not fire, weapon-firing.md 1).
     weapon_fire: HashMap<String, Option<Arc<FireConfig>>>,
@@ -481,8 +487,9 @@ pub struct LevelScreen {
     /// (weapon-zoom.md).
     zoom: LevelZoom,
     /// The weapons' effect keys by weapon section, as loaded, with their
-    /// first-person model's fire bone matrix (shot-effects.md 2, 3.2).
-    weapon_effects: HashMap<String, (Arc<EffectKeys>, crate::core::particles::Matrix)>,
+    /// first-person model's fire bone, its index and bind matrix
+    /// (shot-effects.md 2, 3.2).
+    weapon_effects: HashMap<String, (Arc<EffectKeys>, FireBone)>,
     /// The shot dispersion's keys and the player's state for it
     /// (weapon-dispersion.md).
     dispersion: LevelDispersion,
@@ -769,6 +776,9 @@ pub struct LevelState {
     /// The information portions the player character holds, in list order
     /// (info-portions.md 2).
     pub portions: Vec<String>,
+    /// The hud section of the first-person model drawn
+    /// (hud-first-person-model.md 5), if any.
+    pub first_person_model: Option<String>,
 }
 
 /// The level's placed effects as the engine interface reports them.
@@ -1744,15 +1754,13 @@ fn camera_matrix(view: &crate::core::movement::View) -> crate::core::particles::
     ]
 }
 
-/// The bind matrix of bone `name` of the model file at `path`, the first-
-/// person model of weapon section `section`; a model without it is the
-/// fatal error of shot-effects.md 2.4.
-fn fire_bone(
-    tree: &dyn Vfs,
-    path: &str,
-    name: &str,
-    section: &str,
-) -> io::Result<crate::core::particles::Matrix> {
+/// A first-person model's fire bone: its index and bind matrix.
+type FireBone = (usize, crate::core::particles::Matrix);
+
+/// Bone `name` of the model file at `path`, the first-person model of
+/// weapon section `section`; a model without it is the fatal error of
+/// shot-effects.md 2.4.
+fn fire_bone(tree: &dyn Vfs, path: &str, name: &str, section: &str) -> io::Result<FireBone> {
     let file = vfs::read(tree, path)?;
     let (_, bones) = volya_engine_formats::model::skeleton(&file)?;
     let missing = || {
@@ -1766,7 +1774,7 @@ fn fire_bone(
         .position(|b| b.name == name)
         .ok_or_else(missing)?;
     let pose = volya_engine_formats::model::bind_pose(&bones)?;
-    Ok(pose[i])
+    Ok((i, pose[i]))
 }
 
 /// The effect names weapon sections may show (shot-effects.md 2.1), for
@@ -2130,6 +2138,9 @@ pub struct NewGameLoad {
     held_items: Vec<objects::LevelObject>,
     /// Those of them with a model and their holders, once loaded.
     attached_items: Option<AttachedItems>,
+    /// The first-person models' instances by hud section, once loaded
+    /// ([`crate::first_person_models`]).
+    hud_instances: HashMap<String, usize>,
     spawned: Option<objects::Spawned>,
     /// Keeps each chunk of the objects' own geometry as it is made
     /// ([`NewGameLoad::keep_geometry_with`]); without it the chunks wait
@@ -3040,6 +3051,25 @@ impl NewGameLoad {
                 level_objects.extend(carried.iter().map(|(o, _)| o.clone()));
                 // item-physics.md 4.2: the other items held, after them.
                 level_objects.extend(self.held_items.iter().cloned());
+                // hud-first-person-model.md 1.2: the first-person models
+                // of the hud sections of the player's items and of the
+                // items on the level, last.
+                let huds = {
+                    let character = earlier(self.character.as_ref(), "player character")?;
+                    let sections = (character.inventory.items.iter())
+                        .map(|i| i.config.section.as_str())
+                        .chain((level_objects.iter()).map(|o| o.record.header.section.as_str()));
+                    first_person_models::hud_sections(&data.system, sections)
+                };
+                let player = (level_objects.iter())
+                    .find(|o| o.record.kind() == record::Kind::Player)
+                    .cloned();
+                let huds = if player.is_some() { huds } else { Vec::new() };
+                if let Some(player) = &player {
+                    let hud_objects =
+                        first_person_models::hud_objects(&data.system, player, &huds)?;
+                    level_objects.extend(hud_objects);
+                }
                 let mut spawned = objects::spawn(
                     tree,
                     data,
@@ -3048,6 +3078,10 @@ impl NewGameLoad {
                     self.prefetched.as_ref(),
                     &mut keep,
                 )?;
+                let first_hud = spawned.instances.len() - huds.len();
+                self.hud_instances = (huds.into_iter().enumerate())
+                    .map(|(j, hud)| (hud, first_hud + j))
+                    .collect();
                 level_objects.truncate(own);
                 spawned.chunks = pending;
                 self.attached_items =
@@ -3481,11 +3515,14 @@ impl NewGameLoad {
             .collect();
         let attached_items = earlier(self.attached_items, "objects")?;
         let held: HashSet<u16> = self.held_items.iter().map(|o| o.id).collect();
+        let first_person = FirstPersonModels::new(std::mem::take(&mut self.hud_instances));
         let instances = objects
             .instances
             .iter()
             .enumerate()
-            .filter(|(_, i)| !attached_items.holds(i.id) && !held.contains(&i.id))
+            .filter(|(k, i)| {
+                !attached_items.holds(i.id) && !held.contains(&i.id) && !first_person.holds(*k)
+            })
             .map(|(k, i)| (i.id, k))
             .collect();
         let item_instances = (objects.instances.iter().enumerate())
@@ -3576,6 +3613,8 @@ impl NewGameLoad {
             weapon_fire: HashMap::new(),
             zoom: LevelZoom::default(),
             weapon_effects: HashMap::new(),
+            first_person,
+            hud_weapon: true,
             dispersion: LevelDispersion::default(),
             bullets: LevelBullets {
                 flight: Some(BulletFlight::new(flight)),
@@ -4204,8 +4243,9 @@ impl LevelScreen {
             // weapon-states.md 3.2: the client updates of the player's
             // weapons, after its scheduled update (the pass over the game's
             // objects; our order).
-            // shot-effects.md 3.1: the player's scheduled update sets the
-            // first-person flag of the item in the active slot. The player
+            // shot-effects.md 3.1, hud-first-person-model.md 2: the
+            // player's scheduled update sets the first-person flag of the
+            // item in the active slot. The player
             // is always the current view object, on its first-person
             // camera. TODO(#1762): not while in a holder.
             c.inventory.set_first_person(true);
@@ -4217,10 +4257,6 @@ impl LevelScreen {
                 &mut || random.next_k(),
                 &mut || crt.next_k(),
             );
-            // weapon-zoom.md 5: the aim step of the weapon in the hands, in
-            // its client update after the player's update, which set the
-            // aiming flag (our order: unestablished).
-            (c.inventory).aim_step(self.zoom.aiming, self.player.frame_time());
             // weapon-reloading.md 4.3: the boxes returned rounds make.
             self.boxes_made.extend(c.inventory.take_boxes_made());
             // throwing-hands.md 4: the throwables' client updates, after
@@ -4280,6 +4316,7 @@ impl LevelScreen {
                 (self.object_events).push((c.owner.id, ObjectEvent::Death { killer: None }));
             }
         }
+        self.first_person_frame();
         self.shot_effects_frame();
         self.back |= back;
         tracing::info_span!("engine.simulation").in_scope(|| self.simulate());
@@ -4921,13 +4958,15 @@ impl LevelScreen {
     /// while its first-person flag is set (hud-first-person-model.md 5.1,
     /// 5.2); the effects of weapons that left the inventory end as going
     /// offline (8). An effect name the library lacks is fatal.
-    // TODO(#1858): the first-person model's transform *H* and its posed
-    // fire bone; the camera's matrix and the bone's bind matrix stand in.
+    /// A weapon's first-person points use its model's transform *H* as its
+    /// last placement left it (hud-first-person-model.md 4.1) and its fire
+    /// bone as the model was last posed (its bind matrix before it plays a
+    /// motion); our order: the bones of the previous frame's tracks update,
+    /// the poses following the shot effects in the frame.
     // TODO(#1761): a weapon's own transform, for its world points; a
     // dropped weapon's effects end with it here.
     fn shot_effects_frame(&mut self) {
         let view = self.camera().view;
-        let h = camera_matrix(&view);
         let (frame, dt) = (self.frame, self.frame_time);
         let Some(c) = &mut self.character else {
             return;
@@ -4939,20 +4978,26 @@ impl LevelScreen {
             let Some(w) = item.weapon.as_mut() else {
                 continue;
             };
-            let (Some(effects), Some((keys, bone))) = (
+            let (Some(effects), Some((keys, (index, bind)))) = (
                 self.effects.as_mut(),
                 self.weapon_effects.get(&item.config.section),
             ) else {
                 w.shot_effects.clear_steps();
                 continue;
             };
+            let instance =
+                (w.hud.record.as_ref()).and_then(|r| self.first_person.instance(&r.section));
+            let hud = instance.map(|k| {
+                let posed = self.motions.bone_poses(k).and_then(|p| p.get(*index));
+                (posed.copied().unwrap_or(*bind), w.hud.transform)
+            });
             let mut draw = || random.next_k();
             let mut scene = ShotScene {
                 effects,
                 lights: &mut *lights,
                 frame,
                 mount: Mount {
-                    hud: Some((*bone, h)),
+                    hud,
                     transform: None,
                     held: true,
                 },
@@ -7562,7 +7607,144 @@ impl LevelScreen {
             }
             t.config = self.throw_configs.get(section).cloned();
         }
+        // hud-first-person-model.md 1.1, 1.2: each hud item's record of its
+        // hud section, made once per hud section; its model instance gets
+        // its motions.
+        for item in &mut c.inventory.items {
+            let section = item.config.section.clone();
+            let Some(hud) = item.hud_mut().filter(|h| h.record.is_none()) else {
+                continue;
+            };
+            let Some(name) = first_person_model::hud_section(&data.system, &section) else {
+                continue;
+            };
+            let record = self.first_person.record(&data.system, name)?;
+            if let Some(k) = self.first_person.instance(name) {
+                let objects = &self.world.objects;
+                let m = objects.instances[k].model;
+                let (loaded, names) = (&objects.models[m], &objects.names);
+                let dir = &self.world.dir;
+                (self.motions).animate(k, m, || {
+                    crate::level_motions::model_motions(tree, data, dir, loaded, names)
+                })?;
+            }
+            hud.record = Some(record);
+        }
         Ok(())
+    }
+
+    /// `hud_weapon` (hud-first-person-model.md 5.1).
+    pub fn set_hud_weapon(&mut self, on: bool) {
+        self.hud_weapon = on;
+    }
+
+    /// The first-person models' part of the items' client updates
+    /// (hud-first-person-model.md 3, 4.1, 5.2), after them: the placement
+    /// updates with the player's camera, the draw flag of the weapon in
+    /// the hands, the motions started on the model instances and whether
+    /// each instance's tracks advance (an active item has it).
+    fn first_person_frame(&mut self) {
+        let Some(c) = &mut self.character else {
+            return;
+        };
+        let [r, u, d, e] = camera_matrix(&self.player.view()).map(|row| [row[0], row[1], row[2]]);
+        let camera = first_person_model::CameraFrame {
+            right: r,
+            up: u,
+            direction: d,
+            position: e,
+        };
+        let dt_f = self.player.frame_time();
+        // weapon-zoom.md 5: the weapons' aim steps within it, after the
+        // player's update, which set the aiming flag (our order:
+        // unestablished).
+        let aiming = self.zoom.aiming;
+        (c.inventory).place_first_person_models(
+            camera,
+            aiming,
+            &mut self.first_person.inertia,
+            dt_f,
+        );
+        // 5.2: the weapon sets its draw flag as it is drawn. TODO(#182):
+        // the scope picture (HUD 15).
+        if let Some(id) = c.inventory.in_hands()
+            && let Some(w) = (c.inventory.items.iter_mut())
+                .find(|i| i.id == id)
+                .and_then(|i| i.weapon.as_mut())
+        {
+            w.hud.draw = w.draw_flag(false);
+        }
+        let clock = crate::core::motion_playback::Clock {
+            time_global: self.global_ms as u32,
+            frame: self.frame as u32,
+        };
+        let mut active = HashSet::new();
+        for item in &mut c.inventory.items {
+            let Some(hud) = item.hud_mut() else { continue };
+            let instance =
+                (hud.record.as_ref()).and_then(|r| self.first_person.instance(&r.section));
+            let started = hud.take_started();
+            let Some(k) = instance else { continue };
+            if hud.active {
+                active.insert(k);
+            }
+            // weapon-states.md 3.2 step 2: a cycle on channel 0, without a
+            // notification.
+            for p in started {
+                let Some(a) = self.motions.model_mut(k) else {
+                    break;
+                };
+                let Some(m) = a.motions().cycle(&p.motion) else {
+                    continue;
+                };
+                let start = crate::core::motion_playback::Start {
+                    mixing: p.mixing,
+                    ..crate::core::motion_playback::Start::mixing(None)
+                };
+                if let Err(e) = a.play_cycle(m, start, clock) {
+                    self.fatal.get_or_insert(e.to_string());
+                }
+            }
+        }
+        for k in self.first_person.instances() {
+            self.motions.set_advancing(k, active.contains(&k));
+        }
+    }
+
+    /// The hud state of the item whose first-person model is drawn
+    /// ([`LevelScreen::first_person_scene`]) and its hud section.
+    fn first_person_shown(&self) -> Option<(&first_person_model::HudState, &str)> {
+        if !self.hud_weapon {
+            return None;
+        }
+        let inv = &self.character.as_ref()?.inventory;
+        let item = inv.item(inv.in_hands()?)?;
+        let hud = item.hud()?;
+        if !hud.shown(item.in_hidden_state()) {
+            return None;
+        }
+        Some((hud, hud.record.as_ref()?.section.as_str()))
+    }
+
+    /// The first-person model the frame draws (hud-first-person-model.md
+    /// 5.1, 5.2) for a target `width` × `height`: with `hud_weapon` on
+    /// and the player in first-person view (always, here: no holder,
+    /// TODO(#1057)), the model of the item in the active slot when shown
+    /// with its transform *H*, and the first-person projection
+    /// (view-projection.md 4).
+    fn first_person_scene(&self, width: u32, height: u32) -> Option<FirstPersonScene> {
+        let (hud, section) = self.first_person_shown()?;
+        let instance = self.first_person.instance(section)?;
+        let v = self.player.view();
+        Some(FirstPersonScene {
+            instance,
+            transform: hud.transform,
+            projection: camera::first_person_projection(
+                v.fov_y_degrees.to_radians(),
+                camera::aspect_factor(width, height),
+                self.environment.far_plane,
+            ),
+        })
     }
 
     /// Event 40 through the player (docs/behavior/active-slot.md 6): the
@@ -7952,6 +8134,7 @@ impl LevelScreen {
             stereo: stereo.map(|s| s.eyes),
             head_fade: self.head_fade,
             screen_effects: self.screen_effects,
+            first_person: self.first_person_scene(resolution.width, resolution.height),
             environment: self.environment.clone(),
             // The engine's global time in seconds, single precision: the
             // trees' sway (tree-sway.md 3.1) and the clouds' drift (sky.md).
@@ -8039,7 +8222,16 @@ impl LevelScreen {
                 let p = p.borrow();
                 (p.list(p.player()).iter()).map(|k| k.id.clone()).collect()
             }),
+            first_person_model: self.first_person_shown().map(|(_, hud)| hud.to_owned()),
         }
+    }
+
+    /// Places the player's feet at `position`, its view's angles kept
+    /// (tests).
+    pub fn place_player(&mut self, position: Vec3) {
+        let angles = self.player.angles();
+        self.player.place(position, angles);
+        self.update_view();
     }
 
     /// The objects' report with the current online objects and drawn
@@ -8473,6 +8665,8 @@ impl LevelScreen {
             weapon_fire: HashMap::new(),
             zoom: LevelZoom::default(),
             weapon_effects: HashMap::new(),
+            first_person: FirstPersonModels::default(),
+            hud_weapon: true,
             dispersion: LevelDispersion::default(),
             bullets: LevelBullets::default(),
             frame_time: 0.0,
@@ -9309,7 +9503,8 @@ mod tests {
               [bullet_manager]\nair_resistance_k = 0.4\n\
               [wpn_ak74_hud]\nvisual = weapons\\ak74_hud\nanim_idle = idle\nanim_reload = reload\n\
               anim_draw = draw\nanim_holster = holster\nanim_shoot = shoot\n\
-              fire_bone = wpn_body\nfire_point = 0\n",
+              fire_bone = wpn_body\nfire_point = 0\n\
+              position = 0, 0, 0.1\norientation = 0, 0, 0\n",
         )
         .unwrap();
         let path = data
@@ -9341,6 +9536,10 @@ mod tests {
             .map(|i| i.weapon.as_ref().unwrap().motions.clone().unwrap())
             .collect();
         assert!(Arc::ptr_eq(&lists[0], &lists[1]), "once per section");
+        // hud-first-person-model.md 1.2: one record per hud section.
+        let record = |i: usize| inv.items[i].hud().unwrap().record.clone().unwrap();
+        assert!(Arc::ptr_eq(&record(0), &record(1)));
+        assert_eq!(record(0).offset[3], [0.0, 0.0, 0.1, 1.0]);
         let draw = lists[0].list(("anim_draw", false)).unwrap();
         let delays: Vec<_> = draw.iter().map(|c| (c.name.as_str(), c.delay())).collect();
         assert_eq!(delays, [("draw", 700), ("draw1", 1201)]);

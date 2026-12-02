@@ -174,6 +174,20 @@ pub fn projection(fov_y: f32, aspect: f32, n: f32, z: f32) -> Mat4 {
     ]
 }
 
+/// The first-person projection's field of view over the applied one
+/// (view-projection.md 4: fixed).
+pub const FIRST_PERSON_FOV: f32 = 0.45;
+
+/// The first-person projection's near value (view-projection.md 4).
+pub const FIRST_PERSON_NEAR: f32 = 0.2;
+
+/// The first-person projection (view-projection.md 4) for the applied
+/// vertical field of view `fov_y` (radians), aspect factor `aspect` and
+/// far value `z`: fov × 0.45, near 0.2, the matrix of section 2.
+pub fn first_person_projection(fov_y: f32, aspect: f32, z: f32) -> Mat4 {
+    projection(fov_y * FIRST_PERSON_FOV, aspect, FIRST_PERSON_NEAR, z)
+}
+
 /// The weight of an environment modifier at `camera`: `(1 − δ/ρ) × π` when
 /// the distance δ to its centre is below its radius ρ (view-projection.md 2.1).
 pub fn modifier_weight(centre: Vec3, radius: f32, power: f32, camera: Vec3) -> Option<f32> {
@@ -272,6 +286,20 @@ mod tests {
         assert!((depth(350.0) - 1.0).abs() < 1e-6);
         let hfov = 2.0 * ((FOV_Y_DEGREES.to_radians() / 2.0).tan() / 0.5625).atan();
         assert!((hfov.to_degrees() - 99.82).abs() < 0.01);
+    }
+
+    #[test]
+    fn the_first_person_projection() {
+        // view-projection.md 4: fov 30.375 at fov 67.5, near 0.2.
+        let p = first_person_projection(67.5f32.to_radians(), 0.75, 100.0);
+        let want = projection(30.375f32.to_radians(), 0.75, 0.2, 100.0);
+        for r in 0..4 {
+            for c in 0..4 {
+                assert!((p[r][c] - want[r][c]).abs() < 1e-5, "{r} {c}");
+            }
+        }
+        let depth = |z: f32| (z * p[2][2] + p[3][2]) / z;
+        assert!(depth(0.2).abs() < 1e-6);
     }
 
     #[test]

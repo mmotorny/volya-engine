@@ -1678,6 +1678,15 @@ mod runtime {
                 )
                 .map(|()| "null".into())
             }
+            // `{position: [x, y, z]}`: the player's feet placed there.
+            #[cfg(feature = "test-ops")]
+            "debug_place_player" => {
+                let position = args
+                    .get("position")
+                    .and_then(|v| serde_json::from_value::<[f32; 3]>(v.clone()).ok())
+                    .ok_or_else(|| JsValue::from_str("position: [x, y, z]"))?;
+                engine::place_player(position).map(|()| "null".into())
+            }
             // `{wear}`: an outfit with night vision put on, or taken away.
             #[cfg(feature = "test-ops")]
             "debug_nightvision_outfit" => {

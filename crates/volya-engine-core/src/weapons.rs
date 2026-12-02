@@ -11,15 +11,13 @@
 //! ([`crate::character::inventory::ItemConfig`]). Firing is [`firing`]'s
 //! (WP-2), reloading [`reloading`]'s (WP-3), zooming [`zoom`]'s (WP-11).
 //!
-//! The holder here is always the player, the level's current view object,
-//! so a weapon's first-person model is always active (3.2 step 2): what it
-//! starts is kept as [`Played`] for the first-person view (HUD 26).
+//! The holder here is always the player, the level's current view object:
+//! a weapon it takes has its first-person model active (3.2 step 2), and
+//! the motions played are started on it through its hud state
+//! ([`HudState`], hud-first-person-model.md), which the level's
+//! first-person model takes.
 //! Event 19 comes back at the weapon's next client update, in the order
 //! sent (our choice: the spec believes within the next frames, section 10).
-// TODO(#196): the first-person model's playback (3.2 step 2 starts the
-// motion on it; its tracks update follows the end report's check), its
-// hidden mark's effect and its no longer being animated when the weapon
-// leaves its holder.
 
 use std::collections::{BTreeMap, VecDeque};
 use std::io;
@@ -29,6 +27,7 @@ use volya_engine_formats::skeletal_motions::{MotionSet, quantize};
 
 use crate::character::inventory::{ADDON_SILENCER, Inventory, InventoryItem, ItemState};
 use crate::config::Config;
+use crate::first_person_model::HudState;
 use crate::motion_playback::{KEY_TIME, STOP_AT_END, speed_value};
 
 pub mod dispersion;
@@ -422,9 +421,6 @@ pub struct Weapon {
     pub zoomed: bool,
     /// The current zoom factor (weapon-zoom.md 1): 67.5 when made.
     pub zoom_factor: f32,
-    /// The first-person model's inertia switch (weapon-zoom.md 4, HUD 26):
-    /// off while zoomed.
-    pub model_inertia: bool,
     /// The binoculars' remembered factor (weapon-zoom.md 4).
     pub remembered_factor: f32,
     /// Its zoom keys, once loaded (weapon-zoom.md 1, 3, 6, 7).
@@ -437,9 +433,11 @@ pub struct Weapon {
     idle_owed: bool,
     /// What zooming handed on to the player's camera manager.
     zoom_events: Vec<ZoomEvent>,
-    /// The first-person model's hidden mark (sections 2, 4.5).
-    pub model_hidden: bool,
-    /// What the first-person model last started.
+    /// The first-person model's hud state and marks (sections 2, 3.2,
+    /// 4.5; hud-first-person-model.md 1.3, 2); its inertia switch is
+    /// weapon-zoom.md 4's.
+    pub hud: HudState,
+    /// The motion last played (3.2).
     pub played: Option<Played>,
     /// The RPG-7's rocket bone shown in the first-person and the world
     /// model (section 7), as of the last state switch.
@@ -497,15 +495,12 @@ impl Weapon {
             slide_open: false,
             zoomed: false,
             zoom_factor: zoom::UNZOOMED,
-            // Our choice: the spec gives the switch no value at creation;
-            // zooming out, the state of a weapon not zoomed, switches it on.
-            model_inertia: true,
             remembered_factor: zoom::UNZOOMED,
             zoom: None,
             saved_zoom: None,
             idle_owed: false,
             zoom_events: Vec::new(),
-            model_hidden: false,
+            hud: HudState::new(),
             played: None,
             rocket_shown: (false, false),
             motions: None,
@@ -557,7 +552,7 @@ impl Weapon {
         self.request(SHOWING);
         self.state = IDLE;
         self.next = IDLE;
-        self.model_hidden = false;
+        self.hud.hidden = false;
     }
 
     /// **Put away** (section 2, single play): *hiding* requested, the
@@ -569,22 +564,30 @@ impl Weapon {
         self.zoom_out(None);
         self.state = HIDDEN;
         self.next = HIDDEN;
-        self.model_hidden = true;
+        self.hud.hidden = true;
     }
 
     /// **Leaving the holder** (section 2, dropped): the first-person model
-    /// marked hidden, firing stops (WP-2), the busy flag cleared, idle
-    /// requested, not zoomed; the first-person flag cleared
-    /// (hud-first-person-model.md 2).
+    /// no longer animated and marked hidden, its first-person flag
+    /// cleared (hud-first-person-model.md 2), firing stops (WP-2), the
+    /// busy flag cleared, idle requested, not zoomed.
     // TODO(#1748): the holder is told (4.5: the player's shot camera effect
     // ends, WP-5).
     pub fn leave_holder(&mut self) {
         self.shot_effects.first_person = false;
-        self.model_hidden = true;
+        self.hud.left_holder(true);
         self.stop_firing();
         self.busy = false;
         self.request(IDLE);
         self.zoomed = false;
+    }
+
+    /// The draw flag a weapon sets as it is drawn
+    /// (hud-first-person-model.md 5.2): clear while zoomed with zoom
+    /// progress ≥ 1 and a scope picture in use and present
+    /// (`scope_picture`, weapon-zoom.md 5), else set.
+    pub fn draw_flag(&self, scope_picture: bool) -> bool {
+        !(self.zoomed && self.zoom_progress >= 1.0 && scope_picture)
     }
 
     /// Whether the busy flag refuses `action` (section 4): every listed
@@ -703,7 +706,7 @@ impl Weapon {
                 self.stop_firing();
                 self.report = None;
                 self.busy = false;
-                self.model_hidden = true;
+                self.hud.hidden = true;
                 // TODO(#1761): the weapon made invisible with a holder.
                 // TODO(#1748): the holder told (the player's shot camera
                 // effect ends, WP-5).
@@ -727,7 +730,7 @@ impl Weapon {
             HIDING => self.play(("anim_hide", false), true, true, holder),
             HIDDEN => {
                 self.busy = false;
-                self.model_hidden = true;
+                self.hud.hidden = true;
                 // TODO(#1761): made invisible with a holder.
             }
             // TODO(#1763): the attacks of fire (1) and second fire (2).
@@ -880,6 +883,7 @@ impl Weapon {
         };
         let d = (holder.draw)();
         let cycle = &list[d as usize % list.len()];
+        self.hud.play(&cycle.name, mixing);
         self.played = Some(Played {
             motion: cycle.name.clone(),
             mixing,
@@ -1049,22 +1053,6 @@ impl Inventory {
         taken
     }
 
-    /// The aim step (weapon-zoom.md 5) of the weapon in the hands, the one
-    /// whose first-person model the player's view draws (believed, 5),
-    /// with the player's aiming flag `aiming` and display frame time
-    /// `dt_f`.
-    pub fn aim_step(&mut self, aiming: bool, dt_f: f32) {
-        let Some(id) = self.in_hands() else {
-            return;
-        };
-        if let Some(w) = (self.items.iter_mut())
-            .find(|i| i.id == id)
-            .and_then(|i| i.weapon.as_mut())
-        {
-            w.aim_step(aiming, dt_f);
-        }
-    }
-
     /// What the player's weapons' zooming handed on since last taken,
     /// weapon by weapon in inventory order (weapon-zoom.md 4).
     pub fn take_zoom_events(&mut self) -> Vec<ZoomEvent> {
@@ -1138,18 +1126,20 @@ impl Inventory {
         self.item(self.in_hands()?)?.weapon.as_ref()
     }
 
-    /// The player's scheduled update (shot-effects.md 3.1): the first-person
-    /// flag of the item in the active slot, when a weapon, set to whether
-    /// the player is in first-person view.
+    /// The player's scheduled update (shot-effects.md 3.1;
+    /// hud-first-person-model.md 2): the first-person flag of the item in
+    /// the active slot, when a hud item, set to whether the player is in
+    /// first-person view.
     pub fn set_first_person(&mut self, on: bool) {
         let Some(id) = self.in_hands() else { return };
-        if let Some(w) = self
-            .items
-            .iter_mut()
-            .find(|i| i.id == id)
-            .and_then(|i| i.weapon.as_mut())
-        {
+        let Some(item) = self.items.iter_mut().find(|i| i.id == id) else {
+            return;
+        };
+        if let Some(w) = item.weapon.as_mut() {
             w.shot_effects.first_person = on;
+        }
+        if let Some(hud) = item.hud_mut() {
+            hud.first_person = on;
         }
     }
 }

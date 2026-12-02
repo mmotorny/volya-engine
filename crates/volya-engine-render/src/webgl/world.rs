@@ -189,6 +189,8 @@ struct WorldScratch {
     multi_offsets: Vec<i32>,
     early: Vec<StaticBatch>,
     late: Vec<StaticBatch>,
+    /// The first-person list (hud-first-person-model.md 5.3).
+    first_person: Vec<StaticBatch>,
     light_passes: Vec<(u32, bool, std::ops::Range<u32>)>,
     light_batches: Vec<LightBatch>,
     /// Temporary `(range_start, range_end, draw_index, surface)` run buffer.
@@ -221,6 +223,9 @@ pub(crate) struct WorldPrograms {
     pub(crate) sky: SkyPrograms,
     /// The projected light texture (object-projected-light.md 2).
     projector: Projector,
+    /// The frame constants of the first-person list
+    /// (hud-first-person-model.md 5.3).
+    first_person_frame: Buffer,
 }
 
 /// The projected light texture, its depth buffer and its cells' frame
@@ -332,6 +337,7 @@ impl WorldPrograms {
                     ),
                 }
             },
+            first_person_frame: gl.buffer(BufferKind::Uniform, FRAME_BYTES),
         }
     }
 
@@ -837,17 +843,19 @@ fn gather_static_batches(
     flush_owned(&mut pending_owned, out);
 }
 
+#[allow(clippy::too_many_arguments)]
 fn draw_static_batches(
     gl: &Gl,
     programs: &WorldPrograms,
     inner: &Inner,
+    frame: &Buffer,
     batches: &[StaticBatch],
     instances_buf: &Buffer,
     vao_state: &mut [(u32, u64)],
     multiview: bool,
 ) {
     use crate::stats::StaticCall;
-    inner.bind_frame(gl, programs);
+    inner.bind_frame_with(gl, programs, frame);
     let mut state = SurfaceBindState::default();
     for b in batches {
         state.bind_surface(gl, programs, inner, b.surface, multiview);
@@ -1186,8 +1194,13 @@ impl Inner {
 
     /// Binds the frame's constants and the records.
     fn bind_frame(&self, gl: &Gl, programs: &WorldPrograms) {
+        self.bind_frame_with(gl, programs, &self.frame);
+    }
+
+    /// Binds frame constants `frame` and the records.
+    fn bind_frame_with(&self, gl: &Gl, programs: &WorldPrograms, frame: &Buffer) {
         crate::stats::bind_group();
-        gl.bind_uniforms(points::WORLD, &self.frame, 0, FRAME_BYTES);
+        gl.bind_uniforms(points::WORLD, frame, 0, FRAME_BYTES);
         gl.bind_texture(units::RECORDS, &self.draw_texels, &programs.nearest);
         gl.bind_texture(units::BONES, &self.bones.borrow().0, &programs.nearest);
         gl.bind_texture(
@@ -2435,6 +2448,11 @@ pub(crate) enum WorldTarget<'a> {
 /// (`docs/architecture/vr.md` §Stereo rendering, #1321).
 pub(crate) struct PreparedWorldFrame {
     kept: Option<Vec<bool>>,
+    /// The kept draws of the first-person list, strict-sorted ones left
+    /// out (hud-first-person-model.md 5.3 step 3).
+    first_person: Vec<u32>,
+    /// Every kept draw of the frame's first-person models.
+    first_person_all: Vec<u32>,
 }
 
 impl Renderer {
@@ -2452,7 +2470,7 @@ impl Renderer {
         let inner = &frame.world.0;
         let kept_len = inner.spheres.borrow().len();
         // The draws the camera pass keeps, by kept draw.
-        let kept = frame.drawn.as_ref().map(|drawn| {
+        let mut kept = frame.drawn.as_ref().map(|drawn| {
             let mut kept = vec![false; kept_len];
             for (w, k) in inner.kept_of.iter().enumerate() {
                 if let (Some(k), Some(&d)) = (k, drawn.get(w)) {
@@ -2461,7 +2479,31 @@ impl Renderer {
             }
             kept
         });
-        PreparedWorldFrame { kept }
+        // hud-first-person-model.md 5.3: the first-person models' draws
+        // are the first-person list's (a strict-sorted one the strict
+        // step's), no other pass's.
+        let mut first_person_all: Vec<u32> = (frame.first_person.iter())
+            .flat_map(|f| &f.draws)
+            .filter_map(|&w| *inner.kept_of.get(w)?)
+            .collect();
+        first_person_all.sort_unstable();
+        first_person_all.dedup();
+        let strict = inner.strict.borrow();
+        let is_strict = |k: u32| strict.iter().any(|(i, _)| *i == k as usize);
+        let first_person: Vec<u32> = (first_person_all.iter().copied())
+            .filter(|&k| !is_strict(k))
+            .collect();
+        if !first_person.is_empty() {
+            let kept = kept.get_or_insert_with(|| vec![true; kept_len]);
+            for &k in &first_person {
+                kept[k as usize] = false;
+            }
+        }
+        PreparedWorldFrame {
+            kept,
+            first_person,
+            first_person_all,
+        }
     }
 
     /// Draws the world pass of `frame` into `target` (`ssa_min` and
@@ -2472,7 +2514,9 @@ impl Renderer {
     /// `ssa_min` (`may_show_multiview`) and evaluates progressive mesh detail
     /// windows and back-to-front strict sorting at the inter-ocular midpoint
     /// (`docs/architecture/vr.md` §Stereo rendering). `particles` are the
-    /// frame's prepared effects.
+    /// frame's prepared effects. With `first_person`, the first-person
+    /// projection as `projections` hold theirs, a single view draws the
+    /// frame's first-person list first (hud-first-person-model.md 5.3).
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn encode_world(
         &mut self,
@@ -2482,6 +2526,7 @@ impl Renderer {
         prepared_world: &PreparedWorldFrame,
         cams: &[CameraView],
         projections: &[Mat4],
+        first_person: Option<&Mat4>,
         particles: Option<&crate::particles::PreparedFrame>,
     ) {
         debug_assert!(matches!(cams.len(), 1 | 2) && projections.len() == cams.len());
@@ -2513,6 +2558,15 @@ impl Renderer {
             frame_constants(frame, &cams[0], &vp0, lod_size)
         };
         gl.write_buffer(&inner.frame, 0, &constants);
+        // hud-first-person-model.md 5.3 step 1; view-projection.md 4: VP
+        // replaced by V · P_first-person.
+        let first_person =
+            first_person.filter(|_| !multiview && !prepared_world.first_person.is_empty());
+        if let (Some(p), Some(programs)) = (first_person, self.world_programs.as_ref()) {
+            let vp = multiply(&cams[0].view, p);
+            let constants = frame_constants(frame, &cams[0], &vp, lod_size);
+            gl.write_buffer(&programs.first_person_frame, 0, &constants);
+        }
         let filtering = frame.filtering;
         let sky = inner.sky.as_ref().zip(frame.sky.as_ref());
         if let Some((resources, sky_frame)) = sky {
@@ -2567,11 +2621,12 @@ impl Renderer {
         }
         sorted.sort_by(|a, b| b.0.total_cmp(&a.0));
 
+        let excluded = &prepared_world.first_person_all;
         let lights = tracing::info_span!("render.lights").in_scope(|| {
             if multiview {
-                self.prepare_lights(frame, &[&vp0, &vp1])
+                self.prepare_lights(frame, &[&vp0, &vp1], excluded)
             } else {
-                self.prepare_lights(frame, &[&vp0])
+                self.prepare_lights(frame, &[&vp0], excluded)
             }
         });
         let details = frame.details.as_ref().filter(|d| {
@@ -2660,7 +2715,9 @@ impl Renderer {
                 }
             };
             let shows = |i: u32| in_pass(i) && may(i);
-            let hidden = |i: u32| !in_pass(i) && may(i);
+            // A first-person draw is never drawn in a range with others.
+            let first_person_draw = |i: u32| prepared_world.first_person.contains(&i);
+            let hidden = |i: u32| !in_pass(i) && (may(i) || first_person_draw(i));
             let mut drawn_range = |k: u32| -> std::ops::Range<u32> {
                 let ku = k as usize;
                 let [first, count] = inner.detail_of[ku];
@@ -2693,6 +2750,7 @@ impl Renderer {
                 multi_offsets,
                 early,
                 late,
+                first_person: first_person_batches,
                 light_passes,
                 light_batches,
                 run,
@@ -2700,6 +2758,46 @@ impl Renderer {
             instances.clear();
             multi_counts.clear();
             multi_offsets.clear();
+
+            // hud-first-person-model.md 5.3: the first-person list, each
+            // mesh passing the small-part test (object-detail-level.md 3)
+            // without a frustum test, in increasing order of its projected
+            // size measure, at its detail window.
+            first_person_batches.clear();
+            if first_person.is_some() {
+                let eye = cams[0].eye;
+                let mut list: Vec<(f32, u32)> = (prepared_world.first_person.iter())
+                    .filter_map(|&k| {
+                        let s = spheres[k as usize];
+                        let d2: f32 = (0..3).map(|i| (eye[i] - s[i]).powi(2)).sum();
+                        let measure = s[3] / (d2 + 1e-5);
+                        (s[3] > 0.0 && measure > ssa0 * 0.99).then_some((measure, k))
+                    })
+                    .collect();
+                list.sort_by(|a, b| a.0.total_cmp(&b.0));
+                for (_, k) in list {
+                    let range = drawn_range(k);
+                    if range.is_empty() {
+                        continue;
+                    }
+                    let ku = k as usize;
+                    let first_instance = if inner.owned_draw[ku] {
+                        OWNED_SINGLE
+                    } else {
+                        instances.push(k);
+                        instances.len() as u32 - 1
+                    };
+                    first_person_batches.push(StaticBatch {
+                        surface: inner.calls[ku].surface,
+                        array: inner.arrays_of[ku],
+                        first_index: range.start,
+                        index_count: range.len() as u32,
+                        first_instance,
+                        count: 1,
+                        kind: BatchKind::Object,
+                    });
+                }
+            }
 
             gather_static_batches(
                 inner,
@@ -2890,11 +2988,29 @@ impl Renderer {
         let scratch = programs.scratch.borrow();
         let mut vao_state = inner.vao_state.borrow_mut();
 
+        // hud-first-person-model.md 5.3: the first-person list first in the
+        // frame, after the depth clear, in the depth range [0, 0.02].
+        if first_person.is_some() && !scratch.first_person.is_empty() {
+            set_part(Part::WorldEarly);
+            gl.depth_range(0.0, FIRST_PERSON_DEPTH);
+            draw_static_batches(
+                &gl,
+                programs,
+                inner,
+                &programs.first_person_frame,
+                &scratch.first_person,
+                &instances_buf,
+                &mut vao_state,
+                multiview,
+            );
+            gl.depth_range(0.0, 1.0);
+        }
         set_part(Part::WorldEarly);
         draw_static_batches(
             &gl,
             programs,
             inner,
+            &inner.frame,
             &scratch.early,
             &instances_buf,
             &mut vao_state,
@@ -3011,6 +3127,7 @@ impl Renderer {
             &gl,
             programs,
             inner,
+            &inner.frame,
             &scratch.late,
             &instances_buf,
             &mut vao_state,
@@ -3305,12 +3422,15 @@ impl Renderer {
     /// camera's pass submitted (section 5.5, rule 1, as level.md 9.2
     /// allows); the projected-size rule 3 is the shaders' as in the
     /// camera's pass.
-    // TODO(#347): the first-person models' part of each pass (section 5.5)
-    // waits for hud-scope.md item 26.
+    /// The first-person models' kept draws `excluded` are left out.
+    // TODO(#1857): the first-person models' part of each pass
+    // (hud-first-person-model.md 5.4; dynamic-lights.md 5.5): the element
+    // they are drawn with there is a review gap.
     fn prepare_lights(
         &mut self,
         frame: &WorldFrame,
         cameras: &[&Mat4],
+        excluded: &[u32],
     ) -> Vec<(u32, bool, Vec<u32>)> {
         let Some(p) = self.world_programs.as_mut() else {
             return Vec::new();
@@ -3327,7 +3447,7 @@ impl Renderer {
         let seen: Vec<u32> = (inner.lit.iter().enumerate())
             .filter(|(_, d)| {
                 let s = spheres[d.kept as usize];
-                s[3] > 0.0 && cam_planes.iter().any(|c| meets(c, s))
+                s[3] > 0.0 && cam_planes.iter().any(|c| meets(c, s)) && !excluded.contains(&d.kept)
             })
             .map(|(j, _)| j as u32)
             .collect();

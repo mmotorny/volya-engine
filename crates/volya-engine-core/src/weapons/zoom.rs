@@ -439,9 +439,10 @@ impl Weapon {
     }
 
     /// The aim offset with installed addons `addons` (6), for the
-    /// first-person model's placement with the zoom progress.
-    // TODO(#1858): the placement update applies it (5, 6: after the
-    // model's inertia step, before its own placement).
+    /// first-person model's placement with the zoom progress
+    /// ([`Inventory::place_first_person_models`]).
+    ///
+    /// [`Inventory::place_first_person_models`]: crate::character::inventory::Inventory::place_first_person_models
     pub fn aim_offset(&self, addons: u8) -> Option<&AimOffset> {
         self.zoom.as_ref()?.aim_offset(addons)
     }
@@ -498,14 +499,14 @@ impl Weapon {
             .zoom
             .as_ref()
             .map_or(UNZOOMED, |z| z.zoom_factor(addons));
-        self.model_inertia = false;
+        self.hud.inertia = false;
     }
 
     /// The common zoom out (4), unconditional.
     fn common_zoom_out(&mut self) {
         self.zoomed = false;
         self.zoom_factor = UNZOOMED;
-        self.model_inertia = true;
+        self.hud.inertia = true;
     }
 
     /// **Zoom in** (4) by kind, with installed addons `addons`; without

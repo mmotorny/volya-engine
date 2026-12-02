@@ -24,6 +24,7 @@ use super::active_slot::{RequestKind, SlotState};
 use super::condition::{DRINK_CLASS, Eatable};
 use super::hits::OutfitProtection;
 use crate::config::{Config, Section, value};
+use crate::first_person_model::HudState;
 use crate::weapons::throwing::Throwable;
 use crate::weapons::{Weapon, WeaponKind};
 
@@ -462,6 +463,37 @@ pub struct InventoryItem {
     /// An emptied ammunition box's mark: dropped at the next inventory
     /// update (weapon-reloading.md 2).
     pub drop_marked: bool,
+}
+
+impl InventoryItem {
+    /// Its first-person model's hud state: a weapon's, a grenade's or the
+    /// bolt's (hud-first-person-model.md 1.3).
+    pub fn hud(&self) -> Option<&HudState> {
+        match (&self.weapon, &self.throwable) {
+            (Some(w), _) => Some(&w.hud),
+            (None, Some(t)) => Some(&t.hud),
+            (None, None) => None,
+        }
+    }
+
+    /// [`InventoryItem::hud`], to change.
+    pub fn hud_mut(&mut self) -> Option<&mut HudState> {
+        match (&mut self.weapon, &mut self.throwable) {
+            (Some(w), _) => Some(&mut w.hud),
+            (None, Some(t)) => Some(&mut t.hud),
+            (None, None) => None,
+        }
+    }
+
+    /// In its hidden state (hud-first-person-model.md 2): a weapon's hand
+    /// state 6, a grenade's or the bolt's 0.
+    pub fn in_hidden_state(&self) -> bool {
+        match (&self.weapon, &self.throwable) {
+            (Some(w), _) => w.state == crate::weapons::hand::HIDDEN,
+            (None, Some(t)) => t.state == crate::weapons::throwing::state::HIDDEN,
+            (None, None) => false,
+        }
+    }
 }
 
 /// The states in the hands of an item of `config` with `state`
@@ -1073,6 +1105,11 @@ impl Inventory {
             w.pending_type = None;
             w.taken();
         }
+        // hud-first-person-model.md 2: taken by the holder, the player, the
+        // level's current view object: its first-person model is active.
+        if let Some(hud) = item.hud_mut() {
+            hud.taken(true);
+        }
         let place = item.place;
         if place == Place::Belt {
             self.belt.push(item.id);
@@ -1100,6 +1137,11 @@ impl Inventory {
         if let Some(w) = &mut item.weapon {
             w.leave_holder();
             (self.released_effects).push(std::mem::take(&mut w.shot_effects));
+        }
+        // hud-first-person-model.md 2: a throwable's model no longer
+        // animated either.
+        if let Some(t) = &mut item.throwable {
+            t.hud.left_holder(false);
         }
         Some(item)
     }

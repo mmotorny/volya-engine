@@ -198,6 +198,9 @@ pub struct LevelMotions {
     poses: Arc<BonePoses>,
     /// The latest frame's notifications, by instance (5.2).
     notified: Vec<(usize, Notified)>,
+    /// The instances whose tracks are not updated (a first-person model
+    /// no active item has, hud-first-person-model.md 3).
+    still: std::collections::HashSet<usize>,
 }
 
 impl LevelMotions {
@@ -339,7 +342,9 @@ impl LevelMotions {
         self.notified.clear();
         for (i, a) in self.animated.iter_mut().enumerate() {
             let Some(a) = a else { continue };
-            a.update_tracks(clock);
+            if !self.still.contains(&i) {
+                a.update_tracks(clock);
+            }
             (self.notified).extend(a.drain_notifications().map(|n| (i, n)));
             // head-bone-turning.md 4, 5: the head bone turned by A each
             // time its matrix is computed, under script control too. The
@@ -391,6 +396,16 @@ impl LevelMotions {
             }
             poses.first[i] = Some(poses.matrices.len() as u32);
             poses.matrices.extend_from_slice(&c.cached_matrices);
+        }
+    }
+
+    /// Whether instance `instance`'s tracks are updated (hud-first-person-model.md
+    /// 3: a first-person model's only while active); all are at first.
+    pub fn set_advancing(&mut self, instance: usize, advancing: bool) {
+        if advancing {
+            self.still.remove(&instance);
+        } else {
+            self.still.insert(instance);
         }
     }
 

@@ -331,7 +331,7 @@ fn the_binoculars_are_put_away_and_taken_out() {
     w.put_away();
     assert_eq!((w.state, w.next), (HIDDEN, HIDDEN));
     assert_eq!(w.requested().collect::<Vec<_>>(), [HIDING]);
-    assert!(w.model_hidden);
+    assert!(w.hud.hidden);
     // The event comes back: the hiding entry plays `holster`, 700 ms.
     run.update(&mut w);
     assert_eq!(w.state, HIDING);
@@ -347,11 +347,11 @@ fn the_binoculars_are_put_away_and_taken_out() {
     assert_eq!(w.requested().collect::<Vec<_>>(), [HIDDEN]);
     run.update(&mut w);
     assert_eq!(w.state, HIDDEN);
-    assert!(!w.busy && w.model_hidden && w.report_due().is_none());
+    assert!(!w.busy && w.hud.hidden && w.report_due().is_none());
     // Taken out: showing requested, idle at once.
     w.take_out();
     assert_eq!((w.state, w.next), (IDLE, IDLE));
-    assert!(!w.model_hidden);
+    assert!(!w.hud.hidden);
     run.now = 5000;
     run.update(&mut w);
     assert_eq!(w.state, SHOWING);
@@ -577,7 +577,7 @@ fn the_knife_has_its_own_entries() {
     run.update(&mut w);
     run.update(&mut w);
     assert_eq!(w.state, HIDDEN);
-    assert!(w.model_hidden);
+    assert!(w.hud.hidden);
 }
 
 /// Section 7: the RPG-7's rocket bone after each state switch.
@@ -610,7 +610,7 @@ fn a_dropped_weapon_requests_idle() {
     assert!(w.busy);
     w.zoomed = true;
     w.leave_holder();
-    assert!(!w.busy && !w.zoomed && w.model_hidden);
+    assert!(!w.busy && !w.zoomed && w.hud.hidden);
     assert_eq!(w.next, IDLE);
     let w = Weapon::new(WeaponKind::Pistol, 6);
     assert_eq!((w.state, w.next, w.busy), (HIDDEN, HIDDEN, false));
@@ -707,4 +707,40 @@ impl Inventory {
     fn item_mut_for_tests(&mut self, id: u16) -> &mut InventoryItem {
         self.items.iter_mut().find(|i| i.id == id).unwrap()
     }
+}
+
+#[test]
+fn motions_start_on_the_first_person_model_only_while_active() {
+    // hud-first-person-model.md 2, 3: a motion played clears the hidden
+    // mark first, whether or not active; it is started only while active.
+    let mut run = Run::at(1000);
+    let mut w = binoculars();
+    assert!(w.hud.hidden);
+    w.request(SHOWING);
+    run.update(&mut w);
+    assert_eq!(played(&w), ("draw", false));
+    assert!(!w.hud.hidden && w.hud.started().is_empty(), "not active");
+    w.hud.taken(true);
+    w.put_away();
+    assert!(w.hud.hidden);
+    run.update(&mut w);
+    assert!(!w.hud.hidden, "the hiding motion played");
+    let started: Vec<_> = (w.hud.take_started().into_iter())
+        .map(|p| (p.motion, p.mixing))
+        .collect();
+    assert_eq!(started, [("holster".to_owned(), true)]);
+}
+
+#[test]
+fn the_draw_flag_is_clear_only_fully_zoomed_with_a_scope_picture() {
+    // hud-first-person-model.md 5.2; weapon-zoom.md 5.
+    let mut w = Weapon::new(WeaponKind::Magazine, IDLE);
+    assert!(w.hud.hidden, "created hidden (1.3)");
+    assert!(w.draw_flag(true));
+    w.zoomed = true;
+    w.zoom_progress = 0.5;
+    assert!(w.draw_flag(true));
+    w.zoom_progress = 1.0;
+    assert!(!w.draw_flag(true));
+    assert!(w.draw_flag(false));
 }

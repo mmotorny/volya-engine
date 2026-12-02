@@ -220,13 +220,13 @@ fn wpn_zoom_zooms_in_while_held() {
     let run = Run { now: 0, addons: 0 };
     let mut w = rifle();
     assert!(run.act(&mut w, WeaponAction::ZoomPress));
-    assert!(w.zoomed && !w.model_inertia);
+    assert!(w.zoomed && !w.hud.inertia);
     assert_eq!((w.zoom_factor, w.fov()), (50.0, 37.5));
     assert_eq!(played(&w), "idle_aim");
     let (base, own) = w.zoom.as_ref().unwrap().inertia.unwrap();
     assert_eq!(w.take_zoom_events(), [ZoomEvent::InertiaAdded(base, own)]);
     assert!(run.act(&mut w, WeaponAction::ZoomRelease));
-    assert!(!w.zoomed && w.model_inertia);
+    assert!(!w.zoomed && w.hud.inertia);
     assert_eq!((w.zoom_factor, w.fov()), (UNZOOMED, UNZOOMED));
     assert_eq!(played(&w), "idle");
     assert_eq!(w.take_zoom_events(), [ZoomEvent::InertiaRemoved]);
@@ -368,7 +368,7 @@ fn what_else_zooms_out() {
     run.act(&mut w, WeaponAction::ZoomPress);
     w.take_zoom_events();
     w.leave_holder();
-    assert!(!w.zoomed && !w.model_inertia);
+    assert!(!w.zoomed && !w.hud.inertia);
     assert_eq!(w.zoom_factor, 50.0);
     assert!(w.take_zoom_events().is_empty());
 }

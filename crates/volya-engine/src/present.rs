@@ -30,8 +30,8 @@ use crate::render::particles::{
 use crate::render::present::{EffectValues, ScreenEffects};
 use crate::render::sky::{SkySection, SkyTextures};
 use crate::render::world::{
-    GeometryUpload, LightPass, LightTextures, ObjectGeometry, ProjectedCell, ProjectedFrame,
-    ProjectedReceiver, Surface, TreeLight, WorldLight, cell_view_projection,
+    FirstPersonFrame, GeometryUpload, LightPass, LightTextures, ObjectGeometry, ProjectedCell,
+    ProjectedFrame, ProjectedReceiver, Surface, TreeLight, WorldLight, cell_view_projection,
 };
 use crate::render::{
     DrawList, MenuLens, Quad, Rect, Renderer, Texture, VideoTexture, World, WorldDraw, WorldFrame,
@@ -364,6 +364,8 @@ pub struct Presenter {
     /// The objects' render matrices last applied; `None`: every object
     /// at rest, as uploaded.
     posed: Option<Arc<crate::level_motions::BonePoses>>,
+    /// The first-person model last placed and its transform *H*.
+    first_person_placed: Option<(usize, Mat4)>,
     /// The world's draw index of the first object draw.
     first_object_draw: usize,
     /// Each static draw item's world draw index (none: not drawn).
@@ -519,6 +521,7 @@ impl Presenter {
                 self.world = None;
                 self.placed = None;
                 self.posed = None;
+                self.first_person_placed = None;
                 self.particle_shaders.clear();
                 self.glow_shaders.clear();
                 self.tracer_texture = None;
@@ -580,6 +583,7 @@ impl Presenter {
         let world = self.world.as_ref()?.1.clone()?;
         self.place_objects(renderer, &world, scene);
         self.pose_objects(renderer, &world, scene);
+        let first_person = self.place_first_person(renderer, &world, scene);
         let drawn = scene.seen.as_ref().map(|s| self.drawn(&scene.world, s));
         let e = &scene.environment;
         Some(WorldFrame {
@@ -654,6 +658,7 @@ impl Presenter {
                 .map(|s| s.billboards.clone())
                 .filter(|b| !b.draws.is_empty()),
             stereo: scene.stereo,
+            first_person,
         })
     }
 
@@ -997,6 +1002,47 @@ impl Presenter {
             renderer.pose_draws(world, &bones.matrices, &draws);
         }
         self.posed = Some(bones.clone());
+    }
+
+    /// The first-person list of the frame (hud-first-person-model.md 5.3):
+    /// the draws of the first-person model `scene` draws, placed at its
+    /// transform *H*; those of the one last placed, when another or none
+    /// is drawn now, hidden again.
+    fn place_first_person(
+        &mut self,
+        renderer: &Renderer,
+        world: &World,
+        scene: &WorldScene,
+    ) -> Option<FirstPersonFrame> {
+        let objects = &scene.world.objects;
+        let first = self.first_object_draw;
+        let draws_of = |k: usize| {
+            (objects.draws.iter().enumerate())
+                .filter(move |(_, d)| d.instance == k)
+                .map(move |(j, d)| (first + j, d))
+        };
+        let now = scene.first_person.map(|f| (f.instance, f.transform));
+        if let Some((k, _)) = self.first_person_placed
+            && now.is_none_or(|(n, _)| n != k)
+        {
+            for (w, d) in draws_of(k) {
+                let t = objects.instances[k].transform;
+                renderer.place_draw(world, w, &t, [d.sphere[0], d.sphere[1], d.sphere[2], 0.0]);
+            }
+        }
+        if now != self.first_person_placed
+            && let Some((k, h)) = now
+        {
+            for (w, d) in draws_of(k) {
+                renderer.place_draw(world, w, &h, d.sphere_at(&h));
+            }
+        }
+        self.first_person_placed = now;
+        let f = scene.first_person?;
+        Some(FirstPersonFrame {
+            projection: f.projection,
+            draws: draws_of(f.instance).map(|(w, _)| w).collect(),
+        })
     }
 
     fn place_objects(&mut self, renderer: &Renderer, world: &World, scene: &WorldScene) {

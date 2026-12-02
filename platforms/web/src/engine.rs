@@ -1362,6 +1362,19 @@ pub fn nightvision_outfit(wear: bool) -> Result<Option<String>, JsValue> {
     })
 }
 
+/// The `debug_place_player` op (tests): the player's feet placed at
+/// `position` in the running level, its view's angles kept.
+#[cfg(feature = "test-ops")]
+pub fn place_player(position: [f32; 3]) -> Result<(), JsValue> {
+    RUNNING.with(|r| {
+        let mut r = r.borrow_mut();
+        let running = r.as_mut().ok_or_else(|| error("the game is not running"))?;
+        let level = running.app.level_mut().ok_or_else(|| error("no level"))?;
+        level.place_player(position);
+        Ok(())
+    })
+}
+
 /// The `debug_give_item` op (tests): an item of `section` put into the
 /// player's inventory ([`App::give_item`]); its id.
 #[cfg(feature = "test-ops")]

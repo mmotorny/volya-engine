@@ -227,6 +227,9 @@ pub struct WorldScene {
     /// the renderer (step 5).
     #[serde(skip)]
     pub screen_effects: crate::render::present::EffectValues,
+    /// The first-person model drawn (hud-first-person-model.md 5), if any.
+    #[serde(skip)]
+    pub first_person: Option<crate::first_person_models::FirstPersonScene>,
 }
 
 impl PartialEq for WorldScene {
@@ -240,6 +243,7 @@ impl PartialEq for WorldScene {
             && self.stereo == other.stereo
             && self.head_fade == other.head_fade
             && self.screen_effects == other.screen_effects
+            && self.first_person == other.first_person
             && self.environment == other.environment
             && self.time == other.time
             && Arc::ptr_eq(&self.objects, &other.objects)
