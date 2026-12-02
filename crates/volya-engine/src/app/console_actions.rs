@@ -297,7 +297,7 @@ impl App {
     }
 
     /// save-load-screens.md 8.3: the HUD shows `<translation of
-    /// st_game_saved>: <N>`, `N` as given, in the static `game_saved` until
+    /// st_game_saved>: <N>`, `N` as the command received it (8.1), in the static `game_saved` until
     /// 3 s of the world clock from now, a new save message replacing the
     /// previous one and restarting the 3 s.
     fn game_saved_message(&mut self, name: &str) {

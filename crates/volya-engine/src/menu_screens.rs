@@ -880,14 +880,22 @@ mod tests {
         r.key(Key::A);
         assert_eq!(r.state().save_screen.unwrap().name, "");
         r.tap([500.0, 234.0]);
-        for k in [Key::M, Key::Y, Key::Digit1] {
+        let shift = |pressed| Event::Key {
+            key: Key::LeftShift,
+            pressed,
+        };
+        r.input.handle(shift(true));
+        r.key(Key::M);
+        r.input.handle(shift(false));
+        for k in [Key::Y, Key::Digit1] {
             r.key(k);
         }
         let s = r.state().save_screen.unwrap();
         assert!(s.focused);
-        assert_eq!(s.name, "my1");
+        assert_eq!(s.name, "My1");
         assert!(r.commands().is_empty());
-        // Section 4.3: `save my1`, then back to the menu.
+        // Section 4.3: the console line `save My1`, which the console
+        // lower-cases (8.1), then back to the menu.
         r.tap(save);
         assert_eq!(r.commands(), ["save my1"]);
         let s = r.state();
@@ -896,7 +904,7 @@ mod tests {
         // The screen is kept within one menu opening (section 12): the
         // field keeps its text.
         r.key(Key::Enter);
-        assert_eq!(r.state().save_screen.unwrap().name, "my1");
+        assert_eq!(r.state().save_screen.unwrap().name, "My1");
         r.key(Key::Escape);
         r.screens.menu_opened();
         r.key(Key::Enter);

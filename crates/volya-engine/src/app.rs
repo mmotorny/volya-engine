@@ -4483,7 +4483,8 @@ mod tests {
     }
 
     /// save-load-screens.md 8.3: after `save N` the HUD shows
-    /// "<st_game_saved>: N" in the static `game_saved`, drawn in its
+    /// "<st_game_saved>: N", `N` lower-cased by the console (8.1), in the
+    /// static `game_saved`, drawn in its
     /// rectangle, colour and alignment, for 3 s of the world clock, which
     /// stands still under the menu; a new save's message replaces it and
     /// restarts the 3 s. A refused save shows none (sav.md 1.4 step 1).
@@ -4496,9 +4497,10 @@ mod tests {
         app.exec("save Probe");
         app.update(&tree, 48.0, &mut input, &mut audio);
         let start = app.global_clock.now();
-        // The name as the command receives it: the console lower-cases
-        // its argument (TODO(#1469): the case 8.3 gives).
+        // The name as the command receives it, lower-cased by the console
+        // (8.1): shown and remembered so (8.3, 11).
         assert_eq!(game_saved(&app).as_deref(), Some("игра сохранена: probe"));
+        assert_eq!(app.console().last_save(), Some("probe"));
         let AppState::Level { custom_statics, .. } = app.state() else {
             panic!("not in the level")
         };

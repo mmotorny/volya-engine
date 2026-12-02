@@ -162,6 +162,8 @@ export const tests = {
   "saving and loading through the menus: the save screen's Save, the load screen's Load after its confirmation, the title menu's last save": async () => {
     needsGame();
     // docs/behavior/save-load-screens.md 4.3, 5.3; title-menu.md 4.5.
+    // Typed in mixed case, saved and remembered lower-cased (8.1, 11).
+    const typed = "Menus";
     const name = "menus";
     let stored = false;
     try {
@@ -175,8 +177,8 @@ export const tests = {
       await tapClick();
       await until((s) => s.menu?.save_screen?.focused, "the field focused");
       const entry = document.querySelector("#text-entry input");
-      entry.dispatchEvent(new InputEvent("input", { inputType: "insertText", data: name, bubbles: true }));
-      await until((s) => s.menu?.save_screen?.name === name, "the typed name");
+      entry.dispatchEvent(new InputEvent("input", { inputType: "insertText", data: typed, bubbles: true }));
+      await until((s) => s.menu?.save_screen?.name === typed, "the typed name");
       await slideTo(centreOf(s.menu.save_screen.buttons[0]));
       await tapClick();
       await until((s) => inGame(s) && !s.menu.save_screen, "back to the menu after saving");
