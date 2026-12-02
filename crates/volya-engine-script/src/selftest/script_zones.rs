@@ -10,8 +10,11 @@ use super::ensure;
 use super::object_binder::{State, client, data, state};
 use super::services::run;
 use crate::ErrorKind;
-use crate::game_object::script_zones::in_contact;
-use crate::game_object::{EngineState, ObjectClass, Plane, Restrictor, SpawnData, Visual};
+use crate::game_object::script_zones::{in_contact, weapon_radius};
+use crate::game_object::{
+    EngineState, GameObject, GameObjects, ObjectClass, Plane, Restrictor, SpawnData, Visual,
+};
+use crate::object_factory::{class_id, id_text};
 
 /// A section's check: `Err` lists its failures.
 pub type Check = fn() -> Result<(), String>;
@@ -20,6 +23,7 @@ pub type Check = fn() -> Result<(), String>;
 pub const SECTIONS: &[(&str, Check)] = &[
     ("2 spawning", spawning),
     ("3, 4 scheduling and update", scheduling),
+    ("5.2 candidates", candidates),
     ("5.3, 5.4 the contact update and test", contacts),
     ("5.5, 6 release notices and destroying", release),
 ];
@@ -195,29 +199,204 @@ obj(2):set_callback(callback.zone_enter, function(z, o) binders.note("enter", z:
     )
 }
 
-/// Adds object `id` at `at` (enabled, a model and a collision shape whose
-/// spheres have radius 0.5 about its origin).
+/// The engine's state of a physic object: a model and a collision shape
+/// whose spheres have radius 0.5 about its origin, enabled by its
+/// spawning.
+fn physic_object() -> EngineState {
+    EngineState {
+        visual: Some(Visual {
+            radius: 0.5,
+            ..Visual::default()
+        }),
+        collision: Some(([0.0; 3], 0.5)),
+        enabled_at_spawning: Some(true),
+        ..EngineState::default()
+    }
+}
+
+/// Adds a physic object `id` at `at` ([`physic_object`]).
 fn add_object(t: &mut State, id: u16, at: [f32; 3]) -> Result<(), String> {
-    t.objects.borrow_mut().prepare(
-        id,
-        EngineState {
-            visual: Some(Visual {
-                radius: 0.5,
-                ..Visual::default()
-            }),
-            collision: Some(([0.0; 3], 0.5)),
-            ..EngineState::default()
-        },
-    );
+    add(t, id, at, physic_object())
+}
+
+/// Adds a physic object `id` at `at` with the engine's `state`.
+fn add(t: &mut State, id: u16, at: [f32; 3], state: EngineState) -> Result<(), String> {
+    t.objects.borrow_mut().prepare(id, state);
     let class = ObjectClass::Named("CPhysicObject");
     let spawned = t.s.spawn_engine_object(
         class,
         SpawnData {
             placement: transform(at, [0.0; 3]),
+            class_id: class_id(b"O_PHYSIC"),
             ..data(id, "unbound")
         },
     );
     spawned.map(drop).map_err(|e| e.to_string())
+}
+
+/// An object of class id `id_text` at `at`, of no class scripts name,
+/// with model `visual` and collision shape `collision`.
+fn object(
+    id_text: &[u8],
+    at: [f32; 3],
+    visual: Option<Visual>,
+    collision: Option<([f32; 3], f32)>,
+) -> GameObject {
+    let mut o = GameObject::new(
+        ObjectClass::Unnamed(class_id(id_text)),
+        &SpawnData {
+            placement: transform(at, [0.0; 3]),
+            class_id: class_id(id_text),
+            ..data(7, "unbound")
+        },
+        0,
+    );
+    o.visual = visual;
+    o.collision = collision;
+    o
+}
+
+fn model(centre: [f32; 3], radius: f32) -> Option<Visual> {
+    Some(Visual {
+        centre,
+        radius,
+        ..Visual::default()
+    })
+}
+
+/// Section 5.2.
+pub fn candidates() -> Result<(), String> {
+    // Kind value 4: set by an enabling with a collision shape, cleared by
+    // a disabling; a new object's is empty.
+    let mut o = object(b"O_PHYSIC", [0.0; 3], None, None);
+    ensure(o.enabled && !o.kind_value_4, || {
+        "new: empty kind word".into()
+    })?;
+    o.set_enabled(true);
+    ensure(!o.kind_value_4, || {
+        "enabled without a collision shape".into()
+    })?;
+    o.collision = Some(([0.0; 3], 0.5));
+    ensure(!o.kind_value_4, || {
+        "a collision shape alone sets nothing".into()
+    })?;
+    o.set_enabled(true);
+    ensure(o.kind_value_4, || "enabled with a collision shape".into())?;
+    o.set_enabled(false);
+    ensure(!o.kind_value_4, || "disabled".into())?;
+
+    // The answered spheres (5.4; object-visibility.md 2.2).
+    let objects = GameObjects::new();
+    let cases = [
+        // By default the model's sphere, its centre mapped.
+        (
+            object(
+                b"O_PHYSIC",
+                [1.0, 0.0, 0.0],
+                model([0.0, 1.0, 0.0], 0.5),
+                None,
+            ),
+            Some(([1.0, 1.0, 0.0], 0.5)),
+        ),
+        (
+            object(b"O_PHYSIC", [1.0, 0.0, 0.0], None, Some(([0.0; 3], 0.5))),
+            None,
+        ),
+        // A human character without a weapon: its model's.
+        (
+            object(b"AI_STL", [0.0; 3], model([0.0; 3], 1.0), None),
+            Some(([0.0; 3], 1.0)),
+        ),
+        // A restrictor kind: its shape's sphere, with or without a model.
+        (
+            object(
+                b"LVL_CHNG",
+                [0.0, 0.0, 5.0],
+                model([0.0; 3], 9.0),
+                Some(([1.0, 0.0, 0.0], 2.0)),
+            ),
+            Some(([1.0, 0.0, 5.0], 2.0)),
+        ),
+        // A hanging lamp without a model: its position, radius 10⁻⁵.
+        (
+            object(b"O_HLAMP", [0.0, 3.0, 0.0], None, None),
+            Some(([0.0, 3.0, 0.0], 1e-5)),
+        ),
+        (
+            object(b"O_HLAMP", [0.0, 3.0, 0.0], model([0.0; 3], 0.2), None),
+            Some(([0.0, 3.0, 0.0], 0.2)),
+        ),
+    ];
+    for (o, expected) in cases {
+        let answered = objects.answered_sphere(&o);
+        ensure(answered == expected, || {
+            format!(
+                "5.4: {:?}: {answered:?}",
+                String::from_utf8_lossy(&id_text(o.class_id))
+            )
+        })?;
+    }
+    // The contact test's sphere without a model: its collision shape's.
+    let o = object(
+        b"O_PHYSIC",
+        [1.0, 0.0, 0.0],
+        None,
+        Some(([0.0, 0.0, 1.0], 0.5)),
+    );
+    let sphere = objects.contact_sphere(&o);
+    ensure(sphere == Some(([1.0, 0.0, 1.0], 0.5)), || {
+        format!("5.4: without a model {sphere:?}")
+    })?;
+    // A held weapon's model radius: the 38 weapons, not a scope.
+    for (id_text, expected) in [
+        (&b"W_AK74"[..], 0.7),
+        (b"WP_KNIFE", 0.7),
+        (b"W_SCOPE", 0.0),
+        (b"G_F1", 0.0),
+    ] {
+        let radius = weapon_radius(&object(id_text, [0.0; 3], model([0.0; 3], 0.7), None));
+        ensure(radius == expected, || {
+            format!("5.4: {:?} adds {radius}", String::from_utf8_lossy(id_text))
+        })?;
+    }
+
+    // The candidates in the query's order (5.2.2): object 2 (+x) spawns
+    // before object 3 (−x), whose child of the index's root comes first.
+    // Object 4 isn't enabled by its spawning, object 5 has no collision
+    // shape: no candidates until object 4 is enabled.
+    let mut t = state()?;
+    spawn_zone(&mut t, "ce_script_zone", 1, "script", Some(restrictor(3)))?;
+    add_object(&mut t, 2, [1.0, 0.0, 0.0])?;
+    add_object(&mut t, 3, [-1.0, 0.0, 0.0])?;
+    let state = EngineState {
+        enabled_at_spawning: None,
+        ..physic_object()
+    };
+    add(&mut t, 4, [0.0, 0.0, -1.0], state)?;
+    let state = EngineState {
+        collision: None,
+        ..physic_object()
+    };
+    add(&mut t, 5, [0.0, 0.0, 1.0], state)?;
+    run(
+        &mut t.s,
+        "5.2",
+        r#"
+binders.taken()
+obj(1):set_callback(callback.zone_enter, function(z, o) binders.note("enter", z:id(), o:id()) end)
+"#,
+    )?;
+    t.s.scheduled_update(1, 10).map_err(|e| e.to_string())?;
+    if let Some(o) = t.objects.borrow_mut().get_mut(4) {
+        o.set_enabled(true);
+    }
+    t.s.scheduled_update(1, 10).map_err(|e| e.to_string())?;
+    run(
+        &mut t.s,
+        "5.2",
+        r#"eq(binders.taken(), "update 10, enter 1 3, enter 1 2, update 10, enter 1 4",
+  "the query's order; kind value 4 only once enabled with a collision shape")"#,
+    )
 }
 
 fn move_object(t: &State, id: u16, at: [f32; 3]) {
@@ -263,7 +442,7 @@ pub fn contacts() -> Result<(), String> {
     // Object 6 is disabled: no candidate.
     add_object(&mut t, 6, [0.0; 3])?;
     if let Some(o) = t.objects.borrow_mut().get_mut(6) {
-        o.enabled = false;
+        o.set_enabled(false);
     }
     run(
         &mut t.s,

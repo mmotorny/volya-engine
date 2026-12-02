@@ -31,6 +31,7 @@ pub mod physics;
 pub mod restrictors;
 pub mod script_zones;
 pub mod sight;
+pub mod spatial_index;
 pub mod vehicles;
 
 use std::cell::RefCell;
@@ -587,6 +588,11 @@ pub struct GameObject {
     /// object the engine gives one (SZ 5.2, 5.4); a restrictor's is its
     /// [`Restrictor`].
     pub collision: Option<([f32; 3], f32)>,
+    /// Whether its spatial index entry's kind word has the bit of value 4
+    /// (SZ 5.2): empty when it is made, set as it is made enabled with a
+    /// collision shape, cleared as it is made disabled
+    /// ([`GameObject::set_enabled`]).
+    pub kind_value_4: bool,
     /// A bloodsucker's invisibility flag (6.5).
     pub invisible: Option<bool>,
     /// A scripted object's script control (script API V 2.1).
@@ -656,6 +662,7 @@ impl GameObject {
             movement: movement::Parts::of(class, kinds),
             contacts: class.is(SCRIPT_ZONE).then(Vec::new),
             collision: None,
+            kind_value_4: false,
             invisible: class.is(BLOODSUCKER).then_some(false),
             scripted: is_scripted(class).then(ScriptControl::new),
             relations: Default::default(),
@@ -669,6 +676,18 @@ impl GameObject {
     /// Its handle, once spawned.
     pub fn handle(&self) -> Option<EnginePart> {
         self.handle
+    }
+
+    /// Makes it enabled or disabled (SZ 5.2): making it enabled sets its
+    /// index entry's kind value 4 when it has a collision shape at that
+    /// moment, making it disabled clears it.
+    pub fn set_enabled(&mut self, enabled: bool) {
+        self.enabled = enabled;
+        if enabled {
+            self.kind_value_4 |= self.collision.is_some();
+        } else {
+            self.kind_value_4 = false;
+        }
     }
 }
 
@@ -767,6 +786,8 @@ pub struct GameObjects {
     prepared: HashMap<u16, EngineState>,
     /// Script API S's inventories, living as long as the objects.
     inventories: Rc<RefCell<crate::inventory::Inventories>>,
+    /// The engine's spatial index of the objects (SZ 5.2.2).
+    index: spatial_index::SpatialIndex,
 }
 
 /// What the engine gives an object as it spawns beyond its spawn data
@@ -786,6 +807,10 @@ pub struct EngineState {
     pub restrictor: Option<Restrictor>,
     /// Its collision shape's bounding sphere ([`GameObject::collision`]).
     pub collision: Option<([f32; 3], f32)>,
+    /// Its enabled state as its spawning leaves it (SZ 5.2.1): `Some` for
+    /// the kinds the spawning enables (`Some(false)` for those it disables
+    /// again), `None` for those it leaves.
+    pub enabled_at_spawning: Option<bool>,
     /// Empty for an object without one.
     pub start_dialog: Vec<u8>,
     pub stalker_model: Option<StalkerModel>,
@@ -895,10 +920,12 @@ impl GameObjects {
         object.client = client;
         object.updated_at = self.server_time;
         let mut stalker_model = (None, 0);
+        let mut enabled_at_spawning = None;
         if let Some(state) = self.prepared.remove(&data.id) {
             stalker_model = (state.stalker_model, state.crouch_type);
             object.visual = state.visual;
             object.collision = state.collision;
+            enabled_at_spawning = state.enabled_at_spawning;
             if object.physics.is_some() {
                 object.physics = state.physics.or(object.physics);
             }
@@ -921,9 +948,17 @@ impl GameObjects {
             let (model, crouch_type) = stalker_model;
             s.motions.reload(model, alive, crouch_type);
         }
+        if let Some(enabled) = enabled_at_spawning {
+            object.set_enabled(true);
+            if !enabled {
+                object.set_enabled(false);
+            }
+        }
         let id = object.id;
         *spawned = Some(id);
         self.objects.insert(id, object);
+        // SZ 5.2: placed in the spatial index as it spawns.
+        self.update_index_entry(id);
         Some(id)
     }
 }
@@ -1334,8 +1369,11 @@ impl Scripts {
         let Some(object) = objects.borrow_mut().objects.remove(&id) else {
             return Ok(false);
         };
+        objects.borrow_mut().index.remove(id);
         // A restrictor unregisters as it is destroyed (character-paths.md
-        // 2.1, believed).
+        // 2.1, believed). TODO(#1733): the level's table of restrictions
+        // and the unregistration's steps over it
+        // (script-api-script-and-smart-zones.md 2.3).
         objects.borrow_mut().restrictors.unregister(id);
         self.forget_callbacks(id, object.kinds)?;
         self.forget_inventory_object(id);

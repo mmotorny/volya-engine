@@ -537,6 +537,9 @@ fn take(
     state.marks.entry(item).or_default().dropped = false;
     if let Some(o) = objects.get_mut(item) {
         o.parent = Some(owner);
+        // Attached to a parent: disabled
+        // (script-api-script-and-smart-zones.md 5.2.1).
+        o.set_enabled(false);
     }
     Ok(())
 }
@@ -555,6 +558,10 @@ fn release(objects: &mut GameObjects, state: &mut Inventories, item: u16) {
     }
     if let Some(o) = objects.get_mut(item) {
         o.parent = None;
+        // Made independent: enabled again
+        // (script-api-script-and-smart-zones.md 5.2.1). TODO(#1732): unless
+        // the item's own flag is set, which nothing known sets.
+        o.set_enabled(true);
     }
 }
 
@@ -1504,6 +1511,7 @@ impl Scripts {
             state.marks.entry(id).or_default().dropped = false;
             if let Some(o) = objects.get_mut(id) {
                 o.parent = Some(owner);
+                o.set_enabled(false);
             }
         }
         let o = state.owners.get_mut(&owner).expect("made above");

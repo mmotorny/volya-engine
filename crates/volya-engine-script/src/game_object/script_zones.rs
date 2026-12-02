@@ -4,15 +4,18 @@
 //! Script zones and smart zones (`ce_script_zone`, `ce_smart_zone`;
 //! docs/behavior/script-api-script-and-smart-zones.md, cited by section):
 //! the restrictor spawning's steps around the general one (2.1), a
-//! script zone's contacts (5): its contact update after its binder's
-//! update (4.2, 5.3), the contact test (5.4), its release notice and its
-//! contact part's release routine (5.5).
+//! script zone's contacts (5): its candidates (5.2), its contact update
+//! after its binder's update (4.2, 5.3), the contact test (5.4), its
+//! release notice and its contact part's release routine (5.5).
 
 use super::callbacks::ObjectEvent;
-use super::{GameObject, GameObjects, Restrictor, SCRIPT_ZONE};
+use super::spatial_index::Sphere;
+use super::{GameObject, GameObjects, ObjectClass, Restrictor, SCRIPT_ZONE};
 use crate::classes::OverrideFailure;
 use crate::loader::Scripts;
+use crate::object_factory::{class_id, id_text};
 use volya_engine_formats::model::transform_point;
+use volya_engine_formats::object::Kind;
 
 /// The distance of two points.
 fn distance(a: [f32; 3], b: [f32; 3]) -> f32 {
@@ -21,8 +24,9 @@ fn distance(a: [f32; 3], b: [f32; 3]) -> f32 {
 }
 
 /// The contact test's shape test (5.4): whether any shape of `shape` (in
-/// level space) meets the sphere (`centre`, `radius`). A box's face planes
-/// are positive outside it. TODO(#1701): a mirrored box.
+/// level space) meets the sphere (`centre`, `radius`). Each box's face
+/// planes are as the engine forms them: their directions point out of a
+/// right-handed box and into a mirrored one.
 pub fn in_contact(shape: &Restrictor, centre: [f32; 3], radius: f32) -> bool {
     (shape.spheres.iter()).any(|&(c, r)| distance(c, centre) < r + radius)
         || shape.boxes.iter().any(|planes| {
@@ -32,46 +36,188 @@ pub fn in_contact(shape: &Restrictor, centre: [f32; 3], radius: f32) -> bool {
         })
 }
 
-/// The sphere the contact test takes object `o` as (5.4): with a model,
-/// its model's bounding sphere, centre mapped by its transform; without,
-/// its collision shape's bounding sphere likewise; `None` with neither
-/// (never in contact). TODO(#1703): the classes that answer otherwise
-/// than by their model.
-pub fn contact_sphere(o: &GameObject) -> Option<([f32; 3], f32)> {
-    match (&o.visual, o.collision) {
-        (Some(v), _) => Some((transform_point(&o.placement, v.centre), v.radius)),
-        (None, Some((c, r))) => Some((transform_point(&o.placement, c), r)),
-        (None, None) => None,
-    }
+/// The class ids of the 38 weapons that enlarge a human character's
+/// radius (5.4).
+const WEAPONS: [&[u8]; 38] = [
+    b"W_WMAGAZ",
+    b"W_WMAGGL",
+    b"W_FN2000",
+    b"W_AK74",
+    b"W_LR300",
+    b"W_HPSA",
+    b"W_PM",
+    b"W_FORT",
+    b"W_BINOC",
+    b"W_SHOTGN",
+    b"W_SVD",
+    b"W_SVU",
+    b"W_RPG7",
+    b"W_VAL",
+    b"W_VINT",
+    b"W_WALTHR",
+    b"W_USP45",
+    b"W_GROZA",
+    b"W_KNIFE",
+    b"W_BM16",
+    b"W_RG6",
+    b"WP_AK74",
+    b"WP_BINOC",
+    b"WP_BM16",
+    b"WP_GROZA",
+    b"WP_HPSA",
+    b"WP_KNIFE",
+    b"WP_LR300",
+    b"WP_PM",
+    b"WP_RG6",
+    b"WP_RPG7",
+    b"WP_SHOTG",
+    b"WP_SVD",
+    b"WP_SVU",
+    b"WP_USP45",
+    b"WP_VAL",
+    b"WP_VINT",
+    b"WP_WALTH",
+];
+
+/// What held item `item` adds to a human character's radius (5.4): its
+/// model's radius when it is one of the 38 weapons, else 0.
+pub fn weapon_radius(item: &GameObject) -> f32 {
+    let weapon = WEAPONS.iter().any(|&t| class_id(t) == item.class_id);
+    (item.visual.as_ref())
+        .filter(|_| weapon)
+        .map_or(0.0, |v| v.radius)
 }
 
-/// Object `o`'s index sphere (object-visibility.md 2.2): a restrictor's
-/// shape's bounding sphere, otherwise its model's bounding sphere, centre
-/// mapped by its transform. TODO(#1703): a human character's added item
-/// radius; the sphere of an object without a model.
-fn index_sphere(o: &GameObject) -> Option<([f32; 3], f32)> {
-    match (&o.restrictor, &o.visual) {
-        (Some(r), _) => Some(r.bound),
-        (None, Some(v)) => Some((transform_point(&o.placement, v.centre), v.radius)),
-        (None, None) => None,
-    }
+/// How an object answers its centre and radius (5.4; object-visibility.md
+/// 2.2).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Answer {
+    /// Its model's bounding sphere, centre mapped by its transform.
+    Model,
+    /// A human character: the default centre; its model's radius plus its
+    /// active weapon's.
+    Human,
+    /// A restrictor kind: its shape's bounding sphere, centre mapped.
+    Shape,
+    /// A hanging lamp: the default with a model, otherwise its position
+    /// and radius 10⁻⁵.
+    HangingLamp,
 }
 
-/// Whether object `o`'s index entry has kind value 4 (5.2): while it is
-/// enabled and has a collision shape. TODO(#1703): which objects the
-/// engine gives a collision shape.
-fn has_kind_4(o: &GameObject) -> bool {
-    o.enabled && o.collision.is_some()
+/// Object `o`'s kind of answer, by its class id's kind (sav.md 7.4).
+/// TODO(#1732): the one further anomaly kind (its position, with its
+/// shape's radius) is not identified. Ladders and the multiplayer
+/// observer never have kind value 4 (5.2.1), so their answers aren't
+/// needed.
+fn answer(o: &GameObject) -> Answer {
+    let text = id_text(o.class_id);
+    let kind = std::str::from_utf8(&text)
+        .ok()
+        .and_then(|t| Kind::from_class_id(t.trim_end()).ok());
+    match kind {
+        _ if o.class == ObjectClass::Player => Answer::Human,
+        Some(Kind::Player | Kind::Stalker) => Answer::Human,
+        Some(
+            Kind::Zone
+            | Kind::Anomaly
+            | Kind::VisualAnomaly
+            | Kind::TorridZone
+            | Kind::LevelChanger
+            | Kind::Restrictor
+            | Kind::SmartZone
+            | Kind::TeamBase,
+        ) => Answer::Shape,
+        Some(Kind::HangingLamp) => Answer::HangingLamp,
+        _ if o.restrictor.is_some() => Answer::Shape,
+        _ => Answer::Model,
+    }
 }
 
 impl GameObjects {
-    /// The contact candidates of script zone `zone` (5.2): the objects
-    /// whose index entry has kind value 4 and whose index sphere's centre
-    /// is nearer the zone's bounding-sphere centre than the two radii
-    /// summed (the query's box, of half-size the zone's radius about that
-    /// centre, keeps every such object). In id order: TODO(#1703), the
-    /// query's order.
-    fn contact_candidates(&self, zone: u16) -> Vec<u16> {
+    /// Object `o`'s own centre and radius (5.4), which are also its index
+    /// sphere (5.2; object-visibility.md 2.2). `None` for an object of a
+    /// kind answering by its model that has none, which isn't in the
+    /// index: TODO(#1732), the spec believes reading the missing model
+    /// ends the game, and for the human characters that is disputed.
+    pub fn answered_sphere(&self, o: &GameObject) -> Option<Sphere> {
+        let model =
+            || (o.visual.as_ref()).map(|v| (transform_point(&o.placement, v.centre), v.radius));
+        match answer(o) {
+            Answer::Model => model(),
+            Answer::Human => model().map(|(c, r)| (c, r + self.held_weapon_radius(o.id))),
+            Answer::Shape => match &o.restrictor {
+                Some(r) => Some(r.bound),
+                None => (o.collision).map(|(c, r)| (transform_point(&o.placement, c), r)),
+            },
+            Answer::HangingLamp => {
+                model().or_else(|| Some((transform_point(&o.placement, [0.0; 3]), 1e-5)))
+            }
+        }
+    }
+
+    /// The model radius of the item in human character `id`'s active
+    /// inventory slot when it is one of the 38 weapons (5.4), else 0.
+    fn held_weapon_radius(&self, id: u16) -> f32 {
+        let inventories = self.inventories.borrow();
+        let item = inventories.owner(id).and_then(|owner| {
+            let slot = owner.inventory.active_slot?;
+            owner
+                .inventory
+                .slots
+                .get(usize::from(slot))
+                .copied()
+                .flatten()
+        });
+        item.and_then(|item| self.get(item))
+            .map_or(0.0, weapon_radius)
+    }
+
+    /// The sphere the contact test takes object `o` as (5.4): with a
+    /// model, its own centre and radius; without, its collision shape's
+    /// bounding sphere, centre mapped by its transform; `None` with
+    /// neither (never in contact).
+    pub fn contact_sphere(&self, o: &GameObject) -> Option<Sphere> {
+        if o.visual.is_some() {
+            self.answered_sphere(o)
+        } else {
+            (o.collision).map(|(c, r)| (transform_point(&o.placement, c), r))
+        }
+    }
+
+    /// Places object `id` in the spatial index, or updates its place
+    /// (object-visibility.md 2.3), with its answered sphere; an object
+    /// without one leaves the index.
+    pub(super) fn update_index_entry(&mut self, id: u16) {
+        match self.get(id).and_then(|o| self.answered_sphere(o)) {
+            Some(sphere) => self.index.update(id, sphere),
+            None => self.index.remove(id),
+        }
+    }
+
+    /// Updates every object's place in the index, in id order, and drops
+    /// the entries of objects no longer listed: before each query (our
+    /// choice of when, 5.2 having the updates at each change of an
+    /// object's place).
+    fn refresh_index(&mut self) {
+        let gone: Vec<u16> = (self.index.ids())
+            .filter(|&id| self.get(id).is_none())
+            .collect();
+        for id in gone {
+            self.index.remove(id);
+        }
+        let ids: Vec<u16> = self.iter().map(|o| o.id).collect();
+        for id in ids {
+            self.update_index_entry(id);
+        }
+    }
+
+    /// The contact candidates of script zone `zone` (5.2): one query of
+    /// the spatial index for the entries of kind value 4 whose sphere's
+    /// box meets the box of half-size the zone's bounding-sphere radius
+    /// about its centre, in the query's order (5.2.2); of these, those
+    /// whose sphere's centre is nearer that centre than the two radii
+    /// summed.
+    fn contact_candidates(&mut self, zone: u16) -> Vec<u16> {
         let Some((c, r)) = self
             .get(zone)
             .and_then(|z| z.restrictor.as_ref())
@@ -79,17 +225,18 @@ impl GameObjects {
         else {
             return Vec::new();
         };
-        (self.iter())
-            .filter(|o| has_kind_4(o))
-            .filter(|o| index_sphere(o).is_some_and(|(p, s)| distance(c, p) < r + s))
-            .map(|o| o.id)
+        self.refresh_index();
+        let kind_value_4 = |id: u16| self.get(id).is_some_and(|o| o.kind_value_4);
+        (self.index.query(c, r, kind_value_4).into_iter())
+            .filter(|&(_, (p, s))| distance(c, p) < r + s)
+            .map(|(id, _)| id)
             .collect()
     }
 
     /// Whether object `id` is in contact with script zone `zone` (5.4).
     fn touches(&self, zone: u16, id: u16) -> bool {
         let shape = self.get(zone).and_then(|z| z.restrictor.as_ref());
-        let sphere = self.get(id).and_then(contact_sphere);
+        let sphere = self.get(id).and_then(|o| self.contact_sphere(o));
         match (shape, sphere) {
             (Some(shape), Some((c, r))) => in_contact(shape, c, r),
             _ => false,
@@ -114,7 +261,7 @@ impl GameObjects {
         let Some(o) = self.get_mut(id) else {
             return;
         };
-        o.enabled = false;
+        o.set_enabled(false);
         o.visible = false;
         let name = o.name.clone().unwrap_or_default();
         let restrictor = o.restrictor.clone();
@@ -142,11 +289,11 @@ impl Scripts {
     /// contact and not yet listed is appended to the contact list and
     /// raises `zone_enter`; then each listed object marked for
     /// destruction, no longer in contact or no longer a candidate leaves
-    /// the list, raising `zone_exit` unless marked (5.5). The refusal list
-    /// (steps 1, 3) stays empty: TODO(#1703), what adds to it.
+    /// the list, raising `zone_exit` unless marked (5.5). Nothing adds to
+    /// a script zone's refusal list, so its steps (1, 3) have no effect.
     pub(super) fn contact_update(&mut self, zone: u16) -> Result<(), OverrideFailure> {
         let objects = self.game_objects()?;
-        let candidates = objects.borrow().contact_candidates(zone);
+        let candidates = objects.borrow_mut().contact_candidates(zone);
         for &id in &candidates {
             let new = {
                 let o = objects.borrow();

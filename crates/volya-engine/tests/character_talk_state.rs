@@ -73,7 +73,7 @@ fn the_characters_talk_state_after_a_new_game() {
                 shell: None,
                 door: false,
             };
-            let state = engine_state(&mut characters, &object).unwrap();
+            let state = engine_state(&mut characters, &object, false, 1).unwrap();
             let id = t.specific_character.to_string();
             let d = characters.specific_character(&id).unwrap();
             assert_eq!(state.start_dialog, d.start_dialog.as_bytes(), "{id}");
@@ -92,7 +92,7 @@ fn the_characters_talk_state_after_a_new_game() {
             shell: None,
             door: false,
         };
-        let state = engine_state(&mut characters, &object).unwrap();
+        let state = engine_state(&mut characters, &object, false, 1).unwrap();
         assert_eq!(state.start_dialog, b"escape_trader_start_dialog");
 
         // 6.3: start dialogs no listed dialog file defines, kept as read.

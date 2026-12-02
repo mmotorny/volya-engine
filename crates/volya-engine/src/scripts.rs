@@ -63,7 +63,7 @@ use crate::script::{Error, ErrorKind};
 use volya_engine_formats::cp1251;
 use volya_engine_formats::dialog_files::Dialog;
 use volya_engine_formats::model;
-use volya_engine_formats::object::{Kind, Object, ObjectRecord, Shape};
+use volya_engine_formats::object::{ClassId, Kind, Object, ObjectRecord, Shape, SpawnHeader};
 use volya_engine_formats::patrol_path::PatrolPaths;
 use volya_engine_formats::ui::Resolution;
 
@@ -1283,7 +1283,10 @@ pub fn spawn_client_object(
     // and the binder's `data`.
     let server = scripts.scripts().server_object_for(system, &object.record);
     data.server = Some(server.map_err(|f| override_fatal(scripts, f))?);
-    let state = engine_state(characters, &object).map_err(io_fatal)?;
+    let cform =
+        (system.section(&object.record.header.section)).is_some_and(|s| s.contains("cform"));
+    let game_type = scripts.services().borrow().game_type as u32;
+    let state = engine_state(characters, &object, cform, game_type).map_err(io_fatal)?;
     scripts.objects().borrow_mut().prepare(object.id, state);
     // The character's voice prefix (script API T 6.5). Its sound player
     // as the engine's reload of its section leaves it, cleared
@@ -1397,8 +1400,15 @@ pub fn spawn_client_object(
 /// its visual, physics part and restrictor shape, and its character
 /// information's start dialog (docs/behavior/character-talk-state.md 6.2),
 /// which a stalker or trader takes as its start dialog and default start
-/// dialog (6.1).
-pub fn engine_state(characters: &mut Characters, object: &ClientObject) -> io::Result<EngineState> {
+/// dialog (6.1); its collision shape and its enabled state as its spawning
+/// leaves it (script-api-script-and-smart-zones.md 5.2.1), `cform` whether
+/// its configuration section has that key, `game_type` the game's.
+pub fn engine_state(
+    characters: &mut Characters,
+    object: &ClientObject,
+    cform: bool,
+    game_type: u32,
+) -> io::Result<EngineState> {
     let start_dialog = characters.start_dialog(&object.record)?;
     // stalker-motions.md 3.1: its model's motions are given at its first
     // motion update ([`stalker_motions_frame`]).
@@ -1416,16 +1426,16 @@ pub fn engine_state(characters: &mut Characters, object: &ClientObject) -> io::R
         ),
         None => Default::default(),
     };
+    let visual = object.model.map(|(m, names)| visual_of(m, names));
+    let collision = collision_of(&object.record, visual.as_ref(), cform);
     Ok(EngineState {
         out_restrictions,
         in_restrictions,
-        visual: object.model.map(|(m, names)| visual_of(m, names)),
+        enabled_at_spawning: enabled_at_spawning(&object.record, collision.is_some(), game_type),
+        visual,
         physics: object.physics,
         restrictor: restrictor_of(&object.record),
-        // TODO(#1703): which objects have a collision shape, the contact
-        // candidates of the script zones (script-api-script-and-smart-zones.md
-        // 5.2).
-        collision: None,
+        collision,
         start_dialog: cp1251::encode(&start_dialog).unwrap_or_else(|| start_dialog.into_bytes()),
         crouch_type,
         ..EngineState::default()
@@ -1692,6 +1702,101 @@ fn visual_of(model: &LoadedModel, names: &Names) -> Visual {
     }
 }
 
+/// The bounding sphere, in its own space, of the collision shape the
+/// spawning of the object of `record` gives it, with model `visual`
+/// (script-api-script-and-smart-zones.md 5.2.1, cited as SZ): a restrictor
+/// kind's is its shape's (SZ 5.1); a skeleton shape, made for a `cform`
+/// key in its section, by its own spawning for physic, destroyable,
+/// physics skeleton and breakable objects and torches, and for hanging
+/// lamps with a model, is built on its model, and only its presence is
+/// read (the contact test takes an object with a model as its model's
+/// sphere, SZ 5.4), so it is given as the model's sphere. Without a model
+/// none is made (our reading: the skeleton is the model's).
+fn collision_of(
+    record: &ObjectRecord,
+    visual: Option<&Visual>,
+    cform: bool,
+) -> Option<([f32; 3], f32)> {
+    let shapes = restrictor_type_of(record).map(|(shapes, _)| shapes);
+    collision_of_kind(record.kind(), shapes, visual, cform)
+}
+
+/// [`collision_of`] for an object of `kind` with the restrictor shapes
+/// `shapes`.
+fn collision_of_kind(
+    kind: Kind,
+    shapes: Option<&[Shape]>,
+    visual: Option<&Visual>,
+    cform: bool,
+) -> Option<([f32; 3], f32)> {
+    if let Some(shapes) = shapes {
+        return Some(zones::shape_sphere(shapes));
+    }
+    let skeleton = matches!(
+        kind,
+        Kind::PhysicsObject
+            | Kind::SkeletonObject
+            | Kind::Breakable
+            | Kind::Torch
+            | Kind::HangingLamp
+    );
+    (skeleton || cform)
+        .then(|| visual.map(|v| (v.centre, v.radius)))
+        .flatten()
+}
+
+/// The enabled state the spawning of the object of `record` leaves it in
+/// (SZ 5.2.1), `collision` whether it has a collision shape, `game_type`
+/// the game's: `None` for the kinds it doesn't enable. An item spawned
+/// with a parent is disabled as it is attached (believed: the attaching
+/// follows the spawning).
+fn enabled_at_spawning(record: &ObjectRecord, collision: bool, game_type: u32) -> Option<bool> {
+    enabled_by_kind(&record.class_id, &record.header, collision, game_type)
+}
+
+/// [`enabled_at_spawning`] for an object of class id `class` with spawn
+/// header `header`.
+fn enabled_by_kind(
+    class: &ClassId,
+    header: &SpawnHeader,
+    collision: bool,
+    game_type: u32,
+) -> Option<bool> {
+    let enabled = match class.kind() {
+        Kind::Player => header.flags & 0x01 != 0 || !matches!(game_type, 0 | 1),
+        // Psy-dog phantoms are disabled again. TODO(#1732): the condition
+        // under which their own update enables them.
+        Kind::Monster if class.as_str() == "AI_DOG_F" => return Some(false),
+        Kind::Stalker | Kind::Monster | Kind::Trader | Kind::CrowOrPhantom => true,
+        // Script objects, projectors, inventory boxes, mounted and
+        // stationary guns, cars and helicopters.
+        Kind::PlainVisual | Kind::StationaryGun | Kind::Vehicle | Kind::Helicopter => true,
+        Kind::Item
+        | Kind::Torch
+        | Kind::Pda
+        | Kind::Document
+        | Kind::Outfit
+        | Kind::Ammunition
+        | Kind::Knife
+        | Kind::MagazineWeapon
+        | Kind::WeaponWithGrenadeLauncher
+        | Kind::Shotgun => {
+            return Some(header.parent_id == NO_ID);
+        }
+        Kind::Zone | Kind::Anomaly | Kind::VisualAnomaly | Kind::TorridZone => true,
+        Kind::LevelChanger => true,
+        Kind::PhysicsObject | Kind::Breakable | Kind::SkeletonObject => true,
+        Kind::HangingLamp => collision,
+        Kind::Restrictor
+        | Kind::SmartZone
+        | Kind::TeamBase
+        | Kind::Climbable
+        | Kind::OnOffGroup
+        | Kind::MonsterGroup => false,
+    };
+    enabled.then_some(true)
+}
+
 /// The shapes and restrictor type of a record that has both (sav.md
 /// 7.4.2; character-paths.md 1.1).
 fn restrictor_type_of(record: &ObjectRecord) -> Option<(&[Shape], u8)> {
@@ -1747,14 +1852,26 @@ fn placed(shapes: &[Shape], x: &model::Mat4) -> Restrictor {
             Shape::Sphere { centre, radius } => r.spheres.push((point(centre), radius)),
             Shape::Box([a, b, c, o]) => {
                 let o = point(o);
+                let [i, j, k] = [a, b, c].map(direction);
                 let mut planes = [([0.0; 3], 0.0); 6];
-                for (k, axis) in [a, b, c].into_iter().enumerate() {
-                    let u = direction(axis);
+                for (e, u) in [i, j, k].into_iter().enumerate() {
                     let l = dot(u, u).sqrt();
                     let n = if l > 0.0 { u.map(|v| v / l) } else { [0.0; 3] };
                     let m = dot(n, o);
-                    planes[2 * k] = (n, -m - l * 0.5);
-                    planes[2 * k + 1] = (n.map(|v| -v), m - l * 0.5);
+                    planes[2 * e] = (n, -m - l * 0.5);
+                    planes[2 * e + 1] = (n.map(|v| -v), m - l * 0.5);
+                }
+                // SZ 5.4: the planes' directions point out of a
+                // right-handed box (positive triple product of its mapped
+                // axes) and into a mirrored one. TODO(#1732): a flat box
+                // (zero triple product), taken as right-handed.
+                let cross = [
+                    i[1] * j[2] - i[2] * j[1],
+                    i[2] * j[0] - i[0] * j[2],
+                    i[0] * j[1] - i[1] * j[0],
+                ];
+                if dot(cross, k) < 0.0 {
+                    planes = planes.map(|(n, d)| (n.map(|v| -v), -d));
                 }
                 r.boxes.push(planes);
             }
@@ -1905,6 +2022,103 @@ mod tests {
         assert!(!inside(&r, along(1.2), 0.001));
         assert!(inside(&r, along(1.2), 0.3));
         assert!(!inside(&r, [10.0, 50.0, 0.0], 0.001));
+    }
+
+    #[test]
+    fn a_mirrored_box_s_planes_face_into_it() {
+        use crate::script::game_object::script_zones::in_contact;
+        // A cube of half-length 1 about the origin, its third axis turned
+        // round: a mirrored box (script-api-script-and-smart-zones.md 5.4).
+        let cube = |k: f32| {
+            let shapes = [Shape::Box([
+                [2.0, 0.0, 0.0],
+                [0.0, 2.0, 0.0],
+                [0.0, 0.0, k],
+                [0.0; 3],
+            ])];
+            placed(&shapes, &model::transform([0.0; 3], [0.0; 3]))
+        };
+        let (right, mirrored) = (cube(2.0), cube(-2.0));
+        assert!(in_contact(&right, [0.0; 3], 0.1));
+        assert!(in_contact(&right, [1.4, 0.0, 0.0], 0.5));
+        // |xᵢ| ≤ r − hᵢ on every axis: never a small sphere inside it.
+        assert!(!in_contact(&mirrored, [0.0; 3], 0.1));
+        assert!(in_contact(&mirrored, [0.0; 3], 1.5));
+        assert!(in_contact(&mirrored, [0.5, -0.5, 0.5], 1.5));
+        assert!(!in_contact(&mirrored, [0.6, 0.0, 0.0], 1.5));
+        assert!(!in_contact(&mirrored, [1.4, 0.0, 0.0], 0.5));
+    }
+
+    #[test]
+    fn collision_shapes_and_the_enabling_at_spawning() {
+        let model = Visual {
+            centre: [0.0, 1.0, 0.0],
+            radius: 0.8,
+            ..Visual::default()
+        };
+        let shapes = [Shape::Sphere {
+            centre: [1.0, 0.0, 0.0],
+            radius: 2.0,
+        }];
+        let collision =
+            |kind, shapes, visual, cform| collision_of_kind(kind, shapes, visual, cform);
+        // script-api-script-and-smart-zones.md 5.2.1: a restrictor kind's
+        // shape; the skeleton kinds' and a `cform` key's only with a model.
+        assert_eq!(
+            collision(Kind::LevelChanger, Some(&shapes[..]), None, false),
+            Some(([1.0, 0.0, 0.0], 2.0))
+        );
+        assert_eq!(
+            collision(Kind::PhysicsObject, None, Some(&model), false),
+            Some(([0.0, 1.0, 0.0], 0.8))
+        );
+        assert_eq!(collision(Kind::HangingLamp, None, None, false), None);
+        assert_eq!(collision(Kind::Stalker, None, Some(&model), false), None);
+        assert_eq!(
+            collision(Kind::Stalker, None, Some(&model), true),
+            Some(([0.0, 1.0, 0.0], 0.8))
+        );
+
+        let header = |flags: u16, parent_id: u16| SpawnHeader {
+            section: "section".into(),
+            name: "name".into(),
+            game_type: 0,
+            after_game_type: 0,
+            position: [0.0; 3],
+            angles: [0.0; 3],
+            respawn_time: 0,
+            id: 0,
+            parent_id,
+            phantom_id: 0,
+            flags,
+            version: 0,
+            script_version: 0,
+            client_data: Vec::new(),
+            spawn_id: 0,
+        };
+        let enabled = |id: &str, flags, parent, collision, game_type| {
+            enabled_by_kind(
+                &ClassId::new(id).unwrap(),
+                &header(flags, parent),
+                collision,
+                game_type,
+            )
+        };
+        assert_eq!(enabled("AI_STL_S", 0, NO_ID, true, 1), Some(true));
+        assert_eq!(enabled("SM_BLOOD", 0, NO_ID, true, 1), Some(true));
+        assert_eq!(enabled("AI_DOG_F", 0, NO_ID, true, 1), Some(false));
+        assert_eq!(enabled("O_ACTOR", 0x29, NO_ID, true, 1), Some(true));
+        assert_eq!(enabled("O_ACTOR", 0x28, NO_ID, true, 1), None);
+        assert_eq!(enabled("O_ACTOR", 0x28, NO_ID, true, 2), Some(true));
+        assert_eq!(enabled("W_AK74", 0, NO_ID, true, 1), Some(true));
+        // An item spawned with a parent is attached, so disabled.
+        assert_eq!(enabled("W_AK74", 0, 5, true, 1), Some(false));
+        assert_eq!(enabled("Z_MINCER", 0, NO_ID, true, 1), Some(true));
+        assert_eq!(enabled("O_HLAMP", 0, NO_ID, false, 1), None);
+        assert_eq!(enabled("O_HLAMP", 0, NO_ID, true, 1), Some(true));
+        assert_eq!(enabled("SCRIPTZN", 0, NO_ID, true, 1), None);
+        assert_eq!(enabled("Z_TEAMBS", 0, NO_ID, true, 1), None);
+        assert_eq!(enabled("O_CLMBL", 0, NO_ID, true, 1), None);
     }
 
     fn object(id: u16, class: ObjectClass) -> GameObject {

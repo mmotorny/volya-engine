@@ -406,6 +406,11 @@ mod script_zones {
     }
 
     #[test]
+    fn candidates() {
+        section(checks::candidates);
+    }
+
+    #[test]
     fn the_contact_update_and_test() {
         section(checks::contacts);
     }
