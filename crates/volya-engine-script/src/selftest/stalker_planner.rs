@@ -14,6 +14,7 @@ use crate::classes::EnginePart;
 use crate::game_object::GameObject;
 use crate::game_object::movement::MovementRequest;
 use crate::stalker_planner::*;
+use volya_engine_core::character::inventory::Place;
 
 /// A section's check: `Err` lists its failures.
 pub type Check = fn() -> Result<(), String>;
@@ -368,13 +369,89 @@ silencer_status = 0\r\n\
 const PISTOL: u16 = 21;
 const BOLT: u16 = 22;
 
-/// 3.2: when the firing condition doesn't hold, `action_dying` drops every
-/// slot item but the active one, never the bolt (event 3, which the
-/// server serves), and stores dead = true.
+/// 3.2: when the firing condition doesn't hold, `action_dying` moves every
+/// slot item but the active one to the backpack (no event: they stay
+/// held), gives the active one the dropped mark, which the inventories'
+/// update turns into event 3 the server serves, never touches a bolt, and
+/// stores dead = true.
 fn dying_drops() -> Result<(), String> {
+    use crate::inventory::Event;
+    let (mut t, inventories) = dying_with_active(2)?;
+    let events = inventories.borrow().events().to_vec();
+    ensure(events.is_empty(), || format!("events {events:?}"))?;
+    let places = places_of(&inventories)?;
+    ensure(
+        places
+            == [
+                Some(Place::Slot(2)),
+                Some(Place::Backpack),
+                Some(Place::Slot(5)),
+            ],
+        || format!("places {places:?}"),
+    )?;
+    let marked = [20, PISTOL, BOLT].map(|i| inventories.borrow().marks(i).dropped);
+    ensure(marked == [true, false, false], || {
+        format!("marked {marked:?}")
+    })?;
+    t.s.update_inventories(None).map_err(|e| e.message)?;
+    let events = inventories.borrow().events().to_vec();
+    let want = [Event::Drop {
+        holder: STALKER,
+        item: 20,
+    }];
+    ensure(events == want, || {
+        format!("events after the update {events:?}")
+    })?;
+    let served = t.s.serve_inventory_events().map_err(|e| e.message)?;
+    ensure(
+        matches!(
+            served.as_slice(),
+            [Event::Dropped {
+                holder: STALKER,
+                item: 20,
+                ..
+            }]
+        ),
+        || format!("served {served:?}"),
+    )?;
+    let held = [20, PISTOL, BOLT].map(|i| inventories.borrow().holder(i));
+    ensure(held == [None, Some(STALKER), Some(STALKER)], || {
+        format!("held {held:?}")
+    })?;
+    // A bolt in the active slot is neither moved nor marked.
+    let (_t, inventories) = dying_with_active(5)?;
+    let places = places_of(&inventories)?;
+    ensure(
+        places
+            == [
+                Some(Place::Backpack),
+                Some(Place::Backpack),
+                Some(Place::Slot(5)),
+            ],
+        || format!("bolt active: places {places:?}"),
+    )?;
+    let marked = [20, PISTOL, BOLT].map(|i| inventories.borrow().marks(i).dropped);
+    let events = inventories.borrow().events().to_vec();
+    ensure(marked == [false; 3] && events.is_empty(), || {
+        format!("bolt active: marked {marked:?}, events {events:?}")
+    })
+}
+
+/// The places of the rifle, the pistol and the bolt.
+fn places_of(inventories: &Shared) -> Result<[Option<Place>; 3], String> {
+    let i = inventories.borrow();
+    let o = i.owner(STALKER).ok_or("no inventory")?;
+    Ok([20, PISTOL, BOLT].map(|id| o.inventory.item(id).map(|i| i.place)))
+}
+
+type Shared = std::rc::Rc<std::cell::RefCell<crate::inventory::Inventories>>;
+
+/// W's state with the rifle, the pistol and the bolt in the stalker's
+/// slots 2, 1 and 5 and `active` its active slot, after one update of the
+/// dead stalker (`action_dying`'s first run, dead = true stored).
+fn dying_with_active(active: u8) -> Result<(State, Shared), String> {
     use super::game_object::data;
     use crate::game_object::ObjectClass;
-    use crate::inventory::Event;
     use crate::object_factory::class_id;
     let mut t = super::action_planner::state_with(ITEM_SECTIONS)?;
     t.services.borrow_mut().device.frame(10_000, 0.0, false);
@@ -405,7 +482,7 @@ fn dying_drops() -> Result<(), String> {
             slots[1] == Some(PISTOL) && slots[2] == Some(20) && slots[5] == Some(BOLT),
             || format!("slots {slots:?}"),
         )?;
-        o.inventory.active_slot = Some(2);
+        o.inventory.active_slot = Some(active);
         i.take_events();
     }
     with_stalker(&t, |o| o.entity.as_mut().unwrap().health = 0.0)?;
@@ -416,26 +493,7 @@ fn dying_drops() -> Result<(), String> {
         d.current == Some(ACTION_DYING) && d.stored == [(DEAD, true)],
         || format!("dying: {:?} {:?}", d.current, d.stored),
     )?;
-    let events = inventories.borrow().events().to_vec();
-    let want = [Event::Drop {
-        holder: STALKER,
-        item: PISTOL,
-    }];
-    ensure(events == want, || format!("events {events:?}"))?;
-    let served = t.s.serve_inventory_events().map_err(|e| e.message)?;
-    ensure(
-        matches!(
-            served.as_slice(),
-            [Event::Dropped {
-                holder: STALKER,
-                item: PISTOL,
-                ..
-            }]
-        ),
-        || format!("served {served:?}"),
-    )?;
-    let holder = inventories.borrow().holder(PISTOL);
-    ensure(holder.is_none(), || format!("pistol held by {holder:?}"))
+    Ok((t, inventories))
 }
 
 /// 2.2, 3.4: no simulation, so `action_no_alife` runs.

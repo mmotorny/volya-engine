@@ -431,28 +431,35 @@ impl Stalker {
         })
     }
 
-    /// Its slot items but the one in the active slot, never a bolt (3.2).
-    fn other_slot_items(&self) -> Vec<u16> {
-        let active = self.active_item();
-        let inventories = self.inventories.borrow();
-        let Some(owner) = inventories.owner(self.id) else {
-            return Vec::new();
-        };
+    /// The slot items in a run of `action_dying` (3.2): the slots from 0
+    /// to 10 in order, each slot's item dealt with before the next slot is
+    /// visited; an empty slot and a bolt passed over (the bolt test first,
+    /// so a bolt in the active slot is neither moved nor marked). The
+    /// active slot's item gets the dropped mark (script API S 5.4), which
+    /// the inventories' update turns into event 3; every other one is moved
+    /// to the backpack (inventory-screen 5.4 **to backpack**, refused for
+    /// an item already there; no event: it stays in the inventory).
+    /// TODO(#1865): the move's other effects (the owner's handler for the
+    /// item's change of place) are unstated.
+    fn deal_with_slot_items(&self) {
         let bolt = class_id(BOLT);
         let objects = self.objects.borrow();
-        let is_bolt = |item: u16| objects.get(item).is_some_and(|o| o.class_id == bolt);
-        (owner.inventory.slots.iter().flatten().copied())
-            .filter(|&i| Some(i) != active && !is_bolt(i))
-            .collect()
-    }
-
-    /// Each of `items` dropped (3.2): event 3 for the stalker naming it
-    /// (script API S 5.1, 5.4), which the server serves and the level
-    /// drops into the world (item-physics.md).
-    fn drop_items(&self, items: &[u16]) {
         let mut inventories = self.inventories.borrow_mut();
-        for &item in items {
-            inventories.send_drop(self.id, item);
+        let Some(owner) = inventories.owner(self.id) else {
+            return;
+        };
+        let active = owner.inventory.active_slot;
+        let slots = owner.inventory.slots;
+        for (slot, item) in slots.iter().enumerate() {
+            let Some(item) = *item else { continue };
+            if objects.get(item).is_some_and(|o| o.class_id == bolt) {
+                continue;
+            }
+            if active.is_some_and(|a| usize::from(a) == slot) {
+                inventories.mark_dropped(item);
+            } else if let Some(owner) = inventories.owner_mut(self.id) {
+                owner.inventory.move_to_backpack(item);
+            }
         }
     }
 
@@ -864,11 +871,11 @@ fn build_death_planner(b: &mut Builder, death: EnginePart, stalker: &Stalker) ->
 }
 
 /// 3.2, `action_dying`, by its firing condition ([`Stalker::firing`]).
-/// Starting: while it holds, the fire action and the drop (#1507). Each
-/// run: the movement disabled; then, when it doesn't hold, every slot item
-/// but the active one dropped, in slot order (TODO(#1859): the order is
-/// unestablished), the active one marked (TODO(#1859): which mark is
-/// unestablished, so none is set) and dead = true stored.
+/// Starting: while it holds, the fire action and the move to the backpack
+/// (#1507). Each run: the movement disabled; then, when it doesn't hold,
+/// the slot items dealt with ([`Stalker::deal_with_slot_items`]: the active
+/// one marked dropped, the others moved to the backpack) and dead = true
+/// stored.
 fn dying(st: &Stalker, own: &PropertyStorage, phase: Phase) -> Result<(), String> {
     match phase {
         Phase::Initialize => st.firing().map(|_| ()),
@@ -877,7 +884,7 @@ fn dying(st: &Stalker, own: &PropertyStorage, phase: Phase) -> Result<(), String
             if st.firing()? {
                 return Ok(());
             }
-            st.drop_items(&st.other_slot_items());
+            st.deal_with_slot_items();
             own.set(DEAD, true);
             Ok(())
         }
