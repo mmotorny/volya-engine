@@ -446,8 +446,9 @@ fn new_game_loading_screen_from_game_data() {
     step(&mut app, &mut input, &mut audio);
     assert!(game_time(&app) > stopped, "game time runs again");
 
-    // Load (item 2) shows the load screen with no saves; Escape returns to
-    // the menu. Quit game (item 6) asks first; "Yes" ends the game.
+    // Load (item 2) shows the load screen with the one save, `all`, the New
+    // Game wrote (sav.md section 1.1); Escape returns to the menu. Quit game
+    // (item 6) asks first; "Yes" ends the game.
     press(&mut input, Key::Escape);
     step(&mut app, &mut input, &mut audio);
     for k in [Key::Down, Key::Down, Key::Enter] {
@@ -455,7 +456,14 @@ fn new_game_loading_screen_from_game_data() {
         step(&mut app, &mut input, &mut audio);
     }
     let load = menu(&app).unwrap().load_screen.expect("the load screen");
-    assert!(load.screen.list.rows.is_empty());
+    let rows: Vec<&str> = load
+        .screen
+        .list
+        .rows
+        .iter()
+        .map(|r| r.name.as_str())
+        .collect();
+    assert_eq!(rows, ["all"]);
     press(&mut input, Key::Escape);
     step(&mut app, &mut input, &mut audio);
     let m = menu(&app).unwrap();
@@ -481,7 +489,8 @@ fn new_game_loading_screen_from_game_data() {
     let AppState::Menu { menu: m, .. } = app.state() else {
         panic!("not on the title screen: {:?}", app.state())
     };
-    assert_eq!(m.menu.list, "menu_main");
+    // The New Game's save is the valid last save (title-menu.md 4.1).
+    assert_eq!(m.menu.list, "menu_main_last_save");
 
     // A later New Game skips prefetching (section 5); the menu does not
     // open under the loading image (our choice).
