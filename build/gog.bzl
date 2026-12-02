@@ -12,7 +12,9 @@ step of its own, and the 3.7 GB `.bin` is never hashed. As repositories:
 - `@gog_installer` (the repository rule `gog_installer`): `fingerprint.txt`
   (the parts' names and sizes and the `.exe`'s SHA-256, checked against the
   wrapper's; empty without the variable), `exe.txt` (its path) and
-  `defs.bzl`'s `GOG_INSTALLER`, `GAMEDATA_DATA` and `GAMEDATA_ENV`.
+  `defs.bzl`'s `GOG_INSTALLER`, `GAMEDATA_DATA` and `GAMEDATA_ENV`, loadable
+  only by //build (where `gamedata.bzl` decides which tests get them) and
+  the measuring tools.
 - `@gog_extractor` (build/gog_extractor.bzl): `tools/gog-extract`, built
   with the Rust toolchain's cargo.
 - `@gog_game` and `@gog_original` (build/gog_game.bzl): the game files and
@@ -68,6 +70,10 @@ def _gog_installer_impl(rctx):
     rctx.file("fingerprint.txt", fingerprint)
     rctx.file("exe.txt", exe)
     rctx.file("defs.bzl", """\
+# Tests take the game data through //build:gamedata.bzl's check; the tools
+# that measure serve the installer to their pages.
+visibility(["@@//build", "@@//tools/measure", "@@//tools/parity"])
+
 GOG_INSTALLER = {dir}
 GAMEDATA_DATA = [
     "@gog_game//:manifest.tsv",

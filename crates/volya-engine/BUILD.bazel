@@ -1,9 +1,9 @@
 # SPDX-FileCopyrightText: 2026 Maksym Motorny
 # SPDX-License-Identifier: BSD-3-Clause
 
+load("//build:gamedata.bzl", "gamedata")
 load("@bazel_lib//lib:transitions.bzl", "platform_transition_test")
 load("@crates//:defs.bzl", "aliases", "all_crate_deps")
-load("@gog_installer//:defs.bzl", "GAMEDATA_DATA", "GAMEDATA_ENV")
 load("@rules_rust//rust:defs.bzl", "rust_library", "rust_test", "rust_test_suite")
 
 package(default_visibility = ["//visibility:public"])
@@ -91,16 +91,18 @@ NIGHTLY_OPT_TESTS = [
     "transcode",
 ]
 
+FASTBUILD_TESTS = glob(
+    ["tests/*.rs"],
+    exclude = ["tests/" + stem + ".rs" for stem in OPT_TESTS],
+)
+
 rust_test_suite(
     name = "gamedata_fastbuild",
-    srcs = glob(
-        ["tests/*.rs"],
-        exclude = ["tests/" + stem + ".rs" for stem in OPT_TESTS],
-    ),
+    srcs = FASTBUILD_TESTS,
     aliases = TEST_ALIASES,
     compile_data = ["//crates/volya-engine-formats:tests/support/gog_archives.rs"],
-    data = GAMEDATA_DATA,
-    env = GAMEDATA_ENV,
+    data = gamedata(FASTBUILD_TESTS).data,
+    env = gamedata(FASTBUILD_TESTS).env,
     proc_macro_deps = TEST_PROC_MACRO_DEPS,
     rustc_flags = OPT,
     tags = [
@@ -118,8 +120,8 @@ rust_test_suite(
             aliases = TEST_ALIASES,
             compile_data = ["//crates/volya-engine-formats:tests/support/gog_archives.rs"],
             crate_name = stem,
-            data = GAMEDATA_DATA,
-            env = GAMEDATA_ENV,
+            data = gamedata(["tests/" + stem + ".rs"]).data,
+            env = gamedata(["tests/" + stem + ".rs"]).env,
             proc_macro_deps = TEST_PROC_MACRO_DEPS,
             rustc_flags = OPT,
             # The transitioned test runs it; on its own it would run in the

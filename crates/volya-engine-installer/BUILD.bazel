@@ -1,8 +1,8 @@
 # SPDX-FileCopyrightText: 2026 Maksym Motorny
 # SPDX-License-Identifier: BSD-3-Clause
 
+load("//build:gamedata.bzl", "gamedata")
 load("@crates//:defs.bzl", "aliases", "all_crate_deps")
-load("@gog_installer//:defs.bzl", "GAMEDATA_DATA", "GAMEDATA_ENV")
 load("@rules_rust//rust:defs.bzl", "rust_library", "rust_test", "rust_test_suite")
 
 package(default_visibility = ["//visibility:public"])
@@ -37,8 +37,8 @@ rust_test_suite(
         proc_macro = True,
         proc_macro_dev = True,
     ),
-    data = GAMEDATA_DATA,
-    env = GAMEDATA_ENV,
+    data = gamedata(glob(["tests/*.rs"])).data,
+    env = gamedata(glob(["tests/*.rs"])).env,
     proc_macro_deps = all_crate_deps(
         proc_macro = True,
         proc_macro_dev = True,

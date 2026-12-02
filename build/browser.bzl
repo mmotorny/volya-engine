@@ -9,8 +9,8 @@ arguments, as Bazel expands `$(rootpath)` in a test's `args` but
 1.9.2, Bazel 9.3.3)."""
 
 load("@bazel_skylib//rules:native_binary.bzl", "native_test")
-load("@gog_installer//:defs.bzl", "GOG_INSTALLER")
 load("@local_tools//:defs.bzl", "CACHE_DIR", "HOME")
+load(":gamedata.bzl", _gamedata = "gamedata")
 
 # Suites that measure (docs/architecture/build.md, Browser suites).
 MEASURING = ["draw-calls", "fidelity", "game-level", "game-memory"]
@@ -33,7 +33,9 @@ def browser_suite(suite, target, tags = [], timeout = "moderate", gamedata = Tru
         target: `chrome` or `iphone`.
         tags: tags besides the ones every suite has (`browser`, `manual`).
         timeout: Bazel's timeout (the suite's report timeout is its own).
-        gamedata: whether the suite reads the installer.
+        gamedata: whether the suite reads the installer, served under
+            `/volya-engine/__test/installer/`; only a suite on
+            build/gamedata.bzl's lists may.
         references: what the page compares with (the fidelity,
             audio-fidelity, d3d9probes and platform suites'), served as
             `<suite>/...`.
@@ -61,9 +63,10 @@ def browser_suite(suite, target, tags = [], timeout = "moderate", gamedata = Tru
         "VOLYA_TESTS": native.package_name(),
     }
     if gamedata:
-        data.append("@gog_installer//:fingerprint.txt")
-        if GOG_INSTALLER:
-            env["VOLYA_GOG_INSTALLER"] = GOG_INSTALLER
+        # Fails for a suite build/gamedata.bzl doesn't list.
+        game = _gamedata(["{}.js".format(suite)])
+        data += game.installer_data
+        env.update(game.installer_env)
     name = "{}_{}".format(suite.replace("-", "_"), target)
     native_test(
         name = name,
