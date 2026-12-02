@@ -225,11 +225,30 @@ fn engine_spawn(
 
 /// `ce_script_zone` or `ce_smart_zone` (10.3): `DLL_Pure` as its base, so
 /// no `net_Spawn` member. Its objects are no script objects, so the
-/// engine's call spawns them by the engine's own spawning (spec A 5.1),
-/// the general one (spec L 5.1) of an object with the restrictor kind
-/// (2.2). TODO(#1692): what their own spawning does beyond the general one.
+/// engine's call spawns them by the engine's own spawning (spec A 5.1):
+/// the restrictor spawning (script-api-script-and-smart-zones.md 2.1,
+/// 2.2), whose simulation object must be of the space-restrictor kind
+/// (step 2: otherwise an assertion failure, fatal), around the general one
+/// (spec L 5.1) of an object with the restrictor kind (2.2). A script
+/// zone's contact list is empty as its object is made (2.2). The steps
+/// after the general spawning are [`crate::loader::Scripts::spawn`]'s.
 fn script_zone_class(ctx: &Context, name: &'static str) -> EngineClass {
-    client_class(name, "DLL_Pure").engine_own("net_Spawn", engine_spawn(ctx.clone()))
+    let spawn = ctx.clone();
+    let general = engine_spawn(ctx.clone());
+    client_class(name, "DLL_Pure").engine_own("net_Spawn", move |c: &mut ClientObject, args| {
+        spawn.stopped()?;
+        let token = spawn.objects.borrow().spawning(c.part);
+        let restrictor = token.is_some_and(|t| spawn.objects.borrow().spawns_restrictor(t));
+        if token.is_some() && !restrictor {
+            return Err(spawn.fatal(
+                "net_Spawn",
+                line!(),
+                "the spawn data's simulation object is not a space restrictor",
+                "",
+            ));
+        }
+        general(c, args)
+    })
 }
 
 /// `CGameObject` (10.1): its methods, with the engine's own

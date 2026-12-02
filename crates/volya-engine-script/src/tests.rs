@@ -383,6 +383,39 @@ mod object_binder {
     }
 }
 
+/// Script and smart zones' checks, one test per section of
+/// docs/behavior/script-api-script-and-smart-zones.md (all of them run in
+/// [`selftest`] too, on every target).
+mod script_zones {
+    use crate::selftest::script_zones as checks;
+
+    fn section(f: fn() -> Result<(), String>) {
+        if let Err(failures) = f() {
+            panic!("{failures}");
+        }
+    }
+
+    #[test]
+    fn spawning() {
+        section(checks::spawning);
+    }
+
+    #[test]
+    fn scheduling_and_update() {
+        section(checks::scheduling);
+    }
+
+    #[test]
+    fn the_contact_update_and_test() {
+        section(checks::contacts);
+    }
+
+    #[test]
+    fn release_notices_and_destroying() {
+        section(checks::release);
+    }
+}
+
 /// The story state's checks, one test per section of
 /// docs/behavior/script-api-info-portions-tasks-news-and-map-spots.md (all
 /// of them run in [`selftest`] too, on every target).

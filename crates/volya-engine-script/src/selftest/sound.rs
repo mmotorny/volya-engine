@@ -845,6 +845,7 @@ fn set_head(t: &State, head: [f32; 3]) {
         o.visual = Some(Visual {
             part: None,
             centre: [0.0; 3],
+            radius: 0.0,
             bones: vec![(b"bip01_head".to_vec(), bone)],
             root: 0,
         });

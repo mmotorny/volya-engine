@@ -29,6 +29,7 @@ pub mod movement;
 pub mod object_binder;
 pub mod physics;
 pub mod restrictors;
+pub mod script_zones;
 pub mod sight;
 pub mod vehicles;
 
@@ -39,6 +40,7 @@ use std::rc::{Rc, Weak};
 
 use volya_engine_core::config::Config;
 use volya_engine_core::physics::shell::Shell;
+use volya_engine_core::simulation::restrictions::RestrictorShape;
 use volya_engine_core::simulation::{NO_ID, class_of};
 use volya_engine_core::stalker_motions::StalkerModel;
 use volya_engine_formats::cp1251;
@@ -265,6 +267,18 @@ impl ObjectClass {
     fn is(self, class: &str) -> bool {
         matches!(self, ObjectClass::Named(name) if name == class)
     }
+
+    /// Whether its objects get scheduled updates (SZ 3): a plain
+    /// restrictor's don't; smart and script zones' do, as a general client
+    /// object's.
+    pub fn scheduled(self) -> bool {
+        !self.is("CSpaceRestrictor")
+    }
+
+    /// Whether it is `ce_script_zone` or `ce_smart_zone` (SZ 1).
+    pub fn is_script_or_smart_zone(self) -> bool {
+        matches!(self, ObjectClass::Named(name) if SCRIPT_ZONE_CLASSES.contains(&name))
+    }
 }
 
 /// What an engine object spawns from (3): its spawn data, the simulation
@@ -330,6 +344,8 @@ pub struct Visual {
     pub part: Option<EnginePart>,
     /// The centre of its bounding sphere, in the object's space.
     pub centre: [f32; 3],
+    /// Its bounding sphere's radius.
+    pub radius: f32,
     /// Its bones: name and current transform, in the object's space.
     pub bones: Vec<(Vec<u8>, Mat4)>,
     /// The root bone's index.
@@ -504,14 +520,20 @@ pub struct Anomaly {
 /// A plane of a restrictor's box: unit normal and offset (6.2).
 pub type Plane = ([f32; 3], f32);
 
-/// A restrictor's shape in level space (6.2): how it is derived from the
-/// spawn data is unestablished, so the engine sets it.
+/// A restrictor's shape in level space (6.2), which the engine derives
+/// from its simulation object's shape (script-api-script-and-smart-zones.md
+/// 2.1 steps 1, 4, cited as SZ), and its restrictor type (SZ 2.1 step 3).
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Restrictor {
-    /// The bounding sphere: centre and radius.
+    /// The bounding sphere: centre and radius (SZ 5.1).
     pub bound: ([f32; 3], f32),
     pub spheres: Vec<([f32; 3], f32)>,
     pub boxes: Vec<[Plane; 6]>,
+    /// The restrictor type (sav.md 7.4.2).
+    pub restrictor_type: u8,
+    /// The shape as the registered restrictors read it (character-paths.md
+    /// 2.1).
+    pub shape: RestrictorShape,
 }
 
 /// An engine object as scripts see it (2): made when it spawns (3), its
@@ -557,8 +579,12 @@ pub struct GameObject {
     pub restrictor: Option<Restrictor>,
     /// Script API X's parts: movement, sight, memory, monster state.
     pub movement: movement::Parts,
-    /// A `ce_script_zone`'s contacts (6.4).
+    /// A `ce_script_zone`'s contact list (6.4; SZ 5).
     pub contacts: Option<Vec<u16>>,
+    /// The bounding sphere of its collision shape in its own space, for an
+    /// object the engine gives one (SZ 5.2, 5.4); a restrictor's is its
+    /// [`Restrictor`].
+    pub collision: Option<([f32; 3], f32)>,
     /// A bloodsucker's invisibility flag (6.5).
     pub invisible: Option<bool>,
     /// A scripted object's script control (script API V 2.1).
@@ -627,6 +653,7 @@ impl GameObject {
             restrictor: kinds.has(Kinds::RESTRICTOR).then(Restrictor::default),
             movement: movement::Parts::of(class, kinds),
             contacts: class.is(SCRIPT_ZONE).then(Vec::new),
+            collision: None,
             invisible: class.is(BLOODSUCKER).then_some(false),
             scripted: is_scripted(class).then(ScriptControl::new),
             relations: Default::default(),
@@ -750,7 +777,11 @@ pub struct GameObjects {
 pub struct EngineState {
     pub visual: Option<Visual>,
     pub physics: Option<Physics>,
+    /// Given exactly when the spawn data's simulation object is of the
+    /// space-restrictor kind (SZ 2.1 step 2).
     pub restrictor: Option<Restrictor>,
+    /// Its collision shape's bounding sphere ([`GameObject::collision`]).
+    pub collision: Option<([f32; 3], f32)>,
     /// Empty for an object without one.
     pub start_dialog: Vec<u8>,
     pub stalker_model: Option<StalkerModel>,
@@ -863,6 +894,7 @@ impl GameObjects {
         if let Some(state) = self.prepared.remove(&data.id) {
             stalker_model = (state.stalker_model, state.crouch_type);
             object.visual = state.visual;
+            object.collision = state.collision;
             if object.physics.is_some() {
                 object.physics = state.physics.or(object.physics);
             }
@@ -1127,8 +1159,13 @@ impl Scripts {
         let class = objects.borrow().get(id).map(|o| o.class);
         if class != Some(ObjectClass::Named("CPhysicObject")) {
             // TODO(#1019): gap 1, the simplest reading: the other client
-            // classes pass the result on, as `CGameObject` does.
+            // classes pass the result on, as `CGameObject` does (script
+            // and smart zones do, script-api-script-and-smart-zones.md
+            // 2.3).
             ok &= bound;
+        }
+        if ok && class.is_some_and(ObjectClass::is_script_or_smart_zone) {
+            objects.borrow_mut().restrictor_spawned(id);
         }
         if !ok {
             let section = objects

@@ -384,6 +384,7 @@ pub fn place() -> Result<(), String> {
         stalker.visual = Some(Visual {
             part: None,
             centre: [0.0, 1.0, 0.0],
+            radius: 0.0,
             bones: vec![
                 (b"root".to_vec(), transform([0.0; 3], [0.0; 3])),
                 (b"head".to_vec(), head),
@@ -701,6 +702,7 @@ pub fn zones() -> Result<(), String> {
             bound: ([5.0, 0.0, 0.0], 10.0),
             spheres: vec![([0.0, 0.0, 0.0], 1.0)],
             boxes: vec![box_planes],
+            ..Restrictor::default()
         });
         objects
             .get_mut(SCRIPT_ZONE)

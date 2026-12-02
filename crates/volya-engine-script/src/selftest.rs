@@ -3,7 +3,7 @@
 
 //! The runtime's behaviour, the script loader, script classes, the
 //! object factory, the engine services, the value types, configuration
-//! and files, the data streams, game objects, object binders, object event callbacks, the
+//! and files, the data streams, game objects, object binders, script and smart zones, object event callbacks, the
 //! story state, the engine's entry points, the dialog files' functions, the
 //! dialogs and trade, time, the sound, the simulation registry, the
 //! scripted actions, the window description files, movement, sight
@@ -34,6 +34,7 @@ pub mod object_callbacks;
 pub mod object_factory;
 pub mod physics;
 pub mod relations;
+pub mod script_zones;
 pub mod scripted_actions;
 pub mod services;
 pub mod simulation;
@@ -80,6 +81,9 @@ pub fn check() -> Result<(), String> {
         fail(e);
     }
     if let Err(e) = object_binder::check() {
+        fail(e);
+    }
+    if let Err(e) = script_zones::check() {
         fail(e);
     }
     if let Err(e) = story::check() {

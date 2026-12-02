@@ -900,7 +900,8 @@ fn apply_level_events(scripts: &mut GameScripts) {
 
 /// The scheduled updates of a level frame at server time `now` (spec L
 /// 5.2): every object not marked for destruction (talk.md 5.1 for the
-/// characters; our reading for the others), in id
+/// characters; our reading for the others) whose class is scheduled
+/// (script-api-script-and-smart-zones.md 3: not a plain restrictor), in id
 /// order, gets its binder's `update(delta)` (a stalker then its think
 /// step, stalker-planner.md 5.1), `delta` the time since its
 /// previous update ([`update_delta`]). The scheduler's own rules are
@@ -911,7 +912,10 @@ fn apply_level_events(scripts: &mut GameScripts) {
 fn scheduled_updates(scripts: &mut GameScripts, now: u32) -> Result<(), Error> {
     let due: Vec<(u16, u32)> = {
         let mut o = scripts.objects().borrow_mut();
-        let ids: Vec<u16> = o.iter().filter(|o| !o.destroying).map(|o| o.id).collect();
+        let ids: Vec<u16> = (o.iter())
+            .filter(|o| !o.destroying && o.class.scheduled())
+            .map(|o| o.id)
+            .collect();
         ids.into_iter()
             .filter_map(|id| {
                 let object = o.get_mut(id)?;
@@ -1170,8 +1174,13 @@ pub fn spawn_client_object(
         return Ok(());
     }
     // character-paths.md 2.1: a restrictor of type 0, 1 or 2 registers as
-    // it comes online, whether or not it spawns in the scripts.
-    if let Some((shapes, restrictor_type)) = restrictor_type_of(&object.record) {
+    // it comes online, whether or not it spawns in the scripts; a script or
+    // smart zone spawning in the scripts registers at the end of its
+    // spawning instead (script-api-script-and-smart-zones.md 2.1 step 8).
+    let zone = SCRIPT_AND_SMART_ZONE_CLASS_IDS.contains(&object.record.class_id.as_str());
+    if !(zone && binding_runs(system, &object))
+        && let Some((shapes, restrictor_type)) = restrictor_type_of(&object.record)
+    {
         let h = &object.record.header;
         let shape = RestrictorShape::placed(shapes, h.position, h.angles);
         let name = cp1251::encode(&h.name).unwrap_or_else(|| h.name.as_bytes().to_vec());
@@ -1329,6 +1338,10 @@ pub fn engine_state(characters: &mut Characters, object: &ClientObject) -> io::R
         visual: object.model.map(|(m, names)| visual_of(m, names)),
         physics: object.physics,
         restrictor: restrictor_of(&object.record),
+        // TODO(#1703): which objects have a collision shape, the contact
+        // candidates of the script zones (script-api-script-and-smart-zones.md
+        // 5.2).
+        collision: None,
         start_dialog: cp1251::encode(&start_dialog).unwrap_or_else(|| start_dialog.into_bytes()),
         crouch_type,
         ..EngineState::default()
@@ -1408,6 +1421,10 @@ fn binding_runs(system: &Config, object: &ClientObject) -> bool {
 /// (`bind_respawn.bind`, `bind_smart_terrain.bind`) run on the interface
 /// implemented so far.
 pub const SMART_ZONE_CLASS_IDS: [&str; 2] = ["RE_SPAWN", "SMRTTRRN"];
+
+/// The class ids whose client class is `ce_script_zone` or `ce_smart_zone`
+/// (script-api-script-and-smart-zones.md 1).
+const SCRIPT_AND_SMART_ZONE_CLASS_IDS: [&str; 4] = ["SCRIPTZN", "SMRTZONE", "SMRTTRRN", "RE_SPAWN"];
 
 /// Applies the events the scripts' members raised (spec M): the player's
 /// forced placement and camera angles (4), hits on the player (5.6,
@@ -1579,6 +1596,7 @@ fn visual_of(model: &LoadedModel, names: &Names) -> Visual {
     Visual {
         part: None,
         centre: model.header.sphere_centre,
+        radius: model.header.sphere_radius,
         bones: (0..model.bone_count())
             .map(|i| {
                 let name = names.get(model.bone_name(i));
@@ -1588,22 +1606,6 @@ fn visual_of(model: &LoadedModel, names: &Names) -> Visual {
             .collect(),
         root: 0,
     }
-}
-
-/// The shapes of a record that has a Shape block (sav.md 7.4.2).
-fn shapes_of(record: &ObjectRecord) -> Option<&[Shape]> {
-    Some(match &record.object {
-        Object::Zone(o) => &o.shapes,
-        Object::Anomaly(o) => &o.anomaly.zone.shapes,
-        Object::VisualAnomaly(o) => &o.anomaly.zone.shapes,
-        Object::TorridZone(o) => &o.zone.shapes,
-        Object::LevelChanger(o) => &o.shapes,
-        Object::Restrictor(o) => &o.shapes,
-        Object::SmartZone(o) => &o.restrictor.shapes,
-        Object::TeamBase(o) => &o.restrictor.shapes,
-        Object::Climbable(o) => &o.shapes,
-        _ => return None,
-    })
 }
 
 /// The shapes and restrictor type of a record that has both (sav.md
@@ -1627,17 +1629,21 @@ fn game_text(text: &str) -> Vec<u8> {
     cp1251::encode(text).unwrap_or_else(|| text.as_bytes().to_vec())
 }
 
-/// A restrictor's shape in level space (M 6.2, whose derivation is the
-/// engine's: our reading): each of the record's shapes placed by its
-/// placement, a box as its 6 face planes (its axes span it about its
-/// centre, as the zones read it), the bounding sphere the zones' shape
-/// sphere placed.
+/// A restrictor of a record with a restrictor type (its simulation object
+/// of the space-restrictor kind, script-api-script-and-smart-zones.md 2.1
+/// step 2): its type, its shape as the registered restrictors read it
+/// (character-paths.md 2.1) and in level space (M 6.2; SZ 2.1 steps 1, 4,
+/// 5.1): each of the record's shapes placed by its placement, a box as its
+/// 6 face planes (its axes span it about its centre), the bounding sphere
+/// the zones' shape sphere placed.
 fn restrictor_of(record: &ObjectRecord) -> Option<Restrictor> {
     let h = &record.header;
-    Some(placed(
-        shapes_of(record)?,
-        &model::transform(h.position, h.angles),
-    ))
+    let (shapes, restrictor_type) = restrictor_type_of(record)?;
+    Some(Restrictor {
+        restrictor_type,
+        shape: RestrictorShape::placed(shapes, h.position, h.angles),
+        ..placed(shapes, &model::transform(h.position, h.angles))
+    })
 }
 
 /// `shapes` placed by `x` as [`restrictor_of`] places them.

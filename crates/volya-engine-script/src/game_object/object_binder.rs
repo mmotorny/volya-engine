@@ -18,7 +18,7 @@
 use volya_engine_formats::cp1251;
 
 use super::members::Handle;
-use super::{Context, ObjectClass};
+use super::{Context, ObjectClass, SCRIPT_ZONE};
 use crate::classes::{
     Conversion, EngineClass, EnginePart, NOT_LOGGED, ObjectMaker, OverrideFailure,
 };
@@ -298,15 +298,23 @@ impl Scripts {
     }
 
     /// Object `id`'s scheduled update (5.2), after the engine's own: its
-    /// binder's `update(delta)` ([`update_delta`]).
+    /// binder's `update(delta)` ([`update_delta`]); a script zone's then
+    /// its contact update (script-api-script-and-smart-zones.md 4.2).
+    /// Whether an object is scheduled is its class's
+    /// ([`ObjectClass::scheduled`]).
     pub fn scheduled_update(&mut self, id: u16, delta: u32) -> Result<(), OverrideFailure> {
         self.call_binder(
             id,
             "update",
             &[Value::Number(f64::from(delta))],
             Conversion::Nothing,
-        )
-        .map(drop)
+        )?;
+        let zone = (self.game_objects()?.borrow().get(id))
+            .is_some_and(|o| o.class == ObjectClass::Named(SCRIPT_ZONE));
+        if zone {
+            self.contact_update(id)?;
+        }
+        Ok(())
     }
 
     /// Whether object `id`'s client-data block is written when the game
@@ -347,18 +355,30 @@ impl Scripts {
     /// frame's update (5.5): every object, for each queued object from the
     /// last queued to the first, gets the release notice, its binder's
     /// `net_Relcase(handle)` (the queued objects are still listed, so they
-    /// get it for themselves too); then each queued object is destroyed
-    /// ([`Scripts::destroy_object`]) in queue order. The objects go in id
-    /// order (our choice: the order of the level's two lists isn't
-    /// stated), each taking every queued object in turn (our reading).
+    /// get it for themselves too), a script zone its own instead
+    /// (script-api-script-and-smart-zones.md 5.5); then, for each queued
+    /// object, the script zones' contact parts' release routine; then each
+    /// queued object is destroyed ([`Scripts::destroy_object`]) in queue
+    /// order. The objects go in id order (our choice: the order of the
+    /// level's two lists isn't stated), each taking every queued object in
+    /// turn (our reading).
     pub fn release_destroyed(&mut self, queue: &[u16]) -> Result<(), OverrideFailure> {
         let objects = self.game_objects()?;
         let listed: Vec<u16> = objects.borrow().objects.keys().copied().collect();
         for id in listed {
             for queued in queue.iter().rev() {
+                let zone = (objects.borrow().get(id))
+                    .is_some_and(|o| o.class == ObjectClass::Named(SCRIPT_ZONE));
+                if zone {
+                    self.zone_release_notice(id, *queued)?;
+                    continue;
+                }
                 let handle = objects.borrow().handle_value(Some(*queued));
                 self.call_binder(id, "net_Relcase", &[handle], Conversion::Nothing)?;
             }
+        }
+        for queued in queue {
+            self.contact_release(*queued)?;
         }
         for queued in queue {
             self.destroy_object(*queued)?;

@@ -18,7 +18,7 @@ use super::services::run;
 use crate::classes::EnginePart;
 use crate::files::FileSystem;
 use crate::game_object::object_binder::{SaveRelevance, update_delta};
-use crate::game_object::{GameObjects, ObjectClass, SpawnData};
+use crate::game_object::{EngineState, GameObjects, ObjectClass, Restrictor, SpawnData};
 use crate::loader::{Prefix, Scripts};
 use crate::object_factory::class_id;
 use crate::services::{EngineServices, GameType};
@@ -90,13 +90,13 @@ function plain(obj) note("plain", obj:id()) obj:bind_object(object_binder(obj)) 
 "##;
 
 /// A test state: the scripts, the engine objects, the services.
-struct State {
-    s: Scripts,
-    objects: Rc<RefCell<GameObjects>>,
-    services: Rc<RefCell<EngineServices>>,
+pub(super) struct State {
+    pub(super) s: Scripts,
+    pub(super) objects: Rc<RefCell<GameObjects>>,
+    pub(super) services: Rc<RefCell<EngineServices>>,
 }
 
-fn data(id: u16, section: &str) -> SpawnData {
+pub(super) fn data(id: u16, section: &str) -> SpawnData {
     SpawnData {
         id,
         name: Vec::new(),
@@ -116,7 +116,7 @@ fn data(id: u16, section: &str) -> SpawnData {
 /// A state with the game object basics and binders registered, `_G`
 /// loaded, `binders.script` in the scripts and a global `obj(id)` giving
 /// handles.
-fn state() -> Result<State, String> {
+pub(super) fn state() -> Result<State, String> {
     let tree = Tree(
         [
             ("gamedata/scripts/_g.script", ""),
@@ -173,7 +173,7 @@ fn restrictor(t: &mut State, id: u16, section: &str) -> Result<(), String> {
 }
 
 /// A new client object of engine class `class`.
-fn client(t: &mut State, class: &str) -> Result<EnginePart, String> {
+pub(super) fn client(t: &mut State, class: &str) -> Result<EnginePart, String> {
     let results =
         t.s.exec("=client", format!("return {class}()").as_bytes())
             .map_err(|e| e.message)?;
@@ -287,10 +287,25 @@ pub fn spawning() -> Result<(), String> {
     // `ce_smart_zone`'s objects are no script objects and the class has no
     // `net_Spawn` member (M 10.3): the engine's own spawning (A 5.1), the
     // general one, binds them; their binder updates (5.2).
+    // Its simulation object is of the space-restrictor kind
+    // (script-api-script-and-smart-zones.md 2.1 step 2).
     let zone = client(&mut t, "ce_smart_zone")?;
+    t.objects.borrow_mut().prepare(
+        14,
+        EngineState {
+            restrictor: Some(Restrictor::default()),
+            ..EngineState::default()
+        },
+    );
     let zoned =
-        t.s.spawn(zone, data(14, "bound"))
-            .map_err(|e| e.to_string())?;
+        t.s.spawn(
+            zone,
+            SpawnData {
+                server: Some(zone),
+                ..data(14, "bound")
+            },
+        )
+        .map_err(|e| e.to_string())?;
     ensure(zoned, || "ce_smart_zone's spawning failed".into())?;
     let restrictor = t.objects.borrow().get(14).map(|o| o.restrictor.is_some());
     ensure(restrictor == Some(true), || {
@@ -303,7 +318,7 @@ pub fn spawning() -> Result<(), String> {
         r#"
 eq(binders.taken(), "bind 10, reload bound, reinit, net_spawn nil, "
   .. "bind 11, reload bound, reinit, load reader, net_spawn nil, "
-  .. "bind 14, reload bound, reinit, net_spawn nil, update 50", "spawning's calls")
+  .. "bind 14, reload bound, reinit, net_spawn userdata, update 50", "spawning's calls")
 eq(ce_smart_zone.net_Spawn, nil, "ce_smart_zone has no net_Spawn member")
 eq(obj(14):binded_object().mark, 14, "ce_smart_zone's object is bound")
 binders.spawn_result = false
