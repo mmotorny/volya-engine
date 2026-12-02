@@ -30,6 +30,7 @@ use std::sync::Arc;
 
 use serde::Serialize;
 
+use crate::core::autosave::Schedule;
 use crate::core::text::StringTable;
 use crate::core::vfs::Vfs;
 use crate::data::{self, Assets, GameData};
@@ -404,6 +405,9 @@ pub struct Loading {
     /// The files the original has open under the caption last run
     /// ([`NewGameLoad::original_open`]).
     original_open: Vec<(String, u64)>,
+    /// The periodic automatic save's schedule, created as the level was
+    /// entered (autosave-timing.md 2.2), the level's once made.
+    autosave: Option<Schedule>,
 }
 
 /// Where the loading stands with the platform's texture preparation.
@@ -452,7 +456,23 @@ impl Loading {
             prepare: false,
             hold: Hold::None,
             original_open: Vec::new(),
+            autosave: None,
         }
+    }
+
+    /// The periodic automatic save's schedule created as the level was
+    /// entered, before any of its loading (autosave-timing.md 2.2): the
+    /// level made has it.
+    pub fn set_autosave(&mut self, schedule: Schedule) {
+        self.autosave = Some(schedule);
+    }
+
+    /// The level made, given the schedule.
+    fn made(&mut self, mut level: LevelScreen) -> LevelScreen {
+        if let Some(schedule) = self.autosave.take() {
+            level.set_autosave(schedule);
+        }
+        level
     }
 
     /// Holds the loading under `st_loading_textures`, once its work is
@@ -648,7 +668,7 @@ impl Loading {
             }
             Hold::WorldPrepared(mut level) => {
                 level.wait(now);
-                return Ok(Some(*level));
+                return Ok(Some(self.made(*level)));
             }
             Hold::Prepared => {}
             // The platform makes the prefetched models, keeping their
@@ -685,7 +705,7 @@ impl Loading {
             self.hold = Hold::World(Box::new(level));
             return Ok(None);
         }
-        Ok(Some(level))
+        Ok(Some(self.made(level)))
     }
 }
 

@@ -7,8 +7,7 @@ use crate::scheduler::is_due;
 /// 2.1 and 6: the shipped values.
 #[test]
 fn reads_the_settings_as_milliseconds() {
-    assert_eq!(time_ms("01:05:00"), Some(3_900_000));
-    assert_eq!(time_ms("00:00:30"), Some(30_000));
+    assert_eq!(settings("01:05:00", "00:00:30"), Some((3_900_000, 30_000)));
     let system = volya_engine_formats::ltx::parse(
         b"[alife]\nautosave_interval = 01:05:00\ndelay_autosave_interval = 00:00:30\n",
     )
@@ -17,24 +16,68 @@ fn reads_the_settings_as_milliseconds() {
     assert_eq!(s.settings(), (3_900_000, 30_000));
 }
 
-/// 2.1: what fewer than three fields gives is unestablished; ltx-config.md
-/// 11: a missing key is fatal.
+/// 2.1, the test vectors: the `%d:%d:%d` reading, a field the delay does
+/// not read keeping the interval's, 32-bit arithmetic modulo 2³².
 #[test]
-fn an_unestablished_or_missing_value_fails() {
-    for text in [
-        "01:05",
-        "1",
-        "",
-        "a:b:c",
-        "1:2:3:4",
-        "-1:00:00",
-        "2000:00:00",
+fn reads_the_test_vectors() {
+    for (interval, delay, expected) in [
+        ("1: 5: 0x", "+0:0:30", (3_900_000, 30_000)),
+        ("01:05:00", "30", (3_900_000, 108_300_000)),
+        ("01:05:00", "0:1", (3_900_000, 60_000)),
+        ("01:05:00", "abc", (3_900_000, 3_900_000)),
+        ("-1:00:00", "00:00:30", (4_291_367_296, 30_000)),
+        ("2000:00:00", "00:00:30", (2_905_032_704, 30_000)),
     ] {
-        assert_eq!(time_ms(text), None, "{text}");
+        assert_eq!(
+            settings(interval, delay),
+            Some(expected),
+            "{interval} {delay}"
+        );
     }
-    let system =
-        volya_engine_formats::ltx::parse(b"[alife]\nautosave_interval = 01:05:00\n").unwrap();
+}
+
+/// 2.1: the C runtime's reading field by field.
+#[test]
+fn scans_as_the_c_runtime() {
+    let mut fields = [Some(7); 3];
+    // White space before a `:` ends the reading.
+    assert_eq!(scan("1 :05:00", &mut fields), 1);
+    assert_eq!(fields, [Some(1), Some(7), Some(7)]);
+    // A sign with no digits does not match.
+    assert_eq!(scan(" \t-x", &mut fields), 0);
+    assert_eq!(scan("\t-2:+3:4:5", &mut fields), 3);
+    assert_eq!(fields, [Some(-2), Some(3), Some(4)]);
+    // Accumulated modulo 2³² without an overflow test, then negated.
+    assert_eq!(scan("4294967297:-4294967297:", &mut fields), 2);
+    assert_eq!(fields, [Some(1), Some(-1), Some(4)]);
+}
+
+/// 2.1: a field missing from `autosave_interval` holds a value left over
+/// in memory, unestablished (#1495): it fails.
+#[test]
+fn a_field_missing_from_the_interval_fails() {
+    for interval in ["1 :05:00", "01:05", "", "abc"] {
+        assert_eq!(settings(interval, "00:00:30"), None, "{interval}");
+    }
+    let system = volya_engine_formats::ltx::parse(
+        b"[alife]\nautosave_interval = 01:05\ndelay_autosave_interval = 00:00:30\n",
+    )
+    .unwrap();
     assert!(Schedule::read(&system, 0).is_err());
+}
+
+/// 2.1: an absent key is fatal (ltx-config.md 11), and so is a key with
+/// no value (a memory access fault in the original).
+#[test]
+fn a_missing_key_or_value_is_fatal() {
+    for text in [
+        &b"[alife]\nautosave_interval = 01:05:00\n"[..],
+        b"[alife]\nautosave_interval = 01:05:00\ndelay_autosave_interval =\n",
+        b"[alife]\nautosave_interval\ndelay_autosave_interval = 00:00:30\n",
+    ] {
+        let system = volya_engine_formats::ltx::parse(text).unwrap();
+        assert!(Schedule::read(&system, 0).is_err());
+    }
 }
 
 /// 2.2: created with the last-save time now and its first check due now;

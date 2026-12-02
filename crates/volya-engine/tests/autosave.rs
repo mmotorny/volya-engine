@@ -76,7 +76,13 @@ fn a_game_left_running_saves_itself_and_a_pause_postpones_it() {
         press(&mut input, Key::Escape);
         step(&mut app, &mut input, 16.0);
     }
+    // The engine clock of the last frame under the menu, before the level
+    // is entered.
+    let mut menu_clock = app.clock();
     for _ in 0..2 {
+        if matches!(app.state(), AppState::Menu { .. }) {
+            menu_clock = app.clock();
+        }
         press(&mut input, Key::Enter);
         step(&mut app, &mut input, 16.0);
     }
@@ -84,9 +90,22 @@ fn a_game_left_running_saves_itself_and_a_pause_postpones_it() {
         if matches!(app.state(), AppState::Level { .. }) {
             break;
         }
+        if matches!(app.state(), AppState::Menu { .. }) {
+            menu_clock = app.clock();
+        }
         step(&mut app, &mut input, 16.0);
     }
     assert!(matches!(app.state(), AppState::Level { .. }));
+    // 2.2: the schedule was created as the level was entered, before any
+    // of its loading, so its last-save time is that frame's clock and the
+    // loading time counts towards the first interval.
+    let shown = global_ms(&app);
+    let entered = u64::from(app.level().unwrap().autosave().unwrap().last_save());
+    assert!(entered > menu_clock, "{entered} {menu_clock}");
+    assert!(
+        shown >= entered + 10 * 16,
+        "loading counted: {shown} {entered}"
+    );
     // Until the loading image and the intro are gone.
     for _ in 0..100 {
         step(&mut app, &mut input, 16.0);
@@ -94,7 +113,7 @@ fn a_game_left_running_saves_itself_and_a_pause_postpones_it() {
     written(&mut app);
     assert_eq!(message, "Автосохранение...");
 
-    // 2.1, 2.2: the shipped settings, read when the level was made.
+    // 2.1, 2.2: the shipped settings, read when the level was entered.
     let schedule = app.level().unwrap().autosave().unwrap();
     assert_eq!(schedule.settings(), (3_900_000, 30_000));
 

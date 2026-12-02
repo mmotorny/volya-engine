@@ -439,8 +439,8 @@ pub struct LevelScreen {
     /// crosshair record.
     player_hint: Option<PlayerHint>,
     /// The periodic automatic save's schedule (autosave-timing.md 2.2),
-    /// created with the level by [`LevelScreen::create_autosave`] and
-    /// destroyed with it; `None` until then.
+    /// created as the level was entered ([`read_autosave`]), given to it
+    /// as its loading ends and destroyed with it; `None` until then.
     autosave: Option<Schedule>,
     /// What the dialogs and trade asked of the talk and the trader since
     /// last taken ([`LevelScreen::take_dialog_events`]).
@@ -1175,6 +1175,15 @@ fn alife<'a>(tree: &dyn Vfs, data: &'a GameData) -> io::Result<Cow<'a, Config>> 
             &data.aliases.path("$game_config$", "alife.ltx")?,
         )?)),
     }
+}
+
+/// The periodic automatic save's schedule of a level entered at engine
+/// clock `now`, the world clock the level's scheduler then runs on
+/// (autosave-timing.md 2.2): created with the client level, before any of
+/// its loading, so the loading time counts towards the first interval; its
+/// settings read from `[alife]` (`config\alife.ltx`, [`Schedule::read`]).
+pub fn read_autosave(tree: &dyn Vfs, data: &GameData, now: u64) -> io::Result<Schedule> {
+    Schedule::read(&*alife(tree, data)?, now as u32)
 }
 
 /// A New Game's offline simulation (offline-simulation.md) and player
@@ -4419,15 +4428,6 @@ impl LevelScreen {
         }
     }
 
-    /// Creates the periodic automatic save's schedule at the world clock
-    /// of now (autosave-timing.md 2.2), its settings read from `[alife]`
-    /// (`config\alife.ltx`, [`Schedule::read`]).
-    pub fn create_autosave(&mut self, tree: &dyn Vfs, data: &GameData) -> io::Result<()> {
-        let now = self.world_clock().unwrap_or(self.global_ms as u32);
-        self.autosave = Some(Schedule::read(&*alife(tree, data)?, now)?);
-        Ok(())
-    }
-
     /// The world clock the scheduler's pass runs on (autosave-timing.md 1,
     /// 2.3.2), ms: the placed effects'; `None` without them.
     pub fn world_clock(&self) -> Option<u32> {
@@ -4439,7 +4439,8 @@ impl LevelScreen {
         self.autosave.as_ref()
     }
 
-    /// Replaces the schedule (tests: a short configured interval).
+    /// Gives the level its schedule ([`read_autosave`]; tests: a short
+    /// configured interval).
     pub fn set_autosave(&mut self, schedule: Schedule) {
         self.autosave = Some(schedule);
     }

@@ -2211,8 +2211,19 @@ impl App {
                         if self.prepare_textures {
                             loading.prepare_textures();
                         }
-                        *stages = NewGame::Stages(Box::new(loading));
-                        Ok(None)
+                        // The periodic automatic save's schedule is created
+                        // with the client level as the level is entered,
+                        // before any of its loading: its last-save time is
+                        // this frame's clock (autosave-timing.md 2.2). Its
+                        // settings fatal (2.1) end the game here.
+                        match crate::level::read_autosave(tree, data, now) {
+                            Ok(schedule) => {
+                                loading.set_autosave(schedule);
+                                *stages = NewGame::Stages(Box::new(loading));
+                                Ok(None)
+                            }
+                            Err(e) => Err(e),
+                        }
                     }
                     NewGame::Stages(loading) => {
                         // The engine's calls into scripts of the caption,
@@ -2347,21 +2358,15 @@ impl App {
                         // (pda-window.md 1, 3.2).
                         let video = ui_video;
                         // The talk window with them (talk-window.md 1).
-                        // The periodic automatic save's schedule is created
-                        // with the client level (autosave-timing.md 2.2;
-                        // our reading: the level made as its loading ends
-                        // is the client level), and the game interface's
-                        // custom statics start empty
+                        // The game interface's custom statics start empty
                         // (script-api-in-game-interface-hud.md 2).
                         self.custom_statics = CustomStatics::default();
-                        let interface = (level.create_autosave(tree, data))
-                            .and_then(|()| InventoryScreen::load(tree, data, video))
-                            .and_then(|i| {
-                                let fonts = self.assets.fonts(tree, data, video.height)?;
-                                let pda = PdaWindow::load(tree, data, video, fonts)?;
-                                let talk = TalkWindow::load(tree, data, video, fonts)?;
-                                Ok((i, pda, talk))
-                            });
+                        let interface = InventoryScreen::load(tree, data, video).and_then(|i| {
+                            let fonts = self.assets.fonts(tree, data, video.height)?;
+                            let pda = PdaWindow::load(tree, data, video, fonts)?;
+                            let talk = TalkWindow::load(tree, data, video, fonts)?;
+                            Ok((i, pda, talk))
+                        });
                         match interface {
                             Ok((inventory, pda, talk)) => {
                                 self.error = None;
