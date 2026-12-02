@@ -44,8 +44,6 @@ use volya_engine_core::simulation::NO_ID;
 const COMBAT: &str = "#1227";
 /// The danger planner (CH-19).
 const DANGER: &str = "#1228";
-/// The drop of a dying stalker's slot items (CH-6, CH-21).
-const DROPS: &str = "#1230";
 /// A stalker dying while firing (3.2).
 const FIRING: &str = "#1507";
 /// Paths and restrictions (CH-9): the position clear of the zones.
@@ -424,6 +422,16 @@ impl Stalker {
             .collect()
     }
 
+    /// Each of `items` dropped (3.2): event 3 for the stalker naming it
+    /// (script API S 5.1, 5.4), which the server serves and the level
+    /// drops into the world (item-physics.md).
+    fn drop_items(&self, items: &[u16]) {
+        let mut inventories = self.inventories.borrow_mut();
+        for &item in items {
+            inventories.send_drop(self.id, item);
+        }
+    }
+
     /// Its movement disabled as by `movement_enabled(false)` (3.2; X 4.2).
     fn disable_movement(&self) -> Result<(), String> {
         let mut objects = self.objects.borrow_mut();
@@ -785,9 +793,9 @@ fn build_death_planner(b: &mut Builder, death: EnginePart, stalker: &Stalker) ->
 /// 3.2, `action_dying`, by its firing condition ([`Stalker::firing`]).
 /// Starting: while it holds, the fire action and the drop (#1507). Each
 /// run: the movement disabled; then, when it doesn't hold, every slot item
-/// but the active one dropped (TODO(#1230): dropping isn't carried out, so
-/// a stalker with such items stops here), the active one marked (believed
-/// to fall with the body; TODO(#1230)) and dead = true stored.
+/// but the active one dropped, in slot order (TODO(#1859): the order is
+/// unestablished), the active one marked (TODO(#1859): which mark is
+/// unestablished, so none is set) and dead = true stored.
 fn dying(st: &Stalker, own: &PropertyStorage, phase: Phase) -> Result<(), String> {
     match phase {
         Phase::Initialize => st.firing().map(|_| ()),
@@ -796,12 +804,7 @@ fn dying(st: &Stalker, own: &PropertyStorage, phase: Phase) -> Result<(), String
             if st.firing()? {
                 return Ok(());
             }
-            let others = st.other_slot_items();
-            if !others.is_empty() {
-                return Err(format!(
-                    "action_dying: dropping the slot items {others:?} isn't carried out yet (TODO({DROPS}))"
-                ));
-            }
+            st.drop_items(&st.other_slot_items());
             own.set(DEAD, true);
             Ok(())
         }

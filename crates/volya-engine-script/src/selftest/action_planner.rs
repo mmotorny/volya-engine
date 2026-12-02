@@ -69,6 +69,11 @@ pub(super) struct State {
 /// registered, `_G` loaded, a global `obj(id)` giving handles, a stalker
 /// and a rifle online, and the test classes of [`CLASSES`].
 pub(super) fn state() -> Result<State, String> {
+    state_with("")
+}
+
+/// [`state`] with `sections` added to the system configuration.
+pub(super) fn state_with(sections: &str) -> Result<State, String> {
     // With the evaluation functions' files for `ef_storage()` (10).
     let mut tree = Tree(
         [("gamedata/scripts/_g.script", "")]
@@ -84,7 +89,7 @@ pub(super) fn state() -> Result<State, String> {
         default_controls: Vec::new(),
         presets: Default::default(),
     });
-    let system = ltx::parse(concat!("[sys]\r\n", stalker_section!()).as_bytes())
+    let system = ltx::parse(format!("[sys]\r\n{}{sections}", stalker_section!()).as_bytes())
         .map_err(|e| e.to_string())?;
     let services = Rc::new(RefCell::new(EngineServices::new(console, system.clone())));
     s.register_engine_services(Rc::clone(&services))

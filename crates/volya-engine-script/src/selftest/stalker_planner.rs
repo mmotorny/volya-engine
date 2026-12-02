@@ -24,6 +24,7 @@ pub const SECTIONS: &[(&str, Check)] = &[
     ("1.2 evaluators", evaluators),
     ("1.3 combat and danger", combat_and_danger),
     ("2.1 death", death),
+    ("3.2 the dying drop", dying_drops),
     ("2.2 life without a fight", life),
     ("2.3 anomalies", anomalies),
     ("3.3 gather items", gather_items),
@@ -348,6 +349,92 @@ fn death() -> Result<(), String> {
         matches!(&got, Err(e) if e.message.contains("#1507")),
         || format!("firing: {got:?}"),
     )
+}
+
+/// Item sections for [`dying_drops`]: a rifle (the state's, 20) for slot
+/// 2, a pistol for slot 1, a bolt for slot 5.
+const ITEM_SECTIONS: &str = "[inventory]\r\nmax_weight = 50\r\nmax_belt = 5\r\n\
+slot_persistent_1 = true\r\nslot_persistent_2 = false\r\nslot_persistent_3 = false\r\n\
+slot_persistent_4 = true\r\nslot_persistent_5 = true\r\nslot_persistent_6 = true\r\n\
+slot_persistent_7 = false\r\nslot_persistent_8 = true\r\nslot_persistent_9 = true\r\n\
+slot_persistent_10 = true\r\n\
+[weapon]\r\ninv_weight = 3\r\nscope_status = 0\r\ngrenade_launcher_status = 0\r\n\
+silencer_status = 0\r\n\
+[wpn_ak74]:weapon\r\nclass = WP_AK74\r\nslot = 2\r\nammo_mag_size = 30\r\nef_weapon_type = 6\r\n\
+[wpn_pm]:weapon\r\nclass = WP_PM\r\nslot = 1\r\nammo_mag_size = 8\r\nef_weapon_type = 5\r\n\
+[bolt]\r\nclass = II_BOLT\r\ninv_weight = 0.1\r\nslot = 5\r\n";
+
+const PISTOL: u16 = 21;
+const BOLT: u16 = 22;
+
+/// 3.2: when the firing condition doesn't hold, `action_dying` drops every
+/// slot item but the active one, never the bolt (event 3, which the
+/// server serves), and stores dead = true.
+fn dying_drops() -> Result<(), String> {
+    use super::game_object::data;
+    use crate::game_object::ObjectClass;
+    use crate::inventory::Event;
+    use crate::object_factory::class_id;
+    let mut t = super::action_planner::state_with(ITEM_SECTIONS)?;
+    t.services.borrow_mut().device.frame(10_000, 0.0, false);
+    t.s.register_inventory().map_err(|e| e.message)?;
+    let spawned = [
+        (
+            ObjectClass::Named("CWeaponPM"),
+            data(PISTOL, "", "wpn_pm", "WP_PM"),
+        ),
+        (
+            ObjectClass::Unnamed(class_id(b"II_BOLT")),
+            data(BOLT, "", "bolt", "II_BOLT"),
+        ),
+    ];
+    for (class, d) in spawned {
+        t.s.spawn_engine_object(class, d)
+            .map_err(|e| e.to_string())?;
+    }
+    for item in [20, PISTOL, BOLT] {
+        t.s.take_item(STALKER, item).map_err(|e| e.message)?;
+    }
+    let inventories = t.s.inventories().map_err(|e| e.message)?;
+    {
+        let mut i = inventories.borrow_mut();
+        let o = i.owner_mut(STALKER).ok_or("no inventory")?;
+        let slots = o.inventory.slots;
+        ensure(
+            slots[1] == Some(PISTOL) && slots[2] == Some(20) && slots[5] == Some(BOLT),
+            || format!("slots {slots:?}"),
+        )?;
+        o.inventory.active_slot = Some(2);
+        i.take_events();
+    }
+    with_stalker(&t, |o| o.entity.as_mut().unwrap().health = 0.0)?;
+    t.s.update_motivation_manager(STALKER)
+        .map_err(|e| e.message)?;
+    let d = seen(&t, inner(&t, ACTION_DEATH_PLANNER)?)?;
+    ensure(
+        d.current == Some(ACTION_DYING) && d.stored == [(DEAD, true)],
+        || format!("dying: {:?} {:?}", d.current, d.stored),
+    )?;
+    let events = inventories.borrow().events().to_vec();
+    let want = [Event::Drop {
+        holder: STALKER,
+        item: PISTOL,
+    }];
+    ensure(events == want, || format!("events {events:?}"))?;
+    let served = t.s.serve_inventory_events().map_err(|e| e.message)?;
+    ensure(
+        matches!(
+            served.as_slice(),
+            [Event::Dropped {
+                holder: STALKER,
+                item: PISTOL,
+                ..
+            }]
+        ),
+        || format!("served {served:?}"),
+    )?;
+    let holder = inventories.borrow().holder(PISTOL);
+    ensure(holder.is_none(), || format!("pistol held by {holder:?}"))
 }
 
 /// 2.2, 3.4: no simulation, so `action_no_alife` runs.

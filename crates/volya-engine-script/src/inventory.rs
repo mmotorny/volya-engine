@@ -184,6 +184,12 @@ impl Inventories {
         }
     }
 
+    /// Sends event 3 for `holder` naming `item` (5.1, 5.4), as the
+    /// engine's own drops do.
+    pub(crate) fn send_drop(&mut self, holder: u16, item: u16) {
+        self.events.push(Event::Drop { holder, item });
+    }
+
     /// The events not yet taken, oldest first.
     pub fn events(&self) -> &[Event] {
         &self.events
