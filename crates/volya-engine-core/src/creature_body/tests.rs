@@ -262,7 +262,8 @@ fn a_joined_try_drives_it_along_the_path() {
     assert!(p[1].abs() < 0.02, "on the floor: {p:?}");
     // The search keeps the travel point on the path and its index.
     assert_eq!((aim.current, movement.index), (0, 0));
-    assert!(movement.travel[2].abs() < 1e-6 && movement.travel[0] > 1.0);
+    let travel = movement.travel.unwrap();
+    assert!(travel[2].abs() < 1e-6 && travel[0] > 1.0);
 }
 
 #[test]
@@ -280,7 +281,7 @@ fn placed_the_drive_aims_from_the_feet_at_the_last_point() {
     // 3.4: placed (as made): toward the last point from the feet; the
     // feet kept as the travel point and the current point as the index.
     assert!(close(body.acceleration, [0.0, 0.0, 1.0], 1e-6));
-    assert_eq!((movement.travel, movement.index), ([0.0; 3], 2));
+    assert_eq!((movement.travel, movement.index), (Some([0.0; 3]), 2));
     assert!(!movement.placed);
 }
 
@@ -308,7 +309,7 @@ fn not_placed_a_path_of_one_point_gives_no_direction() {
     let s = stride([0.0; 3], [0.02, 0.0, 0.0], [1.0, 0.0, 0.0], 1.0);
     body.walk(&mut movement, &world, &mut around, s, Some(&mut aim), 0.02);
     assert_eq!((body.acceleration, body.speed_limit), ([0.0; 3], 0.0));
-    assert_eq!(movement.travel, [4.0, 0.0, 0.0]);
+    assert_eq!(movement.travel, Some([4.0, 0.0, 0.0]));
 }
 
 #[test]
@@ -390,6 +391,76 @@ fn the_search_past_the_end_falls_back_to_the_last_point() {
 }
 
 #[test]
+fn a_fallback_sets_the_best_distance() {
+    let points = [
+        [0.0, 0.0, 0.0],
+        [4.0, 0.0, 0.0],
+        [8.0, 0.0, 0.0],
+        [12.0, 0.0, 0.0],
+    ];
+    // Kept index 3: upward examines nothing and falls back to point 3,
+    // 14 m away; downward, before every segment, finds no candidate and
+    // ends at point 1, but its fallback doesn't occur; 14 m is within the
+    // reach, so the whole path isn't searched.
+    let q = [-2.0, 0.0, 0.0];
+    let t = travel_point(q, &points, 3, 100.0);
+    assert_eq!(
+        (t.point, t.index, t.kind),
+        ([12.0, 0.0, 0.0], 3, TravelKind::Point)
+    );
+    // Beyond the reach: the whole path finds point 0, 2 m away.
+    let t = travel_point(q, &points, 3, 10.0);
+    assert_eq!((t.point, t.index), ([0.0; 3], 0));
+}
+
+#[test]
+fn a_downward_candidate_must_be_nearer_than_the_upward_fallback() {
+    // Kept index 2, the last point: upward falls back to point 2, 1 m
+    // from q; downward's foot on segment 1 – 2 is that same point, not
+    // nearer, so it isn't taken.
+    let points = [[0.0, 0.0, 0.0], [0.0, 0.0, 4.0], [4.0, 0.0, 4.0]];
+    let q = [4.0, 0.0, 5.0];
+    let t = travel_point(q, &points, 2, 100.0);
+    assert_eq!(
+        (t.point, t.index, t.kind),
+        ([4.0, 0.0, 4.0], 2, TravelKind::Point)
+    );
+}
+
+#[test]
+fn the_first_drive_keeps_the_feet_unless_it_has_no_path_points() {
+    let world = floor();
+    // Made "placed", the kept travel point unset: the first drive takes
+    // the "placed" branch.
+    let mut body = body_at([1.0, 0.0, 1.0]);
+    let feet = body.position();
+    let mut movement = CreatureMovement::default();
+    assert!(movement.placed && movement.travel.is_none());
+    let mut aim = path(&[[0.0; 3], [8.0, 0.0, 0.0]]);
+    body.stand(&mut movement, &world, Some(&mut aim), 0.02);
+    assert_eq!(movement.travel, Some(feet));
+    assert!(!movement.placed);
+    // A first drive without path points clears "placed" and leaves the
+    // point unset; the next drive's search then covers the whole path
+    // (our choice for the unestablished reach).
+    let mut body = body_at([5.0, 0.0, 1.0]);
+    let mut movement = CreatureMovement::default();
+    body.stand(&mut movement, &world, Some(&mut path(&[])), 0.02);
+    assert!(!movement.placed && movement.travel.is_none());
+    let mut aim = Aim {
+        points: vec![[0.0; 3], [4.0, 0.0, 0.0], [8.0, 0.0, 0.0]],
+        current: 0,
+    };
+    body.stand(&mut movement, &world, Some(&mut aim), 0.02);
+    let travel = movement.travel.unwrap();
+    assert_eq!((aim.current, movement.index), (1, 1));
+    assert!(
+        (travel[0] - 5.0).abs() < 0.05 && travel[2].abs() < 1e-6,
+        "{travel:?}"
+    );
+}
+
+#[test]
 fn the_direction_by_kind() {
     let points = [[0.0, 0.0, 0.0], [4.0, 0.0, 0.0], [4.0, 0.0, 4.0]];
     let r = 0.35;
@@ -447,7 +518,7 @@ fn not_placed_the_drive_follows_the_search_and_sets_the_current_point() {
     let mut body = body_at([5.0, 0.0, 1.0]);
     let mut movement = CreatureMovement {
         placed: false,
-        travel: [5.0, 0.0, 0.0],
+        travel: Some([5.0, 0.0, 0.0]),
         index: 0,
         push: None,
     };
@@ -458,7 +529,7 @@ fn not_placed_the_drive_follows_the_search_and_sets_the_current_point() {
     // The foot (5, 0, 0) on segment 1: the current point 1; the direction
     // x̂ + 0.5·(−ẑ), made unit.
     assert_eq!((aim.current, movement.index), (1, 1));
-    assert_eq!(movement.travel, [5.0, 0.0, 0.0]);
+    assert_eq!(movement.travel, Some([5.0, 0.0, 0.0]));
     let expected = normalize([1.0, 0.0, -0.5]).unwrap();
     assert!(close(body.acceleration, expected, 1e-6));
     assert_eq!(body.speed_limit, 1.5);

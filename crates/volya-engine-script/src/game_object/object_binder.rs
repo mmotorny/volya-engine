@@ -297,12 +297,14 @@ impl Scripts {
             .is_none_or(|v| truth(&v)))
     }
 
-    /// Object `id`'s scheduled update (5.2), after the engine's own: its
-    /// binder's `update(delta)` ([`update_delta`]); a script zone's then
-    /// its contact update (script-api-script-and-smart-zones.md 4.2).
-    /// Whether an object is scheduled is its class's
-    /// ([`ObjectClass::scheduled`]).
+    /// Object `id`'s scheduled update (5.2): the engine's own, its index
+    /// sphere's refresh (character-bodies.md 3.2), then its binder's
+    /// `update(delta)` ([`update_delta`]); a script zone's then its contact
+    /// update (script-api-script-and-smart-zones.md 4.2). Whether an object
+    /// is scheduled is its class's ([`ObjectClass::scheduled`]).
     pub fn scheduled_update(&mut self, id: u16, delta: u32) -> Result<(), OverrideFailure> {
+        (self.game_objects()?.borrow_mut())
+            .common_update(id, super::script_zones::SCHEDULED_TOLERANCE);
         self.call_binder(
             id,
             "update",

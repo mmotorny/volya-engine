@@ -17,7 +17,7 @@ use std::sync::Arc;
 
 use crate::core::collision::CollisionWorld;
 use crate::core::collision::body::Shapes;
-use crate::core::collision::geometry::{Vec3, add, length, sub};
+use crate::core::collision::geometry::{Vec3, length, sub};
 use crate::core::config::Config;
 use crate::core::creature_body::{
     CreatureBody, CreatureConfig, CreatureMovement, Stride, Surroundings, joining_shapes,
@@ -70,8 +70,7 @@ pub struct FrameBodies<'a> {
     pub world: Arc<CollisionWorld>,
     pub physics: &'a RefCell<LevelPhysics>,
     pub player: Option<PlayerShapes>,
-    /// The objects the query can gather, a walking creature's moved with
-    /// it.
+    /// The objects the query can gather, as the index recorded them.
     spheres: Vec<Sphere>,
 }
 
@@ -135,7 +134,7 @@ impl StalkerBodies for FrameBodies<'_> {
     }
 
     fn walk(&mut self, id: u16, walk: Walk, aim: Option<&mut Aim>, dt: f32) -> Option<[f32; 3]> {
-        let moved = match walk {
+        match walk {
             Walk::Skip => None,
             // 3.2 item 2: put there, its body left.
             Walk::Put(p) => Some(p),
@@ -174,15 +173,12 @@ impl StalkerBodies for FrameBodies<'_> {
                 self.bodies.bodies.insert(id, body);
                 Some(p)
             }
-        };
-        if let Some(p) = moved
-            && let Some(s) = self.spheres.iter_mut().find(|s| s.id == id)
-        {
-            s.position = p;
         }
-        moved
     }
 }
+
+/// The half size of the spatial index's top cell, m (3.2).
+const TOP_HALF: f32 = 1024.0;
 
 /// What one creature's walk finds around it.
 struct Around<'a> {
@@ -215,12 +211,16 @@ fn meet(solver: &mut OdeSolver, a: &[Shape], b: &[Shape]) -> bool {
 impl Surroundings for Around<'_> {
     /// 3.2's query: an object other than the creature whose sphere's
     /// centre is nearer to `centre` than `radius` plus the sphere's radius.
-    /// The index's box test is implied, believing the index returns the
-    /// objects whose spheres meet the box: such a sphere meets the box of
-    /// half size `radius` about `centre`.
+    /// The index's box test drops none of these, save one whose cube
+    /// doesn't lie in the index's top cell when the query box misses the
+    /// cube of half size 2048 m about the origin.
     fn any_near(&mut self, centre: Vec3, radius: f32) -> bool {
+        let top = |s: &Sphere| s.centre.iter().all(|c| c.abs() <= TOP_HALF - s.radius);
+        let loose = centre.iter().all(|c| c.abs() <= 2.0 * TOP_HALF + radius);
         (self.spheres.iter()).any(|s| {
-            s.id != self.id && length(sub(add(s.position, s.offset), centre)) < radius + s.radius
+            s.id != self.id
+                && length(sub(s.centre, centre)) < radius + s.radius
+                && (loose || top(s))
         })
     }
 
@@ -247,6 +247,7 @@ impl Surroundings for Around<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::core::collision::geometry::add;
     use crate::core::collision::{Cform, CformTriangle};
     use crate::formats::gamemtl::GameMaterial;
     use crate::formats::ltx;
@@ -307,8 +308,7 @@ material = creatures\\nowhere\n";
     fn sphere(id: u16, position: Vec3) -> Sphere {
         Sphere {
             id,
-            position,
-            offset: [0.0, 0.9, 0.0],
+            centre: add(position, [0.0, 0.9, 0.0]),
             radius: 1.0,
         }
     }
@@ -426,8 +426,8 @@ material = creatures\\nowhere\n";
         let walk = walk_x([0.0; 3], 1.8, 0.02);
         assert_eq!(f.walk(1, walk, Some(&mut aim()), 0.02), walk.position());
         assert!(!f.bodies.get(1).unwrap().active());
-        // Its own sphere moved with it.
-        assert_eq!(f.spheres[0].position, walk.position().unwrap());
+        // The recorded spheres stay as they were through the walks.
+        assert_eq!(f.spheres[0], spheres[0]);
     }
 
     #[test]
@@ -436,8 +436,7 @@ material = creatures\\nowhere\n";
         let bodies = HashMap::new();
         let far = Sphere {
             id: 2,
-            position: [3.0, 0.0, 0.0],
-            offset: [0.0; 3],
+            centre: [3.0, 0.0, 0.0],
             radius: 1.0,
         };
         let spheres = [sphere(1, [0.0; 3]), far];
@@ -456,6 +455,22 @@ material = creatures\\nowhere\n";
         // The other's sphere: centred 0.9 m above its feet, radius 1.
         assert!(around.any_near([0.0, -0.05, 0.0], 0.0));
         assert!(!around.any_near([0.0, -0.2, 0.0], 0.0));
+        // Outside the index's top cell, kept there: the query box must meet
+        // the cube of half size 2048 m about the origin.
+        let outside = [Sphere {
+            id: 3,
+            centre: [3000.0, 0.0, 0.0],
+            radius: 1.0,
+        }];
+        around.spheres = &outside;
+        assert!(!around.any_near([3000.5, 0.0, 0.0], 2.0));
+        let edge = [Sphere {
+            id: 3,
+            centre: [2050.0, 0.0, 0.0],
+            radius: 1.0,
+        }];
+        around.spheres = &edge;
+        assert!(around.any_near([2049.5, 0.0, 0.0], 2.0));
     }
 
     #[test]
@@ -466,8 +481,7 @@ material = creatures\\nowhere\n";
         // start and 3 m from where it leads.
         let other = Sphere {
             id: 2,
-            position: [5.0, 0.0, 0.0],
-            offset: [0.0; 3],
+            centre: [5.0, 0.0, 0.0],
             radius: 1.0,
         };
         f.keep(&[creature(1, [0.0; 3], true)], &[other]).unwrap();

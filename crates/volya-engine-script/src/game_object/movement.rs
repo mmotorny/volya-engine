@@ -1045,8 +1045,11 @@ impl GameObjects {
     }
 
     /// One frame of `dt` seconds of the living stalkers' movement (CH-10
-    /// 6.1, 6.4), in increasing id: the stalkers' bodies kept with the
-    /// objects their query can gather ([`StalkerBodies::keep`]), then each
+    /// 6.1, 6.4), in increasing id: every object's index sphere given the
+    /// refresh of its update each frame (character-bodies.md 3.2; our
+    /// choice: every object, before the walks), the stalkers' bodies kept
+    /// with the objects their query can gather by those spheres
+    /// ([`StalkerBodies::keep`]), then each
     /// walks along its detail path and turns, its body moving it and its
     /// drive setting the path's current point ([`StalkerBodies::walk`]),
     /// its placement
@@ -1077,16 +1080,15 @@ impl GameObjects {
                 }
             })
             .collect();
+        self.refresh_index();
         let spheres: Vec<Sphere> = (self.objects.values())
+            .filter(|o| collidable(o))
             .filter_map(|o| {
-                let v = o.visual.as_ref().filter(|_| collidable(o))?;
-                let position = translation(&o.placement);
-                let centre = model::transform_point(&o.placement, v.centre);
+                let (centre, radius) = self.index.sphere(o.id)?;
                 Some(Sphere {
                     id: o.id,
-                    position,
-                    offset: [0, 1, 2].map(|k| centre[k] - position[k]),
-                    radius: v.radius,
+                    centre,
+                    radius,
                 })
             })
             .collect();
@@ -1144,30 +1146,23 @@ pub struct Creature {
 }
 
 /// An object the nearest-object query of the stalkers' bodies can gather
-/// (character-bodies.md 3.2): its id, its position and its sphere, the
-/// bounding sphere of its visual placed by its transform, as its centre
-/// relative to that position and its radius.
+/// (character-bodies.md 3.2): its id and the sphere the spatial index
+/// last recorded for it (its kind's, [`GameObjects::answered_sphere`]).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Sphere {
     pub id: u16,
-    pub position: [f32; 3],
-    pub offset: [f32; 3],
+    pub centre: [f32; 3],
     pub radius: f32,
 }
 
-/// Whether the query can gather `o` (character-bodies.md 3.2): enabled,
-/// with a collision form, of a class whose sphere the spec gives:
-/// stalkers, the player, monsters, physics objects and vehicles.
-/// TODO(#1731): the classes that report their own sphere, traders, crows
-/// and breakable objects. TODO(#1132): stalkers' and the player's sphere
-/// grows by the item in hand's, believed (none is held yet).
+/// Whether the query can gather `o` (character-bodies.md 3.2): marked
+/// collidable, not attached (an attached object is out of the index,
+/// TODO(#1741)) and not marked for destruction (our choice). TODO(#1741):
+/// the mark of physics objects, vehicles, inventory boxes, items, weapons
+/// and artefacts after their spawn follows only the enabling and disabling
+/// modelled here.
 fn collidable(o: &GameObject) -> bool {
-    let creature =
-        o.kinds.has(Kinds::STALKER) || o.kinds.has(Kinds::PLAYER) || o.kinds.has(Kinds::MONSTER);
-    let other = o.class.is("CPhysicObject")
-        || o.class.is(super::physics::CAR)
-        || o.class.is(super::physics::HELICOPTER);
-    o.enabled && !o.destroying && o.parent.is_none() && (creature || other)
+    o.collidable && !o.destroying && o.parent.is_none()
 }
 
 /// The stalkers' bodies (docs/behavior/character-bodies.md), the level's.
@@ -1175,7 +1170,8 @@ pub trait StalkerBodies {
     /// The frame's online creatures (`creatures`): the bodies of those with
     /// a section exist, made where missing (2.1); every other body is
     /// removed (2.2). `spheres` are the objects the walks' query can gather
-    /// (3.2), a creature's moved as it walks. An error is fatal.
+    /// (3.2), as the index recorded them: no update refreshes them during
+    /// the walks. An error is fatal.
     fn keep(&mut self, creatures: &[Creature], spheres: &[Sphere]) -> Result<(), String>;
     /// Whether stalker `id` has a body (3.2 item 1).
     fn has_body(&self, id: u16) -> bool;

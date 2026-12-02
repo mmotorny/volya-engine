@@ -1432,6 +1432,7 @@ pub fn engine_state(
         out_restrictions,
         in_restrictions,
         enabled_at_spawning: enabled_at_spawning(&object.record, collision.is_some(), game_type),
+        ladder_radius: ladder_radius(&object.record),
         visual,
         physics: object.physics,
         restrictor: restrictor_of(&object.record),
@@ -1745,9 +1746,29 @@ fn collision_of_kind(
         .flatten()
 }
 
+/// A ladder's radius (character-bodies.md 3.2): the largest of its first
+/// shape's first axis's x, second axis's y and third axis's z, the shape
+/// believed a box. None for any other record, and (our choice) for a
+/// ladder whose first shape isn't a box.
+fn ladder_radius(record: &ObjectRecord) -> Option<f32> {
+    match &record.object {
+        Object::Climbable(o) => ladder_shape_radius(&o.shapes),
+        _ => None,
+    }
+}
+
+/// [`ladder_radius`] for a ladder's `shapes`.
+fn ladder_shape_radius(shapes: &[Shape]) -> Option<f32> {
+    match shapes.first()? {
+        Shape::Box([a, b, c, _]) => Some(a[0].max(b[1]).max(c[2])),
+        Shape::Sphere { .. } => None,
+    }
+}
+
 /// The enabled state the spawning of the object of `record` leaves it in
 /// (SZ 5.2.1), `collision` whether it has a collision shape, `game_type`
-/// the game's: `None` for the kinds it doesn't enable. An item spawned
+/// the game's: `None` for the kinds it neither enables nor disables,
+/// `Some(false)` for those it leaves disabled. An item spawned
 /// with a parent is disabled as it is attached (believed: the attaching
 /// follows the spawning).
 fn enabled_at_spawning(record: &ObjectRecord, collision: bool, game_type: u32) -> Option<bool> {
@@ -1786,13 +1807,12 @@ fn enabled_by_kind(
         Kind::Zone | Kind::Anomaly | Kind::VisualAnomaly | Kind::TorridZone => true,
         Kind::LevelChanger => true,
         Kind::PhysicsObject | Kind::Breakable | Kind::SkeletonObject => true,
-        Kind::HangingLamp => collision,
-        Kind::Restrictor
-        | Kind::SmartZone
-        | Kind::TeamBase
-        | Kind::Climbable
-        | Kind::OnOffGroup
-        | Kind::MonsterGroup => false,
+        // Disabled without a collision shape (character-bodies.md 3.2).
+        Kind::HangingLamp => return Some(collision),
+        // Plain, smart and script zones are disabled (SZ 2.1 step 7;
+        // character-bodies.md 3.2).
+        Kind::Restrictor | Kind::SmartZone => return Some(false),
+        Kind::TeamBase | Kind::Climbable | Kind::OnOffGroup | Kind::MonsterGroup => false,
     };
     enabled.then_some(true)
 }
@@ -2114,11 +2134,30 @@ mod tests {
         // An item spawned with a parent is attached, so disabled.
         assert_eq!(enabled("W_AK74", 0, 5, true, 1), Some(false));
         assert_eq!(enabled("Z_MINCER", 0, NO_ID, true, 1), Some(true));
-        assert_eq!(enabled("O_HLAMP", 0, NO_ID, false, 1), None);
+        assert_eq!(enabled("O_HLAMP", 0, NO_ID, false, 1), Some(false));
         assert_eq!(enabled("O_HLAMP", 0, NO_ID, true, 1), Some(true));
-        assert_eq!(enabled("SCRIPTZN", 0, NO_ID, true, 1), None);
+        assert_eq!(enabled("SCRIPTZN", 0, NO_ID, true, 1), Some(false));
+        assert_eq!(enabled("SPACE_RS", 0, NO_ID, true, 1), Some(false));
+        assert_eq!(enabled("SMRTZONE", 0, NO_ID, true, 1), Some(false));
         assert_eq!(enabled("Z_TEAMBS", 0, NO_ID, true, 1), None);
         assert_eq!(enabled("O_CLMBL", 0, NO_ID, true, 1), None);
+    }
+
+    #[test]
+    fn a_ladder_s_radius_is_its_box_s_largest_diagonal_entry() {
+        let shape = Shape::Box([
+            [0.4, 9.0, 9.0],
+            [9.0, 3.5, 9.0],
+            [9.0, 9.0, 0.1],
+            [0.0, 1.75, 0.0],
+        ]);
+        assert_eq!(ladder_shape_radius(std::slice::from_ref(&shape)), Some(3.5));
+        let sphere = Shape::Sphere {
+            centre: [0.0; 3],
+            radius: 1.0,
+        };
+        assert_eq!(ladder_shape_radius(&[sphere, shape]), None);
+        assert_eq!(ladder_shape_radius(&[]), None);
     }
 
     fn object(id: u16, class: ObjectClass) -> GameObject {

@@ -593,6 +593,16 @@ pub struct GameObject {
     /// collision shape, cleared as it is made disabled
     /// ([`GameObject::set_enabled`]).
     pub kind_value_4: bool,
+    /// The collidable mark (character-bodies.md 3.2, cited as CB): set when
+    /// it is made, set as it is made enabled with a collision shape,
+    /// cleared as it is made disabled ([`GameObject::set_enabled`]).
+    pub collidable: bool,
+    /// A ladder's radius (CB 3.2): the largest of its record's first shape's
+    /// first axis's x, second axis's y and third axis's z.
+    pub ladder_radius: Option<f32>,
+    /// The position its common updates last recorded for its index sphere
+    /// (CB 3.2), none since its spawn.
+    pub index_position: Option<[f32; 3]>,
     /// A bloodsucker's invisibility flag (6.5).
     pub invisible: Option<bool>,
     /// A scripted object's script control (script API V 2.1).
@@ -663,6 +673,9 @@ impl GameObject {
             contacts: class.is(SCRIPT_ZONE).then(Vec::new),
             collision: None,
             kind_value_4: false,
+            collidable: true,
+            ladder_radius: None,
+            index_position: None,
             invisible: class.is(BLOODSUCKER).then_some(false),
             scripted: is_scripted(class).then(ScriptControl::new),
             relations: Default::default(),
@@ -678,15 +691,18 @@ impl GameObject {
         self.handle
     }
 
-    /// Makes it enabled or disabled (SZ 5.2): making it enabled sets its
-    /// index entry's kind value 4 when it has a collision shape at that
-    /// moment, making it disabled clears it.
+    /// Makes it enabled or disabled (SZ 5.2; CB 3.2): making it enabled
+    /// sets its index entry's kind value 4 and its collidable mark when it
+    /// has a collision shape at that moment, making it disabled clears
+    /// both.
     pub fn set_enabled(&mut self, enabled: bool) {
         self.enabled = enabled;
         if enabled {
             self.kind_value_4 |= self.collision.is_some();
+            self.collidable |= self.collision.is_some();
         } else {
             self.kind_value_4 = false;
+            self.collidable = false;
         }
     }
 }
@@ -811,6 +827,8 @@ pub struct EngineState {
     /// the kinds the spawning enables (`Some(false)` for those it disables
     /// again), `None` for those it leaves.
     pub enabled_at_spawning: Option<bool>,
+    /// A ladder's radius ([`GameObject::ladder_radius`]).
+    pub ladder_radius: Option<f32>,
     /// Empty for an object without one.
     pub start_dialog: Vec<u8>,
     pub stalker_model: Option<StalkerModel>,
@@ -925,6 +943,7 @@ impl GameObjects {
             stalker_model = (state.stalker_model, state.crouch_type);
             object.visual = state.visual;
             object.collision = state.collision;
+            object.ladder_radius = state.ladder_radius;
             enabled_at_spawning = state.enabled_at_spawning;
             if object.physics.is_some() {
                 object.physics = state.physics.or(object.physics);
@@ -953,6 +972,11 @@ impl GameObjects {
             if !enabled {
                 object.set_enabled(false);
             }
+        }
+        // CB 3.2: an anomalous zone sets its collidable mark as its section
+        // is loaded.
+        if object.anomaly.is_some() {
+            object.collidable = true;
         }
         let id = object.id;
         *spawned = Some(id);

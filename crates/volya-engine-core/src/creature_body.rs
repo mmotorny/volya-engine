@@ -254,9 +254,10 @@ impl Search<'_> {
         }
     }
 
-    /// A fallback travel point: it is not a candidate, the best distance
-    /// stays as it is (our reading of 3.4, TODO(#1730)).
+    /// A fallback travel point: the best distance becomes its distance
+    /// from `q`.
     fn fallback(&mut self, index: usize) {
+        self.best = length(sub(self.q, self.points[index]));
         self.found = Some(TravelPoint {
             point: self.points[index],
             index,
@@ -421,13 +422,11 @@ pub struct Stride {
 /// kept while it is online, whatever bodies it has (3.2, 3.4, 3.5).
 #[derive(Clone, Debug, PartialEq)]
 pub struct CreatureMovement {
-    /// The previous walking step was "placed" (3.2). Set when made: its
-    /// first value is unestablished (TODO(#1728)), set so the first drive
-    /// takes 3.4's "placed" branch and keeps the feet as its travel point.
+    /// The previous walking step was "placed" (3.2); set when made (3.4).
     pub placed: bool,
-    /// The kept travel point and index (3.4). The point before the first
-    /// drive is unestablished: the origin (our choice, TODO(#1728)).
-    pub travel: Vec3,
+    /// The kept travel point and index (3.4). The point is unset when
+    /// made: the "placed" branch, a path of one point or a search sets it.
+    pub travel: Option<Vec3>,
     pub index: usize,
     /// A push pending (3.5). TODO(#990): which hits leave one (PH-9);
     /// nothing sets one yet.
@@ -438,7 +437,7 @@ impl Default for CreatureMovement {
     fn default() -> Self {
         Self {
             placed: true,
-            travel: [0.0; 3],
+            travel: None,
             index: 0,
             push: None,
         }
@@ -600,21 +599,25 @@ impl CreatureBody {
         let n = points.len();
         let direction = if movement.placed {
             let c = aim.current.min(n - 1);
-            movement.travel = q;
+            movement.travel = Some(q);
             movement.index = c;
             match points.get(c + 1) {
                 Some(&next) => sub(next, points[c]),
                 None => sub(points[c], q),
             }
         } else if n == 1 {
-            movement.travel = points[0];
+            movement.travel = Some(points[0]);
             return ([0.0; 3], 0.0);
         } else {
-            let reach = 2.0 * length(sub(q, movement.travel));
+            // Still unset (after a first drive without path points), the
+            // reach is measured from leftover memory, its outcome
+            // unestablished: from the feet here (our choice), a reach of 0
+            // that searches the whole path.
+            let reach = 2.0 * movement.travel.map_or(0.0, |t| length(sub(q, t)));
             let found = travel_point(q, points, movement.index, reach);
             aim.current = found.index;
             movement.index = found.index;
-            movement.travel = found.point;
+            movement.travel = Some(found.point);
             if speed <= NEGLIGIBLE {
                 [0.0; 3]
             } else {

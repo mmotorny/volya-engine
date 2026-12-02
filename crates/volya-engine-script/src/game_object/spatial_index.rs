@@ -139,6 +139,11 @@ impl SpatialIndex {
         }
     }
 
+    /// Entry `id`'s recorded sphere, none when it isn't placed.
+    pub fn sphere(&self, id: u16) -> Option<Sphere> {
+        self.entries.get(&id).map(|e| e.sphere)
+    }
+
     /// The ids of the entries placed.
     pub fn ids(&self) -> impl Iterator<Item = u16> + '_ {
         self.entries.keys().copied()
