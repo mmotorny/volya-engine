@@ -77,6 +77,15 @@ fn name_too_long(name: &str, folder: &str) -> bool {
     l >= 258 || l + 4 > 519 - 2 * p
 }
 
+/// The fatal error of save `name` that the engine cannot build for
+/// `reason` (a state no spec describes yet, or an engine bug): a Volya
+/// Engine case the original lacks, made fatal as the original's failures
+/// building a save's body are (sav.md 1.4 step 5), so it can't go
+/// unnoticed.
+pub(super) fn cannot_build(name: &str, reason: &io::Error) -> String {
+    format!("Cannot build the saved game '{name}': {reason}")
+}
+
 /// What `start`'s argument asks for (steering-the-original.md 3.2).
 #[derive(Debug, PartialEq, Eq)]
 enum Start<'a> {
@@ -302,7 +311,7 @@ impl App {
     /// st_game_saved>: <N>`, `N` as the command received it (8.1), in the static `game_saved` until
     /// 3 s of the world clock from now, a new save message replacing the
     /// previous one and restarting the 3 s.
-    fn game_saved_message(&mut self, name: &str) {
+    pub(super) fn game_saved_message(&mut self, name: &str) {
         let translation = self.data.strings.get(custom_statics::GAME_SAVED_TEXT);
         let text = format!("{translation}: {name}");
         let seconds = self.global_clock.now() as f32 / 1000.0;
@@ -316,9 +325,9 @@ impl App {
     /// their spawn packets ([`crate::scripts::writing_save`]), then the
     /// level's save is built ([`crate::level::LevelScreen::save`]). A
     /// script error ends the game and builds none (an error); a state no
-    /// record layout describes builds none either (an error), as a save
-    /// the engine cannot build. Without scripts, the records stand as they
-    /// are.
+    /// record layout describes builds none either (an error), a save the
+    /// engine cannot build, which its writer makes fatal. Without scripts,
+    /// the records stand as they are.
     pub fn running_save(&mut self) -> Option<io::Result<sav::Save>> {
         if !matches!(self.phase, Some(Phase::Level { .. })) {
             return None;
@@ -346,8 +355,9 @@ impl App {
     /// reports it. Without a level, nothing.
     ///
     /// A save the engine cannot build (a state no spec describes yet, e.g.
-    /// an item kind without a described record) writes nothing and is
-    /// reported in the diagnostics only: the original has no such case.
+    /// an item kind without a described record, or an engine bug) writes
+    /// nothing and ends the game with the reason ([`cannot_build`]), as the
+    /// original's own failures building the body do (step 5).
     pub(super) fn write_game(&mut self, name: String) {
         self.services.console_mut().set_last_save(&name);
         if name_too_long(&name, self.screens.saves().folder()) {
@@ -363,7 +373,7 @@ impl App {
         let bytes = match save.and_then(|s| s.write()) {
             Ok(bytes) => bytes,
             Err(e) => {
-                tracing::error!(name, error = %e, "the save could not be built");
+                self.failed.get_or_insert(cannot_build(&name, &e));
                 return;
             }
         };

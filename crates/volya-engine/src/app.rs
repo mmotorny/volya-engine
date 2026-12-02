@@ -2456,12 +2456,12 @@ impl App {
                                     self.screens.write_save(&path, bytes);
                                     self.saving.push((path, name.to_owned()));
                                 }
-                                // A save the engine cannot build (a state no
-                                // spec describes yet) is reported in the
-                                // diagnostics only, as `save`'s
-                                // ([`App::save_game`]).
+                                // A save the engine cannot build ends the
+                                // game, as `save`'s ([`App::write_game`]).
                                 Err(e) => {
-                                    tracing::error!(name, error = %e, "the save could not be built");
+                                    let why = console_actions::cannot_build(name, &e);
+                                    self.failed.get_or_insert(why);
+                                    return;
                                 }
                             }
                         }
@@ -4580,23 +4580,48 @@ mod tests {
     /// last save before anything else, so a save that is then not written
     /// leaves it named; a name of `L` bytes with `L` ≥ 258, or `L` + 4 >
     /// 519 − 2·`P` for a folder path of `P` bytes, ends the game with
-    /// nothing written.
+    /// nothing written. A save the engine cannot build ends the game with
+    /// the reason, nothing written (docs/architecture/screens.md, Fatal
+    /// errors).
     #[test]
     fn save_remembers_the_name_first_and_a_name_too_long_is_fatal() {
         let (tree, mut app, mut input, mut audio) = in_level_with_inventory();
-        // The unit tests' empty level has no save to build: nothing is
-        // written, yet the name is remembered.
-        app.exec("save probe");
+        // The unit tests' empty level, without a spawn file, has no save
+        // to build: nothing is written, the game ends, yet the name is
+        // remembered, lower-cased by the console (save-load-screens.md
+        // 8.1).
+        app.exec("save Probe");
         app.update(&tree, 32.0, &mut input, &mut audio);
         assert_eq!(app.console().last_save(), Some("probe"));
         assert!(app.take_written_saves().is_empty());
+        assert!(matches!(app.state(), AppState::Menu { .. }));
+        assert_eq!(
+            logged(
+                &app,
+                "[error]Arguments     : Cannot build the saved game 'probe': no spawn file"
+            ),
+            1
+        );
 
         for (folder, longest) in [("", 257), (&*"p".repeat(200), 115)] {
+            // The longest name passes the check: its save is built, which
+            // the empty level can't do.
             let (tree, mut app, mut input, mut audio) = in_level_with_inventory();
             app.set_saved_games(SavedGames::default().with_folder(folder));
-            app.exec(&format!("save {}", "a".repeat(longest)));
+            let name = "a".repeat(longest);
+            app.exec(&format!("save {name}"));
             app.update(&tree, 32.0, &mut input, &mut audio);
-            assert!(matches!(app.state(), AppState::Level { .. }), "{longest}");
+            let why = format!(
+                "[error]Arguments     : Cannot build the saved game '{name}': no spawn file"
+            );
+            assert_eq!(logged(&app, &why), 1, "{longest}");
+            assert_eq!(
+                logged(&app, "[error]Arguments     : error handler is invoked!"),
+                0
+            );
+
+            let (tree, mut app, mut input, mut audio) = in_level_with_inventory();
+            app.set_saved_games(SavedGames::default().with_folder(folder));
             let name = "я".repeat(longest + 1);
             app.exec(&format!("save {name}"));
             app.update(&tree, 48.0, &mut input, &mut audio);
@@ -4708,19 +4733,19 @@ mod tests {
     /// rectangle, colour and alignment, for 3 s of the world clock, which
     /// stands still under the menu; a new save's message replaces it and
     /// restarts the 3 s. A refused save shows none (sav.md 1.4 step 1).
+    /// The unit tests' empty level can't build a save, which ends the game
+    /// (docs/architecture/screens.md, Fatal errors): the message after a
+    /// save is shown by `save`'s own step ([`App::game_saved_message`]).
     #[test]
     fn save_shows_the_game_saved_message_for_three_seconds_of_play() {
         let (tree, mut app, mut input, mut audio) = in_level_with_inventory();
         app.exec("save a:b");
         app.update(&tree, 32.0, &mut input, &mut audio);
         assert_eq!(game_saved(&app), None, "refused");
-        app.exec("save Probe");
+        app.game_saved_message("probe");
         app.update(&tree, 48.0, &mut input, &mut audio);
         let start = app.global_clock.now();
-        // The name as the command receives it, lower-cased by the console
-        // (8.1): shown and remembered so (8.3, 11).
         assert_eq!(game_saved(&app).as_deref(), Some("игра сохранена: probe"));
-        assert_eq!(app.console().last_save(), Some("probe"));
         let AppState::Level { custom_statics, .. } = app.state() else {
             panic!("not in the level")
         };
@@ -4745,8 +4770,7 @@ mod tests {
         assert!((730.0..760.0).contains(&top), "{top}");
 
         // Under the menu the world clock stands still: still shown after
-        // returning to the game. The menu opens once the save's picture is
-        // taken (save-load-screens.md 8.4), two frames on.
+        // returning to the game.
         app.update(&tree, 64.0, &mut input, &mut audio);
         app.update(&tree, 80.0, &mut input, &mut audio);
         app.exec("main_menu on");
@@ -4759,7 +4783,7 @@ mod tests {
         assert!(app.global_clock.now() < start + 3000);
         assert!(game_saved(&app).is_some(), "the paused time is not counted");
         // A new save replaces the message and restarts its 3 s.
-        app.exec("save second");
+        app.game_saved_message("second");
         app.update(&tree, 20_032.0, &mut input, &mut audio);
         let restart = app.global_clock.now();
         let mut t = 20_032.0;

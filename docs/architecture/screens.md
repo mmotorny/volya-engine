@@ -6,6 +6,7 @@ The game's own interface, drawn by the engine (`crates/volya-engine`). The app's
 
 - What a spec makes fatal is fatal here, never recovered from (AGENTS.md). While a level loads, the error fails the load. Otherwise it is kept and taken by `App::fatal` at the end of the update: the game ends, as when loading fails, and the title menu says why.
 - Routed there: the level (sound rules, the simulation's switch pass, a placed effect's group), the sound system's frame, the New Game intro, the inventory screen, the menu's screens (one that fails to open, a message box the data lacks, a save's menu data), fonts, and building a frame (`App::scene`: a missing texture, a font, text layout). `App::scene`'s `ErrorKind::Unsupported` (a layout our decoders lack) is not fatal.
+- A save the engine cannot build (a state no spec describes yet, or an engine bug; the original has no such case) is fatal with the reason, as the original's own failures building a save's body are (sav.md 1.4 step 5): on both of the writer's paths, `save` (`App::write_game`) and the New Game's save, nothing is written and the name stays the last save.
 - An error from the title menu itself, which already says why, leaves the menu as it is rather than opening it again each frame.
 - Failures of the platform (storage, GPU uploads, the presenter's reads) aren't the original's and stay recoveries of the app shell; a storage read failing while drawing is fatal through `App::scene` (#339).
 
