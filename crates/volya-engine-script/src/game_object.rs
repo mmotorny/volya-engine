@@ -1449,9 +1449,8 @@ impl Scripts {
     }
 
     /// [`Scripts::spawn_engine_object`] bound by the function `binding`
-    /// names instead of its section's `script_binding`, when given
-    /// (TODO(#1120): the fake of the player's binding, until
-    /// `bind_stalker.actor_init` runs).
+    /// names instead of its section's `script_binding`, when given (a
+    /// name that finds no function binds nothing, L 3.1).
     pub fn spawn_engine_object_with_binding(
         &mut self,
         class: ObjectClass,

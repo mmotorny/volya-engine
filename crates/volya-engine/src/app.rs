@@ -2616,6 +2616,23 @@ impl App {
                                 }
                             }
                         }
+                        // The level's HUD loads: its level interface and a
+                        // new game interface, with no custom statics,
+                        // which `get_hud()` returns
+                        // (script-api-in-game-interface-hud.md 2), before
+                        // the client objects spawn: the player's binder
+                        // switches its indicators as it spawns (our order,
+                        // TODO(#1904)).
+                        if step.is_ok() && ran == Some(Stage::ClientSpawning) {
+                            self.hud.borrow_mut().load();
+                            self.hud_crosshair = None;
+                            if let Some(scripts) = &mut self.scripts
+                                && let Err(e) = scripts.scripts().start_hud()
+                            {
+                                self.failed.get_or_insert(e.message);
+                                return;
+                            }
+                        }
                         // The level's client objects in the scripts, after
                         // the spawning caption's own work.
                         if step.is_ok()
@@ -2675,17 +2692,6 @@ impl App {
                         // (pda-window.md 1, 3.2).
                         let video = ui_video;
                         // The talk window with them (talk-window.md 1).
-                        // The level's HUD loads: its level interface and a
-                        // new game interface, with no custom statics,
-                        // which `get_hud()` returns
-                        // (script-api-in-game-interface-hud.md 2).
-                        self.hud.borrow_mut().load();
-                        self.hud_crosshair = None;
-                        if let Some(scripts) = &mut self.scripts
-                            && let Err(e) = scripts.scripts().start_hud()
-                        {
-                            self.failed.get_or_insert(e.message);
-                        }
                         // The game log outlives the level (hud-game-log.md
                         // 2.4): its lines survive loading a saved game, a
                         // level change and leaving for the title menu, and

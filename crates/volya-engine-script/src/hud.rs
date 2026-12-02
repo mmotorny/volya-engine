@@ -38,7 +38,8 @@ pub struct CustomStatic {
     pub name: String,
     /// The window's text as the string table gives it, which the engine
     /// sets for its own statics. TODO(#208): scripts set it through G2's
-    /// members of the window (`SetTextST`).
+    /// members of the window (`SetTextST`, a fake that sets nothing until
+    /// then, TODO(#1905)).
     pub text: String,
     /// The end time in global seconds; negative: no end.
     pub end: f32,

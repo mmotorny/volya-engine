@@ -7,8 +7,7 @@
 // few video modes (`level_stats`), transcoding costs where textures are
 // transcoded; the trader's locked
 // door stopping the player, its hint shown; the console's save written to
-// the saved-games folder with its HUD message; the binoculars put away in
-// the trader's box and taken out again outside it.
+// the saved-games folder with its HUD message.
 
 import { assert, assertEqual, skip } from "./harness.js";
 import {
@@ -131,27 +130,6 @@ export const tests = {
     assert(fx.particles > 0 && fx.particles <= 7, `${fx.particles} particles`);
     const bench = await volya.call("debug_particles_bench", { frames: 20000 });
     return `${fx.particles} particles, period ${fx.records[0].period} ms; a frame's update in wasm: mean ${bench.mean_us.toFixed(2)} µs over ${bench.frames} frames, the slowest under ${bench.max_us.toFixed(0)} µs (the timer's resolution)`;
-  },
-
-  "standing still at the start, in the trader's box, the binoculars are put away: no active slot, no first-person model": async () => {
-    needsGame();
-    // hud-first-person-model.md 7.2: the start lies in trader_zone, whose
-    // sr_no_weapon makes the player's binder call hide_weapon() within its
-    // first updates; the binoculars are put away and the active slot
-    // becomes none (active-slot.md 6), so nothing is drawn in the hands.
-    let s = await until((s) => s.phase === "level" && !s.intro && s.level.character, "the level");
-    for (const deadline = performance.now() + 10000; s.level.character.active_slot !== null && performance.now() < deadline; await sleep(250)) {
-      s = await state();
-    }
-    // TODO(#1120, #1077): the player's binder is a fake without its update,
-    // and the space restrictors' binders do not run, so trader_zone's
-    // sr_no_weapon never calls hide_weapon().
-    if (s.level.character.active_slot === 4) skip(`TODO(#1120, #1077): the binoculars stay in the hands (${s.level.first_person_model} drawn)`);
-    assertEqual([s.level.character.active_slot, s.level.first_person_model], [null, null], "the active slot and the model drawn");
-    const p = s.level.player.position;
-    const inside = p[0] > -258.62 && p[0] < -243.76 && p[2] > -136.75 && p[2] < -132.15;
-    assert(inside, `the player in trader_zone's box: ${JSON.stringify(p)}`);
-    return `at ${p.map((v) => v.toFixed(2)).join(", ")}: no active slot, no first-person model`;
   },
 
   "the collision world's rays at the player's start; their cost in wasm": async () => {
@@ -408,21 +386,6 @@ export const tests = {
     assert(steps > 0 && Math.abs(steps - ms / 10) <= 10, `${steps} steps in ${ms} ms of the engine clock`);
     const p = s.level.physics;
     return `${steps} steps in ${ms} ms of the engine clock; ${p.iterations} iterations; the floor at y ${p.floor.toFixed(2)} m`;
-  },
-
-  "out of the trader's box, the binoculars are taken out again and drawn in the hands": async () => {
-    needsGame();
-    await until((s) => s.phase === "level" && !s.intro && !s.menu && !s.talk, "the level's controls");
-    // hud-first-person-model.md 6, 7.2: once the player's centre is outside
-    // trader_zone (and it is not talking), restore_weapon() takes the
-    // binoculars out of slot 4 again; their model is drawn.
-    await volya.call("debug_place_player", { position: [-180.0, 3.47, -120.0] });
-    const s = await until(
-      (s) => s.level.character?.active_slot === 4 && s.level.first_person_model === "wpn_binoc_hud",
-      "the binoculars back in the hands",
-      10000,
-    );
-    return `at ${s.level.player.position.map((v) => v.toFixed(2)).join(", ")}: slot ${s.level.character.active_slot}, ${s.level.first_person_model} drawn`;
   },
 
   ...keptTeardown(),

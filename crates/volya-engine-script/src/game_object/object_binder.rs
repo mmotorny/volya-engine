@@ -224,8 +224,7 @@ impl Scripts {
     /// A section without the key binds nothing; a name that finds no
     /// function goes to the message routine, which does nothing; a script
     /// error is fatal (`LUA error: <text>`, D 1.2) and stops the state.
-    /// `binding`, when given, is called instead of the section's
-    /// (TODO(#1120): the fake of the player's binding).
+    /// `binding`, when given, is called instead of the section's.
     fn bind(&mut self, id: u16, binding: Option<&[u8]>) -> Result<(), OverrideFailure> {
         let registered = self.registered()?;
         let objects = std::rc::Rc::clone(&registered.objects);

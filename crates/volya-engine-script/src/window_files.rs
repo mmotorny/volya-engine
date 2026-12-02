@@ -1131,11 +1131,20 @@ fn tex_info_class() -> EngineClass {
 }
 
 /// The classes of [`WINDOW_CLASSES`], derived from G1's `CUIWindow`. Their
-/// members and the rest of their hierarchy are G2's (TODO(#208)).
+/// members and the rest of their hierarchy are G2's (TODO(#208)), but
+/// `CUIStatic:SetTextST`, a fake that sets nothing (TODO(#1905)): the
+/// player's binder sets the news' custom static texts with it.
 fn window_classes() -> Vec<EngineClass> {
     WINDOW_CLASSES
         .iter()
-        .map(|name| EngineClass::new(name).base("CUIWindow"))
+        .map(|name| {
+            let class = EngineClass::new(name).base("CUIWindow");
+            if *name == "CUIStatic" {
+                class.handle_method("SetTextST", |_: WindowPart, _, _| Ok(Vec::new()))
+            } else {
+                class
+            }
+        })
         .collect()
 }
 

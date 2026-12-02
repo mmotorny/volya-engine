@@ -281,8 +281,17 @@ eq(hud:GetCustomStatic("gun_jammed"), nil, "removed")
         r#"
 local w = get_hud():GetCustomStatic("cs_radiation_danger"):wnd()
 eq(type(w), "userdata", "the engine's entry's window")
+-- The fake of #1905 (TODO(#208)): SetTextST sets nothing.
+eq(select('#', w:SetTextST("st_text")), 0, "SetTextST returns nothing")
 "#,
     )?;
+    {
+        let mut hud = t.hud.borrow_mut();
+        let g = hud.game_interface().ok_or("no game interface")?;
+        let i = g.custom_static("cs_radiation_danger").ok_or("no entry")?;
+        let text = &g.custom_statics[i].text;
+        ensure(text.is_empty(), || format!("the text: {text:?}"))?;
+    }
     fatal(
         true,
         "get_hud():AddCustomStatic('missing', true)",

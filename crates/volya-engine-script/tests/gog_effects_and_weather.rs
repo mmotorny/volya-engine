@@ -202,7 +202,7 @@ fn the_games_effects_and_weather() {
         server: None,
     };
     // Bound by a function that does nothing: the player's own binding
-    // needs the HUD (TODO(#1120)).
+    // needs the level's HUD, which this test doesn't load.
     s.exec("=binding", b"function no_binding(obj) end").unwrap();
     s.spawn_engine_object_with_binding(ObjectClass::Player, player, Some(b"no_binding"))
         .unwrap();

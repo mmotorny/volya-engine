@@ -638,7 +638,6 @@ pub fn client_spawning(
     })?;
     scripts.story().borrow_mut().info_portions = spawning.info_portions;
     scripts.story().borrow_mut().news = spawning.news;
-    scripts.scripts().exec("=fake_player", FAKE_PLAYER)?;
     let mut factors = Vec::new();
     for object in spawning.objects {
         factors.extend(hit_probability_factor(
@@ -1789,10 +1788,8 @@ pub fn spawn_client_object(
                 }
                 _ => ObjectClass::Unnamed(entry_id),
             };
-            // TODO(#1120): the player bound by the fake of its binding.
-            let binding = (class == ObjectClass::Player).then_some(FAKE_PLAYER_BINDING);
             (scripts.scripts())
-                .spawn_engine_object_with_binding(class, data, binding)
+                .spawn_engine_object(class, data)
                 .map(|_| true)
         }
     };
@@ -1950,10 +1947,11 @@ pub fn stalker_motions_frame(
 /// whose binder (`bind_physic_object.init`, L 8) runs on the script
 /// interface implemented so far, the trader, whose binder
 /// (`bind_monster.bind`) runs his scheme `mob_trader`, the smart terrains
-/// and respawners ([`SMART_ZONE_CLASS_IDS`]), a stalker held by the
-/// object's [`bound_terrain`] (a fake, TODO(#1077)), or the player, under
-/// the fake of its binding (TODO(#1120)). TODO(#1077): every object, once
-/// the interface the other binders call is implemented.
+/// and respawners ([`SMART_ZONE_CLASS_IDS`]), the player (its binder
+/// `bind_stalker.actor_init`), and, under #1220's fake (TODO(#1077)), a
+/// stalker held by the object's [`bound_terrain`] and the space
+/// restrictors ([`SPACE_RESTRICTOR_CLASS_IDS`]). TODO(#1077): every object,
+/// once the interface the other binders call is implemented.
 fn binding_runs(system: &Config, object: &ClientObject) -> bool {
     let section = object.record.header.section.as_str();
     match system.get(section, "script_binding") {
@@ -1961,12 +1959,24 @@ fn binding_runs(system: &Config, object: &ClientObject) -> bool {
         Some(Some(name)) => {
             name.trim().is_empty()
                 || object.door
-                || object.id == ACTOR_ID
-                || object.record.kind() == Kind::Trader
-                || SMART_ZONE_CLASS_IDS.contains(&object.record.class_id.as_str())
+                || bound_by_class(
+                    object.id,
+                    object.record.class_id.as_str(),
+                    object.record.kind(),
+                )
                 || held_by_bound_terrain(object)
         }
     }
+}
+
+/// Whether [`binding_runs`] binds the object `id` of class id `class_id`
+/// and kind `kind` for what it is: the player, the trader, a smart terrain
+/// or respawner, or a space restrictor (#1220's fake, TODO(#1077)).
+fn bound_by_class(id: u16, class_id: &str, kind: Kind) -> bool {
+    id == ACTOR_ID
+        || kind == Kind::Trader
+        || SMART_ZONE_CLASS_IDS.contains(&class_id)
+        || SPACE_RESTRICTOR_CLASS_IDS.contains(&class_id)
 }
 
 /// Whether `object` is a stalker its [`ClientObject::bound_terrain`]
@@ -2025,6 +2035,13 @@ fn nearest_terrain(
 /// (`bind_respawn.bind`, `bind_smart_terrain.bind`) run on the interface
 /// implemented so far.
 pub const SMART_ZONE_CLASS_IDS: [&str; 2] = ["RE_SPAWN", "SMRTTRRN"];
+
+/// The class ids of the space restrictors (script API C, class id table
+/// rows 114 and 115: `space_restrictor`, `script_restr`), whose binders run
+/// under #1220's fake (TODO(#1077)): the player's binder updates them, and
+/// their schemes put the player's weapon away (hud-first-person-model.md
+/// 6).
+pub const SPACE_RESTRICTOR_CLASS_IDS: [&str; 2] = ["SPACE_RS", "SPC_RS_S"];
 
 /// The class ids whose client class is `ce_script_zone` or `ce_smart_zone`
 /// (script-api-script-and-smart-zones.md 1).
@@ -2215,33 +2232,6 @@ impl LevelQueries for ScriptLevel {
         }
     }
 }
-
-/// The fake of the player's binding (TODO(#1120)): `bind_stalker.actor_init`
-/// can't run yet (#1077), so the player's object is bound by
-/// [`FAKE_PLAYER_BINDING`] instead, whose binder only registers the player
-/// with the shipped `db.add_actor` as it spawns and `db.del_actor` as it is
-/// destroyed, as the shipped binder does: so `db.actor` exists, which the
-/// physics-object binder waits for to start an object's logic (script API L
-/// 8; the door scheme).
-const FAKE_PLAYER: &[u8] = br#"
-class "__volya_fake_player_binder" (object_binder)
-function __volya_fake_player_binder:__init(obj) super(obj) end
-function __volya_fake_player_binder:net_spawn(data)
-  if not object_binder.net_spawn(self, data) then return false end
-  db.add_actor(self.object)
-  return true
-end
-function __volya_fake_player_binder:net_destroy()
-  db.del_actor(self.object)
-  object_binder.net_destroy(self)
-end
-function __volya_fake_player_binding(obj)
-  obj:bind_object(__volya_fake_player_binder(obj))
-end
-"#;
-
-/// The binding function of [`FAKE_PLAYER`] (TODO(#1120)).
-const FAKE_PLAYER_BINDING: &[u8] = b"__volya_fake_player_binding";
 
 /// The visual of `model` as the place members read it (M 4): its header
 /// sphere's centre and its bones at their bind matrices, the root first.
@@ -2535,6 +2525,22 @@ mod tests {
         assert_eq!(nearest_terrain([10.0, 0.0, 1.0], [5, 7, 9], at), Some(5));
         assert_eq!(nearest_terrain(player, [NO_ID], at), None);
         assert_eq!(nearest_terrain(player, [3], at), None);
+    }
+
+    /// The objects with a binding function bound for what they are: the
+    /// player, the trader, the smart terrains and respawners, and the
+    /// space restrictors of either class (#1220's fake); not a stalker or
+    /// another object.
+    #[test]
+    fn the_player_and_the_space_restrictors_are_bound() {
+        assert!(bound_by_class(ACTOR_ID, "O_ACTOR", Kind::Player));
+        assert!(bound_by_class(7, "SPC_RS_S", Kind::Restrictor));
+        assert!(bound_by_class(7, "SPACE_RS", Kind::Restrictor));
+        assert!(bound_by_class(7, "SMRTTRRN", Kind::SmartZone));
+        assert!(bound_by_class(7, "AI_TRADE", Kind::Trader));
+        assert!(!bound_by_class(7, "AI_STL_S", Kind::Stalker));
+        assert!(!bound_by_class(7, "SCRIPTZN", Kind::Zone));
+        assert!(!bound_by_class(7, "O_PHYS_S", Kind::PhysicsObject));
     }
 
     #[test]

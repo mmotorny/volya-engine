@@ -235,14 +235,21 @@ fn a_new_games_calls_into_scripts_before_the_first_frame() {
         .map(|o| {
             let binding = system.get(o.record.header.section.as_str(), "script_binding");
             let binding = binding.flatten().map(|b| b.trim().to_owned());
-            // The doors, the player under the fake of its binding (#1120),
-            // the trader, whose binder runs his scheme, the smart
-            // terrains and respawners (#1688) and the stalkers of the
-            // bound smart terrain (#1220).
+            // The doors, the player, the trader, whose binder runs his
+            // scheme, the smart terrains and respawners (#1688), and under
+            // #1220's fake the space restrictors and the stalkers of the
+            // bound smart terrain.
             let trader = o.record.kind() == volya_engine_formats::object::Kind::Trader;
             let smart_zone =
                 volya_engine::scripts::SMART_ZONE_CLASS_IDS.contains(&o.record.class_id.as_str());
-            let runs = level.doors().holds(o.id) || o.id == 0 || trader || smart_zone || held(o);
+            let restrictor = (volya_engine::scripts::SPACE_RESTRICTOR_CLASS_IDS)
+                .contains(&o.record.class_id.as_str());
+            let runs = level.doors().holds(o.id)
+                || o.id == 0
+                || trader
+                || smart_zone
+                || restrictor
+                || held(o);
             (o.id, binding.filter(|b| !b.is_empty() && !runs))
         })
         .collect();
@@ -273,8 +280,8 @@ fn a_new_games_calls_into_scripts_before_the_first_frame() {
     let scripts = app.game_scripts().unwrap();
     // TODO(#1077): every one, once the interface their binders call is
     // implemented; now those without a binding function, the doors, the
-    // trader, the smart terrains and respawners, the stalkers of the
-    // bound smart terrain and the player.
+    // trader, the smart terrains and respawners, the space restrictors,
+    // the stalkers of the bound smart terrain and the player.
     let expected: Vec<u16> = (online.iter())
         .filter(|(_, b)| b.is_none())
         .map(|&(id, _)| id)
@@ -454,8 +461,10 @@ end
 
     // Script API Q 2.1, 5, 8.1: the trader came online with his New Game
     // identity (character-identity.md 8: his community and rank), which the
-    // ranking reads; the player has no entry. The player came online with
-    // its record's (character-identity.md 7): community `actor`, rank 0.
+    // ranking reads; the player's binder added the player's entry (Q 8.1),
+    // rank 0, after the 550 entries of greater ranks. The player came
+    // online with its record's (character-identity.md 7): community
+    // `actor`, rank 0.
     let relations = scripts.scripts().exec(
         "=relations",
         b"local t = db.trader actor_stats.add_to_ranking(t:id()) \
@@ -469,7 +478,7 @@ end
             Value::from("trader"),
             Value::Number(330.0),
             Value::Number(0.0),
-            Value::Number(1.0),
+            Value::Number(550.0),
             Value::from("actor"),
             Value::Number(0.0),
         ],
