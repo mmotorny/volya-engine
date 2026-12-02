@@ -31,7 +31,7 @@ The game's own interface, drawn by the engine (`crates/volya-engine`). The app's
 - Saves live in `savedgames/` of the OPFS namespace (`$game_saves$`, beside `user.ltx`), behind the product's `SaveFiles` trait.
 - `io-worker.js` (`platforms/web/src/game.rs`, `io_ring.rs`) lists it when the game starts: every file with its modification time, for the `.sav` files directly in it the first 8 bytes (all the validity test needs), and for those and the `.dds` files directly in it (the saves' pictures, save-picture.md 6) a byte snapshot held in worker memory, from which the load screen reads a selected save and its picture synchronously over `IoRing` (`OP_READ_SNAPSHOT`). No access handle is held, so another copy of the app can delete saves meanwhile.
 - Files the player deleted come back through `App::take_deleted_saves`; `io-worker.js` removes each, one file at a time, never a directory.
-- Writing and loading saves: #75 (`TODO(#75)` in `volya-engine::save_load`).
+- The screens and the menu's last-save item save and load by executing the console lines the original's do (`save N`; `disconnect` and `start server(N/single/alife/load) client(localhost)`, or `load N` in a running game; `main_menu off` and `load_last_save`); saves written come back through `App::take_written_saves` for `io-worker.js` to store.
 
 ## The inventory screen
 

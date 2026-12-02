@@ -11,7 +11,10 @@
 //! info-portions.md 2); `load_last_save` loads it again, and
 //! so does `load` what the `save` command wrote; a
 //! save of another spawn file and a missing one end the game with the
-//! original's texts. Skips when `VOLYA_GOG_INSTALLER` is unset.
+//! original's texts. A game saved from the save screen loads from the load
+//! screen, the title menu's last-save item and a double click on the title
+//! screen's load screen (save-load-screens.md 4.3, 5.3). Skips when
+//! `VOLYA_GOG_INSTALLER` is unset.
 
 #![cfg(not(target_arch = "wasm32"))]
 
@@ -27,7 +30,7 @@ use volya_engine::audio::Silent;
 use volya_engine::core::camera::Angles;
 use volya_engine::core::character::PLAYER_ID;
 use volya_engine::core::info_portions::Known;
-use volya_engine::core::input::{Event, Input, Key};
+use volya_engine::core::input::{Event, Input, Key, MouseButton};
 use volya_engine::core::simulation::class_of;
 use volya_engine::core::vfs::db::DbVfs;
 use volya_engine::core::vfs::{StdVfs, Vfs, VfsFile};
@@ -385,4 +388,122 @@ fn a_saved_game_loads_into_its_level_time_objects_and_player() {
         error(&run.app).as_deref(),
         Some("Cannot find the specified saved game")
     );
+}
+
+/// The menu while it shows, over the title screen or a level.
+fn menu(app: &App) -> Option<volya_engine::menu_screens::MenuState> {
+    match app.state() {
+        AppState::Menu { menu, .. } => Some(*menu),
+        AppState::Level { menu, .. } => menu.map(|m| *m),
+        _ => None,
+    }
+}
+
+fn centre([x, y, w, h]: [f32; 4]) -> [f32; 2] {
+    [x + w / 2.0, y + h / 2.0]
+}
+
+impl Run {
+    /// A left click (or `clicks` of them, a double click) at UI point `at`.
+    fn click(&mut self, at: [f32; 2], clicks: u32) {
+        self.input.handle(Event::PointerMoved { at });
+        self.frames(1);
+        for _ in 0..clicks {
+            for pressed in [true, false] {
+                self.input.handle(Event::PointerButton {
+                    at: None,
+                    button: MouseButton::Left,
+                    pressed,
+                    time: self.t,
+                });
+            }
+        }
+        self.frames(1);
+    }
+
+    /// Item `i` of the menu's list, chosen with the keyboard.
+    fn item(&mut self, i: usize) {
+        let selected = menu(&self.app).unwrap().menu.selected;
+        let key = if i < selected { Key::Up } else { Key::Down };
+        for _ in 0..i.abs_diff(selected) {
+            self.press(key);
+        }
+        self.press(Key::Enter);
+    }
+}
+
+/// Save-load-screens.md 4.3 and 5.3, title-menu.md 4.5: a game saved from
+/// the save screen loads from the load screen in the running game after
+/// its confirmation, from the title menu's last-save item, and from the
+/// title screen's load screen with a double click.
+#[test]
+fn saving_and_loading_through_the_menus() {
+    let Some(mut run) = new_game() else {
+        return;
+    };
+    run.app.set_saved_games(folder(&[]));
+    // Escape skips the intro, then opens the menu.
+    for _ in 0..60 {
+        if menu(&run.app).is_some() {
+            break;
+        }
+        run.press(Key::Escape);
+        run.frames(10);
+    }
+    let shown = menu(&run.app).unwrap_or_else(|| panic!("{:?}", run.app.state()));
+    assert_eq!(shown.menu.items[3].name, "btn_save");
+    run.item(3);
+    let save = menu(&run.app)
+        .unwrap()
+        .save_screen
+        .expect("the save screen");
+    run.click(centre(save.field), 1);
+    for key in [Key::M, Key::Y, Key::Digit1] {
+        run.press(key);
+    }
+    assert_eq!(menu(&run.app).unwrap().save_screen.unwrap().name, "my1");
+    run.click(centre(save.screen.buttons[0].rect), 1);
+    // Saved, back to the menu, which stays open.
+    let shown = menu(&run.app).unwrap_or_else(|| panic!("{:?}", run.app.state()));
+    assert!(shown.save_screen.is_none());
+    assert!(run.app.saved_games().exists("my1"));
+    assert_eq!(run.app.console().last_save(), Some("my1"));
+
+    // The load screen, made after the save, lists it; Load asks first.
+    run.item(2);
+    let load = menu(&run.app)
+        .unwrap()
+        .load_screen
+        .expect("the load screen");
+    assert_eq!(load.screen.list.rows[0].name, "my1");
+    let [x, y, w, _] = load.screen.list.rect;
+    run.click([x + w / 2.0, y + 9.0], 1);
+    run.click(centre(load.screen.buttons[0].rect), 1);
+    let m =
+        (menu(&run.app).unwrap().load_screen.unwrap().screen.message).expect("the confirmation");
+    assert_eq!(m.name, "message_box_confirm_load_save");
+    run.click(centre(m.buttons[0].rect), 1);
+    run.until_loaded();
+    assert!(menu(&run.app).is_none(), "the menu closed");
+
+    // On the title screen the last-save item loads at once.
+    run.app.exec("disconnect");
+    run.frames(2);
+    let items = menu(&run.app).expect("the title menu").menu.items;
+    assert_eq!(items[2].name, "btn_lastsave");
+    run.item(2);
+    assert!(run.until_level(600), "{:?}", run.app.state());
+
+    // So does a double click in the title screen's load screen.
+    run.app.exec("disconnect");
+    run.frames(2);
+    run.item(1);
+    let load = menu(&run.app)
+        .unwrap()
+        .load_screen
+        .expect("the load screen");
+    let [x, y, w, _] = load.screen.list.rect;
+    run.click([x + w / 2.0, y + 9.0], 2);
+    assert!(run.until_level(600), "{:?}", run.app.state());
+    assert_eq!(run.app.console().last_save(), Some("my1"));
 }

@@ -3,7 +3,8 @@
 
 // The game's screens from the kept import: the save screen's name (the
 // device keyboard's input on touch, the on-screen keyboard with a gamepad),
-// the in-game menu and its load screen, the options screen (touch controls,
+// a game saved from the save screen and loaded from the load screen and the
+// title menu's last-save item, the in-game menu and its load screen, the options screen (touch controls,
 // sliders, the key table, rebinding), Apply storing `user.ltx`, the
 // rebound key in a level and the settings read back at the next launch.
 
@@ -158,7 +159,90 @@ export const tests = {
     await until((s) => s.phase === "level" && !s.menu, "back in the game");
   },
 
-  "the in-game menu: Escape opens it and stops the clock, Return resumes, Load lists no saves, quitting asks": async () => {
+  "saving and loading through the menus: the save screen's Save, the load screen's Load after its confirmation, the title menu's last save": async () => {
+    needsGame();
+    // docs/behavior/save-load-screens.md 4.3, 5.3; title-menu.md 4.5.
+    const name = "menus";
+    let stored = false;
+    try {
+      key("Escape");
+      await until((s) => inGame(s), "the in-game menu");
+      await selectInGame("btn_save");
+      key("Enter");
+      let s = await until((s) => s.menu?.save_screen, "the save screen");
+      // Touch: the field focused and Save pressed by trackpad emulation.
+      await slideTo(centreOf({ rect: s.menu.save_screen.field }));
+      await tapClick();
+      await until((s) => s.menu?.save_screen?.focused, "the field focused");
+      const entry = document.querySelector("#text-entry input");
+      entry.dispatchEvent(new InputEvent("input", { inputType: "insertText", data: name, bubbles: true }));
+      await until((s) => s.menu?.save_screen?.name === name, "the typed name");
+      await slideTo(centreOf(s.menu.save_screen.buttons[0]));
+      await tapClick();
+      await until((s) => inGame(s) && !s.menu.save_screen, "back to the menu after saving");
+      let f;
+      for (const deadline = performance.now() + 10000; performance.now() < deadline; await sleep(100)) {
+        f = await volya.call("debug_saved_file", { path: `${name}.sav` });
+        if (f.stored) break;
+      }
+      stored = !!f.stored;
+      assert(f.rows.includes(name) && f.valid && f.same, `saved: ${JSON.stringify(f)}`);
+      assertEqual(f.last_save, name, "the last save");
+
+      // The mouse: the load screen's row, Load, then "Да" in its box.
+      await selectInGame("btn_load");
+      key("Enter");
+      // The New Game's `all` is listed too (save-load-screens.md 10).
+      const listed = (s) => s.menu?.load_screen?.list.rows.findIndex((r) => r.name === name) ?? -1;
+      s = await until((s) => listed(s) >= 0, "the load screen listing the save");
+      const load = s.menu.load_screen;
+      const [x, y, w] = load.list.rect;
+      const rowAt = (i) => [x + w / 2, y + 18 * i + 9];
+      let i = listed(s);
+      clickAt(rowAt(i));
+      await until((s) => s.menu?.load_screen?.list.selected === i, "the row selected");
+      clickAt(centreOf(load.buttons[0]));
+      s = await until((s) => s.menu?.load_screen?.message, "the confirmation");
+      assertEqual(s.menu.load_screen.message.name, "message_box_confirm_load_save", "box");
+      clickAt(centreOf(s.menu.load_screen.message.buttons.find((b) => b.answer === "yes")));
+      await until((s) => s.phase !== "level", "the load to begin");
+      await until((s) => s.phase === "level" && s.overlay_frames === 0 && !s.intro, "the saved game", loadMs());
+      assert(!(await state()).menu, "the menu closed");
+
+      // The title menu's last-save item loads it at once.
+      const title = await quitToTitle();
+      assertEqual(title.menu.list, "menu_main_last_save", "the title list");
+      await pointAt(2);
+      key("Enter");
+      await until((s) => s.phase === "level" && s.overlay_frames === 0 && !s.intro, "the saved game again", loadMs());
+
+      // Deleted from the load screen: the profile as it was.
+      key("Escape");
+      await until((s) => inGame(s), "the in-game menu");
+      await selectInGame("btn_load");
+      key("Enter");
+      s = await until((s) => listed(s) >= 0, "the load screen");
+      i = listed(s);
+      clickAt(rowAt(i));
+      await until((s) => s.menu?.load_screen?.list.selected === i, "the row selected");
+      clickAt(centreOf(s.menu.load_screen.buttons[1]));
+      s = await until((s) => s.menu?.load_screen?.message, "the delete box");
+      clickAt(centreOf(s.menu.load_screen.message.buttons.find((b) => b.answer === "yes")));
+      await until((s) => listed(s) < 0, "the save deleted");
+      for (let i = 0; i < 50 && (await volya.call("debug_saved_file", { path: `${name}.sav` })).stored; i++) await sleep(100);
+      stored = !!(await volya.call("debug_saved_file", { path: `${name}.sav` })).stored;
+      assert(!stored, "deleted from OPFS");
+      key("Escape");
+      await until((s) => inGame(s) && !s.menu.load_screen, "back to the menu");
+      key("Escape");
+      await until((s) => s.phase === "level" && !s.menu, "back in the game");
+      return `${name}.sav: ${f.stored} bytes, ${f.save.records} records`;
+    } finally {
+      if (stored) await volya.call("debug_delete_saved_file", { path: `${name}.sav` });
+    }
+  },
+
+  "the in-game menu: Escape opens it and stops the clock, Return resumes, Load lists the New Game's save, quitting asks": async () => {
     needsGame();
     key("Escape");
     let s = await until((s) => inGame(s), "the in-game menu");
@@ -182,13 +266,14 @@ export const tests = {
     key("Enter");
     await until((s) => s.phase === "level" && !s.menu, "back in the game");
     await until((s) => s.level.game_time > stopped, "the clock to run again");
-    // Load: the load screen with no saves; Escape returns to the menu.
+    // Load: the load screen with the New Game's save only
+    // (save-load-screens.md 10); Escape returns to the menu.
     key("Escape");
     await until((s) => inGame(s), "the in-game menu");
     await selectInGame("btn_load");
     key("Enter");
     s = await until((s) => s.menu?.load_screen, "the load screen");
-    assertEqual(s.menu.load_screen.list.rows.length, 0, "no saves");
+    assertEqual(s.menu.load_screen.list.rows.map((r) => r.name), ["all"], "the saves");
     assertEqual(s.menu.load_screen.list.rect, [490, 399, 429, 180], "the list");
     key("Escape");
     await until((s) => inGame(s) && !s.menu.load_screen, "back to the menu");

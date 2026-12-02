@@ -747,10 +747,12 @@ export function setVisibility(state) {
 
 /** Opens the options screen from the title menu's main page. */
 export async function openOptions() {
-  pointer("pointermove", row(3));
-  await until((s) => s.menu?.selected === 3 && !s.menu.moving, "item 3 at rest", 3000);
-  pointer("pointerdown", row(3), { button: 0, buttons: 1 });
-  pointer("pointerup", row(3), { button: 0, buttons: 0 });
+  // Its row follows the last-save item where the list has one.
+  const i = (await until((s) => s.menu?.items, "the title menu")).menu.items.findIndex((m) => m.name === "btn_options");
+  pointer("pointermove", row(i));
+  await until((s) => s.menu?.selected === i && !s.menu.moving, `item ${i} at rest`, 3000);
+  pointer("pointerdown", row(i), { button: 0, buttons: 1 });
+  pointer("pointerup", row(i), { button: 0, buttons: 0 });
   return untilOptions(() => true, "the options screen");
 }
 

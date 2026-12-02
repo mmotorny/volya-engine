@@ -7,10 +7,11 @@
 //! Delete, and their message boxes; what the load screen reads from a save
 //! (docs/formats/sav.md section 11.4).
 //!
-//! Writing a save and loading one are not built yet (#75): the save
-//! screen's last step (`save N`, section 8) and loading a valid save
-//! (sections 5.3, 9.3) do nothing ([`Stubbed`]). The save list comes from
-//! the platform's saved-games folder ([`SavedGames`]).
+//! Saving and loading are the console lines the screens execute
+//! ([`Outcome::commands`]): `save N` (sections 4.3, 8), and for a load
+//! `disconnect` with the server's `start`, or `load N` in a running game
+//! (sections 5.3, 9.3). The save list comes from the platform's
+//! saved-games folder ([`SavedGames`]).
 //!
 //! The load screen's picture is the save's, `<N>.dds` of the saved-games
 //! folder, or `ui\ui_noise` (save-picture.md 6).
@@ -31,7 +32,7 @@ use crate::dialog::{
 };
 use crate::draw::Ctx;
 use crate::on_screen_keyboard::{KeyboardState, OnScreenKeyboard, Press};
-use crate::saved_games::{FORBIDDEN, SaveRow, SavedGames};
+use crate::saved_games::{SaveRow, SavedGames};
 use crate::scene::{Scene, TextureId};
 use volya_engine_formats::dds::Dds;
 use volya_engine_formats::game_graph::GameGraph;
@@ -254,16 +255,6 @@ impl SaveLoadData {
     }
 }
 
-/// What the screens leave undone until #75, for the engine interface.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
-#[serde(tag = "action", content = "name", rename_all = "snake_case")]
-pub enum Stubbed {
-    /// `save N` (section 8): nothing is written.
-    Save(String),
-    /// Loading save N (sections 5.3, 9.3): nothing is loaded.
-    Load(String),
-}
-
 /// What a screen's frame asks of the menu.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Outcome {
@@ -271,6 +262,8 @@ pub struct Outcome {
     pub closed: bool,
     /// Files the screen deleted from the saved-games folder.
     pub deleted: Vec<String>,
+    /// Console lines the screen executes, in order.
+    pub commands: Vec<String>,
 }
 
 /// The save list (section 3.4) and its scroll bar (3.5).
@@ -940,7 +933,6 @@ struct Screen {
     opened: u64,
     cursor: [f32; 2],
     left_was_held: bool,
-    stubbed: Vec<Stubbed>,
     /// The save screen's name field, a gamepad cursor's target.
     field: Option<Rect>,
     /// A fatal error met, until the menu takes it.
@@ -959,7 +951,6 @@ impl Screen {
             opened: 0,
             cursor: [512.0, 384.0],
             left_was_held: false,
-            stubbed: Vec::new(),
             field: None,
             fatal: None,
         }
@@ -1136,7 +1127,6 @@ impl Screen {
                 .collect(),
             message: self.message.as_ref().map(|(m, _)| m.state()),
             cursor: self.cursor,
-            stubbed: self.stubbed.clone(),
         }
     }
 }
@@ -1391,17 +1381,11 @@ impl SaveScreen {
         }
     }
 
-    /// `save N` and the return to the menu (sections 4.3, 8.1).
+    /// `save N` and the return to the menu (sections 4.3, 8.1); a name
+    /// the command refuses returns so too, nothing saved or shown.
     fn save(&mut self, n: &str, out: &mut Outcome) {
-        if n.contains(FORBIDDEN) {
-            // Refused: back to the menu, nothing saved or shown.
-            out.closed = true;
-            return;
-        }
-        // TODO(#75): write `<N>.sav` (and its picture) and return to the
-        // menu. Until a save the original game loads can be written,
-        // nothing is written and the screen stays.
-        self.screen.stubbed.push(Stubbed::Save(n.to_owned()));
+        out.commands.push(format!("save {n}"));
+        out.closed = true;
     }
 
     pub fn scene(&self, ctx: &mut Ctx) -> io::Result<Scene> {
@@ -1695,7 +1679,9 @@ impl LoadScreen {
                     let purpose = purpose.clone();
                     self.screen.message = None;
                     match (purpose, answer) {
-                        (BoxFor::ConfirmLoad(n), Answer::Yes) => self.load(&n),
+                        (BoxFor::ConfirmLoad(n), Answer::Yes) => {
+                            out.commands.push(format!("load {n}"));
+                        }
                         (BoxFor::Delete, Answer::Yes) => {
                             delete_selected(&mut self.screen.list, saves, &mut out);
                             if self.screen.list.rows.is_empty() {
@@ -1721,14 +1707,14 @@ impl LoadScreen {
                     }
                     let double = list == ListEvent::Double;
                     match self.screen.buttons_event(e) {
-                        Some(0) => self.load_pressed(data, sl, saves),
+                        Some(0) => self.load_pressed(data, sl, saves, &mut out),
                         Some(1) => {
                             if self.screen.list.selected_name().is_some() {
                                 self.screen.show(data, sl, DELETE_FILE_NAME, BoxFor::Delete);
                             }
                         }
                         Some(_) => out.closed = true,
-                        None if double => self.load_pressed(data, sl, saves),
+                        None if double => self.load_pressed(data, sl, saves, &mut out),
                         None => {}
                     }
                 }
@@ -1797,7 +1783,15 @@ impl LoadScreen {
         self.picture = None;
     }
 
-    fn load_pressed(&mut self, data: &GameData, sl: &SaveLoadData, saves: &SavedGames) {
+    /// Section 5.3: a valid save loads at once on the title screen; in a
+    /// running game the box asks first and its "Да" executes `load N`.
+    fn load_pressed(
+        &mut self,
+        data: &GameData,
+        sl: &SaveLoadData,
+        saves: &SavedGames,
+        out: &mut Outcome,
+    ) {
         let Some(row) = self.screen.list.selected_row().cloned() else {
             return;
         };
@@ -1809,15 +1803,11 @@ impl LoadScreen {
             self.screen
                 .show(data, sl, CONFIRM_LOAD_SAVE, BoxFor::ConfirmLoad(n));
         } else {
-            self.load(&n);
+            out.commands.push("disconnect".to_owned());
+            out.commands.push(format!(
+                "start server({n}/single/alife/load) client(localhost)"
+            ));
         }
-    }
-
-    /// Loads save `n` (sections 5.3, 9.3).
-    fn load(&mut self, n: &str) {
-        // TODO(#75): load the save (sav.md 11.2) and close the menu as the
-        // level starts loading. Nothing is loaded until then.
-        self.screen.stubbed.push(Stubbed::Load(n.to_owned()));
     }
 
     pub fn scene(&self, ctx: &mut Ctx) -> io::Result<Scene> {
@@ -1914,8 +1904,6 @@ pub struct ScreenState {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub message: Option<MessageBoxState>,
     pub cursor: [f32; 2],
-    /// What the screen left undone until #75.
-    pub stubbed: Vec<Stubbed>,
 }
 
 #[derive(Clone, Debug, Serialize)]

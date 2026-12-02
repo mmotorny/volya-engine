@@ -88,6 +88,17 @@ pub struct Frame<'a> {
     pub field_font: Option<&'a FieldFont>,
 }
 
+/// The last-save item's commands (title-menu.md 4.5).
+const LAST_SAVE: &[&str] = &["main_menu off", "load_last_save"];
+
+/// Executes the console lines `commands`, in order; their actions run as
+/// the frame's console actions do.
+fn execute(console: &mut Console, commands: &[impl AsRef<str>]) {
+    for line in commands {
+        console.exec(line.as_ref());
+    }
+}
+
 #[derive(Default)]
 pub struct MenuScreens {
     options_data: Option<OptionsData>,
@@ -309,6 +320,7 @@ impl MenuScreens {
                     &mut self.last_hold,
                 );
                 self.deleted.extend(o.deleted);
+                execute(console, &o.commands);
                 out.fatal = screen.take_fatal();
                 menu.update_hidden(data, now);
                 if o.closed {
@@ -332,6 +344,7 @@ impl MenuScreens {
                     &mut self.last_hold,
                 );
                 self.deleted.extend(o.deleted);
+                execute(console, &o.commands);
                 out.fatal = screen.take_fatal();
                 menu.update_hidden(data, now);
                 if o.closed {
@@ -366,8 +379,7 @@ impl MenuScreens {
                         // `quit`: the game exits.
                         MenuBox::QuitWindows => menu.quit(audio),
                         MenuBox::QuitGame => out.disconnect = true,
-                        // TODO(#75): `main_menu off`, then `load_last_save`.
-                        MenuBox::LastSave => {}
+                        MenuBox::LastSave => execute(console, LAST_SAVE),
                     }
                 }
             }
@@ -425,8 +437,10 @@ impl MenuScreens {
                 MenuBox::LastSave,
                 cursor,
             ),
-            // TODO(#75): `main_menu off`, then `load_last_save`.
-            Request::LastSave => Ok(()),
+            Request::LastSave => {
+                execute(console, LAST_SAVE);
+                Ok(())
+            }
         };
         if let Err(e) = opened {
             out.fatal = Some(e.to_string());
@@ -587,7 +601,6 @@ mod tests {
     use super::*;
     use crate::core::input::{CursorButton, Event, GamepadAxis, GamepadButton, Key, MouseButton};
     use crate::fixture::{self, FakeAudio};
-    use crate::save_load::Stubbed;
     use crate::saved_games::{LocalTime, SavedFile};
     use crate::title_menu::Opening;
 
@@ -719,6 +732,28 @@ mod tests {
             self.screens.state(&self.menu, &self.data, self.now)
         }
 
+        /// The console lines executed since the last call, as `name
+        /// argument`.
+        fn commands(&mut self) -> Vec<String> {
+            let line = |l: crate::core::console::ActionLine| {
+                format!("{} {}", l.name, l.argument).trim_end().to_owned()
+            };
+            self.console.take_actions().into_iter().map(line).collect()
+        }
+
+        /// The saves `rows` ((path, modified ms, contents)) in the folder.
+        /// (What the load screen's information area reads of them fails
+        /// on the fixture's data, which lacks the game graph; that is not
+        /// looked at.)
+        fn set_saves(&mut self, rows: &[(&str, f64, Vec<u8>)]) {
+            use crate::saved_games::tests::{MemFiles, file};
+            let listed = rows.iter().map(|(p, ms, b)| file(p, *ms, b)).collect();
+            let files = rows.iter().map(|(p, _, b)| ((*p).to_owned(), b.clone()));
+            let source = Rc::new(MemFiles(files.collect()));
+            self.screens
+                .set_saves(SavedGames::new(listed, Some(source)));
+        }
+
         fn scene(&self) -> Scene {
             let mut assets = fixture::assets();
             let mut ctx = Ctx {
@@ -814,7 +849,7 @@ mod tests {
         r.tap(centre(load.screen.buttons[0].rect));
         r.tap(centre(load.screen.buttons[1].rect));
         let s = r.state().load_screen.unwrap();
-        assert!(s.screen.message.is_none() && s.screen.stubbed.is_empty());
+        assert!(s.screen.message.is_none() && r.commands().is_empty());
         // Esc returns to the menu, which kept its selection.
         r.key(Key::Escape);
         let s = r.state();
@@ -828,7 +863,7 @@ mod tests {
     }
 
     #[test]
-    fn the_save_screen_asks_for_a_name_and_saving_is_stubbed() {
+    fn the_save_screen_asks_for_a_name_and_saves() {
         let mut r = Run::new(true);
         r.item(3);
         let s = r.state().save_screen.expect("the save screen");
@@ -851,25 +886,39 @@ mod tests {
         let s = r.state().save_screen.unwrap();
         assert!(s.focused);
         assert_eq!(s.name, "my1");
-        // Saving is not built yet (#75): nothing is written, the screen
-        // stays.
+        assert!(r.commands().is_empty());
+        // Section 4.3: `save my1`, then back to the menu.
         r.tap(save);
-        let s = r.state().save_screen.unwrap();
-        assert_eq!(s.screen.stubbed, [Stubbed::Save("my1".into())]);
-        assert!(r.screens.take_deleted().is_empty());
-        // Esc clears the focused field and returns to the menu.
-        r.key(Key::Escape);
-        assert!(r.state().save_screen.is_none());
-        // The screen is kept within one menu opening (section 12) and made
-        // anew at the next; the field was cleared.
+        assert_eq!(r.commands(), ["save my1"]);
+        let s = r.state();
+        assert!(s.save_screen.is_none());
+        assert_eq!(s.menu.selected, 3);
+        // The screen is kept within one menu opening (section 12): the
+        // field keeps its text.
         r.key(Key::Enter);
-        let s = r.state().save_screen.unwrap();
-        assert_eq!(s.screen.stubbed.len(), 1);
-        assert_eq!(s.name, "", "Esc cleared the field");
+        assert_eq!(r.state().save_screen.unwrap().name, "my1");
         r.key(Key::Escape);
         r.screens.menu_opened();
         r.key(Key::Enter);
-        assert!(r.state().save_screen.unwrap().screen.stubbed.is_empty());
+        assert_eq!(r.state().save_screen.unwrap().name, "", "made anew");
+    }
+
+    #[test]
+    fn the_save_screen_saves_over_a_save_once_confirmed() {
+        let mut r = Run::new(true);
+        r.set_saves(&[("Alpha.sav", 2.0, Vec::new())]);
+        r.item(3);
+        r.tap([600.0, 274.0 + 9.0]);
+        let s = r.state().save_screen.unwrap();
+        assert_eq!(s.name, "alpha");
+        r.tap(centre(s.screen.buttons[0].rect));
+        let m = r.state().save_screen.unwrap().screen.message.unwrap();
+        assert_eq!(m.name, "message_box_file_already_exist");
+        assert!(r.commands().is_empty());
+        // "Да" saves under the name and returns to the menu.
+        r.tap(centre(m.buttons[0].rect));
+        assert_eq!(r.commands(), ["save alpha"]);
+        assert!(r.state().save_screen.is_none());
     }
 
     #[test]
@@ -889,6 +938,8 @@ mod tests {
         assert_eq!(r.state().save_screen.unwrap().name, "?");
         let save = centre(r.state().save_screen.unwrap().screen.buttons[0].rect);
         r.tap(save);
+        // `save ?` refuses it (section 8.1).
+        assert_eq!(r.commands(), ["save ?"]);
         assert!(r.state().save_screen.is_none(), "back to the menu");
     }
 
@@ -981,15 +1032,99 @@ mod tests {
     }
 
     #[test]
-    fn the_in_game_last_save_item_asks_then_does_nothing_yet() {
+    fn the_in_game_last_save_item_asks_then_loads_it() {
         let mut r = Run::new(true);
+        r.console.set_last_save("mine");
         assert_eq!(r.state().menu.items[1].name, "btn_lastsave");
         r.item(1);
         let m = r.state().message.expect("the box");
         assert_eq!(m.name, "message_box_confirm_load_save");
-        // TODO(#75): "Да" loads the last save; nothing happens yet.
-        assert_eq!(r.tap(centre(m.buttons[0].rect)), MenuFrame::default());
+        // "Нет" closes the box.
+        r.tap(centre(m.buttons[1].rect));
+        assert!(r.state().message.is_none() && r.commands().is_empty());
+        // "Да": title-menu.md 4.5's two commands.
+        r.key(Key::Enter);
+        r.tap(centre(m.buttons[0].rect));
         assert!(r.state().message.is_none());
+        assert_eq!(r.commands(), ["main_menu off", "load_last_save"]);
+    }
+
+    #[test]
+    fn the_title_last_save_item_loads_it_at_once() {
+        let mut r = Run::new(false);
+        r.console.set_last_save("mine");
+        let opening = Opening {
+            in_game: false,
+            last_save: true,
+        };
+        r.menu = TitleMenu::open(&r.data, 0, &Input::new(), &mut r.audio, opening);
+        assert_eq!(r.state().menu.items[2].name, "btn_lastsave");
+        r.item(2);
+        assert!(r.state().message.is_none());
+        assert_eq!(r.commands(), ["main_menu off", "load_last_save"]);
+    }
+
+    /// Section 5.3: a valid save loads at once on the title screen, after
+    /// a confirmation in a running game; a save that isn't valid only
+    /// says so.
+    #[test]
+    fn the_load_screen_loads_the_selected_save() {
+        let valid = vec![0xff, 0xff, 0xff, 0xff, 3, 0, 0, 0];
+        let rows = [
+            ("mine.sav", 2.0, valid.clone()),
+            ("broken.sav", 1.0, vec![0; 8]),
+        ];
+        let row = |i: f32| [600.0, 399.0 + 18.0 * i + 9.0];
+        let mut r = Run::new(false);
+        r.set_saves(&rows);
+        r.item(1);
+        let load = centre(r.state().load_screen.unwrap().screen.buttons[0].rect);
+        r.tap(row(1.0));
+        r.tap(load);
+        let m = r.state().load_screen.unwrap().screen.message.unwrap();
+        assert_eq!(m.name, "message_box_invalid_saved_game");
+        r.tap(centre(m.buttons[0].rect));
+        assert!(r.commands().is_empty());
+        r.tap(row(0.0));
+        r.tap(load);
+        assert_eq!(
+            r.commands(),
+            [
+                "disconnect",
+                "start server(mine/single/alife/load) client(localhost)"
+            ]
+        );
+        // A double click loads too, the mouse's path.
+        let mut r = Run::new(false);
+        r.set_saves(&rows);
+        r.item(1);
+        r.input.handle(Event::PointerMoved { at: row(0.0) });
+        r.frame();
+        for _ in 0..2 {
+            for pressed in [true, false] {
+                r.input.handle(Event::PointerButton {
+                    at: None,
+                    button: MouseButton::Left,
+                    pressed,
+                    time: r.now as f64,
+                });
+            }
+            r.frame();
+        }
+        assert_eq!(r.commands()[0], "disconnect");
+
+        let mut r = Run::new(true);
+        r.set_saves(&rows);
+        r.item(2);
+        r.tap(row(0.0));
+        r.tap(load);
+        let m = r.state().load_screen.unwrap().screen.message.unwrap();
+        assert_eq!(m.name, "message_box_confirm_load_save");
+        r.tap(centre(m.buttons[1].rect));
+        assert!(r.commands().is_empty());
+        r.tap(load);
+        r.tap(centre(m.buttons[0].rect));
+        assert_eq!(r.commands(), ["load mine"]);
     }
 
     #[test]
