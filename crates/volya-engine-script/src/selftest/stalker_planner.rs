@@ -28,6 +28,7 @@ pub const SECTIONS: &[(&str, Check)] = &[
     ("3.2 the dying drop", dying_drops),
     ("2.2 life without a fight", life),
     ("2.3 anomalies", anomalies),
+    ("3.5 get out of anomaly", get_out_of_anomaly),
     ("3.3 gather items", gather_items),
     ("5.2 the think step", think_step),
     ("6 saving", saving),
@@ -574,6 +575,75 @@ fn anomalies() -> Result<(), String> {
         .map_err(|e| e.message)?;
     let r = seen(&t, root)?;
     ensure(r.current == Some(57), || format!("then {:?}", r.current))
+}
+
+/// The object id of the zone of 3.5's check.
+const ZONE: u16 = 30;
+
+/// 3.5: touching a zone, the stalker runs `get_out_of_anomaly`, which adds
+/// the zone to its in-restrictions by id and requests its destination from
+/// its own position and vertex (CH-9 2.3, 4.1) on the level's 3 × 3 grid.
+fn get_out_of_anomaly() -> Result<(), String> {
+    let mut t = at(10_000)?;
+    let zone = super::game_object::data(ZONE, "fire", "zone_mosquito_bald", "ZS_MBALD");
+    t.s.spawn_engine_object(
+        crate::game_object::ObjectClass::Named("CMosquitoBald"),
+        zone,
+    )
+    .map_err(|e| e.to_string())?;
+    let (objects, _) = t.s.planner_shared().map_err(|e| e.message)?;
+    objects.borrow_mut().level_graph = Some(super::level::grid());
+    with_stalker(&t, |o| {
+        o.placement[3] = [0.3, 0.0, 0.2, 1.0];
+        o.level_vertex = 0;
+        o.stalker.as_mut().unwrap().touching = vec![ZONE];
+    })?;
+    let fighter = || -> Result<(Vec<u8>, bool), String> {
+        let o = objects.borrow();
+        let f = (o.get(STALKER).and_then(|x| x.movement.fighter.as_ref())).ok_or("no fighter")?;
+        Ok((f.own_in_restrictions.clone(), f.path_outdated))
+    };
+    // "fire" is not registered: nothing is restricted, so the destination
+    // is its vertex and its position.
+    t.s.update_motivation_manager(STALKER)
+        .map_err(|e| e.message)?;
+    let planner = inner(&t, ACTION_ANOMALY_PLANNER)?;
+    let a = seen(&t, planner)?;
+    ensure(a.current == Some(GET_OUT_OF_ANOMALY), || {
+        format!("runs {:?}", a.current)
+    })?;
+    let (own, outdated) = fighter()?;
+    ensure(own == b"fire" && outdated, || {
+        format!("in-restrictions {own:?}, path outdated {outdated}")
+    })?;
+    let r = request(&t)?;
+    let p = r.desired_position;
+    ensure(
+        r.dest_level_vertex == Some(0) && r.desired_position_set && (p[0], p[2]) == (0.3, 0.2),
+        || format!("destination {:?} at {p:?}", r.dest_level_vertex),
+    )?;
+    // Registered over vertex 0's centre: the position is not accessible,
+    // the nearest accessible place is.
+    {
+        let mut o = objects.borrow_mut();
+        let shape = super::movement_sight_and_memory::boxed(-0.25, 0.25, -0.25, 0.25);
+        o.restrictors.register(ZONE, b"fire".to_vec(), 0, shape);
+        let f = (o.get_mut(STALKER).and_then(|x| x.movement.fighter.as_mut())).unwrap();
+        f.path_outdated = false;
+    }
+    t.s.update_motivation_manager(STALKER)
+        .map_err(|e| e.message)?;
+    let (own, outdated) = fighter()?;
+    ensure(own == b"fire" && !outdated, || {
+        format!("again: in-restrictions {own:?}, path outdated {outdated}")
+    })?;
+    let r = request(&t)?;
+    let to = r.dest_level_vertex.ok_or("no destination")?;
+    let accessible =
+        (objects.borrow_mut()).with_restrictions(STALKER, |g, r, _| r.accessible_vertex(g, to));
+    ensure(to != 0 && accessible == Some(true), || {
+        format!("then destination {to} at {:?}", r.desired_position)
+    })
 }
 
 /// 3.3: a chosen item leads the plan with gather items.

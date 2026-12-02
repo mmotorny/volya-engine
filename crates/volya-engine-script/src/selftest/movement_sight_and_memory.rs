@@ -722,7 +722,8 @@ eq(s:movement_enabled(), false, "disabled")
 s:movement_enabled(true)
 eq(s:movement_enabled(), true, "enabled")
 s:patrol_path_make_inactual()
-eq(s:vertex_in_direction(1, vector(), 2), -1, "vertex_in_direction without a level graph")
+raises(function() return s:vertex_in_direction(1, vector(), 2) end, "TODO(#1889)",
+  "vertex_in_direction without a level graph")
 "#
         ),
     )?;
@@ -774,7 +775,7 @@ raises(function() return s:accessible_nearest(vector(), vector()) end, "unestabl
 }
 
 /// A box restrictor spanning x `x0` … `x1`, z `z0` … `z1`, y −5 … 5.
-fn boxed(x0: f32, x1: f32, z0: f32, z1: f32) -> RestrictorShape {
+pub(super) fn boxed(x0: f32, x1: f32, z0: f32, z1: f32) -> RestrictorShape {
     RestrictorShape::placed(
         &[Shape::Box([
             [x1 - x0, 0.0, 0.0],
@@ -1073,9 +1074,9 @@ pub fn covers() -> Result<(), String> {
         &format!(
             r#"
 local s = obj({STALKER})
-raises(function() return s:best_cover(vector(), vector(), 10, 1, 20) end, "TODO(#1869)",
+raises(function() return s:best_cover(vector(), vector(), 10, 1, 20) end, "TODO(#1886)",
   "best_cover")
-raises(function() return s:safe_cover(vector(), 10, 1) end, "TODO(#1869)", "safe_cover")
+raises(function() return s:safe_cover(vector(), 10, 1) end, "TODO(#1886)", "safe_cover")
 eq(obj({DOG}):best_cover(vector(), vector(), 10, 1, 20), nil, "not a stalker")
 eq(obj({DOG}):safe_cover(vector(), 10, 1), nil, "not a stalker")
 "#

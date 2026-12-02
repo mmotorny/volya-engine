@@ -139,6 +139,28 @@ pub struct CreatureSenses {
     pub vision_at: u32,
 }
 
+#[cfg(test)]
+impl CreatureSenses {
+    /// A creature's senses in group `group`, with nothing remembered.
+    pub(crate) fn in_group(group: Option<GroupKey>) -> Self {
+        CreatureSenses {
+            params: Err("no vision parameters".into()),
+            bone_head: Vec::new(),
+            visual: VisualMemory::new(),
+            memory: Memory::new(None, None, None),
+            group,
+            sight: Vec::new(),
+            kept: Vec::new(),
+            compared: Vec::new(),
+            eye: [0.0; 3],
+            step: 0,
+            traced_at: None,
+            random: 0,
+            vision_at: 0,
+        }
+    }
+}
+
 /// Every creature's senses and the groups' entries.
 #[derive(Clone, Debug, Default)]
 pub struct Senses {

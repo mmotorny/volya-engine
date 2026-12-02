@@ -70,6 +70,7 @@ use crate::core::physics::contact_events::{
     CollideVolume, ContactSound, PairLists as ContactPairLists,
 };
 use crate::core::physics::shell::ItemBuild;
+use crate::core::simulation::cover_points::CoverPoints;
 use crate::core::simulation::graph::Graph;
 use crate::core::simulation::navigation::Navigation;
 use crate::core::simulation::saving::{read_save, spawn_binding};
@@ -2502,10 +2503,13 @@ impl NewGameLoad {
         self.bound_terrain = bound_terrain;
         let vertices = (sim.navigation()).and_then(|n| {
             let links = n.links.as_ref()?;
+            let cover_points = (n.cover_points.clone())
+                .unwrap_or_else(|| Arc::new(CoverPoints::new(&n.ai, links)));
             Some(LevelVertices {
                 ai: Arc::clone(&n.ai),
                 links: Arc::clone(links),
                 order: n.order().cloned(),
+                cover_points,
             })
         });
         let spawned = earlier(self.spawned.as_ref(), "objects")?;

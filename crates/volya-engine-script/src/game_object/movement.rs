@@ -701,10 +701,9 @@ fn paths(class: EngineClass, ctx: &Context) -> EngineClass {
     });
     // 4.3: the walk toward a target with accessible only
     // (level-graph.md 3.5) from a vertex accessible to the fighter
-    // (character-paths.md 3.3); the accessibility bits cleared are the
-    // fighter's border, as around its path searches (character-paths.md 5,
-    // level-graph.md 2.2: the only vertex list its restrictions give; our
-    // reading, TODO(#1876)).
+    // (character-paths.md 3.3), the fighter's border cleared from the
+    // accessibility bits as around its level path search
+    // (character-paths.md 5 step 1).
     member(class, ctx, "vertex_in_direction", |c| {
         let vertex = to_bits32(c.number(0)?) as u32;
         let d = c.vector(1)?;
@@ -731,9 +730,14 @@ fn paths(class: EngineClass, ctx: &Context) -> EngineClass {
             // A result that isn't a valid vertex gives `vertex` itself.
             Some(to.filter(|&k| g.valid(k)).unwrap_or(vertex))
         });
-        // Not accessible: a diagnostic (dropped) and −1. Without a level
-        // graph no vertex is the level's: −1 (our choice, TODO(#1876)).
-        Ok(number(found.flatten().map_or(-1, |k| k as i32)))
+        // Not accessible: a diagnostic (dropped) and −1.
+        match found {
+            Some(found) => Ok(number(found.map_or(-1, |k| k as i32))),
+            None => Err(format!(
+                "game_object:{}: without a level graph (unestablished, TODO(#1889))",
+                c.name
+            )),
+        }
     })
 }
 

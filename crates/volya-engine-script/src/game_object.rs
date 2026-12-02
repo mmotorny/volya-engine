@@ -22,6 +22,7 @@
 //! objects.
 
 pub mod callbacks;
+pub mod covers;
 pub mod creature_hits;
 mod engine_classes;
 pub mod evaluation_functions;
@@ -493,6 +494,8 @@ pub struct Stalker {
     pub detour: bool,
     /// Its combat cover (stalker-combat.md 5.3).
     pub combat_cover: CombatCover,
+    /// Its cover evaluators (stalker-combat.md 5.6).
+    pub cover_evaluators: covers::CoverEvaluators,
 }
 
 /// A stalker's combat cover (stalker-combat.md 5.3).

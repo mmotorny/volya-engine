@@ -15,6 +15,7 @@
 use std::io::{self, BufReader};
 use std::sync::Arc;
 
+use super::cover_points::CoverPoints;
 use super::level_graph::{Accessibility, LevelGraph};
 use crate::file_cache;
 use crate::vfs::Vfs;
@@ -35,6 +36,9 @@ pub struct Navigation {
     /// Each vertex's links and cover values, as [`Navigation::read`] reads
     /// them, for the scripts (script-api-level.md 3.1); `None` otherwise.
     pub links: Option<Arc<LevelAiLinks>>,
+    /// The level's cover points (level-graph.md 2.4), made by
+    /// [`Navigation::read`] with the links; `None` otherwise.
+    pub cover_points: Option<Arc<CoverPoints>>,
     pub cross: CrossTable,
     /// Byte 11 of each `level.ai` vertex, as [`Navigation::read`] reads
     /// it, for the scripts (script-api-game-object-basics.md 4); empty
@@ -82,6 +86,7 @@ impl Navigation {
             level_id,
             ai: Arc::new(ai),
             links: None,
+            cover_points: None,
             cross,
             vertex_lights: Vec::new(),
             accessibility: Accessibility::default(),
@@ -134,6 +139,7 @@ impl Navigation {
         };
         let mut navigation = Self::new(graph, level_id, ai, cross)?;
         navigation.vertex_lights = vertex_lights;
+        navigation.cover_points = Some(Arc::new(CoverPoints::new(&navigation.ai, &links)));
         navigation.links = Some(Arc::new(links));
         Ok(navigation)
     }

@@ -42,13 +42,12 @@ use crate::simulation::AlifeSimulator;
 use crate::simulation::movement::BRAIN_ENTRY;
 use crate::{Error, ErrorKind, Value, call_kept_within};
 use volya_engine_core::simulation::NO_ID;
+use volya_engine_core::simulation::restrictions;
 
 /// The danger planner (CH-19).
 const DANGER: &str = "#1228";
 /// A stalker dying while firing (3.2).
 const FIRING: &str = "#1507";
-/// The position clear of the zones, unestablished (3.5).
-const PATHS: &str = "#1868";
 
 /// The properties (conventions, `stalker_ids`).
 pub const ALIVE: u32 = 0;
@@ -384,9 +383,10 @@ impl Stalker {
     }
 
     /// The movement targets toward the task's point (smart-terrain-jobs.md
-    /// 5.1): on the task's game vertex a level path to its level vertex and
-    /// position ([`Self::request_place`]); on another game vertex a game
-    /// path to the task's game vertex.
+    /// 5.1; 3.4): on the task's game vertex a level path to its level
+    /// vertex and position when the vertex is accessible, otherwise the
+    /// destination requested from them ([`Self::request_place`]); on
+    /// another game vertex a game path to the task's game vertex.
     fn go_to(&self, task: TaskPoint) -> Result<(), String> {
         if self.with(|o| o.game_vertex)? != task.game_vertex {
             return self.request(|r| {
@@ -395,6 +395,9 @@ impl Stalker {
             });
         }
         self.request(|r| r.target.path_type = LEVEL_PATH)?;
+        if self.accessible_vertex(task.level_vertex) {
+            return self.set_destination(task.level_vertex, task.position);
+        }
         self.request_place(task.level_vertex, task.position)
     }
 
@@ -407,31 +410,93 @@ impl Stalker {
             .unwrap_or(true)
     }
 
-    /// The destination and desired position requested from a level vertex
-    /// and position (3.4's task request, CH-9 / CH-10): the vertex and the
-    /// position when the vertex is accessible, else the accessible place
-    /// nearest the position (`accessible_nearest`).
+    /// The destination vertex and the desired position (X 3), a vertex
+    /// other than the previous one marking the path to be rebuilt (CH-9
+    /// 4.1).
+    fn set_destination(&self, vertex: u32, position: [f32; 3]) -> Result<(), String> {
+        self.parts(|p| {
+            if p.request.dest_level_vertex != Some(vertex) {
+                p.path_outdated = true;
+            }
+            p.request.dest_level_vertex = Some(vertex);
+            p.request.desired_position = position;
+            p.request.desired_position_set = true;
+        })
+    }
+
+    /// The destination requested from position `position` and level vertex
+    /// `vertex` (CH-9 4.1): the position put on the vertex's plane when it
+    /// lies in the vertex's cell, otherwise the vertex's position; both
+    /// kept when accessible, otherwise the nearest accessible place
+    /// (`accessible_nearest`) of the vertex's position (an inaccessible
+    /// vertex) or of the position. Without a level graph nothing is
+    /// restricted (our choice, as [`Self::accessible_vertex`]).
     fn request_place(&self, vertex: u32, position: [f32; 3]) -> Result<(), String> {
-        let (vertex, position) = if self.accessible_vertex(vertex) {
-            (vertex, position)
-        } else {
-            // TODO(#1795): whether the desired position becomes the
-            // nearest place's point, or only the vertex is set.
+        let place = {
             let mut objects = self.objects.borrow_mut();
-            let nearest = objects.with_restrictions(self.id, |g, r, border| {
-                r.accessible_nearest(g, border, position)
-            });
-            nearest.flatten().ok_or_else(|| {
+            objects.with_restrictions(self.id, |g, r, border| {
+                // 1.
+                let at = g.ai.position(vertex);
+                let p = match at {
+                    Some(_) if g.ai.cell_contains(vertex, position) => {
+                        let y = g.ai.plane_height(vertex, position[0], position[2]);
+                        [position[0], y.unwrap_or(position[1]), position[2]]
+                    }
+                    Some(at) => at,
+                    None => position,
+                };
+                // 2 – 4.
+                match (r.accessible_position(g, p), r.accessible_vertex(g, vertex)) {
+                    (true, true) => Some((vertex, p)),
+                    (true, false) => r.accessible_nearest(g, border, at.unwrap_or(p)),
+                    (false, _) => r.accessible_nearest(g, border, p),
+                }
+            })
+        };
+        let (vertex, position) = match place {
+            None => (vertex, position),
+            Some(found) => found.ok_or_else(|| {
                 "the stalker planner: no accessible vertex near the restrictions' border \
                  (unestablished)"
                     .to_owned()
-            })?
+            })?,
         };
-        self.request(|r| {
-            r.dest_level_vertex = Some(vertex);
-            r.desired_position = position;
-            r.desired_position_set = true;
-        })
+        self.set_destination(vertex, position)
+    }
+
+    /// Adds the zone objects `zones` to its in-restrictions by object id
+    /// (CH-9 2.3's dynamic restrictions, no out ids): each online one whose
+    /// name does not already occur in its combined in-text, its name added
+    /// as `add_restrictions` adds it, the path marked to be rebuilt when
+    /// one is. TODO(#1254): the simulation object's "add" of each id.
+    fn add_in_restrictions(&self, zones: &[u16]) -> Result<(), String> {
+        let mut objects = self.objects.borrow_mut();
+        let Some((_, combined)) = objects.combined_restrictions(self.id) else {
+            return Ok(());
+        };
+        let occurs = |text: &[u8], name: &[u8]| text.windows(name.len()).any(|w| w == name);
+        let mut names: Vec<u8> = Vec::new();
+        for &z in zones {
+            let Some(name) = objects.get(z).and_then(|o| o.name.clone()) else {
+                continue;
+            };
+            if name.is_empty() || occurs(&combined, &name) || occurs(&names, &name) {
+                continue;
+            }
+            if !names.is_empty() {
+                names.push(b',');
+            }
+            names.extend(&name);
+        }
+        if names.is_empty() {
+            return Ok(());
+        }
+        let fighter = (objects.get_mut(self.id))
+            .and_then(|o| o.movement.fighter.as_mut())
+            .ok_or_else(|| format!("the stalker planner: object {} is not a fighter", self.id))?;
+        fighter.own_in_restrictions = restrictions::union(&fighter.own_in_restrictions, &names);
+        fighter.path_outdated = true;
+        Ok(())
     }
 
     /// The slot items in a run of `action_dying` (3.2): the slots from 0
@@ -1149,10 +1214,13 @@ fn detect_anomaly(
 }
 
 /// 3.5, `get_out_of_anomaly`. Starting: the sounds stopped
-/// (TODO(#1217)); the sight update of 3.3 (TODO(#1129)); level path, detail line, standing, walking, mental state
-/// danger; the item handler's request (TODO(#1132)); anomaly = true stored
-/// in the anomaly planner's set. Each run: the same targets and a position
-/// clear of the zones it touches, CH-9's.
+/// (TODO(#1217)); the sight update of 3.3 (TODO(#1129)); level path,
+/// detail line, standing, walking, mental state danger; the item handler's
+/// request (TODO(#1132)); anomaly = true stored in the anomaly planner's
+/// set. Each run: the same targets; every zone object it touches (1.2),
+/// radiation zones included, added to its in-restrictions by object id,
+/// then its destination requested from its own position and level vertex
+/// (CH-9 2.3, 4.1).
 fn get_out_of_anomaly(st: &Stalker, own: &PropertyStorage, phase: Phase) -> Result<(), String> {
     match phase {
         Phase::Initialize => {
@@ -1162,9 +1230,22 @@ fn get_out_of_anomaly(st: &Stalker, own: &PropertyStorage, phase: Phase) -> Resu
         }
         Phase::Execute => {
             st.start_targets(Some(LEVEL_PATH), MENTAL_DANGER)?;
-            Err(format!(
-                "get_out_of_anomaly: the position clear of the zones is unestablished (TODO({PATHS}))"
-            ))
+            let (touching, vertex, position) = st.with(|o| {
+                let touching = (o.stalker.as_ref()).map_or(Vec::new(), |s| s.touching.clone());
+                let p = o.placement[3];
+                (touching, o.level_vertex, [p[0], p[1], p[2]])
+            })?;
+            let zones: Vec<u16> = {
+                let objects = st.objects.borrow();
+                (touching.into_iter())
+                    .filter(|&t| {
+                        (objects.get(t))
+                            .is_some_and(|z| z.kinds.has(crate::game_object::Kinds::ANOMALOUS_ZONE))
+                    })
+                    .collect()
+            };
+            st.add_in_restrictions(&zones)?;
+            st.request_place(vertex, position)
         }
         Phase::Finalize => Ok(()),
     }

@@ -578,7 +578,7 @@ fn hide_from_grenade(c: &Combat, phase: Phase) -> Result<(), String> {
             c.mental(MENTAL_DANGER)?;
             c.body(STANDING)?;
             c.movement(RUN)?;
-            // The danger-cover evaluator keeps no result yet to forget.
+            c.forget_danger_cover()?;
             c.store(&[
                 (IN_COVER, false),
                 (LOOKED_OUT, false),

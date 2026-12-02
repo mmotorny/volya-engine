@@ -22,6 +22,7 @@
 //! methods answer: no smart terrain accepts anyone (J 3.8), so nothing
 //! travels unless it has one already.
 
+pub mod cover_points;
 pub mod graph;
 pub mod level_graph;
 pub mod navigation;

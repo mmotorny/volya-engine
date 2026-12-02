@@ -3,7 +3,7 @@
 
 //! The stalker's cover evaluators (docs/behavior/stalker-combat.md 5.6):
 //! danger-cover, far, safe and best, each valuing the cover points one
-//! cover search (stalker-danger.md 5.2, TODO(#1869)) offers it, in the
+//! cover search (stalker-danger.md 5.2, [`crate::game_object::covers`]) offers it, in the
 //! search's order. An [`Evaluator`] is one search's: it is made with the
 //! search's threat point, limits and centre, and keeps the best value and
 //! the result.
@@ -148,6 +148,13 @@ impl Evaluator {
         let d = root as f32;
         let t = &self.threat;
         (root <= f64::from(t.min) && d < self.s) || (d >= t.max && d > self.s)
+    }
+
+    /// Whether cover `c` is skipped without a value: the limits, and for
+    /// the danger-cover evaluator a weight below 10⁻⁷.
+    pub fn skips(&self, c: &Offer) -> bool {
+        self.skipped(length2(sub(self.threat.point, c.position)))
+            || (self.kind == Kind::DangerCover && c.weight.abs() < WEIGHT_EPSILON)
     }
 
     /// Values cover `c` (5.6), with `graph` the level graph its vertex

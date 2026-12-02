@@ -24,6 +24,7 @@ use std::cell::RefCell;
 use std::rc::Rc;
 use std::sync::Arc;
 
+use volya_engine_core::simulation::cover_points::CoverPoints;
 use volya_engine_formats::cp1251;
 use volya_engine_formats::level_ai::{LevelAi, LevelAiLinks};
 use volya_engine_formats::patrol_path::{PatrolPath, PatrolPaths};
@@ -51,13 +52,22 @@ pub struct LevelVertices {
     /// The vertices in increasing packed column and row, when `ai` does
     /// not store them so (`navigation::packed_order`).
     pub order: Option<Arc<[u32]>>,
+    /// The level's cover points (level-graph.md 2.4).
+    pub cover_points: Arc<CoverPoints>,
 }
 
 impl LevelVertices {
-    /// The vertices of `ai` with their `links`.
+    /// The vertices of `ai` with their `links`, and the cover points
+    /// made from them.
     pub fn new(ai: Arc<LevelAi>, links: Arc<LevelAiLinks>) -> Self {
         let order = volya_engine_core::simulation::navigation::packed_order(&ai);
-        LevelVertices { ai, links, order }
+        let cover_points = Arc::new(CoverPoints::new(&ai, &links));
+        LevelVertices {
+            ai,
+            links,
+            order,
+            cover_points,
+        }
     }
 }
 
@@ -109,12 +119,8 @@ impl LevelState {
 /// The client spawn manager's engine part: the table is the Lua side's.
 struct SpawnManager;
 
-/// A cover point (5.1).
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct CoverPoint {
-    pub position: [f32; 3],
-    pub level_vertex: u32,
-}
+/// A cover point (5.1): one of the level's (level-graph.md 2.4).
+pub use volya_engine_core::simulation::cover_points::CoverPoint;
 
 /// An object parameter record (5.2).
 #[derive(Clone, Copy, Debug, PartialEq)]

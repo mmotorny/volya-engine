@@ -4,15 +4,14 @@
 //! The combat planner (CH-18, docs/behavior/stalker-combat.md; section
 //! numbers are its): the root's inner planner `action_combat_planner` with
 //! its evaluators (3) and actions (6, [`actions`]), its start, update and
-//! finish (2.3), the combat cover (5.3), the group rating and panic (4,
+//! finish (2.3), the combat cover (5.3) and its cover searches (over
+//! [`crate::game_object::covers`], valued by
+//! [`crate::level::cover_evaluators`]), the group rating and panic (4,
 //! [`group_rating`]) and the planner for killing wounded enemies (7,
 //! [`wounded`]).
 //!
 //! What the combat asks of parts Volya Engine doesn't have yet raises a
 //! script error naming the issue:
-//! - the cover searches (TODO(#1869)) over the level's cover points
-//!   (#1867), valued by the cover evaluators
-//!   ([`crate::level::cover_evaluators`]);
 //! - the weapon's jam and hand state, and the line-of-fire test
 //!   (TODO(#1132));
 //! - the player's sight watcher (TODO(#1819));
@@ -36,6 +35,7 @@ pub(super) use rating::group_rating;
 use super::{Builder, Pairs, Stalker, engine, engine_action, planner_step};
 use crate::action_planner::{EngineStep, Phase, Planner, PropertyStorage};
 use crate::classes::EnginePart;
+use crate::game_object::covers::{Search, Tests};
 use crate::game_object::movement::{
     Look, MovementRequest, ObjectTarget, SightRequest, StalkerParts,
 };
@@ -158,7 +158,6 @@ enum Sound {
 /// (5.3, 6.5, 6.7, 6.9): its evaluator (5.6) with what it is given, the
 /// radius and the common search's flags (SD 5.2).
 #[derive(Clone, Copy, Debug)]
-#[expect(dead_code, reason = "the common cover search reads them (TODO(#1869))")]
 struct CoverSearch {
     kind: Kind,
     threat: Threat,
@@ -796,27 +795,48 @@ impl Combat {
     // The combat cover (5.3).
 
     /// A cover search (SD 5.2) around the stalker's position, valued by
-    /// its evaluator (5.6): the common search over the level's cover
-    /// points isn't available yet.
+    /// its evaluator (5.6).
     fn search(&self, search: CoverSearch) -> Result<Option<CoverPoint>, String> {
-        Err(format!(
-            "the stalker's combat: the {:?} cover search (TODO(#1869)) over the level's cover \
-             points (#1867) isn't available yet",
-            search.kind
-        ))
+        let (id, now) = (self.id(), self.now());
+        let tests = if search.plain {
+            Tests::Plain
+        } else {
+            Tests::Common {
+                enemy_test: search.enemy_test,
+                reserve: search.reserve,
+            }
+        };
+        let search = Search {
+            kind: search.kind,
+            threat: search.threat,
+            vertex: search.vertex,
+            centre: self.my_position()?,
+            radius: search.radius,
+            tests,
+        };
+        self.objects_mut(|o| o.cover_search(id, search, now))
     }
 
     /// The value now of cover `c` against threat point `p` (5.3 step 1):
     /// the danger-cover evaluator's for this one cover, with SD 5.2's
-    /// weight, leaving it as the evaluator's previous result (X 9), both
-    /// the common search's (TODO(#1869)). The value of a cover the
-    /// evaluator values above 1,000 is disputed in review (TODO(#1879)).
+    /// weight, at most 1,000, leaving it as the evaluator's previous
+    /// result when taken (X 9).
     fn value_now(&self, c: CoverPoint, p: [f32; 3]) -> Result<f32, String> {
-        Err(format!(
-            "the stalker's combat: the value now of the cover at {:?} against {p:?} needs the \
-             common cover search's weight and previous result (TODO(#1869))",
-            c.position
-        ))
+        let (id, now) = (self.id(), self.now());
+        let threat = Threat {
+            point: p,
+            min: 3.0,
+            max: 170.0,
+            third: 3.0,
+        };
+        self.objects_mut(|o| o.cover_value_now(id, threat, c, now))
+    }
+
+    /// Forgets the danger-cover evaluator's previous result (SD 3.1 step
+    /// 2).
+    fn forget_danger_cover(&self) -> Result<(), String> {
+        let id = self.id();
+        self.objects_mut(|o| o.forget_cover(id, Kind::DangerCover))
     }
 
     /// The danger-cover search of 5.3: *P*, 3, 170, 3 within 10 m, then

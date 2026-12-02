@@ -327,23 +327,32 @@ fn start_and_finish() -> Result<(), String> {
     with_objects(&t, |o| {
         o.senses.groups.get_mut(&GROUP).unwrap().combat.push(99)
     })?;
-    remember(&t, RIFLE, [20.0, 0.0, 0.0], 12_000)?;
+    // The retreat's search (6.9) over the level's 3 × 3 grid, whose
+    // vertex 0 at (0, 0, 0) is a cover point: from (1.4, 0, 1.4), away
+    // from the rifle's record at (3, 0, 3).
+    with_objects(&t, |o| o.level_graph = Some(super::level::grid()))?;
+    with_stalker(&t, |o| o.placement[3] = [1.4, 0.0, 1.4, 1.0])?;
+    remember(&t, RIFLE, [3.0, 0.0, 3.0], 12_000)?;
     choose(&t, Some(RIFLE), 13_000)?;
-    let got = update(&mut t);
+    update(&mut t).map_err(|e| e.message)?;
     let (_, plan, stored) = seen(&t, c)?;
     ensure(stored.contains(&(USE_SUDDENNESS, false)), || {
         format!("second start stored {stored:?}")
     })?;
     // Without a weapon or anything to take, only the retreat reaches no
-    // enemy; the post-combat wait follows. The retreat's search needs the
-    // level's cover points.
+    // enemy; the post-combat wait follows.
     ensure(plan == [RETREAT_FROM_ENEMY, POST_COMBAT_WAIT], || {
         format!("second plan {plan:?}")
     })?;
-    ensure(
-        matches!(&got, Err(e) if e.message.contains("#1869")),
-        || format!("the retreat: {got:?}"),
-    )
+    let (to, cover) = with_objects(&t, |o| {
+        let x = o.get(STALKER).unwrap();
+        let to = (x.movement.stalker.as_ref()).and_then(|p| p.request.dest_level_vertex);
+        let cover = x.stalker.as_ref().and_then(|s| s.coordinator_cover);
+        (to, cover.map(|c| c.level_vertex))
+    })?;
+    ensure(to == Some(0) && cover == Some(0), || {
+        format!("the retreat goes to {to:?}, holding {cover:?}")
+    })
 }
 
 /// 3: the evaluators' rules.
@@ -531,7 +540,8 @@ fn get_enemy() -> Result<(), String> {
 }
 
 /// 5.3: hiding from a grenade refreshes the combat cover against the
-/// danger, which needs the level's cover points.
+/// danger; without a level graph there is no cover point, so it crouches
+/// where it is.
 fn combat_cover() -> Result<(), String> {
     let mut t = at(10_000)?;
     choose(&t, Some(RIFLE), 10_000)?;
@@ -546,11 +556,14 @@ fn combat_cover() -> Result<(), String> {
             perceive_type: 0,
         });
     })?;
-    let got = update(&mut t);
-    ensure(
-        matches!(&got, Err(e) if e.message.contains("#1869")),
-        || format!("{got:?}"),
-    )?;
+    update(&mut t).map_err(|e| e.message)?;
+    let cover = with_objects(&t, |o| {
+        let s = o.get(STALKER).and_then(|x| x.stalker.as_ref()).unwrap();
+        s.combat_cover.clone()
+    })?;
+    ensure(cover.valid && cover.cover.is_none(), || {
+        format!("{cover:?}")
+    })?;
     let (current, _, stored) = seen(&t, combat(&t)?)?;
     ensure(
         current == Some(HIDE_FROM_GRENADE) && stored.contains(&(USE_SUDDENNESS, false)),
