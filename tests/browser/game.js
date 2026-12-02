@@ -443,10 +443,13 @@ export async function cursorControls() {
   return tc;
 }
 
-/** Trackpad emulation's slow gain and its wait after a tap for a drag
- * (`touch_controls.rs`: `TRACK_GAIN_SLOW`, `TAP_DRAG_MS`). */
-const TRACK_GAIN_SLOW = 0.6;
-const TAP_DRAG_MS = 200;
+/** Trackpad emulation's acceleration and its wait after a tap for a drag
+ * (`touch_controls.rs`: `trackpad_gain`, `TAP_DRAG_MS`). */
+const TRACK_GAIN_SLOW = 0.32;
+const TRACK_GAIN_FAST = 2.9;
+const TRACK_FAST_SPEED = 3300;
+const TAP_DRAG_MS = 180;
+const trackpadGain = (speed) => TRACK_GAIN_SLOW + (TRACK_GAIN_FAST - TRACK_GAIN_SLOW) * Math.min(1, speed / TRACK_FAST_SPEED);
 
 /** The finger held down by `cursorButton("click", true)`, dragging. */
 let dragFinger = null;
@@ -468,16 +471,16 @@ export async function slideTo(target) {
   const own = !dragFinger;
   const finger = dragFinger ?? { id: nextTouch(), at: trackpadSpot(tc) };
   if (own) touchCanvas("pointerdown", finger.id, finger.at);
-  // UI units per CSS pixel of the finger at the slow gain.
-  const perPx = (TRACK_GAIN_SLOW * 768) / tc.trackpad_area[3];
+  // UI units per CSS pixel of the finger at the fastest step's speed (8 px
+  // each 25 ms), so no step overshoots.
+  const perPx = (trackpadGain(8 / 0.025) * 768) / tc.trackpad_area[3];
   try {
     const started = performance.now();
     while (performance.now() - started < 20000) {
       const [dx, dy] = await near();
       const d = Math.hypot(dx, dy);
       if (d < 2) return;
-      // At most 12 px a step: about the slow gain's speeds.
-      const k = Math.min(1, (12 * perPx) / d);
+      const k = Math.min(1, (8 * perPx) / d);
       finger.at = [finger.at[0] + (dx / perPx) * k, finger.at[1] + (dy / perPx) * k];
       touchCanvas("pointermove", finger.id, finger.at);
       await sleep(25);
@@ -531,7 +534,7 @@ export async function cursorButton(name, pressed) {
 }
 
 /** Two fingers of trackpad emulation sliding `dy` CSS pixels vertically
- * (+ down) and lifted: the wheel (#1359), a step per 40 px, naturally
+ * (+ down) and lifted: the wheel (#1359), a step per 8.6 px, naturally
  * (fingers down are wheel up). */
 export async function twoFingerSlide(dy) {
   const tc = await cursorControls();

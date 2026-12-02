@@ -681,10 +681,10 @@ export const tests = {
     // Two fingers sliding are the wheel (#1359), naturally: down a step is
     // wheel up, zooming out (pda-map.md 5.5); up zooms back in.
     s = await until((s) => !s.pda.map.moving, "the zoom to settle");
-    await twoFingerSlide(60);
+    await twoFingerSlide(12);
     s = await until((s) => Math.abs(s.pda.map.zoom - 4) < 1e-3, "two fingers down to zoom out");
     s = await until((s) => !s.pda.map.moving, "the zoom to settle");
-    await twoFingerSlide(-60);
+    await twoFingerSlide(-12);
     s = await until((s) => s.pda.map.zoom > 5.9, "two fingers up to zoom in");
     // A pinch magnifies the whole picture about the cursor (#1360), never
     // the map: the map's zoom stays on the wheel and its tools (#803).

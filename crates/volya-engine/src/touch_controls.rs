@@ -50,38 +50,47 @@ pub const IDLE_ALPHA: f32 = 0.6;
 /// low crouch.
 pub const SWIPE_CONE: f32 = 0.819_152_06;
 
-/// Trackpad emulation (#1359): the longest touch that is a tap,
-/// milliseconds (our value; libinput documents its tap timeout as
-/// implementation-defined).
-pub const TAP_MS: f64 = 200.0;
+/// Trackpad emulation (#1359, #1382): the longest touch that is a tap,
+/// milliseconds: libinput's tap timeout (`DEFAULT_TAP_TIMEOUT_PERIOD`,
+/// documented in its source); Apple and Microsoft publish none.
+pub const TAP_MS: f64 = 180.0;
 /// Trackpad emulation: the travel past which a touch slides instead of
-/// tapping, CSS pixels (our value).
-pub const TAP_SLOP: f32 = BUTTON_DRAG;
+/// tapping, CSS pixels: libinput's 1.3 mm (`DEFAULT_TAP_MOVE_THRESHOLD`,
+/// documented in its source) at about 153 CSS px an inch (believed).
+pub const TAP_SLOP: f32 = 8.0;
 /// Trackpad emulation: how long a tap's left button stays held after it,
-/// awaiting the touch that makes it a drag, milliseconds (our value).
-pub const TAP_DRAG_MS: f64 = 200.0;
+/// awaiting the touch that makes it a drag, milliseconds: libinput's for a
+/// one-finger tap (`DEFAULT_DRAG_TIMEOUT_PERIOD_BASE` 160 plus
+/// `_PERFINGER` 20, documented in its source).
+pub const TAP_DRAG_MS: f64 = 180.0;
 /// Trackpad emulation: two fingers' mean vertical travel per wheel step,
-/// CSS pixels (our value).
-pub const WHEEL_STEP_PX: f32 = 40.0;
+/// CSS pixels: xf86-input-libinput's default of 15 libinput units a wheel
+/// click (`SCROLL_INCREMENT`, documented in its source), its finger travel
+/// after libinput's touchpad scroll filter (1,000 units an inch times
+/// 0.9 × 0.2968) 1.43 mm, at about 153 CSS px an inch (believed).
+pub const WHEEL_STEP_PX: f32 = 8.6;
 /// Trackpad emulation's pinch (#1360): the most it magnifies the picture
 /// (our value, as the ergonomic mode's pinch had, #807).
 pub const MAX_ZOOM: f32 = 4.0;
 /// Trackpad emulation's gain at or below [`TRACK_SLOW_SPEED`]: the cursor's
-/// travel per finger travel, in picture heights per canvas height (our
-/// value).
-pub const TRACK_GAIN_SLOW: f32 = 0.6;
-/// Trackpad emulation's gain at or above [`TRACK_FAST_SPEED`] (our value).
-pub const TRACK_GAIN_FAST: f32 = 2.4;
-/// Finger speed up to which the slow gain holds, CSS pixels a second.
-pub const TRACK_SLOW_SPEED: f32 = 150.0;
-/// Finger speed from which the fast gain holds, CSS pixels a second.
-pub const TRACK_FAST_SPEED: f32 = 1500.0;
+/// travel per finger travel, in picture heights per canvas height. Fitted to
+/// macOS's default trackpad curve (#1382, docs/architecture/input.md): its
+/// pointer's screen heights per trackpad height.
+pub const TRACK_GAIN_SLOW: f32 = 0.32;
+/// Trackpad emulation's gain at or above [`TRACK_FAST_SPEED`] (fitted to
+/// macOS's, as [`TRACK_GAIN_SLOW`]).
+pub const TRACK_GAIN_FAST: f32 = 2.9;
+/// Finger speed up to which the slow gain holds, CSS pixels a second (fitted
+/// to macOS's curve, which rises from rest).
+pub const TRACK_SLOW_SPEED: f32 = 0.0;
+/// Finger speed from which the fast gain holds, CSS pixels a second:
+/// macOS's fitted 550 mm/s at about 153 CSS px an inch (believed).
+pub const TRACK_FAST_SPEED: f32 = 3300.0;
 
 /// Trackpad emulation's acceleration (#1359): the gain at a finger speed of
 /// `speed` CSS pixels a second, rising linearly from [`TRACK_GAIN_SLOW`] to
 /// [`TRACK_GAIN_FAST`] between [`TRACK_SLOW_SPEED`] and
-/// [`TRACK_FAST_SPEED`], as a Mac's tracking moves the pointer further the
-/// faster the fingers move (Apple publishes no curve; this one is ours).
+/// [`TRACK_FAST_SPEED`], a fit to macOS's default trackpad curve (#1382).
 pub fn trackpad_gain(speed: f32) -> f32 {
     let t = (speed - TRACK_SLOW_SPEED) / (TRACK_FAST_SPEED - TRACK_SLOW_SPEED);
     if t.is_nan() {
@@ -3248,7 +3257,7 @@ mod tests {
         };
         let slow = slide(&mut tc, 3, 200.0);
         let fast = slide(&mut tc, 4, 5.0);
-        assert!((slow - 200.0 * TRACK_GAIN_SLOW).abs() < 1.0, "{slow}");
+        assert!((slow - 200.0 * trackpad_gain(100.0)).abs() < 1.0, "{slow}");
         assert!(fast > 2.0 * slow, "{fast} against {slow}");
 
         // A tap is the left button, pressed at once and released once no
@@ -3342,7 +3351,11 @@ mod tests {
             [Event::Wheel { steps: -2 }]
         );
         // Lifted one by one: no tap, and the finger left moves nothing.
-        assert!(ev(&mut tc, 13, Up, [600.0, 320.0], 10.0).0.is_empty());
+        assert!(
+            ev(&mut tc, 13, Up, [600.0, 400.0 - 2.0 * WHEEL_STEP_PX], 10.0)
+                .0
+                .is_empty()
+        );
         assert!(ev(&mut tc, 14, Move, [700.0, 600.0], 10.0).0.is_empty());
         assert!(ev(&mut tc, 14, Up, [700.0, 600.0], 10.0).0.is_empty());
 
@@ -3452,7 +3465,10 @@ mod tests {
             }
         }
         ev(&mut tc, 3, Up, [300.0, 300.0]);
-        assert!((x - 200.0 * TRACK_GAIN_SLOW / MAX_ZOOM).abs() < 0.5, "{x}");
+        assert!(
+            (x - 200.0 * trackpad_gain(100.0) / MAX_ZOOM).abs() < 0.5,
+            "{x}"
+        );
 
         // One finger still and the other moving toward it pinches in, down
         // to the picture's own size.
