@@ -767,6 +767,16 @@ pub fn draw_list(
     }
 }
 
+/// The image of the frame just presented that a save's picture waits for
+/// ([`App::picture_frame`]).
+pub fn picture_frame(width: u32, height: u32, rgba: Vec<u8>) {
+    RUNNING.with(|r| {
+        if let Some(running) = r.borrow_mut().as_mut() {
+            running.app.picture_frame(width, height, rgba);
+        }
+    });
+}
+
 /// The level's controls for the page while they are live
 /// ([`App::level_controls`]): the page shows its touch controls and takes
 /// pointer lock only then.

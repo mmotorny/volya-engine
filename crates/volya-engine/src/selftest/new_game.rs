@@ -8,8 +8,9 @@
 //! the texture paths against each other, the loading taking prefetched and prepared
 //! textures (#113, #184), and the level's placed effect drawn
 //! (docs/behavior/particle-drawing.md), and a saved game loaded and drawn
-//! (docs/formats/sav.md 11.2). Frames `level`, `outdoor`, `loading`,
-//! `intro`, `effects`, `effects-off` and `loaded`.
+//! (docs/formats/sav.md 11.2), and saves' pictures written
+//! (docs/formats/save-picture.md). Frames `level`, `outdoor`, `loading`,
+//! `intro`, `effects`, `effects-off`, `loaded` and the pictures'.
 
 use std::collections::BTreeSet;
 
@@ -47,6 +48,9 @@ pub const CHECKS: &[(&str, Run)] = &[
     }),
     ("a saved game loads and is drawn", |c| {
         Box::pin(a_saved_game_loads(c))
+    }),
+    ("a save writes the game view's picture", |c| {
+        Box::pin(a_save_writes_its_picture(c))
     }),
 ];
 
@@ -425,6 +429,148 @@ pub async fn a_saved_game_loads(cx: &Context<'_>) -> Outcome {
     let distinct: BTreeSet<&[u8]> = pixels.chunks(4).collect();
     ensure!(distinct.len() > 500, "{} colours", distinct.len());
     Ok(format!("game time {now} against the save's {time}"))
+}
+
+/// One frame of `game` drawn as the platform draws it: its image handed
+/// back when its scene asks for it (save-picture.md 2).
+async fn drawn_step(
+    game: &mut Game,
+    tree: &dyn Vfs,
+    r: &mut Renderer,
+    presenter: &mut Presenter,
+) -> Result<(Scene, Vec<u8>), Problem> {
+    game.step(tree);
+    let scene = game
+        .app
+        .scene(tree, SIZE)
+        .map_err(|e| format!("scene: {e}"))?;
+    let pixels = draw(r, presenter, tree, &scene, game.app.clock()).await?;
+    if let Some((w, h, rgba)) = r.take_picture() {
+        game.app.picture_frame(w, h, rgba);
+    }
+    Ok((scene, pixels))
+}
+
+/// `pixels` (`SIZE`) reduced to 128 × 128 RGBA by averaging each 8 × 6
+/// area: a reference independent of the picture's own filter.
+fn averaged(pixels: &[u8]) -> Vec<u8> {
+    let (w, sx, sy) = (SIZE.width as usize, 8, 6);
+    let mut out = Vec::with_capacity(128 * 128 * 4);
+    for y in 0..128 {
+        for x in 0..128 {
+            let mut sum = [0u32; 3];
+            for yy in y * sy..(y + 1) * sy {
+                for xx in x * sx..(x + 1) * sx {
+                    let p = &pixels[(yy * w + xx) * 4..][..3];
+                    for c in 0..3 {
+                        sum[c] += u32::from(p[c]);
+                    }
+                }
+            }
+            out.extend(sum.map(|s| (s / (sx * sy) as u32) as u8));
+            out.push(255);
+        }
+    }
+    out
+}
+
+/// The picture `name` written by the frame just updated, decoded to RGBA:
+/// 128 × 128 DXT1, one level (save-picture.md 4).
+fn written_picture(game: &mut Game, name: &str) -> Result<Vec<u8>, Problem> {
+    let written = game.app.take_written_saves();
+    let (_, file) = written.iter().find(|(p, _)| p == name).ok_or_else(|| {
+        format!(
+            "no {name}: {:?}",
+            written.iter().map(|w| &w.0).collect::<Vec<_>>()
+        )
+    })?;
+    let dds = Dds::parse(file).map_err(|e| format!("{name}: {e}"))?;
+    ensure_eq!((dds.width, dds.height, dds.mip_levels), (128, 128, 1));
+    ensure_eq!(dds.format, volya_engine_formats::dds::Format::Bc1);
+    Ok(dds.format.to_rgba8(dds.level(0, 0), 128, 128))
+}
+
+/// docs/formats/save-picture.md 1–4: a quick save in the level and a save
+/// from the menu each write `<name>.dds`, the frame after the request's
+/// reduced to 128 × 128 DXT1; from the menu that frame is the game view
+/// (3), not the menu. Frames `quick save picture`, `menu`, `menu save
+/// frame` and `menu save picture`.
+pub async fn a_save_writes_its_picture(cx: &Context<'_>) -> Outcome {
+    let tree = cx.tree;
+    let mut data = game_data(tree)?;
+    data.measure_intro(tree)
+        .map_err(|e| format!("intro: {e}"))?;
+    data.intro_lengths = vec![0.0; data.intro.items.len()];
+    let mut game = new_game(tree, data, false)?;
+    for _ in 0..600 {
+        if matches!(game.app.state(), AppState::Level { .. }) {
+            break;
+        }
+        game.step(tree);
+    }
+    ensure!(matches!(game.app.state(), AppState::Level { .. }));
+    // The intro skipped (a quit press), then the level alone.
+    for _ in 0..40 {
+        if matches!(game.app.state(), AppState::Level { intro: Some(_), .. }) {
+            press(&mut game.input, Key::Escape);
+        }
+        game.step(tree);
+    }
+    ensure!(matches!(
+        game.app.state(),
+        AppState::Level {
+            intro: None,
+            menu: None,
+            ..
+        }
+    ));
+    ensure!(game.app.console().on("rs_fullscreen"));
+    let mut r = cx.renderer();
+    let mut presenter = Presenter::new();
+    game.app.take_written_saves();
+
+    // A quick save: frame F requests, F + 1 is captured, F + 2 writes.
+    game.app.exec("save");
+    drawn_step(&mut game, tree, &mut r, &mut presenter).await?;
+    let (scene, frame) = drawn_step(&mut game, tree, &mut r, &mut presenter).await?;
+    ensure!(scene.picture, "frame F + 1 not asked for");
+    game.step(tree);
+    let quick = written_picture(&mut game, "player_quicksave.dds")?;
+    cx.dump("quick save picture", 128, 128, &quick);
+    let quick_psnr = psnr(&quick, &averaged(&frame));
+    ensure!(
+        quick_psnr > 24.0,
+        "the quick save's picture: {quick_psnr:.1} dB"
+    );
+
+    // From the menu: the game view, not the menu.
+    game.app.exec("main_menu on");
+    let in_menu = |game: &Game| matches!(game.app.state(), AppState::Level { menu: Some(_), .. });
+    game.step(tree);
+    ensure!(in_menu(&game), "no menu");
+    let (_, menu) = drawn_step(&mut game, tree, &mut r, &mut presenter).await?;
+    cx.dump("menu", SIZE.width, SIZE.height, &menu);
+    game.app.exec("save From_Menu");
+    drawn_step(&mut game, tree, &mut r, &mut presenter).await?;
+    let (scene, frame) = drawn_step(&mut game, tree, &mut r, &mut presenter).await?;
+    ensure!(scene.picture && scene.world.is_some() && scene.lens.is_none());
+    cx.dump("menu save frame", SIZE.width, SIZE.height, &frame);
+    game.step(tree);
+    let picture = written_picture(&mut game, "from_menu.dds")?;
+    cx.dump("menu save picture", 128, 128, &picture);
+    ensure!(in_menu(&game), "the menu after the capture");
+    let (game_psnr, menu_psnr) = (
+        psnr(&picture, &averaged(&frame)),
+        psnr(&picture, &averaged(&menu)),
+    );
+    ensure!(
+        game_psnr > 24.0 && game_psnr > menu_psnr + 6.0,
+        "against the game view {game_psnr:.1} dB, the menu {menu_psnr:.1} dB"
+    );
+    Ok(format!(
+        "quick save {quick_psnr:.1} dB; from the menu {game_psnr:.1} dB against the game view, \
+         {menu_psnr:.1} dB against the menu"
+    ))
 }
 
 /// The level's start view and an outdoor view, their pictures, texture

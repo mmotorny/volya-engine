@@ -565,7 +565,23 @@ fn masked_format(flags: u32, bits: u32, [r, g, b, a]: [u32; 4]) -> io::Result<Fo
     Ok(Format::Masked(masks))
 }
 
-/// Builders of synthetic `.dds` files, for tests here and in other crates.
+/// A `.dds` file holding one DXT1 level of `width` × `height` texels,
+/// `blocks` its data (`width / 4 × height / 4` blocks of 8 bytes). The
+/// header's flags are this engine's choice: size, pixel format and a
+/// mip-level count of 1.
+pub fn dxt1_file(width: u32, height: u32, blocks: &[u8]) -> Vec<u8> {
+    build::file(
+        width,
+        height,
+        1,
+        false,
+        build::PixelFormat::FourCc(b"DXT1"),
+        blocks,
+    )
+}
+
+/// Builders of `.dds` files: synthetic ones for tests here and in other
+/// crates, and [`dxt1_file`]'s.
 pub mod build {
     use super::*;
 

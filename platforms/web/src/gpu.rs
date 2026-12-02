@@ -974,6 +974,10 @@ pub fn frame(time: f64) {
                     (resolution.width, resolution.height),
                     canvas_overlay.as_ref(),
                 );
+                // A save's picture: the frame's image to the game.
+                if let Some((w, h, rgba)) = gpu.renderer.as_mut().and_then(|r| r.take_picture()) {
+                    crate::engine::picture_frame(w, h, rgba);
+                }
                 // Its lists serve the next frame's.
                 gpu.presenter.recycle(list);
                 if logged {

@@ -1172,6 +1172,7 @@ impl Presenter {
         let to_ui = |[x, y]: [f32; 2]| [(x + 0.5) * UI_WIDTH / w, (y + 0.5) * UI_HEIGHT / h];
         let mut list = DrawList {
             ramp: scene.ramp,
+            picture: scene.picture,
             quads: std::mem::take(&mut self.spares.quads),
             ..Default::default()
         };

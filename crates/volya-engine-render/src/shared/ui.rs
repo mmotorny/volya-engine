@@ -84,6 +84,10 @@ pub struct DrawList {
     /// Without a world: the main menu drawn through the off-screen target
     /// with its lens (docs/behavior/title-menu.md 4.6).
     pub lens: Option<MenuLens>,
+    /// The frame's image is read back as drawn, before the ramp, for a
+    /// save's picture (docs/formats/save-picture.md 4.1):
+    /// [`crate::Renderer::take_picture`].
+    pub picture: bool,
 }
 
 /// A main-menu frame through the off-screen target

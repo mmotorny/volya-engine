@@ -256,7 +256,8 @@ impl App {
     /// a name too long for the original's path buffers ends the game
     /// ([`name_too_long`], step 4), and the running game's save is handed
     /// to the platform to write as `<N>.sav` in the saved-games folder
-    /// ([`App::write_game`]).
+    /// ([`App::write_game`]); then its picture is requested
+    /// ([`App::request_picture`]).
     ///
     /// The original's fatal failures building the body (step 5: a script
     /// writer's error, #1425 and #1087; an empty object state, which every
@@ -287,11 +288,12 @@ impl App {
             "" => quick_save_name(),
             n => n.to_owned(),
         };
-        // The HUD message `game_saved` (save-load-screens.md 8.3) and
-        // TODO(#1421): the picture `<N>.dds` (8.4) follow the save request
+        // The HUD message `game_saved` (save-load-screens.md 8.3), then the
+        // picture `<N>.dds` (save-picture.md 1), follow the save request
         // whatever the writer did (sav.md 1.4).
         self.write_game(name.clone());
         self.game_saved_message(&name);
+        self.request_picture(&name);
     }
 
     /// save-load-screens.md 8.3: the HUD shows `<translation of

@@ -68,6 +68,9 @@ use volya_engine_formats::ui::Resolution;
 use volya_engine_formats::ui::picture::Quad;
 
 mod console_actions;
+mod picture;
+
+use picture::PictureRequest;
 
 /// The executable holding the splash picture, relative to the game root,
 /// and the picture's bitmap resource (startup.md section 3).
@@ -906,8 +909,13 @@ pub struct App {
     /// Releases the platform's graphics resources at exit
     /// ([`App::set_device_release`]).
     device_release: Option<Box<dyn FnMut()>>,
-    /// Updates so far.
+    /// Updates so far: the frame counter of save-picture.md 2.
     frames: u64,
+    /// A save's picture waiting for its frame (save-picture.md 1, 2).
+    picture: Option<PictureRequest>,
+    /// The image of the frame the picture waits for, as the platform drew
+    /// it ([`App::picture_frame`]): width, height, RGBA.
+    picture_image: Option<(u32, u32, Vec<u8>)>,
     /// The update in which a lost pointer lock opened the menu.
     unlock_opened: Option<u64>,
     /// Whether the platform prepares a level's textures while it loads
@@ -1217,6 +1225,8 @@ impl App {
             quit: false,
             device_release: None,
             frames: 0,
+            picture: None,
+            picture_image: None,
             unlock_opened: None,
             prepare_textures: false,
             geometry_keeper: None,
@@ -1464,10 +1474,11 @@ impl App {
     /// The periodic automatic save of this frame (autosave-timing.md 2.4
     /// step 3): asked for by the schedule's check in the level's update,
     /// it is written as `<user>_autosave` by the writer of every save
-    /// (sav.md 1.1, 1.4; [`App::write_game`]); TODO(#1421): then its
-    /// picture is requested (save-picture.md 1); then the HUD message
-    /// `autosave`, "Автосохранение...", is added to show until 3.0 s of the
-    /// world clock after the check (save-load-screens.md 10). Then the game
+    /// (sav.md 1.1, 1.4; [`App::write_game`]); then its picture is
+    /// requested (save-picture.md 1, [`App::request_picture`]); then the
+    /// HUD message `autosave`, "Автосохранение...", is added to show until
+    /// 3.0 s of the world clock after the check (save-load-screens.md 10).
+    /// Then the game
     /// interface's update of its custom statics at the frame's global
     /// seconds (script-api-in-game-interface-hud.md 3.4).
     fn autosave_frame(&mut self) {
@@ -1476,7 +1487,9 @@ impl App {
         };
         let seconds = self.global_clock.now() as f32 / 1000.0;
         if level.take_autosave_request() {
-            self.write_game(autosave_name());
+            let name = autosave_name();
+            self.write_game(name.clone());
+            self.request_picture(&name);
             let text = self
                 .data
                 .strings
@@ -1990,6 +2003,8 @@ impl App {
             return;
         }
         self.frames += 1;
+        // A save's picture, before the frame is drawn (save-picture.md 2).
+        self.capture_picture();
         // The filtering variables executed since (6.1).
         self.samplers.follow(&self.services.console());
         if let Some(at) = self.loaded_since.take() {
@@ -2044,6 +2059,7 @@ impl App {
         let title = self.opening(false);
         let in_game = self.opening(true);
         let ui_video = self.ui_video();
+        let game_view = self.game_view_for_picture();
         let data = &self.data;
         let phase = self
             .phase
@@ -2391,8 +2407,14 @@ impl App {
             } => {
                 // The menu pauses the game for its whole duration, its
                 // screens and boxes included (save-load-screens.md section 2),
-                // and covers the world.
-                level.covered_paused(now);
+                // and covers the world; until a save's picture is captured,
+                // the paused level's update and drawing run again
+                // (save-picture.md 3).
+                if game_view {
+                    level.paused(now);
+                } else {
+                    level.covered_paused(now);
+                }
                 let below = (self.window).receiver_frame(
                     &mut self.services.console_mut(),
                     input,
@@ -3171,6 +3193,7 @@ impl App {
                 self.frame_ms,
             );
             scene.ramp = self.ramp.and_then(|(_, r)| r);
+            scene.picture = self.picture_frame_now();
         }
         // console-window.md 4.7: after everything else, before the
         // statistics; at half height over a level or the main menu (4.1).
@@ -3218,6 +3241,7 @@ impl App {
 
     fn compose_scene(&mut self, tree: &dyn Vfs, resolution: Resolution) -> io::Result<Scene> {
         let effective_supersample = self.effective_supersample();
+        let game_view = self.game_view_for_picture();
         let mut ctx = Ctx {
             tree,
             data: &self.data,
@@ -3255,7 +3279,7 @@ impl App {
                 level,
                 menu: Some(menu),
                 ..
-            }) => {
+            }) if !game_view => {
                 // Nothing of the game is drawn behind the menu; the world
                 // stays in the scene, covered, so it stays on the GPU.
                 let mut scene = level.covered_scene(resolution);
@@ -3275,12 +3299,15 @@ impl App {
                 level,
                 overlay,
                 intro,
-                menu: None,
+                menu,
                 inventory,
                 pda,
                 talk,
                 ..
             }) => {
+                // Without the menu, or with it while a save's picture
+                // waits: the level as drawn without it, the menu drawing
+                // nothing (save-picture.md 3).
                 let mut scene = level.scene(resolution);
                 // hud-pickup-hint.md 2: the HUD's hint line, under the
                 // intro and the loading image. Not while the inventory or
@@ -3324,6 +3351,11 @@ impl App {
                 // talk-window.md 2: over the rendered level.
                 if let Some(talk) = talk {
                     talk.draw(&mut ctx, &mut scene)?;
+                }
+                // Save-picture.md 3: the menu's cursor is drawn by its own
+                // step, after the level, and stays.
+                if let Some(menu) = menu {
+                    crate::draw::cursor(&mut ctx, &mut scene, menu.cursor())?;
                 }
                 Ok(scene)
             }
@@ -4515,6 +4547,143 @@ mod tests {
         assert_eq!(game_saved(&app), None, "gone 3 s after the save");
         let scene = app.scene(&tree, Resolution::new(1024, 768)).unwrap();
         assert!(!(scene.sprites.iter()).any(|s| s.layer == crate::custom_statics::LAYER));
+    }
+
+    /// A frame's image as the platform hands it: one colour, 320 × 240.
+    fn give_frame(app: &mut App) {
+        app.picture_frame(320, 240, [90, 60, 30, 255].repeat(320 * 240));
+    }
+
+    /// The pictures written since the last call.
+    fn pictures(app: &mut App) -> Vec<(String, Vec<u8>)> {
+        (app.take_written_saves().into_iter())
+            .filter(|(p, _)| p.ends_with(".dds"))
+            .map(|(p, b)| (p, b.to_vec()))
+            .collect()
+    }
+
+    /// Save-picture.md 1–4: a picture request in frame F hides the console;
+    /// frame F + 1's image is asked for; at the start of frame F + 2 the
+    /// console shows again and `<name>.dds`, lower-cased, is written from
+    /// that image: 128 × 128 DXT1, one level, listed at once. Once only.
+    #[test]
+    fn a_save_picture_is_the_next_frames_image() {
+        let (tree, mut app, mut input, mut audio) = in_level_with_inventory();
+        app.exec("bind console kGRAVE");
+        let mut t = 32.0;
+        let mut frame = |app: &mut App, input: &mut Input| {
+            app.update(&tree, t, input, &mut audio);
+            input.end_frame();
+            t += 16.0;
+        };
+        press(&mut input, Key::Grave);
+        frame(&mut app, &mut input);
+        assert!(app.console_open());
+        let xga = Resolution::new(1024, 768);
+        app.request_picture("Moy_Sejv");
+        assert!(!app.console_open(), "hidden by the request");
+        assert!(!app.scene(&tree, xga).unwrap().picture, "frame F");
+        frame(&mut app, &mut input);
+        assert!(!app.console_open());
+        assert!(app.scene(&tree, xga).unwrap().picture, "frame F + 1");
+        give_frame(&mut app);
+        assert!(pictures(&mut app).is_empty(), "not before F + 2");
+        frame(&mut app, &mut input);
+        assert!(app.console_open(), "shown again");
+        assert!(!app.scene(&tree, xga).unwrap().picture);
+        let written = pictures(&mut app);
+        assert_eq!(written.len(), 1);
+        let (path, file) = &written[0];
+        assert_eq!(path, "moy_sejv.dds");
+        let dds = volya_engine_formats::dds::Dds::parse(file).unwrap();
+        assert_eq!((dds.width, dds.height, dds.mip_levels), (128, 128, 1));
+        assert_eq!(dds.format, volya_engine_formats::dds::Format::Bc1);
+        assert_eq!(file.len(), 8320);
+        assert!(
+            app.saved_games()
+                .files()
+                .iter()
+                .any(|f| f.path == "moy_sejv.dds")
+        );
+        // Made once per request.
+        give_frame(&mut app);
+        frame(&mut app, &mut input);
+        assert!(pictures(&mut app).is_empty());
+    }
+
+    /// Save-picture.md 1, 2, 5: a request replaces a pending one, whose save
+    /// gets no picture; without full screen (`rs_fullscreen`) the capture
+    /// writes nothing and logs why; a frame not drawn gives no file.
+    #[test]
+    fn a_save_picture_needs_full_screen_and_the_last_request_wins() {
+        let (tree, mut app, mut input, mut audio) = in_level_with_inventory();
+        let mut t = 32.0;
+        let mut frame = |app: &mut App, input: &mut Input| {
+            app.update(&tree, t, input, &mut audio);
+            input.end_frame();
+            t += 16.0;
+        };
+        app.request_picture("first");
+        app.request_picture("second");
+        frame(&mut app, &mut input);
+        give_frame(&mut app);
+        frame(&mut app, &mut input);
+        let written = pictures(&mut app);
+        let paths: Vec<&str> = written.iter().map(|(p, _)| p.as_str()).collect();
+        assert_eq!(paths, ["second.dds"]);
+
+        app.request_picture("undrawn");
+        frame(&mut app, &mut input);
+        frame(&mut app, &mut input);
+        assert!(pictures(&mut app).is_empty());
+
+        app.exec("rs_fullscreen off");
+        app.request_picture("windowed");
+        frame(&mut app, &mut input);
+        give_frame(&mut app);
+        frame(&mut app, &mut input);
+        assert!(pictures(&mut app).is_empty());
+        let line = "~ Can't capture screen while in windowed mode...";
+        assert_eq!(logged(&app, line), 1);
+    }
+
+    /// Save-picture.md 3 (save-load-screens.md 8.4): with the menu shown at
+    /// the request, the game view is drawn instead of it until the capture,
+    /// the menu's cursor over it; then the menu again.
+    #[test]
+    fn a_save_picture_from_the_menu_shows_the_game() {
+        let (tree, mut app, mut input, mut audio) = in_level_with_inventory();
+        let mut t = 32.0;
+        let mut frame = |app: &mut App, input: &mut Input| {
+            app.update(&tree, t, input, &mut audio);
+            input.end_frame();
+            t += 16.0;
+        };
+        press(&mut input, Key::Escape);
+        frame(&mut app, &mut input);
+        assert!(menu_open(&app));
+        let xga = Resolution::new(1024, 768);
+        let menu = app.scene(&tree, xga).unwrap();
+        app.request_picture("from_menu");
+        frame(&mut app, &mut input);
+        assert!(menu_open(&app));
+        let shown = app.scene(&tree, xga).unwrap();
+        assert!(shown.picture && shown.lens.is_none());
+        let level = app.level().unwrap().scene(xga);
+        let layers = |s: &Scene| {
+            s.sprites
+                .iter()
+                .map(|s| s.layer.clone())
+                .collect::<Vec<_>>()
+        };
+        let mut want = layers(&level);
+        want.push("cursor".into());
+        assert_eq!(layers(&shown), want);
+        give_frame(&mut app);
+        frame(&mut app, &mut input);
+        assert_eq!(pictures(&mut app).len(), 1);
+        assert!(menu_open(&app));
+        assert_eq!(layers(&app.scene(&tree, xga).unwrap()), layers(&menu));
     }
 
     /// Console actions (console_actions.rs): a bound key's `main_menu`

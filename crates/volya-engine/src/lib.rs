@@ -56,6 +56,7 @@ pub mod present;
 pub mod projected_light;
 pub mod quick_info;
 pub mod save_load;
+pub mod save_picture;
 pub mod saved_games;
 pub mod scene;
 pub mod scripts;

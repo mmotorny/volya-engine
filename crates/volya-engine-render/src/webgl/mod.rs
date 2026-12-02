@@ -443,6 +443,8 @@ pub struct Renderer {
     /// it: when scaled, lifted, ramped, or a world drawn straight (the
     /// canvas has no depth buffer).
     offscreen: Option<Target>,
+    /// [`Renderer::take_picture`].
+    picture: Option<(u32, u32, Vec<u8>)>,
     /// Dedicated `1600 × 1200` targets for [`Renderer::render_xr`]'s world-space
     /// UI plane (`xr_screen` carries a full mip chain for trilinear sampling;
     /// `xr_offscreen` carries level 0 when a gamma ramp is active; kept separate
@@ -600,6 +602,7 @@ impl Renderer {
             depth: None,
             world_framebuffer: None,
             offscreen: None,
+            picture: None,
             xr_screen: None,
             xr_offscreen: None,
             xr_multiview_fb: None,
@@ -1367,9 +1370,20 @@ impl Renderer {
     }
 
     /// Draws `list` into `target` as [`Renderer::render`], without the
-    /// ramp.
+    /// ramp; a [`DrawList::picture`] frame is read back from it.
     fn draw(&mut self, target: &Target, list: &DrawList, clear: Color) {
         self.draw_with_lens(target, list, list.lens, clear);
+        if list.picture {
+            let (w, h) = target.size();
+            let rgba = self.gl.read_pixels(&target.framebuffer, w, h);
+            self.picture = Some((w, h, rgba));
+        }
+    }
+
+    /// The last [`DrawList::picture`] frame drawn: its width, height and
+    /// RGBA pixels, rows top first, before the ramp.
+    pub fn take_picture(&mut self) -> Option<(u32, u32, Vec<u8>)> {
+        self.picture.take()
     }
 
     fn draw_with_lens(
@@ -1554,8 +1568,9 @@ impl Renderer {
 
     /// [`Renderer::render_scaled_with_overlay`] onto the canvas of
     /// `dst_size`: at its own size, without a ramp or lift, straight into
-    /// it ([`Renderer::draw_canvas_direct`]); otherwise through the
-    /// offscreen frame, fitted, lifted and ramped into it in one pass.
+    /// it ([`Renderer::draw_canvas_direct`]); otherwise (a save's picture
+    /// too, read from it) through the offscreen frame, fitted, lifted and
+    /// ramped into it in one pass.
     fn render_canvas(
         &mut self,
         dst_size: (u32, u32),
@@ -1581,6 +1596,7 @@ impl Renderer {
             && lift == 0.0
             && zoom.is_none()
             && list.ramp.is_none()
+            && !list.picture
             && self.draw_canvas_direct(dst_size, list, clear, overlay)
         {
             return;

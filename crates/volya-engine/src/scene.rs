@@ -283,6 +283,10 @@ pub struct Scene {
     /// (title-menu.md 4.6).
     #[serde(skip)]
     pub lens: Option<Lens>,
+    /// This frame's image is a save's picture (save-picture.md 2): read
+    /// back once drawn ([`crate::app::App::picture_frame`]).
+    #[serde(skip)]
+    pub picture: bool,
 }
 
 /// The main menu's glass lens (title-menu.md 4.6): the menu, the scene's
@@ -332,6 +336,7 @@ impl Scene {
             geometry_lod: GEOMETRY_LOD,
             lmodel_lerp: crate::present::LMODEL_LERP,
             lens: None,
+            picture: false,
         }
     }
 

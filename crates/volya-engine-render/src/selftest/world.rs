@@ -4737,6 +4737,7 @@ pub async fn xr_frustum_distortion_unblurred_lens_and_cached_hud_subquads(
                 Quad::new(Rect::new(256.0, 192.0, 512.0, 384.0), &neutral_lens),
             ],
             ramp: None,
+            picture: false,
             lens: Some(MenuLens {
                 drawn: 1,
                 presentation: Presentation {
@@ -5607,6 +5608,7 @@ pub async fn canvas_destination_presents_world_lens_ramp_lift_and_overlay_withou
             world: Some(wf_ss2.clone()),
             quads: vec![ui_quad.clone(), video_quad.clone()],
             ramp: None,
+            picture: false,
             lens: None,
         };
 
@@ -5686,6 +5688,7 @@ pub async fn canvas_destination_presents_world_lens_ramp_lift_and_overlay_withou
             world: Some(wf_ss1),
             quads: vec![ui_quad.clone()],
             ramp: None,
+            picture: false,
             lens: None,
         };
         r.render_scaled_with_overlay(
@@ -5767,6 +5770,7 @@ pub async fn canvas_destination_presents_world_lens_ramp_lift_and_overlay_withou
             world: None,
             quads: vec![Quad::new(Rect::new(64.0, 48.0, 512.0, 384.0), &quad_tex_ui)],
             ramp: None,
+            picture: false,
             lens: None,
         };
         r_ui.take_frame_stats();
@@ -5840,6 +5844,7 @@ pub async fn canvas_destination_presents_world_lens_ramp_lift_and_overlay_withou
                 Quad::new(Rect::new(720.0, 80.0, 192.0, 160.0), &quad_tex_ui),
             ],
             ramp: None,
+            picture: false,
             lens: Some(MenuLens {
                 drawn: 1,
                 presentation: Presentation {
@@ -5897,6 +5902,7 @@ pub async fn canvas_destination_presents_world_lens_ramp_lift_and_overlay_withou
             world: None,
             quads: vec![Quad::new(Rect::SCREEN, &quad_tex_ui)],
             ramp: Some(ramp_table),
+            picture: false,
             lens: None,
         };
         let sub_size = (64u32, 48u32);
