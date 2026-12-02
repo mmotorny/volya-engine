@@ -46,18 +46,15 @@ use crate::{Error, ErrorKind, Value, call_kept_within};
 
 type Results = Result<Vec<Value>, String>;
 
-/// The spec's open outcomes, leftover memory and when an add replaces a
-/// list's storage (6.4, 6.5): a member reaching one raises a script error
-/// naming it.
-const LEFTOVER: &str = "#1698";
 /// The review marks, which leave their statements unestablished.
 const REVIEW: &str = "#1213";
-/// The review's gaps.
+/// The review's gaps, among them which leftover memory reads 0 (6.6).
 const REVIEW_GAPS: &str = "#1696";
 
-/// The script error of an outcome that reads leftover memory (6.4, 6.5).
+/// The script error of an outcome that reads leftover memory (6.4 to 6.6,
+/// unestablished).
 fn leftover(what: &str) -> String {
-    format!("{what}: reads leftover memory, the outcome is unestablished (TODO({LEFTOVER}))")
+    format!("{what}: reads leftover memory, the outcome is unestablished (TODO({REVIEW_GAPS}))")
 }
 
 /// The registry key of the Lua side's entry function.
@@ -280,7 +277,7 @@ pub enum Found {
     NoObject,
     /// The list has no storage: an access violation.
     NoStorage,
-    /// Leftover memory (unestablished, #1698).
+    /// Leftover memory (unestablished, 6.6).
     Leftover,
 }
 

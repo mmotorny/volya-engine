@@ -153,56 +153,74 @@ pub enum PastEnd<T> {
     NoStorage,
     /// What a removal or an emptying left there.
     Written(T),
-    /// Leftover memory (unestablished), or, after an entry was added, not
-    /// known: when an add replaces the storage is open (#1698).
+    /// Leftover memory (unestablished, 6.6): a position never written in
+    /// the current storage, or memory after a full storage.
     Leftover,
 }
 
-/// The positions past a list's last entry (6.4): whether the list has
-/// storage, and what the positions from the one just past its end hold,
-/// as far as known; any after them are [`PastEnd::Leftover`].
+/// The positions past a list's last entry (6.4): the list's number of
+/// entries, its capacity (0 while it has no storage), and what the
+/// positions from the one just past its end hold, as far as written in the
+/// current storage; any after them are [`PastEnd::Leftover`].
 #[derive(Clone, Debug)]
 pub struct Beyond<T> {
-    storage: bool,
+    len: usize,
+    capacity: usize,
     written: Vec<T>,
 }
 
 impl<T> Default for Beyond<T> {
     fn default() -> Self {
         Beyond {
-            storage: false,
+            len: 0,
+            capacity: 0,
             written: Vec::new(),
         }
     }
 }
 
 impl<T: Clone> Beyond<T> {
-    /// An entry was added: the list has storage; an add never writes past
-    /// the new last entry but may replace the storage (6.4), so what lies
-    /// past the end is no longer known (#1698).
+    /// An entry was added (6.4): with room for it, the position past the
+    /// end moves one on and keeps what it held; otherwise the storage is
+    /// replaced by one of the old capacity plus half of it (rounded down),
+    /// or of the new number of entries when that is larger, and the
+    /// positions after the entries are leftover memory.
     pub fn added(&mut self) {
-        self.storage = true;
-        self.written.clear();
+        self.len += 1;
+        if self.len > self.capacity {
+            self.capacity = (self.capacity + self.capacity / 2).max(self.len);
+            self.written.clear();
+        } else if !self.written.is_empty() {
+            self.written.remove(0);
+        }
     }
 
     /// A removal vacated the position now just past the end, which keeps
-    /// `held` (6.4).
+    /// `held` (6.4); the storage stays.
     pub fn vacated(&mut self, held: T) {
+        self.len -= 1;
         self.written.insert(0, held);
     }
 
     /// The list, whose entries were `entries`, was emptied without being
-    /// cleared (6.4): its positions keep what they held.
+    /// cleared (6.4): its positions keep what they held, and its storage
+    /// stays.
     pub fn emptied(&mut self, entries: impl IntoIterator<Item = T>) {
         let mut written: Vec<T> = entries.into_iter().collect();
         written.append(&mut self.written);
         self.written = written;
+        self.len = 0;
+    }
+
+    /// The number of entries the list's storage holds (6.4).
+    pub fn capacity(&self) -> usize {
+        self.capacity
     }
 
     /// What the position just past the end holds.
     pub fn past_end(&self) -> PastEnd<T> {
         match self.written.first() {
-            _ if !self.storage => PastEnd::NoStorage,
+            _ if self.capacity == 0 => PastEnd::NoStorage,
             Some(t) => PastEnd::Written(t.clone()),
             None => PastEnd::Leftover,
         }
@@ -284,5 +302,54 @@ impl PropertyStorage {
             at += 5;
         }
         Some(at)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// One entry at a time, the capacities are 1, 2, 3, 4, 6, 9, 13, 19,
+    /// 28 (6.4).
+    #[test]
+    fn capacities_grow_by_half() {
+        let mut b = Beyond::<u32>::default();
+        assert_eq!(b.past_end(), PastEnd::NoStorage);
+        let mut seen = Vec::new();
+        for _ in 0..28 {
+            b.added();
+            if seen.last() != Some(&b.capacity()) {
+                seen.push(b.capacity());
+            }
+        }
+        assert_eq!(seen, [1, 2, 3, 4, 6, 9, 13, 19, 28]);
+    }
+
+    /// An add with room moves the position past the end one on, keeping
+    /// what it held; a full storage, and one replaced, are leftover memory
+    /// past the end (6.4).
+    #[test]
+    fn adds_keep_or_lose_what_was_written() {
+        let mut b = Beyond::<u32>::default();
+        for _ in 0..4 {
+            b.added();
+        }
+        b.emptied([10, 11, 12, 13]);
+        assert_eq!(b.past_end(), PastEnd::Written(10));
+        b.added();
+        b.added();
+        assert_eq!(b.past_end(), PastEnd::Written(12));
+        b.vacated(20);
+        assert_eq!(b.past_end(), PastEnd::Written(20));
+        b.added();
+        b.added();
+        assert_eq!(b.past_end(), PastEnd::Written(13));
+        b.added();
+        assert_eq!((b.capacity(), b.past_end()), (4, PastEnd::Leftover));
+        b.added();
+        assert_eq!((b.capacity(), b.past_end()), (6, PastEnd::Leftover));
+        b.vacated(30);
+        b.added();
+        assert_eq!(b.past_end(), PastEnd::Leftover);
     }
 }
