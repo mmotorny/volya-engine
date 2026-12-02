@@ -10,9 +10,10 @@
 //! the contacts of its objects with each other and the level's mesh
 //! (physics-contacts.md); and its shells
 //! (docs/behavior/physics-shells.md, cited as `shells`): those of the
-//! physics objects, hanging lamps and skeleton objects online at the start
-//! (TODO(#949): those coming online later), built as the client creates
-//! its objects (`shells` 1, 7).
+//! physics objects, hanging lamps and skeleton objects, built as the client
+//! creates its objects (`shells` 1, 7): those online at the start and those
+//! coming online later (offline-simulation.md 6.3), deleted as they are
+//! destroyed (script API L 6).
 
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -46,7 +47,7 @@ use crate::script::game_object::physics::{Body, PhysicsShell, PhysicsWorld};
 use volya_engine_formats::gamemtl::GameMaterial;
 use volya_engine_formats::ltx;
 use volya_engine_formats::model::{Mat4, transform, transform_point};
-use volya_engine_formats::object::{Object as Record, Skeleton};
+use volya_engine_formats::object::{Object as Record, ObjectRecord, Skeleton};
 
 /// What the level's world steps: shells and the player's body
 /// (docs/behavior/physics-contacts.md 5); the other characters' bodies
@@ -224,6 +225,10 @@ pub struct LevelPhysics {
     /// The `ph_iterations` runs the world has followed.
     iterations_runs: u64,
     shells: Vec<LevelShell>,
+    /// The models the shells are built from, by object (read at loading,
+    /// or why not), and the game materials (`shells` 1, 7).
+    models: HashMap<u16, Result<Rc<ShellModel>, String>>,
+    materials: Vec<GameMaterial>,
     /// The next collision-group number (`shells` 5.2, `not_collide_parts`).
     collision_groups: u32,
     /// The player's body in the world (physics-contacts.md 5).
@@ -253,6 +258,8 @@ impl LevelPhysics {
             ),
             iterations_runs: settings.iterations_runs,
             shells: Vec::new(),
+            models: HashMap::new(),
+            materials: Vec::new(),
             collision_groups: 0,
             player: None,
             pending: 0,
@@ -384,8 +391,11 @@ impl LevelPhysics {
     /// The shells of `objects` online at the start (`shells` 1): physics
     /// objects by their physics type (4), hanging lamps with a shell (5.3)
     /// and skeleton objects, each model read once; `materials` the game
-    /// materials (the collision world's). An object without a model has
-    /// none (our choice: none in the data).
+    /// materials (the collision world's). The models of those that may
+    /// come online later (`objects`' others) are read now too, as their
+    /// visuals are, for [`Self::spawn_shell`]; one that fails to read
+    /// fails that object's spawn. An object without a model has none (our
+    /// choice: none in the data).
     pub fn load_shells(
         &mut self,
         tree: &dyn Vfs,
@@ -394,74 +404,125 @@ impl LevelPhysics {
         objects: &[LevelObject],
         materials: &[GameMaterial],
     ) -> io::Result<()> {
-        let mut models: HashMap<String, Rc<ShellModel>> = HashMap::new();
-        for o in objects.iter().filter(|o| o.online) {
-            let (visual, custom, skeleton) = match &o.record.object {
-                Record::PhysicsObject(p) => (&p.visual, &p.object.custom_data, &p.skeleton),
-                Record::HangingLamp(l) => (&l.visual, &l.object.custom_data, &l.skeleton),
-                Record::SkeletonObject(s) => (&s.visual, &s.object.custom_data, &s.skeleton),
+        self.materials = materials.to_vec();
+        let mut models: HashMap<String, Result<Rc<ShellModel>, String>> = HashMap::new();
+        for o in objects {
+            let visual = match &o.record.object {
+                Record::PhysicsObject(p) => &p.visual,
+                Record::HangingLamp(l) => &l.visual,
+                Record::SkeletonObject(s) => &s.visual,
                 _ => continue,
             };
             if visual.model.is_empty() {
                 continue;
             }
-            let h = &o.record.header;
-            let named = |e: io::Error| invalid(format!("{}: {e}", h.name.as_str()));
             let path = locate_model(tree, data, dir, &visual.model)?;
             let model = match models.get(&path) {
                 Some(m) => m.clone(),
                 None => {
-                    let m = Rc::new(
-                        ShellModel::read(&vfs::read(tree, &path)?)
-                            .map_err(|e| invalid(format!("{path}: {e}")))?,
-                    );
+                    let m = (vfs::read(tree, &path))
+                        .and_then(|bytes| ShellModel::read(&bytes))
+                        .map(Rc::new)
+                        .map_err(|e| format!("{path}: {e}"));
                     models.insert(path, m.clone());
                     m
                 }
             };
-            // Custom data that is not LTX text has no keys (our choice).
-            let custom = ltx::parse(custom.as_bytes()).ok();
-            let x = transform(h.position, h.angles);
-            let state = bone_state(skeleton);
-            let shell = match &o.record.object {
-                Record::PhysicsObject(p) => {
-                    let r = PhysicsRecord {
-                        physics_type: p.physics_type,
-                        mass: p.mass,
-                        fixed_bones: &p.fixed_bones,
-                        skeleton_flags: p.skeleton.flags,
-                        startup_animation: &p.skeleton.startup_animation,
-                        custom_data: custom.as_ref(),
-                        transform: x,
-                        bone_state: state,
-                    };
-                    let Some(mut s) =
-                        shell::physics_object(&model, &r, materials).map_err(named)?
-                    else {
-                        continue;
-                    };
-                    shell::apply_parts_keys(&mut s, &model, &mut self.collision_groups);
-                    s
-                }
-                Record::HangingLamp(l) => {
-                    let r = LampRecord {
-                        light_flags: l.light_flags,
-                        fixed_bones: &l.fixed_bones,
-                        custom_data: custom.as_ref(),
-                        transform: x,
-                        bone_state: state,
-                    };
-                    let Some(s) = shell::hanging_lamp(&model, &r, materials).map_err(named)? else {
-                        continue;
-                    };
-                    s
-                }
-                _ => shell::skeleton_object(&model, skeleton.flags, x, state, materials)
-                    .map_err(named)?,
-            };
-            self.add_shell(o.id, &shell, &model).map_err(named)?;
+            self.models.insert(o.id, model);
+        }
+        for o in objects.iter().filter(|o| o.online) {
+            self.spawn_shell(o.id, &o.record)?;
         }
         Ok(())
+    }
+
+    /// `shells` 1, 7: object `object` spawns from its record `record`
+    /// (online at the start, or coming online later, offline-simulation.md
+    /// 6.3: built from its records): its shell built by its kind from the
+    /// model read at loading, then activated. Whether one was built: none
+    /// for an object of another kind, without a model, one already with a
+    /// shell, or whose model the level did not read. The build's fatal
+    /// errors (9) are errors.
+    pub fn spawn_shell(&mut self, object: u16, record: &ObjectRecord) -> io::Result<bool> {
+        if self.shell(object).is_some() {
+            return Ok(false);
+        }
+        let Some(model) = self.models.get(&object) else {
+            return Ok(false);
+        };
+        let model = model.clone().map_err(invalid)?;
+        let h = &record.header;
+        let named = |e: io::Error| invalid(format!("{}: {e}", h.name.as_str()));
+        let materials = &self.materials;
+        let (custom, skeleton) = match &record.object {
+            Record::PhysicsObject(p) => (&p.object.custom_data, &p.skeleton),
+            Record::HangingLamp(l) => (&l.object.custom_data, &l.skeleton),
+            Record::SkeletonObject(s) => (&s.object.custom_data, &s.skeleton),
+            _ => return Ok(false),
+        };
+        // Custom data that is not LTX text has no keys (our choice).
+        let custom = ltx::parse(custom.as_bytes()).ok();
+        let x = transform(h.position, h.angles);
+        let state = bone_state(skeleton);
+        let shell = match &record.object {
+            Record::PhysicsObject(p) => {
+                let r = PhysicsRecord {
+                    physics_type: p.physics_type,
+                    mass: p.mass,
+                    fixed_bones: &p.fixed_bones,
+                    skeleton_flags: p.skeleton.flags,
+                    startup_animation: &p.skeleton.startup_animation,
+                    custom_data: custom.as_ref(),
+                    transform: x,
+                    bone_state: state,
+                };
+                let Some(mut s) = shell::physics_object(&model, &r, materials).map_err(named)?
+                else {
+                    return Ok(false);
+                };
+                shell::apply_parts_keys(&mut s, &model, &mut self.collision_groups);
+                s
+            }
+            Record::HangingLamp(l) => {
+                let r = LampRecord {
+                    light_flags: l.light_flags,
+                    fixed_bones: &l.fixed_bones,
+                    custom_data: custom.as_ref(),
+                    transform: x,
+                    bone_state: state,
+                };
+                let Some(s) = shell::hanging_lamp(&model, &r, materials).map_err(named)? else {
+                    return Ok(false);
+                };
+                s
+            }
+            _ => shell::skeleton_object(&model, skeleton.flags, x, state, materials)
+                .map_err(named)?,
+        };
+        self.add_shell(object, &shell, &model).map_err(named)?;
+        Ok(true)
+    }
+
+    /// Object `object`'s destroying deletes its shell (script API L 6, a
+    /// physics object's; a hanging lamp's and a skeleton object's taken
+    /// alike, TODO(#1446)): out of the world with its per-step actions and
+    /// its place on the resting list (physics-world.md 4.3, 4.4), its
+    /// bodies and joints with it. Whether a shell was deleted.
+    pub fn destroy_shell(&mut self, object: u16) -> bool {
+        let Some(k) = self.shells.iter().position(|s| s.object == object) else {
+            return false;
+        };
+        let s = self.shells.remove(k);
+        if let Some(LevelBody::Shell(body)) = self.world.remove(s.id) {
+            self.world.solver_mut().delete_shell(body);
+        }
+        self.changed_shells.retain(|&c| c != k);
+        for c in &mut self.changed_shells {
+            if *c > k {
+                *c -= 1;
+            }
+        }
+        true
     }
 
     /// Activates object `object`'s shell built from `model` (`shells` 2.1):
@@ -497,6 +558,13 @@ impl LevelPhysics {
             poses: Vec::new(),
         });
         Ok(())
+    }
+
+    /// Whether object `object` builds a shell when it spawns: one of the
+    /// kinds with a shell whose model the level read (a physics object
+    /// whose physics type builds none excepted).
+    pub fn builds_shell(&self, object: u16) -> bool {
+        self.models.get(&object).is_some_and(Result::is_ok)
     }
 
     /// The objects with a shell, in the order they were built.

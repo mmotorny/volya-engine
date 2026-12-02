@@ -291,6 +291,14 @@ impl OdeSolver {
         s
     }
 
+    /// Deletes an activated shell (its object destroyed): its group goes,
+    /// with its bodies and joints. Not while a step's contacts are made.
+    pub fn delete_shell(&mut self, shell: OdeShell) {
+        if shell.serial == self.serial {
+            self.remove_group(shell.group);
+        }
+    }
+
     /// Sets a hinge's motor on its axis (script API Y 5.3): its maximum force
     /// and target velocity.
     pub fn set_hinge_motor(&mut self, joint: JointId, force: f32, velocity: f32) {

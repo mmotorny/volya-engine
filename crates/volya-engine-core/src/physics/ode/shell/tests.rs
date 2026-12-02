@@ -222,3 +222,37 @@ fn the_blend_turns_along_the_shorter_arc() {
         assert!(near(&blend(&c, &c, 0.3), &c), "{angles:?}");
     }
 }
+
+/// script-api-object-binders.md 6 and physics-world.md 4.3, 4.4: a
+/// destroyed object's shell is deleted, its bodies and joint with it, its
+/// per-step actions and its place on the resting list too; the world steps
+/// on, and a shell built again from the same record is as the first was.
+#[test]
+fn a_destroyed_objects_shell_is_deleted_with_its_actions() {
+    let shell = door_shell(SKELETON_ACTIVE);
+    let mut world: World<OdeShell, OdeSolver> =
+        World::new(OdeSolver::new(), INITIAL_STEP, LIBRARY_ITERATIONS, -100.0);
+    let params = *world.params();
+    let s = world.solver_mut().activate_shell(&params, &shell);
+    let joint = s.joints().next().unwrap().1;
+    let first = s.body(world.solver(), 1).unwrap();
+    let id = world.add(s);
+    world.activate(id).unwrap();
+    world.constant_force(id, [0.0, 1.0, 0.0], 10.0, 1000);
+    world.step(0, 0);
+    let s = world.remove(id).unwrap();
+    assert_eq!(world.resting_count(id), None);
+    world.solver_mut().delete_shell(s);
+    assert_eq!(world.solver().hinge_param(joint, param::LO_STOP), None);
+    // The constant force went with it: stepping on acts on nothing.
+    for _ in 0..3 {
+        world.step(0, 0);
+    }
+    assert!(world.get(id).is_none() && !world.is_active(id));
+    let again = world.solver_mut().activate_shell(&params, &shell);
+    let body = again.body(world.solver(), 1).unwrap();
+    assert_eq!(
+        (body.position, body.mass, body.enabled),
+        (first.position, first.mass, first.enabled)
+    );
+}

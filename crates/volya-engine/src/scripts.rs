@@ -478,6 +478,9 @@ pub fn level_frame(
             physics.borrow_mut().shells.remove(id);
         }
     }
+    // Script API L 6: a physics object's shell is deleted after its
+    // binder's `net_destroy`.
+    level.delete_destroyed_shells();
     // Script API J: then the server objects of the objects that left the
     // simulation, and of those script API K's `release` took from it.
     scripts

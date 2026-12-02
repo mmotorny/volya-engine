@@ -414,6 +414,13 @@ pub struct LevelScreen {
     /// What switched in the simulation since the scripts last took it
     /// ([`LevelScreen::take_script_changes`]).
     script_changes: Changes,
+    /// The startup animations of the objects with a shell
+    /// (physics-shells.md 7), played as each spawns.
+    startup_animations: StartupAnimations,
+    /// The objects destroyed whose shells are deleted after the scripts'
+    /// destroying of them (script API L 6), at the latest before the next
+    /// update's physics ([`LevelScreen::delete_destroyed_shells`]).
+    destroyed_shells: Vec<u16>,
     /// The object the player's use action targeted since last taken
     /// ([`LevelScreen::take_used`]).
     used: Option<u16>,
@@ -1912,11 +1919,14 @@ pub struct NewGameLoad {
     /// The physics world, made under `st_client_spawning`, shared with
     /// the scripts.
     physics: Option<Rc<RefCell<LevelPhysics>>>,
-    /// The startup animations of the physics objects with a shell whose
-    /// model has motions (physics-shells.md 7), read with the objects: the
-    /// instance, its model, the model's motions and the animation's name.
-    startup_animations: Vec<(usize, usize, crate::core::motion_playback::Motions, String)>,
+    startup_animations: StartupAnimations,
 }
+
+/// The startup animations of the physics objects with a shell whose model
+/// has motions (physics-shells.md 7), read with the objects, by instance:
+/// its model, the model's motions and the animation's name.
+type StartupAnimations =
+    HashMap<usize, (usize, Arc<crate::core::motion_playback::Motions>, String)>;
 
 /// The zone objects of `level_objects` (zone-idle-effects.md 1.1: the
 /// records of the class ids its behaviours cover), each with its section
@@ -2689,10 +2699,13 @@ impl NewGameLoad {
                     }
                 }
                 // physics-shells.md 7: the startup animation of a physics
-                // object with a shell whose model has motions.
+                // object with a shell whose model has motions, online now
+                // or later (each model's motions read once).
                 let physics = physics.borrow();
+                let mut read: HashMap<usize, Arc<crate::core::motion_playback::Motions>> =
+                    HashMap::new();
                 for (k, i) in spawned.instances.iter().enumerate() {
-                    if physics.shell_of(i.id).is_none() {
+                    if !physics.builds_shell(i.id) {
                         continue;
                     }
                     let Some(o) = level_objects.iter().find(|o| o.id == i.id) else {
@@ -2708,14 +2721,21 @@ impl NewGameLoad {
                         continue;
                     }
                     let name = p.skeleton.startup_animation.to_string();
-                    let motions = crate::level_motions::model_motions(
-                        tree,
-                        data,
-                        &dir,
-                        loaded,
-                        &spawned.names,
-                    )?;
-                    (self.startup_animations).push((k, i.model, motions, name));
+                    let motions = match read.get(&i.model) {
+                        Some(m) => m.clone(),
+                        None => {
+                            let m = Arc::new(crate::level_motions::model_motions(
+                                tree,
+                                data,
+                                &dir,
+                                loaded,
+                                &spawned.names,
+                            )?);
+                            read.insert(i.model, m.clone());
+                            m
+                        }
+                    };
+                    (self.startup_animations).insert(k, (i.model, motions, name));
                 }
                 drop(physics);
                 self.spawned = Some(spawned);
@@ -3139,6 +3159,8 @@ impl NewGameLoad {
             sound_data: self.sound,
             fatal: None,
             script_changes: Changes::default(),
+            startup_animations: HashMap::new(),
+            destroyed_shells: Vec::new(),
             used: None,
             crosshair: CrosshairRecord::default(),
             take_dist,
@@ -3226,7 +3248,9 @@ impl NewGameLoad {
         // first update's target rather than the initial 0.5.
         screen.objects_gathered();
         screen.attach_head_callbacks();
-        screen.spawn_shells(startup_animations)?;
+        screen.startup_animations = startup_animations;
+        let shells: Vec<u16> = screen.physics.borrow().shell_objects().collect();
+        screen.spawn_shells(&shells)?;
         Ok(screen)
     }
 }
@@ -3647,6 +3671,9 @@ impl LevelScreen {
         // The climbing states' clock is the footsteps' step clock
         // (climbing.md, conventions): the global clock.
         self.player.set_step_clock(self.global_ms as u32);
+        // The shells of the objects destroyed last frame are gone before
+        // this frame's physics.
+        self.delete_destroyed_shells();
         // physics-shells.md 8.2: the objects' frame updates read their
         // shells before the frame's steps (physics-world.md 2.1).
         tracing::info_span!("engine.physics").in_scope(|| {
@@ -4776,6 +4803,9 @@ impl LevelScreen {
             }
         }
         for &id in changes.offline.iter().chain(&changes.removed) {
+            // Its counterpart destroyed (offline-simulation.md 6.3), its
+            // shell goes after the scripts' destroying.
+            self.destroyed_shells.push(id);
             self.lights.object_offline(id);
             self.attached_items.holder_gone(id);
             self.character_placements.remove(&id);
@@ -4873,6 +4903,58 @@ impl LevelScreen {
         if changed {
             self.placements = Arc::new(placements);
         }
+        // physics-shells.md 1, 7: the objects coming online spawn with
+        // their shells, built from their records as they stand
+        // (offline-simulation.md 6.3); a build's fatal error is fatal.
+        let mut built = Vec::new();
+        {
+            let mut physics = self.physics.borrow_mut();
+            for &id in &changes.online {
+                let Some(o) = sim.object(id) else {
+                    continue;
+                };
+                // One destroyed and not yet deleted goes first.
+                if let Some(i) = self.destroyed_shells.iter().position(|&d| d == id) {
+                    self.destroyed_shells.remove(i);
+                    if physics.destroy_shell(id)
+                        && let Some(&k) = self.instances.get(&id)
+                    {
+                        self.motions.destroyed(k);
+                    }
+                }
+                match physics.spawn_shell(id, &o.record) {
+                    Ok(true) => built.push(id),
+                    Ok(false) => {}
+                    Err(e) => {
+                        self.fatal.get_or_insert(e.to_string());
+                    }
+                }
+            }
+        }
+        drop(shared);
+        if let Err(e) = self.spawn_shells(&built) {
+            self.fatal.get_or_insert(e.to_string());
+        }
+    }
+
+    /// physics-shells.md: the shells of the objects destroyed since the
+    /// last call deleted ([`LevelPhysics::destroy_shell`]), their
+    /// instances' playbacks and bone callbacks with them. The scripts call
+    /// it after their destroying of the objects (script API L 6: a physics
+    /// object's binder's `net_destroy` runs while its shell exists); the
+    /// level's next update calls it before its physics.
+    pub fn delete_destroyed_shells(&mut self) {
+        if self.destroyed_shells.is_empty() {
+            return;
+        }
+        let mut physics = self.physics.borrow_mut();
+        for id in self.destroyed_shells.drain(..) {
+            if physics.destroy_shell(id)
+                && let Some(&k) = self.instances.get(&id)
+            {
+                self.motions.destroyed(k);
+            }
+        }
     }
 
     /// The level's dynamic light records, for the sources that create and
@@ -4958,39 +5040,42 @@ impl LevelScreen {
         Ok(true)
     }
 
-    /// physics-shells.md 7, 8.1: the spawn's part of the shells built
-    /// at the start: each startup animation played as a looping cycle (a
-    /// name the model's motions lack plays nothing, TODO(#939)), the bones
-    /// computed at once, the first call of the bone callbacks re-placing
-    /// the bodies at the bones' poses, the object's transform read back
-    /// from an active shell (7); the callbacks attached to the bones drawn
-    /// (8.1). An instance whose shell has one element and whose model
-    /// plays no motion is drawn unposed: its one bone with a callback,
-    /// the root, keeps its pose, and the others are computed from it.
-    fn spawn_shells(
-        &mut self,
-        startup_animations: Vec<(usize, usize, crate::core::motion_playback::Motions, String)>,
-    ) -> io::Result<()> {
+    /// physics-shells.md 7, 8.1: the spawn's part of the shells just built
+    /// for objects `shells` (at the start, or as they come online): each
+    /// startup animation played as a looping cycle (a name the model's
+    /// motions lack plays nothing, TODO(#939)), the bones computed at once,
+    /// the first call of the bone callbacks re-placing the bodies at the
+    /// bones' poses, the object's transform read back from an active shell
+    /// (7); the callbacks attached to the bones drawn (8.1). An instance
+    /// whose shell has one element and whose model plays no motion is
+    /// drawn unposed: its one bone with a callback, the root, keeps its
+    /// pose, and the others are computed from it.
+    fn spawn_shells(&mut self, shells: &[u16]) -> io::Result<()> {
         use crate::core::motion_playback::{Clock, Start};
         let clock = Clock {
             time_global: self.global_ms as u32,
             frame: self.frame as u32,
         };
         let mut animated = std::collections::HashSet::new();
-        for (k, model, motions, name) in startup_animations {
-            let Some(cycle) = motions.cycle(&name) else {
+        for id in shells {
+            let Some(&k) = self.instances.get(id) else {
                 continue;
             };
-            let a = self.motions.animate(k, model, || Ok(motions))?;
+            let Some((model, motions, name)) = self.startup_animations.get(&k) else {
+                continue;
+            };
+            let Some(cycle) = motions.cycle(name) else {
+                continue;
+            };
+            let a = self.motions.animate_shared(k, *model, motions);
             (a.play_cycle(cycle, Start::mixing(None), clock))
                 .map_err(|e| invalid(e.to_string()))?;
             animated.insert(k);
         }
         let objects = &self.world.objects;
         let mut physics = self.physics.borrow_mut();
-        let shells: Vec<u16> = physics.shell_objects().collect();
         let mut pose = Vec::new();
-        for id in shells {
+        for &id in shells {
             let Some(&k) = self.instances.get(&id) else {
                 continue;
             };
@@ -6444,6 +6529,8 @@ impl LevelScreen {
             sound_data: None,
             fatal: None,
             script_changes: Changes::default(),
+            startup_animations: HashMap::new(),
+            destroyed_shells: Vec::new(),
             used: None,
             crosshair: CrosshairRecord::default(),
             take_dist: 2.0,

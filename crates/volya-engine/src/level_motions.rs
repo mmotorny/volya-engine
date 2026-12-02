@@ -205,6 +205,34 @@ impl LevelMotions {
         Ok(self.animated[instance].as_mut().expect("just made"))
     }
 
+    /// Instance `instance`'s playbacks, made with `motions`, model
+    /// `model`'s, the first time a model plays.
+    pub fn animate_shared(
+        &mut self,
+        instance: usize,
+        model: usize,
+        motions: &Arc<Motions>,
+    ) -> &mut AnimatedModel {
+        let motions = self.loaded.entry(model).or_insert_with(|| motions.clone());
+        self.animated[instance].get_or_insert_with(|| AnimatedModel::new(motions.clone()))
+    }
+
+    /// Instance `instance`'s object was destroyed: its playbacks and its
+    /// shell's bone callbacks go with it, so a counterpart made again starts
+    /// afresh.
+    pub fn destroyed(&mut self, instance: usize) {
+        if let Some(a) = self.animated.get_mut(instance) {
+            *a = None;
+        }
+        if let Some(p) = self.bone_poses.get_mut(instance) {
+            p.clear();
+        }
+        if self.shell_callbacks.remove(&instance).is_some() {
+            self.shell_order.retain(|&i| i != instance);
+        }
+        self.shells_changed = true;
+    }
+
     /// Attaches the head callback to instance `instance`'s head bone
     /// (head-bone-turning.md 2), replacing any it had.
     pub fn attach_head_callback(&mut self, instance: usize, callback: HeadCallback) {
