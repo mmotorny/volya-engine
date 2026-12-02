@@ -12,8 +12,6 @@
 //! script error naming the issue:
 //! - the cover searches (TODO(#1869)) over the level's cover points
 //!   (#1867) with the cover evaluators' values (#1849);
-//! - the best weapon's rating against an enemy (TODO(#1211), raised by the
-//!   inventory);
 //! - the weapon's jam and hand state, and the line-of-fire test
 //!   (TODO(#1132));
 //! - the player's sight watcher (TODO(#1819));

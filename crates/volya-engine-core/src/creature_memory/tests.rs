@@ -26,6 +26,9 @@ struct Object {
     killer: Option<u16>,
     parent: Option<u16>,
     destroying: bool,
+    /// The stalker's item test takes it.
+    item: bool,
+    inaccessible: bool,
 }
 
 #[derive(Default)]
@@ -74,8 +77,8 @@ impl World for Objects {
     fn wounded(&self, id: u16) -> bool {
         self.get(id).wounded
     }
-    fn accessible(&self, _: u16) -> bool {
-        true
+    fn accessible(&self, id: u16) -> bool {
+        !self.get(id).inaccessible
     }
     fn position(&self, id: u16) -> [f32; 3] {
         self.get(id).position
@@ -91,6 +94,9 @@ impl World for Objects {
     }
     fn killer(&self, id: u16) -> Option<u16> {
         self.get(id).killer
+    }
+    fn stalker_item(&mut self, id: u16) -> Result<bool, String> {
+        Ok(self.get(id).item)
     }
 }
 
@@ -531,4 +537,115 @@ fn seen_allies_share() {
         Ok(None)
     );
     assert_eq!(m.danger.dangers, vec![danger]);
+}
+
+const RIFLE: u16 = 6;
+const PISTOL: u16 = 7;
+
+/// 7, S 8.3: a stalker's item choice takes the nearest object its item
+/// test takes, never a stalker; the list is made anew at each update.
+#[test]
+fn a_stalker_chooses_the_nearest_item() {
+    let c = stalker();
+    let mut w = world();
+    let item = |x: f32| Object {
+        item: true,
+        position: [x, 0.0, 0.0],
+        ..Default::default()
+    };
+    w.o.insert(RIFLE, item(8.0));
+    w.o.insert(PISTOL, item(3.0));
+    w.o.get_mut(&FRIEND).unwrap().item = true;
+    let mut g = GroupMemory::default();
+    let mut m = Memory::new(Some(32), None, None);
+    for id in [FRIEND, CORPSE, RIFLE, PISTOL] {
+        seen(&mut g, id, 10);
+    }
+    m.update(&c, &mut g, &mut w, 10).unwrap();
+    assert_eq!(
+        m.items.candidates,
+        vec![RIFLE, PISTOL],
+        "no stalker, no corpse"
+    );
+    assert_eq!(m.items.chosen, Some(PISTOL), "the nearest");
+    w.o.get_mut(&PISTOL).unwrap().item = false;
+    m.update(&c, &mut g, &mut w, 20).unwrap();
+    assert_eq!(
+        (m.items.candidates.clone(), m.items.chosen),
+        (vec![RIFLE], Some(RIFLE))
+    );
+    w.o.get_mut(&RIFLE).unwrap().inaccessible = true;
+    m.choose_item(&c, &mut w);
+    assert_eq!(m.items.chosen, None, "dropped when not accessible");
+    w.o.get_mut(&RIFLE).unwrap().inaccessible = false;
+    m.update(&c, &mut g, &mut w, 30).unwrap();
+    m.forget(RIFLE);
+    assert_eq!(
+        (m.items.candidates.len(), m.items.chosen),
+        (0, None),
+        "destroyed"
+    );
+    // Squared distances below 10⁻⁷ are 0.001: equal, so the first.
+    w.o.get_mut(&PISTOL).unwrap().item = true;
+    w.o.get_mut(&PISTOL).unwrap().position = [0.0001, 0.0, 0.0];
+    w.o.get_mut(&RIFLE).unwrap().position = [0.0002, 0.0, 0.0];
+    g.forget(RIFLE);
+    seen(&mut g, RIFLE, 40);
+    m.update(&c, &mut g, &mut w, 40).unwrap();
+    assert_eq!(m.items.chosen, Some(PISTOL));
+    m.reinit();
+    assert_eq!(m.items, ItemChoice::default());
+}
+
+/// 7: a monster's item choice takes the first accessible body.
+#[test]
+fn a_monster_chooses_the_first_body() {
+    let c = Creature {
+        monster: true,
+        human: false,
+        bit: ALL_BITS,
+        ..stalker()
+    };
+    let mut w = world();
+    let body = Object {
+        living: true,
+        position: [9.0, 0.0, 0.0],
+        ..Default::default()
+    };
+    w.o.insert(RIFLE, body.clone());
+    w.o.insert(
+        PISTOL,
+        Object {
+            item: true,
+            ..Default::default()
+        },
+    );
+    let mut g = GroupMemory::default();
+    let mut m = Memory::new(Some(32), None, None);
+    for id in [PISTOL, RIFLE, CORPSE] {
+        seen(&mut g, id, 10);
+    }
+    m.update(&c, &mut g, &mut w, 10).unwrap();
+    assert_eq!(m.items.candidates, vec![RIFLE, CORPSE], "bodies only");
+    assert_eq!(m.items.chosen, Some(RIFLE), "the first, not the nearest");
+}
+
+/// 5.3 step 5: a re-choice that changes the enemy tells the creature.
+#[test]
+fn a_change_of_enemy_is_told() {
+    let c = stalker();
+    let mut w = world();
+    let mut g = GroupMemory::default();
+    let mut m = Memory::new(Some(32), None, None);
+    m.update(&c, &mut g, &mut w, 10).unwrap();
+    assert!(!m.enemy.changed, "none to none");
+    seen(&mut g, BANDIT, 20);
+    m.update(&c, &mut g, &mut w, 20).unwrap();
+    assert!(m.enemy.changed && m.enemy.enemy == Some(BANDIT));
+    m.enemy.changed = false;
+    m.update(&c, &mut g, &mut w, 30).unwrap();
+    assert!(!m.enemy.changed, "kept");
+    w.o.get_mut(&BANDIT).unwrap().alive = false;
+    m.update(&c, &mut g, &mut w, 40).unwrap();
+    assert!(m.enemy.changed && m.enemy.enemy.is_none(), "none included");
 }

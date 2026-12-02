@@ -7,13 +7,12 @@
 use std::cell::RefCell;
 use std::rc::Rc;
 
-use volya_engine_core::config::PathAliases;
 use volya_engine_core::console::{Console, ConsoleFiles};
 use volya_engine_formats::ltx;
 use volya_engine_formats::model::transform;
 
 use super::ensure;
-use super::files::{FSGAME, Tree};
+use super::files::Tree;
 use super::services::run;
 use crate::dialogs::DialogsAndTrade;
 use crate::files::FileSystem;
@@ -46,6 +45,14 @@ pub const SECTIONS: &[(&str, Check)] = &[
     ("7 ammunition", ammunition),
     ("8 other item members", other_items),
     ("8.4 best_weapon", best_weapon),
+    ("8.3 the item memory", item_memory),
+    ("8.3 best_item", best_item),
+    ("8.5 the weapon rating", weapon_rating),
+    (
+        "8.4 best_weapon against an enemy",
+        best_weapon_against_an_enemy,
+    ),
+    ("8.4 seen weapons", seen_weapons),
     ("8.6 the campfire novice", campfire_novice),
     ("SZ 5.2.1 a dropped item's enabling", dropped_enabling),
     ("9 worked example", worked_example),
@@ -164,7 +171,11 @@ immunities_sect = outfit_immunities\r\n\
 wound_immunity = 1\r\nradiation_immunity = 1\r\ntelepatic_immunity = 1\r\n\
 chemical_burn_immunity = 1\r\nexplosion_immunity = 1\r\nfire_wound_immunity = 1\r\n\
 [inventory_box]\r\nclass = O_INVBOX\r\n\
-[dog]\r\npanic_threshold = 0.1\r\n",
+[dog]\r\npanic_threshold = 0.1\r\nef_weapon_type = 2\r\n\
+[rank_0]\r\navailable_items = wpn_pm, wpn_bm16\r\n\
+[rank_1]\r\navailable_items = mp_wpn_ak74\r\n\
+[rank_2]\r\navailable_items = \r\n[rank_3]\r\navailable_items = \r\n\
+[rank_4]\r\navailable_items = \r\n",
     stalker_section!()
 );
 
@@ -226,12 +237,14 @@ fn message(e: Error) -> String {
 /// a global `obj(id)` giving handles, the owners, a box and the items
 /// lying in the world.
 fn state() -> Result<State, String> {
+    // The evaluation functions' files for the weapon rating (8.5).
     let tree = Rc::new(Tree(
         [("gamedata/scripts/_g.script".to_owned(), Vec::new())]
             .into_iter()
+            .chain(super::evaluation_functions::files())
             .collect(),
     ));
-    let aliases = PathAliases::parse(FSGAME, "").map_err(|e| e.to_string())?;
+    let aliases = super::evaluation_functions::aliases()?;
     let mut s = Scripts::new(tree.clone(), &aliases, Prefix::Default).map_err(message)?;
     let console = Console::new(ConsoleFiles {
         default_controls: Vec::new(),
@@ -1119,5 +1132,225 @@ pub fn worked_example() -> Result<(), String> {
          eq(obj(107):get_ammo_in_magazine(), 0, 'slot 2 unloaded')\n\
          eq(stalker:object('wpn_ak74'):id(), 107, 'object(k)')\n\
          eq(stalker:marked_dropped(obj(107)), false, 'not marked')",
+    )
+}
+
+/// Makes object `id` lie where the item memory finds it (8.3): seen by
+/// creatures, its spawn data's state flags `flags`, on vertex 0 of a
+/// level graph.
+fn lying(t: &State, id: u16, flags: u32) {
+    let mut objects = t.objects.borrow_mut();
+    if objects.level_graph.is_none() {
+        objects.level_graph = Some(super::level::grid());
+    }
+    if let Some(o) = objects.get_mut(id) {
+        o.seen_by_creatures = true;
+        o.state_flags = flags;
+        o.level_vertex = 0;
+    }
+}
+
+/// Both state-flag bits the item memory reads (8.3): useful, AI locations.
+const FOUND: u32 = 0x20 | 0x80;
+
+fn item_test(t: &State, id: u16) -> Result<bool, String> {
+    let ctx = t.s.inventory_context().map_err(message)?;
+    crate::inventory::stalker_item_test(&ctx, STALKER, id)
+}
+
+/// 8.3: the stalker's item test of a rifle lying in the world: the common
+/// test's flags, covering by a comparable carried weapon (ammunition,
+/// condition, type, rank) and a weapon in no rank.
+pub fn item_memory() -> Result<(), String> {
+    let mut t = state()?;
+    let rifle = ObjectClass::Named("CWeaponAK74");
+    for id in [115, 116] {
+        (t.s.spawn_engine_object(rifle, data(id, "wpn_ak74", "WP_AK74")))
+            .map_err(|e| e.error.message)?;
+    }
+    ensure(!item_test(&t, 115)?, || "not seen by creatures".into())?;
+    lying(&t, 115, 0x80);
+    ensure(!item_test(&t, 115)?, || "the useful flag clear".into())?;
+    lying(&t, 115, 0x20);
+    ensure(!item_test(&t, 115)?, || "no AI locations".into())?;
+    lying(&t, 115, FOUND);
+    ensure(item_test(&t, 115)?, || "nothing carried".into())?;
+    // A pistol (type 5) is not comparable with a rifle (type 6).
+    let pistol = ObjectClass::Named("CWeaponPM");
+    (t.s.spawn_engine_object(pistol, data(120, "wpn_pm", "WP_PM"))).map_err(|e| e.error.message)?;
+    t.take(STALKER, 120)?;
+    ensure(item_test(&t, 115)?, || {
+        "a pistol doesn't cover a rifle".into()
+    })?;
+    // A carried rifle of the same rank covers it.
+    t.take(STALKER, 116)?;
+    ensure(!item_test(&t, 115)?, || "a carried rifle covers it".into())?;
+    // Conditions within 0.05: the same type and rank, so it covers; a
+    // worse one doesn't.
+    let set_condition = |t: &State, id: u16, condition: f32| {
+        let inventories = t.inventories();
+        let mut inventories = inventories.borrow_mut();
+        let owner = inventories.owner_mut(STALKER).expect("an owner");
+        if let Some(i) = owner.inventory.items.iter_mut().find(|i| i.id == id) {
+            i.condition = condition;
+        }
+    };
+    set_condition(&t, 116, 0.97);
+    ensure(!item_test(&t, 115)?, || "within 0.05: covered".into())?;
+    set_condition(&t, 116, 0.5);
+    ensure(item_test(&t, 115)?, || "a worse carried rifle".into())?;
+    // Not a weapon, or the bolt: no.
+    lying(&t, 103, FOUND);
+    ensure(!item_test(&t, 103)?, || "the bolt".into())?;
+    // A weapon in no rank fails a check.
+    lying(&t, 108, FOUND);
+    let failed = item_test(&t, 108);
+    ensure(failed.is_err(), || {
+        format!("the knife has no rank: {failed:?}")
+    })?;
+    let log = t.services.borrow().console.log().join("\n");
+    ensure(log.contains("cannot find rank for"), || log.clone())
+}
+
+/// 8.5: the rating of synthetic `WeaponEffectiveness` (value *k* at index
+/// *k*): a pistol (type 5, index 4) against a dog (type 2, index 1) at 10
+/// m (index 1), at 2 m (index 0), and against the player carrying a rifle
+/// (type 6, index 5) with enough rounds at 0 m, then without; against the
+/// stalker itself.
+pub fn weapon_rating() -> Result<(), String> {
+    let t = state()?;
+    let pistol = ObjectClass::Named("CWeaponPM");
+    let mut s = t.s;
+    (s.spawn_engine_object(pistol, data(120, "wpn_pm", "WP_PM"))).map_err(|e| e.error.message)?;
+    s.take_item(STALKER, 120).map_err(message)?;
+    let ctx = s.inventory_context().map_err(message)?;
+    let at = |id: u16, x: f32| {
+        if let Some(o) = t.objects.borrow_mut().get_mut(id) {
+            o.placement = transform([x, 0.0, 0.0], [0.0; 3]);
+        }
+    };
+    let rate = |enemy| crate::inventory::weapon_rating(&ctx, STALKER, enemy, 120);
+    at(DOG, 10.0);
+    ensure(rate(DOG)? == 148.0, || format!("10 m: {:?}", rate(DOG)))?;
+    at(DOG, 2.0);
+    ensure(rate(DOG)? == 147.0, || format!("2 m: {:?}", rate(DOG)))?;
+    s.take_item(PLAYER, 107).map_err(message)?;
+    ensure(rate(PLAYER)? == 159.0, || {
+        format!("the player: {:?}", rate(PLAYER))
+    })?;
+    run(
+        &mut s,
+        "unload",
+        &format!("{PRELUDE}obj(107):unload_magazine()"),
+    )?;
+    ensure(rate(PLAYER)? == 144.0, || {
+        format!("no rounds: {:?}", rate(PLAYER))
+    })?;
+    // Against itself: its pistol in slot 1 has 8 rounds, above 8 / 10.
+    ensure(rate(STALKER)? == 156.0, || {
+        format!("itself: {:?}", rate(STALKER))
+    })
+}
+
+/// Gives stalker `STALKER` the enemy `enemy` and the item memory's list
+/// `items`.
+fn remember(t: &mut State, enemy: Option<u16>, items: &[u16]) -> Result<(), String> {
+    if !t.objects.borrow().senses.creatures.contains_key(&STALKER) {
+        t.s.senses_come_online(STALKER).map_err(message)?;
+    }
+    let mut objects = t.objects.borrow_mut();
+    let s = (objects.senses.creatures.get_mut(&STALKER)).ok_or("no senses")?;
+    s.memory.enemy.enemy = enemy;
+    s.memory.items.candidates = items.to_vec();
+    Ok(())
+}
+
+/// 8.4 with an enemy: the carried weapons by their rating, kept while the
+/// rating stays, chosen again when the enemy changes.
+pub fn best_weapon_against_an_enemy() -> Result<(), String> {
+    let mut t = state()?;
+    let pistol = ObjectClass::Named("CWeaponPM");
+    let ammo = ObjectClass::Unnamed(class_id(b"AMMO"));
+    (t.s.spawn_engine_object(pistol, data(120, "wpn_pm", "WP_PM"))).map_err(|e| e.error.message)?;
+    (t.s.spawn_engine_object(ammo, data(121, "ammo_9x18_fmj", "AMMO")))
+        .map_err(|e| e.error.message)?;
+    t.take(STALKER, 120)?;
+    t.s.spawn_ammunition(121, 20).map_err(message)?;
+    t.take(STALKER, 121)?;
+    if let Some(o) = t.objects.borrow_mut().get_mut(DOG) {
+        o.placement = transform([10.0, 0.0, 0.0], [0.0; 3]);
+    }
+    t.lua(
+        "no enemy",
+        "eq(stalker:best_weapon():id(), 120, 'the pistol')",
+    )?;
+    remember(&mut t, Some(DOG), &[])?;
+    // Stored 5 (its type); rated 148 now: chosen again, stored 148.
+    t.lua(
+        "a dog",
+        "eq(stalker:best_weapon():id(), 120, 'the pistol again')",
+    )?;
+    // The rifle rates 184, but the pistol's rating stays: kept.
+    t.take(STALKER, 107)?;
+    t.lua(
+        "kept",
+        "eq(stalker:best_weapon():id(), 120, 'kept while rated the same')",
+    )?;
+    t.inventories().borrow_mut().enemy_changed(STALKER);
+    t.lua(
+        "changed",
+        "eq(stalker:best_weapon():id(), 107, 'the rifle, rated higher')",
+    )?;
+    let ctx = t.s.inventory_context().map_err(message)?;
+    let choice = crate::inventory::weapon_choice(&ctx, STALKER);
+    ensure(
+        choice.killing == Some(107) && choice.to_take.is_none(),
+        || format!("{choice:?}"),
+    )
+}
+
+/// 8.4 steps 3 and 4: with nothing usable carried, a ready rifle the
+/// stalker has seen becomes the weapon to take and `best_weapon()` nil; an
+/// empty one, with its ammunition seen, the weapon and the ammunition to
+/// take.
+pub fn seen_weapons() -> Result<(), String> {
+    let mut t = state()?;
+    lying(&t, 107, FOUND);
+    lying(&t, 109, FOUND);
+    remember(&mut t, None, &[107])?;
+    t.lua("seen", "eq(stalker:best_weapon(), nil, 'nothing carried')")?;
+    let ctx = t.s.inventory_context().map_err(message)?;
+    let choice = crate::inventory::weapon_choice(&ctx, STALKER);
+    ensure(
+        choice.to_take == Some(107) && choice.ammo_to_take.is_none(),
+        || format!("a ready rifle: {choice:?}"),
+    )?;
+    t.lua("empty", "obj(107):unload_magazine()")?;
+    remember(&mut t, None, &[107])?;
+    t.lua("seen", "eq(stalker:best_weapon(), nil, 'nothing carried')")?;
+    let choice = crate::inventory::weapon_choice(&ctx, STALKER);
+    ensure(choice.to_take.is_none(), || {
+        format!("not ready: {choice:?}")
+    })?;
+    remember(&mut t, None, &[107, 109])?;
+    t.lua("seen", "eq(stalker:best_weapon(), nil, 'nothing carried')")?;
+    let choice = crate::inventory::weapon_choice(&ctx, STALKER);
+    ensure(
+        choice.to_take == Some(107) && choice.ammo_to_take == Some(109),
+        || format!("its ammunition seen: {choice:?}"),
+    )
+}
+
+/// 8.3: `best_item()` gives a fighter's selection.
+pub fn best_item() -> Result<(), String> {
+    let mut t = state()?;
+    remember(&mut t, None, &[107])?;
+    if let Some(s) = t.objects.borrow_mut().senses.creatures.get_mut(&STALKER) {
+        s.memory.items.chosen = Some(107);
+    }
+    t.lua(
+        "chosen",
+        "eq(stalker:best_item():id(), 107, 'its selection')\n\
+         eq(box:best_item(), nil, 'not a fighter')",
     )
 }

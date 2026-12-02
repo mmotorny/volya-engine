@@ -4,15 +4,17 @@
 //! What a creature remembers and chooses
 //! (docs/behavior/creature-memory.md, CH-15; section numbers are its): the
 //! group's seen, sound and hit records (2.2, 3), the memory update that
-//! feeds them to the enemy and danger choices (4), the enemy choice (5.1 –
-//! 5.3) and the danger choice (6). The engine answers what the choices ask
-//! of the objects through [`World`].
+//! feeds them to the enemy, item and danger choices (4), the enemy choice
+//! (5.1 – 5.3), the danger choice (6) and the item choice (7, with
+//! docs/behavior/script-api-inventory.md 8.3's item memory, cited as S).
+//! The engine answers what the choices ask of the objects through
+//! [`World`].
 //!
 //! Not here: the coordinator's combat set and its assignments (5.4: a
 //! stalker joins the set as its combat planner starts; the assignments
-//! are TODO(#1856)), the
-//! item choice (7, TODO(#1211)), the monsters' own memories (8,
-//! TODO(#1809)) and the saved state (9, TODO(#1810)).
+//! are TODO(#1856)), the grenade danger of an explosive offered to a
+//! stalker's item choice (6.2, TODO(#1873)), the monsters' own
+//! memories (8, TODO(#1809)) and the saved state (9, TODO(#1810)).
 
 /// A level vertex none (3.1: −1).
 pub const NO_VERTEX: u32 = u32::MAX;
@@ -461,6 +463,10 @@ pub struct EnemyChoice {
     pub see_check: bool,
     pub last_enemy_time: u32,
     pub last_enemy: Option<u16>,
+    /// Set when a re-choice takes another enemy than the current one, none
+    /// included (5.3 step 5: the creature is told); the creature clears it
+    /// as it is told.
+    pub changed: bool,
 }
 
 impl Default for EnemyChoice {
@@ -472,8 +478,17 @@ impl Default for EnemyChoice {
             see_check: true,
             last_enemy_time: 0,
             last_enemy: None,
+            changed: false,
         }
     }
+}
+
+/// The item choice (7; S 8.3's item memory): the list of candidates and
+/// the selection.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ItemChoice {
+    pub candidates: Vec<u16>,
+    pub chosen: Option<u16>,
 }
 
 /// What the memory asks of the objects, for one creature.
@@ -511,6 +526,9 @@ pub trait World {
     fn enemy_callback(&mut self, id: u16) -> Result<bool, String>;
     /// A dead living object's killer (6.2).
     fn killer(&self, id: u16) -> Option<u16>;
+    /// The stalker's item test of the object (7; S 8.3: the common test,
+    /// then the stalker's own).
+    fn stalker_item(&mut self, id: u16) -> Result<bool, String>;
 }
 
 /// The creature a memory belongs to.
@@ -541,6 +559,7 @@ pub struct Memory {
     pub hit_capacity: i32,
     pub enemy: EnemyChoice,
     pub danger: DangerChoice,
+    pub items: ItemChoice,
     pub last_hitter: Option<u16>,
 }
 
@@ -576,6 +595,7 @@ impl Memory {
     pub fn reinit(&mut self) {
         self.enemy = EnemyChoice::default();
         self.danger.clear();
+        self.items = ItemChoice::default();
         self.last_hitter = None;
     }
 
@@ -584,6 +604,10 @@ impl Memory {
         self.enemy.candidates.retain(|&c| c != id);
         if self.enemy.enemy == Some(id) {
             self.enemy.enemy = None;
+        }
+        self.items.candidates.retain(|&c| c != id);
+        if self.items.chosen == Some(id) {
+            self.items.chosen = None;
         }
         self.danger.forget(id);
     }
@@ -664,10 +688,47 @@ impl Memory {
         Ok(false)
     }
 
-    /// Offers an object to the item choice (4, 7): the item choice is
-    /// TODO(#1211), and so is the grenade danger of an offered explosive
-    /// (6.2).
-    fn offer_item(&mut self, _id: u16) {}
+    /// Offers an object to the item choice (4, 7; S 8.3 step 2): added
+    /// once, at the end, when the creature's item test takes it: a
+    /// monster's takes an accessible dead living object (a body), a
+    /// stalker's is [`World::stalker_item`]. The grenade danger of an
+    /// offered explosive (6.2) is TODO(#1873).
+    fn offer_item(&mut self, c: &Creature, w: &mut impl World, id: u16) -> Result<(), String> {
+        if self.items.candidates.contains(&id) {
+            return Ok(());
+        }
+        let taken = if c.monster {
+            w.accessible(id) && w.living(id) && !w.alive(id)
+        } else {
+            w.stalker_item(id)?
+        };
+        if taken {
+            self.items.candidates.push(id);
+        }
+        Ok(())
+    }
+
+    /// The item choice's update (7; S 8.3 step 3): the candidate of the
+    /// smallest value, the first of equal ones, none without one; a
+    /// monster's values are 0, a stalker's the squared distance (0.001
+    /// below 10⁻⁷). Then the selection is dropped when it is not
+    /// accessible (S 8.3: believed in the same update, while the creature
+    /// is alive, as every update is).
+    pub fn choose_item(&mut self, c: &Creature, w: &mut impl World) {
+        let mut best: Option<(u16, f32)> = None;
+        for &id in &self.items.candidates {
+            let v = if c.monster {
+                0.0
+            } else {
+                let d2 = distance_squared(c.position, w.position(id));
+                if d2 < 1e-7 { 0.001 } else { d2 }
+            };
+            if best.is_none_or(|(_, b)| v < b) {
+                best = Some((id, v));
+            }
+        }
+        self.items.chosen = best.map(|(id, _)| id).filter(|&id| w.accessible(id));
+    }
 
     /// The danger a record offers (6.2).
     fn offer_danger(&mut self, d: Danger) {
@@ -733,14 +794,15 @@ impl Memory {
         });
         let combat = c.combat && !c.monster;
         self.enemy.candidates.clear();
+        self.items.candidates.clear();
         if c.vision {
             self.feed_seen(c, group, w)?;
         }
         self.feed_sounds(c, group, w, combat)?;
         self.feed_hits(c, group, w, combat)?;
         self.choose_enemy(c, group, w, now)?;
-        // Step 8, the coordinator's redistribution, is TODO(#1856); step
-        // 9's item choice is TODO(#1211).
+        // Step 8, the coordinator's redistribution, is TODO(#1856).
+        self.choose_item(c, w);
         self.danger.update(now);
         Ok(())
     }
@@ -775,7 +837,7 @@ impl Memory {
                 continue;
             }
             if c.monster || !w.stalker(o) {
-                self.offer_item(o);
+                self.offer_item(c, w, o)?;
             }
         }
         Ok(())
@@ -875,7 +937,7 @@ impl Memory {
             return Ok(());
         }
         if c.monster || !w.stalker(o) {
-            self.offer_item(o);
+            self.offer_item(c, w, o)?;
         }
         Ok(())
     }
@@ -944,7 +1006,11 @@ impl Memory {
                 }
             };
             // Step 5: a stalker told of a change clears two values of its
-            // own, unestablished (CH-17, CH-18).
+            // own, unestablished (CH-17, CH-18); S 8.4 names one: the best
+            // weapon's mark "chosen".
+            if chosen != e {
+                self.enemy.changed = true;
+            }
             self.enemy.enemy = chosen;
         }
         if let Some(e) = self.enemy.enemy {

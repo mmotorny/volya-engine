@@ -465,7 +465,7 @@ pub struct Stalker {
     pub head_pitch: f32,
     /// Its memory's choices, which its planner reads
     /// (docs/behavior/stalker-planner.md 1.2), as its memory update left
-    /// them (CH-15, [`senses`]); the item choice is TODO(#1211).
+    /// them (CH-15, [`senses`]).
     pub choices: Choices,
     /// The objects its touch sense touches (stalker-planner.md 1.2, 5.1
     /// step 4): nothing touches yet (TODO(#1821)).
@@ -666,6 +666,10 @@ pub struct GameObject {
     /// Bit 0x01 of its spawn data's flags, "local" (sav.md 7.2), as the
     /// engine gives it ([`EngineState::local`]).
     pub local: bool,
+    /// Its spawn data's object state flags (sav.md 7.4.1), as the engine
+    /// gives it ([`EngineState::state_flags`]): the item memory reads bits
+    /// 0x20 and 0x80 (script-api-inventory.md 8.3).
+    pub state_flags: u32,
     /// A bloodsucker's invisibility flag (6.5).
     pub invisible: Option<bool>,
     /// Whether its spatial index entry's kind word has the seen-by-creatures
@@ -753,6 +757,7 @@ impl GameObject {
             client_updated_at: None,
             model_less: false,
             local: false,
+            state_flags: 0,
             invisible: class.is(BLOODSUCKER).then_some(false),
             seen_by_creatures: kinds.has(Kinds::FIGHTER),
             model_box: None,
@@ -939,6 +944,8 @@ pub struct EngineState {
     /// Bit 0x10 of its spawn record's object state flags
     /// (creature-vision.md 4.3).
     pub seen_by_creatures: bool,
+    /// Its spawn record's object state flags (sav.md 7.4.1).
+    pub state_flags: u32,
     /// Its model's bounding box ([`GameObject::model_box`]).
     pub model_box: Option<([f32; 3], [f32; 3])>,
     /// A creature's hit state ([`GameObject::hits`]).
@@ -1063,6 +1070,7 @@ impl GameObjects {
             object.visual = state.visual;
             object.model_less = state.model_less;
             object.local = state.local;
+            object.state_flags = state.state_flags;
             object.seen_by_creatures |= state.seen_by_creatures;
             object.model_box = state.model_box;
             object.hits = state.hits;

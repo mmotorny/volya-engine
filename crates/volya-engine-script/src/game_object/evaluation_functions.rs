@@ -242,11 +242,14 @@ fn evaluate(
             "",
         ));
     }
+    let no_slot_weapons = HashMap::new();
     let mut answers = Answers {
-        ctx,
+        services: &ctx.services,
+        flag: &ctx.fatal,
         objects: &objects,
         simulation: &simulation,
         system: &system,
+        slot_weapons: &no_slot_weapons,
     };
     store.value(number, &mut answers).map_err(|e| match e {
         ef::Error::Objects(e) | ef::Error::Unestablished(e) => e,
@@ -285,11 +288,14 @@ pub(crate) fn online(
     let objects = ctx.objects.borrow();
     let system = ctx.physics.borrow().system.clone().unwrap_or_default();
     let simulation = HashMap::new();
+    let no_slot_weapons = HashMap::new();
     let mut answers = Answers {
-        ctx,
+        services: &ctx.services,
+        flag: &ctx.fatal,
         objects: &objects,
         simulation: &simulation,
         system: &system,
+        slot_weapons: &no_slot_weapons,
     };
     let v = match classes {
         None => store.user_value(number, &mut answers),
@@ -301,12 +307,66 @@ pub(crate) fn online(
     })
 }
 
+/// The weapon rating (8.1; script API S 8.5): function 61 with stalker
+/// `member` as the online member, `enemy` as the online enemy and `weapon`
+/// as the online member's item, the enemy's item and the simulation set
+/// cleared; the store made first. `slot_weapons` are the weapons in the
+/// enemy's slots with enough rounds (function 43's, 5.2), which the
+/// caller, holding the inventories, gives.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn weapon_rating(
+    store: &RefCell<Option<Store>>,
+    files: &RefCell<FileSystem>,
+    services: &RefCell<EngineServices>,
+    flag: &RefCell<Option<String>>,
+    objects: &GameObjects,
+    system: &Config,
+    (member, enemy, weapon): (u16, u16, u16),
+    slot_weapons: Vec<u16>,
+) -> Result<f32, String> {
+    make_store(store, files, services, flag)?;
+    let mut store = store.borrow_mut();
+    let store = store
+        .as_mut()
+        .ok_or_else(|| "the evaluation functions' store isn't made".to_owned())?;
+    store.set_parameters(ef::Parameters {
+        online: ef::ParameterSet {
+            member: Some(member),
+            enemy: Some(enemy),
+            member_item: Some(weapon),
+            enemy_item: None,
+        },
+        simulation: ef::ParameterSet::default(),
+    });
+    let simulation = HashMap::new();
+    let slot_weapons = HashMap::from([(enemy, slot_weapons)]);
+    let mut answers = Answers {
+        services,
+        flag,
+        objects,
+        simulation: &simulation,
+        system,
+        slot_weapons: &slot_weapons,
+    };
+    // The file's values are single precision, and so is their sum (4.4).
+    (store.user_value(61, &mut answers))
+        .map(|v| v as f32)
+        .map_err(|e| match e {
+            ef::Error::Objects(e) | ef::Error::Unestablished(e) => e,
+            e => fatal(services, flag, &e.to_string(), ""),
+        })
+}
+
 /// The objects' answers (5.2, 5.3).
 struct Answers<'a> {
-    ctx: &'a Context,
+    services: &'a RefCell<EngineServices>,
+    flag: &'a RefCell<Option<String>>,
     objects: &'a GameObjects,
     simulation: &'a HashMap<u16, SimulationObject>,
     system: &'a Config,
+    /// The weapons in an online inventory owner's slots with enough
+    /// rounds (5.2, function 24), where the caller gives them.
+    slot_weapons: &'a HashMap<u16, Vec<u16>>,
 }
 
 /// The categories of 5.3's rows.
@@ -328,7 +388,7 @@ fn todo(what: &str) -> String {
 
 impl Answers<'_> {
     fn fatal(&self, description: &str, argument: &str) -> String {
-        fatal(&self.ctx.services, &self.ctx.fatal, description, argument)
+        fatal(self.services, self.flag, description, argument)
     }
 
     fn online(&self, id: u16) -> Result<&GameObject, String> {
@@ -417,8 +477,8 @@ impl Answers<'_> {
         };
         let class_id = cp1251::decode(&id_text(class_id));
         Err(failed_check(
-            &self.ctx.services,
-            &self.ctx.fatal,
+            self.services,
+            self.flag,
             "false",
             &text,
             &class_id,
@@ -609,8 +669,9 @@ impl Objects for Answers<'_> {
         }
     }
 
-    fn slot_weapons_with_enough_rounds(&mut self, _: u16) -> Result<Vec<u16>, String> {
-        Err(todo("the weapons in an inventory owner's slots"))
+    fn slot_weapons_with_enough_rounds(&mut self, id: u16) -> Result<Vec<u16>, String> {
+        (self.slot_weapons.get(&id).cloned())
+            .ok_or_else(|| todo("the weapons in an inventory owner's slots"))
     }
 
     fn referred_item(&mut self, _: u16) -> Result<Option<u16>, String> {

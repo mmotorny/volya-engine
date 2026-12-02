@@ -404,6 +404,13 @@ impl cm::World for World<'_> {
         self.with(id, |o| o.entity.as_ref().and_then(|e| e.killer))
             .flatten()
     }
+    fn stalker_item(&mut self, id: u16) -> Result<bool, String> {
+        // A state without the inventory has nothing a stalker could take.
+        match self.s.inventory_context() {
+            Ok(ctx) => crate::inventory::stalker_item_test(&ctx, self.me, id),
+            Err(_) => Ok(false),
+        }
+    }
 }
 
 impl World<'_> {
@@ -810,6 +817,12 @@ impl Scripts {
         if let Some(g) = objects.borrow_mut().senses.groups.get_mut(&key) {
             g.memory = group;
         }
+        // A change of enemy told (CM 5.3 step 5): the best weapon's mark
+        // "chosen" is cleared (script-api-inventory.md 8.4).
+        if std::mem::take(&mut senses.memory.enemy.changed) {
+            let inventories = objects.borrow().inventories();
+            inventories.borrow_mut().enemy_changed(id);
+        }
         // The choices the stalker's planner reads (stalker-planner.md 1.2).
         if let Some(s) = (objects.borrow_mut().get_mut(id)).and_then(|o| o.stalker.as_mut()) {
             let e = &senses.memory.enemy;
@@ -818,6 +831,7 @@ impl Scripts {
                 s.choices.enemy_chosen_at = e.last_enemy_time;
             }
             s.choices.danger = senses.memory.danger.chosen.is_some();
+            s.choices.item = senses.memory.items.chosen;
         }
         updated.map_err(|e| self.error_of(e))
     }

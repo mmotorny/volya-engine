@@ -1644,6 +1644,7 @@ pub fn engine_state(
         model_less,
         local: object.record.header.flags & 0x01 != 0,
         seen_by_creatures: object.record.object.object_block().state_flags & 0x10 != 0,
+        state_flags: object.record.object.object_block().state_flags,
         model_box: object
             .model
             .map(|(m, _)| (m.header.box_min, m.header.box_max)),

@@ -30,6 +30,7 @@ use volya_engine_core::character::inventory::{
     Place, SLOT_COUNT,
 };
 use volya_engine_core::config::{Config, value};
+use volya_engine_core::evaluation_functions::Store;
 use volya_engine_formats::cp1251;
 use volya_engine_formats::object::Kind;
 
@@ -37,7 +38,7 @@ use crate::classes::ObjectMaker;
 use crate::dialogs::{DialogsAndTrade, TradeParameters, trade};
 use crate::files::{FileSystem, IniFile};
 use crate::game_object::members::Handle;
-use crate::game_object::{GameObject, GameObjects, Kinds, ObjectClass};
+use crate::game_object::{CREATURE_CLASSES, GameObject, GameObjects, Kinds, ObjectClass};
 use crate::loader::Scripts;
 use crate::object_factory::class_id;
 use crate::services::{EngineServices, Fatal, report_fatal};
@@ -200,6 +201,14 @@ impl Inventories {
         std::mem::take(&mut self.events)
     }
 
+    /// Stalker `id`'s enemy choice took another enemy (8.4): its best
+    /// weapon's mark "chosen" is cleared.
+    pub(crate) fn enemy_changed(&mut self, id: u16) {
+        if let Some(b) = self.best_weapons.get_mut(&id) {
+            b.chosen = false;
+        }
+    }
+
     /// The owner whose inventory holds item `item` (its holder).
     pub fn holder(&self, item: u16) -> Option<u16> {
         (self.owners.iter())
@@ -245,17 +254,14 @@ impl Inventories {
     }
 }
 
-/// A stalker's best-weapon state (8.4). Its remembered pick-ups are never
-/// set: only steps 3 and 4 set them, from the item memory, which stays
-/// empty while no fighter perceives (TODO(#1211)).
+/// A stalker's best-weapon state (8.4).
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 struct BestWeapon {
     weapon: Option<u16>,
     /// The stored rating.
     rating: f32,
-    /// The mark "chosen": clear when made (believed), and only a change of
-    /// the enemy choice's enemy clears it, which none makes here
-    /// (TODO(#1211)).
+    /// The mark "chosen": clear when made (believed); a change of the
+    /// enemy choice's enemy clears it ([`Inventories::enemy_changed`]).
     chosen: bool,
     /// The killing item the update recorded (stalker-combat.md 3.3): the
     /// best weapon step 2 found.
@@ -285,6 +291,8 @@ pub(crate) struct Context {
     pub files: Rc<RefCell<FileSystem>>,
     pub dialogs: Option<Rc<RefCell<DialogsAndTrade>>>,
     pub fatal: Rc<RefCell<Option<String>>>,
+    /// The store of evaluation functions (8.5), the game object basics'.
+    pub evaluation_store: Rc<RefCell<Option<Store>>>,
 }
 
 type Results = Result<Vec<Value>, String>;
@@ -320,6 +328,23 @@ impl Context {
     /// A failed check (`console-log` 3.8): fatal.
     fn failed_check(&self, function: &str, description: &str) -> String {
         self.report(function, line!(), description, &[])
+    }
+
+    /// A failed check of `expression` with a message (`console-log` 3.8):
+    /// fatal.
+    fn check_failed(&self, function: &str, expression: &str, description: &str) -> String {
+        report_fatal(
+            &self.services,
+            &self.fatal,
+            Fatal {
+                function,
+                file: file!(),
+                line: line!(),
+                expression,
+                description,
+                arguments: &[],
+            },
+        )
     }
 
     fn system(&self) -> Rc<Config> {
@@ -983,9 +1008,15 @@ fn raw(ctx: &Context, maker: &ObjectMaker, args: &[Value]) -> Results {
                 || class_kind(&c.system, object).is_some_and(|(_, class)| class == "O_INVBOX");
             boolean(inv_box && !c.objects.iter().any(|o| o.parent == Some(id)))
         }
-        // 8.3: no fighter perceives, so every item memory's list stays
-        // empty and its selection none (TODO(#1211)).
-        "best_item" => one(Value::Nil),
+        // 8.3: a fighter's item memory's selection.
+        "best_item" => {
+            let object = c.object(id)?;
+            let chosen = (object.kinds.has(Kinds::FIGHTER))
+                .then(|| c.objects.senses.creatures.get(&id))
+                .flatten()
+                .and_then(|s| s.memory.items.chosen);
+            one(c.handle(chosen))
+        }
         "best_weapon" => {
             let object = c.object(id)?;
             if !object.kinds.has(Kinds::STALKER) || health(object) <= 0.0 {
@@ -1314,25 +1345,71 @@ fn usable(c: &mut Call, id: u16) -> Result<bool, String> {
     Ok(ammunition_types(&c.system, &section).is_empty() || ammo_total(c, id)? != 0)
 }
 
-/// Stalker `id`'s best weapon brought up to date (8.4), with no enemy
-/// chosen (`best_enemy()` nil): the keep needs no rating, the carried
-/// weapons are valued by their type, and the item memory the later steps
-/// walk is empty (TODO(#1211)). With an enemy the steps that rate weapons
-/// against it are TODO(#1211): a script error.
-fn best_weapon(c: &mut Call, id: u16) -> Result<Option<u16>, String> {
-    let enemy = (c.objects.senses.creatures.get(&id)).and_then(|s| s.memory.enemy.enemy);
-    if enemy.is_some() {
-        return Err(
-            "best_weapon: the weapon rating against an enemy is not available yet (TODO(#1211))"
-                .into(),
-        );
+/// The weapons in owner `id`'s slots with enough rounds (8.5, input 43):
+/// those whose `get_ammo_total()` is above their `ammo_mag_size` divided
+/// by 10 (integer division); none without an inventory.
+fn slot_weapons_with_enough_rounds(c: &mut Call, id: u16) -> Result<Vec<u16>, String> {
+    let Some(owner) = c.state.owners.get(&id) else {
+        return Ok(Vec::new());
+    };
+    let slotted: Vec<(u16, u16)> = (owner.inventory.items.iter())
+        .filter(|i| matches!(i.place, Place::Slot(_)) && is_weapon(i))
+        .map(|i| (i.id, i.config.ammo_mag_size))
+        .collect();
+    let mut weapons = Vec::new();
+    for (weapon, size) in slotted {
+        if ammo_total(c, weapon)? > u32::from(size / 10) {
+            weapons.push(weapon);
+        }
     }
+    Ok(weapons)
+}
+
+/// The rating of `weapon` for stalker `stalker` against `enemy` (8.5).
+fn rating(c: &mut Call, stalker: u16, enemy: u16, weapon: u16) -> Result<f32, String> {
+    let slot_weapons = slot_weapons_with_enough_rounds(c, enemy)?;
+    crate::game_object::evaluation_functions::weapon_rating(
+        &c.ctx.evaluation_store,
+        &c.ctx.files,
+        &c.ctx.services,
+        &c.ctx.fatal,
+        c.objects,
+        &c.system,
+        (stalker, enemy, weapon),
+        slot_weapons,
+    )
+}
+
+/// Whether owner `id` carries ammunition of a weapon of section `weapon`
+/// (8.3, 8.4): an item of its list of all items whose section is one of
+/// the weapon's ammunition types.
+fn carries_ammunition_of(c: &Call, id: u16, weapon: &str) -> bool {
+    let types = ammunition_types(&c.system, weapon);
+    (c.state.owners.get(&id))
+        .is_some_and(|o| (o.inventory.items.iter()).any(|i| types.contains(&i.config.section)))
+}
+
+/// The `ef_weapon_type` of item `id`'s section (8.4).
+fn item_weapon_type(c: &Call, id: u16) -> u32 {
+    let section = (c.state.item(id)).map(|i| i.config.section.clone());
+    weapon_type(&c.system, &section.unwrap_or_default())
+}
+
+/// Stalker `id`'s best weapon brought up to date (8.4), against its enemy
+/// (`best_enemy()`, or itself without one).
+fn best_weapon(c: &mut Call, id: u16) -> Result<Option<u16>, String> {
+    let (enemy, list) = match c.objects.senses.creatures.get(&id) {
+        Some(s) => (s.memory.enemy.enemy, s.memory.items.candidates.clone()),
+        None => (None, Vec::new()),
+    };
+    let against = enemy.unwrap_or(id);
     let state = c.state.best_weapons.get(&id).copied().unwrap_or_default();
-    // Step 1: with no enemy, kept while usable.
+    // Step 1: kept while usable; with an enemy, while its rating stays.
     if state.chosen
         && let Some(weapon) = state.weapon
         && c.objects.get(weapon).is_some()
         && usable(c, weapon)?
+        && (enemy.is_none() || (rating(c, id, against, weapon)? - state.rating).abs() < 0.00001)
     {
         return Ok(Some(weapon));
     }
@@ -1346,26 +1423,331 @@ fn best_weapon(c: &mut Call, id: u16) -> Result<Option<u16>, String> {
         ammo_to_take: None,
     };
     let items: Vec<u16> = c.owner(id)?.inventory.items.iter().map(|i| i.id).collect();
-    for item in items {
+    for &item in &items {
         if !usable(c, item)? {
             continue;
         }
-        let kind = |c: &Call, i: u16| {
-            let section = (c.state.item(i)).map(|i| i.config.section.clone());
-            weapon_type(&c.system, &section.unwrap_or_default())
+        let v = match enemy {
+            None => item_weapon_type(c, item) as f32,
+            Some(_) => rating(c, id, against, item)?,
         };
-        let v = kind(c, item) as f32;
         let taken = v - best.rating >= 0.00001
             || ((v - best.rating).abs() < 0.00001
-                && best.weapon.is_none_or(|b| kind(c, item) > kind(c, b)));
+                && (best.weapon)
+                    .is_none_or(|b| item_weapon_type(c, item) > item_weapon_type(c, b)));
         if taken {
             best.weapon = Some(item);
             best.killing = Some(item);
             best.rating = v;
         }
     }
+    if best.weapon.is_some() {
+        c.state.best_weapons.insert(id, best);
+        return Ok(best.weapon);
+    }
+    // Step 3: the item memory's objects that are items passing the common
+    // test.
+    let mut seen = Vec::new();
+    for &o in &list {
+        if c.is_item(o) && common_test(c, id, o)? {
+            seen.push(o);
+        }
+    }
+    for &o in &seen {
+        let item = c.item(o)?.clone();
+        let section = item.config.section.clone();
+        if is_weapon(&item) {
+            let ready = magazine(&item) > 0
+                || ammunition_types(&c.system, &section).is_empty()
+                || carries_ammunition_of(c, id, &section);
+            if !ready {
+                continue;
+            }
+            let r = rating(c, id, against, o)?;
+            if r > best.rating {
+                best.rating = r;
+                best.to_take = Some(o);
+            }
+        } else if item.config.class_id.kind() == Kind::Ammunition {
+            let weapon = items.iter().copied().find(|&w| {
+                (c.state.item(w)).is_some_and(|w| {
+                    is_weapon(w)
+                        && ammunition_types(&c.system, &w.config.section).contains(&section)
+                })
+            });
+            let Some(weapon) = weapon else { continue };
+            let r = rating(c, id, against, weapon)?;
+            if r > best.rating {
+                best.rating = r;
+                best.weapon = Some(weapon);
+                best.ammo_to_take = Some(o);
+            }
+        }
+    }
+    // Step 4: the weapons with known ammunition.
+    if best.to_take.is_none() && best.ammo_to_take.is_none() {
+        for &o in &seen {
+            let item = c.item(o)?.clone();
+            if !is_weapon(&item) {
+                continue;
+            }
+            let types = ammunition_types(&c.system, &item.config.section);
+            let known = list.iter().copied().find(|&a| {
+                c.is_item(a)
+                    && (c.objects.get(a))
+                        .and_then(section_of)
+                        .is_some_and(|s| types.contains(&s))
+            });
+            if !types.is_empty() && known.is_none() {
+                continue;
+            }
+            let r = rating(c, id, against, o)?;
+            if r > best.rating {
+                if types.is_empty() {
+                    // Not reached: step 3 takes such a weapon as ready.
+                    return Err(format!(
+                        "best_weapon: the ammunition to take for a weapon without ammunition \
+                         types is unestablished (TODO(#1206)): {}",
+                        item.config.section
+                    ));
+                }
+                best.rating = r;
+                best.to_take = Some(o);
+                best.ammo_to_take = known;
+            }
+        }
+    }
     c.state.best_weapons.insert(id, best);
     Ok(best.weapon)
+}
+
+/// Whether object `o` uses AI locations (8.3): the creatures and the
+/// grenades always; the bolt, the physics objects, the restrictors and
+/// the anomalous zones never; every other object when its spawn data's
+/// state flags had bit 0x80.
+fn uses_ai_locations(system: &Config, o: &GameObject) -> bool {
+    let named = |n: &str| matches!(o.class, ObjectClass::Named(c) if c == n);
+    let creature = matches!(o.class, ObjectClass::Named(c) if CREATURE_CLASSES.contains(&c));
+    if creature || named("CF1") || named("CRGD5") {
+        return true;
+    }
+    let bolt = class_kind(system, o).is_some_and(|(_, class)| class == "II_BOLT");
+    if bolt
+        || named("CPhysicObject")
+        || named("CSpaceRestrictor")
+        || o.kinds.has(Kinds::ANOMALOUS_ZONE)
+    {
+        return false;
+    }
+    o.state_flags & 0x80 != 0
+}
+
+/// The artefact classes (M 2.2).
+const ARTEFACT_CLASSES: [&str; 12] = [
+    "CBastArtefact",
+    "CBlackDrops",
+    "CBlackGraviArtefact",
+    "CDummyArtefact",
+    "CElectricBall",
+    "CFadedBall",
+    "CGalantineArtefact",
+    "CGraviArtefact",
+    "CMercuryBall",
+    "CRustyHairArtefact",
+    "CThornArtefact",
+    "CZudaArtefact",
+];
+
+/// Whether item `id` answers that it is useful (8.3): ammunition while it
+/// holds a round, an eatable while it may be taken and has portions left
+/// (believed the portions), never the bolt, every other item while its
+/// section's `can_take` holds (true when absent). The grenades' and
+/// artefacts' answers are unestablished (TODO(#1874)).
+fn answers_useful(c: &mut Call, id: u16) -> Result<bool, String> {
+    let class = c.object(id)?.class;
+    let thrown = matches!(class, ObjectClass::Named("CF1" | "CRGD5"));
+    let artefact = matches!(class, ObjectClass::Named(n) if ARTEFACT_CLASSES.contains(&n));
+    if thrown || artefact {
+        return Err(format!(
+            "the item memory: whether a grenade or an artefact is useful is unestablished \
+             (TODO(#1874)): object {id}"
+        ));
+    }
+    let item = c.item(id)?.clone();
+    let can_take =
+        (c.system.get(&item.config.section, "can_take").flatten()).is_none_or(value::bool);
+    if item.config.is_bolt() {
+        Ok(false)
+    } else if item.config.class_id.kind() == Kind::Ammunition {
+        Ok(rounds(c, &item)? >= 1)
+    } else if of_class(&item, &EATABLE_ITEMS) {
+        let portions = item
+            .portions
+            .or(item.config.eatable.map(|e| e.eat_portions_num));
+        Ok(can_take && portions != Some(0))
+    } else {
+        Ok(can_take)
+    }
+}
+
+/// Whether object `o`'s position and level vertex are accessible to
+/// fighter `fighter` (X 5); everything is without a level graph (our
+/// choice, as the scripts' `accessible`).
+fn accessible_to(objects: &mut GameObjects, fighter: u16, o: u16) -> bool {
+    let Some((p, k)) = objects.get(o).map(|x| (position_of(x), x.level_vertex)) else {
+        return false;
+    };
+    (objects.with_restrictions(fighter, |g, r, _| {
+        r.accessible_vertex(g, k) && r.accessible_position(g, p)
+    }))
+    .unwrap_or(true)
+}
+
+fn position_of(o: &GameObject) -> [f32; 3] {
+    let m = o.placement;
+    [m[3][0], m[3][1], m[3][2]]
+}
+
+/// The item memory's common test of object `id` for fighter `fighter`
+/// (8.3). The fighter's engine flag is unestablished: taken as clear
+/// (TODO(#1874)).
+fn common_test(c: &mut Call, fighter: u16, id: u16) -> Result<bool, String> {
+    let Some(o) = c.objects.get(id) else {
+        return Ok(false);
+    };
+    let valid =
+        (c.objects.level_graph.as_ref()).is_some_and(|g| (o.level_vertex as usize) < g.ai.len());
+    let passes = o.seen_by_creatures
+        && c.object(fighter)?.parent.is_none()
+        && uses_ai_locations(&c.system, o)
+        && valid
+        && accessible_to(c.objects, fighter, id);
+    if !passes {
+        return Ok(false);
+    }
+    if !c.is_item(id) {
+        return Ok(true);
+    }
+    let flag = c.object(id)?.state_flags & 0x20 != 0;
+    Ok(flag && answers_useful(c, id)?)
+}
+
+/// The rank of a weapon of section `section` (8.3): the first *k* of the
+/// sections `rank_0` … `rank_4` whose `available_items` text holds the
+/// section's name; in none, a failed check (believed fatal).
+fn rank(c: &Call, section: &str) -> Result<u32, String> {
+    for k in 0..5u32 {
+        let text = (c.system.read(&format!("rank_{k}"), "available_items"))
+            .map_err(|e| c.ctx.failed_check("rank", &e.to_string()))?;
+        if text.contains(section) {
+            return Ok(k);
+        }
+    }
+    Err(c
+        .ctx
+        .check_failed("rank", "res!=-1", "cannot find rank for"))
+}
+
+/// Whether carried item `carried` covers the seen weapon `seen` (8.3) for
+/// stalker `stalker`; `seen_rank` is the seen weapon's rank.
+fn covers(
+    c: &mut Call,
+    stalker: u16,
+    carried: u16,
+    seen: u16,
+    seen_rank: u32,
+) -> Result<bool, String> {
+    if carried == seen {
+        return Ok(false);
+    }
+    let Some(i) = c.state.item(carried).filter(|i| is_weapon(i)).cloned() else {
+        return Ok(false);
+    };
+    let w = c.item(seen)?.clone();
+    let ti = weapon_type(&c.system, &i.config.section);
+    let tw = weapon_type(&c.system, &w.config.section);
+    let comparable = match ti {
+        2..=4 => true,
+        1 | 5 | 9 | 10 => tw == ti,
+        6..=8 => (6..=8).contains(&tw),
+        // Disputed in review (always or never, TODO(#1206)): never here,
+        // as the spec's text states.
+        _ => false,
+    };
+    if !comparable {
+        return Ok(false);
+    }
+    let ai = carries_ammunition_of(c, stalker, &i.config.section);
+    let aw = carries_ammunition_of(c, stalker, &w.config.section);
+    Ok(if ai != aw {
+        ai
+    } else if (i.condition - w.condition).abs() >= 0.05 {
+        i.condition >= w.condition
+    } else if ti != tw {
+        ti > tw
+    } else {
+        rank(c, &i.config.section)? >= seen_rank
+    })
+}
+
+/// The stalker's item test of object `id` (8.3): the common test, then a
+/// weapon that no carried item covers and that the stalker can take. It
+/// asks for the weapon first, which gives the same answer. Unestablished,
+/// faked until TODO(#1874): the object's engine flag (clear), the
+/// carrying limit (never reached) and the test's effects on other kinds
+/// of object (none).
+fn stalker_item(c: &mut Call, stalker: u16, id: u16) -> Result<bool, String> {
+    let weapon = c
+        .objects
+        .get(id)
+        .is_some_and(|o| o.kinds.has(Kinds::WEAPON));
+    if !weapon || !common_test(c, stalker, id)? {
+        return Ok(false);
+    }
+    let section = c.item(id)?.config.section.clone();
+    let seen_rank = rank(c, &section)?;
+    let carried: Vec<u16> = (c.state.owners.get(&stalker))
+        .map(|o| o.inventory.items.iter().map(|i| i.id).collect())
+        .unwrap_or_default();
+    for i in carried {
+        if covers(c, stalker, i, id, seen_rank)? {
+            return Ok(false);
+        }
+    }
+    Ok((c.system.get(&section, "can_take").flatten()).is_none_or(value::bool))
+}
+
+/// The rating of `weapon` for stalker `stalker` against `enemy` (8.5).
+pub(crate) fn weapon_rating(
+    ctx: &Context,
+    stalker: u16,
+    enemy: u16,
+    weapon: u16,
+) -> Result<f32, String> {
+    let system = ctx.system();
+    let mut objects = ctx.objects.borrow_mut();
+    let mut state = ctx.state.borrow_mut();
+    let mut call = Call {
+        ctx,
+        objects: &mut objects,
+        state: &mut state,
+        system,
+    };
+    rating(&mut call, stalker, enemy, weapon)
+}
+
+/// Stalker `stalker`'s item test of object `id` (8.3), for its memory.
+pub(crate) fn stalker_item_test(ctx: &Context, stalker: u16, id: u16) -> Result<bool, String> {
+    let system = ctx.system();
+    let mut objects = ctx.objects.borrow_mut();
+    let mut state = ctx.state.borrow_mut();
+    let mut call = Call {
+        ctx,
+        objects: &mut objects,
+        state: &mut state,
+        system,
+    };
+    stalker_item(&mut call, stalker, id)
 }
 
 /// Stalker `id`'s best weapon renewed (8.4), with what the update recorded
@@ -1482,6 +1864,7 @@ impl Scripts {
             files: Rc::clone(&basics.files),
             dialogs: self.dialogs_state.as_ref().map(|d| d.shared_state()),
             fatal: self.fatal_flag(),
+            evaluation_store: Rc::clone(&basics.evaluation_store),
         };
         register(self, &ctx)?;
         self.inventory_state = Some(Registered { ctx });
