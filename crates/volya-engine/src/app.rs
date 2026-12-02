@@ -37,6 +37,7 @@ use crate::core::vfs::{self, Vfs};
 use crate::custom_statics::{self, CustomStatics};
 use crate::data::{Assets, GameData};
 use crate::draw::Ctx;
+use crate::game_log::GameLog;
 use crate::inventory_screen::{self, InventoryScreen, InventoryState};
 use crate::level::{GeometryKeeper, LevelScreen, LevelState, LevelWorld};
 use crate::level_physics::PhysicsSettings;
@@ -991,6 +992,8 @@ pub struct App {
     hud: Rc<RefCell<Hud>>,
     /// The custom statics' layout as drawn (3.4).
     custom_statics: CustomStatics,
+    /// The HUD's game log (hud-game-log.md), made empty with each level.
+    game_log: GameLog,
     /// The game's scripts, once the platform started them
     /// ([`App::start_scripts`]).
     scripts: Option<GameScripts>,
@@ -1230,6 +1233,7 @@ impl App {
             hint_line: HintLine::default(),
             hud: Rc::default(),
             custom_statics: CustomStatics::default(),
+            game_log: GameLog::default(),
             scripts: None,
             stereo_view: None,
             xr_eye_height: None,
@@ -1684,6 +1688,13 @@ impl App {
         self.hud_events(audio);
         // The scripts' `show()` and `hide()` (script API B 2.4).
         self.services.apply_console_window(&mut self.window);
+        // hud-game-log.md 3.1 step 3: the news delivered makes its line in
+        // the HUD's log.
+        if let Some(Phase::Level { level, .. }) = &mut self.phase {
+            for item in level.take_news_lines() {
+                self.game_log.deliver(item);
+            }
+        }
         // A fatal error the level met, or a placed effect's group
         // (particle-groups.md 2.3): the game ends with it.
         if let Some(Phase::Level { level, .. }) = &mut self.phase {
@@ -2454,6 +2465,11 @@ impl App {
                         {
                             self.failed.get_or_insert(e.message);
                         }
+                        // The game log is made with the HUD
+                        // (hud-game-log.md 2.1). TODO(#1687): whether its
+                        // lines survive loading or a level change; ours
+                        // start empty with each level.
+                        self.game_log = GameLog::default();
                         let interface = InventoryScreen::load(tree, data, video).and_then(|i| {
                             let fonts = self.assets.fonts(tree, data, video.height)?;
                             let pda = PdaWindow::load(tree, data, video, fonts)?;
@@ -3463,6 +3479,11 @@ impl App {
                 let hud = &mut self.hud.borrow_mut();
                 self.custom_statics
                     .draw(&mut ctx, &mut scene, resolution, hud)?;
+                // hud-game-log.md 2.2, 2.3: the game log over the HUD,
+                // updated whatever shows; not drawn while the PDA shows.
+                let pda_shown = pda.as_ref().is_some_and(|p| p.is_open());
+                let animations = level.level_lights().animations();
+                (self.game_log).frame(&mut ctx, &mut scene, animations, !pda_shown)?;
                 let mut scene = compose(scene, intro, overlay.as_ref(), &mut ctx)?;
                 // inventory-screen.md 3.1: over the rendered level.
                 if let (Some(screen), Some(character)) = (inventory, level.character()) {
@@ -4683,6 +4704,76 @@ mod tests {
         assert_eq!(game_saved(&app), None, "gone 3 s after the save");
         let scene = app.scene(&tree, Resolution::new(1024, 768)).unwrap();
         assert!(!(scene.sprites.iter()).any(|s| s.layer == crate::custom_statics::LAYER));
+    }
+
+    /// hud-game-log.md 3 and 4: a news item added to the player's news
+    /// makes its line in the log: its icon and text at the list's bottom
+    /// (7), the next line stacked under it; drawn over the inventory, not
+    /// while the PDA shows.
+    #[test]
+    fn news_shows_in_the_hud_game_log() {
+        let (tree, mut app, mut input, mut audio) = in_level_with_inventory();
+        let news = |text: &str| {
+            let mut item = crate::core::news::NewsItem::news(
+                crate::data::encode(text),
+                b"ui\\ui_iconsTotal".to_vec(),
+                [0.0, 94.0, 83.0, 47.0],
+                3000,
+            );
+            item.time = 63_471_533_400_000;
+            item
+        };
+        let Some(Phase::Level { level, .. }) = &mut app.phase else {
+            panic!("not in the level")
+        };
+        level.add_news_line(news("a\\nb"));
+        app.update(&tree, 32.0, &mut input, &mut audio);
+        let xga = Resolution::new(1024, 768);
+        let layer = |scene: &Scene| -> Vec<Sprite> {
+            (scene.sprites.iter())
+                .filter(|s| s.layer == crate::game_log::LAYER)
+                .cloned()
+                .collect()
+        };
+        let sprites = layer(&app.scene(&tree, xga).unwrap());
+        // The icon, then the glyphs of "05:30 a" and "b" on two text lines
+        // of the fixture font's 22: the line 44 high, at y = 635 - 44.
+        assert_eq!(sprites.len(), 1 + "05:30 ab".len(), "{sprites:?}");
+        let icon = &sprites[0];
+        assert_eq!(icon.corners[0], [15.0 - 0.5, 594.0 - 0.5], "{icon:?}");
+        assert_eq!(icon.corners[2], [64.0 - 0.5, 623.0 - 0.5], "{icon:?}");
+        let white = volya_engine_formats::ui::Color::WHITE;
+        assert!(sprites.iter().all(|s| s.color == white));
+        let left = |s: &Sprite| s.corners.iter().map(|c| c[0]).fold(f32::MAX, f32::min);
+        let top = |s: &Sprite| s.corners.iter().map(|c| c[1]).fold(f32::MAX, f32::min);
+        assert!((left(&sprites[1]) - 74.0).abs() <= 1.0, "{:?}", sprites[1]);
+        assert!((top(&sprites[1]) - 591.0).abs() <= 1.0, "{:?}", sprites[1]);
+        assert!((top(&sprites[8]) - 613.0).abs() <= 1.0, "{:?}", sprites[8]);
+
+        // A second line: the first moves up by its height + 3.
+        let Some(Phase::Level { level, .. }) = &mut app.phase else {
+            panic!("not in the level")
+        };
+        level.add_news_line(news("c"));
+        app.update(&tree, 48.0, &mut input, &mut audio);
+        let sprites = layer(&app.scene(&tree, xga).unwrap());
+        assert_eq!(sprites.len(), 2 + "05:30 ab05:30 c".len());
+        assert_eq!(sprites[0].corners[0][1], 594.0 - 32.0 - 0.5);
+
+        // Over the inventory; not while the PDA shows.
+        press(&mut input, Key::I);
+        app.update(&tree, 64.0, &mut input, &mut audio);
+        input.end_frame();
+        assert!(app.inventory_open());
+        assert!(!layer(&app.scene(&tree, xga).unwrap()).is_empty());
+        press(&mut input, Key::I);
+        app.update(&tree, 80.0, &mut input, &mut audio);
+        input.end_frame();
+        press(&mut input, Key::M);
+        app.update(&tree, 96.0, &mut input, &mut audio);
+        input.end_frame();
+        assert!(app.pda_open());
+        assert!(layer(&app.scene(&tree, xga).unwrap()).is_empty());
     }
 
     /// A frame's image as the platform hands it: one colour, 320 × 240.

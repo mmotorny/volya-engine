@@ -402,6 +402,15 @@ pub fn tree() -> MemVfs {
         br#"<w><game_saved x="100" y="730" width="800" height="30"><text font="graffiti22" r="240" g="217" b="182" a="255" align="c"/></game_saved></w>"#
             .into(),
     );
+    // The HUD's game log (hud-game-log.md 1.1).
+    add(
+        &format!("{c}ui/messages_window.xml"),
+        crate::game_log::tests::LIST_XML.into(),
+    );
+    add(
+        &format!("{c}ui/maingame_pda_msg.xml"),
+        crate::game_log::tests::LINE_XML.into(),
+    );
     add(
         &format!("{c}ui/ui_mm_save_dlg.xml"),
         save_load_dialog(true).into(),
@@ -559,6 +568,7 @@ pub fn tree() -> MemVfs {
     add(&format!("{t}ui/ui_global_map.dds"), dds(1024, 2048));
     add(&format!("{t}map/map_escape.dds"), dds(512, 1024));
     add(&format!("{t}ui/ui_old_textures.dds"), dds(1024, 1024));
+    add(&format!("{t}ui/ui_iconstotal.dds"), dds(1024, 1024));
     // The talk window (talk-window.md 1).
     add(&format!("{t}ui/ui_top_background.dds"), dds(1024, 32));
     add(&format!("{t}ui/ui_bottom_background.dds"), dds(1024, 32));

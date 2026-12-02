@@ -30,6 +30,7 @@ pub mod draw;
 #[cfg(test)]
 mod fixture;
 pub mod footsteps;
+pub mod game_log;
 pub mod inventory_screen;
 pub mod level;
 pub mod level_details;

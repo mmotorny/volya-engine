@@ -503,6 +503,10 @@ pub struct LevelScreen {
     info_portions: Option<SharedInfoPortions>,
     /// The player's news (game-news.md), shared with the scripts' story.
     news: SharedNews,
+    /// The news items added since the last call of
+    /// [`LevelScreen::take_news_lines`], for the HUD's news lines
+    /// (game-news.md 2.2 step 3).
+    news_lines: Vec<crate::core::news::NewsItem>,
     /// Where each of the objects' instances is drawn; `None` while it is
     /// not online. Shared with the scenes, replaced when it changes.
     placements: Arc<Vec<Option<Mat4>>>,
@@ -3281,6 +3285,7 @@ impl NewGameLoad {
             simulation,
             info_portions: Some(info_portions),
             news: self.news,
+            news_lines: Vec::new(),
             motions: crate::level_motions::LevelMotions::new(placements.len()),
             motion_channels,
             stalker_motions,
@@ -4616,6 +4621,17 @@ impl LevelScreen {
     /// The player's news (game-news.md), shared with the scripts' story.
     pub fn news(&self) -> &SharedNews {
         &self.news
+    }
+
+    /// News item `item` added to the player's news, handed on to the HUD
+    /// for its news line (game-news.md 2.2 step 3, hud-game-log.md 3.1).
+    pub fn add_news_line(&mut self, item: crate::core::news::NewsItem) {
+        self.news_lines.push(item);
+    }
+
+    /// The news items added since the last call, in order.
+    pub fn take_news_lines(&mut self) -> Vec<crate::core::news::NewsItem> {
+        std::mem::take(&mut self.news_lines)
     }
 
     /// The talk window's records (game-news.md 3), appended to the
@@ -6743,6 +6759,7 @@ impl LevelScreen {
             simulation: SharedSimulation::default(),
             info_portions: None,
             news: SharedNews::default(),
+            news_lines: Vec::new(),
             placements: Arc::new(Vec::new()),
             character_placements: HashMap::new(),
             motions: Default::default(),
