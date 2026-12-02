@@ -36,7 +36,9 @@ section (the section named in its spawn packet).
 
 **Checks.** The facts of section 6.5, the limits of the switch pass in 6.2 and the worked example of
 section 9.1 carry bracketed ids: [SW-*n*] and [LO0-*n*] name the checks of the dirty workspace's
-`checks/level-objects-split/` (`run_all.py`, which also runs `lo0.py`; decoders `sp.py`, `pres.py`).
+`checks/level-objects-split/` (`run_all.py`, which also runs `lo0.py`; decoders `sp.py`, `pres.py`); the
+joining of 7.2, the smart terrain and target of 7.3 and section 8.3 carry [OSJ-*n*], the checks of
+`checks/offline-simulation-1519/run_all.py`.
 
 ## 1. `game.graph`
 
@@ -484,22 +486,70 @@ and at least `smart_terrain_choose_interval` of game time (hours:minutes:seconds
 stalker and monster of `spawns\all.spawn`) has passed since its last look. The setting is on when the
 object is created; scripts can turn it off (believed: through `can_choose_alife_tasks`, which no shipped
 script uses). The time of the last look is 0 when the object is created or loaded, so its first
-scheduled update looks.
+scheduled update looks. **Disputed in review:** not for every object: a stalker of script class
+`se_stalker` that is alive without a smart terrain already looks during the post-registration step
+(8.3), so its first scheduled update looks only if it did not join then and the interval has passed
+since that look; this sentence holds for monsters.
 
-A look records the current game time as the time of the last look, then asks every smart terrain of the
-simulation, in increasing id (believed: their registry is keyed by object id), whether it accepts the object and,
-if it does, how suitable it is; the most suitable one is taken (of equals, the first). If one is taken,
-the object joins it and the time of the last look is reset to 0. Smart terrains are the scripted kind
-`SMRTTRRN`; acceptance, suitability and joining are defined by `scripts\smart_terrain.script`
-(`enabled`, `suitable`, `register_npc`) and the gulag scripts it uses, which are not covered here.
+A look records the current game time (the simulation clock) as the time of the last look, then asks
+every smart terrain of the simulation's smart-terrain registry, in increasing id (believed: the registry
+is keyed by object id), whether it accepts the object (`enabled`) and, if it does, how suitable it is
+(`suitable`).
+
+**Joining** happens during this scan and is done by the engine [OSJ-2, OSJ-3]: whenever a smart
+terrain's suitability is strictly greater than the best so far (at first the most negative
+single-precision float, −3.4028235 × 10³⁸), the object's smart-terrain id (Monster-like block) is set to
+that smart terrain's id at once, so the smart terrains asked after it see the object with that id; of
+equal suitabilities the first stays. After the last smart terrain, if the smart-terrain id is no longer
+0xFFFF, the smart terrain it names is found (7.3) and its `register_npc(obj)` is called; then the time of
+the last look is reset to 0. If no smart terrain was taken, the id stays 0xFFFF and the time of the last
+look stays the time of this look. The shipped `register_npc` neither reads nor sets the smart-terrain
+id; of the shipped scripts only `unregister_npc` changes it (`clear_smart_terrain`) [OSJ-4].
+
+Smart terrains are the scripted kind `SMRTTRRN`; acceptance, suitability and what `register_npc` does
+are defined by `scripts\smart_terrain.script` (`enabled`, `suitable`, `register_npc`) and the gulag
+scripts it uses, which are not covered here.
 
 ### 7.3 The travel target
 
-At each such scheduled update the smart terrain gives the object a task (`se_smart_terrain:task` in
-`scripts\smart_terrain.script`) naming a patrol path (section 4). The target is point 0 of that path:
-its game vertex, level vertex and position. What happens when the task names a path that does not
-exist, or one whose point 0 has an invalid game vertex (242 paths of `spawns\all.spawn`, section 9),
-is **unestablished**.
+**The object's smart terrain.** The smart terrain named by the object's smart-terrain id is found the
+same way for the joining of 7.2 and for the task below [OSJ-5]. Each stalker and monster remembers the
+smart terrain it last found (nothing when it is created, at a New Game or on load; not saved). While the
+remembered smart terrain's id equals the object's smart-terrain id, it is used without a lookup;
+otherwise the id is looked up in the smart-terrain registry (the one the look of 7.2 scans) and the
+result is remembered. When no smart terrain of the registry has that id (the id names no object, or an
+object that is not a registered smart terrain), the miss is not tested: the registry's end marker is
+taken as the smart terrain and asked for its task, so a value that is no smart terrain is used; what
+follows is **unestablished** (believed: the program fails). What happens when the remembered smart
+terrain has since been released is **unestablished** too.
+
+**The task.** At each such scheduled update the smart terrain gives the object a task (its `task(obj)`;
+`se_smart_terrain:task` in `scripts\smart_terrain.script`) naming a point of a patrol path (section 4;
+script API K 11). The target becomes that point: its game vertex, level vertex and position. The shipped
+script's task is point 0 of the member's job path, or of `simulation_default_path` (K 11). Nothing tests
+the task or its point [OSJ-6, OSJ-7]:
+
+- `task` returns nil: there is no task, and taking the target reads through no object (**believed**:
+  the program fails).
+- `task` returns a value that is not a userdata (a number, string, boolean, table or function): it is
+  read as a userdata without a type test, and reading its class reads through no object (**believed**:
+  the program fails).
+- `task` returns a userdata of another class: the binding library (`bin\xrLUA.dll`, not examined)
+  converts it to a task; the result is **unestablished**.
+- A task without a point (K 11: a point number the path lacks): taking the target reads through no
+  object (**believed**: the program fails). A task cannot name a path that does not exist: making it
+  already reads through no object (K 11).
+- A point whose game vertex is not a vertex of the graph (game vertex 51,048 ≥ *V* = 3,512, with level
+  vertex 0xFFFFFFFF: point 0 of 242 paths, section 9) becomes the target unchanged [OSJ-8]. At each
+  movement update (7.5) the target test fails (no object has that game vertex or level vertex) and a
+  path is searched (7.4). The search has no bound test: its estimate reads the target's global point
+  where vertex record 51,048 would lie, 1,486 + 51,048 × 42 = 2,145,502 bytes into `game.graph`, inside
+  the level-point table (1.5): the three floats at byte 2,145,514, (−0.2068, −170.8, 6.37 × 10⁻⁴¹), all
+  finite. No edge leads to vertex 51,048 (the largest edge target is
+  3,511), so the target is never taken from the open vertices: the search closes every admitted vertex
+  reachable from the start and fails. The object stays where it is, without a path; its travel clock
+  still advances (7.5 step 1); it searches again at every movement update while its task names that
+  point.
 
 ### 7.4 The path search
 
@@ -631,6 +681,35 @@ As sav.md 11.2: objects are read with their saved ids; the first pass registers 
 (the actor's registration fixing the current level, 6.1); then the registries; then the
 post-registration step in increasing id. Nothing is created from spawn records. Travel states start as in
 7.5.
+
+### 8.3 Stalkers look during the post-registration step
+
+At a New Game and on load, the post-registration step (8.1 step 4, 8.2) of an object of the shipped script
+class `se_stalker` (its `on_register`) runs the object's brain update (script API K 12.1) when the stalker is
+alive and its smart-terrain id is 0xFFFF [OSJ-10]: the look of 7.2 and, if it joined, the task and movement
+update of 7.1 step 3. The monsters' post-registration step (`se_monster`) does not.
+
+- **Game time.** The look reads the simulation clock (script API H 3.1), which is set before any object is
+  created or read: at a New Game from `[alife]` `start_date` and `start_time` (01.05.2012 05:30:00), on load
+  from the save's game-time chunk (sav.md 11.2 step 2) [OSJ-9]. The time of the last look is 0 (7.2), so
+  the interval has passed and every such stalker looks.
+- **Smart terrains.** Every smart terrain is in the smart-terrain registry by then (8.1 step 3.3, 8.2),
+  including those whose own post-registration step comes later (higher ids); the look asks them all.
+- **The level.** A level object exists: the engine creates the level object and makes it the current level
+  before starting it, and the simulation is created while the level starts (the level's start creates the
+  game server and connects it, which creates the single-player game, which creates the simulation when the
+  options name `alife`) [OSJ-11]. So `level.present()` is true and the level functions of script API N
+  (section 2) do not read through a missing level then. At a New Game and on a load from outside a game,
+  the level's data are not loaded yet; on the in-place reload (sav.md 11.2) the loaded level stays, but its
+  objects were removed first. **Believed**: the level holds no game objects then (they come from the
+  server's spawn messages after the simulation exists), so `level.object_by_id` gives nil.
+- **The shipped smart terrains.** Which smart terrain accepts and suits which stalker is the scripts' (7.2).
+  The shipped `register_npc` reaches `level.object_by_id` (through its gulag's `addObject` and `update`;
+  smart-terrain-jobs.md 4.7: a member that is not found is set up as offline) and `game.get_game_time()`
+  (the simulation clock) [OSJ-12]. What other level functions give before the level's data are loaded is
+  **unestablished**.
+- **Travel.** A stalker that joined makes its first movement update then: its travel clock is 0, so the
+  update only starts the clock at the current game time (7.5 step 1).
 
 ## 9. Verification facts
 
@@ -829,8 +908,12 @@ state flags 0xFFFFFFBB), and the bodies `esc_stalker_corpse`, `esc_tutorial_dead
 - Whether terrain masks apply to a search whose start vertex is accessible but matches none of them
   (7.4); whether accessibility flags are reset between games in one run (7.4); the order among *f*
   values that differ only by rounding.
-- Smart-terrain acceptance, suitability, joining and job logic (scripts, 7.2); the supply rules and the
+- Smart-terrain acceptance, suitability and job logic (scripts, 7.2); the supply rules and the
   random generator behind them, hence most New Game ids (8.1).
+- What follows when the smart-terrain id names no registered smart terrain, or the remembered smart
+  terrain was released (7.3); the target of a task that is a userdata of another class (7.3); what the
+  failures believed in 7.3 do; what level functions other than `level.present` and `level.object_by_id`
+  give during the post-registration step (8.3).
 - The scheduled updates of kinds other than stalkers and monsters (7.1).
 - Whether smart-terrain jobs force characters online before the first frame (6.5.4), and the exact run-time
   script state at the first switch evaluation (believed as stated in 9.1).
@@ -838,6 +921,13 @@ state flags 0xFFFFFFBB), and the bodies `esc_stalker_corpse`, `esc_tutorial_dead
 
 ## 11. Provenance
 
+- Revised 2026-12-02: the joining order (7.2), finding the object's smart terrain and the targets of
+  unusable tasks (7.3), and the look during the post-registration step (8.3); static analysis of
+  `bin\xrGame.dll` (the smart-terrain choice and lookup, the task's result conversion, the path search's
+  addressing of the target, the New Game and load sequences, the level's start) and of `bin\XR_3DA.exe`
+  (the creation and start of the level object), reading of `scripts\se_stalker.script`,
+  `scripts\se_monster.script`, `scripts\smart_terrain.script`, `scripts\xr_gulag.script`, and decoding of
+  `game.graph` (checks OSJ-1 … OSJ-12).
 - Date: 2026-11-24 (fourth revision the same day: level-graph use read for every class id, the use of
   vertex types restricted to the offline simulation, the off-grid rule completed, the start-vertex mask
   case narrowed, unusable task paths; earlier the same day: the path search as A*, accessibility, the
