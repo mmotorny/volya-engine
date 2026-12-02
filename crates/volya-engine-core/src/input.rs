@@ -654,10 +654,14 @@ pub enum TouchButton {
     Medkit,
     /// `use_bandage` (active-slot.md 9).
     Bandage,
+    /// `wpn_fire`, held while touched (weapon-firing.md 2.2).
+    Fire,
+    /// `wpn_firemode_next` (weapon-firing.md 5.2).
+    FireMode,
 }
 
 impl TouchButton {
-    pub const ALL: [TouchButton; 18] = [
+    pub const ALL: [TouchButton; 20] = [
         TouchButton::Jump,
         TouchButton::Crouch,
         TouchButton::CrouchLow,
@@ -676,6 +680,8 @@ impl TouchButton {
         TouchButton::Slot(6),
         TouchButton::Medkit,
         TouchButton::Bandage,
+        TouchButton::Fire,
+        TouchButton::FireMode,
     ];
 
     pub fn name(self) -> &'static str {
@@ -699,6 +705,8 @@ impl TouchButton {
             TouchButton::Slot(_) => "slot",
             TouchButton::Medkit => "medkit",
             TouchButton::Bandage => "bandage",
+            TouchButton::Fire => "fire",
+            TouchButton::FireMode => "fire_mode",
         }
     }
 
@@ -923,6 +931,8 @@ impl Control {
             Control::Touch(TouchButton::Slot(_)) => "touch_slot",
             Control::Touch(TouchButton::Medkit) => "touch_medkit",
             Control::Touch(TouchButton::Bandage) => "touch_bandage",
+            Control::Touch(TouchButton::Fire) => "touch_fire",
+            Control::Touch(TouchButton::FireMode) => "touch_fire_mode",
         }
     }
 }

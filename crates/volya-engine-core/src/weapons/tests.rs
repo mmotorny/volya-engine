@@ -107,6 +107,10 @@ impl Run {
             in_vehicle: self.in_vehicle,
             rounds: self.rounds,
             draw: &mut draw,
+            frame: FireFrame::default(),
+            ammo_type: 0,
+            silencer: false,
+            weapon: 0,
         });
         self.draws = draws.collect();
     }
@@ -657,7 +661,7 @@ fn the_inventory_updates_its_weapons() {
     assert_eq!(w.requested().collect::<Vec<_>>(), [SHOWING]);
     // Every weapon's events come back in the client updates.
     let mut draw = || 0;
-    inv.update_weapons(0, false, &mut draw);
+    inv.update_weapons(0, false, FireFrame::default(), &mut draw);
     assert_eq!(inv.weapon_in_hands().unwrap().state, SHOWING);
     // The sprint flag tells only the item in the active slot.
     inv.item_mut_for_tests(1).weapon.as_mut().unwrap().state = IDLE;

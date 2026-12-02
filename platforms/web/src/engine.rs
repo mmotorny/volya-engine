@@ -208,6 +208,8 @@ pub fn control_state(
         slots: lc.map_or([None; 6], |c| c.slot_buttons.slots),
         medkit: lc.is_some_and(|c| c.slot_buttons.medkit),
         bandage: lc.is_some_and(|c| c.slot_buttons.bandage),
+        fire: lc.is_some_and(|c| c.slot_buttons.fire),
+        fire_mode: lc.is_some_and(|c| c.slot_buttons.fire_mode),
         cursor_shown: cursor_shown(),
         console_open: console_open(),
         console_opens_over_menu: console_opens_over_menu(),

@@ -8,7 +8,8 @@
 //! 6), the idle choice and the other choices by kind (5) and the
 //! binoculars' and the RPG-7's additions (7). `sprint_allowed` and
 //! `control_inertion_factor` (8) are the items' configuration's
-//! ([`crate::character::inventory::ItemConfig`]).
+//! ([`crate::character::inventory::ItemConfig`]). Firing is [`firing`]'s
+//! (WP-2).
 //!
 //! The holder here is always the player, the level's current view object,
 //! so a weapon's first-person model is always active (3.2 step 2): what it
@@ -26,9 +27,13 @@ use std::sync::Arc;
 
 use volya_engine_formats::skeletal_motions::{MotionSet, quantize};
 
-use crate::character::inventory::{Inventory, InventoryItem, ItemState};
+use crate::character::inventory::{ADDON_SILENCER, Inventory, InventoryItem, ItemState};
 use crate::config::Config;
 use crate::motion_playback::{KEY_TIME, STOP_AT_END, speed_value};
+
+pub mod firing;
+
+pub use firing::{Bullet, FireConfig, FireEffect, FireFrame, FiringKind, Round, Trigger};
 
 fn invalid(message: impl Into<String>) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, message.into())
@@ -342,6 +347,15 @@ pub struct Holder<'a> {
     pub rounds: u16,
     /// One draw of the shared generator (`original-determinism.md` 2.2).
     pub draw: &'a mut dyn FnMut() -> u32,
+    /// What the holder gives a shot and the frame time (WP-2).
+    pub frame: FireFrame,
+    /// The weapon's current ammunition type (PS-7).
+    pub ammo_type: u8,
+    /// The silencer case (weapon-firing.md 6.3): `silencer_status` 2 and a
+    /// silencer attached.
+    pub silencer: bool,
+    /// The weapon's object id.
+    pub weapon: u16,
 }
 
 /// A weapon held by the player: its hand state and the rest of its state
@@ -372,6 +386,12 @@ pub struct Weapon {
     pub rocket_shown: (bool, bool),
     /// Its motion lists, once loaded; a weapon without them plays nothing.
     pub motions: Option<Arc<WeaponMotions>>,
+    /// Its firing keys, once loaded; a weapon without them does not fire.
+    pub fire: Option<Arc<FireConfig>>,
+    /// The trigger and fire mode (WP-2).
+    pub trigger: Trigger,
+    /// What firing handed on and was not yet taken.
+    effects: Vec<FireEffect>,
 }
 
 impl Weapon {
@@ -391,6 +411,9 @@ impl Weapon {
             played: None,
             rocket_shown: (false, false),
             motions: None,
+            fire: None,
+            trigger: Trigger::default(),
+            effects: Vec::new(),
         }
     }
 
@@ -435,11 +458,13 @@ impl Weapon {
     }
 
     /// **Leaving the holder** (section 2, dropped): the first-person model
-    /// marked hidden, the busy flag cleared, idle requested, not zoomed.
-    // TODO(#1745): firing stops (WP-2). TODO(#1748): the holder is told
-    // (4.5: the player's shot camera effect ends, WP-5).
+    /// marked hidden, firing stops (WP-2), the busy flag cleared, idle
+    /// requested, not zoomed.
+    // TODO(#1748): the holder is told (4.5: the player's shot camera effect
+    // ends, WP-5).
     pub fn leave_holder(&mut self) {
         self.model_hidden = true;
+        self.stop_firing();
         self.busy = false;
         self.request(IDLE);
         self.zoomed = false;
@@ -459,7 +484,8 @@ impl Weapon {
     /// 19s sent before it come back, each switching the hand state and
     /// running its entry (section 2); then, with an end report armed and
     /// `time_global()` above its due time (unsigned), it is disarmed and the
-    /// receiver's end handler gets the recorded state.
+    /// receiver's end handler gets the recorded state; then the fire step
+    /// (weapon-firing.md 3.2).
     pub fn update(&mut self, holder: &mut Holder<'_>) {
         for state in std::mem::take(&mut self.events) {
             self.switch(state, holder);
@@ -471,6 +497,9 @@ impl Weapon {
             if r.receiver {
                 self.end(r.state, holder);
             }
+        }
+        if self.kind != WeaponKind::Knife {
+            self.fire_update(holder);
         }
     }
 
@@ -499,15 +528,18 @@ impl Weapon {
         }
     }
 
-    /// The entries of every kind but the knife (section 4).
-    // TODO(#1745): firing stops in reload, hiding and hidden (WP-2).
+    /// The entries of every kind but the knife (section 4); fire (1) and
+    /// empty (8) are weapon-firing.md's (3.1, 3.4).
     // TODO(#1752): the fire points updated in reload, showing and hiding
     // (WP-9). TODO(#142): `snd_reload`, `snd_draw`, `snd_holster` and the
     // open pistol's `snd_close` (S19).
     fn entry(&mut self, state: u8, holder: &mut Holder<'_>) {
         match state {
             IDLE => self.idle(holder),
+            FIRE => self.fire_entry(),
+            EMPTY => self.empty_entry(),
             RELOAD => {
+                self.stop_firing();
                 let key = self.reload_list(holder);
                 self.play(key, true, true, holder);
                 self.busy = true;
@@ -521,11 +553,13 @@ impl Weapon {
                 self.busy = true;
             }
             HIDING => {
+                self.stop_firing();
                 let key = self.hide_list(holder);
                 self.play(key, true, true, holder);
                 self.busy = true;
             }
             HIDDEN => {
+                self.stop_firing();
                 self.report = None;
                 self.busy = false;
                 self.model_hidden = true;
@@ -533,9 +567,8 @@ impl Weapon {
                 // TODO(#1748): the holder told (the player's shot camera
                 // effect ends, WP-5).
             }
-            // TODO(#1745, #1753, #1755): the entries of fire (1), misfire
-            // (7), empty (8; #1695) and the grenade-mode switch (9) are
-            // WP-2's, WP-10's and WP-12's.
+            // TODO(#1753, #1755): the entries of misfire (7) and the
+            // grenade-mode switch (9) are WP-10's and WP-12's.
             _ => {}
         }
     }
@@ -592,8 +625,7 @@ impl Weapon {
             GRENADE_MODE_SWITCH if self.kind == WeaponKind::LauncherCapableRifle => {
                 self.request(IDLE);
             }
-            // TODO(#1745): the SVD kind's sections clear the busy flag
-            // after a shot's motion (WP-2).
+            FIRE => self.fire_end(),
             _ => {}
         }
     }
@@ -718,53 +750,112 @@ impl Weapon {
     }
 }
 
-/// The rounds in `item`'s magazine (PS-7), 0 for an item without them.
-fn rounds(item: &InventoryItem) -> u16 {
+/// What a weapon's holder reads of item `item` (PS-7): the rounds in its
+/// magazine, its ammunition type and whether it is in the silencer case
+/// (weapon-firing.md 6.3); 0, 0 and no for an item without them.
+fn magazine(item: &InventoryItem) -> (u16, u8, bool) {
     match &item.state {
-        ItemState::Weapon(w) => w.ammo_in_magazine,
-        _ => 0,
+        ItemState::Weapon(w) => {
+            let attached = w.installed_addons & ADDON_SILENCER != 0;
+            let silencer = item.config.silencer_status == 2 && attached;
+            (w.ammo_in_magazine, w.ammo_type, silencer)
+        }
+        _ => (0, 0, false),
+    }
+}
+
+/// Runs `f` on `item`'s weapon, if it is one, with its holder, the player,
+/// at `now` with sprint flag `sprint` and frame `frame`; the rounds the
+/// weapon leaves in its magazine are written back.
+fn with_holder(
+    item: &mut InventoryItem,
+    now: u32,
+    sprint: bool,
+    frame: FireFrame,
+    draw: &mut dyn FnMut() -> u32,
+    f: impl FnOnce(&mut Weapon, &mut Holder<'_>),
+) {
+    let (rounds, ammo_type, silencer) = magazine(item);
+    let Some(w) = &mut item.weapon else {
+        return;
+    };
+    let mut holder = Holder {
+        now,
+        sprint,
+        // TODO(#1057, #1762): the player in a vehicle (`use` 8).
+        in_vehicle: false,
+        rounds,
+        draw,
+        frame,
+        ammo_type,
+        silencer,
+        weapon: item.id,
+    };
+    f(w, &mut holder);
+    if let ItemState::Weapon(state) = &mut item.state {
+        state.ammo_in_magazine = holder.rounds;
     }
 }
 
 impl Inventory {
     /// The client updates (3.2) of the player's weapons, every one in the
     /// inventory, at `time_global()` `now`, the player's sprint flag
-    /// `sprint`, drawing from `draw`.
-    // TODO(#1057, #1762): the player in a vehicle (`use` 8).
-    pub fn update_weapons(&mut self, now: u32, sprint: bool, draw: &mut dyn FnMut() -> u32) {
+    /// `sprint` and frame `frame`, drawing from `draw`.
+    pub fn update_weapons(
+        &mut self,
+        now: u32,
+        sprint: bool,
+        frame: FireFrame,
+        draw: &mut dyn FnMut() -> u32,
+    ) {
         for item in &mut self.items {
-            let rounds = rounds(item);
-            if let Some(w) = &mut item.weapon {
-                w.update(&mut Holder {
-                    now,
-                    sprint,
-                    in_vehicle: false,
-                    rounds,
-                    draw,
-                });
-            }
+            with_holder(item, now, sprint, frame, draw, |w, h| w.update(h));
         }
     }
 
     /// The player's sprint flag changed to `sprint` in a movement update
     /// (5.1): the item in the active slot is told.
     pub fn sprint_changed(&mut self, now: u32, sprint: bool, draw: &mut dyn FnMut() -> u32) {
+        let frame = FireFrame::default();
+        self.with_weapon_in_hands(now, sprint, frame, draw, |w, h| w.sprint_changed(h));
+    }
+
+    /// A weapon action of the player, offered to the item in the hands
+    /// (`AS` 4.1; weapon-firing.md 2.2, 5.2).
+    pub fn weapon_action(
+        &mut self,
+        action: WeaponAction,
+        now: u32,
+        sprint: bool,
+        frame: FireFrame,
+        draw: &mut dyn FnMut() -> u32,
+    ) {
+        self.with_weapon_in_hands(now, sprint, frame, draw, |w, h| w.action(action, h));
+    }
+
+    fn with_weapon_in_hands(
+        &mut self,
+        now: u32,
+        sprint: bool,
+        frame: FireFrame,
+        draw: &mut dyn FnMut() -> u32,
+        f: impl FnOnce(&mut Weapon, &mut Holder<'_>),
+    ) {
         let Some(id) = self.in_hands() else {
             return;
         };
-        let Some(item) = self.items.iter_mut().find(|i| i.id == id) else {
-            return;
-        };
-        let rounds = rounds(item);
-        if let Some(w) = &mut item.weapon {
-            w.sprint_changed(&mut Holder {
-                now,
-                sprint,
-                in_vehicle: false,
-                rounds,
-                draw,
-            });
+        if let Some(item) = self.items.iter_mut().find(|i| i.id == id) {
+            with_holder(item, now, sprint, frame, draw, f);
         }
+    }
+
+    /// What the player's weapons' firing handed on since last taken, weapon
+    /// by weapon in inventory order.
+    pub fn take_fire_effects(&mut self) -> Vec<FireEffect> {
+        (self.items.iter_mut())
+            .filter_map(|i| i.weapon.as_mut())
+            .flat_map(Weapon::take_fire_effects)
+            .collect()
     }
 
     /// The weapon in the hands, if the item in the active slot is one.

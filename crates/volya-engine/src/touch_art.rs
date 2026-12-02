@@ -110,6 +110,8 @@ pub(crate) struct AtlasRects {
     pub slot_labels: [[f32; 4]; 6],
     pub medkit: [f32; 4],
     pub bandage: [f32; 4],
+    pub fire: [f32; 4],
+    pub fire_mode: [f32; 4],
 }
 
 impl AtlasRects {
@@ -130,6 +132,8 @@ impl AtlasRects {
             }
             ButtonGlyph::Medkit => self.medkit,
             ButtonGlyph::Bandage => self.bandage,
+            ButtonGlyph::Fire => self.fire,
+            ButtonGlyph::FireMode => self.fire_mode,
         }
     }
 }
@@ -597,6 +601,8 @@ fn pack_atlas(
     });
     let medkit = p.push(rasterize_vector_glyph(VectorGlyph::Medkit), true);
     let bandage = p.push(rasterize_vector_glyph(VectorGlyph::Bandage), true);
+    let fire = p.push(rasterize_vector_glyph(VectorGlyph::Fire), true);
+    let fire_mode = p.push(rasterize_vector_glyph(VectorGlyph::FireMode), true);
 
     let atlas = p.finish();
     (
@@ -621,6 +627,8 @@ fn pack_atlas(
             slot_labels,
             medkit,
             bandage,
+            fire,
+            fire_mode,
         },
     )
 }
@@ -718,6 +726,8 @@ enum VectorGlyph {
     Jump,
     Medkit,
     Bandage,
+    Fire,
+    FireMode,
 }
 
 /// The slot buttons' labels: the numbers of the keys `wpn_1` … `wpn_6`.
@@ -788,6 +798,21 @@ fn rasterize_vector_glyph(glyph: VectorGlyph) -> Rgba {
                 let end = in_rect(p, [9.5, 15.4, 11.5, 2.2]);
                 ring || core || end
             }
+            // A sight: a ring, its four ticks and a centre dot.
+            VectorGlyph::Fire => {
+                let d = (p[0] - 12.0).hypot(p[1] - 12.0);
+                let ring = (d - 6.5).abs() <= 1.1;
+                let ticks = in_rect(p, [11.0, 1.5, 2.0, 6.0])
+                    || in_rect(p, [11.0, 16.5, 2.0, 6.0])
+                    || in_rect(p, [1.5, 11.0, 6.0, 2.0])
+                    || in_rect(p, [16.5, 11.0, 6.0, 2.0]);
+                ring || ticks || d <= 1.6
+            }
+            // Three rounds side by side.
+            VectorGlyph::FireMode => [4.0, 10.0, 16.0].iter().any(|&x| {
+                in_round_rect(p, [x, 9.0, 4.0, 11.0, 0.8])
+                    || in_polygon(p, &[[x, 9.0], [x + 2.0, 4.0], [x + 4.0, 9.0]])
+            }),
         };
         if hit { 1.0 } else { 0.0 }
     })

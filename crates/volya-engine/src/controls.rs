@@ -30,6 +30,8 @@
 //! | `next_slot`, `prev_slot` (docs/behavior/active-slot.md 5.1) | d-pad right, left | the slot buttons below (each selects its slot directly) |
 //! | `wpn_1` … `wpn_6` (active-slot.md 4) | right shoulder as `wpn_6` (the bolt); left shoulder + right shoulder as the key of the active slot (puts the item in the hands away) | a row of slot buttons 1 … 6 under the top right buttons, each shown while its slot holds an item and lit while it is the active slot |
 //! | `use_medkit`, `use_bandage` (active-slot.md 9) | d-pad up, down | Medkit and Bandage, left of Night vision, each shown while one can be used |
+//! | `wpn_fire` (docs/behavior/weapon-firing.md 2.2) | right trigger, held past half its travel | Fire, above Crouch, shown while the weapon in the hands fires; held while touched, a drag from it looks |
+//! | `wpn_firemode_prev`, `wpn_firemode_next` (weapon-firing.md 5.2) | none yet (#1829) | Fire mode, above Use, as `wpn_firemode_next`, shown for a weapon with fire modes |
 //!
 //! Climbing ladders (docs/behavior/climbing.md) has no control of its own
 //! on any path: forward climbs up, back or looking down past 20° climbs
@@ -69,6 +71,7 @@ use crate::core::input::{
     Action, Control, GamepadAxis, GamepadButton, Input, Key, MouseButton, TouchButton,
 };
 use crate::core::movement::{PlayerState, Request, Settings};
+use crate::core::weapons::WeaponAction;
 use volya_engine_formats::cp1251;
 
 /// A press of docs/behavior/active-slot.md's actions (1).
@@ -90,7 +93,9 @@ pub enum SlotAction {
 /// the PDA window's (`active_jobs`, `map`, `contacts`;
 /// docs/behavior/pda-window.md 4.1), and the active slot's and quick use's
 /// (`wpn_1` … `wpn_6`, `next_slot`, `prev_slot`, `use_bandage`,
-/// `use_medkit`; docs/behavior/active-slot.md 1).
+/// `use_medkit`; docs/behavior/active-slot.md 1), and the weapons'
+/// (`wpn_fire`, `wpn_firemode_prev`, `wpn_firemode_next`;
+/// docs/behavior/weapon-firing.md 2.2, 5.2).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum MoveAction {
     Forward,
@@ -125,10 +130,12 @@ pub enum MoveAction {
     PrevSlot,
     UseBandage,
     UseMedkit,
+    WpnFiremodePrev,
+    WpnFiremodeNext,
 }
 
 impl MoveAction {
-    pub const ALL: [MoveAction; 32] = [
+    pub const ALL: [MoveAction; 34] = [
         MoveAction::Forward,
         MoveAction::Back,
         MoveAction::LStrafe,
@@ -161,6 +168,8 @@ impl MoveAction {
         MoveAction::PrevSlot,
         MoveAction::UseBandage,
         MoveAction::UseMedkit,
+        MoveAction::WpnFiremodePrev,
+        MoveAction::WpnFiremodeNext,
     ];
 
     /// The action's name in `bind` lines.
@@ -198,6 +207,8 @@ impl MoveAction {
             MoveAction::PrevSlot => "prev_slot",
             MoveAction::UseBandage => "use_bandage",
             MoveAction::UseMedkit => "use_medkit",
+            MoveAction::WpnFiremodePrev => "wpn_firemode_prev",
+            MoveAction::WpnFiremodeNext => "wpn_firemode_next",
         }
     }
 }
@@ -501,7 +512,13 @@ pub struct Controls {
     /// (inventory-screen.md 1.3; the gamepad and touch part is our design,
     /// since the screen takes them).
     pub keys_only: Option<Vec<Control>>,
+    /// The gamepad's right trigger held past [`TRIGGER_PRESS`].
+    pad_fire: bool,
 }
+
+/// The gamepad's right trigger counts as pressed from this travel (our
+/// value: half way).
+pub const TRIGGER_PRESS: f32 = 0.5;
 
 impl Controls {
     pub fn new(bindings: Bindings, settings: Settings) -> Self {
@@ -512,7 +529,67 @@ impl Controls {
             peak: [0.0; 2],
             sprint_lock: SprintLock::default(),
             keys_only: None,
+            pad_fire: false,
         }
+    }
+
+    /// The weapon actions this frame (docs/behavior/weapon-firing.md 2.2,
+    /// 5.2), in order: the keys and mouse buttons bound to `wpn_fire`,
+    /// `wpn_firemode_prev` and `wpn_firemode_next`, the gamepad's right
+    /// trigger (`wpn_fire`) and the touch Fire and Fire mode
+    /// (`wpn_firemode_next`) buttons. While a screen takes the mouse, only
+    /// presses of keys it does not use; releases of `wpn_fire` always
+    /// (TODO(#1831): whether a release reaches the player with a window
+    /// open).
+    // TODO(#1829): the gamepad's fire-mode bindings.
+    pub fn fire_actions(&mut self, input: &Input) -> Vec<WeaponAction> {
+        let only = self.keys_only.as_ref();
+        let keys_only = only.is_some();
+        let mut actions = Vec::new();
+        for &(c, pressed) in input.device_changes() {
+            let reaches =
+                !only.is_some_and(|kept| !matches!(c, Control::Key(_)) || kept.contains(&c));
+            for a in MoveAction::ALL {
+                if !self.bindings.controls(a).any(|b| b == c) {
+                    continue;
+                }
+                let action = match (a, pressed) {
+                    (MoveAction::WpnFire, true) if reaches => WeaponAction::FirePress,
+                    (MoveAction::WpnFire, false) => WeaponAction::FireRelease,
+                    (MoveAction::WpnFiremodePrev, true) if reaches => WeaponAction::FiremodePrev,
+                    (MoveAction::WpnFiremodeNext, true) if reaches => WeaponAction::FiremodeNext,
+                    _ => continue,
+                };
+                actions.push(action);
+            }
+        }
+        let held = input.axis(GamepadAxis::RightTrigger) >= TRIGGER_PRESS;
+        if held != self.pad_fire {
+            self.pad_fire = held;
+            if !held {
+                actions.push(WeaponAction::FireRelease);
+            } else if !keys_only {
+                actions.push(WeaponAction::FirePress);
+            }
+        }
+        for a in input.actions() {
+            let action = match a {
+                Action::Press {
+                    control: Control::Touch(TouchButton::Fire),
+                    ..
+                } if !keys_only => WeaponAction::FirePress,
+                Action::Release {
+                    control: Control::Touch(TouchButton::Fire),
+                } => WeaponAction::FireRelease,
+                Action::Press {
+                    control: Control::Touch(TouchButton::FireMode),
+                    ..
+                } if !keys_only => WeaponAction::FiremodeNext,
+                _ => continue,
+            };
+            actions.push(action);
+        }
+        actions
     }
 
     /// The keys bound to `action`.
@@ -1977,5 +2054,70 @@ bind sprint_toggle kX\nbind wpn_fire mouse1\nbind quit kESCAPE\n";
         i.handle(Event::Wheel { steps: 1 });
         assert_eq!(c.slot_actions(&i), [SlotAction::Next]);
         assert_eq!(c.wheel_total(&i), 0);
+    }
+
+    /// docs/behavior/weapon-firing.md 2.2, 5.2: `wpn_fire`'s presses and
+    /// releases and the fire-mode presses by the bindings, the gamepad's
+    /// right trigger and the touch Fire and Fire mode buttons.
+    #[test]
+    fn fire_actions_follow_the_bindings_the_gamepad_and_touch() {
+        use WeaponAction::*;
+        let mut c = controls();
+        c.bindings = Bindings::read(&[
+            DEFAULTS,
+            b"bind wpn_firemode_prev k9\nbind wpn_firemode_next k0\n",
+        ]);
+        let mut i = Input::new();
+        let mouse = |i: &mut Input, pressed| {
+            i.handle(Event::PointerButton {
+                at: None,
+                button: MouseButton::Left,
+                pressed,
+                time: 0.0,
+            })
+        };
+        let trigger = |i: &mut Input, value| {
+            i.handle(Event::GamepadAxis {
+                axis: GamepadAxis::RightTrigger,
+                value,
+            })
+        };
+        let touch =
+            |i: &mut Input, button, pressed| i.handle(Event::TouchButton { button, pressed });
+        mouse(&mut i, true);
+        key(&mut i, Key::Digit0, true);
+        key(&mut i, Key::Digit9, true);
+        trigger(&mut i, 0.4);
+        touch(&mut i, TouchButton::Fire, true);
+        touch(&mut i, TouchButton::FireMode, true);
+        assert_eq!(
+            c.fire_actions(&i),
+            [
+                FirePress,
+                FiremodeNext,
+                FiremodePrev,
+                FirePress,
+                FiremodeNext
+            ]
+        );
+        i.end_frame();
+        trigger(&mut i, 0.6);
+        assert_eq!(c.fire_actions(&i), [FirePress]);
+        i.end_frame();
+        assert!(c.fire_actions(&i).is_empty(), "held, not pressed");
+        mouse(&mut i, false);
+        key(&mut i, Key::Digit0, false);
+        trigger(&mut i, 0.0);
+        touch(&mut i, TouchButton::Fire, false);
+        assert_eq!(c.fire_actions(&i), [FireRelease, FireRelease, FireRelease]);
+        i.end_frame();
+        // Under a screen: no presses but keys it does not use; releases.
+        c.keys_only = Some(vec![]);
+        mouse(&mut i, true);
+        key(&mut i, Key::Digit0, true);
+        assert_eq!(c.fire_actions(&i), [FiremodeNext]);
+        i.end_frame();
+        mouse(&mut i, false);
+        assert_eq!(c.fire_actions(&i), [FireRelease]);
     }
 }

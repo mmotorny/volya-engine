@@ -79,7 +79,7 @@ use crate::core::sound::player_body::{
 use crate::core::talk::TalkSides;
 use crate::core::vfs::{self, Vfs};
 use crate::core::visibility::{Frustum, Sectors};
-use crate::core::weapons::{self, WeaponMotions};
+use crate::core::weapons::{self, FireConfig, FireEffect, FireFrame, WeaponAction, WeaponMotions};
 use crate::core::weather::weathers::Weathers;
 use crate::core::weather::{Environment, texture_name as weather_texture_name};
 use crate::core::zones::{
@@ -448,6 +448,12 @@ pub struct LevelScreen {
     /// The weapons' motion lists by weapon section, as loaded
     /// ([`LevelScreen::load_weapon_motions`]).
     weapon_motions: HashMap<String, Arc<WeaponMotions>>,
+    /// The weapons' firing keys by weapon section, as loaded (`None` for
+    /// a class that does not fire, weapon-firing.md 1).
+    weapon_fire: HashMap<String, Option<Arc<FireConfig>>>,
+    /// `f_time_delta` (script API B 3.3), seconds: the weapons' frame time
+    /// (weapon-firing.md, conventions).
+    frame_time: f32,
     /// The crosshair record from this frame's pick (use-action.md 2.1,
     /// 2.2).
     crosshair: CrosshairRecord,
@@ -927,7 +933,7 @@ pub struct CharacterReport {
     pub items: Vec<ItemReport>,
 }
 
-/// What the touch slot and quick-use buttons show
+/// What the touch slot, quick-use and weapon buttons show
 /// ([`LevelScreen::slot_buttons`]).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct SlotButtons {
@@ -935,6 +941,10 @@ pub struct SlotButtons {
     pub slots: [Option<bool>; 6],
     pub medkit: bool,
     pub bandage: bool,
+    /// The item in the hands is a weapon that fires (`wpn_fire`).
+    pub fire: bool,
+    /// That weapon has fire modes (`wpn_firemode_next`).
+    pub fire_mode: bool,
 }
 
 /// The player's money and identity as the engine interface reports them.
@@ -3328,6 +3338,8 @@ impl NewGameLoad {
             climbing: false,
             quick_used: Vec::new(),
             weapon_motions: HashMap::new(),
+            weapon_fire: HashMap::new(),
+            frame_time: 0.0,
             crosshair: CrosshairRecord::default(),
             take_dist,
             tip_texts: BTreeMap::new(),
@@ -3832,6 +3844,10 @@ impl LevelScreen {
         }
         let player = self.player.state();
         let (mut request, back) = self.controls.request(input, &player);
+        // weapon-firing.md 2.2: a `wpn_fire` press also clears the sprint
+        // request (player-movement.md 4.3), from every input path.
+        let weapon_actions = self.controls.fire_actions(input);
+        request.fire |= weapon_actions.contains(&WeaponAction::FirePress);
         if view_camera.head_tracked {
             request.mouse = [0.0; 2];
             request.turn = [0.0; 2];
@@ -3912,6 +3928,8 @@ impl LevelScreen {
                 .sprint_changed(time_global, sprint, &mut || random.next_k());
         }
         self.slot_frame(input);
+        let fire = self.fire_frame();
+        self.weapon_frame(&weapon_actions, fire);
         if let Some(c) = &mut self.character {
             if self.player.jump_started() {
                 c.jump();
@@ -3930,7 +3948,18 @@ impl LevelScreen {
             // weapons, after its scheduled update (the pass over the game's
             // objects; our order).
             let random = &self.random;
-            (c.inventory).update_weapons(time_global, sprint, &mut || random.next_k());
+            (c.inventory).update_weapons(time_global, sprint, fire, &mut || random.next_k());
+            // What the shots handed on.
+            for effect in c.inventory.take_fire_effects() {
+                match effect {
+                    // TODO(#142): the hud section's sounds (S19).
+                    FireEffect::Sound(_) => {}
+                    // TODO(#1748): the shot camera effect (WP-5).
+                    FireEffect::Shot | FireEffect::FiringStopped => {}
+                    // TODO(#1749): bullet flight (WP-6).
+                    FireEffect::Bullet(_) => {}
+                }
+            }
             // The player dies (sound-player-body.md 6: believed once, as
             // health reaches 0); death itself is out of scope (#248).
             if was_alive && !c.conditions.alive() {
@@ -6606,11 +6635,55 @@ impl LevelScreen {
         }
     }
 
+    /// What the player gives its weapons' shots this frame
+    /// (weapon-firing.md 6.1, 6.2): the frame time, its camera's position
+    /// and direction (believed the first-person eye and look direction),
+    /// `g_game_difficulty` and its id.
+    fn fire_frame(&self) -> FireFrame {
+        let view = self.camera().view;
+        let difficulty = match self.difficulty.as_deref() {
+            Some("gd_novice") => Some(0),
+            Some("gd_stalker") => Some(1),
+            Some("gd_veteran") => Some(2),
+            Some("gd_master") => Some(3),
+            _ => None,
+        };
+        FireFrame {
+            dt: self.frame_time,
+            origin: view.eye,
+            direction: view.direction,
+            difficulty,
+            holder: self.character.as_ref().map_or(0, |c| c.owner.id),
+        }
+    }
+
+    /// The player's weapon actions of a frame (weapon-firing.md 2.2, 5.2),
+    /// passed to the item in the hands while the player is alive; the
+    /// controls let presses through only as `KB` 5 does.
+    // TODO(#1533): nor while the player-input switch is on.
+    fn weapon_frame(&mut self, actions: &[WeaponAction], fire: FireFrame) {
+        let sprint = self.player.state().flags.sprint;
+        let (now, random) = (self.global_ms as u32, &self.random);
+        let Some(c) = self.character.as_mut().filter(|c| c.conditions.alive()) else {
+            return;
+        };
+        for &action in actions {
+            (c.inventory).weapon_action(action, now, sprint, fire, &mut || random.next_k());
+        }
+    }
+
+    /// `f_time_delta` (script API B 3.3), seconds, before a frame: the
+    /// weapons' frame time.
+    pub fn set_frame_time(&mut self, seconds: f32) {
+        self.frame_time = seconds;
+    }
+
     /// Loads the motion lists of the player's weapons that have none yet
     /// (weapon-states.md 3.1: built when the weapon is loaded), each weapon
     /// section's once: its hud section's first-person model's cycles read
-    /// from `tree`. A missing key or model, or an empty list, is an error,
-    /// fatal as in the original.
+    /// from `tree`; and their firing keys (weapon-firing.md 2.1, 5.1, 6.3,
+    /// read when the weapon is loaded). A missing key or model, or an empty
+    /// list, is an error, fatal as in the original.
     pub fn load_weapon_motions(&mut self, tree: &dyn Vfs, data: &GameData) -> io::Result<()> {
         let Some(c) = &mut self.character else {
             return Ok(());
@@ -6630,6 +6703,18 @@ impl LevelScreen {
                     .insert(section.clone(), Arc::new(motions));
             }
             w.motions = self.weapon_motions.get(section).cloned();
+            // The binoculars' `wpn_fire` is their zoom (weapon-states.md 7;
+            // TODO(#1754)): they never fire.
+            if w.kind == weapons::WeaponKind::Binoculars {
+                continue;
+            }
+            if !self.weapon_fire.contains_key(section) {
+                let fire = FireConfig::read(&data.system, section)?.map(Arc::new);
+                self.weapon_fire.insert(section.clone(), fire);
+            }
+            if let Some(Some(fire)) = self.weapon_fire.get(section) {
+                w.set_fire(Arc::clone(fire));
+            }
         }
         Ok(())
     }
@@ -6666,10 +6751,12 @@ impl LevelScreen {
         std::mem::take(&mut self.quick_used)
     }
 
-    /// What the touch slot and quick-use buttons show (our design): each
-    /// slot key's, `None` while its slot is empty, else whether it is the
-    /// active slot; whether a medkit and a bandage can be used (active-slot.md
-    /// 9). All hidden while the player is dead.
+    /// What the touch slot, quick-use and weapon buttons show (our
+    /// design): each slot key's, `None` while its slot is empty, else
+    /// whether it is the active slot; whether a medkit and a bandage can be
+    /// used (active-slot.md 9); whether the weapon in the hands fires and
+    /// has fire modes (weapon-firing.md 1, 5.1). All hidden while the player
+    /// is dead.
     pub fn slot_buttons(&self) -> SlotButtons {
         let Some(c) = self.character.as_ref().filter(|c| c.conditions.alive()) else {
             return SlotButtons::default();
@@ -6679,6 +6766,8 @@ impl LevelScreen {
             slots: std::array::from_fn(|s| inv.slots[s].map(|_| inv.active_slot == Some(s as u8))),
             medkit: inv.quick_use_item(MEDKIT_CLASS).is_some(),
             bandage: inv.quick_use_item(BANDAGE_CLASS).is_some(),
+            fire: inv.weapon_in_hands().is_some_and(|w| w.fire.is_some()),
+            fire_mode: inv.weapon_in_hands().is_some_and(|w| w.has_fire_modes()),
         }
     }
 
@@ -7260,6 +7349,8 @@ impl LevelScreen {
             climbing: false,
             quick_used: Vec::new(),
             weapon_motions: HashMap::new(),
+            weapon_fire: HashMap::new(),
+            frame_time: 0.0,
             crosshair: CrosshairRecord::default(),
             take_dist: 2.0,
             tip_texts: BTreeMap::new(),
@@ -7503,6 +7594,111 @@ mod tests {
         assert_eq!(weapon(&level).1.as_deref(), Some("idle"));
     }
 
+    /// weapon-firing.md: the gamepad's right trigger held fires the
+    /// automatic weapon in the hands on the weapons' frame time, its
+    /// rounds leaving the magazine; the touch buttons show for it.
+    #[test]
+    fn the_player_fires_the_weapon_in_its_hands() {
+        use crate::controls::Bindings;
+        use crate::core::character::inventory::ItemState;
+        use crate::core::input::{Event, GamepadAxis};
+        use crate::core::movement::Settings;
+        use crate::core::weapons::{Cycle, FiringKind, Round, WeaponMotions, hand};
+        let level = LevelScreen::empty(Controls::new(Bindings::default(), Settings::default()), 0);
+        let mut character = crate::inventory_screen::tests::character(&[("wpn_ak74", 2, 0)]);
+        let cycle = |name: &str, stop_at_end, keys| Cycle {
+            name: name.to_owned(),
+            stop_at_end,
+            speed: 655,
+            keys,
+        };
+        let lists = [
+            (("anim_idle", false), vec![cycle("idle", false, 30)]),
+            (("anim_draw", false), vec![cycle("draw", true, 3)]),
+            (("anim_shoot", false), vec![cycle("shoot", true, 5)]),
+        ];
+        let round = Round {
+            section: "ammo".into(),
+            k_dist: 1.0,
+            k_disp: 1.0,
+            k_hit: 1.0,
+            k_impulse: 1.0,
+            k_pierce: 1.0,
+            k_ap: 0.0,
+            tracer_color: 0,
+            air_resistance: 0.4,
+            buck_shot: 1,
+            impair: 1.0,
+            wm_size: 0.05,
+            tracer: false,
+            explosive: false,
+        };
+        let fire = FireConfig {
+            kind: FiringKind::AutomaticCapable,
+            addition: None,
+            period: 0.1,
+            fire_modes: vec![1, -1],
+            preferred_fire_mode: -1,
+            dispersion_start: 0,
+            hit_power: [0.35; 4],
+            hit_impulse: 50.0,
+            fire_distance: 1000.0,
+            bullet_speed: 400.0,
+            use_aim_bullet: false,
+            time_to_aim: 0.0,
+            fire_dispersion_base: 0.5,
+            tracers: true,
+            tracers_color: 255,
+            rounds: vec![round],
+        };
+        let item = &mut character.inventory.items[0];
+        let ItemState::Weapon(state) = &mut item.state else {
+            panic!("a weapon");
+        };
+        state.ammo_in_magazine = 30;
+        let w = item.weapon.as_mut().unwrap();
+        w.motions = Some(Arc::new(WeaponMotions::new(lists.into_iter().collect())));
+        w.set_fire(Arc::new(fire));
+        let mut level = level.with_character(character);
+        level.set_frame_time(1.0 / 60.0);
+        let mut input = Input::new();
+        let mut t = 0;
+        let mut frames = |level: &mut LevelScreen, input: &mut Input, n: usize| {
+            for _ in 0..n {
+                t += 16;
+                level.set_global_clock(t);
+                level.update(t, input);
+                input.end_frame();
+            }
+        };
+        let rounds =
+            |level: &LevelScreen| match &level.character().unwrap().inventory.items[0].state {
+                ItemState::Weapon(w) => w.ammo_in_magazine,
+                _ => 0,
+            };
+        frames(&mut level, &mut input, 12);
+        let buttons = level.slot_buttons();
+        assert!(buttons.fire && buttons.fire_mode);
+        input.handle(Event::GamepadAxis {
+            axis: GamepadAxis::RightTrigger,
+            value: 1.0,
+        });
+        frames(&mut level, &mut input, 1);
+        let inv = &level.character().unwrap().inventory;
+        assert_eq!(inv.weapon_in_hands().unwrap().next, hand::FIRE);
+        // About a shot every 0.1 s: 1 + 30 / 6 in 31 frames.
+        frames(&mut level, &mut input, 31);
+        assert_eq!(rounds(&level), 24);
+        input.handle(Event::GamepadAxis {
+            axis: GamepadAxis::RightTrigger,
+            value: 0.0,
+        });
+        frames(&mut level, &mut input, 10);
+        assert_eq!(rounds(&level), 24);
+        let inv = &level.character().unwrap().inventory;
+        assert_eq!(inv.weapon_in_hands().unwrap().state, hand::IDLE);
+    }
+
     /// weapon-states.md 3.1: a player's weapon's lists are read from its
     /// hud section and its first-person model's motions, once per section;
     /// a list the model lacks fails.
@@ -7544,7 +7740,12 @@ mod tests {
         let mut tree = crate::fixture::tree();
         let mut data = crate::fixture::data(&tree);
         data.system = volya_engine_formats::ltx::parse(
-            b"[wpn_ak74]\nclass = WP_AK74\nhud = wpn_ak74_hud\n\
+            b"[wpn_ak74]\nclass = WP_AK74\nhud = wpn_ak74_hud\nrpm = 600\nfire_modes = 1, -1\n\
+              ammo_class = ammo\nhit_power = 0.35\nhit_impulse = 50\nfire_distance = 1000\n\
+              bullet_speed = 400\nuse_aim_bullet = false\nfire_dispersion_base = 0.5\n\
+              [ammo]\nk_dist = 1\nk_disp = 1\nk_hit = 1\nk_impulse = 1\nk_pierce = 1\nbuck_shot = 1\n\
+              impair = 1\nwm_size = 0.05\ntracer = off\nexplosive = off\n\
+              [bullet_manager]\nair_resistance_k = 0.4\n\
               [wpn_ak74_hud]\nvisual = weapons\\ak74_hud\nanim_idle = idle\nanim_reload = reload\n\
               anim_draw = draw\nanim_holster = holster\nanim_shoot = shoot\n",
         )
@@ -7581,6 +7782,15 @@ mod tests {
         let draw = lists[0].list(("anim_draw", false)).unwrap();
         let delays: Vec<_> = draw.iter().map(|c| (c.name.as_str(), c.delay())).collect();
         assert_eq!(delays, [("draw", 700), ("draw1", 1201)]);
+        // weapon-firing.md: the firing keys, once per section too; the
+        // queue the current fire mode, automatic.
+        let w = inv.items[0].weapon.as_ref().unwrap();
+        let fire = |i: usize| inv.items[i].weapon.as_ref().unwrap().fire.clone().unwrap();
+        assert!(Arc::ptr_eq(&fire(0), &fire(1)));
+        assert_eq!(
+            (fire(0).fire_modes.clone(), w.trigger.queue),
+            (vec![1, -1], -1)
+        );
     }
 
     /// docs/behavior/active-slot.md: the slot keys, cycling (by keys, the

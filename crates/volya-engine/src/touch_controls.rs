@@ -288,6 +288,20 @@ impl ViewportLayout {
                 44.0,
                 44.0,
             ],
+            // Above Crouch, left of Use (our design).
+            ButtonId::Fire => [
+                w - safe.right - EDGE - 92.0 - 80.0,
+                h - safe.bottom - EDGE - 92.0 - 80.0,
+                80.0,
+                80.0,
+            ],
+            // Above Use.
+            ButtonId::FireMode => [
+                w - safe.right - EDGE - 18.0 - 44.0,
+                h - safe.bottom - EDGE - 176.0 - 44.0,
+                44.0,
+                44.0,
+            ],
             // A second row under the top row, slot 6 under Inventory.
             ButtonId::Slot1
             | ButtonId::Slot2
@@ -376,10 +390,14 @@ pub enum ButtonId {
     /// `use_medkit` and `use_bandage` (active-slot.md 9).
     Medkit,
     Bandage,
+    /// `wpn_fire`, held while touched (weapon-firing.md 2.2).
+    Fire,
+    /// `wpn_firemode_next` (weapon-firing.md 5.2).
+    FireMode,
 }
 
 impl ButtonId {
-    pub const ALL: [ButtonId; 17] = [
+    pub const ALL: [ButtonId; 19] = [
         ButtonId::Menu,
         ButtonId::Console,
         ButtonId::Inventory,
@@ -397,6 +415,8 @@ impl ButtonId {
         ButtonId::Slot6,
         ButtonId::Medkit,
         ButtonId::Bandage,
+        ButtonId::Fire,
+        ButtonId::FireMode,
     ];
 
     /// The slot key `wpn_<n>` of a slot button, `n` 1 … 6.
@@ -431,6 +451,8 @@ impl ButtonId {
             ButtonId::Slot6 => "slot_6",
             ButtonId::Medkit => "medkit",
             ButtonId::Bandage => "bandage",
+            ButtonId::Fire => "fire",
+            ButtonId::FireMode => "fire_mode",
         }
     }
 
@@ -449,9 +471,10 @@ impl ButtonId {
             | ButtonId::Slot5
             | ButtonId::Slot6
             | ButtonId::Medkit
-            | ButtonId::Bandage => 44.0,
+            | ButtonId::Bandage
+            | ButtonId::FireMode => 44.0,
             ButtonId::Use | ButtonId::Crouch => 64.0,
-            ButtonId::Jump => 80.0,
+            ButtonId::Jump | ButtonId::Fire => 80.0,
         }
     }
 }
@@ -556,6 +579,10 @@ pub struct EngineControlState {
     pub slots: [Option<bool>; 6],
     pub medkit: bool,
     pub bandage: bool,
+    /// The Fire button: the item in the hands is a weapon that fires.
+    pub fire: bool,
+    /// The Fire mode button: that weapon has fire modes.
+    pub fire_mode: bool,
     pub cursor_shown: bool,
     pub console_open: bool,
     pub console_opens_over_menu: bool,
@@ -588,6 +615,8 @@ impl EngineControlState {
             slots: lc.map_or([None; 6], |c| c.slot_buttons.slots),
             medkit: lc.is_some_and(|c| c.slot_buttons.medkit),
             bandage: lc.is_some_and(|c| c.slot_buttons.bandage),
+            fire: lc.is_some_and(|c| c.slot_buttons.fire),
+            fire_mode: lc.is_some_and(|c| c.slot_buttons.fire_mode),
             cursor_shown: app.cursor_shown(),
             console_open: app.console_open(),
             console_opens_over_menu: app.console_opens_over_menu(),
@@ -687,6 +716,8 @@ pub enum ButtonGlyph {
     SlotOn(u8),
     Medkit,
     Bandage,
+    Fire,
+    FireMode,
 }
 
 impl ButtonGlyph {
@@ -705,7 +736,10 @@ impl ButtonGlyph {
             }
             // The console strip's labels at 1.5 times their size.
             ButtonGlyph::Slot(_) | ButtonGlyph::SlotOn(_) => [12.0, 21.0],
-            ButtonGlyph::Medkit | ButtonGlyph::Bandage => [44.0 * 0.56, 44.0 * 0.56],
+            ButtonGlyph::Medkit | ButtonGlyph::Bandage | ButtonGlyph::FireMode => {
+                [44.0 * 0.56, 44.0 * 0.56]
+            }
+            ButtonGlyph::Fire => [80.0 * 0.56, 80.0 * 0.56],
         }
     }
 
@@ -719,8 +753,12 @@ impl ButtonGlyph {
             | ButtonGlyph::NightOff
             | ButtonGlyph::Slot(_)
             | ButtonGlyph::Medkit
-            | ButtonGlyph::Bandage => GlyphColor::Grey,
-            ButtonGlyph::Use | ButtonGlyph::Jump | ButtonGlyph::CrouchNormal => GlyphColor::Teal,
+            | ButtonGlyph::Bandage
+            | ButtonGlyph::FireMode => GlyphColor::Grey,
+            ButtonGlyph::Use
+            | ButtonGlyph::Jump
+            | ButtonGlyph::CrouchNormal
+            | ButtonGlyph::Fire => GlyphColor::Teal,
             ButtonGlyph::TorchOn
             | ButtonGlyph::NightOn
             | ButtonGlyph::CrouchOn
@@ -1286,6 +1324,8 @@ impl TouchControls {
             let hidden = match id {
                 ButtonId::Medkit => !self.state.medkit,
                 ButtonId::Bandage => !self.state.bandage,
+                ButtonId::Fire => !self.state.fire,
+                ButtonId::FireMode => !self.state.fire_mode,
                 _ => id
                     .slot_key()
                     .is_some_and(|k| self.state.slots[usize::from(k - 1)].is_none()),
@@ -1630,6 +1670,8 @@ impl TouchControls {
             ButtonId::Use => self.view == View::Level && self.state.usable,
             ButtonId::Medkit => self.view == View::Level && self.state.medkit,
             ButtonId::Bandage => self.view == View::Level && self.state.bandage,
+            ButtonId::Fire => self.view == View::Level && self.state.fire,
+            ButtonId::FireMode => self.view == View::Level && self.state.fire_mode,
             ButtonId::Slot1
             | ButtonId::Slot2
             | ButtonId::Slot3
@@ -1870,7 +1912,7 @@ impl TouchControls {
                 }
             }
             PointerTarget::Button(button) => {
-                if matches!(button, ButtonId::Jump | ButtonId::Crouch) {
+                if matches!(button, ButtonId::Jump | ButtonId::Crouch | ButtonId::Fire) {
                     if self.looking.contains_key(&id) {
                         if let Some(ev) = self.look_to(id, at, time_ms) {
                             events.push(ev);
@@ -2301,6 +2343,8 @@ impl TouchControls {
             ButtonId::Crouch => TouchButton::Crouch,
             ButtonId::Medkit => TouchButton::Medkit,
             ButtonId::Bandage => TouchButton::Bandage,
+            ButtonId::Fire => TouchButton::Fire,
+            ButtonId::FireMode => TouchButton::FireMode,
             ButtonId::Slot1
             | ButtonId::Slot2
             | ButtonId::Slot3
@@ -2512,6 +2556,8 @@ impl TouchControls {
                 ButtonId::Jump => ButtonGlyph::Jump,
                 ButtonId::Medkit => ButtonGlyph::Medkit,
                 ButtonId::Bandage => ButtonGlyph::Bandage,
+                ButtonId::Fire => ButtonGlyph::Fire,
+                ButtonId::FireMode => ButtonGlyph::FireMode,
                 ButtonId::Slot1
                 | ButtonId::Slot2
                 | ButtonId::Slot3
@@ -2837,6 +2883,66 @@ mod tests {
                     pressed: false
                 },
             ]
+        );
+    }
+
+    /// The Fire button shows while the weapon in the hands fires and holds
+    /// `wpn_fire` while touched, a drag from it looking; Fire mode shows
+    /// for a weapon with fire modes (weapon-firing.md, our design).
+    #[test]
+    fn the_fire_buttons_follow_the_weapon_in_the_hands() {
+        let mut tc = TouchControls::new(true);
+        let mut state = EngineControlState {
+            capture: true,
+            level: true,
+            fire: true,
+            ..EngineControlState::default()
+        };
+        tc.sync_state(state, 0.0);
+        let snap = tc.snapshot(0.0);
+        assert!(snap.button("fire").is_some());
+        assert!(snap.button("fire_mode").is_none());
+        let fire = snap.button("fire").unwrap().rect;
+        // Clear of Use, Jump and Crouch.
+        for other in ["use", "jump", "crouch"] {
+            if let Some(b) = snap.button(other) {
+                let r = b.rect;
+                let apart = fire[0] + fire[2] <= r[0]
+                    || r[0] + r[2] <= fire[0]
+                    || fire[1] + fire[3] <= r[1]
+                    || r[1] + r[3] <= fire[1];
+                assert!(apart, "{other}");
+            }
+        }
+        let at = rect_centre(fire);
+        let press = |pressed| Event::TouchButton {
+            button: TouchButton::Fire,
+            pressed,
+        };
+        assert_eq!(
+            tc.on_pointer(1, PointerKind::Touch, PointerPhase::Down, at, 10.0)
+                .events,
+            vec![press(true)]
+        );
+        let moved = [at[0] - 30.0, at[1]];
+        let look = tc.on_pointer(1, PointerKind::Touch, PointerPhase::Move, moved, 30.0);
+        assert!(!look.events.contains(&press(false)), "still held");
+        assert_eq!(
+            tc.on_pointer(1, PointerKind::Touch, PointerPhase::Up, moved, 50.0)
+                .events
+                .first(),
+            Some(&press(false))
+        );
+        state.fire_mode = true;
+        tc.sync_state(state, 60.0);
+        let mode = rect_centre(tc.snapshot(60.0).button("fire_mode").unwrap().rect);
+        assert_eq!(
+            tc.on_pointer(2, PointerKind::Touch, PointerPhase::Down, mode, 70.0)
+                .events,
+            vec![Event::TouchButton {
+                button: TouchButton::FireMode,
+                pressed: true
+            }]
         );
     }
 

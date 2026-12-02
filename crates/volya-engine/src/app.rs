@@ -2162,6 +2162,8 @@ impl App {
         if let Some(Phase::Level { level, .. }) = &mut self.phase {
             // The lamps' clock (hanging-lamps.md 4.3).
             level.set_global_clock(self.global_clock.now());
+            // weapon-firing.md: the weapons' frame time, `f_time_delta`.
+            level.set_frame_time(self.services.borrow().device.f_time_delta());
             // weapon-states.md 3.1: the motion lists of the player's
             // weapons taken since the last frame; an error is fatal.
             if let Err(e) = level.load_weapon_motions(tree, &self.data) {
