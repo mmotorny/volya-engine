@@ -168,10 +168,11 @@ fn parse(args: &[&str]) -> Result<Options> {
             }
             "--rounds" => {
                 let n = args.next().ok_or("--rounds: expected a number")?;
-                options.rounds =
-                    n.parse().ok().filter(|&n| n > 0).ok_or_else(|| {
-                        format!("--rounds: expected a positive number, got {n}")
-                    })?;
+                options.rounds = n
+                    .parse()
+                    .ok()
+                    .filter(|&n| n > 0)
+                    .ok_or_else(|| format!("--rounds: expected a positive number, got {n}"))?;
             }
             "--extra" => {
                 let line = args.next().ok_or("--extra: expected a line")?;
@@ -260,9 +261,12 @@ fn run(args: &[&str]) -> Result {
                 Some(s) => s,
                 None => session.insert(driver.session(&udid)?),
             };
-            let trace = options
-                .trace
-                .then(|| (udid.as_str(), traces.join(format!("session-{n}-run-{}.trace", k + 1))));
+            let trace = options.trace.then(|| {
+                (
+                    udid.as_str(),
+                    traces.join(format!("session-{n}-run-{}.trace", k + 1)),
+                )
+            });
             let report = run_session(current, &url, &id, &reports, &r.console, trace);
             // Released before the next load (a load drops it too).
             let _ = current.execute(
@@ -284,7 +288,10 @@ fn run(args: &[&str]) -> Result {
                 imports.push(format!("session {n}, {}: {import}", r.label));
             }
             if !volya_engine_suite::passed(&report) {
-                return Err(format!("session {n}, {}: the {SUITE} suite failed", r.label));
+                return Err(format!(
+                    "session {n}, {}: the {SUITE} suite failed",
+                    r.label
+                ));
             }
         }
         // Its window closing drops the wake lock too.

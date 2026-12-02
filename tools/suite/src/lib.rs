@@ -270,7 +270,13 @@ pub fn server(
     let (tx, reports) = mpsc::channel();
     let server = Server::new(dist)
         .and_then(|s| s.with_next(next))
-        .map(|s| if pages_caching { s.with_pages_caching() } else { s })
+        .map(|s| {
+            if pages_caching {
+                s.with_pages_caching()
+            } else {
+                s
+            }
+        })
         .and_then(|s| {
             s.with_tests(
                 tests,
