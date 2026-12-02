@@ -1414,6 +1414,45 @@ pub fn particles_state() -> Result<serde_json::Value, JsValue> {
     })
 }
 
+/// The `stalkers_state` op (tests): the stalkers spawned in the scripts,
+/// each with its name, its active scheme section (`db.storage[id]`'s
+/// `active_section`, none when unset) and its script animation queue
+/// (docs/behavior/stalker-motions.md 8.1), by motion name.
+#[cfg(feature = "test-ops")]
+pub fn stalkers_state() -> Result<serde_json::Value, JsValue> {
+    use volya_engine::script::Value;
+    RUNNING.with(|r| {
+        let mut r = r.borrow_mut();
+        let running = r.as_mut().ok_or_else(|| error("the game is not running"))?;
+        let scripts = (running.app.game_scripts()).ok_or_else(|| error("no game scripts"))?;
+        let text = |b: &[u8]| String::from_utf8_lossy(b).into_owned();
+        let stalkers: Vec<(u16, String, Vec<String>)> = {
+            let objects = scripts.objects().borrow();
+            (objects.iter())
+                .filter_map(|o| {
+                    let s = o.movement.stalker.as_ref()?;
+                    let queue = s.motions.queue().iter().map(|a| text(&a.name)).collect();
+                    Some((o.id, text(o.name.as_deref().unwrap_or_default()), queue))
+                })
+                .collect()
+        };
+        let mut rows = Vec::new();
+        for (id, name, queue) in stalkers {
+            let code = format!(
+                "local st = db.storage[{id}] return st ~= nil and st.active_section or nil"
+            );
+            let got = (scripts.scripts().exec("=stalkers_state", code.as_bytes()))
+                .map_err(|e| error(e.message))?;
+            let section = match got.as_slice() {
+                [Value::String(s)] => Some(text(s)),
+                _ => None,
+            };
+            rows.push(json!({ "id": id, "name": name, "section": section, "queue": queue }));
+        }
+        Ok(json!({ "stalkers": rows }))
+    })
+}
+
 /// The `zones_state` op (tests): the level's zones and the weather's
 /// ambient effect (docs/behavior/zone-idle-effects.md,
 /// weather-ambient-effects.md).

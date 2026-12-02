@@ -7,7 +7,7 @@
 // few video modes (`level_stats`), transcoding costs where textures are
 // transcoded; a talk with the trader started and ended; the trader's locked
 // door stopping the player, its hint shown; the console's save written to
-// the saved-games folder with its HUD message.
+// the saved-games folder with its HUD message; the Rookie Village campfire.
 
 import { assert, assertEqual, skip } from "./harness.js";
 import {
@@ -77,8 +77,10 @@ export const tests = {
     const record = await heapRecord(false);
     assertEqual([s.level.name, s.level.draws], ["l01_escape", 7782], "level");
     // The level's objects (docs/behavior/offline-simulation.md 9.1,
-    // docs/behavior/object-visual-and-transform.md 5.1).
-    assertEqual([s.level.objects.online, s.level.objects.with_model], [671, 352], "objects");
+    // docs/behavior/object-visual-and-transform.md 5.1); esc_shustryi's job
+    // brings him online with the four items he holds (smart-terrains.md
+    // 10.3).
+    assertEqual([s.level.objects.online, s.level.objects.with_model], [676, 357], "objects");
     // Its lamps on, with their seven records; chunk 6's 40 records and the
     // sun's two besides; 22 glows of its own and the lamps' 5
     // (hanging-lamps.md 9.3, dynamic-lights.md 3.3, glows.md 7); the
@@ -539,6 +541,54 @@ export const tests = {
     assert(steps > 0 && Math.abs(steps - ms / 10) <= 10, `${steps} steps in ${ms} ms of the engine clock`);
     const p = s.level.physics;
     return `${steps} steps in ${ms} ms of the engine clock; ${p.iterations} iterations; the floor at y ${p.floor.toFixed(2)} m`;
+  },
+
+  "the Rookie Village campfire: its three stalkers sit at the fire, the guitar plays and jokes are told and laughed at": async () => {
+    needsGame();
+    await until((s) => s.phase === "level" && !s.intro && !s.menu && !s.talk, "the level's controls");
+    // The camp's stalkers run their binders (#1220, TODO(#1077)): three of
+    // esc_lager's take its campfire job, kamp1@esc_lager
+    // (smart-terrain-jobs.md 6, smart-terrains.md 10.2).
+    const camp = "kamp1@esc_lager";
+    let stalkers;
+    for (const deadline = performance.now() + 60000; ; await sleep(500)) {
+      stalkers = (await volya.call("stalkers_state")).stalkers;
+      if (stalkers.filter((st) => st.section === camp).length === 3 || performance.now() > deadline) break;
+    }
+    const campers = stalkers.filter((st) => st.section === camp).map((st) => st.name).sort();
+    assertEqual(campers, ["esc_lager5", "esc_lager6", "esc_lager7"], `the campfire job's stalkers: ${JSON.stringify(stalkers.map((st) => [st.name, st.section]))}`);
+    // Seated: a sitting pose's motions queued (stalker-motions.md 11.2,
+    // 12 steps 3, 4: `idle_0_to_sit_1`, then the pose's idle
+    // `sit_1_idle_0`). The guitar (creature-sounds.md 7.1:
+    // `<prefix>music\guitar_<n>`) and the jokes (`talk\intros\intro_joke_`,
+    // `talk\jokes\joke_`, answered by `reactions\joke\reaction_joke_` or
+    // `reactions\story\laughter_`), each heard while it plays.
+    const kinds = {
+      guitar: /\\music\\guitar_\d+$/,
+      intro_joke: /\\talk\\intros\\intro_joke_\d+$/,
+      joke: /\\talk\\jokes\\joke_\d+$/,
+      reaction: /\\reactions\\(joke\\reaction_joke_|story\\laughter_)\d+$/,
+    };
+    const seated = new Set();
+    const heard = {};
+    const sat = (st) => st.queue.some((m) => m.startsWith("sit_") || m.startsWith("idle_0_to_sit_"));
+    const all = () => seated.size === 3 && Object.keys(kinds).every((k) => heard[k]);
+    const start = performance.now();
+    for (let at = start; !all() && at - start < 240000; await sleep(250), at = performance.now()) {
+      for (const st of (await volya.call("stalkers_state")).stalkers) {
+        if (st.section === camp && sat(st)) seated.add(st.name);
+      }
+      for (const e of (await volya.call("sound_state")).emitters) {
+        for (const [k, re] of Object.entries(kinds)) if (re.test(e.name)) heard[k] ??= `${e.name} at ${((at - start) / 1000).toFixed(0)} s`;
+      }
+      // TODO(#1132): the stalker's object handler does not strap a weapon
+      // (set_item, weapon_strapped), and the campfire's stalkers, asked to
+      // strap theirs, never walk to the fire (stalker-movement.md 7).
+      if (seated.size === 0 && at - start > 60000) skip(`TODO(#1132): no campfire stalker sat within 60 s: ${JSON.stringify(stalkers.filter((st) => st.section === camp))}`);
+    }
+    assertEqual([...seated].sort(), campers, `seated; heard ${JSON.stringify(heard)}`);
+    for (const k of Object.keys(kinds)) assert(heard[k], `no ${k} heard in ${((performance.now() - start) / 1000).toFixed(0)} s: ${JSON.stringify(heard)}`);
+    return `seated ${[...seated].join(", ")}; heard ${Object.values(heard).join("; ")}`;
   },
 
   ...keptTeardown(),
