@@ -72,6 +72,13 @@ added ones (all but `dCollideRayCCylinder` and `dJointSetFixedQuaternionPos`), a
 - **Messages** as public 0.5.0 on Windows: an internal error shows a message box titled "ODE INTERNAL ERROR
   n" (stop icon) and aborts, unless a handler is set; a message is printed to standard error as "ODE
   Message" [I15]. Without `dError` exported, no "ODE Error" text exists.
+- **`dInfinity` is IEEE single-precision +∞** (bits 0x7F800000). Every infinite constant the library's code
+  reads is +∞ in those bits, held as initialised data the code never writes (the maximum correcting velocity's
+  +∞ of section 3.1 among them); the file holds no −∞, largest finite float or double, or 1e20 constant, and no
+  such immediate operand. Public 0.5.0's configuration may instead define it as `FLT_MAX` or another large
+  number; this build does not. So the contact row count, as public 0.5.0, compares the first friction
+  coefficient (after raising a negative one to 0) with +∞: without `dContactMu2`, a contact with `μ > 0` has 3
+  rows, and with `μ` = +∞ its 2 friction rows count as unbounded [I19].
 - **Work memory**: steppers and the LCP solver take their work arrays from the stack only (as public 0.5.0;
   0.5.0's optional heap variant is not built) [S14]. Memory for objects goes through the allocation handlers
   (section 3.4).
@@ -414,7 +421,7 @@ its own state (`world` 2.1). Run-to-run identity of the game's physics is theref
 
 ## 11. Provenance
 
-- Date: 2026-11-27.
+- Date: 2026-11-27; section 2's `dInfinity` added 2026-12-02.
 - Edition: S.T.A.L.K.E.R.: Shadow of Chernobyl, Russian edition (GOG); binaries `bin\ode.dll`,
   `bin\xrGame.dll`, `bin\xrCore.dll`, `bin\XR_3DA.exe`, `bin\msvcr80.dll` and the import tables of every
   binary in `bin\`.

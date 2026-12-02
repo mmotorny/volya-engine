@@ -209,7 +209,11 @@ For each contact the library returned, in order [C2, C3, C4]:
 4. Each geometry's crossed-triangle records (section 3.3) whose triangle is pass-through are dropped.
 5. The second geometry's object's contact callback, then the first's: a shell's does nothing; the player's
    body applies its rules (`cform` 5.4, `step`, PH-8).
-6. If either geometry still holds a crossed-triangle record, the contact's friction becomes **infinite** [C4].
+6. If either geometry still holds a crossed-triangle record, the contact's friction becomes **infinite** [C4]:
+   the first friction coefficient `μ` is set to IEEE single-precision +∞ (bits 0x7F800000, copied without
+   conversion), the library's own +∞ (`library` 2). Nothing else changes in this step: the second coefficient
+   `μ2` keeps its value and the mode its flags (2.2's mode has no `dContactMu2`, so the library uses `μ` in both
+   friction directions; a callback of items 3 and 5 may have changed the mode) [C4b].
 7. If the contact is made and fewer than the pair's limit (1.2) have been made, it becomes a **contact joint** of
    the step's contact group (emptied after the step, `world` 3, item 10), put into the colliding group, and
    attached to the bodies of its first and second geometry [C3]. A geometry without a body (the level, a
@@ -581,7 +585,7 @@ player's rules of PH-8.
 
 ## 10. Provenance
 
-- Date: 2026-11-27; section 4.3 revised 2026-11-28.
+- Date: 2026-11-27; section 4.3 revised 2026-11-28; section 2.3, item 6, revised 2026-12-02.
 - Edition: S.T.A.L.K.E.R.: Shadow of Chernobyl, Russian edition (GOG), archives `gamedata.db0` …
   `gamedata.dbd` (merged view); binary `bin\xrGame.dll`.
 - Data examined: `gamemtl.xr` (materials `default`, `objects\large_metal_trash`, `creatures\actor`),
