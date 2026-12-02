@@ -146,6 +146,7 @@ fn the_copy_keeps_stepped_tracer_bullets_in_order() {
         holder: 0,
         weapon: 20,
         aimed: false,
+        material: crate::weapons::impacts::BULLET_MATERIAL,
     };
     let mut bullets = vec![
         FlyingBullet::new(made(true, 1), 0),

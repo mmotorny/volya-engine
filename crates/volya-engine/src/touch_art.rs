@@ -119,6 +119,7 @@ pub(crate) struct AtlasRects {
     pub zoom_in: [f32; 4],
     pub zoom_out: [f32; 4],
     pub grenade_type: [f32; 4],
+    pub second_attack: [f32; 4],
 }
 
 impl AtlasRects {
@@ -148,6 +149,7 @@ impl AtlasRects {
             ButtonGlyph::ZoomIn => self.zoom_in,
             ButtonGlyph::ZoomOut => self.zoom_out,
             ButtonGlyph::GrenadeType => self.grenade_type,
+            ButtonGlyph::SecondAttack => self.second_attack,
         }
     }
 }
@@ -624,6 +626,7 @@ fn pack_atlas(
     let zoom_in = p.push(rasterize_vector_glyph(VectorGlyph::ZoomIn), true);
     let zoom_out = p.push(rasterize_vector_glyph(VectorGlyph::ZoomOut), true);
     let grenade_type = p.push(rasterize_vector_glyph(VectorGlyph::GrenadeType), true);
+    let second_attack = p.push(rasterize_vector_glyph(VectorGlyph::SecondAttack), true);
 
     let atlas = p.finish();
     (
@@ -657,6 +660,7 @@ fn pack_atlas(
             zoom_in,
             zoom_out,
             grenade_type,
+            second_attack,
         },
     )
 }
@@ -763,6 +767,7 @@ enum VectorGlyph {
     Aim,
     ZoomIn,
     ZoomOut,
+    SecondAttack,
 }
 
 /// The slot buttons' labels: the numbers of the keys `wpn_1` … `wpn_6`.
@@ -887,6 +892,14 @@ fn rasterize_vector_glyph(glyph: VectorGlyph) -> Rgba {
                 let cross = d <= 7.4
                     && (in_rect(p, [11.2, 0.0, 1.6, 24.0]) || in_rect(p, [0.0, 11.2, 24.0, 1.6]));
                 ring || cross
+            }
+            // A knife pointing up and right: a blade, a guard and a grip.
+            VectorGlyph::SecondAttack => {
+                let blade = in_polygon(p, &[[21.0, 3.0], [16.5, 13.0], [11.0, 13.0]]);
+                let blade = blade || in_polygon(p, &[[21.0, 3.0], [11.0, 13.0], [11.0, 7.5]]);
+                let guard = in_polyline_round(p, &[[8.0, 11.0], [13.0, 16.0]], 2.2);
+                let grip = in_polyline_round(p, &[[10.0, 14.0], [4.0, 20.0]], 3.0);
+                blade || guard || grip
             }
             // A magnifier with a plus, and with a minus.
             VectorGlyph::ZoomIn | VectorGlyph::ZoomOut => {

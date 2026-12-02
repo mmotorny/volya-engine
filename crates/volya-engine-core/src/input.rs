@@ -672,10 +672,13 @@ pub enum TouchButton {
     ZoomIn,
     /// `wpn_zoom_dec`.
     ZoomOut,
+    /// `wpn_zoom` with the knife in the hands, held while touched: its
+    /// second attack (knife.md 2).
+    SecondAttack,
 }
 
 impl TouchButton {
-    pub const ALL: [TouchButton; 27] = [
+    pub const ALL: [TouchButton; 28] = [
         TouchButton::Jump,
         TouchButton::Crouch,
         TouchButton::CrouchLow,
@@ -703,6 +706,7 @@ impl TouchButton {
         TouchButton::Aim,
         TouchButton::ZoomIn,
         TouchButton::ZoomOut,
+        TouchButton::SecondAttack,
     ];
 
     pub fn name(self) -> &'static str {
@@ -735,6 +739,7 @@ impl TouchButton {
             TouchButton::Aim => "aim",
             TouchButton::ZoomIn => "zoom_in",
             TouchButton::ZoomOut => "zoom_out",
+            TouchButton::SecondAttack => "second_attack",
         }
     }
 
@@ -968,6 +973,7 @@ impl Control {
             Control::Touch(TouchButton::Aim) => "touch_aim",
             Control::Touch(TouchButton::ZoomIn) => "touch_zoom_in",
             Control::Touch(TouchButton::ZoomOut) => "touch_zoom_out",
+            Control::Touch(TouchButton::SecondAttack) => "touch_second_attack",
         }
     }
 }

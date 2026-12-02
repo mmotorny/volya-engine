@@ -95,8 +95,8 @@ use crate::core::weapons::throwing::{ThrowConfig, ThrowEvent, ThrowHolder};
 use crate::core::weapons::tracers::{self, Tracer, TracerBullet, TracerCamera, Tracers};
 use crate::core::weapons::zoom::{self, ZoomConfig, ZoomEvent, ZoomInertia};
 use crate::core::weapons::{
-    self, DispersionConfig, FireConfig, FireEffect, FireFrame, PlayerAim, PlayerDispersion,
-    WeaponAction, WeaponKind, WeaponMotions,
+    self, DispersionConfig, FireConfig, FireEffect, FireFrame, KnifeConfig, PlayerAim,
+    PlayerDispersion, WeaponAction, WeaponKind, WeaponMotions,
 };
 use crate::core::weather::weathers::Weathers;
 use crate::core::weather::{Environment, texture_name as weather_texture_name};
@@ -486,6 +486,8 @@ pub struct LevelScreen {
     /// The weapons' firing keys by weapon section, as loaded (`None` for
     /// a class that does not fire, weapon-firing.md 1).
     weapon_fire: HashMap<String, Option<Arc<FireConfig>>>,
+    /// The knives' keys by weapon section (knife.md 1), read when loaded.
+    weapon_knife: HashMap<String, Arc<KnifeConfig>>,
     /// The weapons' zoom keys and the player's zoom state
     /// (weapon-zoom.md).
     zoom: LevelZoom,
@@ -1025,7 +1027,8 @@ pub struct SlotButtons {
     pub slots: [Option<bool>; 6],
     pub medkit: bool,
     pub bandage: bool,
-    /// The item in the hands is a weapon that fires (`wpn_fire`).
+    /// The item in the hands is a weapon that fires or the knife
+    /// (`wpn_fire`).
     pub fire: bool,
     /// That weapon has fire modes (`wpn_firemode_next`).
     pub fire_mode: bool,
@@ -1037,6 +1040,9 @@ pub struct SlotButtons {
     pub throw: bool,
     /// The weapon in the hands zooms (`wpn_zoom`, weapon-zoom.md 2).
     pub aim: bool,
+    /// The knife is in the hands: its second attack (`wpn_zoom`,
+    /// knife.md 2).
+    pub second_attack: bool,
     /// That weapon is zoomed and its zoom steps change its factor
     /// (`wpn_zoom_inc`, `wpn_zoom_dec`: the binoculars', weapon-zoom.md
     /// 3.2).
@@ -3619,6 +3625,7 @@ impl NewGameLoad {
             boxes_made: Vec::new(),
             weapon_motions: HashMap::new(),
             weapon_fire: HashMap::new(),
+            weapon_knife: HashMap::new(),
             zoom: LevelZoom::default(),
             weapon_effects: HashMap::new(),
             first_person,
@@ -4304,6 +4311,8 @@ impl LevelScreen {
                 match effect {
                     // TODO(#142): the hud section's sounds (S19).
                     FireEffect::Sound(_) | FireEffect::SoundStopped(_) => {}
+                    // TODO(#142): the knife's strike sound (S19).
+                    FireEffect::StrikeSound { .. } => {}
                     // TODO(#1748): the shot camera effect (WP-5).
                     FireEffect::Shot | FireEffect::FiringStopped => {}
                     // bullet-flight.md 1.2: made in this frame.
@@ -4883,7 +4892,7 @@ impl LevelScreen {
         // play.
         if object != Some(crate::core::simulation::ACTOR_ID) {
             let materials = self.collision.materials();
-            let pair = match level.material {
+            let pair = match level.material(contact.bullet.made.material) {
                 Some(m) => match level.pairs.table.pair(m, contact.material) {
                     Ok(pair) => pair,
                     // material-pairs.md 5: an index past the materials is
@@ -7825,6 +7834,16 @@ impl LevelScreen {
             if w.kind == WeaponKind::Binoculars {
                 continue;
             }
+            // knife.md 1: the knife's own keys.
+            if w.kind == WeaponKind::Knife {
+                if !self.weapon_knife.contains_key(section) {
+                    let config = Arc::new(KnifeConfig::read(&data.system, section)?);
+                    self.weapon_knife.insert(section.clone(), config);
+                }
+                if let Some(knife) = self.weapon_knife.get(section) {
+                    w.set_knife(Arc::clone(knife));
+                }
+            }
             if !self.weapon_fire.contains_key(section) {
                 let fire = FireConfig::read(&data.system, section)?.map(Arc::new);
                 self.weapon_fire.insert(section.clone(), fire);
@@ -8026,7 +8045,8 @@ impl LevelScreen {
     /// What the touch slot, quick-use and weapon buttons show (our
     /// design): each slot key's, `None` while its slot is empty, else
     /// whether it is the active slot; whether a medkit and a bandage can be
-    /// used (active-slot.md 9); whether the weapon in the hands fires and
+    /// used (active-slot.md 9); whether the weapon in the hands fires (the
+    /// knife attacks by `wpn_fire` and `wpn_zoom`, knife.md 2) and
     /// has fire modes (weapon-firing.md 1, 5.1), has a magazine to reload
     /// and more than one ammunition type (weapon-reloading.md 3.1, 5); a
     /// grenade or the bolt in the hands throws by `wpn_fire` and `wpn_zoom`
@@ -8042,10 +8062,12 @@ impl LevelScreen {
             slots: std::array::from_fn(|s| inv.slots[s].map(|_| inv.active_slot == Some(s as u8))),
             medkit: inv.quick_use_item(MEDKIT_CLASS).is_some(),
             bandage: inv.quick_use_item(BANDAGE_CLASS).is_some(),
-            fire: inv.weapon_in_hands().is_some_and(|w| w.fire.is_some())
+            fire: (inv.weapon_in_hands())
+                .is_some_and(|w| w.fire.is_some() || w.kind == WeaponKind::Knife)
                 || inv.throwable_in_hands().is_some(),
             fire_mode: inv.weapon_in_hands().is_some_and(|w| w.has_fire_modes()),
             aim: inv.weapon_in_hands().is_some_and(|w| w.zoom_enabled()),
+            second_attack: (inv.weapon_in_hands()).is_some_and(|w| w.kind == WeaponKind::Knife),
             zoom_steps: (inv.weapon_in_hands())
                 .is_some_and(|w| w.zoomed && w.kind == WeaponKind::Binoculars),
             reload: (inv.weapon_in_hands().and_then(|w| w.fire.as_ref()))
@@ -8567,10 +8589,11 @@ struct LevelBullets {
 struct LevelImpacts {
     settings: ImpactSettings,
     pairs: Arc<MaterialPairs>,
-    /// The bullet material's index in the game materials (1.2).
-    // TODO(#1846): a library without `objects\bullet` is not stated; ours
-    // finds no pair for it.
-    material: Option<u32>,
+    /// The bullet materials' indices in the game materials (1.2): a
+    /// shot's and the knife's strike's (knife.md 1.1 step 4).
+    // TODO(#1846): a library without `objects\bullet` (or `objects\knife`)
+    // is not stated; ours finds no pair for it.
+    materials: [(&'static str, Option<u32>); 2],
 }
 
 impl LevelImpacts {
@@ -8579,14 +8602,25 @@ impl LevelImpacts {
         pairs: Arc<MaterialPairs>,
         collision: &CollisionWorld,
     ) -> Self {
-        let material = (collision.materials().iter())
-            .position(|m| m.name.eq_ignore_ascii_case(impacts::BULLET_MATERIAL))
-            .map(|i| i as u32);
+        let index = |name: &str| {
+            (collision.materials().iter())
+                .position(|m| m.name.eq_ignore_ascii_case(name))
+                .map(|i| i as u32)
+        };
+        let materials = [impacts::BULLET_MATERIAL, weapons::knife::KNIFE_MATERIAL]
+            .map(|name| (name, index(name)));
         Self {
             settings,
             pairs,
-            material,
+            materials,
         }
+    }
+
+    /// The index of bullet material `name`, if the library has it.
+    fn material(&self, name: &str) -> Option<u32> {
+        (self.materials.iter())
+            .find(|(n, _)| *n == name)
+            .and_then(|(_, i)| *i)
     }
 }
 
@@ -8907,6 +8941,7 @@ impl LevelScreen {
             boxes_made: Vec::new(),
             weapon_motions: HashMap::new(),
             weapon_fire: HashMap::new(),
+            weapon_knife: HashMap::new(),
             zoom: LevelZoom::default(),
             weapon_effects: HashMap::new(),
             first_person: FirstPersonModels::default(),
@@ -9288,6 +9323,98 @@ mod tests {
         assert_eq!(inv.weapon_in_hands().unwrap().state, hand::IDLE);
     }
 
+    /// knife.md 2, 3: the knife in the hands attacks on the gamepad's right
+    /// trigger (`wpn_fire`) and left trigger (`wpn_zoom`), striking at the
+    /// end of each start motion; the touch Fire and Second attack buttons
+    /// show for it.
+    #[test]
+    fn the_player_attacks_with_the_knife() {
+        use crate::controls::Bindings;
+        use crate::core::character::inventory::ItemState;
+        use crate::core::input::{Event, GamepadAxis};
+        use crate::core::movement::Settings;
+        use crate::core::weapons::knife::{Attack, KnifeConfig};
+        use crate::core::weapons::{Cycle, Weapon, WeaponMotions, hand};
+        let level = LevelScreen::empty(Controls::new(Bindings::default(), Settings::default()), 0);
+        let mut character = crate::inventory_screen::tests::character(&[("wpn_ak74", 2, 0)]);
+        let cycle = |name: &str, stop_at_end, keys| Cycle {
+            name: name.to_owned(),
+            stop_at_end,
+            speed: 655,
+            keys,
+        };
+        let lists = [
+            (("anim_idle", false), vec![cycle("idle", false, 30)]),
+            (("anim_draw", false), vec![cycle("draw", true, 3)]),
+            (("anim_shoot1_start", false), vec![cycle("s1", true, 6)]),
+            (("anim_shoot1_end", false), vec![cycle("e1", true, 6)]),
+            (("anim_shoot2_start", false), vec![cycle("s2", true, 6)]),
+            (("anim_shoot2_end", false), vec![cycle("e2", true, 6)]),
+        ];
+        let attack = |hit_type| Attack {
+            powers: [2.0; 4],
+            impulse: 120.0,
+            hit_type,
+        };
+        let item = &mut character.inventory.items[0];
+        let w = item.weapon.as_mut().unwrap();
+        *w = Weapon::new(WeaponKind::Knife, hand::IDLE);
+        w.motions = Some(Arc::new(WeaponMotions::new(lists.into_iter().collect())));
+        w.set_knife(Arc::new(KnifeConfig {
+            wm_size: 0.1,
+            strike_sounds: vec!["knife".into()],
+            fire_distance: 1.4,
+            bullet_speed: 1000.0,
+            attacks: [attack(3), attack(9)],
+        }));
+        let mut level = level.with_character(character);
+        level.set_frame_time(1.0 / 60.0);
+        let mut input = Input::new();
+        let mut t = 0;
+        let mut frames = |level: &mut LevelScreen, input: &mut Input, n: usize| {
+            for _ in 0..n {
+                t += 16;
+                level.set_global_clock(t);
+                level.update(t, input);
+                input.end_frame();
+            }
+        };
+        let knife = |level: &LevelScreen| {
+            let w = level.character().unwrap().inventory.weapon_in_hands();
+            let w = w.unwrap();
+            let played = w.played.as_ref().map(|p| p.motion.clone());
+            (w.state, played)
+        };
+        let rounds =
+            |level: &LevelScreen| match &level.character().unwrap().inventory.items[0].state {
+                ItemState::Weapon(w) => w.ammo_in_magazine,
+                _ => 0,
+            };
+        frames(&mut level, &mut input, 12);
+        let buttons = level.slot_buttons();
+        assert!(buttons.fire && buttons.second_attack && !buttons.aim && !buttons.reload);
+        let trigger = |input: &mut Input, axis, value| {
+            input.handle(Event::GamepadAxis { axis, value });
+        };
+        trigger(&mut input, GamepadAxis::RightTrigger, 1.0);
+        frames(&mut level, &mut input, 2);
+        assert_eq!(knife(&level), (hand::FIRE, Some("s1".into())));
+        // The start motion takes 200 ms; at its end the strike, which keeps
+        // two rounds in the magazine.
+        frames(&mut level, &mut input, 13);
+        assert_eq!(knife(&level), (hand::FIRE, Some("e1".into())));
+        assert_eq!(rounds(&level), 2);
+        trigger(&mut input, GamepadAxis::RightTrigger, 0.0);
+        frames(&mut level, &mut input, 16);
+        assert_eq!(knife(&level), (hand::IDLE, Some("idle".into())));
+        trigger(&mut input, GamepadAxis::LeftTrigger, 1.0);
+        frames(&mut level, &mut input, 2);
+        assert_eq!(knife(&level), (hand::SECOND_FIRE, Some("s2".into())));
+        frames(&mut level, &mut input, 13);
+        assert_eq!(knife(&level).1.as_deref(), Some("e2"));
+        assert!(!level.aiming());
+    }
+
     /// weapon-zoom.md: the gamepad's left trigger held zooms the weapon in
     /// the hands: the aiming flag is set, the field of view moves toward
     /// the zoom factor × 0.75, the zoom progress reaches 1 in 0.25 s and
@@ -9442,6 +9569,7 @@ mod tests {
             holder: 0,
             weapon: 20,
             aimed: false,
+            material: impacts::BULLET_MATERIAL,
         };
         flight.fire(bullet(true, ahead(30.0)), level.frame + 1);
         flight.fire(bullet(false, ahead(40.0)), level.frame + 1);
@@ -9562,6 +9690,7 @@ mod tests {
                 holder: 0,
                 weapon: 20,
                 aimed: false,
+                material: impacts::BULLET_MATERIAL,
             },
             level.frame + 1,
         );

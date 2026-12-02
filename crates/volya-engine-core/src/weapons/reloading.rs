@@ -128,7 +128,7 @@ impl Weapon {
     }
 
     /// The magazine's count back to the holder.
-    fn set_count(&mut self, holder: &mut Holder<'_>) {
+    pub(super) fn set_count(&mut self, holder: &mut Holder<'_>) {
         holder.rounds = self.magazine.len().min(usize::from(u16::MAX)) as u16;
     }
 

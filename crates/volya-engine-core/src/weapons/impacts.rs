@@ -7,10 +7,10 @@
 //! and what a handed-over contact makes (3): the effects of the material
 //! pair and the explosive rounds (4) and the hit (5).
 //!
-//! The bullet's values of 1.2 are a shot's ([`super::Bullet`]): the knife's
-//! strike (WP-20) and explosions' fragments (WP-16) make none yet, so the
-//! bullet material is always `objects\bullet`. Only single play is here:
-//! every object contact makes its own hit (2.10).
+//! The bullet's values of 1.2 are those it was made with
+//! ([`super::Bullet`]): a shot's or the knife's strike's (WP-20), with its
+//! material; explosions' fragments (WP-16) make none yet. Only single play
+//! is here: every object contact makes its own hit (2.10).
 //!
 //! The caller places what this decides: the marks, the sound, the particle
 //! effects and the hit's delivery to its target.

@@ -241,6 +241,7 @@ fn system(extra: &str) -> Config {
          anim_reload_empty = reload\n\
          [wpn_knife]\nclass = WP_KNIFE\nhud = wpn_knife_hud\n\
          [wpn_knife_hud]\nvisual = weapons\\knife\nanim_idle = idle\nanim_hide = hide\nanim_draw = draw\n\
+         anim_shoot1_start = s1\nanim_shoot2_start = s2\nanim_shoot1_end = e1\nanim_shoot2_end = e2\n\
          anim_idle_sprint = missing\n{extra}"
     );
     ltx::parse(text.as_bytes()).unwrap()
@@ -305,8 +306,17 @@ fn kinds_build_their_lists() {
     pistol.retain(|c| c.0 != "close_r");
     let e = WeaponMotions::read(&system(""), "wpn_pm", WeaponKind::Pistol, &model(&pistol));
     assert!(e.unwrap_err().to_string().contains("anim_close"));
-    // The knife: idle, hide, draw; its anim_idle_sprint is not read.
-    let knife = [("idle", false, 30), ("hide", true, 30), ("draw", true, 30)];
+    // The knife: idle, hide, draw and the attacks' (knife.md 1.1); its
+    // anim_idle_sprint is not read.
+    let knife = [
+        ("idle", false, 30),
+        ("hide", true, 30),
+        ("draw", true, 30),
+        ("s1", true, 19),
+        ("s2", true, 30),
+        ("e1", true, 40),
+        ("e2", true, 29),
+    ];
     let k =
         WeaponMotions::read(&system(""), "wpn_knife", WeaponKind::Knife, &model(&knife)).unwrap();
     assert!(k.list(("anim_hide", false)).is_some());

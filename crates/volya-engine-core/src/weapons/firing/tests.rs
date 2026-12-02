@@ -584,11 +584,9 @@ fn hiding_and_leaving_the_holder_stop_firing() {
 }
 
 #[test]
-fn the_knife_and_the_binoculars_do_not_fire_here() {
+fn the_binoculars_do_not_fire_here() {
+    // The knife attacks instead (knife.md 2).
     let mut run = Run::new(30);
-    let mut knife = Weapon::new(WeaponKind::Knife, IDLE);
-    run.act(&mut knife, WeaponAction::FirePress);
-    assert_eq!(knife.requested().count(), 0);
     let mut binoc = weapon(WeaponKind::Binoculars, "WP_BINOC", 1, "");
     run.act(&mut binoc, WeaponAction::FirePress);
     assert_eq!(binoc.requested().count(), 0);

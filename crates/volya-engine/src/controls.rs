@@ -40,6 +40,7 @@
 //! | `wpn_fire` with a grenade or the bolt in the hands (docs/behavior/throwing-hands.md 5.1: thrown at once) | right trigger | Fire, shown while a grenade or the bolt is in the hands |
 //! | `wpn_zoom` (throwing-hands.md 5.1: held, a throw whose force grows) | left trigger (Aim), held past half its travel | Throw, left of Fire, held while touched, shown while a grenade or the bolt is in the hands |
 //! | `wpn_zoom` with a weapon in the hands (docs/behavior/weapon-zoom.md 2: zoomed while held) | left trigger (Aim), held past half its travel | Aim, in Throw's place, held while touched, shown while the weapon in the hands zooms |
+//! | `wpn_fire` and `wpn_zoom` with the knife in the hands (docs/behavior/knife.md 2: its first and second attacks, each on a press) | right and left trigger, as above | Fire, and Second attack in Throw's place, held while touched, shown while the knife is in the hands |
 //! | `wpn_zoom_inc`, `wpn_zoom_dec` (weapon-zoom.md 2, 3.2; the mouse wheel, active-slot.md 5.2) | none yet (#1829) | Zoom in and Zoom out, in Fire mode's and Reload's places, as a press, shown while the binoculars are zoomed |
 //! | `wpn_next` with a grenade in the hands (the grenade type) | none yet (#1829) | Grenade type, in Ammo type's place, shown while a grenade is in the hands and the backpack holds one of another section |
 //!
@@ -694,6 +695,13 @@ impl Controls {
                 } if !keys_only => WeaponAction::ZoomPress,
                 Action::Release {
                     control: Control::Touch(TouchButton::Aim),
+                } => WeaponAction::ZoomRelease,
+                Action::Press {
+                    control: Control::Touch(TouchButton::SecondAttack),
+                    ..
+                } if !keys_only => WeaponAction::ZoomPress,
+                Action::Release {
+                    control: Control::Touch(TouchButton::SecondAttack),
                 } => WeaponAction::ZoomRelease,
                 Action::Press {
                     control: Control::Touch(TouchButton::ZoomIn),
@@ -2533,5 +2541,21 @@ bind sprint_toggle kX\nbind wpn_fire mouse1\nbind quit kESCAPE\n";
         touch(&mut i, TouchButton::Aim, false);
         touch(&mut i, TouchButton::ZoomIn, false);
         assert_eq!(c.fire_actions(&i), [ZoomInc, ZoomRelease]);
+    }
+
+    /// docs/behavior/knife.md 2: the touch Second attack button holds
+    /// `wpn_zoom`, the knife's second attack.
+    #[test]
+    fn the_second_attack_button_holds_wpn_zoom() {
+        use WeaponAction::*;
+        let mut c = controls();
+        let mut i = Input::new();
+        let touch =
+            |i: &mut Input, button, pressed| i.handle(Event::TouchButton { button, pressed });
+        touch(&mut i, TouchButton::SecondAttack, true);
+        assert_eq!(c.fire_actions(&i), [ZoomPress]);
+        i.end_frame();
+        touch(&mut i, TouchButton::SecondAttack, false);
+        assert_eq!(c.fire_actions(&i), [ZoomRelease]);
     }
 }

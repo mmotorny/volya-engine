@@ -331,7 +331,7 @@ impl ViewportLayout {
                 44.0,
             ],
             // Where Throw is for a throwable (never shown together).
-            ButtonId::Aim => [
+            ButtonId::Aim | ButtonId::SecondAttack => [
                 w - safe.right - EDGE - 184.0 - 64.0,
                 h - safe.bottom - EDGE - 100.0 - 64.0,
                 64.0,
@@ -457,10 +457,13 @@ pub enum ButtonId {
     ZoomIn,
     /// `wpn_zoom_dec`.
     ZoomOut,
+    /// `wpn_zoom` with the knife in the hands, held while touched: its
+    /// second attack (knife.md 2).
+    SecondAttack,
 }
 
 impl ButtonId {
-    pub const ALL: [ButtonId; 26] = [
+    pub const ALL: [ButtonId; 27] = [
         ButtonId::Menu,
         ButtonId::Console,
         ButtonId::Inventory,
@@ -487,6 +490,7 @@ impl ButtonId {
         ButtonId::Aim,
         ButtonId::ZoomIn,
         ButtonId::ZoomOut,
+        ButtonId::SecondAttack,
     ];
 
     /// The slot key `wpn_<n>` of a slot button, `n` 1 … 6.
@@ -530,6 +534,7 @@ impl ButtonId {
             ButtonId::Aim => "aim",
             ButtonId::ZoomIn => "zoom_in",
             ButtonId::ZoomOut => "zoom_out",
+            ButtonId::SecondAttack => "second_attack",
         }
     }
 
@@ -555,7 +560,11 @@ impl ButtonId {
             | ButtonId::GrenadeType
             | ButtonId::ZoomIn
             | ButtonId::ZoomOut => 44.0,
-            ButtonId::Use | ButtonId::Crouch | ButtonId::Throw | ButtonId::Aim => 64.0,
+            ButtonId::Use
+            | ButtonId::Crouch
+            | ButtonId::Throw
+            | ButtonId::Aim
+            | ButtonId::SecondAttack => 64.0,
             ButtonId::Jump | ButtonId::Fire => 80.0,
         }
     }
@@ -674,6 +683,8 @@ pub struct EngineControlState {
     pub throw: bool,
     /// The Aim button: the weapon in the hands zooms.
     pub aim: bool,
+    /// The Second attack button: the knife is in the hands.
+    pub second_attack: bool,
     /// The Zoom in and Zoom out buttons: the binoculars are zoomed.
     pub zoom_steps: bool,
     /// The Grenade type button: a grenade is in the hands and the backpack
@@ -718,6 +729,7 @@ impl EngineControlState {
             throw: lc.is_some_and(|c| c.slot_buttons.throw),
             grenade_type: lc.is_some_and(|c| c.slot_buttons.grenade_type),
             aim: lc.is_some_and(|c| c.slot_buttons.aim),
+            second_attack: lc.is_some_and(|c| c.slot_buttons.second_attack),
             zoom_steps: lc.is_some_and(|c| c.slot_buttons.zoom_steps),
             cursor_shown: app.cursor_shown(),
             console_open: app.console_open(),
@@ -827,6 +839,7 @@ pub enum ButtonGlyph {
     Aim,
     ZoomIn,
     ZoomOut,
+    SecondAttack,
 }
 
 impl ButtonGlyph {
@@ -853,7 +866,9 @@ impl ButtonGlyph {
             | ButtonGlyph::GrenadeType
             | ButtonGlyph::ZoomIn
             | ButtonGlyph::ZoomOut => [44.0 * 0.56, 44.0 * 0.56],
-            ButtonGlyph::Throw | ButtonGlyph::Aim => [64.0 * 0.56, 64.0 * 0.56],
+            ButtonGlyph::Throw | ButtonGlyph::Aim | ButtonGlyph::SecondAttack => {
+                [64.0 * 0.56, 64.0 * 0.56]
+            }
             ButtonGlyph::Fire => [80.0 * 0.56, 80.0 * 0.56],
         }
     }
@@ -880,7 +895,8 @@ impl ButtonGlyph {
             | ButtonGlyph::CrouchNormal
             | ButtonGlyph::Fire
             | ButtonGlyph::Throw
-            | ButtonGlyph::Aim => GlyphColor::Teal,
+            | ButtonGlyph::Aim
+            | ButtonGlyph::SecondAttack => GlyphColor::Teal,
             ButtonGlyph::TorchOn
             | ButtonGlyph::NightOn
             | ButtonGlyph::CrouchOn
@@ -1453,6 +1469,7 @@ impl TouchControls {
                 ButtonId::Throw => !self.state.throw,
                 ButtonId::GrenadeType => !self.state.grenade_type,
                 ButtonId::Aim => !self.state.aim,
+                ButtonId::SecondAttack => !self.state.second_attack,
                 ButtonId::ZoomIn | ButtonId::ZoomOut => !self.state.zoom_steps,
                 _ => id
                     .slot_key()
@@ -1805,6 +1822,7 @@ impl TouchControls {
             ButtonId::Throw => self.view == View::Level && self.state.throw,
             ButtonId::GrenadeType => self.view == View::Level && self.state.grenade_type,
             ButtonId::Aim => self.view == View::Level && self.state.aim,
+            ButtonId::SecondAttack => self.view == View::Level && self.state.second_attack,
             ButtonId::ZoomIn | ButtonId::ZoomOut => {
                 self.view == View::Level && self.state.zoom_steps
             }
@@ -2055,6 +2073,7 @@ impl TouchControls {
                         | ButtonId::Fire
                         | ButtonId::Throw
                         | ButtonId::Aim
+                        | ButtonId::SecondAttack
                 ) {
                     if self.looking.contains_key(&id) {
                         if let Some(ev) = self.look_to(id, at, time_ms) {
@@ -2495,6 +2514,7 @@ impl TouchControls {
             ButtonId::Aim => TouchButton::Aim,
             ButtonId::ZoomIn => TouchButton::ZoomIn,
             ButtonId::ZoomOut => TouchButton::ZoomOut,
+            ButtonId::SecondAttack => TouchButton::SecondAttack,
             ButtonId::Slot1
             | ButtonId::Slot2
             | ButtonId::Slot3
@@ -2715,6 +2735,7 @@ impl TouchControls {
                 ButtonId::Aim => ButtonGlyph::Aim,
                 ButtonId::ZoomIn => ButtonGlyph::ZoomIn,
                 ButtonId::ZoomOut => ButtonGlyph::ZoomOut,
+                ButtonId::SecondAttack => ButtonGlyph::SecondAttack,
                 ButtonId::Slot1
                 | ButtonId::Slot2
                 | ButtonId::Slot3
@@ -3242,6 +3263,51 @@ mod tests {
     /// (weapon-zoom.md 2, 3.2; our design), clear of the other buttons.
     #[test]
     fn the_aim_buttons_follow_the_weapon_in_the_hands() {
+        the_aim_buttons();
+    }
+
+    /// Second attack shows with the knife in the hands, in Aim's place,
+    /// and holds `wpn_zoom` while touched (knife.md 2; our design).
+    #[test]
+    fn the_second_attack_button_follows_the_knife() {
+        let mut tc = TouchControls::new(true);
+        let state = EngineControlState {
+            capture: true,
+            level: true,
+            fire: true,
+            second_attack: true,
+            ..EngineControlState::default()
+        };
+        tc.sync_state(state, 0.0);
+        let snap = tc.snapshot(0.0);
+        let button = snap.button("second_attack").unwrap();
+        let fire = snap.button("fire").unwrap().rect;
+        let r = button.rect;
+        assert!(r[0] + r[2] <= fire[0] || fire[0] + fire[2] <= r[0] || r[1] + r[3] <= fire[1]);
+        let press = |button, pressed| Event::TouchButton { button, pressed };
+        let at = rect_centre(r);
+        assert_eq!(
+            tc.on_pointer(1, PointerKind::Touch, PointerPhase::Down, at, 10.0)
+                .events,
+            vec![press(TouchButton::SecondAttack, true)]
+        );
+        assert_eq!(
+            tc.on_pointer(1, PointerKind::Touch, PointerPhase::Up, at, 50.0)
+                .events
+                .first(),
+            Some(&press(TouchButton::SecondAttack, false))
+        );
+        tc.sync_state(
+            EngineControlState {
+                second_attack: false,
+                ..state
+            },
+            70.0,
+        );
+        assert!(tc.snapshot(70.0).button("second_attack").is_none());
+    }
+
+    fn the_aim_buttons() {
         let mut tc = TouchControls::new(true);
         let state = EngineControlState {
             capture: true,

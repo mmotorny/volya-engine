@@ -9,7 +9,8 @@
 //! binoculars' and the RPG-7's additions (7). `sprint_allowed` and
 //! `control_inertion_factor` (8) are the items' configuration's
 //! ([`crate::character::inventory::ItemConfig`]). Firing is [`firing`]'s
-//! (WP-2), reloading [`reloading`]'s (WP-3), zooming [`zoom`]'s (WP-11).
+//! (WP-2), reloading [`reloading`]'s (WP-3), zooming [`zoom`]'s (WP-11),
+//! the knife's attacks [`knife`]'s (WP-20).
 //!
 //! The holder here is always the player, the level's current view object:
 //! a weapon it takes has its first-person model active (3.2 step 2), and
@@ -35,6 +36,7 @@ pub mod dispersion;
 pub mod firing;
 pub mod flight;
 pub mod impacts;
+pub mod knife;
 pub mod reloading;
 pub mod shot_effects;
 pub mod throwing;
@@ -44,6 +46,7 @@ pub mod zoom;
 pub use dispersion::{DispersionConfig, PdmFactors, PlayerAim, PlayerDispersion};
 pub use firing::{Bullet, FireConfig, FireEffect, FireFrame, FiringKind, Round, Trigger};
 pub use flight::{BulletFlight, FlightSettings, FlightWorld, FlyingBullet};
+pub use knife::{KnifeConfig, Strike};
 pub use reloading::{AmmoBox, ShownAmmo, Step};
 pub use shot_effects::{EffectKeys, ShotEffects};
 pub use tracers::{Tracer, TracerBullet, TracerCamera, Tracers};
@@ -204,8 +207,16 @@ const DOUBLE_BARREL: [&str; 6] = [
     "anim_zoomed_idle_1",
     "anim_zoomedidle_2",
 ];
-/// The knife's lists (3.1).
-const KNIFE: [&str; 3] = ["anim_idle", "anim_hide", "anim_draw"];
+/// The knife's lists (3.1; knife.md 1.1 step 2).
+const KNIFE: [&str; 7] = [
+    "anim_idle",
+    "anim_hide",
+    "anim_draw",
+    knife::ATTACK_LISTS[0],
+    knife::ATTACK_LISTS[1],
+    knife::ATTACK_LISTS[2],
+    knife::ATTACK_LISTS[3],
+];
 
 /// The motion lists a weapon section builds from its hud section and its
 /// first-person model (3.1), by key.
@@ -231,7 +242,6 @@ impl WeaponMotions {
     /// also build the cartridge-by-cartridge lists (weapon-reloading.md
     /// 6).
     // TODO(#1755): the launcher-capable rifles' launcher lists (WP-12).
-    // TODO(#1763): the knife's attack lists (WP-20).
     pub fn read(
         system: &Config,
         section: &str,
@@ -483,6 +493,12 @@ pub struct Weapon {
     /// Its strapped mark and last transform update (weapon-attachment.md
     /// 3, 5.2).
     pub mount: attachment::Mount,
+    /// The knife's keys, once loaded (knife.md 1); a knife without them
+    /// makes no strike.
+    pub knife: Option<Arc<KnifeConfig>>,
+    /// The knife's swing mark, second-attack flag and current values
+    /// (knife.md 2, 3.1).
+    pub strike: Strike,
 }
 
 impl Weapon {
@@ -523,6 +539,8 @@ impl Weapon {
             effect_keys: None,
             shot_effects: ShotEffects::default(),
             mount: attachment::Mount::default(),
+            knife: None,
+            strike: Strike::default(),
         }
     }
 
@@ -728,7 +746,8 @@ impl Weapon {
     }
 
     /// The knife's entries (section 6): showing and hiding do not set the
-    /// busy flag.
+    /// busy flag; the attacks are knife.md 3.1's; hiding first stops the
+    /// attack (the trigger cleared, the holder told, knife.md 3.3).
     fn knife_entry(&mut self, state: u8, holder: &mut Holder<'_>) {
         match state {
             IDLE => {
@@ -736,14 +755,16 @@ impl Weapon {
                 self.busy = false;
             }
             SHOWING => self.play(("anim_draw", false), false, true, holder),
-            // TODO(#1763): the attack stops first (WP-20).
-            HIDING => self.play(("anim_hide", false), true, true, holder),
+            HIDING => {
+                self.stop_firing();
+                self.play(("anim_hide", false), true, true, holder);
+            }
             HIDDEN => {
                 self.busy = false;
                 self.hud.hidden = true;
                 // Made invisible with a holder: as in the other kinds'.
             }
-            // TODO(#1763): the attacks of fire (1) and second fire (2).
+            FIRE | SECOND_FIRE => self.attack_entry(state, holder),
             _ => {}
         }
     }
@@ -755,7 +776,9 @@ impl Weapon {
             match recorded {
                 IDLE | SHOWING => self.request(IDLE),
                 HIDING => self.request(HIDDEN),
-                // TODO(#1763): the attacks' ends (WP-20).
+                FIRE | SECOND_FIRE => self.attack_end(holder),
+                // Reload, hidden, misfire and empty (knife.md 3.2; hidden
+                // by the review's gap, #1735): nothing.
                 _ => {}
             }
             return;

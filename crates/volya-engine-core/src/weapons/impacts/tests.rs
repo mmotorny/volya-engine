@@ -40,6 +40,7 @@ fn bullet(start: f32, speed: f32, k_pierce: f32) -> FlyingBullet {
         holder: 0,
         weapon: 20,
         aimed: false,
+        material: super::BULLET_MATERIAL,
     };
     let mut b = FlyingBullet::new(made, 0);
     b.speed = speed;

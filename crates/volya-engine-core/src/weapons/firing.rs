@@ -157,7 +157,7 @@ pub struct FireConfig {
 
 /// `hit_power`'s values by difficulty (6.2): *v1* fills all four; *v2*,
 /// *v3*, *v4* replace `gd_veteran`'s, `gd_stalker`'s and `gd_novice`'s.
-fn hit_power(value: &str) -> [f32; 4] {
+pub(super) fn hit_power(value: &str) -> [f32; 4] {
     let v: Vec<f32> = value::list(value).take(4).map(value::float).collect();
     let mut out = [v.first().copied().unwrap_or(0.0); 4];
     for (i, &p) in v.iter().enumerate().skip(1) {
@@ -325,6 +325,10 @@ pub struct Bullet {
     pub holder: u16,
     pub weapon: u16,
     pub aimed: bool,
+    /// The bullet material (bullet-impacts.md 1.2): a shot's
+    /// [`super::impacts::BULLET_MATERIAL`], the knife's strike's
+    /// [`super::knife::KNIFE_MATERIAL`].
+    pub material: &'static str,
 }
 
 /// What firing hands on to other systems.
@@ -340,14 +344,27 @@ pub enum FireEffect {
     Shot,
     /// The holder is told that firing stopped (WP-5).
     FiringStopped,
-    /// A bullet made by a trace (WP-6).
+    /// A bullet made by a trace or a knife's strike (WP-6).
     Bullet(Bullet),
+    /// The knife's strike sound started at `origin`: one of its sounds,
+    /// chosen by draw `draw` of the shared generator (knife.md 4.2 step 3,
+    /// S19).
+    StrikeSound { draw: u32, origin: [f32; 3] },
 }
 
 /// `hit_type` 8, `fire_wound` (player-hits.md).
 pub const FIRE_WOUND: u8 = 8;
 
-fn normalized(d: [f32; 3]) -> [f32; 3] {
+/// The power for the holder's difficulty `difficulty` of `powers`, by
+/// `g_game_difficulty` 0 … 3 (6.2: the holder is always the player, in
+/// single play).
+pub(super) fn power_for(powers: &[f32; 4], difficulty: Option<u8>) -> f32 {
+    // TODO(#1830): a `g_game_difficulty` outside 0 … 3 selects none of the
+    // four values (disputed in review); the first stands in.
+    difficulty.map_or(powers[3], |g| powers[usize::from(g.min(3))])
+}
+
+pub(super) fn normalized(d: [f32; 3]) -> [f32; 3] {
     let l = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt();
     if l > 0.0 { d.map(|c| c / l) } else { d }
 }
@@ -408,6 +425,9 @@ impl Weapon {
     /// 2), every other action always.
     pub fn action(&mut self, action: WeaponAction, holder: &mut Holder<'_>) -> bool {
         self.sync_magazine(holder);
+        if self.kind == WeaponKind::Knife {
+            return self.knife_action(action, holder);
+        }
         if self.zoom_action(action, holder) {
             return true;
         }
@@ -427,8 +447,8 @@ impl Weapon {
             WeaponAction::FiremodeNext => self.change_fire_mode(true),
             WeaponAction::Reload => self.reload_step(holder),
             WeaponAction::NextPress => self.next_press(holder),
-            // TODO(#1763): the knife's `wpn_zoom` (WP-20); with
-            // `zoom_enabled` false nothing else takes it (weapon-zoom.md 2).
+            // With `zoom_enabled` false nothing else takes them
+            // (weapon-zoom.md 2).
             WeaponAction::ZoomPress
             | WeaponAction::ZoomRelease
             | WeaponAction::ZoomInc
@@ -439,8 +459,6 @@ impl Weapon {
 
     fn fire_press(&mut self, holder: &mut Holder<'_>) {
         match self.kind {
-            // TODO(#1763): the knife's attacks (WP-20).
-            WeaponKind::Knife => {}
             // Their `wpn_fire` is the zoom action (weapon-zoom.md 2),
             // taken before; with `zoom_enabled` false, nothing.
             WeaponKind::Binoculars => {}
@@ -449,9 +467,8 @@ impl Weapon {
     }
 
     fn fire_release(&mut self, holder: &mut Holder<'_>) {
-        if matches!(self.kind, WeaponKind::Knife | WeaponKind::Binoculars) {
-            // TODO(#1763): the knife's release. The binoculars' is their
-            // zoom's (weapon-zoom.md 2).
+        if self.kind == WeaponKind::Binoculars {
+            // Their release is their zoom's (weapon-zoom.md 2).
             return;
         }
         self.release(holder);
@@ -719,12 +736,7 @@ impl Weapon {
             } else {
                 config.tracers_color
             };
-            // TODO(#1830): a `g_game_difficulty` outside 0 … 3 selects
-            // none of the four values (disputed in review); the first
-            // stands in.
-            let power = holder.frame.difficulty.map_or(config.hit_power[3], |g| {
-                config.hit_power[usize::from(g.min(3))]
-            });
+            let power = power_for(&config.hit_power, holder.frame.difficulty);
             let now = holder.now as f32 / 1000.0;
             // Step 4 (weapon-dispersion.md 1.3, 2.1): θ once for the
             // trace, with the fired round's `k_disp` (the magazine's last
@@ -760,6 +772,7 @@ impl Weapon {
                     holder: holder.frame.holder,
                     weapon: holder.weapon,
                     aimed,
+                    material: super::impacts::BULLET_MATERIAL,
                 }));
             }
             // Step 6: the shot's particle effect at the last bullet's

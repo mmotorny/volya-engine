@@ -42,6 +42,7 @@ fn bullet(speed: f32, distance: f32) -> Bullet {
         holder: PLAYER,
         weapon: WEAPON,
         aimed: false,
+        material: crate::weapons::impacts::BULLET_MATERIAL,
     }
 }
 
