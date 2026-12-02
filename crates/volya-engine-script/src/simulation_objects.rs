@@ -24,7 +24,7 @@ pub mod classes;
 use std::cell::{Ref, RefCell, RefMut};
 use std::collections::HashMap;
 use std::ops::{Deref, DerefMut};
-use std::rc::Rc;
+use std::rc::{Rc, Weak};
 
 use volya_engine_core::config::Config;
 use volya_engine_core::simulation::class_of;
@@ -36,7 +36,7 @@ use crate::data_streams::NetPacket;
 use crate::files::FileSystem;
 use crate::game_object::game_bytes;
 use crate::loader::Scripts;
-use crate::object_factory::{CreatedObject, ObjectFactory, class_id, id_text};
+use crate::object_factory::{CreatedObject, ObjectFactory, Side, class_id, id_text};
 use crate::services::EngineServices;
 use crate::simulation::AlifeSimulator;
 use crate::story::Story;
@@ -267,8 +267,8 @@ pub struct SimulationObjects {
 
 /// A server object the engine holds ([`SimulationObjects`]).
 #[derive(Clone, Copy, Debug)]
-struct Held {
-    part: EnginePart,
+pub(crate) struct Held {
+    pub(crate) part: EnginePart,
     /// Made by the object factory from a script entry (else an engine
     /// object).
     scripted: bool,
@@ -307,6 +307,9 @@ pub(crate) struct Context {
     /// Spec K's simulation, when it is registered: the state of the
     /// objects it hands out.
     pub alife: Option<Rc<RefCell<AlifeSimulator>>>,
+    /// The state's engine parts, for the engine's calls from Rust code the
+    /// state is running.
+    pub classes: Weak<crate::classes::State>,
 }
 
 impl Context {
@@ -315,6 +318,289 @@ impl Context {
             Some(message) => Err(message.clone()),
             None => Ok(()),
         }
+    }
+}
+
+/// The engine's calls into simulation objects from Rust code the state is
+/// running: a member that creates objects (spec K's `create`), or the
+/// engine's own work through [`Scripts`] ([`crate::Lua::within`]). A
+/// failing override's failure is returned, not recorded: the caller stops
+/// the state with it (spec A 5.3).
+impl Context {
+    /// The state's engine parts; an API error once the state is gone.
+    fn parts(&self) -> Result<Rc<crate::classes::State>, Error> {
+        (self.classes.upgrade()).ok_or_else(|| api("the script state is gone"))
+    }
+
+    fn simulation_object<R>(
+        &self,
+        part: EnginePart,
+        f: impl FnOnce(&mut SimulationObject) -> R,
+    ) -> Result<R, Error> {
+        self.parts()?
+            .with_part(part, f)
+            .ok_or_else(|| api("no simulation object has that engine part"))
+    }
+
+    /// [`Scripts::new_simulation_object`].
+    pub(crate) fn new_simulation_object(
+        &self,
+        class: &str,
+        section: &[u8],
+    ) -> Result<EnginePart, Error> {
+        let class = classes::class(class)
+            .filter(|c| c.constructible)
+            .ok_or_else(|| api(format!("{class} isn't a constructible simulation class")))?
+            .name;
+        let system = Rc::clone(&self.files.borrow().system);
+        let section = section.to_vec();
+        self.parts()?.new_engine_object_within(class, |part| {
+            SimulationObject::new(Some(part), class, section, &system)
+        })
+    }
+
+    /// The engine calls method `method` of simulation object `part`: the
+    /// script override when the method is dispatched for its class (4.1),
+    /// else the engine's own implementation.
+    fn call(
+        &self,
+        part: EnginePart,
+        method: &str,
+        args: &[Value],
+        conversion: Conversion,
+    ) -> Result<Value, OverrideFailure> {
+        self.stopped().map_err(|message| Error {
+            kind: ErrorKind::Fatal,
+            message,
+        })?;
+        let class = self.simulation_object(part, |o| o.class)?;
+        if dispatched(class, method) {
+            self.parts()?
+                .dispatch_within(part, method, args, conversion)
+        } else {
+            self.parts()?
+                .run_default_within(part, method, args, conversion)
+        }
+    }
+
+    /// [`Scripts::initialize_server_object`].
+    fn initialize_server_object(&self, part: EnginePart) -> Result<EnginePart, OverrideFailure> {
+        match self.call(part, "init", &[], Conversion::Value)? {
+            Value::Object(object) => Ok(object),
+            // An engine object's result is its part's id (spec A).
+            Value::Number(n) => Ok(EnginePart::from_value(n)),
+            _ => {
+                let message = "the server object's init gave no object".to_owned();
+                *self.fatal.borrow_mut() = Some(message.clone());
+                Err(Error {
+                    kind: ErrorKind::Fatal,
+                    message,
+                }
+                .into())
+            }
+        }
+    }
+
+    /// [`Scripts::create_server_object`]: the factory's object for section
+    /// `section` of `system`, a simulation object initialised (2.2).
+    fn create_server_object(
+        &self,
+        system: &Config,
+        section: &str,
+    ) -> Result<CreatedObject, OverrideFailure> {
+        let class = class_of(system, section).map_err(|e| api(e.to_string()))?;
+        let text = cp1251::encode(class).unwrap_or_else(|| class.as_bytes().to_vec());
+        let created = crate::object_factory::create_within(
+            &self.factory,
+            &self.fatal,
+            class_id(&text),
+            Side::Server,
+            Some(section),
+        )?;
+        Ok(match created.object {
+            CreatedObject::Script(part) if self.simulation_object(part, |_| ()).is_ok() => {
+                CreatedObject::Script(self.initialize_server_object(part)?)
+            }
+            object => object,
+        })
+    }
+
+    /// The server object of configuration section `section` (spec C 6.1):
+    /// through the factory, a script entry's object initialised (2.2), an
+    /// engine entry's the engine's own object of its kind's class. An
+    /// entry of no simulation kind is fatal (the original asserts "Can't
+    /// create entity.").
+    pub(crate) fn new_server_object(
+        &self,
+        system: &Config,
+        section: &str,
+    ) -> Result<Held, OverrideFailure> {
+        Ok(match self.create_server_object(system, section)? {
+            CreatedObject::Script(part) => Held {
+                part,
+                scripted: true,
+            },
+            CreatedObject::Engine { entry_id, .. } => {
+                let text = cp1251::decode(id_text(entry_id).trim_ascii_end());
+                let Ok(kind) = Kind::from_class_id(&text) else {
+                    let message = "Can't create entity.".to_owned();
+                    *self.fatal.borrow_mut() = Some(message.clone());
+                    return Err(Error {
+                        kind: ErrorKind::Fatal,
+                        message,
+                    }
+                    .into());
+                };
+                let class = engine_class(&text, kind);
+                Held {
+                    part: self.new_simulation_object(class, &game_bytes(section))?,
+                    scripted: false,
+                }
+            }
+        })
+    }
+
+    /// [`Scripts::read_state`].
+    pub(crate) fn read_state(
+        &self,
+        part: EnginePart,
+        record: ObjectRecord,
+    ) -> Result<(), OverrideFailure> {
+        let spawn = record
+            .write_spawn_packet()
+            .map_err(|e| api(e.to_string()))?;
+        // The data size counts itself (sav.md 7.2).
+        let size = spawn.bytes.len() - spawn.object_state + 2;
+        let mut packet = NetPacket::holding(&spawn.bytes)
+            .ok_or_else(|| api("a spawn packet larger than a packet's buffer"))?;
+        packet.read_position = spawn.object_state as u32;
+        let packet = self
+            .parts()?
+            .new_engine_object_within(crate::data_streams::PACKET, |_| packet)?;
+        let pending = Pending {
+            record,
+            scripted_additions: spawn.scripted_additions as u32,
+        };
+        self.simulation_object(part, |o| o.pending = Some(pending))?;
+        let result = self.call(
+            part,
+            "STATE_Read",
+            &[Value::Object(packet), Value::Number(size as f64)],
+            Conversion::Nothing,
+        );
+        self.simulation_object(part, |o| o.pending = None)?;
+        self.parts()?.release_engine_object_within(packet)?;
+        result.map(drop)
+    }
+
+    /// Whether `part` is a dynamic object (`cse_alife_dynamic_object`
+    /// or derived from it), the classes with `on_spawn`,
+    /// `on_before_register`, `on_register`, `on_unregister` and
+    /// `keep_saved_data_anyway` (3.4): an object of another class gets none
+    /// of these calls (our reading: it has no such method).
+    fn dynamic(&self, part: EnginePart) -> Result<bool, Error> {
+        let class = self.simulation_object(part, |o| o.class)?;
+        Ok(classes::derives(class, "cse_alife_dynamic_object"))
+    }
+
+    /// [`Scripts::on_spawn`].
+    pub(crate) fn on_spawn(&self, part: EnginePart) -> Result<(), OverrideFailure> {
+        if !self.dynamic(part)? {
+            return Ok(());
+        }
+        self.call(part, "on_spawn", &[], Conversion::Nothing)
+            .map(drop)
+    }
+
+    /// [`Scripts::on_before_register`].
+    pub(crate) fn on_before_register(&self, part: EnginePart) -> Result<(), OverrideFailure> {
+        if !self.dynamic(part)? {
+            return Ok(());
+        }
+        self.call(part, "on_before_register", &[], Conversion::Nothing)
+            .map(drop)
+    }
+
+    /// [`Scripts::on_register`].
+    fn on_register(&self, part: EnginePart) -> Result<bool, OverrideFailure> {
+        if !self.dynamic(part)? {
+            return Ok(false);
+        }
+        self.simulation_object(part, |o| o.ran.on_register = false)?;
+        self.call(part, "on_register", &[], Conversion::Nothing)?;
+        Ok(self.simulation_object(part, |o| std::mem::take(&mut o.ran.on_register))?)
+    }
+
+    /// [`Scripts::keep_saved_data_anyway`].
+    fn keep_saved_data_anyway(&self, part: EnginePart) -> Result<bool, OverrideFailure> {
+        let v = self.call(part, "keep_saved_data_anyway", &[], Conversion::Value)?;
+        Ok(truth(&v))
+    }
+
+    /// `on_register` (5.3) of the object `id` of `alife`'s simulation
+    /// whose server object is `part`; when the engine's own implementation
+    /// ran, the client-data rule (sav.md 8) with the object's
+    /// `keep_saved_data_anyway`.
+    pub(crate) fn registered(
+        &self,
+        alife: &RefCell<AlifeSimulator>,
+        id: u16,
+        part: EnginePart,
+    ) -> Result<(), OverrideFailure> {
+        if self.on_register(part)? {
+            let keeps = self.keep_saved_data_anyway(part)?;
+            if let Some(sim) = alife.borrow_mut().simulation.as_mut() {
+                sim.client_data_rule(id, keeps);
+            }
+        }
+        Ok(())
+    }
+
+    /// The state of server object `part` is `record`, its own: an object
+    /// the simulation is creating, before its registration.
+    pub(crate) fn set_own_state(
+        &self,
+        part: EnginePart,
+        record: ObjectRecord,
+    ) -> Result<(), Error> {
+        self.simulation_object(part, |o| {
+            o.simulation = None;
+            o.record = Some(record);
+        })
+    }
+
+    /// The own state of server object `part`, taken from it (`None` when
+    /// it has none).
+    pub(crate) fn take_own_state(&self, part: EnginePart) -> Result<Option<ObjectRecord>, Error> {
+        self.simulation_object(part, |o| o.record.take())
+    }
+
+    /// The engine holds `held` as the server object of the simulation's
+    /// object `id`, standing for it (its state the simulation's).
+    pub(crate) fn hold(&self, id: u16, held: Held) -> Result<(), Error> {
+        let alife = (self.alife.clone()).ok_or_else(|| api("there is no simulation registry"))?;
+        self.simulation_object(held.part, |o| {
+            o.record = None;
+            o.simulation = Some((id, alife));
+        })?;
+        self.state.borrow_mut().held.insert(id, held);
+        Ok(())
+    }
+
+    /// A failing call's failure (spec A 5.3) as a member gives it: a fatal
+    /// one's log line written and the state stopped, the error to raise.
+    pub(crate) fn failed(&self, failure: OverrideFailure) -> String {
+        if failure.error.kind != ErrorKind::Fatal {
+            return failure.error.message;
+        }
+        if let Some(stopped) = &*self.fatal.borrow() {
+            return stopped.clone();
+        }
+        if let Some(line) = &failure.log {
+            self.services.borrow_mut().console.log_mut().message(line);
+        }
+        *self.fatal.borrow_mut() = Some(failure.error.message.clone());
+        failure.error.message
     }
 }
 
@@ -354,6 +640,7 @@ impl Scripts {
     /// objects these are, and whose classes they need; without it they are
     /// registered here without members), before [`Scripts::load_globals`].
     pub fn register_simulation_objects(&mut self) -> Result<(), Error> {
+        let parts = Rc::downgrade(&self.lua_mut().parts());
         let basics = self
             .game_object_state
             .as_ref()
@@ -371,9 +658,15 @@ impl Scripts {
                 .simulation_state
                 .as_ref()
                 .map(|r| Rc::clone(&r.ctx.state)),
+            classes: parts,
         };
         for class in classes::classes(&ctx) {
             self.register_class(class)?;
+        }
+        // Spec K's `create` makes the server objects of the objects it
+        // creates, with their calls.
+        if let Some(r) = &self.simulation_state {
+            *r.ctx.calls.borrow_mut() = Some(ctx.clone());
         }
         self.simulation_objects_state = Some(Registered { ctx });
         Ok(())
@@ -409,6 +702,23 @@ impl Scripts {
             .ok_or_else(|| api("no simulation object has that engine part"))
     }
 
+    /// Runs `f`, the engine's calls into simulation objects, as Rust code
+    /// the state is running; a failing override's failure stops the state
+    /// as the loader's fatal error does (spec A 5.3).
+    fn calls<T>(
+        &mut self,
+        f: impl FnOnce(&Context) -> Result<T, OverrideFailure>,
+    ) -> Result<T, OverrideFailure> {
+        let ctx = self.simulation_context()?;
+        let result = self.guarded(|lua| Ok(lua.within(|| f(&ctx))))?;
+        if let Err(failure) = &result
+            && failure.error.kind == ErrorKind::Fatal
+        {
+            *self.fatal.borrow_mut() = Some(failure.error.message.clone());
+        }
+        result
+    }
+
     /// The engine's own object of class `class` (one of the 51 with a
     /// constructor) for section `section`, as its constructor builds it
     /// (2.2), held by the engine for the state's lifetime unless released
@@ -419,15 +729,7 @@ impl Scripts {
         section: &[u8],
     ) -> Result<EnginePart, Error> {
         let ctx = self.simulation_context()?;
-        let class = classes::class(class)
-            .filter(|c| c.constructible)
-            .ok_or_else(|| api(format!("{class} isn't a constructible simulation class")))?
-            .name;
-        let system = Rc::clone(&ctx.files.borrow().system);
-        let section = section.to_vec();
-        self.lua_mut().new_engine_object(class, |part| {
-            SimulationObject::new(Some(part), class, section, &system)
-        })
+        self.guarded(|lua| lua.within(|| ctx.new_simulation_object(class, section)))
     }
 
     /// The engine calls method `method` of simulation object `part`: the
@@ -440,12 +742,7 @@ impl Scripts {
         args: &[Value],
         conversion: Conversion,
     ) -> Result<Value, OverrideFailure> {
-        let class = self.simulation_object(part, |o| o.class)?;
-        if dispatched(class, method) {
-            self.dispatch(part, method, args, conversion)
-        } else {
-            self.guarded(|lua| Ok(lua.run_default(part, method, args, conversion)))?
-        }
+        self.calls(|c| c.call(part, method, args, conversion))
     }
 
     /// `init()` (2.2, 5.2): once, right after the object factory has made
@@ -455,22 +752,7 @@ impl Scripts {
         &mut self,
         part: EnginePart,
     ) -> Result<EnginePart, OverrideFailure> {
-        let result = self.simulation_call(part, "init", &[], Conversion::Value)?;
-        let object = match result {
-            Value::Object(object) => object,
-            // An engine object's result is its part's id (spec A).
-            Value::Number(n) => EnginePart::from_value(n),
-            _ => {
-                let message = "the server object's init gave no object".to_owned();
-                *self.fatal.borrow_mut() = Some(message.clone());
-                return Err(Error {
-                    kind: ErrorKind::Fatal,
-                    message,
-                }
-                .into());
-            }
-        };
-        Ok(object)
+        self.calls(|c| c.initialize_server_object(part))
     }
 
     /// The engine reads the spawn packet of `part` (5.1): its `STATE_Read`
@@ -486,29 +768,7 @@ impl Scripts {
         part: EnginePart,
         record: ObjectRecord,
     ) -> Result<(), OverrideFailure> {
-        let spawn = record
-            .write_spawn_packet()
-            .map_err(|e| api(e.to_string()))?;
-        // The data size counts itself (sav.md 7.2).
-        let size = spawn.bytes.len() - spawn.object_state + 2;
-        let mut packet = NetPacket::holding(&spawn.bytes)
-            .ok_or_else(|| api("a spawn packet larger than a packet's buffer"))?;
-        packet.read_position = spawn.object_state as u32;
-        let packet = self.new_packet(packet)?;
-        let pending = Pending {
-            record,
-            scripted_additions: spawn.scripted_additions as u32,
-        };
-        self.simulation_object(part, |o| o.pending = Some(pending))?;
-        let result = self.simulation_call(
-            part,
-            "STATE_Read",
-            &[Value::Object(packet), Value::Number(size as f64)],
-            Conversion::Nothing,
-        );
-        self.simulation_object(part, |o| o.pending = None)?;
-        self.release_stream(packet)?;
-        result.map(drop)
+        self.calls(|c| c.read_state(part, record))
     }
 
     /// The engine sets the state of `part` without its `STATE_Read`: the
@@ -672,35 +932,17 @@ impl Scripts {
     /// `keep_saved_data_anyway()` (4.2, 5.6): the client-data rule's
     /// question.
     pub fn keep_saved_data_anyway(&mut self, part: EnginePart) -> Result<bool, OverrideFailure> {
-        self.boolean_call(part, "keep_saved_data_anyway")
-    }
-
-    /// Whether `part` is a dynamic object (`cse_alife_dynamic_object`
-    /// or derived from it), the classes with `on_spawn`,
-    /// `on_before_register`, `on_register`, `on_unregister` and
-    /// `keep_saved_data_anyway` (3.4): an object of another class gets none
-    /// of these calls (our reading: it has no such method).
-    fn dynamic(&self, part: EnginePart) -> Result<bool, Error> {
-        let class = self.simulation_object(part, |o| o.class)?;
-        Ok(classes::derives(class, "cse_alife_dynamic_object"))
+        self.calls(|c| c.keep_saved_data_anyway(part))
     }
 
     /// `on_spawn()` (5.4): once for an object the simulation creates.
     pub fn on_spawn(&mut self, part: EnginePart) -> Result<(), OverrideFailure> {
-        if !self.dynamic(part)? {
-            return Ok(());
-        }
-        self.simulation_call(part, "on_spawn", &[], Conversion::Nothing)
-            .map(drop)
+        self.calls(|c| c.on_spawn(part))
     }
 
     /// `on_before_register()` (5.3): first in the object's registration.
     pub fn on_before_register(&mut self, part: EnginePart) -> Result<(), OverrideFailure> {
-        if !self.dynamic(part)? {
-            return Ok(());
-        }
-        self.simulation_call(part, "on_before_register", &[], Conversion::Nothing)
-            .map(drop)
+        self.calls(|c| c.on_before_register(part))
     }
 
     /// `on_register()` (5.3). `true` if the engine's own implementation
@@ -709,19 +951,14 @@ impl Scripts {
     /// call returns (our placement: the original asks within the base
     /// call).
     pub fn on_register(&mut self, part: EnginePart) -> Result<bool, OverrideFailure> {
-        if !self.dynamic(part)? {
-            return Ok(false);
-        }
-        self.simulation_object(part, |o| o.ran.on_register = false)?;
-        self.simulation_call(part, "on_register", &[], Conversion::Nothing)?;
-        Ok(self.simulation_object(part, |o| std::mem::take(&mut o.ran.on_register))?)
+        self.calls(|c| c.on_register(part))
     }
 
     /// `on_unregister()` (5.5). The engine's own implementation removes the
     /// map spots of the object's id (believed); done after the call returns
     /// (our placement).
     pub fn on_unregister(&mut self, part: EnginePart) -> Result<(), OverrideFailure> {
-        if !self.dynamic(part)? {
+        if !self.simulation_context()?.dynamic(part)? {
             return Ok(());
         }
         self.simulation_object(part, |o| o.ran.on_unregister = false)?;
@@ -933,11 +1170,7 @@ impl Scripts {
                 continue;
             }
             let held = self.new_server_object(system, &section)?;
-            ctx.state.borrow_mut().held.insert(id, held);
-            self.simulation_object(held.part, |o| {
-                o.record = None;
-                o.simulation = Some((id, Rc::clone(&alife)));
-            })?;
+            ctx.hold(id, held)?;
             if !supply {
                 if let Some(part) = record_spawned.take() {
                     self.on_spawn(part)?;
@@ -965,45 +1198,18 @@ impl Scripts {
         }
         made.sort_unstable_by_key(|&(id, _)| id);
         for (id, part) in made {
-            if self.on_register(part)? {
-                let keeps = self.keep_saved_data_anyway(part)?;
-                if let Some(sim) = alife.borrow_mut().simulation.as_mut() {
-                    sim.client_data_rule(id, keeps);
-                }
-            }
+            self.calls(|c| c.registered(&alife, id, part))?;
         }
         Ok(())
     }
 
-    /// The server object of configuration section `section` (spec C 6.1):
-    /// through the factory, a script entry's object initialised (2.2), an
-    /// engine entry's the engine's own object of its kind's class. An
-    /// entry of no simulation kind is fatal (the original asserts "Can't
-    /// create entity.").
-    fn new_server_object(&mut self, system: &Config, section: &str) -> Result<Held, Error> {
-        let created = self.create_server_object(system, section)?;
-        Ok(match created.object {
-            CreatedObject::Script(part) => Held {
-                part,
-                scripted: true,
-            },
-            CreatedObject::Engine { entry_id, .. } => {
-                let text = cp1251::decode(id_text(entry_id).trim_ascii_end());
-                let Ok(kind) = Kind::from_class_id(&text) else {
-                    let message = "Can't create entity.".to_owned();
-                    *self.fatal.borrow_mut() = Some(message.clone());
-                    return Err(Error {
-                        kind: ErrorKind::Fatal,
-                        message,
-                    });
-                };
-                let class = engine_class(&text, kind);
-                Held {
-                    part: self.new_simulation_object(class, &game_bytes(section))?,
-                    scripted: false,
-                }
-            }
-        })
+    /// [`Context::new_server_object`].
+    fn new_server_object(
+        &mut self,
+        system: &Config,
+        section: &str,
+    ) -> Result<Held, OverrideFailure> {
+        self.calls(|c| c.new_server_object(system, section))
     }
 
     /// The server object the engine holds for simulation object `record`
@@ -1012,8 +1218,9 @@ impl Scripts {
     /// made, or one made now as it makes them; its state the simulation's
     /// object's when spec K's simulation holds it, else `record`: read by a
     /// new one (`STATE_Read`, 5.1), set on a held one each time. (Spec K's
-    /// objects get theirs from [`Scripts::create_simulation_objects`]; one
-    /// made here gets no registration calls, TODO(#1253).)
+    /// objects get theirs, with the registration calls, when they are
+    /// created: [`Scripts::create_simulation_objects`] and spec K's
+    /// `create`.)
     pub fn server_object_for(
         &mut self,
         system: &Config,

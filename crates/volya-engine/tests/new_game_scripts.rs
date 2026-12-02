@@ -983,6 +983,52 @@ end
             7.0.into()
         ]
     );
+    // Script API K 7.1, 7.4 with spec J 5.3, 5.4 (#1253): a monster the
+    // scripts create during play, of a New Game monster's scripted section
+    // at its place, gets its script object (the shipped `se_monster`)
+    // through the factory, held for the simulation's object, and `create`
+    // runs its `on_before_register` (not in the simulation yet), its
+    // `on_register` (the simulation running) and its `on_spawn` last.
+    // TODO(#1844): a stalker's, once its registration makes the
+    // specific-character choice its `on_register` reads.
+    let monster = {
+        let level = app.level().unwrap();
+        let sim = level.simulation().unwrap();
+        (sim.objects())
+            .find(|o| {
+                o.record.kind() == volya_engine_formats::object::Kind::Monster
+                    && o.record.class_id.as_str().starts_with("SM_")
+            })
+            .map(|o| o.id)
+            .expect("a scripted monster")
+    };
+    let scripts = app.game_scripts().unwrap();
+    let code = format!(
+        "local sim = alife() local model = sim:object({monster})\n\
+         local calls, kept = {{}}, {{}}\n\
+         for _, m in ipairs({{'on_before_register', 'on_register', 'on_spawn'}}) do\n\
+           local f = se_monster.se_monster[m]\n\
+           kept[m] = f\n\
+           se_monster.se_monster[m] = function(self, ...)\n\
+             table.insert(calls, m .. ' ' .. tostring(sim:object(self.id) ~= nil))\n\
+             return f(self, ...)\n\
+           end\n\
+         end\n\
+         local o = sim:create(model:section_name(), model.position, \
+           model.m_level_vertex_id, model.m_game_vertex_id)\n\
+         for m, f in pairs(kept) do se_monster.se_monster[m] = f end\n\
+         return o:clsid() == model:clsid(), sim:object(o.id) == o, table.concat(calls, ', ')"
+    );
+    let created = scripts.scripts().exec("=t", code.as_bytes()).unwrap();
+    assert_eq!(
+        created,
+        [
+            Value::Boolean(true),
+            true.into(),
+            "on_before_register false, on_register true, on_spawn true".into()
+        ],
+        "a monster created during play"
+    );
     eprintln!(
         "scripts: startup {startup_ms:.1} ms, game scripts' pool {} K; the New Game's frames \
          with calls into scripts {script_ms:.1} ms, the pool after it {} K",

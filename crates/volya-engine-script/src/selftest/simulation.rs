@@ -32,7 +32,7 @@ use super::files::{FSGAME, Tree};
 use super::services::run;
 use crate::files::FileSystem;
 use crate::game_object::GameObjects;
-use crate::loader::{Prefix, Scripts};
+use crate::loader::{Common, Prefix, Scripts};
 use crate::services::EngineServices;
 use crate::simulation::story_ids::{CLASSES, constants};
 use crate::simulation::{AlifeSimulator, Event, ServerObjects, created_name};
@@ -51,6 +51,7 @@ pub const SECTIONS: &[(&str, Check)] = &[
     ("5 levels", levels),
     ("6 switching", switching),
     ("7 creating and releasing", creating_and_releasing),
+    ("7.4 registration", registration),
     ("8 restrictions", restrictions),
     ("9 kill_entity", kill_entity),
     ("10 the game graph", game_graph),
@@ -88,7 +89,41 @@ const SYSTEM: &str = "[flesh]\r\nclass = AI_FLESH\r\ngoing_speed = 2\r\n\
 current_level_going_speed = 1\r\nsmart_terrain_choose_interval = 00:15:00\r\n\
 terrain = 255,255,255,255\r\n[bread]\r\nclass = II_FOOD\r\n[box]\r\nclass = O_INVBOX\r\n\
 [ammo_9x18_fmj]\r\nclass = AMMO\r\n[restrictor]\r\nclass = SPC_RS_S\r\n\
-[smart]\r\nclass = SMRTTRRN\r\n";
+[smart]\r\nclass = SMRTTRRN\r\n[scripted]\r\nclass = TS_ITEM\r\n";
+
+/// The class registrator and the script class of section `scripted`: a
+/// torch (an item class whose registration calls the engine dispatches, J
+/// 4.1) noting the engine's calls of 7.4, with what `alife()` finds then.
+const SCRIPTS: &[(&str, &str)] = &[
+    (
+        "gamedata/scripts/reg.script",
+        r#"function register(f) f:register("objs.item", "TS_ITEM", "test_item") end"#,
+    ),
+    (
+        "gamedata/scripts/objs.script",
+        r#"
+calls = {}
+function note(s) table.insert(calls, s) end
+function taken() local c = table.concat(calls, ", ") calls = {} return c end
+class "item" (cse_alife_item_torch)
+function item:__init(section) super(section) self.mine = true end
+function item:STATE_Read(packet, size)
+  cse_alife_item_torch.STATE_Read(self, packet, size)
+  note("STATE_Read " .. self:name())
+end
+function item:on_before_register()
+  cse_alife_item_torch.on_before_register(self)
+  note("on_before_register " .. self.id .. " " .. tostring(alife():object(self.id) == nil))
+end
+function item:on_register()
+  cse_alife_item_torch.on_register(self)
+  if fail_register then error("failed in on_register", 0) end
+  note("on_register " .. tostring(alife():object(self.id) == self))
+end
+function item:on_spawn() cse_alife_item_torch.on_spawn(self) note("on_spawn") end
+"#,
+    ),
+];
 
 const PORTIONS: &str =
     r#"<game_information_portions><info_portion id="known"/></game_information_portions>"#;
@@ -336,6 +371,10 @@ pub(super) fn smart_terrain(id: u16) -> ObjectRecord {
     }
 }
 
+/// A spawn file record's header flags (sav.md 7.2: a version follows,
+/// "local").
+const SPAWN_FLAGS: u16 = 0x21;
+
 /// The engine's server objects of the test: bread of section `bread`, an
 /// unestablished state at creation for `stalker`, the box of spawn record
 /// 3.
@@ -351,16 +390,31 @@ impl ServerObjects for Objects {
         match section {
             // An unestablished state at creation: a script error.
             "stalker" => Err(io::Error::new(io::ErrorKind::Unsupported, "no state")),
-            _ => Ok((section == "bread").then(|| bread(NO_ID, NO_ID))),
+            _ => Ok(matches!(section, "bread" | "scripted").then(|| {
+                let mut r = bread(NO_ID, NO_ID);
+                r.header.section = section.into();
+                r
+            })),
         }
     }
 
     fn of_spawn_record(&mut self, _: &Config, spawn_id: u16) -> io::Result<Option<ObjectRecord>> {
-        Ok((spawn_id == 3).then(|| {
-            let mut r = inventory_box();
-            r.object.object_block_mut().story_id = 8;
-            r
-        }))
+        Ok(match spawn_id {
+            3 => Some({
+                let mut r = inventory_box();
+                r.object.object_block_mut().story_id = 8;
+                r.header.flags = SPAWN_FLAGS;
+                r
+            }),
+            // A record of the scripted section.
+            9 => Some({
+                let mut r = bread(9, NO_ID);
+                r.header.section = "scripted".into();
+                r.header.flags = SPAWN_FLAGS;
+                r
+            }),
+            _ => None,
+        })
     }
 }
 
@@ -385,8 +439,10 @@ pub(super) fn state(running: bool) -> Result<State, String> {
 
 fn state_with(game: &str, running: bool) -> Result<State, String> {
     let tree = Rc::new(Tree(
-        [("gamedata/scripts/_g.script".to_owned(), Vec::new())]
-            .into_iter()
+        [("gamedata/scripts/_g.script", "")]
+            .iter()
+            .chain(SCRIPTS)
+            .map(|(p, t)| ((*p).to_owned(), t.as_bytes().to_vec()))
             .collect(),
     ));
     let aliases = PathAliases::parse(FSGAME, "").map_err(|e| e.to_string())?;
@@ -415,8 +471,16 @@ fn state_with(game: &str, running: bool) -> Result<State, String> {
     s.register_story(Rc::clone(&story)).map_err(message)?;
     let alife = Rc::new(RefCell::new(AlifeSimulator::new()));
     s.register_simulation(Rc::clone(&alife)).map_err(message)?;
+    s.register_data_streams(Rc::clone(&services))
+        .map_err(message)?;
     s.register_simulation_objects().map_err(message)?;
     s.load_globals().map_err(message)?;
+    let common = Common {
+        class_registrators: vec!["reg.register".into()],
+        scripts: Vec::new(),
+        game_type_function: None,
+    };
+    s.call_class_registrators(&common).map_err(message)?;
     let parse = |t: &str| xml::parse(t.as_bytes()).map_err(|e| e.to_string());
     let declarations = Declarations::from_documents(
         &[("portions".into(), parse(PORTIONS)?)],
@@ -751,6 +815,66 @@ local c = alife():create("bread", vector(), 6, 1, 3)
             ],
         || format!("events {events:?}"),
     )
+}
+
+/// 7.4 with spec J 5.1, 5.3, 5.4: an object `create` makes gets its server
+/// object through the factory, a scripted section's its script object,
+/// with `on_before_register` before the registries, `on_register` after
+/// them (the simulation running) and `on_spawn` last; a spawn record's
+/// object reads its packet first; an object created in an online parent
+/// gets no `on_spawn` from the call. A failing call is fatal.
+pub fn registration() -> Result<(), String> {
+    let mut t = state(true)?;
+    lua(
+        &mut t,
+        "7.4",
+        r#"
+local a = alife()
+local o = a:create("scripted", vector(), 6, 1)
+eq(o.mine, true, "the script object")
+eq(a:object(o.id) == o, true, "held for the simulation's object")
+eq(objs.taken(), "on_before_register 5 true, on_register true, on_spawn", "section")
+local r = a:create(9)
+eq(r.mine, true, "a spawn record's script object")
+eq(objs.taken(), "STATE_Read bread_9, on_before_register 6 true, on_register true, on_spawn",
+  "spawn record")
+local b = a:create("bread", vector(), 6, 1)
+eq(a:object(b.id) == b, true, "an engine class's object, held")
+eq(objs.taken(), "", "no script calls")
+"#,
+    )?;
+    // An online parent: registered, brought online, no `on_spawn`.
+    t.alife
+        .borrow_mut()
+        .simulation
+        .as_mut()
+        .unwrap()
+        .object_mut(BOX)
+        .unwrap()
+        .online = true;
+    lua(
+        &mut t,
+        "7.4 online parent",
+        r#"
+alife():create("scripted", vector(), 6, 1, 3)
+eq(objs.taken(), "on_before_register 8 true, on_register true", "online parent")
+"#,
+    )?;
+    let events = t.alife.borrow_mut().take_events();
+    ensure(
+        events == [Event::SpawnedOnline { id: 8, parent: BOX }],
+        || format!("events {events:?}"),
+    )?;
+    t.s.exec("=fail", b"fail_register = true")
+        .map_err(message)?;
+    fatal(
+        &mut t,
+        r#"alife():create("scripted", vector(), 6, 1)"#,
+        "LUA error: failed in on_register",
+    )?;
+    ensure(logged(&t, "failed in on_register") == 1, || {
+        "the failure's log line".into()
+    })
 }
 
 /// 8: the dynamic restrictions.

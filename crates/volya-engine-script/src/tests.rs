@@ -1335,6 +1335,11 @@ mod simulation {
     }
 
     #[test]
+    fn registration() {
+        section(checks::registration);
+    }
+
+    #[test]
     fn restrictions() {
         section(checks::restrictions);
     }

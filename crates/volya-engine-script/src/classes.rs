@@ -665,6 +665,85 @@ impl State {
         id
     }
 
+    /// [`Lua::new_engine_object`] on `l`.
+    ///
+    /// # Safety
+    /// `l` is the open state (or a thread of it) these parts are of.
+    unsafe fn new_engine_object_on<T: Any>(
+        &self,
+        l: *mut ffi::LuaState,
+        class: &str,
+        make: impl FnOnce(EnginePart) -> T,
+    ) -> Result<EnginePart, Error> {
+        let c_class = cstring(class)?;
+        let part = EnginePart(self.new_id());
+        let data: Box<dyn Any> = Box::new(make(part));
+        self.parts
+            .borrow_mut()
+            .insert(part.0, (Rc::from(class), Rc::new(RefCell::new(data))));
+        let mut object = ffi::EngineObject {
+            class: c_class.as_ptr(),
+            part: part.value(),
+        };
+        // SAFETY: the caller's contract; `object` outlives the call.
+        let status = unsafe { ffi::volya_new_engine_object_protected(l, &mut object) };
+        // SAFETY: the caller's contract.
+        if let Err(e) = unsafe { crate::check_status(l, status) } {
+            self.parts.borrow_mut().remove(&part.0);
+            return Err(e);
+        }
+        Ok(part)
+    }
+
+    /// [`Lua::release_engine_object`] on `l`.
+    ///
+    /// # Safety
+    /// `l` is the open state (or a thread of it) these parts are of.
+    unsafe fn release_engine_object_on(
+        &self,
+        l: *mut ffi::LuaState,
+        part: EnginePart,
+    ) -> Result<bool, Error> {
+        if self.part(part.0).is_err() {
+            return Ok(false);
+        }
+        let mut value = part.value();
+        // SAFETY: the caller's contract; `value` outlives the call.
+        let status = unsafe { ffi::volya_release_engine_object_protected(l, &mut value) };
+        // SAFETY: the caller's contract.
+        unsafe { crate::check_status(l, status)? };
+        Ok(self.part(part.0).is_err())
+    }
+
+    /// [`Lua::run_default`] from Rust code the state is running.
+    fn run_default(
+        &self,
+        part: EnginePart,
+        method: &str,
+        args: &[Value],
+        conversion: Conversion,
+    ) -> Result<Value, OverrideFailure> {
+        let (class, data) = self
+            .parts
+            .borrow()
+            .get(&part.0)
+            .map(|(class, data)| (Rc::clone(class), Rc::clone(data)))
+            .ok_or_else(|| api_error("the engine part was released"))?;
+        let default = self
+            .defaults
+            .borrow()
+            .get(&*class)
+            .and_then(|methods| methods.get(method))
+            .cloned()
+            .ok_or_else(|| api_error(format!("{class}.{method} has no default implementation")))?;
+        let results = run_on_part(self, part.0, &data, &default.f, default.copy.as_ref(), args);
+        let results = results.map_err(api_error)?;
+        Ok(match conversion {
+            Conversion::Nothing => Value::Nil,
+            _ => results.into_iter().next().unwrap_or(Value::Nil),
+        })
+    }
+
     /// The method's view of objects, for the part `id` borrowed as `data`.
     fn objects<'a>(&'a self, id: u64, part: &'a Part, data: &dyn Any) -> Objects<'a> {
         Objects {
@@ -938,27 +1017,11 @@ impl Lua {
         class: &str,
         make: impl FnOnce(EnginePart) -> T,
     ) -> Result<EnginePart, Error> {
-        let c_class = cstring(class)?;
-        let id = self.classes.next.get() + 1;
-        self.classes.next.set(id);
-        let part = EnginePart(id);
-        let data: Box<dyn Any> = Box::new(make(part));
-        self.classes
-            .parts
-            .borrow_mut()
-            .insert(id, (Rc::from(class), Rc::new(RefCell::new(data))));
-        let mut object = ffi::EngineObject {
-            class: c_class.as_ptr(),
-            part: part.value(),
-        };
-        // SAFETY: the state is open; `object` outlives the call.
-        let status =
-            unsafe { ffi::volya_new_engine_object_protected(self.state.as_ptr(), &mut object) };
-        if let Err(e) = self.check(status) {
-            self.classes.parts.borrow_mut().remove(&id);
-            return Err(e);
+        // SAFETY: the state is open.
+        unsafe {
+            self.classes
+                .new_engine_object_on(self.state.as_ptr(), class, make)
         }
-        Ok(part)
     }
 
     /// Releases the engine object holding `part` ([`Lua::new_engine_object`])
@@ -967,15 +1030,11 @@ impl Lua {
     /// (our choice where the specs leave that unestablished). `false` if no
     /// engine object holds the part.
     pub fn release_engine_object(&mut self, part: EnginePart) -> Result<bool, Error> {
-        if self.classes.part(part.0).is_err() {
-            return Ok(false);
+        // SAFETY: the state is open.
+        unsafe {
+            self.classes
+                .release_engine_object_on(self.state.as_ptr(), part)
         }
-        let mut value = part.value();
-        // SAFETY: the state is open; `value` outlives the call.
-        let status =
-            unsafe { ffi::volya_release_engine_object_protected(self.state.as_ptr(), &mut value) };
-        self.check(status)?;
-        Ok(self.classes.part(part.0).is_err())
     }
 
     /// Sets the global `name` to a function running `f`, which returns an
@@ -1050,43 +1109,21 @@ impl Lua {
         args: &[Value],
         conversion: Conversion,
     ) -> Result<Value, OverrideFailure> {
-        let (class, data) = self
-            .classes
-            .parts
-            .borrow()
-            .get(&part.0)
-            .map(|(class, data)| (Rc::clone(class), Rc::clone(data)))
-            .ok_or_else(|| api_error("the engine part was released"))?;
-        let default = self
-            .classes
-            .defaults
-            .borrow()
-            .get(&*class)
-            .and_then(|methods| methods.get(method))
-            .cloned()
-            .ok_or_else(|| api_error(format!("{class}.{method} has no default implementation")))?;
         let running = crate::Running::enter(self.state.as_ptr());
-        let results = run_on_part(
-            &self.classes,
-            part.0,
-            &data,
-            &default.f,
-            default.copy.as_ref(),
-            args,
-        );
+        let result = self.classes.run_default(part, method, args, conversion);
         drop(running);
-        let results = results.map_err(api_error)?;
-        Ok(match conversion {
-            Conversion::Nothing => Value::Nil,
-            _ => results.into_iter().next().unwrap_or(Value::Nil),
-        })
+        result
     }
 
     /// Runs `f` on `part` if it exists and is a `T`.
     pub fn with_part<T: Any, R>(&self, part: EnginePart, f: impl FnOnce(&mut T) -> R) -> Option<R> {
-        let data = self.classes.part(part.0).ok()?;
-        let mut data = data.try_borrow_mut().ok()?;
-        data.downcast_mut::<T>().map(f)
+        self.classes.with_part(part, f)
+    }
+
+    /// The state's engine parts, for engine behaviour that runs within it
+    /// ([`Lua::within`]).
+    pub(crate) fn parts(&self) -> Rc<State> {
+        Rc::clone(&self.classes)
     }
 
     /// The engine parts alive.
@@ -1175,4 +1212,72 @@ pub(crate) fn dispatch_within(
     // SAFETY: a running state is open: it is running the Rust code that
     // called this.
     unsafe { dispatch_on(l, part, method, args, conversion) }
+}
+
+/// Engine behaviour on the parts of a state from Rust code the state is
+/// running (a member, or the engine's own work in [`Lua::within`]), which
+/// calls scripts as members do.
+impl State {
+    /// Engine call `method` on `part` (5.2): the override the script
+    /// object's class defines, or the engine class's default
+    /// implementation ([`Lua::dispatch`]). `Err` outside such code.
+    pub(crate) fn dispatch_within(
+        &self,
+        part: EnginePart,
+        method: &str,
+        args: &[Value],
+        conversion: Conversion,
+    ) -> Result<Value, OverrideFailure> {
+        match dispatch_within(part, method, args, conversion)? {
+            Some(value) => Ok(value),
+            None => self.run_default(part, method, args, conversion),
+        }
+    }
+
+    /// The default implementation of `method` of `part`'s engine class,
+    /// without looking for an override ([`Lua::run_default`]).
+    pub(crate) fn run_default_within(
+        &self,
+        part: EnginePart,
+        method: &str,
+        args: &[Value],
+        conversion: Conversion,
+    ) -> Result<Value, OverrideFailure> {
+        self.run_default(part, method, args, conversion)
+    }
+
+    /// [`Lua::new_engine_object`]. `Err` outside such code.
+    pub(crate) fn new_engine_object_within<T: Any>(
+        &self,
+        class: &str,
+        make: impl FnOnce(EnginePart) -> T,
+    ) -> Result<EnginePart, Error> {
+        let Some(l) = crate::running_state() else {
+            return Err(api_error("no Lua state is running Rust code"));
+        };
+        // SAFETY: a running state is open: it is running the Rust code that
+        // called this, whose parts these are (the caller's).
+        unsafe { self.new_engine_object_on(l, class, make) }
+    }
+
+    /// [`Lua::release_engine_object`]. `Err` outside such code.
+    pub(crate) fn release_engine_object_within(&self, part: EnginePart) -> Result<bool, Error> {
+        let Some(l) = crate::running_state() else {
+            return Err(api_error("no Lua state is running Rust code"));
+        };
+        // SAFETY: as for `new_engine_object_within`.
+        unsafe { self.release_engine_object_on(l, part) }
+    }
+
+    /// Runs `f` on `part` if it exists, is a `T` and isn't in use
+    /// ([`Lua::with_part`]).
+    pub(crate) fn with_part<T: Any, R>(
+        &self,
+        part: EnginePart,
+        f: impl FnOnce(&mut T) -> R,
+    ) -> Option<R> {
+        let data = self.part(part.0).ok()?;
+        let mut data = data.try_borrow_mut().ok()?;
+        data.downcast_mut::<T>().map(f)
+    }
 }

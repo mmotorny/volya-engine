@@ -12,6 +12,7 @@
 //! scripts' entries, the factory object and `register` live in Lua
 //! (object_factory.lua), which [`Scripts`] runs at its creation.
 
+use std::cell::RefCell;
 use std::rc::Rc;
 
 use volya_engine_core::config::Config;
@@ -20,7 +21,7 @@ use volya_engine_formats::cp1251;
 
 use crate::classes::{EngineClass, EnginePart};
 use crate::loader::{Common, Scripts};
-use crate::{Error, ErrorKind, Lua, Value};
+use crate::{Error, ErrorKind, Lua, Value, call_kept_within};
 
 /// The class id of id text `text` (1): its first 8 bytes, padded with
 /// spaces, read as a big-endian number, each byte sign-extended before it
@@ -460,6 +461,87 @@ fn text_of(v: &Value) -> String {
     }
 }
 
+/// Creates the object of class id `id`'s entry on side `side` (6.1), for a
+/// server object of section `section`, from Rust code the state is running
+/// ([`Lua::within`], a member): [`Scripts::create_client_object`] and
+/// [`Scripts::create_server_object`]'s creation, `factory` the state's
+/// factory. A fatal error sets `fatal_flag`, stopping the state.
+pub(crate) fn create_within(
+    factory: &RefCell<Option<ObjectFactory>>,
+    fatal_flag: &RefCell<Option<String>>,
+    id: u64,
+    side: Side,
+    section: Option<&str>,
+) -> Result<Created, Error> {
+    if let Some(message) = fatal_flag.borrow().clone() {
+        return Err(fatal(message));
+    }
+    let stop = |message: String| {
+        *fatal_flag.borrow_mut() = Some(message.clone());
+        fatal(message)
+    };
+    let entry = (factory.borrow_mut())
+        .get_or_insert_with(ObjectFactory::new)
+        .entry_for(id)
+        .cloned();
+    let Some(entry) = entry else {
+        let text = cp1251::decode(id_text(id).trim_ascii_end());
+        return Err(stop(format!("no factory entry for class id {text}")));
+    };
+    let created = |object| Created {
+        class_id: id,
+        object,
+    };
+    let slot = match entry.source {
+        Source::Engine(sides) if sides.has(side) => {
+            return Ok(created(CreatedObject::Engine {
+                entry_id: entry.id,
+                sides,
+            }));
+        }
+        Source::Engine(_) => {
+            let side = side.lua();
+            return Err(stop(format!(
+                "Cannot instantiate {side} object, because {side} class is not declared!"
+            )));
+        }
+        Source::Script { slot, .. } => slot,
+    };
+    let mut args = vec![
+        Value::from("create"),
+        Value::Number(slot as f64),
+        side.lua().into(),
+    ];
+    if let Some(section) = section {
+        args.push(Value::String(
+            cp1251::encode(section).unwrap_or_else(|| section.as_bytes().to_vec()),
+        ));
+    }
+    let results = call_kept_within(FACTORY_ENTRY, &args)?;
+    match results.as_slice() {
+        [Value::String(o), Value::Number(part), ..] if o == b"created" => Ok(created(
+            CreatedObject::Script(EnginePart::from_value(*part)),
+        )),
+        [Value::String(o), message, ..] if o == b"error" => {
+            Err(stop(format!("LUA error: {}", text_of(message))))
+        }
+        [Value::String(o), type_name, ..] if o == b"cast" => Err(stop(format!(
+            "LUA error: cannot cast lua value to {}",
+            text_of(type_name)
+        ))),
+        // Our wording: the original asserts (6.2).
+        [Value::String(o), ..] if o == b"missing" => Err(stop(format!(
+            "the {} class of {} made no object",
+            side.lua(),
+            entry.id_text()
+        ))),
+        other => Err(Error {
+            kind: ErrorKind::Api,
+            message: format!("unexpected creation outcome {other:?}"),
+        }),
+    }
+}
+
 impl Scripts {
     /// The state's factory, created with the engine's entries on first use
     /// (2.3).
@@ -539,65 +621,8 @@ impl Scripts {
     }
 
     fn create(&mut self, id: u64, side: Side, section: Option<&str>) -> Result<Created, Error> {
-        if let Some(message) = self.fatal.borrow().clone() {
-            return Err(fatal(message));
-        }
-        let Some(entry) = self.object_factory().entry_for(id).cloned() else {
-            let text = cp1251::decode(id_text(id).trim_ascii_end());
-            return Err(self.stop(format!("no factory entry for class id {text}")));
-        };
-        let created = |object| Created {
-            class_id: id,
-            object,
-        };
-        let slot = match entry.source {
-            Source::Engine(sides) if sides.has(side) => {
-                return Ok(created(CreatedObject::Engine {
-                    entry_id: entry.id,
-                    sides,
-                }));
-            }
-            Source::Engine(_) => {
-                let side = side.lua();
-                return Err(self.stop(format!(
-                    "Cannot instantiate {side} object, because {side} class is not declared!"
-                )));
-            }
-            Source::Script { slot, .. } => slot,
-        };
-        let mut args = vec![
-            Value::from("create"),
-            Value::Number(slot as f64),
-            side.lua().into(),
-        ];
-        if let Some(section) = section {
-            args.push(Value::String(
-                cp1251::encode(section).unwrap_or_else(|| section.as_bytes().to_vec()),
-            ));
-        }
-        let results = self.guarded(|lua| lua.call_kept(FACTORY_ENTRY, &args))?;
-        match results.as_slice() {
-            [Value::String(o), Value::Number(part), ..] if o == b"created" => Ok(created(
-                CreatedObject::Script(EnginePart::from_value(*part)),
-            )),
-            [Value::String(o), message, ..] if o == b"error" => {
-                Err(self.stop(format!("LUA error: {}", text_of(message))))
-            }
-            [Value::String(o), type_name, ..] if o == b"cast" => Err(self.stop(format!(
-                "LUA error: cannot cast lua value to {}",
-                text_of(type_name)
-            ))),
-            // Our wording: the original asserts (6.2).
-            [Value::String(o), ..] if o == b"missing" => Err(self.stop(format!(
-                "the {} class of {} made no object",
-                side.lua(),
-                entry.id_text()
-            ))),
-            other => Err(Error {
-                kind: ErrorKind::Api,
-                message: format!("unexpected creation outcome {other:?}"),
-            }),
-        }
+        let (factory, fatal) = (Rc::clone(&self.factory), self.fatal_flag());
+        self.guarded(|lua| lua.within(|| create_within(&factory, &fatal, id, side, section)))
     }
 
     /// Releases an object [`Scripts::create_client_object`] or

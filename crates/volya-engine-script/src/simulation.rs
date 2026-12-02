@@ -73,7 +73,7 @@ pub const IN_RESTRICTIONS: u32 = 4;
 /// A simulation object as scripts hold it: spec J's, standing for the
 /// simulation's object by id.
 pub use crate::simulation_objects::SimulationObject;
-use crate::simulation_objects::SimulationObjects;
+use crate::simulation_objects::{Held, SimulationObjects};
 
 /// The part of the one `alife_simulator` object.
 #[derive(Clone, Copy, Debug)]
@@ -266,6 +266,9 @@ pub(crate) struct Context {
     /// The server objects the engine holds for the simulation's objects
     /// (spec J's state, shared with its registration).
     pub held: Rc<RefCell<SimulationObjects>>,
+    /// The engine's calls into the server objects `create` makes, once
+    /// spec J's classes are registered.
+    pub calls: Rc<RefCell<Option<crate::simulation_objects::Context>>>,
     pub objects: Rc<RefCell<GameObjects>>,
     pub services: Rc<RefCell<EngineServices>>,
     pub files: Rc<RefCell<FileSystem>>,
@@ -483,7 +486,8 @@ fn alife_class(ctx: &Context) -> EngineClass {
         .into_iter()
         .fold(EngineClass::new("alife_simulator"), |class, name| {
             let c = ctx.clone();
-            class.method_with_objects(name, move |_: &mut AlifePart, o, args| {
+            // A handle: `create` calls scripts that use `alife()`.
+            class.handle_method(name, move |_: AlifePart, o, args| {
                 c.stopped()?;
                 member(&c, name, o, args)
             })
@@ -639,37 +643,45 @@ fn create(ctx: &Context, name: &str, o: &Objects, args: &[Value]) -> Results {
         _ => None,
     };
     let system = ctx.system();
-    let mut state = ctx.state.borrow_mut();
-    let state = &mut *state;
-    let Some(sim) = state.simulation.as_mut() else {
-        return Err(ctx.no_object(name, "there is no simulation"));
+    let (parent_online, mut record) = {
+        let mut state = ctx.state.borrow_mut();
+        let state = &mut *state;
+        let Some(sim) = state.simulation.as_mut() else {
+            return Err(ctx.no_object(name, "there is no simulation"));
+        };
+        let parent_online = match sim.object(parent) {
+            _ if parent == NO_ID => false,
+            Some(p) => p.online,
+            None => {
+                ctx.log(&format!("! invalid parent id [{parent}] specified"));
+                return one(Value::Nil);
+            }
+        };
+        // Step 1: the server object of the section.
+        let mut log = |line: &str| ctx.log(line);
+        let made = match state.server_objects.as_mut() {
+            Some(source) => source.of_section(&system, &section, &mut log),
+            None => server_objects::of_section(
+                &system,
+                &section,
+                &mut server_objects::Unavailable(&mut log),
+            ),
+        };
+        let made = made.map_err(|e| made_error(ctx, name, e))?;
+        let Some(record) = made else {
+            return Err(ctx.failed_check(name, "Cannot find item with section", &[&section]));
+        };
+        (parent_online, record)
     };
-    let parent_online = match sim.object(parent) {
-        _ if parent == NO_ID => false,
-        Some(p) => p.online,
-        None => {
-            ctx.log(&format!("! invalid parent id [{parent}] specified"));
-            return one(Value::Nil);
-        }
-    };
-    // Step 1: the server object of the section.
-    let mut log = |line: &str| ctx.log(line);
-    let made = match state.server_objects.as_mut() {
-        Some(source) => source.of_section(&system, &section, &mut log),
-        None => server_objects::of_section(
-            &system,
-            &section,
-            &mut server_objects::Unavailable(&mut log),
-        ),
-    };
-    let made = made.map_err(|e| made_error(ctx, name, e))?;
-    let Some(mut record) = made else {
-        return Err(ctx.failed_check(name, "Cannot find item with section", &[&section]));
-    };
+    // The scripts' side of it, made through the object factory (spec C 6,
+    // J 2.2).
+    let server = ServerObject::new(ctx, &system, &section)?;
     // Step 2.
-    let id = sim
-        .take_id()
-        .map_err(|_| ctx.failed_check(name, "Not enough IDs", &[]))?;
+    let id = ctx.with_simulation(name, |s| {
+        let sim = s.simulation.as_mut().expect("running");
+        sim.take_id()
+            .map_err(|_| ctx.failed_check(name, "Not enough IDs", &[]))
+    })?;
     record.header.id = id;
     record.header.parent_id = parent;
     server_objects::place(
@@ -684,18 +696,106 @@ fn create(ctx: &Context, name: &str, o: &Objects, args: &[Value]) -> Results {
         // For an online parent before it is handed to the server (7.2).
         a.rounds_left = count;
     }
-    // Step 4 (spec J's script calls, 7.4: TODO(#1253)); the supplies of
-    // step 5 are not created (TODO(#1221)).
-    sim.register_created(record, None, &system)
-        .map_err(|e| ctx.failed_check(name, &e.to_string(), &[]))?;
+    // Step 4 (7.4). For an online parent the server registers the object
+    // (believed, 7.1), and brings it online in the parent at once; the
+    // creation's later steps are not this call's.
+    let server = register(ctx, name, server, record, None, &system)?;
     if parent_online {
-        if let Some(x) = sim.object_mut(id) {
-            x.online = true;
-        }
-        state.events.push(Event::SpawnedOnline { id, parent });
+        ctx.with_simulation(name, |s| {
+            if let Some(x) = s.simulation.as_mut().and_then(|sim| sim.object_mut(id)) {
+                x.online = true;
+            }
+            s.events.push(Event::SpawnedOnline { id, parent });
+            Ok(())
+        })?;
+    } else {
+        // Step 5: the supplies are not created (TODO(#1221)); then its
+        // `on_spawn` (7.4).
+        server.spawned()?;
     }
-    let sim = state.simulation.as_ref().expect("running");
-    one(object_value(ctx, o, sim, Some(id)))
+    created(ctx, o, name, id)
+}
+
+/// The new object `id` as `create` returns it (7.1 step 6, 7.2 step 3).
+fn created(ctx: &Context, o: &Objects, name: &str, id: u16) -> Results {
+    ctx.with_simulation(name, |s| {
+        let sim = s.simulation.as_ref().expect("running");
+        one(object_value(ctx, o, sim, Some(id)))
+    })
+}
+
+/// The server object `create` makes for the object it creates (spec J,
+/// through the object factory), with spec J's calls on it; none while
+/// spec J's classes aren't registered.
+struct ServerObject(Option<(crate::simulation_objects::Context, Held)>);
+
+impl ServerObject {
+    /// The server object of configuration section `section` (spec C 6.1).
+    fn new(ctx: &Context, system: &Config, section: &str) -> Result<Self, String> {
+        let calls = ctx.calls.borrow().clone();
+        let Some(calls) = calls else {
+            return Ok(ServerObject(None));
+        };
+        let held = (calls.new_server_object(system, section)).map_err(|f| calls.failed(f))?;
+        Ok(ServerObject(Some((calls, held))))
+    }
+
+    /// Its `STATE_Read` with the packet of `record` (J 5.1).
+    fn read(&self, record: &ObjectRecord) -> Result<(), String> {
+        match &self.0 {
+            Some((calls, held)) => {
+                (calls.read_state(held.part, record.clone())).map_err(|f| calls.failed(f))
+            }
+            None => Ok(()),
+        }
+    }
+
+    /// Its `on_spawn` (J 5.4), last in the creation (7.4).
+    fn spawned(&self) -> Result<(), String> {
+        match &self.0 {
+            Some((calls, held)) => calls.on_spawn(held.part).map_err(|f| calls.failed(f)),
+            None => Ok(()),
+        }
+    }
+}
+
+/// Registers the object `create` creates, `record`, its server object
+/// `server` (7.4, J 5.3): its `on_before_register`, with the state it is
+/// created with, then the simulation's registries (`OS` 8.1 step 3.3,
+/// with spawn index `spawn`), after which the server object is the
+/// engine's, standing for the simulation's object; then, the simulation
+/// running, its `on_register`, whose engine implementation applies the
+/// client-data rule (sav.md 8). `function` names the member for its
+/// errors.
+fn register(
+    ctx: &Context,
+    function: &str,
+    server: ServerObject,
+    record: ObjectRecord,
+    spawn: Option<u32>,
+    system: &Config,
+) -> Result<ServerObject, String> {
+    let id = record.header.id;
+    let record = match &server.0 {
+        Some((calls, held)) => {
+            let fail = |e: Error| calls.failed(e.into());
+            calls.set_own_state(held.part, record).map_err(fail)?;
+            (calls.on_before_register(held.part)).map_err(|f| calls.failed(f))?;
+            let record = calls.take_own_state(held.part).map_err(fail)?;
+            record.ok_or_else(|| ctx.no_object(function, "the server object has no state"))?
+        }
+        None => record,
+    };
+    ctx.with_simulation(function, |s| {
+        let sim = s.simulation.as_mut().expect("running");
+        sim.register_created(record, spawn, system)
+            .map_err(|e| ctx.failed_check(function, &e.to_string(), &[]))
+    })?;
+    if let Some((calls, held)) = &server.0 {
+        calls.hold(id, *held).map_err(|e| calls.failed(e.into()))?;
+        (calls.registered(&ctx.state, id, held.part)).map_err(|f| calls.failed(f))?;
+    }
+    Ok(server)
 }
 
 /// A failure to make a server object (7.1 step 1, 7.2 step 1): a kind
@@ -713,41 +813,62 @@ fn made_error(ctx: &Context, function: &str, e: io::Error) -> String {
 fn create_from_spawn(ctx: &Context, o: &Objects, spawn_id: u16) -> Results {
     let what = "create";
     let system = ctx.system();
-    let mut state = ctx.state.borrow_mut();
-    let state = &mut *state;
-    if state.simulation.is_none() {
-        return Err(ctx.no_object(what, "there is no simulation"));
-    }
-    let made = match state.server_objects.as_mut() {
-        Some(source) => source.of_spawn_record(&system, spawn_id),
-        None => return Err(format!("{what}: the game has no spawn file")),
+    let record = {
+        let mut state = ctx.state.borrow_mut();
+        let state = &mut *state;
+        if state.simulation.is_none() {
+            return Err(ctx.no_object(what, "there is no simulation"));
+        }
+        let made = match state.server_objects.as_mut() {
+            Some(source) => source.of_spawn_record(&system, spawn_id),
+            None => return Err(format!("{what}: the game has no spawn file")),
+        };
+        let made = made.map_err(|e| made_error(ctx, what, e))?;
+        let Some(record) = made else {
+            return Err(ctx.no_object(what, &format!("no spawn record {spawn_id}")));
+        };
+        record
     };
-    let made = made.map_err(|e| made_error(ctx, what, e))?;
-    let Some(mut record) = made else {
-        return Err(ctx.no_object(what, &format!("no spawn record {spawn_id}")));
-    };
-    let sim = state.simulation.as_mut().expect("running");
-    if volya_engine_core::simulation::uses_level_graph(&record)
-        && let Some(nav) = sim.navigation()
-        && record.object.object_block().game_graph_vertex_on(sim)
-        && !nav.valid(record.object.object_block().level_graph_node)
-    {
-        let name = record.header.name.to_string();
-        return Err(ctx.failed_check(what, "Invalid vertex for object ", &[&name]));
-    }
-    // TODO(#1035): a character record's object takes the identity choice
-    // made when the spawn file was read (character-identity.md 4.4).
-    let player = record.kind() == Kind::Player;
-    let id = if player && !sim.has_actor() {
-        volya_engine_core::simulation::ACTOR_ID
-    } else {
-        sim.take_id()
-            .map_err(|_| ctx.failed_check(what, "Not enough IDs", &[]))?
-    };
+    // Step 1: the record's object, made through the object factory (spec
+    // C 6, J 2.2), reads the record's packet (J 5.1).
+    let section = record.header.section.to_string();
+    let server = ServerObject::new(ctx, &system, &section)?;
+    server.read(&record)?;
+    let mut record = record;
+    let id = ctx.with_simulation(what, |s| {
+        let sim = s.simulation.as_mut().expect("running");
+        if volya_engine_core::simulation::uses_level_graph(&record)
+            && let Some(nav) = sim.navigation()
+            && record.object.object_block().game_graph_vertex_on(sim)
+            && !nav.valid(record.object.object_block().level_graph_node)
+        {
+            let name = record.header.name.to_string();
+            return Err(ctx.failed_check(what, "Invalid vertex for object ", &[&name]));
+        }
+        // Step 2. TODO(#1035): a character record's object takes the
+        // identity choice made when the spawn file was read
+        // (character-identity.md 4.4).
+        let player = record.kind() == Kind::Player;
+        if player && !sim.has_actor() {
+            Ok(volya_engine_core::simulation::ACTOR_ID)
+        } else {
+            sim.take_id()
+                .map_err(|_| ctx.failed_check(what, "Not enough IDs", &[]))
+        }
+    })?;
     record.header.id = id;
-    sim.register_created(record, Some(u32::from(spawn_id)), &system)
-        .map_err(|e| ctx.failed_check(what, &e.to_string(), &[]))?;
-    one(object_value(ctx, o, sim, Some(id)))
+    // Step 3: registered (7.4); a group's members and the supplies are not
+    // created (TODO(#1221)); then its `on_spawn`.
+    let server = register(
+        ctx,
+        what,
+        server,
+        record,
+        Some(u32::from(spawn_id)),
+        &system,
+    )?;
+    server.spawned()?;
+    created(ctx, o, what, id)
 }
 
 /// Whether a game vertex is on the simulation's current level.
@@ -1035,6 +1156,7 @@ impl Scripts {
         let ctx = Context {
             state,
             held: Rc::default(),
+            calls: Rc::default(),
             objects: Rc::clone(&basics.objects),
             services: Rc::clone(&basics.services),
             files: Rc::clone(&basics.files),
