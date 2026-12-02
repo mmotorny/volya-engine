@@ -442,6 +442,10 @@ pub fn tree() -> MemVfs {
         <texture id="ui_button_main02_h" x="0" y="758" width="157" height="48"/>
         <texture id="ui_button_main02_t" x="0" y="710" width="157" height="48"/>
         <texture id="ui_button_main02_d" x="0" y="614" width="157" height="48"/>
+        <texture id="ui_scroll_btn_up" x="900" y="0" width="16" height="16"/>
+        <texture id="ui_scroll_btn_down" x="900" y="16" width="16" height="16"/>
+        <texture id="ui_scroll_back" x="916" y="0" width="16" height="16"/>
+        <texture id="ui_scroll_box" x="932" y="0" width="16" height="16"/>
         </ui_texture>"#
             .into(),
     );

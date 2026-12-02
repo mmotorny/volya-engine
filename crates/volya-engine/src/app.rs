@@ -1833,6 +1833,9 @@ impl App {
         self.phase = Some(Phase::Menu(TitleMenu::open(
             &self.data, now, input, audio, title,
         )));
+        // The original program ends here, and the HUD's game log with it
+        // (hud-game-log.md 2.4).
+        self.game_log = GameLog::default();
         self.screens.menu_opened();
         self.sync_pause();
         // The level's sounds go as when the level is left.
@@ -2465,11 +2468,10 @@ impl App {
                         {
                             self.failed.get_or_insert(e.message);
                         }
-                        // The game log is made with the HUD
-                        // (hud-game-log.md 2.1). TODO(#1687): whether its
-                        // lines survive loading or a level change; ours
-                        // start empty with each level.
-                        self.game_log = GameLog::default();
+                        // The game log outlives the level (hud-game-log.md
+                        // 2.4): its lines survive loading a saved game, a
+                        // level change and leaving for the title menu, and
+                        // fade on the interface clock meanwhile.
                         let interface = InventoryScreen::load(tree, data, video).and_then(|i| {
                             let fonts = self.assets.fonts(tree, data, video.height)?;
                             let pda = PdaWindow::load(tree, data, video, fonts)?;
@@ -4774,6 +4776,47 @@ mod tests {
         input.end_frame();
         assert!(app.pda_open());
         assert!(layer(&app.scene(&tree, xga).unwrap()).is_empty());
+    }
+
+    /// hud-game-log.md 2.2, 4.3, 4.4: lines taller than the list (seven of
+    /// 29 and one of 44 in the fixture's font: 7 × 32 + 47 = 271) show the
+    /// list's scroll bar at its right edge, over them; fewer show none.
+    #[test]
+    fn the_game_log_shows_its_scroll_bar_while_its_lines_overflow() {
+        let (tree, mut app, mut input, mut audio) = in_level_with_inventory();
+        let news = |text: &str| {
+            crate::core::news::NewsItem::news(
+                crate::data::encode(text),
+                b"ui\\ui_iconsTotal".to_vec(),
+                [0.0, 94.0, 83.0, 47.0],
+                3000,
+            )
+        };
+        let xga = Resolution::new(1024, 768);
+        let bar = |app: &mut App| -> usize {
+            let scene = app.scene(&tree, xga).unwrap();
+            (scene.sprites.iter())
+                .filter(|s| s.layer == crate::game_log::LAYER)
+                .filter(|s| s.corners.iter().all(|c| c[0] >= 799.0 - 0.5))
+                .count()
+        };
+        let Some(Phase::Level { level, .. }) = &mut app.phase else {
+            panic!("not in the level")
+        };
+        level.add_news_line(news("a\\nb"));
+        for _ in 0..6 {
+            level.add_news_line(news("x"));
+        }
+        app.update(&tree, 32.0, &mut input, &mut audio);
+        assert_eq!(bar(&mut app), 0, "224 high");
+        assert_eq!(app.game_log.lines.len(), 7);
+        let Some(Phase::Level { level, .. }) = &mut app.phase else {
+            panic!("not in the level")
+        };
+        level.add_news_line(news("x"));
+        app.update(&tree, 48.0, &mut input, &mut audio);
+        assert_eq!(bar(&mut app), 4, "the track, the box and the arrows");
+        assert_eq!(app.game_log.lines.len(), 8);
     }
 
     /// A frame's image as the platform hands it: one colour, 320 × 240.

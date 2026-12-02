@@ -4,19 +4,23 @@
 //! The HUD's game log (docs/behavior/hud-game-log.md, cited by section):
 //! the log list of `messages_window.xml` (2.1), one news line for each
 //! news item delivered (3), stacked from the list's bottom (4.3), fading
-//! out after its show time and then removed (4.1, 4.2).
+//! out after its show time and then removed (4.1, 4.2), with the list's
+//! scroll bar while the lines are taller than the list (4.4). The log
+//! outlives the level (2.4).
 
 use std::io;
 
 use crate::core::news::NewsItem;
 use crate::core::ui::load_ui_file;
 use crate::draw::{Ctx, pixels};
+use crate::options::widgets::ScrollBar;
 use crate::scene::Scene;
 use volya_engine_formats::cp1251;
 use volya_engine_formats::lanims::{ColourAnimations, Entry};
 use volya_engine_formats::text::layout::{TextBox, layout_text_on_surface};
 use volya_engine_formats::text::string_table::StringTable;
 use volya_engine_formats::ui::layout::{Rect, ScrollListDesc, StaticDesc, TextureRef, require};
+use volya_engine_formats::ui::options::ScrollBarProfile;
 use volya_engine_formats::ui::{Color, ColorDefs, Resolution};
 use volya_engine_formats::xml::Document;
 
@@ -25,6 +29,8 @@ pub const LIST_FILE: &str = "messages_window.xml";
 pub const LIST: &str = "sp_log_list";
 /// The layout of one line (1.1, 3.3).
 pub const LINE_FILE: &str = "maingame_pda_msg.xml";
+/// The scroll bar's profiles (2.1, 4.4).
+pub const SCROLL_FILE: &str = "scroll_bar.xml";
 /// The lines' colour animation (1.3, 3.4).
 pub const ANIMATION: &[u8] = b"ui_main_msgs_short";
 /// The sprites' layer.
@@ -35,13 +41,15 @@ const MS: f32 = f32::from_bits(0x3A83_126F);
 /// The log's layout (1.1): the list's attributes and its absolute
 /// rectangle in the messages window at (0, 0) (2.1), and a line's icon
 /// and text statics (3.3). The line file has no `name_static`, so a
-/// line's name is hidden (3.3 item 2).
+/// line's name is hidden (3.3 item 2). The list's scroll bar in its
+/// profile (2.1, 4.4).
 #[derive(Clone, Debug, PartialEq)]
 pub struct LogLayout {
     pub list: ScrollListDesc,
     pub rect: Rect,
     pub icon: StaticDesc,
     pub text: StaticDesc,
+    pub scroll: ScrollBarProfile,
     /// The layout's resolution class it was read for (wide or not).
     wide: bool,
 }
@@ -49,13 +57,20 @@ pub struct LogLayout {
 impl LogLayout {
     pub fn load(ctx: &Ctx, resolution: Resolution) -> io::Result<Self> {
         let ui = |file| load_ui_file(ctx.tree, &ctx.data.aliases, file, resolution);
-        let (list, line) = (ui(LIST_FILE)?, ui(LINE_FILE)?);
-        Self::read(&list, &line, &ctx.data.colors, resolution.is_wide())
+        let (list, line, scroll) = (ui(LIST_FILE)?, ui(LINE_FILE)?, ui(SCROLL_FILE)?);
+        Self::read(
+            &list,
+            &line,
+            &scroll,
+            &ctx.data.colors,
+            resolution.is_wide(),
+        )
     }
 
     pub fn read(
         list: &Document,
         line: &Document,
+        scroll: &Document,
         colors: &ColorDefs,
         wide: bool,
     ) -> io::Result<Self> {
@@ -63,13 +78,36 @@ impl LogLayout {
         let rect = list.window.absolute(0.0, 0.0);
         let icon = StaticDesc::read(require(line, "icon_static", 0)?, colors)?;
         let text = StaticDesc::read(require(line, "text_static", 0)?, colors)?;
+        let scroll = ScrollBarProfile::read(scroll, &list.scroll_profile)?;
         Ok(Self {
             list,
             rect,
             icon,
             text,
+            scroll,
             wide,
         })
+    }
+
+    /// The scroll bar's rectangle, absolute (2.1): as high as the list, as
+    /// wide as the profile's `height`, at the list's right edge.
+    fn bar_rect(&self) -> Rect {
+        let (r, w) = (self.rect, self.scroll.width);
+        Rect::new(r.x + r.width - w, r.y, w, r.height)
+    }
+
+    /// The scroll bar's value model for a block `content` high (4.4):
+    /// maximum trunc(*B*), page trunc(*H*), the position how far the block
+    /// reaches above the list's top, kept within its range.
+    fn bar(&self, content: f32) -> ScrollBar {
+        let height = self.list.window.height;
+        let mut bar = ScrollBar::new(content, height, self.scroll.width);
+        bar.set(if content > height {
+            (content - height) as i32
+        } else {
+            0
+        });
+        bar
     }
 
     /// Whether it was read for `resolution`'s layout.
@@ -98,9 +136,8 @@ pub struct Line {
     /// The text shown: the string-table lookup of the line text (3.2),
     /// Windows-1251.
     pub text: Vec<u8>,
-    /// The icon's texture name and its texture rectangle (3.2); none when
-    /// the news item has no texture name.
-    pub icon: Option<(String, Rect)>,
+    /// The icon's texture name and its texture rectangle (3.2).
+    pub icon: (String, Rect),
     /// The show time *S*, ms (3.2), the colour animation's delay (3.4).
     pub show_ms: u32,
     /// The width *W* (3.3).
@@ -164,25 +201,35 @@ impl GameLog {
 
     /// The line of news item `item` (3.2, 3.3) in `layout`: its text the
     /// string-table lookup of the line text in `strings`, `text_height`
-    /// the height *H* of a text in the text static.
+    /// the height *H* of a text in the text static; `bar_shown` whether
+    /// the list's scroll bar shows for the lines laid out now.
+    ///
+    /// A news item without a texture name is an error, which ends the game
+    /// (3.2: on hardware with pixel shader model 2.0 or higher, as every
+    /// WebGL 2 device is, the icon's texture set-up reads the absent name
+    /// through a null pointer; the message is ours).
     pub fn make_line(
         layout: &LogLayout,
         strings: &StringTable,
         item: &NewsItem,
+        bar_shown: bool,
         text_height: impl FnOnce(&[u8]) -> io::Result<f32>,
     ) -> io::Result<Line> {
+        if item.texture.is_empty() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "access violation: a game log line's icon has no texture name",
+            ));
+        }
         let line_text = cp1251::decode(&item.one_line_text());
         let text = crate::data::encode(strings.get(&line_text));
-        // TODO(#1505): what the icon shows for a news item without a
-        // texture name; none is drawn.
-        let icon = (!item.texture.is_empty()).then(|| {
-            let [x, y, w, h] = item.rect;
-            (cp1251::decode(&item.texture), Rect::new(x, y, w, h))
-        });
-        // 3.3: W less right_ident and left_ident. TODO(#1687): less the
-        // scroll bar's width while it shows.
+        let [x, y, w, h] = item.rect;
+        let icon = (cp1251::decode(&item.texture), Rect::new(x, y, w, h));
+        // 3.3: W less the scroll bar's width while it shows, less
+        // right_ident and left_ident.
         let l = &layout.list;
-        let width = l.window.width - l.right_ident - l.left_ident;
+        let bar = if bar_shown { layout.scroll.width } else { 0.0 };
+        let width = l.window.width - bar - l.right_ident - l.left_ident;
         let h = text_height(&text)?;
         Ok(Line {
             text,
@@ -203,8 +250,19 @@ impl GameLog {
 
     /// The lines' top-lefts relative to the list (`UL` 9.1, 4.3).
     pub fn positions(&self, list: &ScrollListDesc) -> Vec<(f32, f32)> {
+        self.laid_out(list).0
+    }
+
+    /// The lines' top-lefts and the block's height *B* (`UL` 9.1, 4.3).
+    fn laid_out(&self, list: &ScrollListDesc) -> (Vec<(f32, f32)>, f32) {
         let heights: Vec<f32> = self.lines.iter().map(|l| l.height).collect();
-        list.layout(&heights).0
+        list.layout(&heights)
+    }
+
+    /// Whether the list's scroll bar shows (2.2, 4.4): always_show_scroll
+    /// set or the block taller than the list.
+    pub fn bar_shown(&self, list: &ScrollListDesc) -> bool {
+        list.shows_scroll_bar(self.laid_out(list).1)
     }
 
     /// The log list's update at interface clock `ms` (4.2) with the lines'
@@ -263,35 +321,39 @@ impl GameLog {
         let data = ctx.data;
         for item in std::mem::take(&mut self.delivered) {
             let height = |text: &[u8]| text_height(ctx, layout, text);
-            let line = Self::make_line(layout, &data.strings, &item, height)?;
+            let bar = self.bar_shown(&layout.list);
+            let line = Self::make_line(layout, &data.strings, &item, bar, height)?;
             self.push(line);
         }
         Ok(())
     }
 
     /// Draws the lines (2.2): each its icon, then its text, clipped to the
-    /// list's rectangle (`UL` 9.1).
+    /// list's rectangle (`UL` 9.1); then, over them, the scroll bar while
+    /// it shows (2.2, 4.4).
     fn draw(&self, ctx: &mut Ctx, scene: &mut Scene, layout: &LogLayout) -> io::Result<()> {
         let start = scene.sprites.len();
         let r = layout.rect;
-        // TODO(#1687): the scroll bar while the lines are taller than the
-        // list.
-        for (line, (x, y)) in self.lines.iter().zip(self.positions(&layout.list)) {
+        let (positions, content) = self.laid_out(&layout.list);
+        for (line, (x, y)) in self.lines.iter().zip(positions) {
             let (x, y) = (r.x + x, r.y + y);
-            if let Some((name, texture_rect)) = &line.icon {
-                let mut desc = layout.icon.clone();
-                let at = desc.window.absolute(x, y);
-                desc.texture = Some(TextureRef {
-                    name: name.clone(),
-                    rect: Some(*texture_rect),
-                    color: Color::WHITE,
-                });
-                let color = line.color(Color::WHITE);
-                ctx.picture(scene, LAYER, &desc, at, 0.0, 0, false, Some(color))?;
-            }
+            let (name, texture_rect) = &line.icon;
+            let mut desc = layout.icon.clone();
+            let at = desc.window.absolute(x, y);
+            desc.texture = Some(TextureRef {
+                name: name.clone(),
+                rect: Some(*texture_rect),
+                color: Color::WHITE,
+            });
+            let color = line.color(Color::WHITE);
+            ctx.picture(scene, LAYER, &desc, at, 0.0, 0, false, Some(color))?;
             let (mut text_box, font) = layout.text_box(x, y, line.text_height);
             text_box.color = line.color(text_box.color);
             ctx.text(scene, LAYER, &line.text, &text_box, font)?;
+        }
+        if layout.list.shows_scroll_bar(content) {
+            let bar = layout.bar(content);
+            ctx.scroll_bar(scene, LAYER, &layout.scroll, &bar, layout.bar_rect())?;
         }
         scene.clip_from(start, pixels(r, ctx.scale()));
         Ok(())
@@ -323,7 +385,9 @@ pub(crate) mod tests {
     fn layout() -> LogLayout {
         let list = xml::parse(LIST_XML.as_bytes()).unwrap();
         let line = xml::parse(LINE_XML.as_bytes()).unwrap();
-        LogLayout::read(&list, &line, &ColorDefs::default(), false).unwrap()
+        // `scroll_bar.xml`'s `default` profile, 16 wide (2.1, 4.4).
+        let scroll = xml::parse(crate::pda_window::map_tests::SCROLL.as_bytes()).unwrap();
+        LogLayout::read(&list, &line, &scroll, &ColorDefs::default(), false).unwrap()
     }
 
     /// 1.3: `ui_main_msgs_short`.
@@ -349,7 +413,7 @@ pub(crate) mod tests {
 
     /// A line of item `item` whose text is `h` high.
     fn line(item: &NewsItem, h: f32) -> Line {
-        GameLog::make_line(&layout(), &StringTable::default(), item, |_| Ok(h)).unwrap()
+        GameLog::make_line(&layout(), &StringTable::default(), item, false, |_| Ok(h)).unwrap()
     }
 
     /// 2.1, 3.3: the list's rectangle and attributes, the line's statics.
@@ -379,22 +443,62 @@ pub(crate) mod tests {
         let l = line(&news, 32.0);
         let text = "05:30 %c[255,160,160,160]Информация о схроне\\n%c[default]x";
         assert_eq!(l.text, crate::data::encode(text));
-        let (name, rect) = l.icon.as_ref().unwrap();
+        let (name, rect) = &l.icon;
         assert_eq!(name, "ui\\ui_iconsTotal");
         assert_eq!(*rect, Rect::new(0.0, 94.0, 83.0, 47.0));
         assert_eq!((l.show_ms, l.width, l.height), (3000, 800.0, 32.0));
         assert_eq!(line(&news, 16.0).height, 29.0);
         assert_eq!(line(&news, 48.0).height, 48.0);
-        let mut bare = news.clone();
+    }
+
+    /// 3.2: a news item without a texture name is an access violation,
+    /// which ends the game.
+    #[test]
+    fn a_line_without_a_texture_name_is_fatal() {
+        let mut bare = item("a", 0);
         bare.texture.clear();
-        assert_eq!(line(&bare, 32.0).icon, None);
+        let strings = StringTable::default();
+        let made = GameLog::make_line(&layout(), &strings, &bare, false, |_| Ok(32.0));
+        assert_eq!(made.unwrap_err().kind(), io::ErrorKind::InvalidData);
+    }
+
+    /// 3.3, 4.3, 4.4: the block taller than the list (three lines of 29
+    /// and five of 32: 271) shows the scroll bar, and a line made then is
+    /// 784 wide; the bar at the list's right edge, its value model with
+    /// maximum trunc(B), page 270, step 27 and position trunc(B - 270).
+    #[test]
+    fn the_scroll_bar_shows_while_the_lines_are_taller_than_the_list() {
+        let l = layout();
+        let mut log = GameLog::default();
+        for h in [29.0, 29.0, 29.0, 32.0, 32.0, 32.0, 32.0] {
+            log.push(line(&item("x", 0), h));
+        }
+        assert!(!log.bar_shown(&l.list), "236 high");
+        log.push(line(&item("x", 0), 32.0));
+        assert!(log.bar_shown(&l.list), "271 high");
+        let strings = StringTable::default();
+        let made = |log: &GameLog| {
+            let bar = log.bar_shown(&l.list);
+            GameLog::make_line(&l, &strings, &item("y", 0), bar, |_| Ok(32.0)).unwrap()
+        };
+        assert_eq!(made(&log).width, 784.0);
+        assert_eq!(made(&GameLog::default()).width, 800.0);
+        assert_eq!(l.bar_rect(), Rect::new(799.0, 365.0, 16.0, 270.0));
+        let bar = l.bar(273.0);
+        assert_eq!(
+            (bar.max, bar.page(), bar.step(), bar.pos),
+            (273, 270, 27, 3)
+        );
+        assert_eq!(bar.limit(), 4);
+        assert_eq!(l.bar(200.0).pos, 0);
     }
 
     /// 3.2: the line text is looked up in the string table.
     #[test]
     fn the_line_text_is_looked_up() {
         let strings = StringTable::new([("05:30 abc".to_owned(), "found".to_owned())]);
-        let l = GameLog::make_line(&layout(), &strings, &item("abc", 0), |_| Ok(32.0)).unwrap();
+        let l =
+            GameLog::make_line(&layout(), &strings, &item("abc", 0), false, |_| Ok(32.0)).unwrap();
         assert_eq!(l.text, b"found");
     }
 
