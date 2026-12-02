@@ -14,14 +14,16 @@
 //! list of screen effects, which [`Scripts::process_screen_effects`]
 //! processes each camera update into the set of frame-presentation.md 2.2
 //! steps 1 – 4 ([`EffectsAndWeather::screen_effect_set`]), and the
-//! environment as the level blends it ([`Environment`]). Where the engine
-//! lacks the effect itself, the function checks what the spec states
-//! before it and then raises a script error naming the issue that adds it:
-//! animated screen effects (#1193), camera effects (#1194) and particle
-//! objects (#1196). Weather switching is the engine's: the functions queue
-//! [`WeatherChange`]s it applies to its weathers. The functions are set
-//! on `level` by the Lua side (`effects_and_weather.lua`) over one hidden
-//! Rust function. See docs/architecture/scripts.md, Effects and weather.
+//! environment as the level blends it ([`Environment`]). Animated screen
+//! effects ([`AnimatedEffect`], 4) play the curves of their `.ppe` file
+//! (docs/formats/ppe-format.md). Weather switching is the engine's: the
+//! functions queue [`WeatherChange`]s it applies to its weathers. Where
+//! the engine lacks the effect itself, the function checks what the spec
+//! states before it and then raises a script error naming the issue that
+//! adds it: camera effects (#1194) and particle objects (#1196). The
+//! functions are set on `level` by the Lua side (`effects_and_weather.lua`)
+//! over one hidden Rust function. See docs/architecture/scripts.md,
+//! Effects and weather.
 
 pub mod objects;
 pub mod weather;
@@ -32,6 +34,7 @@ use std::rc::Rc;
 use volya_engine_core::config::LEVEL;
 use volya_engine_formats::cp1251;
 use volya_engine_formats::lanims::ColourAnimations;
+use volya_engine_formats::ppe::{self, PostProcessEffect};
 
 use crate::classes::{Conversion, EngineClass, EnginePart, ObjectMaker, OverrideFailure};
 use crate::files::FileSystem;
@@ -50,8 +53,6 @@ fn not_implemented(function: &str, what: &str, issue: u32) -> String {
     format!("{function}: {what} are not implemented (#{issue})")
 }
 
-/// The issue adding animated screen effects (4).
-pub const ANIMATED_EFFECTS_ISSUE: u32 = 1193;
 /// The issue adding camera effects (6).
 pub const CAMERA_EFFECTS_ISSUE: u32 = 1194;
 /// The issue of U 7's review gaps 1 – 3 (7.1, 7.2).
@@ -185,12 +186,152 @@ pub struct Effector {
     pub life: f32,
 }
 
-/// One of the player's manager's screen effects (2.4): an `effector` (2),
-/// by its engine part. Animated effects (4) are #1193's.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// One of the player's manager's screen effects (2.4).
+#[derive(Clone, Debug, PartialEq)]
 pub struct ScreenEffect {
     pub number: i32,
-    pub part: EnginePart,
+    /// Which addition made it: tells it from a later effect of its number.
+    serial: u64,
+    pub kind: ScreenEffectKind,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum ScreenEffectKind {
+    /// An `effector` (2), by its engine part.
+    Effector(EnginePart),
+    /// An animated effect (4).
+    Animated(AnimatedEffect),
+}
+
+/// The remaining life a cyclic animated effect is given (4.1 step 3,
+/// 4.2 step 1), seconds.
+const CYCLIC_LIFE: f32 = 100_000.0;
+/// The factor's lower limit (4.2 step 3).
+const MIN_FACTOR: f32 = 0.0001;
+/// How near the lower limit the factor ends the effect (4.2 step 6).
+const END_MARGIN: f32 = 1e-7;
+
+/// An animated screen effect (4.1, 4.2): an effect file's curves played
+/// over time, weighted by a factor.
+#[derive(Clone, Debug, PartialEq)]
+pub struct AnimatedEffect {
+    /// The file's name as given (the grain assertion's argument, 4.2
+    /// step 5).
+    pub file: String,
+    pub curves: Rc<PostProcessEffect>,
+    pub cyclic: bool,
+    /// Seconds.
+    pub life: f32,
+    /// *L*, seconds (4.1 step 3).
+    pub length: f32,
+    /// *s*, seconds; −1 before the first processing (ppe-format 5).
+    pub start: f32,
+    /// *k*, *target* and *rate* (4.2 step 3).
+    pub factor: f32,
+    pub target: f32,
+    pub rate: f32,
+    pub stopping: bool,
+}
+
+/// What processing an animated effect gave (4.2).
+#[derive(Debug, PartialEq)]
+pub enum Processed {
+    /// Its values; it stays.
+    Values(EffectorParams),
+    /// It ends (step 6).
+    Ended,
+    /// Its noise grain is not above 0 (step 5).
+    GrainNotAbove0,
+    /// Its curves reached a case ppe-format leaves unestablished.
+    Unestablished(ppe::Unestablished),
+}
+
+impl AnimatedEffect {
+    /// A new effect of `curves` (4.1 step 3, 4.2): factor, target and rate
+    /// 1, not stopping.
+    pub fn new(file: String, curves: Rc<PostProcessEffect>, cyclic: bool) -> Self {
+        let length = curves.length();
+        AnimatedEffect {
+            file,
+            curves,
+            cyclic,
+            life: if cyclic { CYCLIC_LIFE } else { length },
+            length,
+            start: -1.0,
+            factor: 1.0,
+            target: 1.0,
+            rate: 1.0,
+            stopping: false,
+        }
+    }
+
+    /// Valid while cyclic or its remaining life is above 0 (4.2).
+    pub fn valid(&self) -> bool {
+        self.cyclic || self.life > 0.0
+    }
+
+    /// One processing (4.2 steps 1 – 6; ppe-format 5) with frame time
+    /// `dt` and global timer `now`, seconds.
+    pub fn process(&mut self, dt: f32, now: f32) -> Processed {
+        if self.cyclic {
+            self.life = CYCLIC_LIFE;
+        }
+        self.life -= dt;
+        if self.start < 0.0 {
+            self.start = now;
+        }
+        if self.cyclic && now - self.start > self.length {
+            self.start += self.length;
+        }
+        let curves = match self.curves.values(now - self.start) {
+            Ok(v) => v,
+            Err(e) => return Processed::Unestablished(e),
+        };
+        self.factor = if self.stopping {
+            self.factor - dt * self.rate
+        } else {
+            self.factor + (self.target - self.factor) * dt * self.rate
+        };
+        self.factor = self.factor.clamp(MIN_FACTOR, 1.0);
+        let values = weighted(&curves, self.factor);
+        if values.noise.grain <= 0.0 {
+            return Processed::GrainNotAbove0;
+        }
+        if (self.factor - MIN_FACTOR).abs() < END_MARGIN {
+            return Processed::Ended;
+        }
+        Processed::Values(values)
+    }
+}
+
+/// The effect's values from its curves' and the factor `k` (ppe-format 5
+/// step 4): blur, gray, dual and the colours lerped from the identity by
+/// `k` (taken as 0 … 1), the noise unweighted.
+fn weighted(curves: &ppe::Values, k: f32) -> EffectorParams {
+    let k = k.clamp(0.0, 1.0);
+    let id = EffectorParams::IDENTITY;
+    let lerp = |i: f32, v: f32| i + (v - i) * k;
+    let colour = |i: Color, v: [f32; 3]| Color {
+        r: lerp(i.r, v[0]),
+        g: lerp(i.g, v[1]),
+        b: lerp(i.b, v[2]),
+    };
+    EffectorParams {
+        blur: lerp(id.blur, curves.blur),
+        gray: lerp(id.gray, curves.gray),
+        dual: Duality {
+            h: lerp(id.dual.h, curves.dual[0]),
+            v: lerp(id.dual.v, curves.dual[1]),
+        },
+        noise: Noise {
+            intensity: curves.noise[0],
+            grain: curves.noise[1],
+            fps: curves.noise[2],
+        },
+        color_base: colour(id.color_base, curves.color_base),
+        color_gray: colour(id.color_gray, curves.color_gray),
+        color_add: colour(id.color_add, curves.color_add),
+    }
 }
 
 /// The environment's values scripts read (7.4 – 7.6), as the level blends
@@ -236,6 +377,8 @@ pub struct EffectsAndWeather {
     animations: Option<Rc<ColourAnimations>>,
     /// The weather changes asked for since the engine last took them.
     weather_changes: Vec<WeatherChange>,
+    /// The next screen effect's serial.
+    next_serial: u64,
 }
 
 impl Default for EffectsAndWeather {
@@ -253,6 +396,7 @@ impl EffectsAndWeather {
             level_dir: None,
             animations: None,
             weather_changes: Vec::new(),
+            next_serial: 0,
         }
     }
 
@@ -287,10 +431,27 @@ impl EffectsAndWeather {
         }
     }
 
-    /// Adds `effect`, first removing the first of its number (2.4).
-    fn add(&mut self, effect: ScreenEffect) {
-        self.remove_first(effect.number);
-        self.screen_effects.push(effect);
+    /// Adds an effect of number `number`, first removing the first of its
+    /// number (2.4).
+    fn add(&mut self, number: i32, kind: ScreenEffectKind) {
+        self.remove_first(number);
+        let serial = self.next_serial;
+        self.next_serial += 1;
+        self.screen_effects.push(ScreenEffect {
+            number,
+            serial,
+            kind,
+        });
+    }
+
+    /// The first screen effect of number `n` if it is an animated effect
+    /// (4.3, 4.4).
+    fn animated(&mut self, n: i32) -> Option<&mut AnimatedEffect> {
+        let effect = self.screen_effects.iter_mut().find(|e| e.number == n)?;
+        match &mut effect.kind {
+            ScreenEffectKind::Animated(a) => Some(a),
+            ScreenEffectKind::Effector(_) => None,
+        }
     }
 }
 
@@ -388,24 +549,40 @@ impl Context {
         })
     }
 
-    /// An animated effect from `file` (4.1): the file found, its name
-    /// checked (step 2), then #1193's error: its curves are `ppe-format`'s.
-    fn animated_effect(&self, function: &str, file: &[u8]) -> String {
-        if let Err(e) = self.motion_file(function, file) {
-            return e;
-        }
-        if let Some(dot) = file.iter().rposition(|&b| b == b'.')
-            && &file[dot..] != b".ppe"
-        {
-            return self.fatal(
-                function,
-                line!(),
-                "fatal error",
-                "<no expression>",
-                &["ERROR: Can't support files with many animations set. Incorrect file."],
-            );
-        }
-        not_implemented(function, "animated screen effects", ANIMATED_EFFECTS_ISSUE)
+    /// An animated effect from `file` (4.1): the file found (step 1), its
+    /// name checked (step 2) and its curves read (ppe-format 2; a name
+    /// without `.` reads nothing, ppe-format 5). A file whose reading
+    /// ppe-format leaves unestablished raises a script error naming its
+    /// issue.
+    fn animated_effect(
+        &self,
+        function: &str,
+        file: &[u8],
+        cyclic: bool,
+    ) -> Result<AnimatedEffect, String> {
+        let path = self.motion_file(function, file)?;
+        let curves = match file.iter().rposition(|&b| b == b'.') {
+            Some(dot) if &file[dot..] != b".ppe" => {
+                return Err(self.fatal(
+                    function,
+                    line!(),
+                    "fatal error",
+                    "<no expression>",
+                    &["ERROR: Can't support files with many animations set. Incorrect file."],
+                ));
+            }
+            Some(_) => {
+                let bytes = (self.files.borrow().index.read(&path))
+                    .map_err(|e| format!("{function}: {path}: {e}"))?;
+                PostProcessEffect::parse(&bytes).map_err(|e| format!("{function}: {e}"))?
+            }
+            None => PostProcessEffect::default(),
+        };
+        Ok(AnimatedEffect::new(
+            cp1251::decode(file),
+            Rc::new(curves),
+            cyclic,
+        ))
     }
 
     /// A camera effect from `file` (6.1): the file found, then #1194's
@@ -601,10 +778,7 @@ fn raw(ctx: &Context, maker: &ObjectMaker, args: &[Value]) -> Results {
             ctx.player(what)?;
             let mut state = ctx.state.borrow_mut();
             if op == "start" {
-                state.add(ScreenEffect {
-                    number: effector.number,
-                    part: *part,
-                });
+                state.add(effector.number, ScreenEffectKind::Effector(*part));
             } else {
                 state.remove_first(effector.number);
             }
@@ -614,34 +788,52 @@ fn raw(ctx: &Context, maker: &ObjectMaker, args: &[Value]) -> Results {
         "add_pp_effector" => {
             forms(args, &[3], what)?;
             let file = text(args, 0, what)?;
-            integer(args, 1, what)?;
-            boolean(args, 2, what)?;
+            let n = integer(args, 1, what)?;
+            let cyclic = boolean(args, 2, what)?;
             ctx.player(what)?;
-            Err(ctx.animated_effect(what, &file))
+            let effect = ctx.animated_effect(what, &file, cyclic)?;
+            (ctx.state.borrow_mut()).add(n, ScreenEffectKind::Animated(effect));
+            Ok(Vec::new())
         }
-        // 4.3, 4.4: only animated effects are changed, and the manager has
-        // none (#1193); an `effector` is not affected.
+        // 4.3, 4.4: only animated effects are changed; an `effector` is
+        // not affected.
         "set_pp_effector_factor" => {
             forms(args, &[2, 3], what)?;
-            for i in 0..args.len() {
-                number(args, i, what)?;
-            }
+            let n = integer(args, 0, what)?;
+            let f = to_f32(number(args, 1, what)?);
+            let rate = match args.len() {
+                3 => Some(to_f32(number(args, 2, what)?)),
+                _ => None,
+            };
             ctx.player(what)?;
+            if let Some(a) = ctx.state.borrow_mut().animated(n) {
+                a.target = f;
+                match rate {
+                    None => a.factor = f,
+                    Some(rate) => a.rate = rate,
+                }
+            }
             Ok(Vec::new())
         }
         "remove_pp_effector" => {
             forms(args, &[1], what)?;
-            integer(args, 0, what)?;
+            let n = integer(args, 0, what)?;
             ctx.player(what)?;
+            if let Some(a) = ctx.state.borrow_mut().animated(n)
+                && !a.stopping
+            {
+                a.stopping = true;
+                a.rate = 1.0;
+            }
             Ok(Vec::new())
         }
         // 5.
         "add_complex_effector" => {
             forms(args, &[2], what)?;
             let section = cp1251::decode(&text(args, 0, what)?);
-            integer(args, 1, what)?;
+            let n = integer(args, 1, what)?;
             ctx.player(what)?;
-            complex_effector(ctx, what, &section)
+            complex_effector(ctx, what, &section, n)
         }
         "remove_complex_effector" => {
             forms(args, &[1], what)?;
@@ -672,11 +864,11 @@ fn raw(ctx: &Context, maker: &ObjectMaker, args: &[Value]) -> Results {
     }
 }
 
-/// `add_complex_effector`'s section `section` (5): its animated effect,
-/// then its camera effect; a section without either key adds nothing. A
-/// missing section, or a missing cyclic key, is fatal as reading one is
-/// (ltx-config.md; believed for the key).
-fn complex_effector(ctx: &Context, what: &str, section: &str) -> Results {
+/// `add_complex_effector`'s section `section` (5): its animated effect of
+/// number `n`, then its camera effect; a section without either key adds
+/// nothing. A missing section, or a missing cyclic key, is fatal as
+/// reading one is (ltx-config.md; believed for the key).
+fn complex_effector(ctx: &Context, what: &str, section: &str, n: i32) -> Results {
     let system = Rc::clone(&ctx.files.borrow().system);
     let missing = |key: &str| {
         ctx.fatal(
@@ -702,9 +894,10 @@ fn complex_effector(ctx: &Context, what: &str, section: &str) -> Results {
         Ok(crate::files::read_bool(&v))
     };
     if let Some(file) = value("pp_eff_name") {
-        flag("pp_eff_cyclic")?;
+        let cyclic = flag("pp_eff_cyclic")?;
         let file = cp1251::encode(&file).unwrap_or_else(|| file.into_bytes());
-        return Err(ctx.animated_effect(what, &file));
+        let effect = ctx.animated_effect(what, &file, cyclic)?;
+        (ctx.state.borrow_mut()).add(n, ScreenEffectKind::Animated(effect));
     }
     if let Some(file) = value("cam_eff_name") {
         flag("cam_eff_cyclic")?;
@@ -729,6 +922,15 @@ fn api(message: &str) -> Error {
         kind: ErrorKind::Api,
         message: message.into(),
     }
+}
+
+/// A fatal error reported (its `message`) outside any script call.
+fn fatal_failure(message: String) -> OverrideFailure {
+    Error {
+        kind: ErrorKind::Fatal,
+        message,
+    }
+    .into()
 }
 
 impl Scripts {
@@ -775,34 +977,78 @@ impl Scripts {
 
     /// The player's manager processes its screen effects in a camera update
     /// (2.4), from the last in the list to the first: an effect not valid
-    /// (its remaining life not above 0) or whose `process(pp)` returns
-    /// false is removed (the first of its number); the others' values,
-    /// minus the identity's, are added to the set, which starts from the
-    /// identity; a negative noise grain is then the identity's 1
-    /// (frame-presentation.md 2.2 steps 1 – 4). An effect taken out by an
-    /// earlier one's processing is not processed (our choice). A failing
-    /// override is fatal (A 5.3).
+    /// (an `effector`'s remaining life not above 0; 4.2 for an animated
+    /// effect) or whose processing returns false is removed (the first of
+    /// its number); the others' values, minus the identity's, are added to
+    /// the set, which starts from the identity; a negative noise grain is
+    /// then the identity's 1 (frame-presentation.md 2.2 steps 1 – 4). An
+    /// effect taken out by an earlier one's processing is not processed
+    /// (our choice). A failing override is fatal (A 5.3), as is an animated
+    /// effect's noise grain not above 0 (4.2 step 5).
     pub fn process_screen_effects(&mut self) -> Result<(), OverrideFailure> {
-        let Some(state) = self.effects_and_weather() else {
+        let Some(registered) = &self.effects_and_weather_state else {
             return Err(api("script API U isn't registered").into());
         };
-        let list = state.borrow().screen_effects.clone();
+        let ctx = registered.ctx.clone();
+        let state = Rc::clone(&ctx.state);
+        let (dt, now) = {
+            let services = ctx.services.borrow();
+            let device = &services.device;
+            let now = (f64::from(device.time_global()) / 1000.0) as f32;
+            (device.f_time_delta(), now)
+        };
+        let serials: Vec<u64> = (state.borrow().screen_effects.iter())
+            .map(|e| e.serial)
+            .collect();
         let mut set = EffectorParams::IDENTITY;
-        for effect in list.iter().rev() {
-            if !state.borrow().screen_effects.contains(effect) {
-                continue;
-            }
+        for serial in serials.into_iter().rev() {
+            let (number, part) = {
+                let mut s = state.borrow_mut();
+                let Some(effect) = s.screen_effects.iter_mut().find(|e| e.serial == serial) else {
+                    continue;
+                };
+                match &mut effect.kind {
+                    ScreenEffectKind::Effector(part) => (effect.number, *part),
+                    ScreenEffectKind::Animated(a) => {
+                        let number = effect.number;
+                        let processed = match a.valid() {
+                            true => a.process(dt, now),
+                            false => Processed::Ended,
+                        };
+                        match processed {
+                            Processed::Values(values) => set = set.add_difference(&values),
+                            Processed::Ended => s.remove_first(number),
+                            Processed::GrainNotAbove0 => {
+                                let file = a.file.clone();
+                                drop(s);
+                                return Err(fatal_failure(ctx.fatal(
+                                    "animated screen effect",
+                                    line!(),
+                                    "assertion failed",
+                                    "noise.grain cant be zero! see postprocess",
+                                    &[&file],
+                                )));
+                            }
+                            Processed::Unestablished(e) => {
+                                let message = format!("{}: {e}", a.file);
+                                return Err(api(&message).into());
+                            }
+                        }
+                        continue;
+                    }
+                }
+            };
             let valid = self
-                .with_part(effect.part, |e: &mut Effector| e.life > 0.0)
+                .with_part(part, |e: &mut Effector| e.life > 0.0)
                 .unwrap_or(false);
             let values = if valid {
-                self.process_effect(effect.part)?
+                self.process_effect(part)?
             } else {
                 None
             };
             match values {
                 Some(values) => set = set.add_difference(&values),
-                None => state.borrow_mut().remove_first(effect.number),
+                None => state.borrow_mut().remove_first(number),
             }
         }
         if set.noise.grain < 0.0 {
@@ -849,15 +1095,127 @@ mod tests {
     #[test]
     fn adding_replaces_the_first_effect_of_its_number() {
         let mut s = EffectsAndWeather::new();
-        let e = |number, part| ScreenEffect {
-            number,
-            part: EnginePart::from_value(part),
+        let e = |part| ScreenEffectKind::Effector(EnginePart::from_value(part));
+        s.add(1, e(1.0));
+        s.add(2, e(2.0));
+        s.add(1, e(3.0));
+        let kinds = |s: &EffectsAndWeather| {
+            (s.screen_effects().iter())
+                .map(|x| (x.number, x.kind.clone()))
+                .collect::<Vec<_>>()
         };
-        s.add(e(1, 1.0));
-        s.add(e(2, 2.0));
-        s.add(e(1, 3.0));
-        assert_eq!(s.screen_effects(), [e(2, 2.0), e(1, 3.0)]);
+        assert_eq!(kinds(&s), [(2, e(2.0)), (1, e(3.0))]);
         s.remove_first(2);
-        assert_eq!(s.screen_effects(), [e(1, 3.0)]);
+        assert_eq!(kinds(&s), [(1, e(3.0))]);
+    }
+
+    use volya_engine_formats::ppe::{Curve, Key};
+
+    /// A linear curve (shape 3) through `keys`, behaviours 1 and 1.
+    fn linear(keys: &[(f32, f32)]) -> Curve {
+        Curve {
+            before: 1,
+            after: 1,
+            keys: (keys.iter())
+                .map(|&(time, value)| Key {
+                    time,
+                    value,
+                    shape: 3,
+                    ..Key::default()
+                })
+                .collect(),
+        }
+    }
+
+    fn effect(curves: PostProcessEffect, cyclic: bool) -> AnimatedEffect {
+        AnimatedEffect::new("x.ppe".into(), Rc::new(curves), cyclic)
+    }
+
+    /// gray from 0 at 0 s to 1 at 2 s, every other curve empty.
+    fn gray_ramp() -> PostProcessEffect {
+        PostProcessEffect {
+            gray: linear(&[(0.0, 0.0), (2.0, 1.0)]),
+            ..PostProcessEffect::default()
+        }
+    }
+
+    fn values(p: Processed) -> EffectorParams {
+        match p {
+            Processed::Values(v) => v,
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn an_animated_effect_plays_its_curves_from_its_first_processing() {
+        // 4.1 step 3, 4.2 step 2: life L, start at the first processing.
+        let mut a = effect(gray_ramp(), false);
+        assert_eq!(a.life, 2.0);
+        let v = values(a.process(0.5, 10.0));
+        assert_eq!(a.start, 10.0);
+        assert_eq!(a.life, 1.5);
+        assert_eq!(v.gray, 0.0);
+        let v = values(a.process(0.5, 11.0));
+        assert_eq!(v.gray, 0.5);
+        // The empty curves: the identity (colour offsets, noise).
+        assert_eq!(v.color_base, EffectorParams::IDENTITY.color_base);
+        assert_eq!(v.noise, EffectorParams::IDENTITY.noise);
+        a.process(1.0, 12.0);
+        assert!(!a.valid());
+    }
+
+    #[test]
+    fn a_cyclic_effect_wraps_its_start_and_keeps_its_life() {
+        let mut a = effect(gray_ramp(), true);
+        a.process(0.1, 0.0);
+        let v = values(a.process(0.1, 2.5));
+        assert_eq!(a.start, 2.0);
+        assert_eq!(v.gray, 0.25);
+        assert_eq!(a.life, CYCLIC_LIFE - 0.1);
+        assert!(a.valid());
+    }
+
+    #[test]
+    fn the_factor_weights_all_but_the_noise() {
+        // ppe-format 5 step 4; 6.1's k = 0.5 example in kind.
+        let mut c = PostProcessEffect::default();
+        c.color_base.curves[0] = linear(&[(0.0, 0.3)]);
+        c.noise_intensity = linear(&[(0.0, 1.0)]);
+        c.noise_fps = linear(&[(0.0, 0.15)]);
+        c.blur = linear(&[(0.0, 1.0)]);
+        let mut a = effect(c, true);
+        a.factor = 0.5;
+        a.target = 0.5;
+        let v = values(a.process(0.0, 0.0));
+        assert!((v.color_base.r - 0.65).abs() < 1e-6);
+        assert_eq!(v.blur, 0.5);
+        assert_eq!(v.noise.intensity, 1.0);
+        assert!((v.noise.fps - 15.0).abs() < 1e-5);
+    }
+
+    #[test]
+    fn the_factor_moves_and_ends_the_effect() {
+        // 4.2 step 3: toward the target by dt · rate of the distance.
+        let mut a = effect(PostProcessEffect::default(), true);
+        a.target = 0.0;
+        a.rate = 0.5;
+        values(a.process(0.5, 0.0));
+        assert_eq!(a.factor, 0.75);
+        // 4.4: stopping, rate 1: k falls by dt; at 0.0001 it ends.
+        a.stopping = true;
+        a.rate = 1.0;
+        values(a.process(0.5, 0.0));
+        assert_eq!(a.factor, 0.25);
+        assert_eq!(a.process(0.5, 0.0), Processed::Ended);
+        assert_eq!(a.factor, MIN_FACTOR);
+    }
+
+    #[test]
+    fn a_grain_not_above_0_is_reported() {
+        let c = PostProcessEffect {
+            noise_grain: linear(&[(0.0, 0.0)]),
+            ..PostProcessEffect::default()
+        };
+        assert_eq!(effect(c, true).process(0.0, 0.0), Processed::GrainNotAbove0);
     }
 }

@@ -17,7 +17,9 @@ use super::ensure;
 use super::files::Tree;
 use super::game_object::{PLAYER, data};
 use super::services::run;
-use crate::effects_and_weather::{EffectorParams, EffectsAndWeather, WeatherChange};
+use crate::effects_and_weather::{
+    EffectorParams, EffectsAndWeather, ScreenEffectKind, WeatherChange,
+};
 use crate::files::FileSystem;
 use crate::game_object::{GameObjects, ObjectClass};
 use crate::loader::{Prefix, Scripts};
@@ -34,6 +36,7 @@ pub const SECTIONS: &[(&str, Check)] = &[
     ("2 effector", effector),
     ("2.4 the player's manager", manager),
     ("3 effector_params", effector_params),
+    ("4, 5 animated effects", animated_effects),
     (
         "4 – 6 animated, complex and camera effects",
         effect_functions,
@@ -72,6 +75,41 @@ const SYSTEM: &[u8] = b"[weathers]\r\ndefault = default_cycle\r\n\
     [complex_cam]\r\ncam_eff_name = camera_effects\\earthquake.anm\r\ncam_eff_cyclic = false\r\n\
     [complex_none]\r\nx = 1\r\n\
     [complex_no_flag]\r\npp_eff_name = blink.ppe\r\n";
+
+/// An effect file (docs/formats/ppe-format.md 2) whose color_base red is a
+/// linear curve (shape 3) through `red` and whose noise.grain is one key
+/// of `grain` (none when `None`); every other curve empty.
+fn ppe(red: &[(f32, f32)], grain: Option<f32>) -> Vec<u8> {
+    let curve = |keys: &[(f32, f32)]| {
+        let mut out = vec![1u8, 1];
+        out.extend_from_slice(&(keys.len() as u16).to_le_bytes());
+        for &(t, v) in keys {
+            out.extend_from_slice(&v.to_le_bytes());
+            out.extend_from_slice(&t.to_le_bytes());
+            out.push(3);
+            out.extend_from_slice(&[0; 14]);
+        }
+        out
+    };
+    let mut out = 1u32.to_le_bytes().to_vec();
+    out.extend_from_slice(&0u32.to_le_bytes());
+    out.extend(curve(red));
+    out.extend(curve(&[]));
+    out.extend(curve(&[]));
+    for _ in 0..2 {
+        out.extend_from_slice(&0u32.to_le_bytes());
+        for _ in 0..3 {
+            out.extend(curve(&[]));
+        }
+    }
+    // gray, blur, dual.h, dual.v, noise.intensity.
+    for _ in 0..5 {
+        out.extend(curve(&[]));
+    }
+    out.extend(curve(&grain.map(|g| vec![(0.0, g)]).unwrap_or_default()));
+    out.extend(curve(&[]));
+    out
+}
 
 /// A chunk of `chunks` (docs/formats/chunks.md): id, size, payload.
 fn chunk(id: u32, payload: &[u8]) -> Vec<u8> {
@@ -130,9 +168,15 @@ struct State {
 /// The state: the game object basics and script API U registered, `_G`
 /// loaded, the player spawned when `player`.
 fn state(player: bool) -> Result<State, String> {
-    let files: [(&str, &[u8]); 5] = [
+    let blink = ppe(&[(0.0, 0.0), (2.0, 1.0)], None);
+    let grainless = ppe(&[], Some(0.0));
+    let short = &blink[..blink.len() - 1];
+    let files: [(&str, &[u8]); 8] = [
         ("gamedata/scripts/_g.script", b""),
-        ("gamedata/anims/blink.ppe", b""),
+        ("gamedata/anims/blink.ppe", &blink),
+        ("gamedata/anims/grainless.ppe", &grainless),
+        ("gamedata/anims/short.ppe", short),
+        ("gamedata/anims/plain", b""),
         ("gamedata/anims/blink.anm", b""),
         ("gamedata/anims/camera_effects/earthquake.anm", b""),
         ("gamedata/lanims.xr", &library()),
@@ -317,7 +361,9 @@ plain:start()
     ensure(set == EffectorParams::ZERO, || {
         format!("the engine's own: {set:?}")
     })?;
-    let part = t.state.borrow().screen_effects()[0].part;
+    let ScreenEffectKind::Effector(part) = t.state.borrow().screen_effects()[0].kind else {
+        return Err("an effector".into());
+    };
     let life =
         t.s.with_part(part, |e: &mut crate::effects_and_weather::Effector| e.life);
     ensure(life == Some(1.0 - dt), || format!("life {life:?}, dt {dt}"))?;
@@ -371,19 +417,127 @@ eq(q.blur, 2, "assign blur")
     )
 }
 
+/// The manager's animated effects: (number, factor, cyclic, stopping).
+fn animated(t: &State) -> Vec<(i32, f32, bool, bool)> {
+    (t.state.borrow().screen_effects().iter())
+        .filter_map(|e| match &e.kind {
+            ScreenEffectKind::Animated(a) => Some((e.number, a.factor, a.cyclic, a.stopping)),
+            ScreenEffectKind::Effector(_) => None,
+        })
+        .collect()
+}
+
+/// One camera update at global time `ms`, the device's frame time at its
+/// limit (0.1 s): the set's color_base red.
+fn update(t: &mut State, ms: u64) -> Result<f32, String> {
+    t.services.borrow_mut().device.frame(ms, 0.5, false);
+    t.s.process_screen_effects().map_err(|e| e.to_string())?;
+    Ok(t.state.borrow().screen_effect_set().color_base.r)
+}
+
+/// 4, 5: animated effects added, played, weighted and stopped.
+pub fn animated_effects() -> Result<(), String> {
+    let mut t = state(true)?;
+    run(
+        &mut t.s,
+        "4.1",
+        r#"
+eq(level.add_pp_effector("blink.ppe", 1, false), nil, "added")
+eq(level.add_complex_effector("complex_pp", 2), nil, "complex pp, cyclic")
+eq(level.add_pp_effector("plain", 3, false), nil, "a name without .")
+raises(function() level.add_pp_effector("short.ppe", 4, false) end, "(#1818)", "a short file")
+"#,
+    )?;
+    let a = animated(&t);
+    ensure(
+        a == [
+            (1, 1.0, false, false),
+            (2, 1.0, true, false),
+            (3, 1.0, false, false),
+        ],
+        || format!("added: {a:?}"),
+    )?;
+    // τ = 0 at the first processing: red 0, the identity; `plain` (L = 0)
+    // has no life and goes.
+    let r = update(&mut t, 1000)?;
+    ensure(r == 0.5, || format!("τ 0: {r}"))?;
+    ensure(animated(&t).len() == 2, || "plain removed".into())?;
+    // τ = 1: red 0.5 from each.
+    let r = update(&mut t, 2000)?;
+    ensure(r == 1.5, || format!("τ 1: {r}"))?;
+    run(&mut t.s, "4.3", "level.set_pp_effector_factor(1, 0.5)")?;
+    // τ = 1.5: red 0.75; effect 1 weighted by 0.5.
+    let r = update(&mut t, 2500)?;
+    ensure((r - (0.5 + 0.375 + 0.75)).abs() < 1e-6, || {
+        format!("factor 0.5: {r}")
+    })?;
+    run(
+        &mut t.s,
+        "4.3 rate, 4.4",
+        "level.set_pp_effector_factor(1, 0, 0.5) level.remove_pp_effector(2)",
+    )?;
+    let a = animated(&t);
+    ensure(a == [(1, 0.5, false, false), (2, 1.0, true, true)], || {
+        format!("target, stopping: {a:?}")
+    })?;
+    update(&mut t, 2600)?;
+    let a = animated(&t);
+    let dt = t.services.borrow().device.f_time_delta();
+    ensure(
+        a[0].1 == 0.5 + (0.0 - 0.5) * dt * 0.5 && a[1].1 == 1.0 - dt,
+        || format!("moved by {dt}: {a:?}"),
+    )?;
+    // Stopping at rate 1 ends effect 2 after 1 s of frame time in all;
+    // effect 1, not cyclic, ends with its life (L = 2 s) before its
+    // factor reaches 0.0001. Frame times are 0.1 s (the device's limit).
+    let mut ended = Vec::new();
+    for i in 0..30 {
+        update(&mut t, 2700 + 100 * i)?;
+        let numbers: Vec<i32> = animated(&t).iter().map(|a| a.0).collect();
+        for n in [1, 2] {
+            if !numbers.contains(&n) && !ended.iter().any(|&(m, _)| m == n) {
+                ended.push((n, i));
+            }
+        }
+    }
+    // After 2600 effect 2's factor is 0.9: 9 more updates end it. Effect
+    // 1's life is 1.6 s: 16 more leave none (17 if rounding leaves a
+    // trace), and the next finds it not valid.
+    ensure(matches!(ended[..], [(2, 8), (1, 16 | 17)]), || {
+        format!("ended: {ended:?}")
+    })?;
+    let r = update(&mut t, 6000)?;
+    ensure(r == 0.5, || format!("the identity: {r}"))?;
+    // 4.2 step 5.
+    run(
+        &mut t.s,
+        "4.2",
+        "level.add_pp_effector('grainless.ppe', 5, true)",
+    )?;
+    t.services.borrow_mut().device.frame(7000, 0.5, false);
+    let failed = t.s.process_screen_effects();
+    ensure(
+        matches!(&failed, Err(f) if f.error.kind == ErrorKind::Fatal),
+        || format!("grain 0: {failed:?}"),
+    )?;
+    let log = t.services.borrow().console.log().join("\n");
+    ensure(
+        log.contains("noise.grain cant be zero! see postprocess") && log.contains("grainless.ppe"),
+        || format!("logged: {log}"),
+    )
+}
+
 /// 4 – 6: the files found and checked, then the issues' errors; the
-/// functions acting on effects the manager does not have.
+/// functions acting on effects of another kind.
 pub fn effect_functions() -> Result<(), String> {
     let mut t = state(true)?;
     run(
         &mut t.s,
         "4 – 6",
         r#"
-raises(function() level.add_pp_effector("blink.ppe", 1, false) end, "(#1193)", "animated")
 raises(function() level.add_cam_effector("camera_effects\\earthquake.anm", 1, false, "") end,
   "(#1194)", "camera")
 raises(function() level.add_cam_effector2("blink.anm", 1, true, "f") end, "(#1194)", "camera 2")
-raises(function() level.add_complex_effector("complex_pp", 1) end, "(#1193)", "complex pp")
 raises(function() level.add_complex_effector("complex_cam", 1) end, "(#1194)", "complex cam")
 eq(level.add_complex_effector("complex_none", 1), nil, "neither key")
 eq(level.set_pp_effector_factor(1, 0.5), nil, "no animated effect")
@@ -393,6 +547,7 @@ eq(level.remove_cam_effector(1), nil, "no camera effect")
 e = effector(5, 10)
 e:start()
 level.remove_pp_effector(5)
+level.set_pp_effector_factor(5, 0.5)
 "#,
     )?;
     ensure(t.state.borrow().screen_effects().len() == 1, || {

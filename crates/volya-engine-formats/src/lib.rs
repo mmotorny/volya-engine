@@ -37,6 +37,7 @@ pub mod packet;
 pub mod particles;
 pub mod patrol_path;
 pub mod pe;
+pub mod ppe;
 pub mod sav;
 pub mod shaders_xr;
 pub mod skeletal_motions;

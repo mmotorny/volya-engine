@@ -219,6 +219,11 @@ pub struct WorldScene {
     /// comfort); 0 in flat play.
     #[serde(skip)]
     pub head_fade: f32,
+    /// The player's screen effects as the level last combined them
+    /// (frame-presentation.md 2.2 steps 1 – 4): the set handed over to
+    /// the renderer (step 5).
+    #[serde(skip)]
+    pub screen_effects: crate::render::present::EffectValues,
 }
 
 impl PartialEq for WorldScene {
@@ -231,6 +236,7 @@ impl PartialEq for WorldScene {
             && self.projection == other.projection
             && self.stereo == other.stereo
             && self.head_fade == other.head_fade
+            && self.screen_effects == other.screen_effects
             && self.environment == other.environment
             && self.time == other.time
             && Arc::ptr_eq(&self.objects, &other.objects)

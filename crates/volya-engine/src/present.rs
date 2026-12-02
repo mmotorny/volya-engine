@@ -1206,10 +1206,9 @@ impl Presenter {
                     if let Some(p) = &mut f.projected {
                         p.lerp = scene.lmodel_lerp;
                     }
-                    // The level hands over the identity: no screen effect
-                    // exists yet (frame-presentation.md 2.2 step 3).
-                    // TODO(#190): the effects' values (screen-effects).
-                    f.effects = Some(head_faded(world.head_fade));
+                    // The level hands over the player's screen effects
+                    // (frame-presentation.md 2.2 step 5).
+                    f.effects = Some(head_faded(&world.screen_effects, world.head_fade));
                     f
                 });
             }
@@ -1308,21 +1307,20 @@ impl Presenter {
     }
 }
 
-/// The screen effects handed over with a WebXR head `fade` (0 … 1) into
-/// level geometry (`docs/architecture/vr.md` §Camera, movement and
-/// comfort): the identity with its base and added colours scaled by
+/// The screen effects `set` handed over with a WebXR head `fade` (0 … 1)
+/// into level geometry (`docs/architecture/vr.md` §Camera, movement and
+/// comfort): the set with its base and added colours scaled by
 /// 1 − `fade`, so the post-process (frame-presentation.md 3.4) darkens
-/// the world toward black; the identity itself at 0.
-fn head_faded(fade: f32) -> ScreenEffects {
+/// the world toward black; the set itself at 0.
+fn head_faded(set: &EffectValues, fade: f32) -> ScreenEffects {
     let keep = 1.0 - fade.clamp(0.0, 1.0);
     if keep >= 1.0 {
-        return ScreenEffects::identity();
+        return ScreenEffects::handed_over(set);
     }
-    let identity = EffectValues::IDENTITY;
     ScreenEffects::handed_over(&EffectValues {
-        color_base: identity.color_base.map(|c| c * keep),
-        color_add: identity.color_add.map(|c| c * keep),
-        ..identity
+        color_base: set.color_base.map(|c| c * keep),
+        color_add: set.color_add.map(|c| c * keep),
+        ..*set
     })
 }
 
@@ -1597,14 +1595,32 @@ mod tests {
 
     #[test]
     fn head_fade_darkens_the_identity_to_black() {
-        assert_eq!(head_faded(0.0), ScreenEffects::identity());
-        assert!(!head_faded(0.0).active());
-        let half = head_faded(0.5);
+        let id = EffectValues::IDENTITY;
+        assert_eq!(head_faded(&id, 0.0), ScreenEffects::identity());
+        assert!(!head_faded(&id, 0.0).active());
+        let half = head_faded(&id, 0.5);
         assert!(half.active());
         assert_eq!(half.color_base, [64; 3]);
-        let black = head_faded(1.0);
+        let black = head_faded(&id, 1.0);
         assert_eq!(black.color_base, [0; 3]);
         assert_eq!(black.color_add, [0; 3]);
+    }
+
+    #[test]
+    fn the_level_hands_over_its_screen_effects() {
+        // frame-presentation.md 2.2 step 5: the set as the renderer takes
+        // it, faded with the head as the identity is.
+        let set = EffectValues {
+            gray: 0.5,
+            color_add: [0.2, 0.0, 0.0],
+            ..EffectValues::IDENTITY
+        };
+        let handed = head_faded(&set, 0.0);
+        assert_eq!(handed, ScreenEffects::handed_over(&set));
+        assert!(handed.active());
+        assert_eq!(handed.color_add, [51, 0, 0]);
+        assert_eq!(head_faded(&set, 1.0).color_add, [0; 3]);
+        assert_eq!(head_faded(&set, 1.0).gray, 0.5);
     }
 
     #[test]

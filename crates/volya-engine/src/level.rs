@@ -103,6 +103,7 @@ use crate::objects::{self, LevelObjects, LoadedModel, Names, ObjectsReport};
 use crate::particle_drawing::{self, ParticleShader};
 use crate::player_hint::{self, HintConfig, HintKind, PlayerHint};
 use crate::render::billboards::BillboardGroup;
+use crate::render::present::EffectValues;
 use crate::render::sky::{SkySection, SkyTextures};
 use crate::render::world::{DetailWindow, Surface};
 use crate::scene::{Scene, WorldScene};
@@ -498,6 +499,9 @@ pub struct LevelScreen {
     /// 0 … 1 (`docs/architecture/vr.md` §Camera, movement and comfort);
     /// 0 in flat play.
     head_fade: f32,
+    /// The player's screen effects the scripts last combined; the identity
+    /// until they do (frame-presentation.md 2.2 step 3).
+    screen_effects: EffectValues,
     /// The environment's weathers (script-api-effects-and-weather.md 7):
     /// the current list, the pair A, B and a playing weather effect.
     weathers: Weathers,
@@ -3343,6 +3347,7 @@ impl NewGameLoad {
             controls,
             near: camera::NEAR,
             head_fade: 0.0,
+            screen_effects: EffectValues::IDENTITY,
             environment,
             weathers,
             clock,
@@ -4512,6 +4517,13 @@ impl LevelScreen {
             self.environment.far_plane,
             self.environment.fog_density,
         )
+    }
+
+    /// The player's screen effects as combined in this camera update
+    /// (frame-presentation.md 2.2 steps 1 – 4), handed over with the
+    /// level's scene (step 5).
+    pub fn set_screen_effects(&mut self, set: EffectValues) {
+        self.screen_effects = set;
     }
 
     /// What this frame's sound rules read.
@@ -6941,6 +6953,7 @@ impl LevelScreen {
             projection,
             stereo: stereo.map(|s| s.eyes),
             head_fade: self.head_fade,
+            screen_effects: self.screen_effects,
             environment: self.environment.clone(),
             // The engine's global time in seconds, single precision: the
             // trees' sway (tree-sway.md 3.1) and the clouds' drift (sky.md).
@@ -7266,6 +7279,7 @@ impl LevelScreen {
             controls,
             near: camera::NEAR,
             head_fade: 0.0,
+            screen_effects: EffectValues::IDENTITY,
             environment,
             weathers,
             clock,

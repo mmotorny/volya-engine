@@ -23,6 +23,7 @@ use volya_engine_core::console::{Console, ConsoleFiles};
 use volya_engine_core::vfs::db::DbVfs;
 use volya_engine_core::vfs::{EntryKind, StdVfs, Vfs, read};
 use volya_engine_formats::model::transform;
+use volya_engine_formats::ppe::PostProcessEffect;
 use volya_engine_script::Value;
 use volya_engine_script::effects_and_weather::{EffectsAndWeather, WeatherChange};
 use volya_engine_script::entry_points::{GameScripts, Startup};
@@ -47,6 +48,46 @@ fn trees() -> Option<(Rc<GameTrees>, PathAliases)> {
     let tree = DbVfs::open_game(root, Some("mods")).unwrap();
     let aliases = PathAliases::parse(FSGAME, "").unwrap();
     Some((Rc::new(GameTrees { tree, root }), aliases))
+}
+
+/// docs/formats/ppe-format.md 1: the 32 shipped effect files read, with
+/// their lengths, and 6.1's `escape.ppe` at 0.5 s.
+#[test]
+fn shipped_effect_files() {
+    let Some((trees, _)) = trees() else {
+        return;
+    };
+    let tree = &trees.tree;
+    let mut lengths = BTreeMap::new();
+    for e in tree.read_dir("gamedata/anims").unwrap() {
+        let name = e.name.to_ascii_lowercase();
+        if e.kind != EntryKind::File || !name.ends_with(".ppe") {
+            continue;
+        }
+        let bytes = read(tree, &format!("gamedata/anims/{}", e.name)).unwrap();
+        let effect = PostProcessEffect::parse(&bytes).unwrap_or_else(|e| panic!("{name}: {e}"));
+        lengths.insert(name, effect.length());
+    }
+    assert_eq!(lengths.len(), 32);
+    for (name, length) in [
+        ("agr_u_fade.ppe", 7.0),
+        ("alcohol.ppe", 37.0),
+        ("escape.ppe", 2.0),
+        ("radar_psi.ppe", 5.0),
+        ("total_recall.ppe", 3.0),
+    ] {
+        assert_eq!(lengths[name], length, "{name}");
+    }
+    for (name, length) in [("blink.ppe", 0.6), ("controller_hit.ppe", 0.3)] {
+        assert!((lengths[name] - length).abs() < 1e-6, "{name}");
+    }
+    let escape = read(tree, "gamedata/anims/escape.ppe").unwrap();
+    let v = PostProcessEffect::parse(&escape)
+        .unwrap()
+        .values(0.5)
+        .unwrap();
+    assert!((v.color_base[0] - 0.81241).abs() < 1e-5, "{v:?}");
+    assert_eq!(v.noise, [0.0, 1.0, 30.0]);
 }
 
 /// 11: which scripts with loadable names use the `level.` names of this
@@ -185,14 +226,21 @@ fn the_games_effects_and_weather() {
         "#,
     )
     .unwrap();
-    // The shipped files are found: what follows is the issues'.
-    for (f, issue) in [("animated", "(#1193)"), ("camera", "(#1194)")] {
-        let error = match s.call(f, &[]).unwrap().as_slice() {
-            [Value::String(e)] => String::from_utf8_lossy(e).into_owned(),
-            other => panic!("{f}: {other:?}"),
-        };
-        assert!(error.ends_with(issue), "{f}: {error}");
-    }
+    // The shipped `blink.ppe` is read and added (4.1).
+    assert_eq!(
+        s.call("animated", &[]).unwrap(),
+        [Value::String(b"no error".to_vec())]
+    );
+    let numbers: Vec<i32> = (state.borrow().screen_effects().iter())
+        .map(|e| e.number)
+        .collect();
+    assert_eq!(numbers, [2000]);
+    // The shipped camera file is found: what follows is the issue's.
+    let error = match s.call("camera", &[]).unwrap().as_slice() {
+        [Value::String(e)] => String::from_utf8_lossy(e).into_owned(),
+        other => panic!("camera: {other:?}"),
+    };
+    assert!(error.ends_with("(#1194)"), "camera: {error}");
     // 7.1, 7.2: `default` is a cycle and `surge_day` an effect of
     // `environment.ltx`, queued for the engine.
     for f in ["weather", "weather_fx"] {

@@ -40,9 +40,10 @@ use crate::level::LevelScreen;
 use crate::level_physics::{LevelPhysics, ScriptWorld};
 use crate::loading_screen::{GAME_TYPE, Loading, Stage};
 use crate::objects::{LoadedModel, Names};
+use crate::render::present::EffectValues;
 use crate::script::classes::OverrideFailure;
 use crate::script::dialogs::{Event as DialogEvent, SharedDialog, TraderMotion, offer_talk};
-use crate::script::effects_and_weather::WeatherChange;
+use crate::script::effects_and_weather::{EffectorParams, WeatherChange};
 use crate::script::entry_points::{GameScripts, Startup};
 use crate::script::files::FileSystem;
 use crate::script::game_object::callbacks::ObjectEvent;
@@ -62,6 +63,7 @@ use crate::script::simulation::GameServerObjects;
 use crate::script::simulation_objects::Creation;
 use crate::script::sound::creatures;
 use crate::script::story::{Event as StoryEvent, Icon, SharedInfoPortions, SharedNews, Story};
+use crate::script::values::Color;
 use crate::script::window_files::WindowFiles;
 use crate::script::{Error, ErrorKind};
 use volya_engine_formats::cp1251;
@@ -717,8 +719,8 @@ fn place_characters(scripts: &GameScripts, level: &mut LevelScreen) {
 /// Script API U's part of a level frame: the environment's values as the
 /// level blended them this frame (7.5, 7.6), `$level$` at the level's
 /// folder (4.1, 6.1), then the player's manager's camera update of its
-/// screen effects (2.4). Their set is not drawn yet (TODO(#1197)). A
-/// failing override is fatal.
+/// screen effects (2.4), whose set the level hands over to the renderer
+/// (frame-presentation.md 2.2 step 5). A failing override is fatal.
 fn effects_frame(scripts: &mut GameScripts, level: &mut LevelScreen) -> Result<(), Error> {
     {
         let mut state = scripts.effects_and_weather().borrow_mut();
@@ -749,7 +751,26 @@ fn effects_frame(scripts: &mut GameScripts, level: &mut LevelScreen) -> Result<(
         }
     }
     let processed = scripts.scripts().process_screen_effects();
-    processed.map_err(|f| override_fatal(scripts, f))
+    processed.map_err(|f| override_fatal(scripts, f))?;
+    let set = scripts.effects_and_weather().borrow().screen_effect_set();
+    level.set_screen_effects(effect_values(&set));
+    Ok(())
+}
+
+/// Script API U's set as the renderer takes it.
+fn effect_values(set: &EffectorParams) -> EffectValues {
+    let c = |c: &Color| [c.r, c.g, c.b];
+    EffectValues {
+        blur: set.blur,
+        gray: set.gray,
+        dual: [set.dual.h, set.dual.v],
+        noise_intensity: set.noise.intensity,
+        noise_grain: set.noise.grain,
+        noise_fps: set.noise.fps,
+        color_base: c(&set.color_base),
+        color_gray: c(&set.color_gray),
+        color_add: c(&set.color_add),
+    }
 }
 
 /// What script API K's members asked of the engine: `release` of an
