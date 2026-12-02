@@ -70,10 +70,6 @@ tracing-subscriber = { version = "0.3", default-features = false, features = ["r
 # Builds ODE (crates/volya-engine-ode) and the vendored LuaJIT
 # (crates/volya-engine-script).
 cc = "1"
-# tools/devserver's HTTPS for a tethered iPhone (#1389): a self-signed
-# certificate made at start, and TLS, both on ring.
-rcgen = { version = "0.14", default-features = false, features = ["crypto", "ring"] }
-rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 # tools/iphone reads xctrace's exported GPU intervals (#1391).
 quick-xml = { version = "0.42", default-features = false }
 

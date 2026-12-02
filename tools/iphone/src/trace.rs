@@ -3,7 +3,7 @@
 
 //! A Metal System Trace of the tethered iPhone (`xcrun xctrace`; #1391,
 //! docs/architecture/web-platform.md, Tethered iPhone): recorded while a
-//! session's path runs, its GPU intervals exported as XML.
+//! the runner's commands run, its GPU intervals exported as XML.
 
 use std::collections::{BTreeMap, HashMap};
 use std::io::{BufRead, BufReader};

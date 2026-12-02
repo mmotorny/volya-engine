@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: BSD-3-Clause
 
 //! The test sites built at another git revision, so two builds are
-//! measured by the same page (`tools/measure --rev`, `tools/iphone --rev`).
+//! measured by the same page (`tools/measure --rev`).
 
 use std::path::{Path, PathBuf};
 

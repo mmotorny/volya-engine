@@ -244,7 +244,7 @@ fn serve(
     tests: &Path,
     kept: bool,
 ) -> Result<(Arc<Server>, u16, Receiver<String>)> {
-    let (server, reports) = server(dist, next, tests, true)?;
+    let (server, reports) = server(dist, next, tests)?;
     let (port, listeners) = listen(kept)?;
     let server = Arc::new(server);
     for listener in listeners {
@@ -257,26 +257,14 @@ fn serve(
 /// The dev server the suites run on, for the sites `dist` and `next` and
 /// the suites in `tests` (their own directory, not a link to it), serving
 /// VOLYA_GOG_INSTALLER, VOLYA_DUMP_DIR and VOLYA_COMPARE_DIR where set,
-/// with the reports pages post; not yet listening. With `pages_caching`
-/// the app's files are cached as GitHub Pages caches them, so browser
-/// caches are tested too (#446); without it they are `no-store`, so a page
-/// loaded after [`Server::set_next`] gets the other build's files.
-pub fn server(
-    dist: &Path,
-    next: &Path,
-    tests: &Path,
-    pages_caching: bool,
-) -> Result<(Server, Receiver<String>)> {
+/// with the reports pages post; not yet listening. The app's files are
+/// cached as GitHub Pages caches them, so browser caches are tested too
+/// (#446).
+fn server(dist: &Path, next: &Path, tests: &Path) -> Result<(Server, Receiver<String>)> {
     let (tx, reports) = mpsc::channel();
     let server = Server::new(dist)
         .and_then(|s| s.with_next(next))
-        .map(|s| {
-            if pages_caching {
-                s.with_pages_caching()
-            } else {
-                s
-            }
-        })
+        .map(Server::with_pages_caching)
         .and_then(|s| {
             s.with_tests(
                 tests,

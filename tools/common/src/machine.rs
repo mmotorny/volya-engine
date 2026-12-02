@@ -124,9 +124,9 @@ impl SimulatorLock {
     }
 }
 
-/// The tethered iPhone held by this process until dropped, one driven
-/// session at a time (`tools/iphone`); failing at once when another process
-/// holds it, so no agent queues behind another's run.
+/// The tethered iPhone held by this process until dropped, one serving
+/// runner at a time (`tools/iphone --serve`); failing at once when another
+/// process holds it, so no agent queues behind another's run.
 pub struct PhoneLock(#[allow(dead_code)] DirLock);
 
 impl PhoneLock {

@@ -3,7 +3,7 @@
 
 [package]
 name = "volya-engine-iphone"
-description = "Volya Engine's iphone tool: a driven Safari session on a tethered iPhone, importing the game from the Mac and playing a level."
+description = "Volya Engine's iphone tool: the UI runner on a tethered iPhone, driving its apps, with Metal System Traces summarised per pass."
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -21,5 +21,3 @@ path = "src/main.rs"
 quick-xml.workspace = true
 serde_json.workspace = true
 volya-engine-common = { path = "../common" }
-volya-engine-devserver = { path = "../devserver" }
-volya-engine-suite = { path = "../suite" }

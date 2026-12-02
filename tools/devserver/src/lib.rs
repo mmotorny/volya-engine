@@ -14,8 +14,7 @@
 //! [`RESULTS_PATH`]; with [`Server::with_dumps`] it writes the frames tests
 //! POST under [`DUMP_BASE`] to a local directory, and with
 //! [`Server::with_references`] serves an earlier run's frames under
-//! [`REFERENCE_BASE`] for comparison. [`Server::run_tls`] serves the same
-//! over HTTPS ([`tls`]).
+//! [`REFERENCE_BASE`] for comparison.
 
 use std::fs::File;
 use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom, Write};
@@ -24,8 +23,6 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
-
-pub mod tls;
 
 /// URL prefix of the GitHub Pages project site.
 pub const BASE: &str = "/volya-engine/";
@@ -196,35 +193,6 @@ impl Server {
             thread::spawn(move || {
                 if let Err(error) = server.respond(stream) {
                     eprintln!("connection error: {error}");
-                }
-            });
-        }
-        Ok(())
-    }
-
-    /// [`Server::run_shared`] over TLS with `config` ([`tls::self_signed`]),
-    /// the same responses as over plain HTTP.
-    pub fn run_tls(
-        self: Arc<Self>,
-        listener: TcpListener,
-        config: Arc<rustls::ServerConfig>,
-    ) -> io::Result<()> {
-        let server = self;
-        for stream in listener.incoming() {
-            let stream = stream?;
-            let server = Arc::clone(&server);
-            let config = Arc::clone(&config);
-            thread::spawn(move || {
-                let result = rustls::ServerConnection::new(config)
-                    .map_err(io::Error::other)
-                    .and_then(|connection| {
-                        let mut stream = rustls::StreamOwned::new(connection, stream);
-                        server.respond(&mut stream)?;
-                        stream.conn.send_close_notify();
-                        stream.flush()
-                    });
-                if let Err(error) = result {
-                    eprintln!("TLS connection error: {error}");
                 }
             });
         }
@@ -742,38 +710,6 @@ mod tests {
         assert!(response.contains(ISOLATION_HEADERS), "{response}");
         fs::remove_dir_all(dir).unwrap();
         fs::remove_dir_all(dir2).unwrap();
-    }
-
-    #[test]
-    fn serves_the_same_over_tls() {
-        let (dir, server) = fixture("tls");
-        let (config, certificate) = tls::self_signed().unwrap();
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let addr = listener.local_addr().unwrap();
-        thread::spawn(move || Arc::new(server).run_tls(listener, config));
-        let mut roots = rustls::RootCertStore::empty();
-        roots.add(certificate).unwrap();
-        let client = rustls::ClientConfig::builder_with_provider(Arc::new(
-            rustls::crypto::ring::default_provider(),
-        ))
-        .with_safe_default_protocol_versions()
-        .unwrap()
-        .with_root_certificates(roots)
-        .with_no_client_auth();
-        let connection =
-            rustls::ClientConnection::new(Arc::new(client), "localhost".try_into().unwrap())
-                .unwrap();
-        let mut stream = rustls::StreamOwned::new(connection, TcpStream::connect(addr).unwrap());
-        stream
-            .write_all(b"GET /volya-engine/pkg/a%20b.wasm HTTP/1.1\r\nHost: x\r\n\r\n")
-            .unwrap();
-        let mut response = Vec::new();
-        stream.read_to_end(&mut response).unwrap();
-        let response = String::from_utf8_lossy(&response);
-        assert!(response.starts_with("HTTP/1.1 200 OK\r\n"), "{response}");
-        assert!(response.contains(ISOLATION_HEADERS), "{response}");
-        assert!(response.ends_with("\0asm"), "{response}");
-        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

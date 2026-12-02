@@ -2,7 +2,6 @@
 # SPDX-License-Identifier: BSD-3-Clause
 
 load("@crates//:defs.bzl", "aliases", "all_crate_deps")
-load("@gog_installer//:defs.bzl", "GOG_INSTALLER")
 load("@rules_rust//rust:defs.bzl", "rust_binary", "rust_test")
 
 package(default_visibility = ["//visibility:public"])
@@ -16,25 +15,11 @@ rust_binary(
         "src/steps.rs",
         "src/trace.rs",
         "src/usbmux.rs",
-        "src/webdriver.rs",
     ],
     aliases = aliases(),
     crate_root = "src/main.rs",
-    # The test sites, built by `bazel run` before the tool starts.
-    data = [
-        "//platforms/web:site_next",
-        "//platforms/web:site_test",
-    ],
-    env = {
-        # Served to the page (tools/suite/src/lib.rs).
-        "VOLYA_GOG_INSTALLER": GOG_INSTALLER,
-        "VOLYA_SITE": "$(rootpath //platforms/web:site_test)",
-        "VOLYA_SITE_NEXT": "$(rootpath //platforms/web:site_next)",
-    },
     deps = all_crate_deps(normal = True) + [
         "//tools/common:volya-engine-common",
-        "//tools/devserver:volya-engine-devserver",
-        "//tools/suite:volya-engine-suite",
     ],
 )
 
