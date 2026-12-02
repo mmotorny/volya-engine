@@ -69,7 +69,8 @@ pub struct News {
     pub texture_rectangle: [f32; 4],
 }
 
-/// Part 6: a named counter (meaning unestablished).
+/// Part 6: a named counter: an entry of the in-use registry of specific
+/// characters (docs/behavior/character-identity.md 2.1).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct NamedCounter {
     pub name: String,

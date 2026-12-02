@@ -1233,7 +1233,8 @@ pub struct LoadedGame {
 /// Game, whose identifier must be the saved one (section 6); chunk 2's
 /// records ([`read_save`]) are registered in increasing id, then the
 /// post-registration step ([`Simulation::load`]); chunk 9 is read and
-/// checked. The player character is made from the records
+/// checked, its part 6 replacing the in-use registry
+/// (character-identity.md 4.3). The player character is made from the records
 /// ([`CharacterState::loaded`]) and holds the player's items, as at a New
 /// Game: they are not the simulation's, their ids kept from its pool. The
 /// level is that of the player's game-graph vertex, the player at its
@@ -1257,7 +1258,7 @@ pub fn read_loaded_game(tree: &dyn Vfs, data: &GameData, file: &[u8]) -> io::Res
     let (spawn_path, spawn, identifier, spawn_name) = earlier(spawn, "spawn file")?;
     let binding = spawn_binding(&spawn_name, &spawn)?;
     let saved = read_save(&save, identifier, &data.system)?;
-    // TODO(#1404, #1405, #1199, #1065): chunk 9's other parts to their
+    // TODO(#1405, #1199, #1065): chunk 9's other parts to their
     // systems, between the registration and the post-registration step
     // (11.2 steps 5 to 7); part 1 goes to the level's information portions
     // as it makes them, before the scripts' `on_register`.
@@ -1282,6 +1283,11 @@ pub fn read_loaded_game(tree: &dyn Vfs, data: &GameData, file: &[u8]) -> io::Res
         paths,
         AlifeConfig::read(&alife, &data.system)?,
     );
+    // 11.2 step 6: chunk 9 part 6 replaces the in-use registry
+    // (character-identity.md 4.3). Before the records here: registering
+    // them makes no choice (4.3) and the post-registration step changes no
+    // identity (4.1), so neither reads or changes it.
+    simulation.set_in_use(saved.in_use());
     let owner = character.owner.id;
     let (items, records): (Vec<_>, Vec<_>) = (saved.records.into_iter())
         .partition(|r| r.header.parent_id == owner && r.header.id != owner);

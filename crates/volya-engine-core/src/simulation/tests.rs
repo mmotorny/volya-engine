@@ -963,6 +963,61 @@ fn a_save_of_the_simulation_and_reading_it_back() {
     assert!(sim.save(time, binding).is_err());
 }
 
+/// character-identity.md 2.1, 4.3; sav.md 9 part 6: a save writes the
+/// in-use registry as chunk 9 part 6, every entry with its value, and a
+/// load reads it back.
+#[test]
+fn a_save_keeps_the_in_use_registry() {
+    use saving::read_save;
+    use volya_engine_formats::sav::registries::NamedCounter;
+    use volya_engine_formats::sav::{GameTime, Save, SpawnBinding};
+
+    let mut sim = simulation(vec![actor([0.35, 0.0, 0.35], 0, 0)], config(3.0, 5.0));
+    let taken = InUse::from_saved([
+        ("esc_wolf".to_owned(), 1),
+        ("escape_trader".to_owned(), 1),
+        ("bar_barman".to_owned(), 1),
+    ]);
+    sim.set_in_use(taken.clone());
+    let time = GameTime {
+        time: START,
+        time_factor: 10.0,
+        normal_time_factor: 10.0,
+    };
+    let save = sim
+        .save(time, SpawnBinding::new("all", [5; 16], 1))
+        .unwrap();
+    // Part 6 in name order (our choice, #1443).
+    let entry = |name: &str| NamedCounter {
+        name: name.to_owned(),
+        value: 1,
+    };
+    assert_eq!(
+        save.registries.named_counters,
+        [
+            entry("bar_barman"),
+            entry("esc_wolf"),
+            entry("escape_trader")
+        ]
+    );
+
+    let read = Save::read(&save.write().unwrap()).unwrap();
+    let system = ltx::parse(format!("{SYSTEM}[actor]\nclass = O_ACTOR\n").as_bytes()).unwrap();
+    let loaded = read_save(&read, [5; 16], &system).unwrap();
+    assert_eq!(loaded.in_use(), taken);
+    // A saved value other than 1 is kept as read.
+    let mut odd = read.clone();
+    odd.registries.named_counters = vec![NamedCounter {
+        name: "esc_wolf".to_owned(),
+        value: 7,
+    }];
+    let loaded = read_save(&odd, [5; 16], &system).unwrap();
+    assert_eq!(
+        loaded.in_use().entries().collect::<Vec<_>>(),
+        [("esc_wolf", 7)]
+    );
+}
+
 /// sav.md 7.4.2: the player update block's movement state, one bit per
 /// movement state flag (player-movement.md 3); the hard landing's flag
 /// instead of the landing's.

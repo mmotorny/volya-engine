@@ -5,7 +5,9 @@
 //! (BYOA): the invariants of any save the game writes (docs/formats/sav.md
 //! section 15), which objects in which order (7.1) and the records read
 //! back for loading (11.2); and the player's and its items' records at a
-//! save of the running game (docs/behavior/player-state.md 6). Skips when
+//! save of the running game (docs/behavior/player-state.md 6); the in-use
+//! registry of specific characters kept by a save and its load
+//! (docs/behavior/character-identity.md 2.1, 4.3). Skips when
 //! `VOLYA_GOG_INSTALLER` is unset.
 
 #![cfg(not(target_arch = "wasm32"))]
@@ -21,6 +23,7 @@ use volya_engine::core::camera::Angles;
 use volya_engine::core::character::condition::Conditions;
 use volya_engine::core::character::inventory::{InventoryItem, ItemState, Place};
 use volya_engine::core::character::{CharacterState, PLAYER_ID};
+use volya_engine::core::character_identity::InUse;
 use volya_engine::core::clock::GameClock;
 use volya_engine::core::config;
 use volya_engine::core::movement::Flags;
@@ -30,7 +33,9 @@ use volya_engine::core::simulation::{NO_ID, Simulation};
 use volya_engine::core::vfs::db::DbVfs;
 use volya_engine::core::vfs::{StdVfs, Vfs, read};
 use volya_engine::data::GameData;
-use volya_engine::level::{new_game_character, new_game_offline_simulation, new_game_running};
+use volya_engine::level::{
+    new_game_character, new_game_offline_simulation, new_game_running, read_loaded_game,
+};
 use volya_engine_formats::chunks::Chunks;
 use volya_engine_formats::object::{CompressedVector, Object, ObjectRecord, PlayerPhysics};
 use volya_engine_formats::sav::{MenuData, RawRecord, Save, read_container};
@@ -475,5 +480,54 @@ fn the_new_games_own_save() {
                 .iter()
                 .all(|r| r.header.client_data.is_empty())
         );
+    });
+}
+
+/// character-identity.md 2.1, 4.3; sav.md 9 part 6, 11.2: the in-use
+/// registry a New Game filled, with an id taken since, is saved as chunk 9
+/// part 6 and is the registry of the loaded game.
+#[test]
+fn a_saved_game_keeps_the_in_use_registry() {
+    with_game(|tree, data| {
+        let (mut sim, character) = new_game_running(tree, data, &Shared::new(1)).unwrap();
+        let alife = config::load(tree, "gamedata/config/alife.ltx").unwrap();
+        let clock = GameClock::new_game(&alife).unwrap();
+        let spawn_file = read(tree, "gamedata/spawns/all.spawn").unwrap();
+        let binding = spawn_binding("all", &spawn_file).unwrap();
+
+        // The New Game's choices took specific characters (2.1).
+        let new_game = sim.in_use().clone();
+        assert!(!new_game.is_empty());
+        assert!(new_game.entries().all(|(_, value)| value == 1));
+        // One more taken, as a choice in play would.
+        let extra = "a_specific_character_taken_in_play";
+        assert!(!new_game.contains(extra));
+        let taken = InUse::from_saved(
+            (new_game.entries())
+                .map(|(name, value)| (name.to_owned(), value))
+                .chain([(extra.to_owned(), 1)]),
+        );
+        sim.set_in_use(taken.clone());
+
+        let player = sim.object(PLAYER_ID).unwrap().record.header.clone();
+        let online = OnlinePlayer {
+            character: &character,
+            position: player.position,
+            camera: Angles::from_spawn(player.angles),
+            movement: Flags::default(),
+            acceleration: [0.0; 3],
+            velocity: [0.0; 3],
+        };
+        let save = sim
+            .save_running(clock.game_time(), binding, &online)
+            .unwrap();
+        let named: Vec<_> = (save.registries.named_counters.iter())
+            .map(|c| (c.name.as_str(), c.value))
+            .collect();
+        assert_eq!(named, taken.entries().collect::<Vec<_>>());
+
+        let loaded = read_loaded_game(tree, data, &save.write().unwrap()).unwrap();
+        assert_eq!(*loaded.simulation.in_use(), taken);
+        eprintln!("{} specific characters in use", taken.len());
     });
 }

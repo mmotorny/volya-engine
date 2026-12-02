@@ -578,9 +578,8 @@ impl Simulation {
     }
 
     /// Replaces the in-use registry by a save's (character-identity.md
-    /// 4.3: chunk 9 part 6).
-    // TODO(#75): loading a save reads chunk 9 part 6 into it, and saving
-    // writes it there.
+    /// 4.3: chunk 9 part 6, [`saving::SavedGame::in_use`]); [`Self::save`]
+    /// writes it there.
     pub fn set_in_use(&mut self, in_use: InUse) {
         self.in_use = in_use;
     }

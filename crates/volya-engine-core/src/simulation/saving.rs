@@ -19,6 +19,7 @@ use volya_engine_formats::object::{
     CompressedVector, FLAG_LOCAL, FLAG_PLAYER, FLAG_VERSION, Kind, NOT_IN_SAVES, Object,
     ObjectRecord, PlayerPhysics, PlayerUpdate, SCRIPT_VERSION, section,
 };
+use volya_engine_formats::sav::registries::NamedCounter;
 use volya_engine_formats::sav::{
     GameTime, RawRecord, Registries, SIMULATION_VERSION, Save, SpawnBinding, empty_registries,
 };
@@ -28,6 +29,7 @@ use super::{NO_ID, Simulation, class_of, invalid, is_actor};
 use crate::camera::Angles;
 use crate::character::inventory::Owner;
 use crate::character::{CharacterState, apply_pose};
+use crate::character_identity::InUse;
 use crate::config::Config;
 use crate::movement::Flags;
 
@@ -74,7 +76,10 @@ impl Simulation {
     /// chunk 2's records (7.1): every object without a parent that can be
     /// saved, in increasing id, each followed by its children recursively,
     /// each child only if it can be saved too. The player's record must be
-    /// the first (7.1), an error otherwise. Each record is written as it
+    /// the first (7.1), an error otherwise. Chunk 9 part 6 holds the in-use
+    /// registry (character-identity.md 2.1), in name order: our choice, the
+    /// order the original writes being unestablished (sav.md 9;
+    /// TODO(#1443)). Each record is written as it
     /// stands, its client data as it holds it (section 8), with flags bits
     /// 0x20 and 0x01 set, version 118 and script version 7 (7.2); the
     /// player's update with physics element count 0 (7.4.2: a writer
@@ -202,10 +207,18 @@ impl Simulation {
             game_time,
             spawn_binding,
             objects,
-            // TODO(#75): chunk 9's parts from their systems (#1404, #1405,
+            // TODO(#75): chunk 9's other parts from their systems (#1405,
             // #1199, #1065); talk contacts stay empty (talk.md 7). Part 1 is
             // the level's (its information portions).
-            registries: empty_registries(),
+            registries: Registries {
+                named_counters: (self.in_use.entries())
+                    .map(|(name, value)| NamedCounter {
+                        name: name.to_owned(),
+                        value,
+                    })
+                    .collect(),
+                ..empty_registries()
+            },
         })
     }
 }
@@ -264,6 +277,16 @@ pub struct SavedGame {
     pub records: Vec<ObjectRecord>,
     /// Chunk 9 by part, for its systems.
     pub registries: Registries,
+}
+
+impl SavedGame {
+    /// The in-use registry chunk 9 part 6 holds (character-identity.md 2.1,
+    /// 4.3), each entry with its saved value.
+    pub fn in_use(&self) -> InUse {
+        InUse::from_saved(
+            (self.registries.named_counters.iter()).map(|c| (c.name.clone(), c.value)),
+        )
+    }
 }
 
 /// Reads `save` for loading (sav.md 11.2 steps 3, 4): its spawn binding

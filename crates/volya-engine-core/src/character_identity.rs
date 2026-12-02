@@ -42,8 +42,9 @@ const LIMIT: i64 = 10;
 const IN_USE: i32 = 1;
 
 /// The in-use registry (2.1): the specific characters already taken, part 6
-/// of a save's chunk 9 ("named counters", sav.md 9). Kept in name order
-/// (the saved order is not defined).
+/// of a save's chunk 9 ("named counters", sav.md 9). Kept, and saved, in
+/// name order: our choice, the original's saved order being unestablished
+/// (TODO(#1443)).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct InUse(BTreeMap<String, i32>);
 
