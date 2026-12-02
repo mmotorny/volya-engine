@@ -41,6 +41,8 @@ pub const SECTIONS: &[(&str, Check)] = &[
     ("5.5 eat", eat),
     ("5.6 buy_supplies", buy_supplies),
     ("6 money", money),
+    ("6.1 money coming online", money_coming_online),
+    ("2.2 the engine's inventory", engine_inventory),
     ("7 ammunition", ammunition),
     ("8 other item members", other_items),
     ("8.4 best_weapon", best_weapon),
@@ -741,6 +743,78 @@ pub fn money() -> Result<(), String> {
     })?;
     let r = t.s.exec("=crash", b"obj(70):money()");
     ensure(r.is_err(), || "money on a non-owner is fatal".into())
+}
+
+/// 6.1: the engine's settings as an owner comes online.
+pub fn money_coming_online() -> Result<(), String> {
+    let mut t = state()?;
+    // Step 1 before the owner's inventory is made or after; step 2's
+    // money as the client data would give it, then step 3's setting.
+    t.s.set_owner_infinitive(TRADER, true).map_err(message)?;
+    t.s.set_owner_money(TRADER, 700).map_err(message)?;
+    t.s.set_money_coming_online(TRADER, 500).map_err(message)?;
+    t.lua("kept", "eq(trader:money(), 700, 'infinitive: the larger')")?;
+    t.s.set_money_coming_online(TRADER, 900).map_err(message)?;
+    t.lua(
+        "record",
+        "eq(trader:money(), 900, 'infinitive: the record')",
+    )?;
+    t.s.set_owner_money(STALKER, 700).map_err(message)?;
+    t.s.set_owner_infinitive(STALKER, false).map_err(message)?;
+    t.s.set_money_coming_online(STALKER, 500).map_err(message)?;
+    t.lua(
+        "stalker",
+        "eq(stalker:money(), 500, 'the record')\n\
+         stalker:give_money(-100)\n\
+         eq(stalker:money(), 400, 'falls')\n\
+         trader:give_money(-100)\n\
+         eq(trader:money(), 900, 'never falls')",
+    )?;
+    let events = t.inventories().borrow().events().to_vec();
+    ensure(events.len() == 2, || {
+        format!("only the members' event 32: {events:?}")
+    })
+}
+
+/// 2.2: an owner's inventory set to the engine's own (the player's
+/// character state).
+pub fn engine_inventory() -> Result<(), String> {
+    let mut t = state()?;
+    t.take(PLAYER, 101)?;
+    t.take(PLAYER, 100)?;
+    t.take(STALKER, 107)?;
+    t.lua("mark", "actor:mark_item_dropped(obj(107))")?;
+    let (mut inventory, rifle) = {
+        let inventories = t.inventories();
+        let inventories = inventories.borrow();
+        let player = inventories.owner(PLAYER).ok_or("no player inventory")?;
+        let rifle = inventories.item(107).ok_or("no rifle")?.clone();
+        (player.inventory.clone(), rifle)
+    };
+    let changed = |t: &State| t.inventories().borrow().owner(PLAYER).map(|o| o.changed);
+    let before = changed(&t);
+    inventory.remove(100);
+    inventory.take(rifle);
+    let gone =
+        t.s.set_owner_inventory(PLAYER, &inventory)
+            .map_err(message)?;
+    ensure(gone == [100], || format!("gone {gone:?}"))?;
+    ensure(
+        t.parent(100).is_none() && t.parent(107) == Some(PLAYER),
+        || format!("parents {:?} {:?}", t.parent(100), t.parent(107)),
+    )?;
+    ensure(changed(&t) != before, || "not stamped as changed".into())?;
+    t.lua(
+        "seen",
+        "eq(actor:object_count(), 2, 'the engine items')\n\
+         eq(actor:object(1):section(), 'wpn_ak74', 'in its order')\n\
+         eq(stalker:object_count(), 0, 'taken from its holder')\n\
+         eq(actor:marked_dropped(obj(107)), false, 'the mark cleared')",
+    )?;
+    let again =
+        t.s.set_owner_inventory(PLAYER, &inventory)
+            .map_err(message)?;
+    ensure(again.is_empty(), || format!("the same again: {again:?}"))
 }
 
 /// 7.

@@ -132,15 +132,17 @@ pub fn trader_like_mut(record: &mut ObjectRecord) -> Option<&mut TraderLike> {
 }
 
 /// The Trader-like block of a stalker, trader or the player (section 7):
-/// the objects the choice and the set work on.
-fn chooser(record: &ObjectRecord) -> Option<&TraderLike> {
+/// the objects the choice and the set work on, and the owners whose money
+/// script API S 6 sets.
+pub fn owner_trader_like(record: &ObjectRecord) -> Option<&TraderLike> {
     match &record.object {
         Object::Player(o) => Some(&o.trader),
         _ => trader_like(record),
     }
 }
 
-fn chooser_mut(record: &mut ObjectRecord) -> Option<&mut TraderLike> {
+/// [`owner_trader_like`], to change.
+pub fn owner_trader_like_mut(record: &mut ObjectRecord) -> Option<&mut TraderLike> {
     match &mut record.object {
         Object::Player(o) => Some(&mut o.trader),
         Object::Stalker(o) => Some(&mut o.trader),
@@ -210,7 +212,7 @@ impl Identities<'_> {
         masks: Option<&mut Vec<TerrainMask>>,
         in_use: Option<&mut InUse>,
     ) -> io::Result<Option<String>> {
-        let Some(trader) = chooser(record) else {
+        let Some(trader) = owner_trader_like(record) else {
             return Ok(None);
         };
         // Step 2.
@@ -289,7 +291,7 @@ impl Identities<'_> {
         let stalker = matches!(record.object, Object::Stalker(_));
         // Step 1.
         {
-            let Some(trader) = chooser_mut(record) else {
+            let Some(trader) = owner_trader_like_mut(record) else {
                 return Ok(());
             };
             if let Some(u) = in_use {
@@ -310,7 +312,7 @@ impl Identities<'_> {
             }
         }
         // Step 3.
-        let trader = chooser_mut(record).expect("a stalker, trader or the player");
+        let trader = owner_trader_like_mut(record).expect("a stalker, trader or the player");
         let mut team = None;
         if trader.community == NO_COMMUNITY {
             // CH-1 5.5 checked the community is listed.
@@ -395,7 +397,7 @@ impl Identities<'_> {
         record: &mut ObjectRecord,
         in_use: &mut InUse,
     ) -> io::Result<Option<RecordChoice>> {
-        if chooser(record).is_none() {
+        if owner_trader_like(record).is_none() {
             return Ok(None);
         }
         self.choose(record, None, Some(in_use))?;

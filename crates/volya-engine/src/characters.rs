@@ -22,7 +22,7 @@ use std::io;
 
 use crate::core::character;
 use crate::core::character::inventory::Supplies;
-use crate::core::character_identity::{Descriptions, trader_like};
+use crate::core::character_identity::{Descriptions, owner_trader_like, trader_like};
 use crate::core::config::{self, Config, PathAliases};
 use crate::core::vfs::{self, Vfs};
 use crate::data::GameData;
@@ -253,6 +253,18 @@ impl<'a> Characters<'a> {
         match trader_like(record).map(|t| t.specific_character.as_str()) {
             Some(id) if !id.is_empty() => Ok(self.specific_character(id)?.snd_config.clone()),
             _ => Ok(String::new()),
+        }
+    }
+
+    /// Whether the money of `record`'s owner never falls as it comes online
+    /// (script API S 6.1 step 1): the `infinitive` attribute of its
+    /// specific character's `money` element, as `start_dialog` finds it,
+    /// for a stalker, the trader or the player; false for a record without
+    /// one.
+    pub fn money_infinitive(&mut self, record: &ObjectRecord) -> io::Result<bool> {
+        match owner_trader_like(record).map(|t| t.specific_character.as_str()) {
+            Some(id) if !id.is_empty() => Ok(self.specific_character(id)?.money.infinitive),
+            _ => Ok(false),
         }
     }
 

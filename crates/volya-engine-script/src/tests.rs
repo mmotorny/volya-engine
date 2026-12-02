@@ -1672,6 +1672,16 @@ mod inventory {
     }
 
     #[test]
+    fn money_coming_online() {
+        section(checks::money_coming_online);
+    }
+
+    #[test]
+    fn engine_inventory() {
+        section(checks::engine_inventory);
+    }
+
+    #[test]
     fn ammunition() {
         section(checks::ammunition);
     }

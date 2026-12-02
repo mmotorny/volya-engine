@@ -37,7 +37,7 @@ use crate::core::autosave::Schedule;
 use crate::core::camera::{self, Angles, Mat4, Vec3};
 use crate::core::character::condition::Activity;
 use crate::core::character::hits::{Hit, HitType, TYPE_COUNT};
-use crate::core::character::inventory::Place;
+use crate::core::character::inventory::{Inventory, Place};
 use crate::core::character::{self, CharacterState, HitMovement, SpecificCharacter};
 use crate::core::character_identity::Identities;
 use crate::core::climbing::Ladder;
@@ -605,6 +605,9 @@ pub struct LevelScreen {
     /// The player's item ids at the last [`LevelScreen::take_object_events`];
     /// `None` before the first.
     script_items: Option<Vec<u16>>,
+    /// The player's inventory and money as the scripts were last given them
+    /// (script API S, `scripts::sync_player`); `None` before.
+    pub script_player: Option<(Inventory, u32)>,
     /// The difficulty the character's immunities were last read for
     /// (player-hits.md 3).
     difficulty: Option<String>,
@@ -3241,6 +3244,7 @@ impl NewGameLoad {
             body_events: Vec::new(),
             object_events: Vec::new(),
             script_items: None,
+            script_player: None,
             difficulty: None,
             doors,
             physics,
@@ -4511,15 +4515,15 @@ impl LevelScreen {
         });
     }
 
-    /// Stalker or trader `id`'s money as the server stores it, its record's
-    /// Trader-like block (script API S 6: event 32, believed the money a
+    /// Stalker, trader or player `id`'s money as the server stores it, its
+    /// record's Trader-like block (script API S 6: event 32, the money a
     /// saved game holds); nothing for another object.
     pub fn set_owner_money(&mut self, id: u16, money: u32) {
         let mut shared = self.simulation.borrow_mut();
         let record = (shared.simulation.as_mut())
             .and_then(|s| s.object_mut(id))
             .map(|o| &mut o.record);
-        if let Some(t) = record.and_then(crate::core::character_identity::trader_like_mut) {
+        if let Some(t) = record.and_then(crate::core::character_identity::owner_trader_like_mut) {
             t.money = money;
         }
     }
@@ -6615,6 +6619,7 @@ impl LevelScreen {
             body_events: Vec::new(),
             object_events: Vec::new(),
             script_items: None,
+            script_player: None,
             difficulty: None,
             doors: LevelDoors::default(),
             physics: Rc::new(RefCell::new(LevelPhysics::new(

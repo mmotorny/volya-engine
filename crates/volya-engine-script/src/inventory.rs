@@ -133,6 +133,9 @@ pub struct Inventories {
     /// The stalkers' best-weapon state (8.4).
     best_weapons: BTreeMap<u16, BestWeapon>,
     events: Vec<Event>,
+    /// The `infinitive` attribute of owners whose inventory is not made
+    /// yet, as they come online (6.1 step 1): taken when it is made.
+    infinitive: BTreeMap<u16, bool>,
     /// The low 32 bits of the processor's performance counter, which
     /// seeds `buy_supplies`' generators (5.6 step 4): the engine sets it.
     pub performance_counter: u32,
@@ -204,6 +207,7 @@ impl Inventories {
     /// inventory goes.
     pub fn forget(&mut self, id: u16) {
         self.owners.remove(&id);
+        self.infinitive.remove(&id);
         for o in self.owners.values_mut() {
             o.inventory.remove(id);
         }
@@ -458,10 +462,11 @@ fn make_owner<'a>(
             let config = InventoryConfig::read(system)
                 .map_err(|e| ctx.failed_check("CInventory", &e.to_string()))?;
             let player = objects.get(id).is_some_and(|o| o.kinds.has(Kinds::PLAYER));
+            let infinite_money = state.infinitive.remove(&id).unwrap_or(false);
             Ok(v.insert(OwnerInventory {
                 inventory: Inventory::new(config),
                 money: 0,
-                infinite_money: false,
+                infinite_money,
                 belt_counts: player,
                 slots_count: true,
                 restock: Vec::new(),
@@ -1402,9 +1407,9 @@ impl Scripts {
         Ok(())
     }
 
-    /// Sets owner `owner`'s money (6) to `money`, its inventory made on
-    /// first need: the engine's setting as the owner comes online, which
-    /// sends no event.
+    /// Sets owner `owner`'s money (6) to `money` as it is, its inventory
+    /// made on first need, with no event: the engine's own value of it
+    /// (the player's, its simulation record's).
     pub fn set_owner_money(&mut self, owner: u16, money: u32) -> Result<(), Error> {
         let ctx = self.inventory_context()?;
         let system = ctx.system();
@@ -1412,6 +1417,99 @@ impl Scripts {
         let mut state = ctx.state.borrow_mut();
         let r = make_owner(&ctx, &objects, &mut state, &system, owner).map(|o| o.money = money);
         r.map_err(|m| self.stop_with(m))
+    }
+
+    /// Owner `owner` coming online gets its specific character, whose
+    /// `money` element's `infinitive` attribute is `infinitive` (6.1 step
+    /// 1): before its object comes online, so kept until its inventory is
+    /// made when it has none yet.
+    pub fn set_owner_infinitive(&mut self, owner: u16, infinitive: bool) -> Result<(), Error> {
+        let ctx = self.inventory_context()?;
+        let mut state = ctx.state.borrow_mut();
+        match state.owners.get_mut(&owner) {
+            Some(o) => o.infinite_money = infinitive,
+            None => {
+                state.infinitive.insert(owner, infinitive);
+            }
+        }
+        Ok(())
+    }
+
+    /// Owner `owner`, come online, gets its simulation record's money
+    /// `record_money` (6.1 step 3), after its binder's `net_spawn`: by the
+    /// setting rule of 6 (with `infinitive`, the larger of the money it
+    /// has and the record's), with no event. Its inventory is made on
+    /// first need with money 0 (TODO(#1515): the money an owner with
+    /// `infinitive` has before this setting when its client data is
+    /// empty is unestablished).
+    pub fn set_money_coming_online(&mut self, owner: u16, record_money: u32) -> Result<(), Error> {
+        let ctx = self.inventory_context()?;
+        let system = ctx.system();
+        let objects = ctx.objects.borrow();
+        let mut state = ctx.state.borrow_mut();
+        let r = make_owner(&ctx, &objects, &mut state, &system, owner).map(|o| {
+            o.money = if o.infinite_money {
+                o.money.max(record_money)
+            } else {
+                record_money
+            };
+        });
+        r.map_err(|m| self.stop_with(m))
+    }
+
+    /// Owner `owner`'s inventory becomes `inventory`, the engine's own (the
+    /// player's character state), its inventory made on first need; nothing
+    /// when they are the same. Each item new to it is taken as by an
+    /// inventory (2.2: its dropped mark cleared, the inventory stamped as
+    /// changed, its object's parent the owner), from its earlier holder or
+    /// the items no inventory holds; each item gone from it is released
+    /// (it lies loose, with no parent), and these are returned in the
+    /// order the inventory held them, for the engine to place or destroy.
+    pub fn set_owner_inventory(
+        &mut self,
+        owner: u16,
+        inventory: &Inventory,
+    ) -> Result<Vec<u16>, Error> {
+        let ctx = self.inventory_context()?;
+        let system = ctx.system();
+        let mut objects = ctx.objects.borrow_mut();
+        let mut state = ctx.state.borrow_mut();
+        let state = &mut *state;
+        let had = make_owner(&ctx, &objects, state, &system, owner)
+            .map(|o| (o.inventory == *inventory, o.inventory.items.clone()));
+        let (same, had) = had.map_err(|m| self.stop_with(m))?;
+        if same {
+            return Ok(Vec::new());
+        }
+        let gone: Vec<u16> = (had.iter())
+            .filter(|i| inventory.item(i.id).is_none())
+            .map(|i| i.id)
+            .collect();
+        for &id in &gone {
+            release(&mut objects, state, id);
+        }
+        let new: Vec<u16> = (inventory.items.iter())
+            .filter(|i| had.iter().all(|h| h.id != i.id))
+            .map(|i| i.id)
+            .collect();
+        for &id in &new {
+            // From its earlier holder, or from the loose items.
+            if let Some(holder) = state.holder(id) {
+                state
+                    .owners
+                    .get_mut(&holder)
+                    .map(|o| o.inventory.remove(id));
+            }
+            state.loose.remove(&id);
+            state.marks.entry(id).or_default().dropped = false;
+            if let Some(o) = objects.get_mut(id) {
+                o.parent = Some(owner);
+            }
+        }
+        let o = state.owners.get_mut(&owner).expect("made above");
+        o.inventory = inventory.clone();
+        o.changed = o.changed.wrapping_add(new.len() as u32);
+        Ok(gone)
     }
 
     /// Ammunition item `item` is spawned with `rounds_left` in its spawn

@@ -19,7 +19,8 @@ use crate::characters::Characters;
 use crate::console_window::ConsoleWindow;
 use crate::core::camera;
 use crate::core::character::hits::{Hit, HitType};
-use crate::core::character::inventory::{ItemState, Place};
+use crate::core::character::inventory::{Inventory, ItemState, Place};
+use crate::core::character_identity::owner_trader_like;
 use crate::core::collision::CollisionWorld;
 use crate::core::collision::geometry::{self, Vec3};
 use crate::core::config::{self, Config, PathAliases};
@@ -498,7 +499,9 @@ pub fn client_spawning(
 
 /// The scripts' part of a level frame, after the level's update: the
 /// server and game times and the game clock (script API H); the player's placement, its feet and its body's
-/// heading (our reading of M 4); unless the game is `paused`, each
+/// heading (our reading of M 4); the player's inventory and money between
+/// the scripts and the character state ([`sync_player`]); unless the game
+/// is `paused`, each
 /// object's scheduled update ([`scheduled_updates`]); the objects that
 /// went offline or were removed released and destroyed (L 5.5), the
 /// removed ones' server objects released (script API J), those
@@ -506,14 +509,16 @@ pub fn client_spawning(
 /// it targeted (M 6.3), which raises its `use_object` (spec O 4, id 15),
 /// and its talk offer ([`offer_used_talk`]);
 /// the events the level's systems raised on its objects (spec O 4: the
-/// player's death, the items used up on it, taken and dropped); the
+/// player's death, the items used up on it, taken and dropped), then the
+/// objects of the items that left the player destroyed; the
 /// level's call list updated, after the physics steps and the objects'
 /// updates (O 6.1: the door scheme's fast call); the story's frame
 /// ([`story_frame`]); then what the members asked of the engine
 /// ([`apply_events`]; `level.set_time_factor`'s factors set on the game
 /// clock, H 4.2; the online stalkers and monsters drawn where their engine
 /// objects are, [`place_characters`]; the inventories' update and events,
-/// [`inventory_frame`]);
+/// [`inventory_frame`]; the player's inventory and money between the
+/// scripts and the character state again, [`sync_player`]);
 /// last, the effects and weather's part ([`effects_frame`]). No system of
 /// the app perceives sounds yet, so none
 /// is queued (O 4, id 17).
@@ -539,6 +544,7 @@ pub fn level_frame(
     // Script API K's brains move offline characters by the game-time
     // chunk's factor.
     scripts.simulation().borrow_mut().normal_time_factor = clock.game_time().normal_time_factor;
+    let gone = sync_player(scripts, level, tree, data)?;
     if !paused {
         scheduled_updates(scripts, now as u32)?;
     }
@@ -600,6 +606,10 @@ pub fn level_frame(
     for (receiver, event) in level.take_object_events() {
         scripts.scripts().raise(receiver, &event)?;
     }
+    if !gone.is_empty() {
+        let destroyed = scripts.scripts().release_destroyed(&gone);
+        destroyed.map_err(|f| override_fatal(scripts, f))?;
+    }
     scripts.scripts().update_level_calls()?;
     story_frame(scripts, level)?;
     apply_events(scripts, level);
@@ -607,6 +617,11 @@ pub fn level_frame(
     apply_simulation_events(scripts, level);
     place_characters(scripts, level);
     inventory_frame(scripts, level)?;
+    let gone = sync_player(scripts, level, tree, data)?;
+    if !gone.is_empty() {
+        let destroyed = scripts.scripts().release_destroyed(&gone);
+        destroyed.map_err(|f| override_fatal(scripts, f))?;
+    }
     for factor in scripts.times().borrow_mut().take_time_factors() {
         level.set_time_factor(factor);
     }
@@ -663,13 +678,129 @@ fn apply_simulation_events(scripts: &GameScripts, level: &mut LevelScreen) {
     }
 }
 
+/// The player's inventory and money as script API S sees them are its
+/// character state's (player-state.md 3; S 6: the money its simulation
+/// record's Trader-like block holds), both ways. At each call, what the
+/// scripts changed of the inventory since the last reaches the character
+/// state ([`merged`] with what they were given then); then they are given
+/// the character's inventory as it stands, each of its items with no
+/// object in the scripts yet spawned there first, as an item the player
+/// carries ([`spawn_client_object`], from the record a save writes of it;
+/// an item kind with none, `InventoryItem::record`, gets no object). The
+/// money they set reaches the record by event 32 ([`inventory_frame`]); they
+/// are given the record's when it changed otherwise. Returns the items gone
+/// from the inventory since the scripts last had it, whose objects the
+/// caller destroys; nothing without the player's character or its object
+/// in the scripts.
+fn sync_player(
+    scripts: &mut GameScripts,
+    level: &mut LevelScreen,
+    tree: &dyn Vfs,
+    data: &GameData,
+) -> Result<Vec<u16>, Error> {
+    let Some(owner) = level.character().map(|c| c.owner) else {
+        return Ok(Vec::new());
+    };
+    if scripts.objects().borrow().get(owner.id).is_none() {
+        return Ok(Vec::new());
+    }
+    let given = level.script_player.take();
+    if let Some((given, _)) = &given {
+        let inventories = scripts.objects().borrow().inventories();
+        let inventories = inventories.borrow();
+        let character = level.character_mut().expect("the player's character");
+        let scripted = inventories.owner(owner.id).map(|o| &o.inventory);
+        if let Some(m) = scripted.and_then(|s| merged(given, s, &character.inventory)) {
+            character.inventory = m;
+        }
+    }
+    let inventory = level
+        .character()
+        .expect("the player's character")
+        .inventory
+        .clone();
+    let missing: Vec<ObjectRecord> = {
+        let objects = scripts.objects().borrow();
+        (inventory.items.iter())
+            .filter(|i| objects.get(i.id).is_none())
+            .filter_map(|i| i.record(&owner).ok())
+            .collect()
+    };
+    if !missing.is_empty() {
+        let mut characters = Characters::new(tree, data);
+        for record in missing {
+            let object = ClientObject {
+                id: record.header.id,
+                record,
+                model: None,
+                physics: None,
+                shell: None,
+                door: false,
+            };
+            spawn_client_object(scripts, &data.system, &mut characters, object)?;
+        }
+    }
+    let gone = scripts
+        .scripts()
+        .set_owner_inventory(owner.id, &inventory)?;
+    let money = level.player_trader().map_or(0, |t| t.money);
+    if given.is_none_or(|(_, m)| m != money) {
+        scripts.scripts().set_owner_money(owner.id, money)?;
+    }
+    level.script_player = Some((inventory, money));
+    Ok(gone)
+}
+
+/// The player's inventory once the scripts' changes since `given` (what
+/// they were given) reach it as the character holds it `now`: `None` when
+/// the scripts left it as given; otherwise theirs, `scripted`, but without
+/// the items the level removed meanwhile, with each item the scripts left
+/// as given as the character holds it now, in the scripts' place (a hit
+/// wore the worn outfit), the active slot likewise, and the items the
+/// level added meanwhile taken by player-state.md 3.3's rules (our
+/// choice).
+fn merged(given: &Inventory, scripted: &Inventory, now: &Inventory) -> Option<Inventory> {
+    if scripted == given {
+        return None;
+    }
+    let mut m = scripted.clone();
+    for i in &given.items {
+        if now.item(i.id).is_none() {
+            m.remove(i.id);
+        }
+    }
+    for item in &mut m.items {
+        if given.item(item.id) == Some(&*item)
+            && let Some(n) = now.item(item.id)
+        {
+            let place = item.place;
+            *item = n.clone();
+            item.place = place;
+        }
+    }
+    if scripted.active_slot == given.active_slot {
+        m.active_slot = now.active_slot;
+    }
+    for i in &now.items {
+        if given.item(i.id).is_none() && m.item(i.id).is_none() {
+            m.take(i.clone());
+        }
+    }
+    Some(m)
+}
+
 /// Script API S's engine side in a level frame: the inventories' update
 /// (4.1, 5.4: each pending slot active, the marked items dropped, believed
 /// each frame), then the take and drop events served as the single-player
 /// server (5.1, `use` 9.2) and the rest acted on, in order: event 8
-/// destroys the object (released at once, as K's `release`), event 32
-/// stores a stalker's or trader's money in its record (6), and the
-/// player's `use_object` callback is raised (5.5 step 3, spec O 4, id 15);
+/// destroys the object (released at once, as K's `release`; one the
+/// simulation doesn't hold, an item of the player's, destroyed in the
+/// scripts at once), event 32 stores an owner's money in its record's
+/// Trader-like block (6: a stalker's, the trader's or the player's), the
+/// player's eating acts on its character state's conditions (5.5 step 2,
+/// player-state.md 5 items 1–7; the scripts keep the portions, item 8),
+/// and the player's `use_object` callback is raised (5.5 step 3, spec O 4,
+/// id 15);
 /// then the attachments asked for and the inventories as they stand reach
 /// the items shown on their holders (character-items.md 8.4). A script
 /// error is fatal.
@@ -679,12 +810,25 @@ fn inventory_frame(scripts: &mut GameScripts, level: &mut LevelScreen) -> Result
     // a dropped item lies in the world, and event 29 puts it at its
     // position (5.2).
     let mut enabled = Vec::new();
+    let mut destroyed = Vec::new();
     for event in scripts.scripts().serve_inventory_events()? {
         match event {
-            InventoryEvent::Destroy { object } => level.release_object(object),
-            // TODO(#1189): the player's money is its character state's.
-            InventoryEvent::Money { owner, money } if owner != ACTOR_ID => {
-                level.set_owner_money(owner, money)
+            InventoryEvent::Destroy { object } => {
+                let simulated = level
+                    .simulation()
+                    .is_some_and(|s| s.object(object).is_some());
+                if simulated {
+                    level.release_object(object);
+                } else {
+                    destroyed.push(object);
+                }
+            }
+            InventoryEvent::Money { owner, money } => level.set_owner_money(owner, money),
+            InventoryEvent::Eat { eater, eatable, .. }
+                if level.character().is_some_and(|c| c.owner.id == eater) =>
+            {
+                let c = level.character_mut().expect("the player's character");
+                c.conditions.eat(&c.condition_config, &eatable);
             }
             InventoryEvent::UseObject { player, item } => {
                 let event = ObjectEvent::UseItem { item: Some(item) };
@@ -693,20 +837,21 @@ fn inventory_frame(scripts: &mut GameScripts, level: &mut LevelScreen) -> Result
             // TODO(#1119): `buy_supplies`' items are the simulation's to
             // create, through the server objects.
             InventoryEvent::Create { .. } => {}
-            // TODO(#1189), TODO(#1191): the eating on the eater's
-            // conditions, the player's character state's or another
-            // character's.
+            // TODO(#1191): another character's eating on its conditions.
             InventoryEvent::Eat { .. } => {}
             InventoryEvent::Attachment {
                 item,
                 holder,
                 attached,
             } => enabled.push((item, holder, attached)),
-            InventoryEvent::Money { .. }
-            | InventoryEvent::PutAt { .. }
+            InventoryEvent::PutAt { .. }
             | InventoryEvent::Take { .. }
             | InventoryEvent::Drop { .. } => {}
         }
+    }
+    if !destroyed.is_empty() {
+        let r = scripts.scripts().release_destroyed(&destroyed);
+        r.map_err(|f| override_fatal(scripts, f))?;
     }
     // character-items.md 8.4: the attachments asked for, then the items
     // shown as the inventories now hold them.
@@ -1059,6 +1204,14 @@ pub fn spawn_client_object(
         (physics.borrow_mut().shells).insert(object.id, PhysicsShell::clone(&shell));
     }
     let id = object.id;
+    // Script API S 6.1 step 1: its specific character, whose `money`
+    // element's `infinitive` the money settings follow.
+    if owner_trader_like(&object.record).is_some() {
+        let infinitive = characters
+            .money_infinitive(&object.record)
+            .map_err(io_fatal)?;
+        scripts.scripts().set_owner_infinitive(id, infinitive)?;
+    }
     let created = scripts.scripts().create_client_object(data.class_id)?;
     let spawned = match created.object {
         CreatedObject::Script(client) => scripts.scripts().spawn(client, data),
@@ -1082,14 +1235,16 @@ pub fn spawn_client_object(
     // called once its spawn routine succeeds; a failed spawn drops those
     // it requested.
     if spawned {
-        // A stalker's or trader's money as it comes online is its record's
-        // (script API S 6: the server stores what event 32 sends, believed
-        // what the client starts from).
-        if let Some(t) = crate::core::character_identity::trader_like(&object.record)
-            && (scripts.objects().borrow().get(id))
-                .is_some_and(|o| o.kinds.has(Kinds::INVENTORY_OWNER))
+        // Script API S 6.1 step 3: a stalker, the trader or the player,
+        // come online, gets its record's money by the `infinitive` rule.
+        // Step 2, the client data's money, is TODO(#1516) for a stalker
+        // and the trader, TODO(#1412) for the player.
+        let owner = (scripts.objects().borrow().get(id))
+            .is_some_and(|o| o.kinds.has(Kinds::INVENTORY_OWNER));
+        if let Some(t) = owner_trader_like(&object.record)
+            && owner
         {
-            scripts.scripts().set_owner_money(id, t.money)?;
+            scripts.scripts().set_money_coming_online(id, t.money)?;
         }
         // An ammunition item's rounds are its spawn data's (script API S
         // 7.5).
@@ -1716,5 +1871,36 @@ mod tests {
         assert!(Rc::ptr_eq(&first, &again));
         assert_eq!((*reads.borrow(), *builds.borrow()), (1, 1));
         assert_eq!(first.borrow().id, "generated");
+    }
+
+    /// What the scripts change of the player's inventory reaches the
+    /// character; what the level changed meanwhile of the items they left
+    /// as given stays.
+    #[test]
+    fn the_scripts_changes_merge_with_the_levels() {
+        use crate::inventory_screen::tests::character;
+        let given = character(&[("bread", 1, 3), ("novice_outfit", 2, 3), ("medkit", 3, 3)]);
+        let given = given.inventory;
+        assert_eq!(merged(&given, &given, &given), None, "the scripts left it");
+        // The level wore the outfit; the scripts ate the bread's portion
+        // and gave the medkit away.
+        let mut now = given.clone();
+        now.items[1].condition = 0.5;
+        let mut scripted = given.clone();
+        scripted.items[0].portions = Some(0);
+        scripted.remove(3);
+        let m = merged(&given, &scripted, &now).expect("changed");
+        let ids: Vec<u16> = m.items.iter().map(|i| i.id).collect();
+        assert_eq!(ids, [1, 2]);
+        assert_eq!(m.items[0].portions, Some(0), "the scripts' change");
+        assert_eq!(m.items[1].condition, 0.5, "the level's change");
+        assert_eq!(merged(&given, &given, &now), None, "only the level's");
+        // The level dropped the outfit and got a pistol meanwhile.
+        let more = character(&[("wpn_pm", 4, 3)]).inventory.items[0].clone();
+        now.remove(2);
+        now.take(more);
+        let m = merged(&given, &scripted, &now).expect("changed");
+        let ids: Vec<u16> = m.items.iter().map(|i| i.id).collect();
+        assert_eq!(ids, [1, 4], "both sides' items");
     }
 }
