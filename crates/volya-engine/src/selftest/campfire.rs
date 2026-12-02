@@ -6,7 +6,7 @@
 //! measured without `readPixels` across `close_fire` (~1.6 m), `village_fire`
 //! (~14 m looking across Rookie Village through the campfire), and
 //! `village_away` (~14 m turned 180° away) on both Flat Extreme (`2868×1320`,
-//! `r__supersample = 4` -> `2048×2048` offscreen target) and VR Stereo
+//! `r__supersample = 2`, Extreme's -> `2048×1866` offscreen target) and VR Stereo
 //! Multiview (`2×2064×2208` `TEXTURE_2D_ARRAY`, `r__supersample = 1`; falling
 //! back to `4128×2208` side-by-side `XRWebGLLayer` where the host WebGL 2
 //! context lacks `OVR_multiview2` / `OCULUS_multiview`).
@@ -92,6 +92,10 @@ const FLAT_SIZE: Resolution = Resolution::new(2868, 1320);
 const VR_EYE_SIZE: (u32, u32) = (2064, 2208);
 const VR_IPD_M: f32 = 0.064;
 
+/// `r__supersample` as `rspec_extreme` and the shipped `user.ltx` set it
+/// (docs/behavior/options-screens.md): at 2868 × 1320 the target is
+/// 2048 × 1866 (frame-presentation.md 1.1).
+const EXTREME_SUPERSAMPLE: u32 = 2;
 const EXTREME_DETAIL_DENSITY: f32 = 0.2;
 const EXTREME_WIND: f32 = 0.5;
 const EXTREME_VIS_DISTANCE: f32 = 1.5;
@@ -209,7 +213,7 @@ fn prepare_benchmark(cx: &Context<'_>) -> Result<PreparedBenchmark, Problem> {
     screen.set_vis_distance(EXTREME_VIS_DISTANCE);
     screen.set_geometry_lod(EXTREME_GEOMETRY_LOD, SSA_LOD_A, SSA_LOD_B);
     screen.set_view_size(FLAT_SIZE);
-    screen.set_supersample(4);
+    screen.set_supersample(EXTREME_SUPERSAMPLE);
 
     let flames: Vec<_> = screen
         .zones_report()
@@ -607,12 +611,12 @@ async fn measure_flat_extreme(cx: &Context<'_>) -> Result<[String; REPORT_LINES]
         let mut presenter = Presenter::new();
         let mut items = Vec::with_capacity(REPORT_LINES);
         items.push(format!(
-            "2868x1320 ss=4 (offscreen=2048x2048) timer_query={} {}",
+            "2868x1320 ss=2 (offscreen=2048x1866) timer_query={} {}",
             r.can_time_gpu(),
             header_summary(&prep),
         ));
         let presentation = Presentation {
-            supersample: 4,
+            supersample: EXTREME_SUPERSAMPLE,
             frame_time: 0.016,
             ..Default::default()
         };
@@ -627,7 +631,7 @@ async fn measure_flat_extreme(cx: &Context<'_>) -> Result<[String; REPORT_LINES]
             for &effects_on in variants {
                 prep.screen.set_stereo_view(None);
                 prep.screen.set_view_size(FLAT_SIZE);
-                prep.screen.set_supersample(4);
+                prep.screen.set_supersample(EXTREME_SUPERSAMPLE);
                 prep.screen.set_effects_drawn(effects_on);
                 prep.screen.set_camera(vp.eye, vp.angles);
                 let _ = prep.screen.scene(FLAT_SIZE);
@@ -667,8 +671,8 @@ async fn measure_flat_extreme(cx: &Context<'_>) -> Result<[String; REPORT_LINES]
 
                 ensure_eq!(
                     metrics.target,
-                    Some(((2048, 2048), true)),
-                    "flat Extreme ss=4 offscreen target"
+                    Some(((2048, 1866), true)),
+                    "flat Extreme ss=2 offscreen target"
                 );
                 if effects_on && vp.name != "village_away" {
                     ensure!(
