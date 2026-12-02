@@ -15,6 +15,36 @@
 
 use crate::{ErrorKind, Lua, Value};
 
+/// A system configuration's `[stalker_movement_speeds]` section with the
+/// speeds of CH-10 1.1, which a stalker's `movement_speeds` names: a
+/// stalker's section without it is fatal as it loads (CH-10 1.2).
+macro_rules! movement_speeds {
+    () => {
+        "[stalker_movement_speeds]\r\n\
+danger_crouch_walk_forward = 1.1\r\ndanger_crouch_walk_backward = 1.05\r\n\
+danger_crouch_walk_left = 1.05\r\ndanger_crouch_walk_right = 1.05\r\n\
+danger_crouch_run_forward = 2.5\r\ndanger_crouch_run_backward = 2.5\r\n\
+danger_crouch_run_left = 2.4\r\ndanger_crouch_run_right = 2.4\r\n\
+danger_stand_walk_forward = 1.8\r\ndanger_stand_walk_backward = 1.8\r\n\
+danger_stand_walk_left = 2.0\r\ndanger_stand_walk_right = 2.0\r\n\
+danger_stand_run_forward = 3.6\r\ndanger_stand_run_backward = 3.0\r\n\
+danger_stand_run_left = 2.0\r\ndanger_stand_run_right = 2.0\r\n\
+free_stand_walk_forward = 1.1\r\nfree_stand_run_forward = 3.0\r\n\
+panic_stand_run_forward = 7.0\r\n"
+    };
+}
+
+/// A system configuration's `[stalker]` section with only its
+/// `movement_speeds`, and the section it names.
+macro_rules! stalker_section {
+    () => {
+        concat!(
+            "[stalker]\r\nmovement_speeds = stalker_movement_speeds\r\n",
+            movement_speeds!()
+        )
+    };
+}
+
 pub mod action_planner;
 pub mod character_talk_state;
 pub mod classes;

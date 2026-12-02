@@ -135,8 +135,8 @@ pub struct StalkerParts {
     /// The current states, which the movement update moves toward the
     /// request (CH-10 3.4; the path type the working one).
     pub current: MovementStates,
-    /// What its section gives its movement (CH-10 1.2), `None` without
-    /// a `movement_speeds` key.
+    /// What its section gives its movement (CH-10 1.2), `None` without a
+    /// system configuration.
     pub config: Option<std::rc::Rc<MovementConfig>>,
     /// Its movement (CH-10).
     pub movement: Movement,
@@ -264,6 +264,18 @@ pub(super) fn required_float(system: &Config, section: &str, key: &str) -> Resul
     }
 }
 
+/// A section key's string value read without a presence test: a missing
+/// section or key is the report's description (ltx-config).
+fn required_string(system: &Config, section: &str, key: &str) -> Result<String, String> {
+    let Some(found) = system.section(section) else {
+        return Err(format!("Can't open section '{section}'"));
+    };
+    match found.get(key) {
+        Some(v) => Ok(v.map_or_else(String::new, |v| v.trim().to_owned())),
+        None => Err(format!("Can't find variable {key} in [{section}]")),
+    }
+}
+
 /// A section key's value, `default` when the key is absent.
 pub(super) fn float_or(system: Option<&Config>, section: &[u8], key: &str, default: f32) -> f32 {
     let section = cp1251::decode(section);
@@ -278,9 +290,9 @@ pub(super) fn float_or(system: Option<&Config>, section: &[u8], key: &str, defau
 /// panic threshold (11.3, a missing key fatal: the report's description is
 /// the error); a stalker its ignore thresholds as their `restore_` members
 /// set them (our choice: their first values are unestablished) and its
-/// movement's speeds and torso limits (CH-10 1.2; a missing speed fatal,
-/// without a `movement_speeds` key none: ours, 1.2 doesn't say), its body
-/// and head facing as its placement does (CH-10 6.4: minus the yaw).
+/// movement's speeds and torso limits (CH-10 1.2; a missing speed or
+/// `movement_speeds` key fatal), its body and head facing as its placement
+/// does (CH-10 6.4: minus the yaw).
 pub(crate) fn load(o: &mut GameObject, system: Option<&Config>) -> Result<(), String> {
     let section = o.section.clone().unwrap_or_default();
     if let Some(monster) = &mut o.movement.monster {
@@ -295,11 +307,8 @@ pub(crate) fn load(o: &mut GameObject, system: Option<&Config>) -> Result<(), St
         s.ignore_monster_threshold = float_or(system, &section, "ignore_monster_threshold", 1.0);
         s.max_ignore_monster_distance = float_or(system, &section, "max_ignore_distance", 0.0);
         let name = cp1251::decode(&section);
-        let speeds = system
-            .and_then(|c| c.get(&name, "movement_speeds"))
-            .flatten()
-            .map(|v| v.trim().to_owned());
-        if let (Some(system), Some(speeds)) = (system, speeds) {
+        if let Some(system) = system {
+            let speeds = required_string(system, &name, "movement_speeds")?;
             let speeds = MovementSpeeds::read(system, &speeds)?;
             let degrees = |key| system.get(&name, key).flatten().map(value::float);
             let config = MovementConfig::new(

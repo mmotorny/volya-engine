@@ -222,7 +222,9 @@ eq(level.client_spawn_manager() ~= nil, true, "the spawn manager")
         "no events yet".into()
     })?;
     // 2.6 needs the section.
-    let system = ltx::parse(b"[m_phantom]\r\nclass = AI_PHANT\r\n").map_err(|e| e.to_string())?;
+    let system =
+        ltx::parse(concat!("[m_phantom]\r\nclass = AI_PHANT\r\n", stalker_section!()).as_bytes())
+            .map_err(|e| e.to_string())?;
     let files = Rc::clone(&t.s.game_object_state.as_ref().unwrap().files);
     files.borrow_mut().system = Rc::new(system);
     run(

@@ -365,17 +365,11 @@ fn a_free_walker_reaches_its_seat() {
     for w in trail.windows(2) {
         assert!(xz_distance(w[0], w[1]) <= 1.1 * 0.02 + 1e-4, "{w:?}");
     }
-    // Arriving on the moving entry its last segment runs along the desired
-    // direction (heading 180°); on the stand entry it turns there on the
-    // spot.
+    // 5.4: arriving on the moving entry, the second arc's points carry its
+    // code; on the stand entry (radius 0) that arc adds no point, and the
+    // path ends with the straight piece's, the fastest allowed entry's.
     let d = m.detail.as_ref().unwrap();
-    let n = d.points.len();
-    let (a, b) = (d.points[n - 2].position, d.points[n - 1].position);
-    let h = heading(b[0] - a[0], b[2] - a[2]);
-    match d.points[n - 1].entry.code {
-        0x8000_008a => assert!(normalised(h - PI).abs() < 0.2, "{h}"),
-        code => assert_eq!(code, 0x89),
-    }
+    assert_eq!(d.points.last().unwrap().entry.code, 0x8000_008a);
 }
 
 #[test]
@@ -660,4 +654,95 @@ fn bone_shares() {
     assert_eq!(m.bone_turns(), [(0.0, 0.0), (0.2, 0.1)]);
     m.sight_a = None;
     assert_eq!(m.bone_turns(), [(0.0, 0.0), (0.2, 0.1)]);
+}
+
+/// A free walker on a path whose first point is a stand point (a newly
+/// set path, current from point 0), its body at heading `h` (the
+/// segment's heading is 0): its speed.
+fn at_stand_point(m: &mut Movement, h: f32) -> f32 {
+    let table = config().table;
+    let point = |z: f32, code| PathPoint {
+        position: [0.0, 0.0, z],
+        vertex: 0,
+        entry: table.entry(code).unwrap(),
+    };
+    m.working.movement_type = WALK;
+    m.state = STATE_FOLLOW;
+    m.detail = Some(DetailPath {
+        points: vec![
+            point(0.0, 0x89),
+            point(1.0, 0x8000_008a),
+            point(2.0, 0x8000_008a),
+        ],
+        current: 0,
+    });
+    m.body.heading = h;
+    m.current_states(&config());
+    m.speed
+}
+
+#[test]
+fn a_stand_point_is_new_until_left() {
+    // 3.4: in free, a new stand point is kept while the body turns.
+    let mut m = Movement::default();
+    m.working.mental_state = FREE;
+    assert_eq!(at_stand_point(&mut m, 1.0), 0.0);
+    assert_eq!(m.remembered_point, None);
+    // Aligned, it walks on, and the index is remembered.
+    assert_eq!(at_stand_point(&mut m, 0.0), 1.1);
+    assert_eq!(m.remembered_point, Some(0));
+    // Turned away again on a newly set path whose current point has that
+    // index, the point is not new.
+    assert_eq!(at_stand_point(&mut m, 1.0), 1.1);
+    // Another current point clears the memory.
+    m.detail.as_mut().unwrap().current = 1;
+    m.current_states(&config());
+    assert_eq!(m.remembered_point, None);
+    assert_eq!(at_stand_point(&mut m, 1.0), 0.0);
+    // In danger the next entry is used at once, and the index remembered.
+    m.working.mental_state = DANGER;
+    assert_eq!(at_stand_point(&mut m, 1.0), 1.1);
+    assert_eq!(m.remembered_point, Some(0));
+    m.working.mental_state = FREE;
+    assert_eq!(at_stand_point(&mut m, 1.0), 1.1);
+    // The memory is tested before the movement type: told to stand on the
+    // same current point it stays, without a path it is cleared.
+    m.working.movement_type = STAND;
+    m.current_states(&config());
+    assert_eq!(m.remembered_point, Some(0));
+    m.detail = None;
+    m.current_states(&config());
+    assert_eq!(m.remembered_point, None);
+}
+
+#[test]
+fn an_end_without_a_direction_adds_no_stand_point() {
+    // 5.1, 5.4: the end's speed-0 arrival entry has code 0xffffffff and a
+    // turning circle of radius 0, so its arc adds no point: the path ends
+    // at the straight piece's end, with the fastest allowed entry's code.
+    let level = Level::new();
+    let m = Movement::default();
+    let (start, end) = (position(5, 5), position(12, 20));
+    let points = build(&level.ground(), &walker(&m, start, end, None)).expect("a detail path");
+    assert!(points.iter().all(|p| p.entry.code != 0xffff_ffff));
+    let last = points.last().unwrap();
+    assert_eq!(last.entry.code, 0x8000_008a);
+    assert_eq!((last.position[0], last.position[2]), (end[0], end[2]));
+}
+
+#[test]
+fn arcs_start_and_end_at_their_states() {
+    // 5.4: the first arc's samples start at the departure position, the
+    // second arc's (added in reverse) end at the arrival position, with
+    // the arrival entry's code.
+    let level = Level::new();
+    let mut m = Movement::default();
+    m.spawn(PI / 2.0);
+    let (start, end) = (position(5, 5), position(12, 20));
+    let b = walker(&m, start, end, Some([-1.0, 0.0]));
+    let points = build(&level.ground(), &b).expect("a detail path");
+    assert_eq!(points[0].position, start);
+    let last = points.last().unwrap();
+    assert_eq!((last.position[0], last.position[2]), (end[0], end[2]));
+    assert!(b.candidates.iter().any(|e| e.code == last.entry.code));
 }

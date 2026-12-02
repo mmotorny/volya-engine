@@ -69,20 +69,13 @@ const DOG: u16 = 40;
 const BLOODSUCKER: u16 = 50;
 const ZOMBIE: u16 = 60;
 
-const SYSTEM: &str = "[stalker]\r\nignore_monster_threshold = 0.25\r\nmax_ignore_distance = 7\r\n\
-movement_speeds = speeds\r\n[speeds]\r\n\
-danger_crouch_walk_forward = 1.1\r\ndanger_crouch_walk_backward = 1.05\r\n\
-danger_crouch_walk_left = 1.05\r\ndanger_crouch_walk_right = 1.05\r\n\
-danger_crouch_run_forward = 2.5\r\ndanger_crouch_run_backward = 2.5\r\n\
-danger_crouch_run_left = 2.4\r\ndanger_crouch_run_right = 2.4\r\n\
-danger_stand_walk_forward = 1.8\r\ndanger_stand_walk_backward = 1.8\r\n\
-danger_stand_walk_left = 2.0\r\ndanger_stand_walk_right = 2.0\r\n\
-danger_stand_run_forward = 3.6\r\ndanger_stand_run_backward = 3.0\r\n\
-danger_stand_run_left = 2.0\r\ndanger_stand_run_right = 2.0\r\n\
-free_stand_walk_forward = 1.1\r\nfree_stand_run_forward = 3.0\r\n\
-panic_stand_run_forward = 7.0\r\n\
-[dog]\r\npanic_threshold = 0.1\r\n[bloodsucker]\r\npanic_threshold = 0.2\r\n\
-[zombie]\r\npanic_threshold = 0.5\r\n[no_threshold]\r\n";
+const SYSTEM: &str = concat!(
+    "[stalker]\r\nignore_monster_threshold = 0.25\r\nmax_ignore_distance = 7\r\n\
+movement_speeds = stalker_movement_speeds\r\n",
+    movement_speeds!(),
+    "[dog]\r\npanic_threshold = 0.1\r\n[bloodsucker]\r\npanic_threshold = 0.2\r\n\
+[zombie]\r\npanic_threshold = 0.5\r\n[no_threshold]\r\n"
+);
 
 /// A level with the patrol path `walk` of three points.
 struct Level;
@@ -1010,9 +1003,21 @@ obj({BLOODSUCKER}):set_alien_control(true)
         data(70, "flesh", "no_threshold", "AI_FLESH"),
     ));
     match state_with(missing) {
-        Err(e) if e.contains("Can't find variable panic_threshold in [no_threshold]") => Ok(()),
-        Err(e) => Err(format!("a missing key: {e}")),
-        Ok(_) => Err("a missing key loads".into()),
+        Err(e) if e.contains("Can't find variable panic_threshold in [no_threshold]") => {}
+        Err(e) => return Err(format!("a missing key: {e}")),
+        Ok(_) => return Err("a missing key loads".into()),
+    }
+    // A stalker whose section lacks `movement_speeds` (CH-10 1.2): fatal
+    // as it loads too.
+    let mut missing = spawned();
+    missing.push((
+        ObjectClass::Named("CAI_Stalker"),
+        data(70, "loner", "no_threshold", "AI_STL_S"),
+    ));
+    match state_with(missing) {
+        Err(e) if e.contains("Can't find variable movement_speeds in [no_threshold]") => Ok(()),
+        Err(e) => Err(format!("a missing movement_speeds: {e}")),
+        Ok(_) => Err("a missing movement_speeds loads".into()),
     }
 }
 

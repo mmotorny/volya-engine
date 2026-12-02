@@ -120,7 +120,8 @@ const ITEMS: &[(u16, &str)] = &[
     (114, "listed"),
 ];
 
-const SYSTEM: &str = "[inventory]\r\nmax_weight = 50\r\nmax_belt = 5\r\n\
+const SYSTEM: &str = concat!(
+    "[inventory]\r\nmax_weight = 50\r\nmax_belt = 5\r\n\
 slot_persistent_1 = true\r\nslot_persistent_2 = false\r\nslot_persistent_3 = false\r\n\
 slot_persistent_4 = true\r\nslot_persistent_5 = true\r\nslot_persistent_6 = true\r\n\
 slot_persistent_7 = false\r\nslot_persistent_8 = true\r\nslot_persistent_9 = true\r\n\
@@ -155,7 +156,9 @@ immunities_sect = outfit_immunities\r\n\
 wound_immunity = 1\r\nradiation_immunity = 1\r\ntelepatic_immunity = 1\r\n\
 chemical_burn_immunity = 1\r\nexplosion_immunity = 1\r\nfire_wound_immunity = 1\r\n\
 [inventory_box]\r\nclass = O_INVBOX\r\n\
-[dog]\r\npanic_threshold = 0.1\r\n";
+[dog]\r\npanic_threshold = 0.1\r\n",
+    stalker_section!()
+);
 
 /// A test state: the scripts and the objects.
 struct State {

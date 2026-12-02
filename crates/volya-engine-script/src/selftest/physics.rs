@@ -361,13 +361,16 @@ const GRENADE: u16 = 94;
 const HELD_GRENADE: u16 = 95;
 const STALKER: u16 = 10;
 
-const SYSTEM: &str = "[helicopter]\r\nvelocity = 22\r\non_point_range_dist = 5\r\n\
+const SYSTEM: &str = concat!(
+    "[helicopter]\r\nvelocity = 22\r\non_point_range_dist = 5\r\n\
     path_linear_acc_fw = 6\r\npath_linear_acc_bk = 4\r\nsafe_altitude = 30\r\n\
     use_rocket = true\r\nuse_mgun = false\r\nmin_rocket_attack_dist = 50\r\n\
     max_rocket_attack_dist = 300\r\nmin_mgun_attack_dist = 10\r\nmax_mgun_attack_dist = 200\r\n\
     time_between_rocket_attack = 2000\r\nsyncronize_rocket = true\r\nfire_trail_length = 12\r\n\
     use_fire_trail = true\r\nfire_dispersion_null = 2\r\nfire_dispersion_base = 10\r\n\
-    barrel_dir_tolerance = 3\r\nsmoke_particle = vehiclefx\\smoke\r\nbroken_snd = heli\\broken\r\n";
+    barrel_dir_tolerance = 3\r\nsmoke_particle = vehiclefx\\smoke\r\nbroken_snd = heli\\broken\r\n",
+    stalker_section!()
+);
 
 /// A test state: the scripts with the game object basics and this spec
 /// registered, `_G` loaded, a global `obj(id)` giving handles, the engine

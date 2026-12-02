@@ -580,9 +580,9 @@ pub struct Movement {
     pub torso_rule: bool,
     /// The torso rule's turning flag (6.3; CH-11's sight turning flag).
     pub turning: bool,
-    /// The stand point the stalker left (3.4: a point it left is no
-    /// longer new).
-    left_stand_point: Option<usize>,
+    /// The remembered point index (3.4): a stand point with this index is
+    /// not new.
+    remembered_point: Option<usize>,
     /// The heading of its last move (6.2).
     last_move_heading: Option<f32>,
     /// The sight flag *A* of the sight running, `None` when none runs
@@ -615,7 +615,7 @@ impl Default for Movement {
             head: Orientation::default(),
             torso_rule: true,
             turning: false,
-            left_stand_point: None,
+            remembered_point: None,
             last_move_heading: None,
             sight_a: None,
         }
@@ -712,7 +712,6 @@ impl Movement {
             _ => STATE_NONE,
         };
         self.detail = None;
-        self.left_stand_point = None;
         self.target = None;
         if self.state == STATE_SEARCH {
             self.target = self.reset_target(paths);
@@ -796,13 +795,24 @@ impl Movement {
             self.detail = None;
             return false;
         };
+        // 3.4: the remembered index stays; the new path's point with it is
+        // not new.
         self.detail = Some(DetailPath { points, current: 0 });
-        self.left_stand_point = None;
         true
     }
 
     /// 3.4: the current states, speed and turn rates.
     fn current_states(&mut self, config: &MovementConfig) {
+        // The remembered index is forgotten once the current point is
+        // another one, or there is none.
+        let current = self
+            .detail
+            .as_ref()
+            .filter(|d| !d.points.is_empty())
+            .map(|d| d.current);
+        if current.is_none() || current != self.remembered_point {
+            self.remembered_point = None;
+        }
         self.torso_rule = true;
         let free = self.working.mental_state == FREE;
         let following = self.working.movement_type != STAND
@@ -852,11 +862,15 @@ impl Movement {
                 self.torso_rule = false;
                 head_rate_override = Some(own.body_turn_rate);
                 let aligned = normalised(self.body.heading - segment).abs() <= HEADING_EPSILON;
-                keep = !aligned && self.left_stand_point != Some(c);
+                keep = !aligned && self.remembered_point != Some(c);
             }
-            if !keep && c < last {
-                entry = next.unwrap_or(own);
-                self.left_stand_point = Some(c);
+            if !keep {
+                // Remembered whether or not a next point exists; on the
+                // last point its own entry stays.
+                self.remembered_point = Some(c);
+                if c < last {
+                    entry = next.unwrap_or(own);
+                }
             }
         } else if self.working.mental_state == PANIC {
             if normalised(self.body.heading - segment).abs() > SEGMENT_SLACK {

@@ -12,7 +12,6 @@ use std::f32::consts::TAU;
 use volya_engine_formats::level_ai::LevelAi;
 
 use super::TravelEntry;
-use super::{CODE_CROUCH, CODE_DANGER, CODE_FREE, CODE_PANIC, CODE_STAND, CODE_STANDING};
 use crate::simulation::level_graph::LevelGraph;
 use crate::simulation::navigation::stacked;
 
@@ -29,7 +28,7 @@ const CORNER_PRECISION: f32 = 0.01;
 const SHORT_ARC: f32 = 0.1;
 /// Samples per metre and per radian over the turn rate (5.4).
 const SAMPLES: f32 = 10.0;
-/// Two points nearer than this (x–z) are one (5.4).
+/// Two points nearer than this are at one place (5.4).
 const SAME_POINT: f32 = 1e-7;
 /// The largest squared x–z distance from the last point to the end
 /// position of a path that is used (5.4).
@@ -366,15 +365,9 @@ struct Points<'g, 'a> {
 }
 
 impl Points<'_, '_> {
-    /// Appends a point at `q` on vertex `k` with `entry`, unless it is the
-    /// previous point's place (ours where 5.4 leaves the placement open).
+    /// Appends a point at `q` on vertex `k` with `entry`, without testing
+    /// whether it is the previous point's place (5.4).
     fn push(&mut self, q: V2, k: u32, entry: TravelEntry) {
-        if let Some(last) = self.points.last() {
-            let d = sub(q, xz(last.position));
-            if dot(d, d).sqrt() < SAME_POINT {
-                return;
-            }
-        }
         self.points.push(PathPoint {
             position: self.ground.on_plane(k, q),
             vertex: k,
@@ -382,8 +375,7 @@ impl Points<'_, '_> {
         });
     }
 
-    /// Follows the laying to `q` (5.4): whether it stays on the level
-    /// graph.
+    /// Follows the laying to `q`: whether it stays on the level graph.
     fn follow(&mut self, q: V2) -> bool {
         let a = [self.at[0], 0.0, self.at[1]];
         let Some(k) = self.ground.follow(self.vertex, a, [q[0], 0.0, q[1]]) else {
@@ -394,80 +386,130 @@ impl Points<'_, '_> {
         true
     }
 
-    /// The arc around `centre` (radius `r`, sense `s`) through `angle`
-    /// from direction `u`, its points with `entry`, its path turn rate `w`
-    /// (5.4): its start point and the samples before its end.
-    fn arc(
+    /// The first arc (5.4), around `centre` (radius `r`, sense `s`)
+    /// through `angle` from the laying's place in direction `u`, its points
+    /// with `entry`: a short one is a single point at the departure
+    /// position, a long one its *n* + 1 samples from there to its tangent
+    /// point. The laying ends at the tangent point `tangent`.
+    fn first_arc(
         &mut self,
         (centre, r, s): (V2, f32, f32),
         u: V2,
         angle: f32,
+        tangent: V2,
         entry: TravelEntry,
     ) -> bool {
-        let point = |turned: f32| sub(centre, scale(perp(rotate(u, s * turned)), s * r));
         self.push(self.at, self.vertex, entry);
         let l = r * angle;
         if l <= SHORT_ARC {
-            return self.follow(point(angle));
+            return self.follow(tangent);
         }
-        let w = entry.path_turn_rate;
-        let n = ((SAMPLES * l + 1.5).floor())
-            .min((SAMPLES * angle / w + 1.5).floor())
-            .max(1.0) as u32;
+        let point = |turned: f32| sub(centre, scale(perp(rotate(u, s * turned)), s * r));
+        let n = samples(l, angle, entry);
         for i in 1..=n {
-            let q = point(angle * i as f32 / n as f32);
-            if !self.follow(q) {
+            if !self.follow(point(angle * i as f32 / n as f32)) {
                 return false;
             }
-            if i < n {
-                self.push(q, self.vertex, entry);
-            }
+            self.push(self.at, self.vertex, entry);
         }
         true
     }
 
-    /// The straight piece to `q` (5.4): its start point and a point where
-    /// it crosses into each next vertex (believed).
+    /// The straight piece to `q` (5.4): a point where it crosses into each
+    /// next vertex (believed) and one at its end.
     fn straight(&mut self, q: V2, entry: TravelEntry) -> bool {
-        self.push(self.at, self.vertex, entry);
         let (a, d) = (self.at, sub(q, self.at));
-        if self
-            .ground
-            .ai()
-            .cell_contains(self.vertex, [q[0], 0.0, q[1]])
-        {
-            self.at = q;
-            return true;
-        }
-        let mut visited = Vec::new();
-        let a3 = [a[0], 0.0, a[1]];
-        let found =
-            (self.ground.graph)
-                .walk_to_point_visiting(self.vertex, a3, [q[0], 0.0, q[1]], |k| visited.push(k));
-        let Some(k) = found else {
-            return false;
-        };
-        let half = self.ground.ai().header.cell_size / 2.0;
-        for &v in visited.iter().skip(1) {
-            let c = self.ground.centre(v);
-            let mut enter = 0.0_f32;
-            for axis in 0..2 {
-                if d[axis] != 0.0 {
-                    let t0 = (c[axis] - half - a[axis]) / d[axis];
-                    let t1 = (c[axis] + half - a[axis]) / d[axis];
-                    enter = enter.max(t0.min(t1));
+        let q3 = [q[0], 0.0, q[1]];
+        if !self.ground.ai().cell_contains(self.vertex, q3) {
+            let mut visited = Vec::new();
+            let a3 = [a[0], 0.0, a[1]];
+            let found = (self.ground.graph)
+                .walk_to_point_visiting(self.vertex, a3, q3, |k| visited.push(k));
+            let Some(k) = found else {
+                return false;
+            };
+            let half = self.ground.ai().header.cell_size / 2.0;
+            for &v in visited.iter().skip(1) {
+                let c = self.ground.centre(v);
+                let mut enter = 0.0_f32;
+                for axis in 0..2 {
+                    if d[axis] != 0.0 {
+                        let t0 = (c[axis] - half - a[axis]) / d[axis];
+                        let t1 = (c[axis] + half - a[axis]) / d[axis];
+                        enter = enter.max(t0.min(t1));
+                    }
                 }
+                self.push(add(a, scale(d, enter.clamp(0.0, 1.0))), v, entry);
             }
-            self.push(add(a, scale(d, enter.clamp(0.0, 1.0))), v, entry);
+            self.vertex = k;
         }
         self.at = q;
-        self.vertex = k;
+        self.push(q, self.vertex, entry);
+        true
+    }
+
+    /// The second arc (5.4), around `centre` (radius `r`, sense `s`)
+    /// through `angle` from direction `u` at its tangent point to the
+    /// arrival position `to`, its points with `entry`. A short one is a
+    /// single point at `to`, left out when the stretch's last point lies
+    /// within 10⁻⁷ of it in x, in z and in height (believed: heights are 0
+    /// while the path is built, so x and z decide). A long one is sampled
+    /// from `to` back toward the tangent point, each sample followed from
+    /// the one before, and its *n* samples without the tangent point are
+    /// added in reverse order.
+    fn second_arc(
+        &mut self,
+        (centre, r, s): (V2, f32, f32),
+        u: V2,
+        angle: f32,
+        to: Key,
+        entry: TravelEntry,
+    ) -> bool {
+        let arrival = xz(to.position);
+        let l = r * angle;
+        if l <= SHORT_ARC {
+            let same = self.points.last().is_some_and(|p| {
+                (p.position[0] - arrival[0]).abs() < SAME_POINT
+                    && (p.position[2] - arrival[1]).abs() < SAME_POINT
+            });
+            if !same {
+                self.push(arrival, to.vertex, entry);
+            }
+            return true;
+        }
+        let point = |turned: f32| sub(centre, scale(perp(rotate(u, s * turned)), s * r));
+        let n = samples(l, angle, entry);
+        let mut back = Points {
+            ground: self.ground,
+            points: Vec::new(),
+            at: arrival,
+            vertex: to.vertex,
+        };
+        for i in 0..n {
+            if i > 0 && !back.follow(point(angle * (n - i) as f32 / n as f32)) {
+                return false;
+            }
+            back.push(back.at, back.vertex, entry);
+        }
+        self.points.extend(back.points.into_iter().rev());
         true
     }
 }
 
+/// The sample count *n* of an arc of length `l` and angle `angle` (5.4):
+/// min(⌊10 *L* + 1.5⌋, ⌊10 |*θ*| / *w* + 1.5⌋), *w* its entry's path turn
+/// rate.
+fn samples(l: f32, angle: f32, entry: TravelEntry) -> u32 {
+    let w = entry.path_turn_rate;
+    ((SAMPLES * l + 1.5).floor())
+        .min((SAMPLES * angle / w + 1.5).floor())
+        .max(1.0) as u32
+}
+
 /// The points of one curve from `from` to `to` (5.4), or `None` when it
-/// leaves the level graph.
+/// leaves the level graph: the first arc's carry the departure entry's
+/// code, the straight piece's the fastest allowed entry's, the second
+/// arc's the arrival entry's.
 fn lay(
     ground: &Ground,
     curve: &Curve,
@@ -482,40 +524,33 @@ fn lay(
         vertex: from.vertex,
     };
     let circle = |i: usize| (curve.centres[i], curve.radii[i], curve.senses[i]);
-    if !p.arc(circle(0), uf, curve.arcs[0], ef) {
+    if !p.first_arc(circle(0), uf, curve.arcs[0], curve.ends[0], ef) {
         return None;
     }
     p.at = curve.ends[0];
     if !p.straight(curve.ends[1], fastest) {
         return None;
     }
-    let t = unit(sub(curve.ends[1], curve.ends[0])).unwrap_or(uf);
     let t = if curve.ends[0] == curve.ends[1] {
         rotate(uf, curve.senses[0] * curve.arcs[0])
     } else {
-        t
+        unit(sub(curve.ends[1], curve.ends[0])).unwrap_or(uf)
     };
-    if !p.arc(circle(1), t, curve.arcs[1], eb) {
+    if !p.second_arc(circle(1), t, curve.arcs[1], to, eb) {
         return None;
     }
-    p.at = xz(to.position);
-    let vertex = p.vertex;
-    p.push(xz(to.position), vertex, eb);
     Some(p.points)
 }
 
-/// The arrival entry at the end without a desired direction: speed 0 and
-/// turn rates 2π (5.1); its code, unestablished, is ours: the stand code
-/// of the candidates' body and mental states.
-fn still_arrival(candidates: &[TravelEntry]) -> TravelEntry {
-    let states = CODE_STANDING | CODE_CROUCH | CODE_DANGER | CODE_FREE | CODE_PANIC;
-    TravelEntry {
-        code: candidates.first().map_or(0, |e| e.code & states) | CODE_STAND,
-        speed: 0.0,
-        path_turn_rate: TAU,
-        body_turn_rate: TAU,
-    }
-}
+/// The arrival entry at the end without a desired direction (5.1): speed
+/// 0, turn rates 2π and a code no travel entry has. Its turning circle has
+/// radius 0, so its arc adds no point (5.4, believed).
+pub const STILL_ARRIVAL: TravelEntry = TravelEntry {
+    code: 0xffff_ffff,
+    speed: 0.0,
+    path_turn_rate: TAU,
+    body_turn_rate: TAU,
+};
 
 /// Builds the detail path of `b` over `ground` (5): its points, or `None`
 /// when the build fails.
@@ -535,7 +570,7 @@ pub fn build(ground: &Ground, b: &Build) -> Option<Vec<PathPoint>> {
     };
     let end_direction = b.end_direction.map(direction).unwrap_or([0.0, 1.0]);
     let keys = key_points(ground, start, end, &b.level_path);
-    let still = [still_arrival(&b.candidates)];
+    let still = [STILL_ARRIVAL];
     let mut points: Vec<PathPoint> = Vec::new();
     let mut departure = direction(b.start_direction);
     for i in 0..keys.len() - 1 {
@@ -578,7 +613,15 @@ pub fn build(ground: &Ground, b: &Build) -> Option<Vec<PathPoint>> {
         }
         let (_, mut stretch) = best?;
         if !final_stretch {
-            // 5.4: the next stretch starts at this one's last point.
+            // 5.4: a last point at the x–z place of the one before is
+            // dropped; the last segment that remains gives the next
+            // stretch's departure direction, and that stretch starts at
+            // this one's last point.
+            let n = stretch.len();
+            if n >= 2 && xz_distance(stretch[n - 1].position, stretch[n - 2].position) < SAME_POINT
+            {
+                stretch.pop();
+            }
             let n = stretch.len();
             if n >= 2 {
                 let (a, z) = (stretch[n - 2].position, stretch[n - 1].position);
@@ -593,4 +636,8 @@ pub fn build(ground: &Ground, b: &Build) -> Option<Vec<PathPoint>> {
     let last_point = points.last()?;
     let d = sub(xz(last_point.position), xz(end.position));
     (dot(d, d) < END_SLACK).then_some(points)
+}
+
+fn xz_distance(a: [f32; 3], b: [f32; 3]) -> f32 {
+    length(sub(xz(a), xz(b)))
 }

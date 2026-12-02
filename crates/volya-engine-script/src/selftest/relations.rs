@@ -84,7 +84,8 @@ const ITEM: u16 = 7;
 
 /// The bandit's number is missing: 0 (2.3). The `human` row of
 /// `[monster_relations]` lacks a comma, as the shipped one does.
-const SYSTEM: &str = "[game_relations]\r\n\
+const SYSTEM: &str = concat!(
+    "[game_relations]\r\n\
 communities = actor, 0, stalker, 5, trader, 15, bandit\r\n\
 rating = novice, 300, experienced, 600, master\r\n\
 reputation = bad, -50, neutral, 50, good\r\n\
@@ -102,12 +103,14 @@ dog = -1, -1, 1, 5\r\nflesh = 0, 0, 0, 0\r\n\
 [travel]\r\ngoing_speed = 2\r\nsmart_terrain_choose_interval = 00:15:00\r\n\
 terrain = 255,255,255,255\r\npanic_threshold = 0.1\r\n\
 [actor]\r\nspecies = actor\r\n\
-[stalker]:travel\r\nspecies = human\r\n\
+[stalker]:travel\r\nspecies = human\r\nmovement_speeds = stalker_movement_speeds\r\n\
 [trader]\r\nspecies = human\r\n\
 [dog]:travel\r\nspecies = dog\r\nrank = 401\r\n\
 [flesh]:travel\r\nspecies = flesh\r\n\
 [cat]:travel\r\n\
-[wpn_knife]\r\nclass = W_KNIFE\r\n";
+[wpn_knife]\r\nclass = W_KNIFE\r\n",
+    movement_speeds!()
+);
 
 fn creature(team: [u8; 3]) -> Creature {
     Creature {
