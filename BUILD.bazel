@@ -25,7 +25,6 @@ PACKAGES = [
     "//tests/d3d9probes",
     "//tests/fidelity",
     "//tests/odeharness",
-    "//third_party/apple_support",
     "//third_party/inno",
     "//third_party/ode",
     "//third_party/rust",

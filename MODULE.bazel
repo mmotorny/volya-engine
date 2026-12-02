@@ -6,14 +6,7 @@
 module(name = "volya_engine")
 
 # First, so its C toolchain (Xcode's clang) is the one registered.
-bazel_dep(name = "apple_support", version = "2.12.0")
-# Its coverage features override rules_cc's (our patch, until
-# https://github.com/bazelbuild/apple_support/issues/697 is fixed).
-single_version_override(
-    module_name = "apple_support",
-    patch_strip = 1,
-    patches = ["//third_party/apple_support:coverage-feature-overrides.patch"],
-)
+bazel_dep(name = "apple_support", version = "2.13.0")
 # run_binary with directory outputs, copy_to_directory, platform transitions
 # (the Windows runners' actions, the web sites).
 bazel_dep(name = "bazel_lib", version = "3.8.0")
