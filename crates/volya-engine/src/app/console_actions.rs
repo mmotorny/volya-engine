@@ -126,7 +126,8 @@ impl App {
     /// [`Console::enter`](crate::core::console::Console::enter), their
     /// actions run here.
     pub(super) fn run_console_actions(&mut self, input: &Input, audio: &mut dyn AudioOut) {
-        for line in self.console.take_actions() {
+        let lines = self.services.console_mut().take_actions();
+        for line in lines {
             // A fatal error or a quit ends what the frame still had to run.
             if self.failed.is_some() || self.quit {
                 return;
@@ -144,8 +145,8 @@ impl App {
             // options-screens.md 12.3).
             "quit" => {
                 self.device_destroyed();
-                self.console.log_mut().save();
-                self.save = Some(self.console.save());
+                self.services.console_mut().log_mut().save();
+                self.save = Some(self.services.console().save());
                 self.quit = true;
             }
             // Section 7: only the game is left.
@@ -162,7 +163,7 @@ impl App {
             }
             "start" => match start(argument) {
                 Start::NewGame => self.start_new_game(input, audio),
-                Start::NoClient => self.console.log_mut().message(&format!(
+                Start::NoClient => self.services.console_mut().log_mut().message(&format!(
                     "! Can't start game without client. Arguments: '{argument}'."
                 )),
                 Start::Load(name) => {
@@ -175,7 +176,7 @@ impl App {
             // Options-screens.md 12.3: no name, the user configuration file.
             // TODO(#655): the other names.
             "cfg_save" if config_name(argument) == "user.ltx" => {
-                self.save = Some(self.console.save());
+                self.save = Some(self.services.console().save());
             }
             // TODO(#655): a named configuration file.
             "cfg_save" | "cfg_load" => {}
@@ -189,7 +190,7 @@ impl App {
             // console said so otherwise); a game running loads it with
             // `load`, else the server starts from it.
             "load_last_save" => {
-                let Some(name) = self.console.last_save().map(str::to_owned) else {
+                let Some(name) = self.services.console().last_save().map(str::to_owned) else {
                     return;
                 };
                 if matches!(self.phase, Some(Phase::Level { .. })) {
@@ -206,7 +207,8 @@ impl App {
             // Console-misc-settings.md 8: the original's patch service is
             // not reachable from the web build, so the query is never sent.
             "check_for_updates" => self
-                .console
+                .services
+                .console_mut()
                 .log_mut()
                 .message("! Unable to send query for patch!"),
             // TODO(#658).
@@ -261,15 +263,22 @@ impl App {
     /// yet.
     fn save_game(&mut self, argument: &str) {
         let Some(Phase::Level { level, .. }) = &mut self.phase else {
-            self.console.log_mut().message("for single-mode only");
+            self.services
+                .console_mut()
+                .log_mut()
+                .message("for single-mode only");
             return;
         };
         if !(level.character()).is_some_and(|c| c.conditions.health > 0.0) {
-            (self.console.log_mut()).message("cannot make saved game because actor is dead :(");
+            (self.services.console_mut().log_mut())
+                .message("cannot make saved game because actor is dead :(");
             return;
         }
         if argument.contains(FORBIDDEN) {
-            self.console.log_mut().message("invalid file name");
+            self.services
+                .console_mut()
+                .log_mut()
+                .message("invalid file name");
             return;
         }
         // TODO(#931): whether a save can be made while a talk is open.
@@ -295,7 +304,7 @@ impl App {
     /// an item kind without a described record) writes nothing and is
     /// reported in the diagnostics only: the original has no such case.
     pub(super) fn write_game(&mut self, name: String) {
-        self.console.set_last_save(&name);
+        self.services.console_mut().set_last_save(&name);
         if name_too_long(&name, self.screens.saves().folder()) {
             // TODO(#1012): reported as a failed check of this condition
             // with an empty message (console-log.md 3.8).
@@ -366,7 +375,7 @@ impl App {
     /// runs `disconnect` first).
     fn start_new_game(&mut self, input: &Input, audio: &mut dyn AudioOut) {
         self.disconnect(input, audio);
-        let status = self.console.status("g_game_difficulty");
+        let status = self.services.console().status("g_game_difficulty");
         let Some(&(difficulty, _)) = DIFFICULTIES
             .iter()
             .find(|(name, _)| Some(*name) == status.as_deref())
@@ -400,10 +409,10 @@ impl App {
                 return;
             }
         };
-        self.console.set_last_save(name);
+        self.services.console_mut().set_last_save(name);
         self.disconnect(input, audio);
         // A save holds no difficulty (sav.md): the one set stays.
-        let status = self.console.status("g_game_difficulty");
+        let status = self.services.console().status("g_game_difficulty");
         let difficulty = DIFFICULTIES
             .iter()
             .find(|(n, _)| Some(*n) == status.as_deref())
@@ -456,28 +465,31 @@ impl App {
         });
         // The device is reset as the menu goes (texture-quality-filtering.md
         // 8.1).
-        self.samplers.reset(&self.console);
+        self.samplers.reset(&self.services.console());
+        self.services.device_reset(self.video);
         self.loads += 1;
         self.server_options = options;
-        if let Some(scripts) = &mut self.scripts {
-            if let Err(e) = crate::scripts::level_ended(scripts) {
-                self.failed.get_or_insert(e.message);
-                return;
-            }
-            crate::scripts::new_game(scripts, &self.server_options);
+        if let Some(scripts) = &mut self.scripts
+            && let Err(e) = crate::scripts::level_ended(scripts)
+        {
+            self.failed.get_or_insert(e.message);
+            return;
         }
+        crate::scripts::new_game(&self.services, &self.server_options);
     }
 
     /// `vid_restart` (options-screens.md 5.4, display-mode.md A.9): the
     /// video mode, supersampling and full screen applied, the device reset
     /// (texture-quality-filtering.md 7.3).
     fn video_restart(&mut self) {
-        self.video = video_mode(&self.console);
-        self.supersample = supersample(&self.console);
+        self.video = video_mode(&self.services.console());
+        self.supersample = supersample(&self.services.console());
         if self.xr_video_mode().is_none() {
-            self.full_screen_request = display_mode_request(&self.console, self.page_full_screen);
+            self.full_screen_request =
+                display_mode_request(&self.services.console(), self.page_full_screen);
         }
-        self.samplers.reset(&self.console);
+        self.samplers.reset(&self.services.console());
+        self.services.device_reset(self.video);
         let ui_video = self.ui_video();
         match &mut self.phase {
             Some(Phase::Menu(menu)) => menu.resized(&self.data, ui_video),

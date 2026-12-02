@@ -56,8 +56,8 @@ async fn console_over_the_title_menu(cx: &Context<'_>) -> Outcome {
         step(&mut app, &mut input, t + 200.0);
     }
     ensure_eq!(
-        app.console().log().last().map(String::as_str),
-        Some("! Unknown command:  xyz")
+        app.console().log().last().cloned(),
+        Some("! Unknown command:  xyz".to_owned())
     );
     let s = app.scene(tree, XGA).map_err(|e| format!("scene: {e}"))?;
     let glyphs = s.layer(LAYER).count();

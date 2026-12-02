@@ -13,7 +13,7 @@
 //! input focus.
 //! TODO(#334): the `pause` action, the level-change window, loading a
 //! saved game during a game and `demo_record`'s Pause key. The scripts'
-//! device pause is [`Pause::device`] (TODO(#941): the app's pause).
+//! device pause is [`Pause::device`], on the app's pause.
 
 /// An item's `pause_state` (section 3.1): `on`, `off`, or anything else
 /// (missing, empty, another value), which leaves the pause unchanged.

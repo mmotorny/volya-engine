@@ -534,9 +534,17 @@ impl Console {
     /// without the `~ <line>` echo. TODO(#637): through the console's input
     /// line, emptying it. Returns the figures of the phase pair.
     pub fn load_ended(&mut self, ms: u64) -> MemoryStatistics {
+        let memory = self.phase_ended(ms);
+        self.exec("stat_memory");
+        memory
+    }
+
+    /// [`Console::load_ended`]'s phase pair alone, for a caller whose
+    /// closing of the last loading phase runs `stat_memory` (script API B
+    /// 4.1). Returns its figures.
+    pub fn phase_ended(&mut self, ms: u64) -> MemoryStatistics {
         let memory = self.memory();
         diagnostics::phase(&mut self.log, ms, &memory);
-        self.exec("stat_memory");
         memory
     }
 

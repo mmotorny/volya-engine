@@ -808,6 +808,29 @@ end
         assert!(services.app_ready());
         assert_eq!(services.device.precache_frame(), 0, "the phase ended");
     }
+    // Script API B over the app's systems: the scripts' console is the
+    // app's (2.1, 2.5: the New Game's difficulty), and the device has the
+    // frames' size and the level's camera (3.2).
+    let difficulty = app.console().status("g_game_difficulty").unwrap();
+    let video = app.video_mode();
+    let eye = app.level().unwrap().camera().view.eye;
+    let scripts = app.game_scripts().unwrap();
+    let read = b"local d = device() local p = d.cam_pos \
+        return get_console():get_string('g_game_difficulty'), d.width, d.height, p.x, p.y, p.z";
+    let device = scripts.scripts().exec("=t", read).unwrap();
+    assert_eq!(device[0], Value::from(difficulty.as_str()));
+    let numbers: Vec<f32> = device[1..].iter().map(number).collect();
+    let expected = [video.width as f32, video.height as f32];
+    assert_eq!(numbers, [&expected[..], &eye].concat());
+    // `show()` opens the app's console window (2.4), `hide()` closes it.
+    (scripts.scripts().exec("=t", b"get_console():show()")).unwrap();
+    step(&mut app, &mut input);
+    assert!(app.console_open(), "show()");
+    let scripts = app.game_scripts().unwrap();
+    (scripts.scripts().exec("=t", b"get_console():hide()")).unwrap();
+    step(&mut app, &mut input);
+    assert!(!app.console_open(), "hide()");
+    let scripts = app.game_scripts().unwrap();
     // The start callback's namespaces are loaded in the new state.
     let loaded = scripts
         .scripts()

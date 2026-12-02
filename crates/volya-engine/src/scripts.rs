@@ -8,7 +8,7 @@
 //! (docs/behavior/loading-screen.md section 5) whose work they belong to.
 //! See docs/architecture/scripts.md, Entry points.
 
-use std::cell::RefCell;
+use std::cell::{Ref, RefCell, RefMut};
 use std::collections::HashMap;
 use std::io;
 use std::rc::Rc;
@@ -16,12 +16,17 @@ use std::sync::Arc;
 
 use crate::attached_items::Holdings;
 use crate::characters::Characters;
+use crate::console_window::ConsoleWindow;
+use crate::core::camera;
 use crate::core::character::hits::{Hit, HitType};
 use crate::core::character::inventory::{ItemState, Place};
 use crate::core::collision::CollisionWorld;
 use crate::core::collision::geometry::{self, Vec3};
 use crate::core::config::{self, Config, PathAliases};
+use crate::core::console::Console;
 use crate::core::dialogs::Dialogs;
+use crate::core::movement::View;
+use crate::core::pause::Pause;
 use crate::core::scripted_motion_channels::{ChannelCall, ChannelEvent, ChannelSounds};
 use crate::core::simulation::restrictions::RestrictorShape;
 use crate::core::simulation::{ACTOR_ID, NO_ID};
@@ -46,7 +51,7 @@ use crate::script::inventory::{Event as InventoryEvent, Inventories};
 use crate::script::level::{Level, LevelEvent, LevelVertices};
 use crate::script::loader::{Prefix, Trees};
 use crate::script::object_factory::{CreatedObject, GameTypeKind, Sides};
-use crate::script::services::EngineServices;
+use crate::script::services::{Camera as DeviceCamera, EngineServices};
 use crate::script::simulation::Event as SimulationEvent;
 use crate::script::simulation_objects::Creation;
 use crate::script::story::{Icon, SharedInfoPortions, Story};
@@ -67,23 +72,110 @@ pub const SERVER_OPTIONS: &str = "all/single/alife/new";
 /// 11.6; loading-screen.md's 30 frames).
 pub const PRECACHE_FRAMES: u32 = 30;
 
+/// The engine state the app shares with the scripts' engine services
+/// (script API B, docs/behavior/script-api-engine-services.md): the app's
+/// console (2) and pause (3.5), and the device, loading phases and game type
+/// the app feeds. One for the whole run, made before the scripts start.
+#[derive(Clone)]
+pub struct Services(Rc<RefCell<EngineServices>>);
+
+impl Services {
+    /// The services over the app's `console`, with the settings `system`
+    /// (`config\system.ltx`).
+    pub fn new(console: Console, system: Config) -> Self {
+        Services(Rc::new(RefCell::new(EngineServices::new(console, system))))
+    }
+
+    pub fn shared(&self) -> &Rc<RefCell<EngineServices>> {
+        &self.0
+    }
+
+    pub fn borrow(&self) -> Ref<'_, EngineServices> {
+        self.0.borrow()
+    }
+
+    pub fn borrow_mut(&self) -> RefMut<'_, EngineServices> {
+        self.0.borrow_mut()
+    }
+
+    /// The engine's console (2.1).
+    pub fn console(&self) -> Ref<'_, Console> {
+        Ref::map(self.0.borrow(), |s| &s.console)
+    }
+
+    pub fn console_mut(&self) -> RefMut<'_, Console> {
+        RefMut::map(self.0.borrow_mut(), |s| &mut s.console)
+    }
+
+    /// The game pause (3.5).
+    pub fn paused(&self) -> bool {
+        self.0.borrow().pause.is_on()
+    }
+
+    pub fn pause_mut(&self) -> RefMut<'_, Pause> {
+        RefMut::map(self.0.borrow_mut(), |s| &mut s.pause)
+    }
+
+    /// Whether the HUD draws the pause caption now: its flag set by
+    /// `pause(true)` and the game pause on (3.5). TODO(#1448): nothing draws
+    /// it; how it looks is unestablished (#1447).
+    pub fn pause_caption(&self) -> bool {
+        let s = self.0.borrow();
+        s.pause_caption && s.pause.is_on()
+    }
+
+    /// The scripts' `show()` and `hide()` calls applied to the console
+    /// window (2.4), in order: it opens or closes as console-window.md 1
+    /// and 2 describe.
+    pub fn apply_console_window(&self, window: &mut ConsoleWindow) {
+        let requests = self.0.borrow_mut().take_console_window();
+        for show in requests {
+            if show {
+                window.open(&mut self.console_mut());
+            } else {
+                window.close();
+            }
+        }
+    }
+
+    /// A video-device reset to a back buffer of `video` (3.2, 3.4; its
+    /// size is `vid_mode`'s, display-mode.md A.5).
+    pub fn device_reset(&self, video: Resolution) {
+        (self.0.borrow_mut().device).reset(video.width, video.height);
+    }
+}
+
+/// The camera as the level applies it to the device scripts see (3.2):
+/// its eye and directions, its vertical field of view, and the aspect
+/// factor of its projection for a `width` x `height` frame (the
+/// projection's horizontal scale over the vertical's,
+/// [`crate::core::camera::projection`]).
+pub fn device_camera(view: &View, width: u32, height: u32) -> DeviceCamera {
+    let m = camera::view_matrix(view.eye, view.direction, view.up);
+    DeviceCamera {
+        pos: view.eye,
+        dir: view.direction,
+        top: view.up,
+        right: [m[0][0], m[1][0], m[2][0]],
+        fov: view.fov_y_degrees,
+        aspect_ratio: camera::aspect_factor(width, height),
+    }
+}
+
 /// Program start (3.1 step 2): the engine state the script interface
 /// reads, and startup on the first game state, over the game's trees.
+/// `services` are the app's ([`Services`]).
 pub fn start(
     data: &GameData,
     trees: Rc<dyn Trees>,
     resolution: Resolution,
+    services: &Services,
 ) -> io::Result<GameScripts> {
     let mut game = Err(io::Error::other("the game's files are unavailable"));
     trees.with_trees(&mut |tree, _| {
         game = config::load_aliased(tree, &data.aliases, "$game_config$", "game.ltx");
     })?;
     let system = Rc::new(data.system.clone());
-    // TODO(#941): the services' console is the app's.
-    let services = Rc::new(RefCell::new(EngineServices::new(
-        data.console(),
-        data.system.clone(),
-    )));
     // TODO(#1003): the loose folders, the local time zone and the disk
     // changes from the platform.
     let files = FileSystem::new(
@@ -99,7 +191,7 @@ pub fn start(
         trees,
         aliases: data.aliases.clone(),
         prefix,
-        services,
+        services: Rc::clone(services.shared()),
         files: Rc::new(RefCell::new(files)),
         // The level's objects as scripts see them, fed by the level
         // ([`client_spawning`], [`level_frame`]).
@@ -212,8 +304,8 @@ pub fn stage(
 /// A New Game starts (3.2 step 7), or a save's load, with server options
 /// `options`: the game type the services report, and the level start's
 /// loading phase opened (spec B 4.1, 4.5).
-pub fn new_game(scripts: &GameScripts, options: &str) {
-    let mut services = scripts.services().borrow_mut();
+pub fn new_game(services: &Services, options: &str) {
+    let mut services = services.borrow_mut();
     services.game_started(options);
     services.open_loading_phase();
 }
@@ -270,9 +362,10 @@ pub fn level_ended(scripts: &mut GameScripts) -> Result<(), Error> {
 }
 
 /// The New Game's load ended, with its level or not (3.3 step 12): the
-/// loading phase closed.
-pub fn load_ended(scripts: &GameScripts) {
-    scripts.services().borrow_mut().close_loading_phase();
+/// level start's loading phase closed, the last one, so the console runs
+/// `stat_memory` (spec B 4.1, console-diagnostics.md 2.4).
+pub fn load_ended(services: &Services) {
+    services.borrow_mut().close_loading_phase();
 }
 
 /// An object of the level as the scripts' spawning takes it (script API M

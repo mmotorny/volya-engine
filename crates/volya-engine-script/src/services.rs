@@ -13,8 +13,8 @@
 //!
 //! What scripts read and change is [`EngineServices`]: the engine's console
 //! and pause, and the device, loading phases and game type as the spec
-//! states them, which the engine feeds ([`Device::frame`] and the rest;
-//! TODO(#941): the app doesn't yet). [`Scripts::register_engine_services`]
+//! states them, which the engine feeds ([`Device::frame`] and the rest).
+//! [`Scripts::register_engine_services`]
 //! registers the names on a game script state. See
 //! docs/architecture/scripts.md, Engine services.
 
@@ -251,7 +251,7 @@ pub struct EngineServices {
     /// entered is unestablished: nothing sets it here).
     pub benchmark: bool,
     /// The pause caption's flag (3.5, title-menu.md 2): while the game
-    /// pause is on, the HUD draws it (TODO(#941)).
+    /// pause is on, the HUD draws it (TODO(#1448)).
     pub pause_caption: bool,
     /// `xrRender_test_r2_hw()` (4.6): whether the hardware runs the R2
     /// renderer. Volya Engine draws only the static renderer, so false, as

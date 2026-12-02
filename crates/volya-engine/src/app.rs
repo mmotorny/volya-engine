@@ -12,7 +12,7 @@
 //! first [`App::update`]. When the player quits, [`App::quit_requested`]
 //! turns true and the platform returns to its own interface.
 
-use std::cell::RefCell;
+use std::cell::{Ref, RefCell};
 use std::io;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -22,14 +22,14 @@ use serde::Serialize;
 use crate::audio::AudioOut;
 use crate::console_window::ConsoleWindow;
 use crate::core::audio::Category;
-use crate::core::console::{Console, FatalReport};
+use crate::core::console::{Console, FatalReport, MemoryStatistics};
 use crate::core::diagnostics;
 use crate::core::dialogs::conditions::DialogFunctions;
 use crate::core::display::DisplayColour;
 use crate::core::file_cache;
 use crate::core::input::{Action, Control, Input, Key};
 use crate::core::lights::LightSettings;
-use crate::core::pause::{GlobalClock, Pause};
+use crate::core::pause::GlobalClock;
 use crate::core::sound::Fatal;
 use crate::core::sound::system::Listener;
 use crate::core::texture_quality::{SamplerStates, TextureQuality};
@@ -57,6 +57,7 @@ use crate::script::dialogs::Event as DialogEvent;
 use crate::script::entry_points::{EngineCall, GameScripts};
 use crate::script::loader::Trees;
 use crate::script::simulation_objects::Creation;
+use crate::scripts::Services;
 use crate::startup::{MoviePlayer, MovieSequenceState, Startup};
 use crate::statistics_overlay::{FrameTimes, StatisticsOverlay};
 use crate::talk_window::TalkWindow;
@@ -851,11 +852,18 @@ pub struct App {
     load_ms: Option<f64>,
     /// The latest load's memory figures.
     load_memory: LoadMemory,
+    /// The memory figures of the latest load's end (console-diagnostics.md
+    /// 2.4), until its loading image's frames are over.
+    load_end_memory: Option<MemoryStatistics>,
     /// The files the original has open under the load's last caption, to
     /// the level's end: the file cache's budget at the load's end.
     load_open: Vec<(String, u64)>,
-    /// The settings and bindings (docs/behavior/options-screens.md).
-    console: Console,
+    /// The settings and bindings (docs/behavior/options-screens.md), and
+    /// the pause and caption (sound-weather-ambient.md section 3.1;
+    /// [`App::sync_pause`]), shared with the scripts' engine services
+    /// (script API B), which the app feeds: the device's frames, resets and
+    /// camera, the loading phases and the game type.
+    services: Services,
     /// The menu's sub-screens and boxes, and the saved games.
     screens: MenuScreens,
     /// The screen's own size in pixels, which the resolution list offers.
@@ -882,9 +890,8 @@ pub struct App {
     level_sounds: Option<LevelSounds>,
     /// The sound rules' state kept for the whole run.
     sound_run: SoundRun,
-    /// The pause and the global clock (sound-weather-ambient.md section
-    /// 3.1; [`App::sync_pause`]).
-    pause: Pause,
+    /// The global clock (sound-weather-ambient.md section 3.1), stopped
+    /// while the pause is on.
     global_clock: GlobalClock,
     /// The interface sequence item playing at the last [`App::sync_pause`].
     pause_item: Option<(SequenceId, usize)>,
@@ -1166,6 +1173,13 @@ impl App {
         let stats = StatisticsOverlay::new(&data.system)?;
         // The device is made once the user configuration has run (7.2).
         let samplers = SamplerStates::at_creation(&console);
+        let applied = console.generation();
+        let services = Services::new(console, data.system.clone());
+        // The size of the frames drawn (script API B 3.2).
+        {
+            let device = &mut services.borrow_mut().device;
+            (device.width, device.height) = (video.width, video.height);
+        }
         Ok(Self {
             texture_list,
             samplers,
@@ -1182,8 +1196,8 @@ impl App {
             xr_eye_height: None,
             xr_oversample: 1.0,
             xr_ui_resolution: None,
-            applied: console.generation(),
-            console,
+            applied,
+            services,
             screens: MenuScreens::default(),
             native: video,
             video,
@@ -1195,7 +1209,6 @@ impl App {
             sound_paused: false,
             level_sounds: None,
             sound_run: SoundRun::default(),
-            pause: Pause::default(),
             global_clock: GlobalClock::default(),
             pause_item: None,
             frame_ms: 0,
@@ -1229,6 +1242,7 @@ impl App {
             loaded_since: None,
             load_ms: None,
             load_memory: LoadMemory::default(),
+            load_end_memory: None,
             load_open: Vec::new(),
         })
     }
@@ -1239,7 +1253,8 @@ impl App {
     /// ([`crate::scripts`]). A script error is the original's fatal error
     /// at startup.
     pub fn start_scripts(&mut self, trees: Rc<dyn Trees>) -> io::Result<()> {
-        self.scripts = Some(crate::scripts::start(&self.data, trees, self.video)?);
+        let scripts = crate::scripts::start(&self.data, trees, self.video, &self.services)?;
+        self.scripts = Some(scripts);
         Ok(())
     }
 
@@ -1426,7 +1441,8 @@ impl App {
         };
         let (_, name) = self.saving.remove(i);
         let full = format!("{}{path}", self.screens.saves().folder()).to_lowercase();
-        let log = self.console.log_mut();
+        let mut console = self.services.console_mut();
+        let log = console.log_mut();
         match outcome {
             Ok(()) => {}
             Err(WriteFailure::Open(text)) => log.cannot_write(&full, &text),
@@ -1479,10 +1495,10 @@ impl App {
 
     /// How the menu opens now (title-menu.md section 4.1).
     fn opening(&self, in_game: bool) -> Opening {
-        let last = self.console.last_save();
+        let console = self.services.console();
         Opening {
             in_game,
-            last_save: self.screens.saves().last_save_valid(last),
+            last_save: self.screens.saves().last_save_valid(console.last_save()),
         }
     }
 
@@ -1510,11 +1526,18 @@ impl App {
         input.pad_cursor_frame(time_ms, &targets, !self.pda_map_shown());
         self.update_phase(tree, time_ms, input, audio);
         self.autosave_frame();
+        // The level's camera applies its values to the device scripts see,
+        // once a frame (script API B 3.2), before the scripts' frame.
+        if let Some(Phase::Level { level, .. }) = &self.phase {
+            let (w, h) = (self.video.width, self.video.height);
+            let camera = crate::scripts::device_camera(&level.camera().view, w, h);
+            self.services.borrow_mut().device.apply_camera(camera);
+        }
         self.follow_menu();
         self.alt_f4(input);
         // A line the console executed ended the program (an unknown key
         // name, console-key-bindings.md section 2).
-        if let Some(why) = self.console.take_fatal() {
+        if let Some(why) = self.services.console_mut().take_fatal() {
             self.failed.get_or_insert(why);
         }
         self.run_console_actions(input, audio);
@@ -1522,7 +1545,7 @@ impl App {
         // what the portions left (script API P).
         if let Some(Phase::Level { level, .. }) = &mut self.phase {
             for line in level.take_portion_log() {
-                self.console.log_mut().message(&line);
+                self.services.console_mut().log_mut().message(&line);
             }
         }
         // The scripts' objects and story follow the level's frame (script
@@ -1537,7 +1560,7 @@ impl App {
                         tree,
                         &self.data,
                         self.clock,
-                        self.pause.is_on(),
+                        self.services.paused(),
                     )
                 {
                     self.failed.get_or_insert(e.message);
@@ -1550,7 +1573,7 @@ impl App {
                         level,
                         tree,
                         &self.data,
-                        self.pause.is_on(),
+                        self.services.paused(),
                     )
                 {
                     self.failed.get_or_insert(e.message);
@@ -1578,6 +1601,8 @@ impl App {
                 }
             });
         }
+        // The scripts' `show()` and `hide()` (script API B 2.4).
+        self.services.apply_console_window(&mut self.window);
         // A fatal error the level met, or a placed effect's group
         // (particle-groups.md 2.3): the game ends with it.
         if let Some(Phase::Level { level, .. }) = &mut self.phase {
@@ -1597,9 +1622,7 @@ impl App {
         // The frame's end for the device scripts see (script API B 3.4):
         // its precache phase counts down; the app draws its own loading
         // image over the level's first frames.
-        if let Some(scripts) = &self.scripts {
-            scripts.services().borrow_mut().device.end_frame();
-        }
+        self.services.borrow_mut().device.end_frame();
         input.set_pad_cursor(self.cursor_shown() && !self.screens.typing());
     }
 
@@ -1644,7 +1667,7 @@ impl App {
         } else if active && !self.menu_was_active {
             self.window.menu_opened();
         } else if !active && self.menu_was_active {
-            self.window.menu_closed(&mut self.console);
+            self.window.menu_closed(&mut self.services.console_mut());
         }
         self.menu_was_active = active;
     }
@@ -1660,8 +1683,8 @@ impl App {
         }
         self.alt_f4 = true;
         self.device_destroyed();
-        self.console.log_mut().save();
-        self.save = Some(self.console.save());
+        self.services.console_mut().log_mut().save();
+        self.save = Some(self.services.console().save());
     }
 
     /// A fatal error during play (as sound-ogg-params.md section 5 makes a
@@ -1682,18 +1705,21 @@ impl App {
         // of the game to add (#646). The end through the unhandled
         // exception (3.10) adds no stack trace or system error after a
         // report, and writes the file once more.
-        let log = self.console.log_mut();
-        let argument = [error.as_str()];
-        log.fatal(&FatalReport::message(
-            &argument,
-            "App::fatal",
-            file!(),
-            line!() as i32,
-        ));
-        log.save();
+        {
+            let mut console = self.services.console_mut();
+            let log = console.log_mut();
+            let argument = [error.as_str()];
+            log.fatal(&FatalReport::message(
+                &argument,
+                "App::fatal",
+                file!(),
+                line!() as i32,
+            ));
+            log.save();
+        }
         self.error = Some(error);
-        if let (Some(Phase::Loading { .. }), Some(scripts)) = (&self.phase, &self.scripts) {
-            crate::scripts::load_ended(scripts);
+        if let Some(Phase::Loading { .. }) = &self.phase {
+            crate::scripts::load_ended(&self.services);
         }
         let now = self.clock;
         let title = self.opening(false);
@@ -1746,14 +1772,14 @@ impl App {
         let key = item.map(|(id, (i, _))| (id, i));
         if key != self.pause_item {
             if self.pause_item.is_some() {
-                self.pause.item_ended();
+                self.services.pause_mut().item_ended();
             }
             if let Some((_, (_, state))) = item {
-                self.pause.item_started(state);
+                self.services.pause_mut().item_started(state);
             }
             self.pause_item = key;
         }
-        self.pause.main_menu(menu);
+        self.services.pause_mut().main_menu(menu);
     }
 
     /// What the sound system takes from this frame
@@ -1767,7 +1793,7 @@ impl App {
     /// 3.1). The platform runs the sound system's update. A fatal error of
     /// theirs is returned.
     fn sound_frame(&mut self, tree: &dyn Vfs, audio: &mut dyn AudioOut) -> Result<(), Fatal> {
-        let paused = self.pause.is_on();
+        let paused = self.services.paused();
         self.sound_run
             .frame_time(self.frame_ms as f32 / 1000.0, paused);
         // The player's body sound events of this frame (S17 3, 6), taken
@@ -1787,7 +1813,8 @@ impl App {
         if !self.sound_voices_set {
             self.sound_voices_set = true;
             if let Some(voices) = self
-                .console
+                .services
+                .console()
                 .status("snd_targets")
                 .and_then(|v| v.trim().parse::<usize>().ok())
             {
@@ -1964,7 +1991,7 @@ impl App {
         }
         self.frames += 1;
         // The filtering variables executed since (6.1).
-        self.samplers.follow(&self.console);
+        self.samplers.follow(&self.services.console());
         if let Some(at) = self.loaded_since.take() {
             self.load_ms = Some(time_ms - at);
             let level = match &self.phase {
@@ -1986,17 +2013,11 @@ impl App {
         // frame left it (sound-weather-ambient.md section 3.1). The engine
         // clock starts at the first update and leaves out the hidden page's
         // time, during which the pause is on anyway (focus loss).
-        self.global_clock.frame(self.clock, self.pause.is_on());
+        self.global_clock.frame(self.clock, self.services.paused());
         // The render device as scripts see it moves on with every frame
         // (script API B 3.3; TODO(#934): gap 2's simplest reading).
-        if let Some(scripts) = &self.scripts {
-            let elapsed = self.frame_ms as f32 / 1000.0;
-            (scripts.services().borrow_mut().device).frame(
-                self.global_clock.now(),
-                elapsed,
-                self.pause.is_on(),
-            );
-        }
+        let (elapsed, paused) = (self.frame_ms as f32 / 1000.0, self.services.paused());
+        (self.services.borrow_mut().device).frame(self.global_clock.now(), elapsed, paused);
         let effective_supersample = self.effective_supersample();
         if let Some(Phase::Level { level, .. }) = &mut self.phase {
             // The lamps' clock (hanging-lamps.md 4.3).
@@ -2005,7 +2026,7 @@ impl App {
             // last updated it (without audio output they do not run, #352).
             level_settings(
                 level,
-                &self.console,
+                &self.services.console(),
                 (self.video, effective_supersample),
                 self.sound_run.wind.strength,
             );
@@ -2015,7 +2036,7 @@ impl App {
             // The previous frame's physics timers (physics-world.md 6).
             self.stats.physics_measured(level.take_physics_timers());
             // player-hits.md 3: the immunities follow `g_game_difficulty`.
-            if let Some(difficulty) = self.console.status("g_game_difficulty") {
+            if let Some(difficulty) = self.services.console().status("g_game_difficulty") {
                 level.set_difficulty(&difficulty);
             }
         }
@@ -2043,7 +2064,13 @@ impl App {
                 }
             }
             Phase::Menu(menu) => {
-                let below = (self.window).receiver_frame(&mut self.console, input, now, true, &[]);
+                let below = (self.window).receiver_frame(
+                    &mut self.services.console_mut(),
+                    input,
+                    now,
+                    true,
+                    &[],
+                );
                 let input: &Input = below.as_ref().unwrap_or(input);
                 let out = menu_frame(
                     &mut self.screens,
@@ -2051,7 +2078,7 @@ impl App {
                     tree,
                     data,
                     &mut self.assets,
-                    &mut self.console,
+                    &mut self.services.console_mut(),
                     resolutions,
                     now,
                     input,
@@ -2063,17 +2090,18 @@ impl App {
                 }
                 if out.video_restart {
                     // `vid_restart` (options-screens.md section 5.4).
-                    self.video = video_mode(&self.console);
+                    self.video = video_mode(&self.services.console());
                     if let Some(scripts) = &self.scripts {
                         crate::scripts::set_resolution(scripts, self.video);
                     }
-                    self.supersample = supersample(&self.console);
+                    self.supersample = supersample(&self.services.console());
                     if self.screens.xr_video_mode().is_none() {
                         self.full_screen_request =
-                            display_mode_request(&self.console, self.page_full_screen);
+                            display_mode_request(&self.services.console(), self.page_full_screen);
                     }
                     // A device reset (texture-quality-filtering.md 7.3).
-                    self.samplers.reset(&self.console);
+                    self.samplers.reset(&self.services.console());
+                    self.services.device_reset(self.video);
                     menu.resized(data, self.xr_ui_resolution.unwrap_or(self.video));
                 }
                 if out.sound_restart {
@@ -2085,18 +2113,19 @@ impl App {
                     // The program's normal end (console-log.md 3.3), the
                     // graphics device destroyed (console-diagnostics.md
                     // 2.5).
-                    device_destroyed(&mut self.device_release, &mut self.console);
-                    self.console.log_mut().save();
+                    device_destroyed(&mut self.device_release, &mut self.services.console_mut());
+                    self.services.console_mut().log_mut().save();
                 }
                 if out.store_config || menu.quit_requested() {
                     // Stored when the options screen closes, not only at exit
                     // (our choice: a browser tab is usually closed without
                     // the game's shutdown).
-                    self.save = Some(self.console.save());
+                    self.save = Some(self.services.console().save());
                 }
                 if let Some(difficulty) = out.new_game {
                     // level-loading.md section 2.1.
-                    self.console
+                    self.services
+                        .console_mut()
                         .exec(&format!("g_game_difficulty {difficulty}"));
                     // What the menu music does while loading is not
                     // established (loading-screen.md section 6); it stops.
@@ -2114,15 +2143,16 @@ impl App {
                     self.server_options = crate::scripts::SERVER_OPTIONS.to_owned();
                     // The device is reset as the menu goes, before the
                     // level is made (texture-quality-filtering.md 8.1).
-                    self.samplers.reset(&self.console);
+                    self.samplers.reset(&self.services.console());
+                    self.services.device_reset(self.video);
                     self.loads += 1;
-                    if let Some(scripts) = &mut self.scripts {
-                        if let Err(e) = crate::scripts::level_ended(scripts) {
-                            self.failed.get_or_insert(e.message);
-                            return;
-                        }
-                        crate::scripts::new_game(scripts, &self.server_options);
+                    if let Some(scripts) = &mut self.scripts
+                        && let Err(e) = crate::scripts::level_ended(scripts)
+                    {
+                        self.failed.get_or_insert(e.message);
+                        return;
                     }
+                    crate::scripts::new_game(&self.services, &self.server_options);
                 }
             }
             Phase::Loading { stages, save, .. } => {
@@ -2149,7 +2179,8 @@ impl App {
                         // The first caption begins as the load does.
                         self.phase_started = Some(time_ms);
                         let memory = self
-                            .console
+                            .services
+                            .console_mut()
                             .phase_caption(0, &loading.screen().state().caption);
                         file_cache::begin_load();
                         self.load_memory = LoadMemory {
@@ -2180,7 +2211,9 @@ impl App {
                             return;
                         }
                         let captions = loading.screen().state().captions;
-                        loading.set_physics_settings(PhysicsSettings::from_console(&self.console));
+                        loading.set_physics_settings(PhysicsSettings::from_console(
+                            &self.services.console(),
+                        ));
                         let ran = loading.runs_work().then(|| loading.stage());
                         let step = loading.step(tree, data, now);
                         // Reading a save fails as the original's does: the
@@ -2219,7 +2252,7 @@ impl App {
                         // platform reports it ([`App::save_written`]).
                         if step.is_ok() && ran == Some(Stage::CreatingNewGame) && !loads_save {
                             let name = (self.server_options.split('/').next()).unwrap_or_default();
-                            self.console.set_last_save(name);
+                            self.services.console_mut().set_last_save(name);
                             match loading.new_game_save().and_then(|s| s.write()) {
                                 Ok(bytes) => {
                                     let path = save_path(name);
@@ -2256,7 +2289,10 @@ impl App {
                             // The phase timer restarts whenever the global
                             // timer runs; here it always does (#619).
                             let ms = phase_ms(&mut self.phase_started, time_ms);
-                            let memory = self.console.phase_caption(ms, &screen.caption);
+                            let memory = self
+                                .services
+                                .console_mut()
+                                .phase_caption(ms, &screen.caption);
                             (self.load_memory.captions)
                                 .push((loading.stage().caption_id(), memory.cmem));
                             (self.load_memory.file_cache)
@@ -2268,8 +2304,15 @@ impl App {
                         step.map(|level| level.map(|l| (l, loading.screen().clone())))
                     }
                 };
-                if let (Ok(Some(_)) | Err(_), Some(scripts)) = (&step, &self.scripts) {
-                    crate::scripts::load_ended(scripts);
+                if let Ok(Some(_)) | Err(_) = &step {
+                    // The load ends (console-diagnostics.md 2.4): the phase
+                    // pair, then the last loading phase closes, which runs
+                    // `stat_memory` (script API B 4.1).
+                    let ms = phase_ms(&mut self.phase_started, time_ms);
+                    self.phase_started = None;
+                    let memory = self.services.console_mut().phase_ended(ms);
+                    self.load_end_memory = Some(memory);
+                    crate::scripts::load_ended(&self.services);
                 }
                 match step {
                     Ok(None) => {}
@@ -2350,7 +2393,13 @@ impl App {
                 // screens and boxes included (save-load-screens.md section 2),
                 // and covers the world.
                 level.covered_paused(now);
-                let below = (self.window).receiver_frame(&mut self.console, input, now, true, &[]);
+                let below = (self.window).receiver_frame(
+                    &mut self.services.console_mut(),
+                    input,
+                    now,
+                    true,
+                    &[],
+                );
                 let input: &Input = below.as_ref().unwrap_or(input);
                 let out = menu_frame(
                     &mut self.screens,
@@ -2358,7 +2407,7 @@ impl App {
                     tree,
                     data,
                     &mut self.assets,
-                    &mut self.console,
+                    &mut self.services.console_mut(),
                     resolutions,
                     now,
                     input,
@@ -2369,17 +2418,18 @@ impl App {
                     self.failed.get_or_insert(error.clone());
                 }
                 if out.video_restart {
-                    self.video = video_mode(&self.console);
+                    self.video = video_mode(&self.services.console());
                     if let Some(scripts) = &self.scripts {
                         crate::scripts::set_resolution(scripts, self.video);
                     }
-                    self.supersample = supersample(&self.console);
+                    self.supersample = supersample(&self.services.console());
                     if self.screens.xr_video_mode().is_none() {
                         self.full_screen_request =
-                            display_mode_request(&self.console, self.page_full_screen);
+                            display_mode_request(&self.services.console(), self.page_full_screen);
                     }
                     // A device reset (texture-quality-filtering.md 7.3).
-                    self.samplers.reset(&self.console);
+                    self.samplers.reset(&self.services.console());
+                    self.services.device_reset(self.video);
                     menu.resized(data, self.xr_ui_resolution.unwrap_or(self.video));
                 }
                 if out.sound_restart {
@@ -2388,11 +2438,11 @@ impl App {
                     self.sound_voices_set = false;
                 }
                 if menu.quit_requested() {
-                    device_destroyed(&mut self.device_release, &mut self.console);
-                    self.console.log_mut().save();
+                    device_destroyed(&mut self.device_release, &mut self.services.console_mut());
+                    self.services.console_mut().log_mut().save();
                 }
                 if out.store_config || menu.quit_requested() {
-                    self.save = Some(self.console.save());
+                    self.save = Some(self.services.console().save());
                 }
                 // An Escape that follows a lost pointer lock in the same
                 // frame or the next is the one the browser used to leave the
@@ -2438,11 +2488,10 @@ impl App {
                 if let Some(o) = overlay.take() {
                     *overlay = o.next_frame(audio);
                     if overlay.is_none() {
-                        // The loading screen finishes
+                        // The loading image's frames are over: the load's
+                        // figures, its memory those of its end
                         // (console-diagnostics.md 2.4).
-                        let ms = phase_ms(&mut self.phase_started, time_ms);
-                        self.phase_started = None;
-                        let memory = self.console.load_ended(ms);
+                        let memory = self.load_end_memory.take().unwrap_or_default();
                         let open = std::mem::take(&mut self.load_open);
                         (self.load_memory.file_cache).push(file_cache_figure(&open));
                         let held = file_cache::Window {
@@ -2500,7 +2549,7 @@ impl App {
                 // screen included (console-window.md section 1).
                 let resume = resumed_controls(level.controls());
                 let mut below = (self.window).receiver_frame(
-                    &mut self.console,
+                    &mut self.services.console_mut(),
                     input,
                     now,
                     overlay.is_none(),
@@ -2549,7 +2598,7 @@ impl App {
                     let use_pressed = (input.device_changes().iter()).any(|&(c, pressed)| {
                         pressed && matches!(c, Control::Key(k) if keys.use_keys.contains(&k))
                     });
-                    let paused = self.pause.is_on();
+                    let paused = self.services.paused();
                     let asked = screen.input(data, input, &keys, use_pressed, paused, now);
                     let scripts = self.scripts.as_mut().map(GameScripts::scripts);
                     let functions = &mut ScriptFunctions(scripts);
@@ -2643,12 +2692,12 @@ impl App {
                         now,
                         global_ms: self.global_clock.now(),
                         input,
-                        paused: self.pause.is_on(),
+                        paused: self.services.paused(),
                         alive: level.character().is_some_and(|c| c.conditions.alive()),
                         player: Some(player),
                     });
                     for line in window.take_log() {
-                        self.console.log_mut().message(&line);
+                        self.services.console_mut().log_mut().message(&line);
                     }
                     level.controls_mut().keys_only = Some(window.kept(&keys));
                     level.give_player(&window.take_portions());
@@ -2667,9 +2716,10 @@ impl App {
                 // player's controls live, the pause off and no window open
                 // (console-key-bindings.md section 5, rule 3; under the
                 // loading image the game is not running yet, our reading).
-                if overlay.is_none() && !self.pause.is_on() {
+                if overlay.is_none() && !self.services.paused() {
                     let alive = level.character().is_some_and(|c| c.conditions.alive());
-                    self.console_touched |= run_bound_lines(&mut self.console, input, alive);
+                    self.console_touched |=
+                        run_bound_lines(&mut self.services.console_mut(), input, alive);
                 }
                 level.update(now, input);
                 // Pointer lock lost while the controls are live opens the menu
@@ -2713,7 +2763,7 @@ impl App {
                         }
                     }
                 } else if let Some(pda) = pda.as_deref_mut()
-                    && !self.pause.is_on()
+                    && !self.services.paused()
                     && level.character().is_some_and(|c| c.conditions.alive())
                     && let Some(tab) = level.controls().pda_pressed(input)
                 {
@@ -2853,9 +2903,12 @@ impl App {
     pub fn set_xr_video_mode(&mut self, eye_resolution: Option<Resolution>) {
         self.screens.set_xr_video_mode(eye_resolution);
         if eye_resolution.is_none() {
-            self.supersample = supersample(&self.console);
-            self.screens
-                .sync_flat_video_controls(&self.data, &self.console, self.native);
+            self.supersample = supersample(&self.services.console());
+            self.screens.sync_flat_video_controls(
+                &self.data,
+                &self.services.console(),
+                self.native,
+            );
         }
         let effective = self.effective_supersample();
         if let Some(Phase::Level { level, .. }) = &mut self.phase {
@@ -2885,7 +2938,7 @@ impl App {
             self.shown = true;
             // Regaining the input focus (sound-weather-ambient.md section
             // 3.1): off unless it was on when the focus was lost.
-            self.pause.focus(true);
+            self.services.pause_mut().focus(true);
             return;
         }
         let in_game = self.opening(true);
@@ -2910,7 +2963,7 @@ impl App {
         // it opens, so the menu remembers the pause off and the return
         // leaves it on until the menu closes.
         self.sync_pause();
-        self.pause.focus(false);
+        self.services.pause_mut().focus(false);
     }
 
     /// Whether the page is hidden ([`App::set_hidden`]).
@@ -2922,9 +2975,9 @@ impl App {
     /// settings the next level uses, and the sound volumes at once.
     fn after_update(&mut self, audio: &mut dyn AudioOut) {
         if std::mem::take(&mut self.console_touched) {
-            let generation = self.console.generation();
+            let generation = self.services.console().generation();
             if generation != self.applied {
-                self.data.apply(&self.console);
+                self.data.apply(&self.services.console());
                 self.applied = generation;
                 // Settings changed in the menu during a game reach the
                 // running level: mouse_sens, mouse_invert, g_always_run and
@@ -2935,8 +2988,8 @@ impl App {
             }
         }
         let volumes = [
-            self.console.number("snd_volume_eff"),
-            self.console.number("snd_volume_music"),
+            self.services.console().number("snd_volume_eff"),
+            self.services.console().number("snd_volume_music"),
         ];
         if self.volumes != Some(volumes) {
             audio.set_volume(Category::Effects, volumes[0]);
@@ -2960,26 +3013,31 @@ impl App {
     /// Sets `r__supersample` to `value` and applies it, as a video restart
     /// would (tests).
     pub fn set_supersample(&mut self, value: u32) {
-        self.console.exec(&format!("r__supersample {value}"));
-        self.supersample = supersample(&self.console);
+        self.services
+            .console_mut()
+            .exec(&format!("r__supersample {value}"));
+        self.supersample = supersample(&self.services.console());
     }
 
     /// Sets `vid_mode` to `mode` and applies it as the options screen's
     /// `vid_restart` does (options-screens.md 5.4, display-mode.md A.9):
     /// for tests and measurements (the frame's cost at a given size).
     pub fn set_video_mode(&mut self, mode: Resolution) {
-        self.console
+        self.services
+            .console_mut()
             .exec(&format!("vid_mode {}x{}", mode.width, mode.height));
-        self.video = video_mode(&self.console);
+        self.video = video_mode(&self.services.console());
         if let Some(scripts) = &self.scripts {
             crate::scripts::set_resolution(scripts, self.video);
         }
-        self.supersample = supersample(&self.console);
+        self.supersample = supersample(&self.services.console());
         if self.xr_video_mode().is_none() {
-            self.full_screen_request = display_mode_request(&self.console, self.page_full_screen);
+            self.full_screen_request =
+                display_mode_request(&self.services.console(), self.page_full_screen);
         }
         // A device reset (texture-quality-filtering.md 7.3).
-        self.samplers.reset(&self.console);
+        self.samplers.reset(&self.services.console());
+        self.services.device_reset(self.video);
         let ui_video = self.ui_video();
         match &mut self.phase {
             Some(Phase::Menu(menu)) => menu.resized(&self.data, ui_video),
@@ -3001,7 +3059,7 @@ impl App {
     /// At a normal exit: the graphics resources released, then the
     /// resource manager's lines (console-diagnostics.md 2.5).
     pub(crate) fn device_destroyed(&mut self) {
-        device_destroyed(&mut self.device_release, &mut self.console);
+        device_destroyed(&mut self.device_release, &mut self.services.console_mut());
     }
 
     /// The user configuration file to store (section 12.3), once asked for:
@@ -3014,7 +3072,7 @@ impl App {
     /// console is set up, by `flush` and `clear_log`, when the player quits
     /// and at a fatal error (3.3), for the platform to store.
     pub fn take_log_file(&mut self) -> Option<Vec<u8>> {
-        self.console.log_mut().take_file()
+        self.services.console_mut().log_mut().take_file()
     }
 
     /// Incremental `xray_player.log` bytes (and any `clear_log` reset) appended
@@ -3022,14 +3080,17 @@ impl App {
     pub fn take_session_log_delta(
         &mut self,
     ) -> Option<volya_engine_core::console::SessionLogDelta> {
-        self.console.log_mut().take_session_delta()
+        self.services.console_mut().log_mut().take_session_delta()
     }
 
     /// A write of the log file at `path` (its full path in lower case)
     /// could not open it, for `error` (console-log.md 3.9): the log says
     /// so, and the game goes on.
     pub fn log_file_not_written(&mut self, path: &str, error: &str) {
-        self.console.log_mut().cannot_write(path, error);
+        self.services
+            .console_mut()
+            .log_mut()
+            .cannot_write(path, error);
     }
 
     /// The page is in the browser's full screen (`on`) or not, or can't be
@@ -3041,9 +3102,14 @@ impl App {
     pub fn set_full_screen(&mut self, on: bool, supported: bool) {
         self.screens.set_full_screen_supported(supported);
         self.page_full_screen = supported.then_some(on);
-        if supported && self.xr_video_mode().is_none() && self.console.on("rs_fullscreen") != on {
+        if supported
+            && self.xr_video_mode().is_none()
+            && self.services.console().on("rs_fullscreen") != on
+        {
             let value = if on { "on" } else { "off" };
-            self.console.exec(&format!("rs_fullscreen {value}"));
+            self.services
+                .console_mut()
+                .exec(&format!("rs_fullscreen {value}"));
         }
     }
 
@@ -3055,14 +3121,14 @@ impl App {
     /// `texture_lod` and its list as a texture loaded now uses them
     /// (texture-quality-filtering.md 1).
     pub fn texture_quality(&self) -> TextureQuality {
-        let lod = self.console.number("texture_lod").max(0.0) as u32;
+        let lod = self.services.console().number("texture_lod").max(0.0) as u32;
         TextureQuality::new(lod, self.texture_list.clone())
     }
 
     /// Executes a console command, as a program's line (tests); an action
     /// runs at the next update.
     pub fn exec(&mut self, line: &str) {
-        self.console.exec(line);
+        self.services.console_mut().exec(line);
     }
 
     /// The latest load's memory figures.
@@ -3071,8 +3137,13 @@ impl App {
     }
 
     /// The console's settings.
-    pub fn console(&self) -> &Console {
-        &self.console
+    pub fn console(&self) -> Ref<'_, Console> {
+        self.services.console()
+    }
+
+    /// The engine state shared with the scripts' engine services.
+    pub fn services(&self) -> &Services {
+        &self.services
     }
 
     /// The frame at the current clock for `resolution`. An error is fatal
@@ -3086,14 +3157,14 @@ impl App {
         let mut scene = self.compose_scene(tree, resolution);
         // display-gamma.md: the ramp of the display colour settings acts
         // on everything presented.
-        let colour = DisplayColour::of(&self.console);
+        let colour = DisplayColour::of(&self.services.console());
         if self.ramp.is_none_or(|(c, _)| c != colour) {
             self.ramp = Some((colour, colour.ramp()));
         }
         if let Ok(scene) = &mut scene {
             frame_settings(
                 scene,
-                &self.console,
+                &self.services.console(),
                 self.effective_supersample(),
                 &self.samplers,
                 self.texture_quality(),
@@ -3109,7 +3180,7 @@ impl App {
                 tree,
                 &self.data,
                 &mut self.assets,
-                &self.console,
+                &self.services.console(),
                 scene,
                 half,
             );
@@ -3119,7 +3190,7 @@ impl App {
         }
         // display-mode.md B.1: over everything of the frame, measured only
         // while on.
-        if self.console.on("rs_stats")
+        if self.services.console().on("rs_stats")
             && let Ok(scene) = &mut scene
         {
             let camera = match &self.phase {
@@ -3745,10 +3816,10 @@ mod tests {
         app.update(&tree, 5000.0, &mut input, &mut audio);
         let scene = app.scene(&tree, Resolution::new(1024, 768)).unwrap();
         assert_eq!(scene.ramp.map(|r| [r[0], r[128]]), Some([8192, 41088]));
-        app.console.exec("rs_c_brightness 1");
+        app.services.console_mut().exec("rs_c_brightness 1");
         let scene = app.scene(&tree, Resolution::new(1024, 768)).unwrap();
         assert_eq!(scene.ramp, None);
-        app.console.exec("rs_c_gamma 0.5");
+        app.services.console_mut().exec("rs_c_gamma 0.5");
         let scene = app.scene(&tree, Resolution::new(1024, 768)).unwrap();
         assert_eq!(scene.ramp.map(|r| r[64]), Some(4128));
     }
@@ -3846,6 +3917,16 @@ mod tests {
             } => (l.captions, l.caption),
             s => panic!("not loading: {s:?}"),
         };
+        // Script API B 4.1, 4.5: the level start's loading phase is open,
+        // and the game type the New Game's option gives.
+        {
+            let services = app.services().borrow();
+            assert!(!services.app_ready());
+            assert_eq!(
+                services.game_type,
+                crate::script::services::GameType::Single
+            );
+        }
         app.update(&tree, 40.0, &mut input, &mut audio);
         assert_eq!(caption(&app), (1, "Кэширование объектов...".into()));
         // console-diagnostics.md 2.4: each caption's phase lines.
@@ -3896,6 +3977,24 @@ mod tests {
         };
         assert!(menu.error.clone().unwrap().contains("spawn"), "error");
         assert_eq!(menu.menu.list, "menu_main");
+        // The load ended: its phase pair, then the level start's loading
+        // phase, the last, closes, running `stat_memory` once
+        // (console-diagnostics.md 2.4, script API B 4.1).
+        let log = app.console().log().to_vec();
+        let pair = log
+            .iter()
+            .rposition(|l| l.starts_with("* phase time: "))
+            .unwrap();
+        assert_eq!(log[pair - 1], "st_creating_new_game...");
+        assert_eq!(log[pair + 1], "* phase cmem: 0 K");
+        assert!(
+            log[pair + 2].starts_with("* [win32]: "),
+            "{:?}",
+            &log[pair..]
+        );
+        let runs = log[pair..].iter().filter(|l| l.starts_with("* [win32]: "));
+        assert_eq!(runs.count(), 1);
+        assert!(app.services().borrow().app_ready());
         assert!(audio.master_gains.is_empty(), "never muted");
 
         // A later New Game of the same type skips prefetching.
@@ -4116,7 +4215,7 @@ mod tests {
             _ => panic!("not in a level"),
         };
         assert_eq!(far(&app), 100.0);
-        app.console.exec("rs_vis_distance 0.5");
+        app.services.console_mut().exec("rs_vis_distance 0.5");
         app.update(&tree, 32.0, &mut input, &mut audio);
         assert_eq!(far(&app), 50.0);
     }
@@ -4134,7 +4233,7 @@ mod tests {
         let Some(Phase::Level { level, .. }) = &app.phase else {
             panic!("not in a level");
         };
-        let [lod, a, b] = geometry_lod(&app.console);
+        let [lod, a, b] = geometry_lod(&app.services.console());
         let fov = crate::core::camera::FOV_Y_DEGREES;
         let expected = volya_engine_formats::level::Thresholds::new(1920, 1080, fov, lod, a, b);
         assert_eq!(level.visibility().thresholds(), Some(&expected));
@@ -4145,12 +4244,12 @@ mod tests {
     #[test]
     fn r1_lmodel_lerp_is_read() {
         let tree = fixture::tree();
-        let mut app = App::new(fixture::data(&tree)).unwrap();
-        assert_eq!(lmodel_lerp(&app.console), 0.1);
-        app.console.exec("r1_lmodel_lerp 0.25");
-        assert_eq!(lmodel_lerp(&app.console), 0.25);
-        app.console.exec("r1_lmodel_lerp 1");
-        assert_eq!(lmodel_lerp(&app.console), 0.25);
+        let app = App::new(fixture::data(&tree)).unwrap();
+        assert_eq!(lmodel_lerp(&app.services.console()), 0.1);
+        app.services.console_mut().exec("r1_lmodel_lerp 0.25");
+        assert_eq!(lmodel_lerp(&app.services.console()), 0.25);
+        app.services.console_mut().exec("r1_lmodel_lerp 1");
+        assert_eq!(lmodel_lerp(&app.services.console()), 0.25);
     }
 
     /// `rs_fullscreen` is the page's full screen (our deviation): it
@@ -4161,14 +4260,15 @@ mod tests {
         let tree = fixture::tree();
         let mut app = App::new(fixture::data(&tree)).unwrap();
         app.set_full_screen(false, true);
-        assert!(!app.console.on("rs_fullscreen"));
-        app.console.exec("rs_fullscreen on");
-        let request = |app: &App| display_mode_request(&app.console, app.page_full_screen);
+        assert!(!app.services.console().on("rs_fullscreen"));
+        app.services.console_mut().exec("rs_fullscreen on");
+        let request =
+            |app: &App| display_mode_request(&app.services.console(), app.page_full_screen);
         assert_eq!(request(&app), Some(true));
         app.set_full_screen(true, true);
         assert_eq!(request(&app), None);
         app.set_full_screen(false, false);
-        assert!(app.console.on("rs_fullscreen"), "kept");
+        assert!(app.services.console().on("rs_fullscreen"), "kept");
         assert_eq!(request(&app), None);
     }
 
@@ -4265,7 +4365,7 @@ mod tests {
         app.save_written("a.sav", Ok(()));
         let denied = WriteFailure::Open("Permission denied".into());
         app.save_written("b.sav", Err(denied));
-        let log = app.console().log();
+        let log = app.console().log().to_vec();
         assert_eq!(
             log.iter().rev().take(3).rev().collect::<Vec<_>>(),
             [
@@ -5274,14 +5374,14 @@ mod tests {
         // The fixture's logo items have no `pause_state`: the clock runs.
         app.update(&tree, 1100.0, &mut input, &mut audio);
         assert_eq!(app.global_clock.now(), 100);
-        assert!(!app.pause.is_on());
+        assert!(!app.services.paused());
         for at in [1200.0, 1300.0] {
             press(&mut input, Key::Escape);
             app.update(&tree, at, &mut input, &mut audio);
             input.end_frame();
         }
         assert!(matches!(app.state(), AppState::Menu { .. }));
-        assert!(app.pause.is_on(), "the main menu");
+        assert!(app.services.paused(), "the main menu");
         app.update(&tree, 9300.0, &mut input, &mut audio);
         assert_eq!(app.global_clock.now(), 300);
     }
@@ -5300,25 +5400,25 @@ mod tests {
         // The menu: on from its opening to its closing.
         press(&mut input, Key::Escape);
         assert_eq!(frame(&mut app, &mut input, 16.0), start + 1016);
-        assert!(menu_open(&app) && app.pause.is_on());
+        assert!(menu_open(&app) && app.services.paused());
         assert_eq!(frame(&mut app, &mut input, 5000.0), start + 1016);
         press(&mut input, Key::Escape);
         frame(&mut app, &mut input, 16.0);
-        assert!(!menu_open(&app) && !app.pause.is_on());
+        assert!(!menu_open(&app) && !app.services.paused());
         assert_eq!(frame(&mut app, &mut input, 16.0), start + 1032);
         // Hidden (focus lost): the menu opens and the pause is on; shown
         // again (focus back), the menu holds it until it closes.
         app.set_hidden(true, &input, &mut FakeAudio::default());
-        assert!(app.pause.is_on());
+        assert!(app.services.paused());
         app.set_hidden(false, &input, &mut FakeAudio::default());
-        assert!(app.pause.is_on());
+        assert!(app.services.paused());
         for _ in 0..3 {
             frame(&mut app, &mut input, 16.0);
         }
         assert_eq!(app.global_clock.now(), start + 1032);
         press(&mut input, Key::Escape);
         frame(&mut app, &mut input, 16.0);
-        assert!(!app.pause.is_on());
+        assert!(!app.services.paused());
         let now = frame(&mut app, &mut input, 16.0);
         // The intro's `pause_state` on item: on while it plays.
         if let Some(Phase::Level { intro, .. }) = &mut app.phase {
@@ -5326,11 +5426,11 @@ mod tests {
             intro.player = Some(MoviePlayer::new(app.clock));
         }
         assert_eq!(frame(&mut app, &mut input, 16.0), now + 16);
-        assert!(app.pause.is_on());
+        assert!(app.services.paused());
         assert_eq!(frame(&mut app, &mut input, 1000.0), now + 16);
         press(&mut input, Key::Escape);
         frame(&mut app, &mut input, 16.0);
-        assert!(!app.pause.is_on(), "the intro skipped");
+        assert!(!app.services.paused(), "the intro skipped");
         assert_eq!(frame(&mut app, &mut input, 16.0), now + 32);
     }
 
@@ -5527,7 +5627,7 @@ mod tests {
         app.update(&tree, 32.0, &mut input, &mut audio);
         assert!(matches!(app.state(), AppState::Menu { .. }));
         // The report, then the log file (console-log.md 3.3, 3.8).
-        let log = app.console().log();
+        let log = app.console().log().to_vec();
         assert_eq!(log[log.len() - 3], "[error]Arguments     : x: fatal");
         assert!(
             app.take_log_file()
@@ -5586,7 +5686,7 @@ mod tests {
             "g_always_run off",
             "bind forward kT",
         ] {
-            app.console.exec(line);
+            app.services.console_mut().exec(line);
         }
         app.update(&tree, 48.0, &mut input, &mut audio);
         let Some(Phase::Level { level, .. }) = &app.phase else {
@@ -5776,5 +5876,160 @@ mod tests {
         input.end_frame();
         assert!(!menu_open(&app));
         assert_eq!(app.scene(&tree, flat).unwrap().presentation.supersample, 2);
+    }
+
+    /// A game script state with the engine services over the app's (script
+    /// API B), on the fixture's files.
+    fn services_state(app: &App) -> crate::script::loader::Scripts {
+        use crate::script::loader::{Prefix, Scripts};
+        struct Files(fixture::MemVfs);
+        impl Trees for Files {
+            fn with_trees(&self, f: &mut dyn FnMut(&dyn Vfs, &dyn Vfs)) -> io::Result<()> {
+                f(&self.0, &self.0);
+                Ok(())
+            }
+        }
+        let trees = Rc::new(Files(fixture::tree()));
+        let mut s = Scripts::new(trees, &app.data.aliases, Prefix::Default).unwrap();
+        (s.register_engine_services(Rc::clone(app.services.shared()))).unwrap();
+        s
+    }
+
+    fn numbers(s: &mut crate::script::loader::Scripts, code: &[u8]) -> Vec<f64> {
+        let values = s.exec("=test", code).unwrap();
+        (values.iter())
+            .map(|v| match v {
+                crate::script::Value::Number(n) => *n,
+                v => panic!("not a number: {v:?}"),
+            })
+            .collect()
+    }
+
+    /// Script API B 2.1, 2.2, 2.5: the scripts' console is the app's: a line
+    /// they execute sets the app's setting, without the echo, an action
+    /// reaches the app (here `main_menu on`), and the getters read the app's
+    /// values.
+    #[test]
+    fn the_scripts_console_is_the_apps() {
+        let (tree, mut app, mut input, mut audio) = in_level();
+        let mut s = services_state(&app);
+        (s.exec("=test", b"get_console():execute('r1_lmodel_lerp 0.25')")).unwrap();
+        assert_eq!(app.console().number("r1_lmodel_lerp"), 0.25);
+        assert!(!app.console().log().iter().any(|l| l.starts_with("~ ")));
+        app.services.console_mut().exec("rs_vis_distance 0.5");
+        let read = b"return get_console():get_float('rs_vis_distance')";
+        assert_eq!(numbers(&mut s, read), [0.5]);
+        (s.exec("=test", b"get_console():execute('main_menu on')")).unwrap();
+        assert!(!menu_open(&app));
+        app.update(&tree, 32.0, &mut input, &mut audio);
+        assert!(menu_open(&app), "the action reached the app");
+    }
+
+    /// Script API B 2.4: `show()` opens the console window (console-window.md
+    /// 1), `hide()` closes it (2), in order, applied by the app's next
+    /// update; closing a closed one does nothing.
+    #[test]
+    fn the_scripts_show_and_hide_the_console_window() {
+        let (tree, mut app, mut input, mut audio) = in_level();
+        let mut s = services_state(&app);
+        (s.exec("=test", b"get_console():show()")).unwrap();
+        assert!(!app.console_open(), "applied by the update");
+        app.update(&tree, 32.0, &mut input, &mut audio);
+        assert!(app.console_open());
+        (s.exec("=test", b"local c = get_console() c:show() c:hide()")).unwrap();
+        app.update(&tree, 48.0, &mut input, &mut audio);
+        assert!(!app.console_open(), "open, then closed");
+        (s.exec("=test", b"get_console():hide()")).unwrap();
+        app.update(&tree, 64.0, &mut input, &mut audio);
+        assert!(!app.console_open());
+        (s.exec("=test", b"get_console():hide() get_console():show()")).unwrap();
+        app.update(&tree, 80.0, &mut input, &mut audio);
+        assert!(app.console_open());
+    }
+
+    /// Script API B 3.5: the device pause is the app's pause: the global
+    /// clock stands still under `pause(true)`, which sets the caption's flag
+    /// (the pause was off), until `pause(false)`; `is_paused()` reads the
+    /// main menu's pause too.
+    #[test]
+    fn the_device_pause_is_the_apps_pause() {
+        let (tree, mut app, mut input, mut audio) = in_level();
+        let mut s = services_state(&app);
+        let mut at = 16.0;
+        let mut frame = |app: &mut App, input: &mut Input, ms: f64| {
+            at += ms;
+            app.update(&tree, at, input, &mut audio);
+            input.end_frame();
+            app.global_clock.now()
+        };
+        let paused = |s: &mut crate::script::loader::Scripts| {
+            s.exec("=test", b"return device():is_paused()").unwrap()
+        };
+        assert_eq!(paused(&mut s), [false.into()]);
+        assert!(!app.services.pause_caption());
+        (s.exec("=test", b"device():pause(true)")).unwrap();
+        assert!(app.services.paused() && app.services.pause_caption());
+        let now = frame(&mut app, &mut input, 16.0);
+        assert_eq!(frame(&mut app, &mut input, 1000.0), now, "the clock stands");
+        assert_eq!(paused(&mut s), [true.into()]);
+        (s.exec("=test", b"device():pause(false)")).unwrap();
+        assert!(!app.services.paused() && !app.services.pause_caption());
+        assert_eq!(frame(&mut app, &mut input, 16.0), now + 16);
+        press(&mut input, Key::Escape);
+        frame(&mut app, &mut input, 16.0);
+        assert!(menu_open(&app));
+        assert_eq!(paused(&mut s), [true.into()], "the menu's pause");
+    }
+
+    /// Script API B 3.2 to 3.4: `width` and `height` are the frames' size; a
+    /// video-device reset sets them from `vid_mode` (display-mode.md A.5)
+    /// and asks for a precache phase of 20 frames, which counts down at
+    /// every frame's end; `frame` counts the frames.
+    #[test]
+    fn a_video_device_reset_reaches_the_device() {
+        let (tree, mut app, mut input, mut audio) = in_level();
+        let mut s = services_state(&app);
+        let device = b"local d = device() return d.width, d.height, d.precache_frame, d.frame";
+        let video = app.video_mode();
+        let first = numbers(&mut s, device);
+        let size = [video.width as f64, video.height as f64];
+        assert_eq!(first[..3], [size[0], size[1], 0.0]);
+        app.set_video_mode(Resolution::new(800, 600));
+        assert_eq!(app.video_mode(), Resolution::new(800, 600));
+        assert_eq!(numbers(&mut s, device)[..3], [800.0, 600.0, 20.0]);
+        app.update(&tree, 32.0, &mut input, &mut audio);
+        assert_eq!(numbers(&mut s, device)[2..], [19.0, first[3] + 1.0]);
+    }
+
+    /// Script API B 3.2: the level's camera reaches the device every frame:
+    /// its eye, directions, field of view and projection aspect factor.
+    #[test]
+    fn the_level_camera_reaches_the_device() {
+        let (tree, mut app, mut input, mut audio) = in_level();
+        let mut s = services_state(&app);
+        let angles = crate::core::camera::Angles {
+            yaw: 0.5,
+            pitch: 0.25,
+            roll: 0.0,
+        };
+        (app.level_mut().unwrap()).set_camera([3.0, 4.0, 5.0], angles);
+        app.update(&tree, 32.0, &mut input, &mut audio);
+        let view = app.level().unwrap().camera().view;
+        let read = b"local d = device() local p, f, t, r = d.cam_pos, d.cam_dir, d.cam_top, \
+            d.cam_right return p.x, p.y, p.z, f.x, f.y, f.z, t.x, t.y, t.z, r.x, r.y, r.z, d.fov, \
+            d.aspect_ratio";
+        let n = numbers(&mut s, read);
+        let f = |v: [f32; 3]| v.map(f64::from);
+        assert_eq!(n[0..3], f(view.eye));
+        assert_eq!(n[3..6], f(view.direction));
+        assert_eq!(n[6..9], f(view.up));
+        let video = app.video_mode();
+        let aspect = crate::core::camera::aspect_factor(video.width, video.height);
+        assert_eq!(n[12..], [f64::from(view.fov_y_degrees), f64::from(aspect)]);
+        // The right direction: a unit vector across the forward and up ones.
+        let dot = |a: &[f64], b: &[f64]| a.iter().zip(b).map(|(x, y)| x * y).sum::<f64>();
+        assert!(dot(&n[9..12], &n[3..6]).abs() < 1e-5);
+        assert!(dot(&n[9..12], &n[6..9]).abs() < 1e-5);
+        assert!((dot(&n[9..12], &n[9..12]) - 1.0).abs() < 1e-5);
     }
 }

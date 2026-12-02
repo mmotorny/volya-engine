@@ -334,13 +334,13 @@ pub async fn launch() -> Result<serde_json::Value, JsValue> {
     let values = settings(&app);
     log_settings(&values);
     crate::input::set_render(Some(app.video_mode()));
+    let generations = {
+        let console = app.console();
+        (console.generation(), console.untyped_generation())
+    };
     RUNNING.with(|r| {
         *r.borrow_mut() = Some(Running {
-            settings: (
-                app.console().generation(),
-                app.console().untyped_generation(),
-                values,
-            ),
+            settings: (generations.0, generations.1, values),
             app,
             voices: Vec::new(),
         })
@@ -651,8 +651,10 @@ pub fn frame(time: f64) {
         // A command took effect: the settings again where they changed,
         // unless only typed commands changed them, which the game's log
         // records (`~ <line>`, docs/architecture/diagnostics.md).
-        let console = app.console();
-        let (generation, untyped) = (console.generation(), console.untyped_generation());
+        let (generation, untyped) = {
+            let console = app.console();
+            (console.generation(), console.untyped_generation())
+        };
         if logged.0 != generation {
             let values = settings(app);
             if values != logged.2 && logged.1 != untyped {
