@@ -4124,7 +4124,6 @@ impl LevelScreen {
     pub fn stalker_bodies<'a>(&'a mut self, system: &'a Config) -> FrameBodies<'a> {
         let body = self.player.body();
         let player = PlayerShapes {
-            feet: body.position(),
             centre: body.centre(),
             shapes: body.shapes(),
         };

@@ -10,8 +10,9 @@
 //! [`crate::collision::body::PlayerBody`], the solver every character body
 //! shares).
 //!
-//! What it needs of the other objects comes through [`Surroundings`]. Left
-//! to others: its contacts with the player and with movable bodies (4,
+//! What it needs of the other objects comes through [`Surroundings`]; what
+//! the creature's movement keeps across its bodies, [`CreatureMovement`].
+//! Left to others: its contacts with the player and with movable bodies (4,
 //! TODO(#1716): a driven body meets the level alone), the telekinesis query
 //! (5, TODO(#1717)), what a push and the kept impact cause (3.5 TODO(#990),
 //! 3.4 TODO(#1512)).
@@ -33,19 +34,24 @@ use crate::movement::{
 };
 use crate::physics::collision_damage::CrashValues;
 use crate::physics::shell::Shape;
+use crate::stalker_movement::Aim;
 
-/// The objects gathered within this distance of the walk's new position,
-/// m; [`ACTIVE_GATHER_RADIUS`] while the body is active or a push is
-/// pending (3.2 item 1).
+/// The objects gathered within this distance of the query centre, m;
+/// [`ACTIVE_GATHER_RADIUS`] while the body is active or a push is pending
+/// (3.2 item 3).
 pub const GATHER_RADIUS: f32 = 2.0;
 pub const ACTIVE_GATHER_RADIUS: f32 = 2.5;
 /// The try's most sub-moves (3.3).
 pub const MAX_SUB_MOVES: u32 = 15;
-/// A distance or frame time "practically 0" (3.3).
+/// A distance, frame time or speed "practically 0" (3.3, 3.4).
 pub const NEGLIGIBLE: f32 = 1e-7;
 /// A pending push's speed factor and the drive speed's weight in it (3.5).
 pub const PUSH_SPEED_FACTOR: f32 = 0.1;
 pub const PUSH_DRIVE_WEIGHT: f32 = 10.0;
+/// The direction by kind's limits (3.4): a tangent's horizontal length
+/// taken as it is, and the least length of a vector made unit.
+const TANGENT_LENGTH: f32 = 0.1;
+const SHORT: f32 = 1e-5;
 
 /// The spacing types (`player-body-contacts.md` 3.5).
 pub const SPACING_STALKER: u8 = 0;
@@ -62,7 +68,7 @@ const SPACING_TOKENS: [(&str, u8); 4] = [
 ];
 
 /// A creature section's body configuration (1.1).
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct CreatureConfig {
     /// `ph_box0_center`, `ph_box0_size`, then box 1's.
     pub boxes: [(Vec3, Vec3); 2],
@@ -72,6 +78,9 @@ pub struct CreatureConfig {
     /// The spacing type `actor_restrictor` sets, when the key exists;
     /// otherwise the kind's (0 for stalkers, 3 for monsters).
     pub spacing: Option<u8>,
+    /// `material`: a game material's name, matched without regard to case
+    /// ([`CreatureConfig::material_index`]).
+    pub material: String,
 }
 
 impl CreatureConfig {
@@ -110,6 +119,7 @@ impl CreatureConfig {
             mass: value::float(get("ph_mass")?),
             crash,
             spacing,
+            material: get("material")?.to_string(),
         })
     }
 
@@ -117,12 +127,27 @@ impl CreatureConfig {
     pub fn shapes(&self) -> Shapes {
         Shapes::of(self.boxes[0].1)
     }
+
+    /// The index of its `material` among the game materials `names`,
+    /// without regard to case (1.1); an unknown name is an error (the spec
+    /// gives no other outcome).
+    pub fn material_index<'a>(&self, names: impl IntoIterator<Item = &'a str>) -> io::Result<u32> {
+        let found = names
+            .into_iter()
+            .position(|n| n.eq_ignore_ascii_case(&self.material));
+        found.map(|i| i as u32).ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("no game material {}", self.material),
+            )
+        })
+    }
 }
 
 /// What the walking step needs of the other objects (3.2, 3.3).
 pub trait Surroundings {
     /// The nearest-object query: whether any object other than the creature
-    /// lies within `radius` of `centre` (3.2 item 1).
+    /// is gathered within `radius` of `centre` (3.2).
     fn any_near(&mut self, centre: Vec3, radius: f32) -> bool;
     /// Whether a collision pass of the body alone, its centre at `centre`
     /// with shapes `shapes`, would join another body to it (3.3).
@@ -176,20 +201,248 @@ pub fn sub_moves(l: f32, r: f32) -> SubMoves {
     }
 }
 
-/// The horizontal unit vector from `from` to `to`, zero when they are
-/// practically one above the other.
-fn horizontal_direction(from: Vec3, to: Vec3) -> Vec3 {
-    let d = sub(to, from);
-    normalize([d[0], 0.0, d[2]]).unwrap_or([0.0; 3])
+/// `v` without its vertical part, made unit; zero when nothing is left.
+fn horizontal(v: Vec3) -> Vec3 {
+    normalize([v[0], 0.0, v[2]]).unwrap_or([0.0; 3])
 }
 
-/// A walking step's new position `target` (feet), its velocity and the
-/// walking speed *v* (3.2).
+fn horizontal_length(v: Vec3) -> f32 {
+    v[0].hypot(v[2])
+}
+
+/// Where a travel point lies on the path (3.4).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TravelKind {
+    /// Inside a segment.
+    Segment,
+    /// At a point.
+    Point,
+}
+
+/// The travel-point search's result (3.4): the point, its index, its kind
+/// and the path direction.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct TravelPoint {
+    pub point: Vec3,
+    pub index: usize,
+    pub kind: TravelKind,
+    pub direction: Vec3,
+}
+
+/// The travel-point search's state: the best candidate so far and the last
+/// segment examined.
+struct Search<'a> {
+    q: Vec3,
+    points: &'a [Vec3],
+    reach: f32,
+    best: f32,
+    found: Option<TravelPoint>,
+    last_t: Vec3,
+}
+
+impl Search<'_> {
+    fn candidate(&mut self, point: Vec3, index: usize, kind: TravelKind, t: Vec3) {
+        let d = length(sub(self.q, point));
+        if d < self.best {
+            self.best = d;
+            self.found = Some(TravelPoint {
+                point,
+                index,
+                kind,
+                direction: t,
+            });
+        }
+    }
+
+    /// A fallback travel point: it is not a candidate, the best distance
+    /// stays as it is (our reading of 3.4, TODO(#1730)).
+    fn fallback(&mut self, index: usize) {
+        self.found = Some(TravelPoint {
+            point: self.points[index],
+            index,
+            kind: TravelKind::Point,
+            direction: self.last_t,
+        });
+    }
+
+    fn far(&self, p: Vec3) -> bool {
+        length(sub(self.q, p)) > self.reach
+    }
+
+    /// The upward search from point `from`, stopping when a point is past
+    /// the reach if `stop`; whether it ran to its end.
+    fn upward(&mut self, from: usize, stop: bool) -> bool {
+        let (q, n) = (self.q, self.points.len());
+        let mut passed = true;
+        let mut i = from;
+        while i + 1 < n {
+            let (a, b) = (self.points[i], self.points[i + 1]);
+            let t = normalize(sub(b, a)).unwrap_or([0.0; 3]);
+            self.last_t = t;
+            let s = dot(sub(q, a), t);
+            let e = dot(sub(q, b), t);
+            let check = if s >= 0.0 && e >= 0.0 {
+                passed = true;
+                b
+            } else if s >= 0.0 {
+                let f = add(a, scale(t, s));
+                self.candidate(f, i, TravelKind::Segment, t);
+                f
+            } else {
+                if passed {
+                    self.candidate(a, i, TravelKind::Point, t);
+                }
+                passed = false;
+                a
+            };
+            if stop && self.far(check) {
+                return false;
+            }
+            i += 1;
+        }
+        true
+    }
+
+    /// The downward search from point `from`; whether it ended at point 1.
+    fn downward(&mut self, from: usize) -> bool {
+        let q = self.q;
+        let mut passed = true;
+        let mut i = from;
+        while i > 1 {
+            let (a, b) = (self.points[i - 1], self.points[i]);
+            let t = normalize(sub(b, a)).unwrap_or([0.0; 3]);
+            self.last_t = t;
+            let s = dot(sub(q, b), t);
+            let e = dot(sub(q, a), t);
+            let check = if s <= 0.0 && e <= 0.0 {
+                passed = true;
+                a
+            } else if s <= 0.0 {
+                let f = add(b, scale(t, s));
+                self.candidate(f, i - 1, TravelKind::Segment, t);
+                f
+            } else {
+                if passed {
+                    self.candidate(b, i, TravelKind::Point, t);
+                }
+                passed = false;
+                b
+            };
+            if self.far(check) {
+                return false;
+            }
+            i -= 1;
+        }
+        i == 1
+    }
+}
+
+/// 3.4's travel-point search from the feet `q` along `points` (at least
+/// one), `kept` the kept index and `reach` the reach `D`.
+pub fn travel_point(q: Vec3, points: &[Vec3], kept: usize, reach: f32) -> TravelPoint {
+    let n = points.len();
+    let mut s = Search {
+        q,
+        points,
+        reach,
+        best: f32::INFINITY,
+        found: None,
+        last_t: [0.0, 0.0, 1.0],
+    };
+    if kept < n {
+        if s.upward(kept, true) && s.best == f32::INFINITY {
+            s.fallback(n - 1);
+        }
+        if s.downward(kept) && s.best == f32::INFINITY {
+            s.fallback(1);
+        }
+    }
+    if s.best > reach {
+        s.upward(0, false);
+        if s.best == f32::INFINITY {
+            s.fallback(n - 1);
+        }
+    }
+    s.found
+        .expect("the whole path's search ends with a travel point")
+}
+
+/// 3.4's direction by kind toward `travel` from the feet `q`, `points` the
+/// path's and `r` the body radius (made horizontal and unit by the drive).
+pub fn direction_by_kind(q: Vec3, travel: &TravelPoint, points: &[Vec3], r: f32) -> Vec3 {
+    let last = points.len() - 1;
+    // The tangent.
+    let (mut v, mut i) = (travel.direction, travel.index);
+    let tangent = loop {
+        let h = horizontal_length(v);
+        if h >= TANGENT_LENGTH {
+            break v;
+        } else if h >= SHORT {
+            break [v[0] / h, 0.0, v[2] / h];
+        } else if i >= last {
+            break v;
+        }
+        v = normalize(sub(points[i + 1], points[i])).unwrap_or([0.0; 3]);
+        i += 1;
+    };
+    let w = sub(travel.point, q);
+    let l = length(w);
+    if l < SHORT {
+        return tangent;
+    }
+    let w_unit = scale(w, 1.0 / l);
+    let k = if l > r { 0.5 } else { 0.5 * l };
+    let toward = |m: Vec3| normalize(add(m, scale(w_unit, k))).unwrap_or([0.0; 3]);
+    match travel.kind {
+        TravelKind::Segment => toward(tangent),
+        TravelKind::Point if travel.index == last => w_unit,
+        TravelKind::Point if horizontal_length(w_unit) < SHORT => tangent,
+        TravelKind::Point => {
+            let mut m = horizontal([w_unit[2], 0.0, -w_unit[0]]);
+            if dot(m, tangent) < 0.0 {
+                m = scale(m, -1.0);
+            }
+            toward(m)
+        }
+    }
+}
+
+/// A walking step's query centre `centre`, its new position `target`
+/// (feet), its velocity and the walking speed *v* (3.2).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Stride {
+    pub centre: Vec3,
     pub target: Vec3,
     pub velocity: Vec3,
     pub speed: f32,
+}
+
+/// What a creature's movement keeps for its bodies, made once for it and
+/// kept while it is online, whatever bodies it has (3.2, 3.4, 3.5).
+#[derive(Clone, Debug, PartialEq)]
+pub struct CreatureMovement {
+    /// The previous walking step was "placed" (3.2). Set when made: its
+    /// first value is unestablished (TODO(#1728)), set so the first drive
+    /// takes 3.4's "placed" branch and keeps the feet as its travel point.
+    pub placed: bool,
+    /// The kept travel point and index (3.4). The point before the first
+    /// drive is unestablished: the origin (our choice, TODO(#1728)).
+    pub travel: Vec3,
+    pub index: usize,
+    /// A push pending (3.5). TODO(#990): which hits leave one (PH-9);
+    /// nothing sets one yet.
+    pub push: Option<Vec3>,
+}
+
+impl Default for CreatureMovement {
+    fn default() -> Self {
+        Self {
+            placed: true,
+            travel: [0.0; 3],
+            index: 0,
+            push: None,
+        }
+    }
 }
 
 /// A living creature's body (2).
@@ -199,38 +452,35 @@ pub struct CreatureBody {
     mass: f32,
     /// Switched on (the library's enabled state).
     active: bool,
-    /// The previous walking step was "placed" (3.2).
-    placed: bool,
     /// The stored acceleration `a_k` (3.4: every value accepted).
     acceleration: Vec3,
     /// The speed limit `v_max` (3.4).
     speed_limit: f32,
-    /// A push pending on its movement (3.5).
-    push: Option<Vec3>,
     /// The display frame time not yet stepped, s.
     accumulator: f32,
 }
 
 impl CreatureBody {
-    /// 2.1: made with box 0 and `ph_mass`, its feet at `position`, switched
-    /// on. Its material is unestablished: index 0 (TODO(#1719)).
-    pub fn new(config: &CreatureConfig, position: Vec3) -> Self {
+    /// 2.1: made with box 0 and `ph_mass`, the section's material (index
+    /// `material` among the game materials), its feet at `position`,
+    /// switched on. Actor-obstacle triangles don't hold it (4.1).
+    pub fn new(config: &CreatureConfig, material: u32, position: Vec3) -> Self {
         let size = config.boxes[0].1;
-        let body = PlayerBody::new(
+        let mut body = PlayerBody::new(
             BodyConfig {
                 boxes: [size; 3],
                 mass: config.mass,
             },
             position,
         );
+        body.set_material(material);
+        body.set_actor_obstacles(false);
         Self {
             body,
             mass: config.mass,
             active: true,
-            placed: false,
             acceleration: [0.0; 3],
             speed_limit: 0.0,
-            push: None,
             accumulator: 0.0,
         }
     }
@@ -252,18 +502,12 @@ impl CreatureBody {
         self.body.velocity()
     }
 
+    pub fn material(&self) -> u32 {
+        self.body.material()
+    }
+
     pub fn active(&self) -> bool {
         self.active
-    }
-
-    pub fn placed(&self) -> bool {
-        self.placed
-    }
-
-    /// A push left pending on its movement (3.5). TODO(#990): which hits
-    /// leave one (PH-9); nothing calls this yet.
-    pub fn push(&mut self, push: Vec3) {
-        self.push = Some(push);
     }
 
     fn switch_off(&mut self) {
@@ -271,101 +515,118 @@ impl CreatureBody {
         self.accumulator = 0.0;
     }
 
-    /// 3.2 for the walk's `stride` over a frame of `dt` seconds, `aim` the
-    /// path's points for a drive: the creature's new position (its feet).
+    /// 3.2 items 3 – 6 for the walk's `stride` over a frame of `dt`
+    /// seconds, `aim` the path for a drive: the creature's new position
+    /// (its feet).
     pub fn walk(
         &mut self,
+        movement: &mut CreatureMovement,
         world: &CollisionWorld,
         around: &mut dyn Surroundings,
         stride: Stride,
-        aim: Option<crate::stalker_movement::Aim>,
+        aim: Option<&mut Aim>,
         dt: f32,
     ) -> Vec3 {
         let Stride {
+            centre,
             target,
             velocity,
             speed,
         } = stride;
-        let pending = self.push.is_some();
-        // 1. TODO(#1719): the query's centre is disputed (the position at
-        // the step's start or the last point passed); the new position here.
+        let pending = movement.push.is_some();
+        // 3.
         let radius = if self.active || pending {
             ACTIVE_GATHER_RADIUS
         } else {
             GATHER_RADIUS
         };
-        if !around.any_near(target, radius) {
-            // 2.
+        if !around.any_near(centre, radius) {
+            // 4.
             self.body.set_position(target);
             self.switch_off();
-            self.placed = true;
+            movement.placed = true;
             return target;
         }
-        // 3. Neither a jump nor gravity switched off exists for its body, so
+        // 5. Neither a jump nor gravity switched off exists for its body, so
         // the velocity is always set.
         self.body.set_velocity(velocity);
-        if self.try_move(world, around, target, dt) && !pending {
-            self.placed = true;
+        if self.try_move(around, target, dt) && !pending {
+            movement.placed = true;
         } else {
-            let direction = self.direction(aim);
-            self.drive(world, direction, speed, dt);
+            self.drive(movement, world, aim, speed, dt);
         }
-        // 4.
+        // 6.
         self.position()
     }
 
-    /// 3.6: a creature its walk does not move, over `dt` seconds; its new
-    /// position when the body drove it.
+    /// 3.6: a creature its walk does not move, over `dt` seconds, `aim` its
+    /// path: driven at speed 0 when the body is active or a push is
+    /// pending; its new position then.
     pub fn stand(
         &mut self,
+        movement: &mut CreatureMovement,
         world: &CollisionWorld,
-        aim: Option<crate::stalker_movement::Aim>,
+        aim: Option<&mut Aim>,
         dt: f32,
     ) -> Option<Vec3> {
-        if !self.active && self.push.is_none() {
+        if !self.active && movement.push.is_none() {
             return None;
         }
-        // TODO(#1719): on a path of one point when the previous step was not
-        // "placed" the direction is disputed (0); toward the path here.
-        let direction = match aim {
-            Some(a) if a.points >= 2 && !self.placed => [0.0; 3],
-            a => self.direction(a),
-        };
-        self.drive(world, direction, 0.0, dt);
+        self.drive(movement, world, aim, 0.0, dt);
         Some(self.position())
     }
 
-    /// stalker-movement.md 6.1 step 2: the path's last point reached, the
-    /// body's velocity is zeroed (3.2 item 3's states, a jump or gravity
-    /// switched off, never hold for its body).
+    /// 3.2 item 7: the path's last point reached, the body's velocity is
+    /// zeroed (item 5's states, a jump or gravity switched off, never hold
+    /// for its body).
     pub fn stop(&mut self) {
         self.body.set_velocity([0.0; 3]);
     }
 
-    /// 3.4's direction: toward the next point from the current one,
-    /// horizontally (from the feet when the current is the last); none
-    /// without path points. TODO(#1719): when the previous step was not
-    /// "placed" it is toward a travel point found by a search
-    /// (unestablished); the same rule here.
-    fn direction(&self, aim: Option<crate::stalker_movement::Aim>) -> Vec3 {
-        match aim {
-            None => [0.0; 3],
-            Some(a) => match a.next {
-                Some(next) => horizontal_direction(a.current, next),
-                None => horizontal_direction(self.position(), a.current),
-            },
-        }
+    /// 3.4's direction and speed limit for the walking speed `speed`, the
+    /// kept travel point and index brought up to date, the path's current
+    /// point set by a search.
+    fn direction(
+        &self,
+        movement: &mut CreatureMovement,
+        aim: Option<&mut Aim>,
+        speed: f32,
+    ) -> (Vec3, f32) {
+        let q = self.position();
+        let Some(aim) = aim.filter(|a| !a.points.is_empty()) else {
+            return ([0.0; 3], 0.0);
+        };
+        let points = &aim.points;
+        let n = points.len();
+        let direction = if movement.placed {
+            let c = aim.current.min(n - 1);
+            movement.travel = q;
+            movement.index = c;
+            match points.get(c + 1) {
+                Some(&next) => sub(next, points[c]),
+                None => sub(points[c], q),
+            }
+        } else if n == 1 {
+            movement.travel = points[0];
+            return ([0.0; 3], 0.0);
+        } else {
+            let reach = 2.0 * length(sub(q, movement.travel));
+            let found = travel_point(q, points, movement.index, reach);
+            aim.current = found.index;
+            movement.index = found.index;
+            movement.travel = found.point;
+            if speed <= NEGLIGIBLE {
+                [0.0; 3]
+            } else {
+                direction_by_kind(q, &found, points, self.shapes().r)
+            }
+        };
+        (horizontal(direction), speed)
     }
 
     /// 3.3: the try of the move from the body's position to `target`; its
     /// success.
-    fn try_move(
-        &mut self,
-        world: &CollisionWorld,
-        around: &mut dyn Surroundings,
-        target: Vec3,
-        dt: f32,
-    ) -> bool {
+    fn try_move(&mut self, around: &mut dyn Surroundings, target: Vec3, dt: f32) -> bool {
         let q = self.position();
         if around.joins(self.centre(), self.shapes()) {
             return false;
@@ -390,7 +651,7 @@ impl CreatureBody {
                 joined = true;
                 break;
             }
-            self.step_alone(world);
+            self.step_alone();
         }
         self.body.set_velocity(before);
         if !joined {
@@ -399,23 +660,27 @@ impl CreatureBody {
         !joined
     }
 
-    /// One step of the body alone with its gravity switched off (3.3): its
-    /// contacts with the level solved, no force. TODO(#1719): which of the
-    /// common step's forces act in it (believed: as in the world step).
-    fn step_alone(&mut self, world: &CollisionWorld) {
-        let input = StepInput {
-            acceleration: self.acceleration,
-            ..StepInput::default()
-        };
-        self.body.begin_step(world, &input);
-        self.body.finish_step([0.0; 3], false);
-        self.discard_strikes();
+    /// One step of the body alone (3.3): its gravity off, no pass with the
+    /// level and none of the common step, so it moves at the velocity set.
+    /// TODO(#1716): the contacts with objects without bodies that its pass
+    /// with the other objects makes.
+    fn step_alone(&mut self) {
+        let p = add(self.position(), scale(self.body.velocity(), STEP));
+        self.body.set_position(p);
     }
 
     /// 3.4 (with 3.5's pending push): the inputs of the common step set,
     /// then the body's steps of a frame of `dt` seconds.
-    fn drive(&mut self, world: &CollisionWorld, direction: Vec3, speed: f32, dt: f32) {
-        let (direction, speed) = match self.push.take() {
+    fn drive(
+        &mut self,
+        movement: &mut CreatureMovement,
+        world: &CollisionWorld,
+        aim: Option<&mut Aim>,
+        speed: f32,
+        dt: f32,
+    ) {
+        let (direction, speed) = self.direction(movement, aim, speed);
+        let (direction, speed) = match movement.push.take() {
             // TODO(#990): the push handed to the body.
             Some(p) => {
                 let w = add(scale(direction, PUSH_DRIVE_WEIGHT * speed), p);
@@ -431,7 +696,7 @@ impl CreatureBody {
         if length(direction) > 0.0 {
             self.active = true;
         }
-        self.placed = false;
+        movement.placed = false;
         // TODO(#1512): the kept impact and damage fraction of PH-12.
         self.run(world, dt);
     }

@@ -427,6 +427,10 @@ pub struct PlayerBody {
     climbing: bool,
     /// Its shapes' material index (physics-contacts.md 5).
     material: u32,
+    /// Actor-obstacle triangles hold it: the player's object callback
+    /// makes their contacts, another creature's does not
+    /// (character-bodies.md 4.1).
+    actor_obstacles: bool,
     contacts: Vec<Contact>,
     step: StepContacts,
     scratch: Vec<u32>,
@@ -483,6 +487,7 @@ impl PlayerBody {
             refused: None,
             climbing: false,
             material: PLAYER_MATERIAL,
+            actor_obstacles: true,
             contacts: Vec::new(),
             step: StepContacts::default(),
             scratch: Vec::new(),
@@ -555,6 +560,13 @@ impl PlayerBody {
 
     pub fn material(&self) -> u32 {
         self.material
+    }
+
+    /// Whether actor-obstacle triangles hold it (the player's body) or
+    /// pass it like any pass-through triangle (another creature's,
+    /// character-bodies.md 4.1).
+    pub fn set_actor_obstacles(&mut self, held: bool) {
+        self.actor_obstacles = held;
     }
 
     /// The creature routine's strikes of the steps since last taken
@@ -1133,7 +1145,7 @@ impl PlayerBody {
                     }
                 };
                 // 4.1: pass-through exerts no force, except actor obstacles.
-                if pass && !m.has(ACTOR_OBSTACLE) {
+                if pass && !(self.actor_obstacles && m.has(ACTOR_OBSTACLE)) {
                     touch(normal);
                     continue;
                 }
@@ -1894,6 +1906,11 @@ mod tests {
                 body.begin_step(&world, &StepInput::default());
                 assert_eq!(body.ground_material(), Some(2));
             }
+            // character-bodies.md 4.1: another creature's body passes both.
+            let mut body = PlayerBody::new(config(), [0.0, 0.0, 0.0]);
+            body.set_actor_obstacles(false);
+            let r = walk(&mut body, &world, [1.0, 0.0, 0.0], 150);
+            assert!(r.position[0] > 1.0, "material {material}: {:?}", r.position);
         }
     }
 

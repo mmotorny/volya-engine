@@ -338,7 +338,7 @@ fn walk_to(
             assert_eq!(m.state, STATE_TAKE, "the search stops at 5");
         }
         for _ in 0..5 {
-            if let Some(p) = m.frame(0.02, at.position, true).position() {
+            if let Some(p) = m.frame(0.02, at.position, true, true).position() {
                 at.position = p;
                 at.level_vertex = level.level_vertex_of(p).unwrap();
                 trail.push(p);
@@ -410,6 +410,47 @@ fn a_walker_facing_away_turns_first() {
 }
 
 #[test]
+fn without_a_body_or_time_the_walk_ends_at_once() {
+    let mut level = Level::new();
+    let config = config();
+    let mut m = Movement::default();
+    let mut request = Request {
+        movement_type: WALK,
+        mental_state: FREE,
+        path_type: LEVEL_PATH,
+        dest_level_vertex: Some(vertex(5, 25)),
+        ..Request::default()
+    };
+    let at = Situation {
+        position: position(5, 5),
+        level_vertex: vertex(5, 5),
+        enabled: true,
+        outdated: false,
+    };
+    m.update(&config, &mut request, None, at, &mut level);
+    m.update(&config, &mut request, None, at, &mut level);
+    assert!(m.speed > 0.0 && m.state == STATE_FOLLOW);
+    // character-bodies.md 3.2 item 1: nothing changes.
+    let (detail, speed) = (m.detail.clone(), m.speed);
+    assert_eq!(m.frame(0.1, at.position, true, false), Walk::Skip);
+    assert_eq!(m.frame(1e-6, at.position, true, true), Walk::Skip);
+    assert_eq!((&m.detail, m.speed), (&detail, speed));
+    // With a body: the query centre is where it stands, before any path
+    // point is passed.
+    let Walk::Move { centre, .. } = m.frame(0.02, at.position, true, true) else {
+        panic!("a walk");
+    };
+    let d = m.detail.as_ref().unwrap();
+    let passed = d.current > detail.as_ref().unwrap().current;
+    assert!(passed || centre == at.position, "{centre:?}");
+    let n = d.points.len();
+    // The drive's search sets the current point.
+    m.set_current(0);
+    assert_eq!(m.aim().unwrap().current, 0);
+    assert_eq!(m.aim().unwrap().points.len(), n);
+}
+
+#[test]
 fn told_to_stand_it_stops_at_once() {
     let mut level = Level::new();
     let config = config();
@@ -434,7 +475,7 @@ fn told_to_stand_it_stops_at_once() {
     m.update(&config, &mut request, None, at, &mut level);
     assert_eq!((m.speed, m.current.movement_type), (0.0, STAND));
     assert_eq!(m.body_turn_rate, PI / 2.0, "free, without a path");
-    assert_eq!(m.frame(0.1, at.position, true), Walk::Stand);
+    assert_eq!(m.frame(0.1, at.position, true, true), Walk::Stand);
 }
 
 #[test]

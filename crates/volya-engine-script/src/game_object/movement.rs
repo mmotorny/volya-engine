@@ -1045,9 +1045,11 @@ impl GameObjects {
     }
 
     /// One frame of `dt` seconds of the living stalkers' movement (CH-10
-    /// 6.1, 6.4), in increasing id: the stalkers' bodies kept
-    /// ([`StalkerBodies::keep`]), then each walks along its detail path and
-    /// turns, its body moving it ([`StalkerBodies::walk`]), its placement
+    /// 6.1, 6.4), in increasing id: the stalkers' bodies kept with the
+    /// objects their query can gather ([`StalkerBodies::keep`]), then each
+    /// walks along its detail path and turns, its body moving it and its
+    /// drive setting the path's current point ([`StalkerBodies::walk`]),
+    /// its placement
     /// set from its position and body heading (the rotation by its body
     /// heading alone); one that moved has its level vertex brought up to
     /// date (level-graph.md 2.3: the vertex search from its vertex for its
@@ -1075,7 +1077,20 @@ impl GameObjects {
                 }
             })
             .collect();
-        bodies.keep(&creatures)?;
+        let spheres: Vec<Sphere> = (self.objects.values())
+            .filter_map(|o| {
+                let v = o.visual.as_ref().filter(|_| collidable(o))?;
+                let position = translation(&o.placement);
+                let centre = model::transform_point(&o.placement, v.centre);
+                Some(Sphere {
+                    id: o.id,
+                    position,
+                    offset: [0, 1, 2].map(|k| centre[k] - position[k]),
+                    radius: v.radius,
+                })
+            })
+            .collect();
+        bodies.keep(&creatures, &spheres)?;
         let vertices = self.level_graph.clone();
         for o in self.objects.values_mut() {
             if !living(o) {
@@ -1087,8 +1102,12 @@ impl GameObjects {
             let Some(s) = (o.movement.stalker.as_mut()).filter(|s| s.config.is_some()) else {
                 continue;
             };
-            let walk = s.movement.frame(dt, from, enabled);
-            let moved = bodies.walk(o.id, walk, s.movement.aim(), dt);
+            let walk = s.movement.frame(dt, from, enabled, bodies.has_body(o.id));
+            let mut aim = s.movement.aim();
+            let moved = bodies.walk(o.id, walk, aim.as_mut(), dt);
+            if let Some(aim) = aim {
+                s.movement.set_current(aim.current);
+            }
             let heading = s.movement.body.heading;
             let p = moved.unwrap_or(from);
             o.placement = model::transform(p, [0.0, -heading, 0.0]);
@@ -1124,28 +1143,64 @@ pub struct Creature {
     pub body: Option<Vec<u8>>,
 }
 
+/// An object the nearest-object query of the stalkers' bodies can gather
+/// (character-bodies.md 3.2): its id, its position and its sphere, the
+/// bounding sphere of its visual placed by its transform, as its centre
+/// relative to that position and its radius.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Sphere {
+    pub id: u16,
+    pub position: [f32; 3],
+    pub offset: [f32; 3],
+    pub radius: f32,
+}
+
+/// Whether the query can gather `o` (character-bodies.md 3.2): enabled,
+/// with a collision form, of a class whose sphere the spec gives:
+/// stalkers, the player, monsters, physics objects and vehicles.
+/// TODO(#1731): the classes that report their own sphere, traders, crows
+/// and breakable objects. TODO(#1132): stalkers' and the player's sphere
+/// grows by the item in hand's, believed (none is held yet).
+fn collidable(o: &GameObject) -> bool {
+    let creature =
+        o.kinds.has(Kinds::STALKER) || o.kinds.has(Kinds::PLAYER) || o.kinds.has(Kinds::MONSTER);
+    let other = o.class.is("CPhysicObject")
+        || o.class.is(super::physics::CAR)
+        || o.class.is(super::physics::HELICOPTER);
+    o.enabled && !o.destroying && o.parent.is_none() && (creature || other)
+}
+
 /// The stalkers' bodies (docs/behavior/character-bodies.md), the level's.
 pub trait StalkerBodies {
     /// The frame's online creatures (`creatures`): the bodies of those with
     /// a section exist, made where missing (2.1); every other body is
-    /// removed (2.2). An error is fatal.
-    fn keep(&mut self, creatures: &[Creature]) -> Result<(), String>;
+    /// removed (2.2). `spheres` are the objects the walks' query can gather
+    /// (3.2), a creature's moved as it walks. An error is fatal.
+    fn keep(&mut self, creatures: &[Creature], spheres: &[Sphere]) -> Result<(), String>;
+    /// Whether stalker `id` has a body (3.2 item 1).
+    fn has_body(&self, id: u16) -> bool;
     /// Stalker `id`'s walk of a frame of `dt` seconds (3.2, 3.6), `aim` its
-    /// path's points: its new position, none when it does not move.
-    fn walk(&mut self, id: u16, walk: Walk, aim: Option<Aim>, dt: f32) -> Option<[f32; 3]>;
+    /// path, whose current point its drive may set (3.4): its new position,
+    /// none when it does not move.
+    fn walk(&mut self, id: u16, walk: Walk, aim: Option<&mut Aim>, dt: f32) -> Option<[f32; 3]>;
 }
 
-/// Open ground, for runs without a level: no other object is ever near, so
-/// every walk places its stalker where it leads (character-bodies.md 3.2
-/// item 2) and none stands on an active body.
+/// Open ground, for runs without a level: every stalker has a body and no
+/// other object is ever near, so every walk places its stalker where it
+/// leads (character-bodies.md 3.2 item 4) and none stands on an active
+/// body.
 pub struct OpenGround;
 
 impl StalkerBodies for OpenGround {
-    fn keep(&mut self, _: &[Creature]) -> Result<(), String> {
+    fn keep(&mut self, _: &[Creature], _: &[Sphere]) -> Result<(), String> {
         Ok(())
     }
 
-    fn walk(&mut self, _: u16, walk: Walk, _: Option<Aim>, _: f32) -> Option<[f32; 3]> {
+    fn has_body(&self, _: u16) -> bool {
+        true
+    }
+
+    fn walk(&mut self, _: u16, walk: Walk, _: Option<&mut Aim>, _: f32) -> Option<[f32; 3]> {
         walk.position()
     }
 }
