@@ -18,7 +18,7 @@ Builds on (not repeated; cited by name and section):
   what every engine action does at its start (3.1, called **the engine start** below: the start time is the clock, the
   motion request is reset, a flag of the root is cleared); the stalker's **sounds stopped** at a start and reset at a
   finish (3.3, 3.5: **believed**, from the sound mask set and restored, CH-25); the stay request (3.4, 3.5: the target
-  and desired position requested from the stalker's own position and level vertex, CH-9 / CH-10); the random
+  and desired position requested from the stalker's own position and level vertex, CH-9 4.1); the random
   sequences (3.4.1: the shared sequence *s* and the core library's sequence *t* with its **parity**); `xr_danger`'s
   replacement of the root's `danger` evaluator (4.2); the think step (5.2).
 - `docs/behavior/creature-memory.md` (**CM**): dangers, their types and their fields (object, dependent object,
@@ -34,6 +34,7 @@ Builds on (not repeated; cited by name and section):
   sight request (6.1: type, flags *A*, *B*, vector) and the sight types (6.3), `enable_memory_object` (7.3), the cover
   searches and their reuse of a previous result (9), `set_item` (10.1).
 - `docs/behavior/stalker-movement.md` (**SMV**): what the sight types do (6.2), the path pipeline (4).
+- `docs/behavior/level-graph.md` (**LG**): the level's cover points (2.4) and the cover point query (4.3).
 - `docs/behavior/stalker-weapons.md` (**SW**): the item handler's goal (2.2: action numbers, objects, queue sizes and
   intervals), the queue and interval by distance for the stalker's best weapon (4.1, called **the distance rule**
   below), the best weapon (brought up to date while alive).
@@ -89,7 +90,8 @@ Conventions:
 **Checks.** Every claim carries a tag [G-*n*]: an assertion of `checks/stalker-danger/run_all.py` in the dirty
 workspace (`python3 -I run_all.py`), reading the full read-only decompilation and instruction listing of the game
 library made for earlier specifications, its run-time type information and initial values, and the winning copies of
-`config\`, `scripts\` and `spawns\all.spawn`. All pass. Statements cited from an approved specification carry
+`config\`, `scripts\` and `spawns\all.spawn`; [G-25b] is an assertion of `checks/stalker-danger/r1867.py` beside it.
+All pass. Statements cited from an approved specification carry
 its checks.
 
 ## 1. Data (measured)
@@ -412,8 +414,10 @@ values) is the cover search's own (X 9, CH-18) and **unestablished** here, excep
 outline: a cover whose distance to the danger position lies outside the limits it keeps is skipped, and the value is
 a cover value of the cover's level vertex in the direction of the danger (**believed**, from the angle computed
 between the two positions; plus 10 when a further test of the vertex holds, **unestablished** which), divided by the
-weight *w* of 5.2; the smallest value wins, ties going to the cover point placed earlier in memory (**believed**: the
-one listed earlier in the level's cover data) [G-25].
+weight *w* of 5.2; the smallest value wins [G-25]. Of equal values the one whose cover point record lies at the
+lower memory address wins, whatever the order they are valued in [G-25b]. Each record is allocated on its own when
+the points are made in vertex order (LG 2.4) [G-25b]; that a lower vertex number gives a lower address is
+**believed** (allocation order), and which of two equal values wins is otherwise **unestablished**.
 
 ### 5.2 The common search
 
@@ -421,9 +425,9 @@ A search around a centre point with a radius, for a stalker and its coordinator,
 **reserve**) [G-25]:
 
 1. When the evaluator's previous result may be reused (X 9), it is returned.
-2. Otherwise every cover point of the level within the radius of the centre whose height differs from the centre's
-   by at most 3 m, that is accessible to the stalker's restrictions (CH-9), and that passes the **reservation test**,
-   is valued; the previous result is valued first when it lies within 3 × radius of the centre [G-25]. The
+2. Otherwise every cover point the cover point query (LG 4.3) gives for the centre and radius, taken in the query's
+   order [G-25b], that lies within the radius of the centre, whose height differs from the centre's by at most 3 m,
+   that is accessible to the stalker's restrictions (CH-9), and that passes the **reservation test**, is valued; the previous result is valued first when it lies within 3 × radius of the centre [G-25]. The
    accessibility test is **believed** (the evaluator's restriction test, CH-9).
 3. Before valuing a cover the weight *w* is computed (below); a cover with |*w*| < 10⁻⁷ is skipped [G-25].
 4. With the reserve flag, the stalker's cover becomes the result (none when nothing was found), and every other
@@ -592,6 +596,8 @@ enemy; its memory chooses an `attack_sound` danger (CM 6.2), 40 m away, and no d
 
 - How the danger-cover, far, safe and search evaluators value covers in detail, the third parameter of the
   danger-cover and far evaluators, the vertex test adding 10 (5.1), and the parameters of the search evaluator (4.7).
+- Which of two equal danger-cover values wins beyond the lower record address, and whether a lower vertex number
+  gives a lower address (5.1).
 - The geometry the view ray hits (query type 2, 4.4).
 - When a member's detour mark is cleared (4.6); what fills the coordinator's reports and ignored explosives (6.2, 5.4);
   when the coordinator's planner is updated (6.1); whether danger locations are removed before their interval ends
@@ -610,9 +616,10 @@ enemy; its memory chooses an `attack_sound` danger (CM 6.2), 40 m away, and no d
 - Analysis: static analysis of `bin\xrGame.dll` (the full headless read-only Ghidra decompilation and instruction
   listing made for earlier approved specifications, run-time type information, initial values and the import table
   read from the file): the danger planner and its inner planners, their evaluators and actions, the stalker's cover
-  evaluators and the common cover search, the coordinator's planner, danger locations and alarms. No debugging or
+  evaluators and the common cover search (with the order it values cover points in and the danger-cover evaluator's
+  ties), the coordinator's planner, danger locations and alarms. No debugging or
   execution; the game was not run.
-- Checks: `checks/stalker-danger/run_all.py` (with `x.py` beside it and the `stalker-planner`, `creature-hearing`,
+- Checks: `checks/stalker-danger/run_all.py` and `checks/stalker-danger/r1867.py` (with `x.py` beside them and the `stalker-planner`, `creature-hearing`,
   `creature-vision`, `game-object-basics`, `characters-scope` and `pda-scope` helpers), run with `python3 -I`; all
   pass.
 - No leaked source code, derived projects or third-party documentation of the engine were used.
@@ -623,3 +630,6 @@ enemy; its memory chooses an `attack_sound` danger (CM 6.2), 40 m away, and no d
   `gulag_agroprom_underground`, `gulag_dark_valley`, `gulag_deadcity`, `gulag_pripyat`, `gulag_radar`) build job
   logic sections as text that also set `danger`, `ignore_distance*`, `danger_inertion_time*` and the other keys of
   section 1 (152 such lines); which keys and values they set, and for which jobs, is not given.
+- The belief of 5.1 that a lower vertex number gives a lower record address rests on allocation order alone; the
+  previous level's records are freed just before the new ones are made (LG 2.4), and whether the freed space is
+  reused in an order that keeps vertex order is not examined.

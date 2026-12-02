@@ -53,7 +53,8 @@ Conventions:
 - *c* is the level graph's cell size (0.7 on every level of this edition; CH-8).
 - Each fact is **static** (from static analysis of the shipped `bin\xrGame.dll`, 6,246,400 bytes; nothing was run),
   **measured** (from game data or the shipped scripts' text), **believed** (with the reason) or **unestablished**.
-  Every fact carries a check label [CP-*n*] of `checks/character-paths/checks.py` in the dirty workspace.
+  Every fact carries a check label [CP-*n*] of `checks/character-paths/checks.py` in the dirty workspace, or, for
+  [CP-32] … [CP-34] (2.3's anomaly action, 4.1), of `checks/character-paths/r1868.py` beside it.
 
 ## 1. Data (measured)
 
@@ -153,8 +154,9 @@ The **out area** is the union of the shapes of the combined out-restrictors, the
   simulation object an "add" of that id with its type (5 out, 4 in) (**believed**: K 8's edit, so the id is saved in
   the Creature block) and adds the names as `add_restrictions` does. Removing takes the ids whose names do occur,
   sends a "remove" and removes the names [CP-11]. Engine users: the stalker's planner action of getting out of
-  an anomaly (CH-17) adds as in-restrictions the anomalies of a list the stalker keeps (**unestablished** which;
-  believed the anomalies it is in or near); a monster's anomaly memory adds as in-restrictions the anomalies it
+  an anomaly (`get_out_of_anomaly`, CH-17 3.5), on each run, adds as in-restrictions the ids of every zone object the
+  stalker touches (CH-17 1.2's touch), radiation zones included, and no out ids; neither its start nor its finish
+  removes them [CP-32]; a monster's anomaly memory adds as in-restrictions the anomalies it
   newly detects and removes those it has remembered longer than its `Anomaly_Detect_Time_Remember` (CH-12 for
   when) [CP-11].
 
@@ -249,6 +251,26 @@ of the border vertex nearest to pos (**believed**: the candidates are then the i
 link) [CP-18]. It does not first test whether pos itself is accessible: an accessible pos still gives a vertex
 next to the border [CP-18]. With no restrictions at all (no default restrictors on the level and none of its own)
 the result is **unestablished** (the program reads through an absent restriction; believed a crash).
+
+### 4.1 A destination from a position and a vertex
+
+Given a position *p* and a level vertex *v* (`get_out_of_anomaly`: the stalker's own position and level vertex, CH-17
+3.5; the smart terrain task: the task's, CH-17 3.4), the character's **destination** is requested as follows [CP-33,
+CP-34]:
+
+1. If *p* lies on the level's grid (OS 5.2) in *v*'s cell (same packed column and row), its height becomes the
+   plane height of *v* at *p* (CH-8); otherwise *p* becomes *v*'s position.
+2. If *p* is accessible (3.4, radius 0.001) and *v* is accessible (3.3), the destination vertex is *v* and the desired
+   position *p*.
+3. If *p* is accessible and *v* is not, the destination vertex is `accessible_nearest` (section 4) of *v*'s position,
+   and the desired position the point it gives.
+4. If *p* is not accessible, the destination vertex is `accessible_nearest` of *p*, and the desired position the
+   point it gives.
+
+The destination vertex and the desired position are X 3's (`set_dest_level_vertex_id`, the desired position with
+its flag set); a destination vertex other than the previous one marks the path to be rebuilt (section 6) [CP-33]. For
+`get_out_of_anomaly` this request follows the adding of the touched zones (2.3) in the same run, so it is made under
+the restrictions that now include them [CP-32].
 
 ## 5. The level path (static)
 
@@ -447,11 +469,13 @@ so single-precision rounding cannot change these results [CP-31].
   specifications, read-only headless instruction listings, run-time type information, initial values read from the
   file): restrictor registration, the restriction sets and their texts, shape, composition and restriction tests and
   borders, accessibility and nearest accessible vertex, the border applied around path building, the level and game
-  path searches, the path pipeline, patrol point choice, the patrol callbacks. No debugging or execution; the game
+  path searches, the anomaly action's restrictions and its destination request, the path pipeline, patrol point choice, the patrol callbacks. No debugging or execution; the game
   was not run. The worked example's values come from a model of the rules above over the data
   (`checks/character-paths/model.py`).
 - Checks: `checks/character-paths/checks.py` (with `sp.py`, `model.py`, `example.py`, the `stalker-planner`,
-  `characters-scope` and `script-api-level` helpers), run with `python3 -I`; all pass.
+  `characters-scope` and `script-api-level` helpers) and `checks/character-paths/r1868.py` (with `lgr/fn.py`,
+  `lgr/pe.py`, the `creature-hearing` instruction listing and the `game-object-basics` run-time type reader), run with
+  `python3 -I`; all pass.
 - No leaked source code, derived projects or third-party documentation of the engine were used. A\* (Hart, Nilsson
   and Raphael, 1968) is named only to describe what the binary computes.
 

@@ -295,7 +295,7 @@ longest pause; the sound player is CH-25's); `action_solve_zone_puzzle` does not
 - `action_smart_terrain_task`: on each run, when the stalker's game-graph vertex is the task's, path type level path
   (1): when the task's level vertex is accessible to the stalker (its restrictions, CH-9), the target level vertex is
   the task's and the desired position is the task's position; otherwise the target and the desired position are
-  requested from the task's position and level vertex as `get_out_of_anomaly` requests its own (3.5, CH-9 / CH-10)
+  requested from the task's position and level vertex as `get_out_of_anomaly` requests its own (3.5, CH-9 4.1)
   [A4d]. Else path type game path (0) to the task's game vertex. From 30,000 ms after its start it renews the item
   handler's request each run (**believed**, CH-20). The task's place is CH-28's [A4].
 
@@ -323,8 +323,9 @@ passes it to a draw of the same kind [R3]. So the parity is not reproducible fro
 Starting: the stalker's sounds are stopped (**believed**); the sight update of 3.3 [A4b]; path type level path (1), detail line (0), standing (1),
 walk (0), mental state danger (0); the item handler's request depends on whether it has an enemy and holds its best
 weapon (**believed**, CH-20); then it stores anomaly = true in the anomaly planner's set [A5, S5]. Each run: the same movement
-targets, and the stalker moves away from the zones it touches (it collects them and requests a position clear of
-them, CH-9 / CH-10) [A5].
+targets; every zone object the stalker touches (its touch sense, 1.2), radiation zones included, is added to its
+in-restrictions by object id, and its destination is then requested from its own position and level vertex (CH-9 2.3
+and 4.1, which give the rule and its checks) [A5].
 
 ### 3.6 `detect_anomaly`
 

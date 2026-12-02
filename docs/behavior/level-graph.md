@@ -6,7 +6,8 @@ Chernobyl (Russian edition): the level's navigation graph `levels\<level>\level.
 run time for the characters and monsters on the level: the vertex record's every byte, what the game keeps of the
 graph while the level is loaded, which vertices count as accessible, the lookup of a vertex for a point, the
 neighbours of a vertex, the straight-line tests over linked cells, and the two searches over the graph (the level path
-search and the nearest-vertex search). It also covers the patrol paths' point flags and links and whether and how
+search and the nearest-vertex search), the level's **cover points** (made from the graph when it is loaded) and the
+query of the cover points within a radius that every cover search starts from. It also covers the patrol paths' point flags and links and whether and how
 `levels\<level>\level.game` is read (`scope` 2.2, 7).
 
 Builds on (not repeated; cited by name and section):
@@ -28,8 +29,10 @@ Builds on (not repeated; cited by name and section):
 - `docs/formats/chunks.md`: chunk sequences (`level.game` is one; `level.ai` is not).
 - `docs/behavior/stalker-movement.md` (CH-10) and `docs/behavior/smart-terrain-jobs.md` (CH-28): the walk to a campfire
   seat of the worked example.
-- Not approved, cited by name: **paths and restrictions** CH-9 (which vertices a restricted creature may not enter, when
-  the level path search runs and what is done with its result, following a patrol path), stalker combat CH-18 (cover).
+- `docs/behavior/character-paths.md` (**CH-9**, paths and restrictions): a creature's **border** (3.6), the
+  vertices accessible to it (3.3), the disabling of the border around the level path search (5).
+- `docs/behavior/stalker-danger.md` (CH-19) 5: the common cover search and the stalker's cover evaluators.
+- Not approved, cited by name: stalker combat CH-18 (its cover searches).
 
 Conventions:
 
@@ -42,8 +45,10 @@ Conventions:
   **measured** (from the game data), **believed** (with the reason) or **unestablished**.
 
 **Checks.** Every fact carries a label [LG-*n*] of `lgr/checks.py` in the dirty workspace (`python3 -I checks.py`;
-helpers `fn.py`, `pe.py`, `gh.py`, `leveldata.py`, `lgame.py`, `lg.py`, `rec.py`, `vstats.py` beside it). All 23 checks
-pass.
+helpers `fn.py`, `pe.py`, `gh.py`, `leveldata.py`, `lgame.py`, `lg.py`, `rec.py`, `vstats.py` beside it), and, for the
+cover points (2.4, 4.3, 7) and the fighter's walk (3.5), [LG-24] … [LG-33] of `lgr/cover_checks.py`
+(`python3 -I cover_checks.py`; models `cover.py`, `coverex.py`, the instruction listing
+`checks/creature-hearing/bin/all.txt`). All 33 checks pass.
 
 ## 1. `level.ai`
 
@@ -115,6 +120,64 @@ The game keeps one **accessibility bit** per vertex for the loaded level [LG-6]:
   every vertex is accessible.
 
 Each operation below says whether it tests accessibility.
+
+### 2.4 Cover points (static, measured)
+
+The level's **cover points** are made from the graph when it is loaded, right after the identifier checks of 1.1; the
+previous level's points are dropped first, and no point is added or removed while the level stays loaded [LG-24].
+Two passes run over the vertices in number order:
+
+1. A vertex is a **candidate** when its four cover values (1.2) are not all 0 and at least one of its links is not
+   valid (none, or not below *N*) [LG-25].
+2. A candidate becomes a cover point when, for at least one direction *d* (−x, +z, +x, −z) in which its link is not
+   valid, either one of its links in the two directions perpendicular to *d* is not valid, or one of its two
+   neighbours in those perpendicular directions has a valid link in direction *d* to a vertex that is a candidate
+   [LG-26].
+
+So every cover point lies beside a missing link and has some cover recorded (**derived**). Each cover point holds a
+**position**, its vertex's position (OS 3), made by the same operations as the vertex position the engine uses
+elsewhere and so equal to it, and its **level vertex**, the vertex's number; these are N 5.1's `position` and
+`level_vertex_id` [LG-27]. The points are made in vertex order [LG-27].
+
+**The tree.** The points are kept in a quadtree over x–z [LG-28]:
+
+- The root square's centre is the centre of the `level.ai` box in x and z ((minimum + maximum) · 0.5), its half size
+  *H* half the larger of the box's x and z extents (single precision).
+- The **depth** *D* is log₂(2*H* / *m*) + 0.5 rounded down, with *m* = *c* · 0.5; the logarithm is computed in the x87
+  unit and the sum stored as single precision before it is rounded down.
+- A node's square splits into four children of half its size, numbered 0 (−x, −z), 1 (−x, +z), 2 (+x, −z), 3 (+x,
+  +z). A point goes to the +x side when the node centre's x is below the point's x, otherwise to the −x side; likewise
+  in z. After *D* such steps the point is put at the head of that square's **list**, so a list holds its points newest
+  first.
+- The storage is fixed at 262,144 nodes and 131,072 points; what happens beyond it is **unestablished** (no level
+  comes near: 58,353 nodes and 21,756 points at most) [LG-28, LG-31].
+
+Measured over the 18 levels [LG-31]:
+
+| Level | Vertices | Candidates | Cover points | *D* |
+|---|---|---|---|---|
+| `l01_escape` | 595,499 | 35,730 | 21,409 | 12 |
+| `l02_garbage` | 382,663 | 32,022 | 19,680 | 11 |
+| `l03_agroprom` | 437,421 | 25,753 | 14,863 | 11 |
+| `l03u_agr_underground` | 4,932 | 2,456 | 1,348 | 9 |
+| `l04_darkvalley` | 390,125 | 38,077 | 20,715 | 11 |
+| `l04u_labx18` | 7,581 | 2,917 | 1,089 | 8 |
+| `l05_bar` | 99,539 | 15,175 | 8,329 | 11 |
+| `l06_rostok` | 67,713 | 12,057 | 7,902 | 11 |
+| `l07_military` | 418,268 | 33,709 | 16,854 | 11 |
+| `l08_yantar` | 141,471 | 23,059 | 13,156 | 11 |
+| `l08u_brainlab` | 8,008 | 3,059 | 1,437 | 10 |
+| `l10_radar` | 227,189 | 36,649 | 21,756 | 11 |
+| `l10u_bunker` | 8,821 | 3,811 | 1,539 | 9 |
+| `l11_pripyat` | 261,219 | 50,832 | 20,568 | 11 |
+| `l12_stancia` | 477,923 | 34,766 | 14,772 | 12 |
+| `l12_stancia_2` | 264,577 | 37,865 | 12,105 | 12 |
+| `l12u_control_monolith` | 3,982 | 1,853 | 817 | 8 |
+| `l12u_sarcofag` | 10,672 | 4,195 | 1,856 | 8 |
+
+200,195 cover points in all. In every level the value rounded down for *D* is at least 0.09 from a whole number, and
+every list holds the points of one x–z position only (vertices stacked at different heights; up to 5), so within a
+list the points come in descending vertex number [LG-31].
 
 ### 2.3 Looking up the vertex of a point (static)
 
@@ -189,6 +252,15 @@ option: **accessible only**. With the option set, the walk stops, keeping the ve
 would move to is not valid or not accessible [LG-11]. `level.vertex_in_direction` (N 3.3) uses the walk without the
 option; the fighter member `vertex_in_direction` (X 4.3) with it [LG-11].
 
+For the fighter member, the vertices whose bits are cleared are the fighter's border (CH-9 3.6) [LG-33]: the member
+first tests that the start vertex is accessible to the fighter (CH-9 3.3, with radius 0.001), and when it is not,
+gives X 4.3's diagnostic and −1; otherwise it clears the bits of the border exactly as around a level path search
+(CH-9 5 step 1, whose condition, an accessible start, then always holds), runs the walk with the option, and sets the
+bits again; a result that is not a valid vertex gives the start vertex (X 4.3) [LG-33]. The walk tests nothing but these
+bits, so it can end on a vertex the fighter's `accessible` (X 5, CH-9 3.3) rejects when no border vertex lies on its
+line, for example when the border is empty (**derived**). The member uses the level graph without testing that one is
+loaded [LG-33]; every one of the 18 levels has one (1.3), and what it does without one is **unestablished**.
+
 ### 3.6 Users
 
 The detail path of stalkers (CH-10) uses 3.2 and 3.3 for its key points and curves; 3.4 and 3.2 are also used by other
@@ -250,6 +322,30 @@ no goal: it runs until no vertex is waiting (or a limit is reached). Each vertex
 best so far by the squared x–z distance from its centre to the target; it replaces the best only when strictly nearer
 [LG-16]. The start is the first compared. Its callers (**believed**: creatures choosing a reachable vertex near a
 wanted position) and their radius are CH-9's and the monster specs'.
+
+### 4.3 The cover point query
+
+Input: a centre **P** (its x and z are used) and a radius *ρ*. Result: the cover points (2.4) whose squared x–z
+distance to **P** is at most *ρ*², each once, in the order the tree is visited [LG-29, LG-32]. All differences and
+comparisons are single precision [LG-29].
+
+The visit starts at the root. At a node with centre **C**, let *k* be the child whose square holds **P** (by the side
+rule of 2.4), δx = |*P*x − *C*x| and δz = |*P*z − *C*z| [LG-29]:
+
+- if *ρ* ≤ δz: child *k*, then, if *ρ* > δx, the child beside it across the x dividing line (same z side);
+- otherwise, if *ρ* ≤ δx: child *k*, then the child beside it across the z dividing line (same x side);
+- otherwise, if *ρ*² ≤ δx² + δz²: child *k*, then the child across the z line, then the child across the x line (the
+  child diagonal to *k* is not visited);
+- otherwise (**C** lies inside the circle): children 0, 1, 2, 3 in that order.
+
+A child with no points is skipped. At depth *D* the list's points within the radius are taken in list order (2.4). So
+the order is neither by distance nor by vertex number, and the same centre and radius always give the same order
+(**derived**).
+
+**Users** [LG-30]: every cover search of a creature (`stalker-danger` 5.2's common search, the other searches of the
+stalker's cover evaluators, X 9, and CH-18's) runs this query and goes through its result in this order; the further
+tests (distance in three dimensions, height, restrictions, reservation) and the valuing are those searches' own. A
+search that values a previous result first (X 9) does so before the query's points.
 
 ## 5. Patrol paths: point flags and links (measured)
 
@@ -329,6 +425,10 @@ point's name, position and flags and in every link; the other three (`bar_bar_sq
    (CH-10 5.2) can join the start directly to the seat although the level path is a staircase.
 5. As the stalker walks, its vertex follows it cell by cell (2.3): it stays 43,968 until the stalker leaves that 0.7 m
    cell, then becomes the cell vertex of each cell it enters.
+6. **Cover points** (2.4, 4.3): 43,968 is not a cover point (all four links valid). The query around the stalker's
+   position with radius 10 m gives 78 cover points, in the order 36,636 at (−217.0, −19.564, −137.2), 35,372, 35,373,
+   37,274, 37,924, 38,595, … and last 51,065 at (−201.6, −19.046, −126.7) [LG-32]; the first is about 9.4 m away
+   (x–z) and the order follows the tree, not the distance.
 
 ## 8. Unestablished and believed
 
@@ -338,11 +438,13 @@ point's name, position and flags and in every link; the other three (`bar_bar_sq
 - The callers and radius of the nearest-vertex search (4.2).
 - The meaning of the patrol point flags and of link weights other than 1 (5), and the meaning of the four bytes of a
   multiplayer spawn point; whether a single-player game's state creation reads chunk 8192 (6.2).
+- What happens when the cover point storage (262,144 nodes, 131,072 points) is exceeded (2.4; no level comes near).
+- What the fighter member `vertex_in_direction` does with no level graph loaded (3.5).
 - Everything here is static or read from the data: nothing was observed in the running game.
 
 ## Provenance
 
-- Date: 2026-11-28. Edition: S.T.A.L.K.E.R.: Shadow of Chernobyl, Russian edition (GOG); binary `bin\xrGame.dll`
+- Date: 2026-11-28; cover points and the fighter's walk 2026-12-02. Edition: S.T.A.L.K.E.R.: Shadow of Chernobyl, Russian edition (GOG); binary `bin\xrGame.dll`
   (6,246,400 bytes).
 - Data examined: the winning copies of `levels\<level>\level.ai` and `levels\<level>\level.game` of the 18
   single-player levels and of `spawns\all.spawn` (patrol paths, the record `esc_lager1`), as extracted for earlier
@@ -351,9 +453,12 @@ point's name, position and flags and in every link; the other three (`bar_bar_sq
   specifications, read-only headless instruction listings, an instruction listing of the whole binary, initial values
   read from the file): the graph's loading, the vertex record's readers, the accessibility bits and their writers, the
   online location update, the straight-line tests, the level path search and its limits, the nearest-vertex search,
-  the patrol path readers of `level.game`. Readers of the data written from OS 3–4 and this spec, and a model of the
+  the patrol path readers of `level.game`, the making of the cover points, their tree and its query and the query's
+  callers, the fighter member `vertex_in_direction`. Readers of the data written from OS 3–4 and this spec, and a model of the
   searches and walks as specified here for the worked example. No debugging or execution; the game was not run.
-- Checks: `lgr/checks.py` (with its helpers), run with `python3 -I`; all 23 pass.
+- Checks: `lgr/checks.py` (with its helpers) and `lgr/cover_checks.py` (with `cover.py`, `coverex.py`), run with
+  `python3 -I`; all 33 pass. The cover point model's query was compared with a brute-force selection over 200 seeded
+  random queries on `l01_escape` [LG-32].
 - No leaked source code, derived projects or third-party documentation of the engine were used. Best-first search with
   a length and an estimate is the generic A* scheme (Hart, Nilsson and Raphael, 1968), and the search without an
   estimate Dijkstra's (1959); both names are used here only to describe what the binary computes.
