@@ -1443,6 +1443,24 @@ impl Object {
         })
     }
 
+    /// The Item block, for the item kinds (section 7.4.2; a weapon's in its
+    /// Weapon state).
+    pub fn item(&self) -> Option<&Item> {
+        Some(match self {
+            Self::Item(o) => &o.item,
+            Self::Torch(o) => &o.item,
+            Self::Pda(o) => &o.item,
+            Self::Document(o) => &o.item,
+            Self::Outfit(o) => &o.item,
+            Self::Ammunition(o) => &o.item,
+            Self::Knife(o) => &o.weapon.item,
+            Self::MagazineWeapon(o) => &o.weapon.item,
+            Self::WeaponWithGrenadeLauncher(o) => &o.weapon.item,
+            Self::Shotgun(o) => &o.weapon.item,
+            _ => return None,
+        })
+    }
+
     /// The Creature block, for kinds that have one.
     pub fn creature(&self) -> Option<&Creature> {
         Some(match self {

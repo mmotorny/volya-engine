@@ -15,7 +15,9 @@ use std::collections::{HashMap, HashSet};
 use std::ops::ControlFlow;
 use std::time::Instant;
 
-use volya_engine::core::character::PLAYER_ID;
+use volya_engine::core::character::condition::Conditions;
+use volya_engine::core::character::inventory::Place;
+use volya_engine::core::character::{CharacterState, PLAYER_ID};
 use volya_engine::core::clock::GameClock;
 use volya_engine::core::config;
 use volya_engine::core::particles::random::Shared;
@@ -24,10 +26,10 @@ use volya_engine::core::simulation::{NO_ID, Simulation};
 use volya_engine::core::vfs::db::DbVfs;
 use volya_engine::core::vfs::{StdVfs, Vfs, read};
 use volya_engine::data::GameData;
-use volya_engine::level::{new_game_offline_simulation, spawn_player_update};
+use volya_engine::level::{new_game_character, new_game_offline_simulation, spawn_player_update};
 use volya_engine_formats::chunks::Chunks;
 use volya_engine_formats::object::{Object, ObjectRecord};
-use volya_engine_formats::sav::{MenuData, Save, read_container};
+use volya_engine_formats::sav::{MenuData, RawRecord, Save, read_container};
 use volya_engine_formats::spawn;
 use volya_engine_formats::ui::Resolution;
 
@@ -178,5 +180,90 @@ fn a_new_game_saved_and_read_back() {
         assert_eq!(written[n - 7..n - 3], 0.25f32.to_le_bytes());
         assert_eq!(written[n - 21..n - 7], original[n - 21..n - 7]);
         assert_ne!(written[..n - 21], original[..n - 21]);
+    });
+}
+
+/// docs/behavior/player-state.md 6: a New Game's player saved, with its
+/// items' records after its own (sav.md 7.1) as a save holds them, and
+/// read back gives the saved health, money, identity and inventory, each
+/// item in the place its client data stores.
+#[test]
+fn a_new_game_saved_and_loaded_restores_the_player() {
+    with_game(|tree, data| {
+        let mut sim = new_game_offline_simulation(tree, data, &Shared::new(1)).unwrap();
+        let player = sim.object(PLAYER_ID).unwrap().record.clone();
+        let started = new_game_character(tree, data, &player, sim.actor_items().start).unwrap();
+        // The player hurt and paid before the save.
+        let Object::Player(p) = &mut sim.object_mut(PLAYER_ID).unwrap().record.object else {
+            panic!("no player");
+        };
+        p.creature.health = 0.75;
+        p.trader.money = 1234;
+        let trader = p.trader.clone();
+        let alife = config::load(tree, "gamedata/config/alife.ltx").unwrap();
+        let clock = GameClock::new_game(&alife).unwrap();
+        let spawn_file = read(tree, "gamedata/spawns/all.spawn").unwrap();
+        let binding = spawn_binding("all", &spawn_file).unwrap();
+        let spawn_player = spawn_player_update(&spawn_file, &data.system).unwrap();
+        let mut save = sim.save(clock.game_time(), binding, &spawn_player).unwrap();
+
+        // The items' records, the binoculars stored in the backpack (item
+        // block place 3 after physics flag 2) and the outfit worn down.
+        let mut items = started.item_records().unwrap();
+        for r in &mut items {
+            match &mut r.object {
+                Object::MagazineWeapon(_) => {
+                    let mut bytes = vec![2, 3];
+                    bytes.extend(1.0f32.to_le_bytes());
+                    bytes.push(0);
+                    r.header.client_data = bytes;
+                }
+                Object::Outfit(o) => o.item.condition = 0.5,
+                _ => {}
+            }
+        }
+        let raw = items.iter().map(|r| {
+            let (spawn, update) = r.write().unwrap();
+            RawRecord { spawn, update }
+        });
+        save.objects.splice(1..1, raw);
+
+        let read = Save::read(&save.write().unwrap()).unwrap();
+        let identifier = read.spawn_binding.identifier;
+        let loaded = read_save(&read, identifier, &data.system).unwrap();
+        let state = CharacterState::loaded(&loaded.records, &data.system).unwrap();
+
+        assert_eq!(state.owner, started.owner);
+        assert_eq!(state.conditions, Conditions::new_game(0.75));
+        // Money and identity: the loaded record's Trader-like block.
+        let Object::Player(p) = &loaded.records[0].object else {
+            panic!("no player");
+        };
+        assert_eq!(p.trader, trader);
+        assert_eq!(
+            (p.trader.money, p.trader.character_profile.as_str()),
+            (1234, "actor")
+        );
+        let inv = &state.inventory;
+        let places: Vec<_> = (inv.items.iter())
+            .map(|i| (i.config.section.as_str(), i.place, i.condition))
+            .collect();
+        assert_eq!(
+            places,
+            [
+                ("detector_simple", Place::Slot(8), 1.0),
+                ("device_torch", Place::Slot(9), 1.0),
+                ("novice_outfit", Place::Slot(6), 0.5),
+                ("wpn_binoc", Place::Backpack, 1.0),
+                ("device_pda", Place::Slot(7), 1.0),
+            ]
+        );
+        let ids: Vec<u16> = inv.items.iter().map(|i| i.id).collect();
+        let started_ids: Vec<u16> = started.inventory.items.iter().map(|i| i.id).collect();
+        assert_eq!(ids, started_ids);
+        for (a, b) in inv.items.iter().zip(&started.inventory.items) {
+            assert_eq!(a.state, b.state, "{}", a.config.section);
+        }
+        assert_eq!(inv.active_slot, None);
     });
 }

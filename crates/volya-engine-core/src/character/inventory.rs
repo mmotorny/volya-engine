@@ -657,6 +657,45 @@ impl InventoryItem {
         }
     }
 
+    /// The item a loaded save's record `record` holds (section 6): its id,
+    /// its configuration by section, the condition of its Item block and
+    /// the weapon, torch, PDA and ammunition state of its kind's blocks;
+    /// not yet in a place. A kind whose state the spec does not give
+    /// (documents) is held without one, as [`ItemState::Undescribed`]. A
+    /// record of no item kind is an error. An eatable's portions are not
+    /// saved (sav.md 7.4.2): its section's, as at creation.
+    pub fn of_record(record: &ObjectRecord, system: &Config) -> io::Result<Self> {
+        let h = &record.header;
+        let item = record
+            .object
+            .item()
+            .ok_or_else(|| invalid(format!("{}: a {} is no item", h.name, record.kind().name())))?;
+        let config = ItemConfig::read(system, h.section.as_str())?;
+        Ok(Self {
+            id: h.id,
+            portions: config.eatable.map(|e| e.eat_portions_num),
+            config,
+            condition: item.condition,
+            place: Place::None,
+            state: ItemState::of_record(&record.object).unwrap_or(ItemState::Undescribed),
+        })
+    }
+
+    /// The place code its record's client data stores (section 6): the
+    /// item block's first byte, after the physics flag (sav.md 8); 0 (none
+    /// stored, 3.3 applies) for empty client data (sav.md 8: as at a New
+    /// Game).
+    pub fn stored_place(record: &ObjectRecord) -> io::Result<u8> {
+        match record.header.client_data.as_slice() {
+            [] => Ok(0),
+            [_physics, place, ..] => Ok(*place),
+            [_] => Err(invalid(format!(
+                "{}: client data ends before its item block",
+                record.header.name
+            ))),
+        }
+    }
+
     /// Whether a save writes it: never the bolt (sav.md 7.1).
     pub fn can_be_saved(&self) -> bool {
         self.config.class_id.as_str() != "II_BOLT"

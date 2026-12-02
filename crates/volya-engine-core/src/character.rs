@@ -161,20 +161,11 @@ impl CharacterState {
                 n.record.header.name
             )));
         };
-        let section = &n.record.header.section;
-        let condition_sect = n
-            .system
-            .get(section, "condition_sect")
-            .flatten()
-            .ok_or_else(|| invalid(format!("[{section}] has no condition_sect")))?;
-        let condition_config = ConditionConfig::read(n.system, condition_sect.trim())?;
-        let hits = HitConfig::read(n.system, section, condition_sect.trim())?;
+        let (condition_config, hits) = configs(n.system, n.record)?;
         let block = &player.creature.object;
         let owner = Owner {
             id: PLAYER_ID,
-            position: n.record.header.position,
-            game_graph_vertex: block.game_graph_vertex,
-            level_graph_node: block.level_graph_node,
+            ..Owner::of(n.record)
         };
 
         // 3.1: what the simulation creates, in order.
@@ -219,6 +210,48 @@ impl CharacterState {
             random: Rand15(1),
             last_update: None,
             used: Vec::new(),
+        })
+    }
+
+    /// The state of the player of a loaded save (section 6): `records` are
+    /// chunk 2's in stored order (sav.md 7.1), the player's first. Health
+    /// comes from its record (the money and identity of its Trader-like
+    /// block stay the record's, the simulation's object holding them); the
+    /// items are its children's records in the order the save lists them
+    /// (the order the player lists them, sav.md 7.1), each with the
+    /// condition and the kind's state of its record, and each taken into the
+    /// place its client-data item block stores ([`Inventory::take_stored`],
+    /// instead of 3.3; empty client data follows 3.3). The other conditions
+    /// are as at a New Game (2.3). The bolt (3.2) comes when the player
+    /// comes online, as at a New Game: [`CharacterState::receive_bolt`].
+    pub fn loaded(records: &[ObjectRecord], system: &Config) -> io::Result<Self> {
+        let player = records
+            .first()
+            .ok_or_else(|| invalid("a save without the player's record"))?;
+        let Object::Player(p) = &player.object else {
+            return Err(invalid(format!(
+                "{}: not the player's record",
+                player.header.name
+            )));
+        };
+        let (condition_config, hits) = configs(system, player)?;
+        let owner = Owner::of(player);
+        let mut inventory = Inventory::new(InventoryConfig::read(system)?);
+        for r in records.iter().filter(|r| r.header.parent_id == owner.id) {
+            let code = InventoryItem::stored_place(r)?;
+            inventory.take_stored(InventoryItem::of_record(r, system)?, code);
+        }
+        // TODO(#1412): the conditions, wounds and active slot of the
+        // player's client data; until then a save holds it empty, which
+        // starts them as at a New Game (sav.md 8).
+        Ok(Self {
+            hits,
+            ..Self::new(
+                owner,
+                Conditions::new_game(p.creature.health),
+                condition_config,
+                inventory,
+            )
         })
     }
 
@@ -500,6 +533,34 @@ impl CharacterState {
     /// believed its `u8`, 0xFF none).
     pub fn active_slot_byte(&self) -> u8 {
         self.inventory.active_slot.unwrap_or(0xFF)
+    }
+}
+
+/// The condition and hit configuration of the player's record `record`
+/// (section 1; player-hits.md 1): its section's `condition_sect`.
+fn configs(system: &Config, record: &ObjectRecord) -> io::Result<(ConditionConfig, HitConfig)> {
+    let section = &record.header.section;
+    let condition_sect = system
+        .get(section, "condition_sect")
+        .flatten()
+        .ok_or_else(|| invalid(format!("[{section}] has no condition_sect")))?;
+    Ok((
+        ConditionConfig::read(system, condition_sect.trim())?,
+        HitConfig::read(system, section, condition_sect.trim())?,
+    ))
+}
+
+impl Owner {
+    /// The player's object as its record `record` places it: its id,
+    /// position, game vertex and level node (3.1).
+    fn of(record: &ObjectRecord) -> Self {
+        let block = record.object.object_block();
+        Self {
+            id: record.header.id,
+            position: record.header.position,
+            game_graph_vertex: block.game_graph_vertex,
+            level_graph_node: block.level_graph_node,
+        }
     }
 }
 

@@ -51,7 +51,7 @@ The level (`volya-engine::level::LevelScreen`) owns what runs while a game is pl
 
 ## The player character
 
-- The character's state (`volya-engine-core::character`, docs/behavior/player-state.md: conditions, inventory) is created with the level on New Game and kept by it.
+- The character's state (`volya-engine-core::character`, docs/behavior/player-state.md: conditions, inventory) is created with the level on New Game and kept by it. On load `CharacterState::loaded` makes it from the save's records in stored order (player-state.md 6): health from the player's record, its children's records as the items in the save's order, each in the place its client-data item block stores.
 - Its money and identity (player-state.md 2.2: specific character, profile, community, rank, reputation, name) are held only by the player's simulation object, its record's Trader-like block, which the scripts read and change as a character's (script API Q, S); the New Game's spawn-file choice makes them there, as for the characters (docs/behavior/character-identity.md 7, `character_identity::Identities`, with the community's list position), before the player's supplies, which its specific character names. The level reads them from it (`LevelScreen::player_trader`) for the inventory screen's money, the talk and the engine interface's report.
 - Each frame its thresholds are evaluated once into the movement's limits before the movement update, a started jump takes its power, and the conditions then advance by the game time the frame advanced.
 - It holds what a save writes: it fills the player's record's conditions, builds its items' records and writes the client-data condition blocks.

@@ -10,7 +10,7 @@ use volya_engine_formats::object::{
     PlayerUpdate, Skeleton, TraderLike, Visual,
 };
 
-use super::inventory::Place;
+use super::inventory::{ItemState, Place};
 use super::*;
 
 const SYSTEM: &str = concat!(
@@ -458,4 +458,80 @@ fn eats_a_medkit() {
     );
     assert!(s.inventory.item(50).is_none());
     assert!(s.eat(4).is_err());
+}
+
+/// An item's client data: physics flag 2 (no shell), then the item block
+/// with place `code` (section 6, sav.md 8).
+fn item_client_data(code: u8, condition: f32) -> Vec<u8> {
+    let mut data = vec![2, code];
+    data.extend(condition.to_le_bytes());
+    data.push(0);
+    data
+}
+
+#[test]
+fn a_loaded_save_gives_the_saved_player() {
+    let system = system();
+    let s = new_game(&record(), &system);
+    let mut player = record();
+    player.header.id = 0;
+    if let Object::Player(p) = &mut player.object {
+        p.creature.health = 0.5;
+    }
+    let mut records = vec![player];
+    let mut items = s.item_records().unwrap();
+    // The binoculars stored in the backpack, the torch on, the outfit worn
+    // down; a second torch stored in the occupied torch slot.
+    items[3].header.client_data = item_client_data(3, 1.0);
+    if let Object::Torch(t) = &mut items[1].object {
+        t.torch_flags = 1;
+    }
+    if let Object::Outfit(o) = &mut items[2].object {
+        o.item.condition = 0.25;
+    }
+    let mut second = items[1].clone();
+    second.header.id = 7;
+    second.header.client_data = item_client_data(1, 1.0);
+    items.push(second);
+    // A record of another parent is not the player's.
+    let mut other = items[0].clone();
+    (other.header.id, other.header.parent_id) = (8, 9);
+    items.push(other);
+    records.extend(items);
+
+    let loaded = CharacterState::loaded(&records, &system).unwrap();
+    assert_eq!(loaded.owner, s.owner);
+    // Health from the record, the other conditions as at a New Game.
+    assert_eq!(loaded.conditions, Conditions::new_game(0.5));
+    let inv = &loaded.inventory;
+    let places: Vec<_> = (inv.items.iter())
+        .map(|i| (i.config.section.as_str(), i.id, i.place, i.condition))
+        .collect();
+    assert_eq!(
+        places,
+        [
+            ("detector_simple", 1, Place::Slot(8), 1.0),
+            ("device_torch", 2, Place::Slot(9), 1.0),
+            ("novice_outfit", 3, Place::Slot(6), 0.25),
+            ("wpn_binoc", 4, Place::Backpack, 1.0),
+            ("device_pda", 5, Place::Slot(7), 1.0),
+            // An unavailable slot leaves it in no place.
+            ("device_torch", 7, Place::None, 1.0),
+        ]
+    );
+    assert_eq!(inv.items[1].state, ItemState::Torch { torch_flags: 1 });
+    assert_eq!(inv.items[3].state, s.inventory.items[3].state);
+    assert_eq!(inv.items[4].state, s.inventory.items[4].state);
+    // No slot that can be active holds an item: none is active.
+    assert_eq!(inv.active_slot, None);
+
+    // A child of no item kind, and client data cut short.
+    let mut bad = records.clone();
+    bad[1] = record();
+    bad[1].header.parent_id = 0;
+    assert!(CharacterState::loaded(&bad, &system).is_err());
+    let mut bad = records;
+    bad[1].header.client_data = vec![2];
+    assert!(CharacterState::loaded(&bad, &system).is_err());
+    assert!(CharacterState::loaded(&[], &system).is_err());
 }
