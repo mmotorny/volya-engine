@@ -1108,7 +1108,7 @@ impl Scripts {
         if !applies {
             return Ok(());
         }
-        let args = [Value::Number(f64::from(id))];
+        let args = [Value::from("update"), Value::Number(f64::from(id))];
         match self.guarded(|lua| lua.call_kept(movement::BRAIN_ENTRY, &args)) {
             Ok(_) => Ok(()),
             Err(e) if e.kind == ErrorKind::Fatal => Err(e.into()),

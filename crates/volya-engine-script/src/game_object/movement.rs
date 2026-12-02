@@ -91,6 +91,10 @@ pub struct MovementRequest {
     pub desired_direction: [f32; 3],
     pub desired_direction_set: bool,
     pub dest_level_vertex: Option<u32>,
+    /// The destination over the game graph the engine's own actions set
+    /// (smart-terrain-jobs.md 5.1; character-paths.md 6.2), which the game
+    /// path type's pipeline reads (TODO(#1522): it builds nothing yet).
+    pub dest_game_vertex: Option<u16>,
 }
 
 /// A stalker's sight request (6.1): `None` for a field not written.

@@ -15,7 +15,9 @@
 //! issue. What the engine's actions ask of systems Volya Engine doesn't run
 //! yet (sounds, the item handler, sight, motions) has no receiver, named by
 //! TODOs; what they would have to carry out raises a script error naming
-//! its issue. See docs/architecture/scripts.md, The stalker planner.
+//! its issue. The alife planner's smart-terrain property and action are
+//! docs/behavior/smart-terrain-jobs.md's (CH-28, 5.1). See
+//! docs/architecture/scripts.md, The stalker planner.
 
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
@@ -25,14 +27,18 @@ use crate::action_planner::{
     WorldProperty, WorldState,
 };
 use crate::classes::EnginePart;
-use crate::game_object::movement::MovementRequest;
+use crate::game_object::movement::{
+    DEFAULT_INTERVAL, DEFAULT_QUEUE_SIZE, MovementRequest, ObjectTarget, SightRequest, StalkerParts,
+};
 use crate::game_object::{GameObject, GameObjects};
 use crate::inventory::{self, Inventories};
 use crate::loader::Scripts;
 use crate::object_factory::class_id;
 use crate::services::EngineServices;
 use crate::simulation::AlifeSimulator;
-use crate::{Error, ErrorKind};
+use crate::simulation::movement::BRAIN_ENTRY;
+use crate::{Error, ErrorKind, Value, call_kept_within};
+use volya_engine_core::simulation::NO_ID;
 
 /// The combat planner (CH-18).
 const COMBAT: &str = "#1227";
@@ -42,8 +48,6 @@ const DANGER: &str = "#1228";
 const DROPS: &str = "#1230";
 /// A stalker dying while firing (3.2).
 const FIRING: &str = "#1507";
-/// Smart-terrain jobs (CH-28): the task of 2.2.
-const TASKS: &str = "#1215";
 /// Paths and restrictions (CH-9): the position clear of the zones.
 const PATHS: &str = "#1130";
 
@@ -84,6 +88,18 @@ pub const ENEMY_KEPT_MS: u32 = 3_000;
 const STRAP_DELAY_MS: u32 = 30_000;
 const STRAP_RANDOM_MS: u32 = 30_000;
 
+/// How long after its start the smart-terrain action straps the best
+/// weapon, ms (smart-terrain-jobs.md 5.1).
+const TASK_STRAP_MS: u32 = 30_000;
+
+/// `object.idle` and `object.strap` (script API V 1.2), the item handler's
+/// targets.
+const OBJECT_IDLE: i32 = 8;
+const OBJECT_STRAP: i32 = 9;
+
+/// The sight type `look.path_dir` (X 6.1).
+const LOOK_PATH_DIR: i32 = 1;
+
 /// `detect_anomaly`'s duration before its random part, and the random
 /// part's range, ms (3.6).
 const DETECT_MS: u32 = 15_000;
@@ -111,6 +127,14 @@ fn state(pairs: Pairs) -> WorldState {
         .map(|&(c, v)| WorldProperty::new(c, v))
         .collect();
     WorldState::of(&properties)
+}
+
+/// The point of a smart terrain's task (smart-terrain-jobs.md 3.2).
+#[derive(Clone, Copy, Debug)]
+struct TaskPoint {
+    game_vertex: u16,
+    level_vertex: u32,
+    position: [f32; 3],
 }
 
 /// What the engine's evaluators and actions of one stalker read and write.
@@ -268,6 +292,120 @@ impl Stalker {
             r.target.body_state = STANDING;
             r.target.movement_type = WALK;
             r.target.mental_state = mental;
+        })
+    }
+
+    /// `f` on its stalker parts.
+    fn parts(&self, f: impl FnOnce(&mut StalkerParts)) -> Result<(), String> {
+        let mut objects = self.objects.borrow_mut();
+        let parts = (objects.get_mut(self.id))
+            .and_then(|o| o.movement.stalker.as_mut())
+            .ok_or_else(|| format!("the stalker planner: object {} has no movement", self.id))?;
+        f(parts);
+        Ok(())
+    }
+
+    /// Its script animations cleared as `clear_animations()` clears them
+    /// (X 10.3).
+    fn clear_animations(&self) -> Result<(), String> {
+        self.parts(|s| s.motions.clear_animations())
+    }
+
+    /// The item handler's target as `set_item(action, object)` sets it (X
+    /// 10.1). TODO(#1132): the handler follows nothing yet; the target is
+    /// kept.
+    fn set_item(&self, action: i32, object: Option<u16>) -> Result<(), String> {
+        self.parts(|s| {
+            s.object_target = Some(ObjectTarget {
+                action,
+                object,
+                queue_size: DEFAULT_QUEUE_SIZE,
+                interval: DEFAULT_INTERVAL,
+            });
+        })
+    }
+
+    /// Whether its weapon is strapped, as `weapon_strapped()` answers (X
+    /// 10.2): never yet (TODO(#1132), as the member).
+    fn weapon_strapped(&self) -> bool {
+        false
+    }
+
+    /// The brains' Lua side's operation `op` on it ([`BRAIN_ENTRY`]).
+    fn brain(&self, op: &str) -> Result<Vec<Value>, String> {
+        let args = [Value::from(op), Value::Number(f64::from(self.id))];
+        call_kept_within(BRAIN_ENTRY, &args).map_err(|e| e.message)
+    }
+
+    /// Property 5, `property_smart_terrain_task` (smart-terrain-jobs.md
+    /// 5.1): false without a simulation; otherwise the smart-terrain choice
+    /// (`OS` 7.2, K 12.1 step 1, with its interval and per-object setting)
+    /// is run for it, then true when it has a smart terrain.
+    fn has_smart_terrain_task(&self) -> Result<bool, String> {
+        let Some(simulation) = (self.simulation.as_ref()).filter(|_| self.simulation_exists())
+        else {
+            return Ok(false);
+        };
+        self.brain("choose")?;
+        let shared = simulation.borrow();
+        let terrain = (shared.simulation.as_ref()).and_then(|s| s.smart_terrain(self.id));
+        Ok(terrain.is_some_and(|t| t != NO_ID))
+    }
+
+    /// Its smart terrain's task (smart-terrain-jobs.md 3.2): the point's
+    /// game vertex, level vertex and position.
+    fn task(&self) -> Result<TaskPoint, String> {
+        let got = self.brain("task")?;
+        let n = |i: usize| match got.get(i) {
+            Some(Value::Number(n)) => Ok(*n),
+            _ => Err("action_smart_terrain_task: the task's point is not a number".to_owned()),
+        };
+        Ok(TaskPoint {
+            game_vertex: n(0)? as u16,
+            level_vertex: n(1)? as u32,
+            position: [n(2)? as f32, n(3)? as f32, n(4)? as f32],
+        })
+    }
+
+    /// The movement targets toward the task's point (smart-terrain-jobs.md
+    /// 5.1): on the task's game vertex a level path to its level vertex and
+    /// position when that vertex is accessible (X 5), else to the
+    /// accessible place nearest its position (`accessible_nearest`); on
+    /// another game vertex a game path to the task's game vertex.
+    fn go_to(&self, task: TaskPoint) -> Result<(), String> {
+        if self.with(|o| o.game_vertex)? != task.game_vertex {
+            return self.request(|r| {
+                r.target.path_type = GAME_PATH;
+                r.dest_game_vertex = Some(task.game_vertex);
+            });
+        }
+        let (vertex, position) = {
+            let mut objects = self.objects.borrow_mut();
+            let accessible = objects
+                .with_restrictions(self.id, |g, r, _| r.accessible_vertex(g, task.level_vertex))
+                // Without a level graph nothing is restricted (as the
+                // member, our choice).
+                .unwrap_or(true);
+            if accessible {
+                (task.level_vertex, task.position)
+            } else {
+                // TODO(#1795): whether the desired position becomes the
+                // nearest place's point, or only the vertex is set.
+                let nearest = objects.with_restrictions(self.id, |g, r, border| {
+                    r.accessible_nearest(g, border, task.position)
+                });
+                nearest.flatten().ok_or_else(|| {
+                    "action_smart_terrain_task: no accessible vertex near the restrictions' \
+                     border (unestablished)"
+                        .to_owned()
+                })?
+            }
+        };
+        self.request(|r| {
+            r.target.path_type = LEVEL_PATH;
+            r.dest_level_vertex = Some(vertex);
+            r.desired_position = position;
+            r.desired_position_set = true;
         })
     }
 
@@ -674,10 +812,12 @@ fn dying(st: &Stalker, own: &PropertyStorage, phase: Phase) -> Result<(), String
 /// 2.2: building removes its parts (it has none), then adds them.
 fn build_alife_planner(b: &mut Builder, alife: EnginePart, stalker: &Stalker) -> Result<(), Error> {
     b.evaluator(alife, PUZZLE_SOLVED, constant(false))?;
-    // True when the simulation exists and the stalker's simulation object
-    // has a task (believed a smart terrain's job), CH-28's: nothing assigns
-    // one yet, so its field is "none" (TODO(#1215)).
-    b.evaluator(alife, SMART_TERRAIN_TASK, engine(|| Ok(false)))?;
+    let st = stalker.clone();
+    b.evaluator(
+        alife,
+        SMART_TERRAIN_TASK,
+        engine(move || st.has_smart_terrain_task()),
+    )?;
     let st = stalker.clone();
     b.evaluator(alife, ALIFE, engine(move || Ok(st.simulation_exists())))?;
     let st = stalker.clone();
@@ -690,19 +830,13 @@ fn build_alife_planner(b: &mut Builder, alife: EnginePart, stalker: &Stalker) ->
         engine_action(move |phase| zone_puzzle(&st, &strap_time, phase, true)),
     )?;
     let st = stalker.clone();
+    let start = Cell::new(0);
     b.action(
         alife,
         ACTION_SMART_TERRAIN_TASK,
         &[(ALIFE, true), (SMART_TERRAIN_TASK, true)],
         (SMART_TERRAIN_TASK, false),
-        engine_action(move |phase| match phase {
-            // The sight update of 3.3 (TODO(#1129)).
-            Phase::Initialize => st.start_targets(None, MENTAL_FREE),
-            Phase::Execute => Err(format!(
-                "action_smart_terrain_task: the task's place is CH-28's (TODO({TASKS}))"
-            )),
-            Phase::Finalize => Ok(()),
-        }),
+        engine_action(move |phase| smart_terrain_task(&st, &start, phase)),
     )?;
     let st = stalker.clone();
     let strap_time = Cell::new(0);
@@ -717,6 +851,53 @@ fn build_alife_planner(b: &mut Builder, alife: EnginePart, stalker: &Stalker) ->
         (PUZZLE_SOLVED, true),
         engine_action(move |phase| zone_puzzle(&st, &strap_time, phase, false)),
     )
+}
+
+/// `action_smart_terrain_task` (smart-terrain-jobs.md 5.1). Starting: the
+/// start recorded in `start`; the script animations cleared; no desired
+/// direction, detail line, standing, walking, mental state free; the sight
+/// request `look.path_dir` with flags A and B 0 (TODO(#1129): the sight
+/// control follows it); the hand idle with the best weapon unless it is
+/// strapped, idle without one first; one further movement setting cleared
+/// (TODO(#1795): which is unestablished). Each run: from 30,000 ms after
+/// the start the best weapon strapped; the humming sound (TODO(#1217): no
+/// engine sound requests yet); the task asked for, and the targets toward
+/// its point ([`Stalker::go_to`]). Finishing: the script animations
+/// cleared, the setting set again (TODO(#1795)). The best weapon is CH-20's
+/// choice as `best_weapon()` renews it.
+fn smart_terrain_task(st: &Stalker, start: &Cell<u32>, phase: Phase) -> Result<(), String> {
+    match phase {
+        Phase::Initialize => {
+            start.set(st.now());
+            st.clear_animations()?;
+            st.start_targets(None, MENTAL_FREE)?;
+            st.parts(|s| {
+                s.sight = SightRequest {
+                    sight_type: LOOK_PATH_DIR,
+                    vector: None,
+                    object: None,
+                    a: false,
+                    b: false,
+                    c: None,
+                };
+            })?;
+            let best = st.renew_best_weapon()?;
+            st.set_item(OBJECT_IDLE, None)?;
+            if best.is_some() && !st.weapon_strapped() {
+                st.set_item(OBJECT_IDLE, best)?;
+            }
+            Ok(())
+        }
+        Phase::Execute => {
+            if st.now() >= start.get().wrapping_add(TASK_STRAP_MS) {
+                let best = st.renew_best_weapon()?;
+                st.set_item(OBJECT_STRAP, best)?;
+            }
+            let task = st.task()?;
+            st.go_to(task)
+        }
+        Phase::Finalize => st.clear_animations(),
+    }
 }
 
 /// 3.4, `action_no_alife` (`no_alife`) and `action_solve_zone_puzzle`.

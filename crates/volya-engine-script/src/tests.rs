@@ -1856,6 +1856,22 @@ mod stalker_planner {
     }
 }
 
+/// The smart-terrain jobs' engine checks, one test per section of
+/// docs/behavior/smart-terrain-jobs.md (all of them run in [`selftest`]
+/// too, on every target).
+mod smart_terrain_jobs {
+    use crate::selftest::smart_terrain_jobs::SECTIONS;
+
+    #[test]
+    fn every_section() {
+        let failures: Vec<String> = SECTIONS
+            .iter()
+            .filter_map(|(what, f)| f().err().map(|e| format!("{what}: {e}")))
+            .collect();
+        assert!(failures.is_empty(), "{}", failures.join("\n"));
+    }
+}
+
 /// The in-game interface's checks, one test per section of
 /// docs/behavior/script-api-in-game-interface-hud.md (all of them run in
 /// [`selftest`] too, on every target).

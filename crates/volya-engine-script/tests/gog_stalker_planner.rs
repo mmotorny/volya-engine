@@ -28,8 +28,9 @@ const WAIT: u32 = 204;
 
 /// The job's logic (smart-terrain-jobs.md 6: `[logic@esc_lager_kamp1]`
 /// activates `kamp1@esc_lager`, whose centre is read with the group's name
-/// as `esc_lager_camp_center`), given as the stalker's own `[logic]`: no
-/// smart terrain gives jobs yet (CH-28, TODO(#1215)).
+/// as `esc_lager_camp_center`), given as the stalker's own `[logic]`: the
+/// test runs no smart terrain's update, whose gulag gives the job
+/// (smart-terrain-jobs.md 4.5).
 const CAMPFIRE_LOGIC: &[u8] =
     b"[logic]\nactive = kamp1@esc_lager\n[kamp1@esc_lager]\ncenter_point = esc_lager_camp_center\n";
 

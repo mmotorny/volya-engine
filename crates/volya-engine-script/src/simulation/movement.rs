@@ -261,8 +261,11 @@ fn movement_update(ctx: &Context, s: &mut AlifeSimulator, id: u16) -> Result<(),
     Ok(())
 }
 
-/// The registry key of the Lua side's entry: the brain update of an
-/// object by id (12.1), for the engine's scheduled update (`OS` 7.1).
+/// The registry key of the Lua side's entry, called with an operation and
+/// an object's id: `update`, the brain update (12.1), for the engine's
+/// scheduled update (`OS` 7.1); `choose`, its step 1 alone (`OS` 7.2), and
+/// `task`, the `point` of its smart terrain's task, for a stalker online
+/// (smart-terrain-jobs.md 5.1).
 pub(crate) const BRAIN_ENTRY: &str = "volya.brain";
 
 /// The Rust side of `brain.lua`'s `brain:update()` (12.1): `args[0]` names
@@ -287,7 +290,11 @@ pub(crate) const BRAIN_ENTRY: &str = "volya.brain";
 /// - `move`, id, whether it has a smart terrain, its task: without one,
 ///   path type 3; with one, path type 0 and the task's point the detail
 ///   path manager's target (11, 12.3); then the movement manager's update
-///   (12.2).
+///   (12.2);
+/// - `point`, id, whether it has a smart terrain, its task: the task's
+///   point as its game vertex, level vertex and position's x, y, z
+///   (smart-terrain-jobs.md 3.2, 5.1); without a smart terrain the
+///   object's smart terrain reads through no object.
 ///
 /// The object's smart terrain is looked up in the smart-terrain registry
 /// (`OS` 7.3); an id the registry lacks, a task that is not a task and a
@@ -367,6 +374,24 @@ pub(crate) fn brain_operation(ctx: &Context, maker: &ObjectMaker, args: &[Value]
                     travel(s, id).target = point;
                 }
                 movement_update(ctx, s, id).map(|()| Vec::new())
+            }
+            "point" => {
+                if !truth(args, 2) {
+                    return Err(ctx.no_object("task", "the object has no smart terrain"));
+                }
+                let Some(task) = maker.get::<SmartTerrainTask>(arg(args, 3)) else {
+                    return Err(ctx.no_object("task", "the smart terrain gave no task"));
+                };
+                let Some(p) = task.point else {
+                    return Err(ctx.no_object("task", "the task has no point"));
+                };
+                Ok(vec![
+                    number(f64::from(p.game_vertex)),
+                    number(f64::from(p.level_vertex)),
+                    number(f64::from(p.position[0])),
+                    number(f64::from(p.position[1])),
+                    number(f64::from(p.position[2])),
+                ])
             }
             other => Err(format!("brain: unknown operation {other}")),
         }

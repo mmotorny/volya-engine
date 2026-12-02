@@ -53,7 +53,8 @@ fn system(
 /// spawning's result too. With `logic`, the stalker's custom data is it
 /// and the shipped logic set-up runs; without, the logic set-up is, in its
 /// place, what it does for the camp scheme's first start (12.1),
-/// `xr_kamp.add_to_binder` (the job's logic is CH-28's, TODO(#1215)).
+/// `xr_kamp.add_to_binder` (the job's logic is the gulag's,
+/// smart-terrain-jobs.md 4.5, whose update these tests don't run).
 pub fn started(logic: Option<&[u8]>) -> Option<(GameScripts, u16, Result<(), String>)> {
     started_with(logic, |_, _| EngineState::default())
 }

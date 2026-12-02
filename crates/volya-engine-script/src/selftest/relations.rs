@@ -73,7 +73,7 @@ pub fn check() -> Result<(), String> {
 }
 
 const PLAYER: u16 = 0;
-const STALKER: u16 = 1;
+pub(super) const STALKER: u16 = 1;
 const TRADER: u16 = 2;
 const DOG: u16 = 3;
 const FLESH: u16 = 4;
@@ -84,7 +84,7 @@ const ITEM: u16 = 7;
 
 /// The bandit's number is missing: 0 (2.3). The `human` row of
 /// `[monster_relations]` lacks a comma, as the shipped one does.
-const SYSTEM: &str = concat!(
+pub(super) const SYSTEM: &str = concat!(
     "[game_relations]\r\n\
 communities = actor, 0, stalker, 5, trader, 15, bandit\r\n\
 rating = novice, 300, experienced, 600, master\r\n\
@@ -245,7 +245,7 @@ fn monster(id: u16, section: &str, team: [u8; 3]) -> ObjectRecord {
 /// the stalker (stalker, 650, 60; team 1, 2, 3; profile
 /// `stalker_profile`, name `Wolf`), the trader (trader, 330, 23), the dog
 /// (team 7, 8, 9), the flesh and the cat.
-fn records(stalker_profile: &str) -> Vec<ObjectRecord> {
+pub(super) fn records(stalker_profile: &str) -> Vec<ObjectRecord> {
     let player = Object::Player(Box::new(Player {
         creature: creature([0; 3]),
         trader: trader_like(0, 100, 10),

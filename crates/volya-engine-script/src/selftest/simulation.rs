@@ -316,7 +316,7 @@ fn restrictor() -> ObjectRecord {
     }
 }
 
-fn smart_terrain(id: u16) -> ObjectRecord {
+pub(super) fn smart_terrain(id: u16) -> ObjectRecord {
     ObjectRecord {
         header: header(id, "smart", NO_ID),
         class_id: ClassId::new("SMRTTRRN").unwrap(),
