@@ -38,10 +38,6 @@ pub fn default_config_path() -> Result<PathBuf> {
     Ok(home_dir()?.join(".config/volya-engine/logs.toml"))
 }
 
-pub fn default_out_dir() -> Result<PathBuf> {
-    Ok(home_dir()?.join(".local/share/volya-engine/logs"))
-}
-
 fn normalize_endpoint(endpoint: &str) -> Result<String> {
     let trimmed = endpoint.trim().trim_end_matches('/');
     if !(trimmed.starts_with("https://") || trimmed.starts_with("http://")) {

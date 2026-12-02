@@ -59,6 +59,8 @@ theora_nrp = "0.2"
 zlib-rs = { version = "0.6", default-features = false, features = ["std"] }
 lzokay-native = { version = "0.2", default-features = false }
 crc32fast = "1"
+# Local times of the relay's uploads (tools/logs list).
+jiff = { version = "0.2", default-features = false, features = ["std", "tz-system", "tzdb-zoneinfo"] }
 # Detail objects' instances to the GPU without a copy.
 bytemuck = "1"
 # Instrumentation for the diagnostic log (#346): spans and events, recorded

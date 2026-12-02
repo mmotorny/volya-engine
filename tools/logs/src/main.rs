@@ -1,9 +1,9 @@
 // SPDX-FileCopyrightText: 2026 Maksym Motorny
 // SPDX-License-Identifier: BSD-3-Clause
 
-//! `bazel run //tools/logs -- <subcommand>`: manages local E2EE keys and pulls
-//! sealed [`EncryptedLogEnvelope`] session log bundles from the Cloudflare
-//! Worker relay into standard `.zip` archives.
+//! `bazel run //tools/logs -- <subcommand>`: manages local E2EE keys and lists,
+//! gets and deletes sealed [`EncryptedLogEnvelope`] session log bundles on the
+//! Cloudflare Worker relay, getting them as standard `.zip` archives.
 
 mod config;
 mod crypto;
@@ -13,9 +13,11 @@ use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode, Stdio};
 
+use jiff::Timestamp;
+use jiff::tz::TimeZone;
 use serde::Deserialize;
 
-use config::{Config, DEFAULT_ENDPOINT, default_config_path, default_out_dir};
+use config::{Config, DEFAULT_ENDPOINT, default_config_path};
 use crypto::{encode_hex, fill_random, is_zip_archive, open, parse_public_key_hex, seal};
 use volya_engine_common::Result;
 use volya_engine_formats::log_bundle::{decode_bundle, encode_capped_bundle};
@@ -25,12 +27,16 @@ const USAGE: &str = "\
 Usage:
   bazel run //tools/logs -- init [--endpoint <url>] [--config <path>] [--force] [--print-admin-token]
   bazel run //tools/logs -- public-key [--config <path>]
-  bazel run //tools/logs -- pull [--out <dir>] [--config <path>] [--delete]
+  bazel run //tools/logs -- list [--config <path>]
+  bazel run //tools/logs -- get <key>... --out <dir> [--config <path>]
+  bazel run //tools/logs -- delete <key>... [--config <path>]
   bazel run //tools/logs -- seal --pub <130-hex> --in <file> --out <file>
   bazel run //tools/logs -- open [--config <path>] --in <file> --out <file>
 
-Manage local E2EE keys (~/.config/volya-engine/logs.toml, mode 0600) and pull,
-decrypt, verify, and unpack EncryptedLogEnvelope session log bundles into ZIP archives.";
+Manage local E2EE keys (~/.config/volya-engine/logs.toml, mode 0600) and the
+relay's uploads: list them (local upload time, size, expiry, key), get the named
+ones decrypted and unpacked into ZIP archives (volya-log-<ms>-<id>.zip), and
+delete the named ones. Keys are as list prints them: logs:<ms>:<hex>.";
 
 fn main() -> ExitCode {
     volya_engine_common::main(USAGE, run_cli)
@@ -40,7 +46,9 @@ fn run_cli(args: &[&str]) -> Option<Result> {
     match args {
         ["init", rest @ ..] => Some(cmd_init(rest)),
         ["public-key", rest @ ..] => Some(cmd_public_key(rest)),
-        ["pull", rest @ ..] => Some(cmd_pull(rest)),
+        ["list", rest @ ..] => Some(cmd_list(rest)),
+        ["get", rest @ ..] => Some(cmd_get(rest)),
+        ["delete", rest @ ..] => Some(cmd_delete(rest)),
         ["seal", rest @ ..] => Some(cmd_seal(rest)),
         ["open", rest @ ..] => Some(cmd_open(rest)),
         _ => None,
@@ -121,16 +129,152 @@ struct ListLogsResponse {
     keys: Vec<RemoteLogKey>,
 }
 
-#[derive(Deserialize)]
+/// One stored upload as the relay lists it: its key, the envelope's size
+/// (`null` for uploads stored without it) and its expiry in Unix seconds.
+#[derive(Debug, Deserialize, PartialEq)]
 struct RemoteLogKey {
     name: String,
+    #[serde(default)]
+    bytes: Option<u64>,
+    #[serde(default)]
+    expiration: Option<i64>,
 }
 
-fn cmd_pull(mut args: &[&str]) -> Result {
+/// A relay key (`logs:<ms>:<hex>`), checked before it reaches a URL or a file name.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct LogKey<'a> {
+    key: &'a str,
+    millis: i64,
+    id: &'a str,
+}
+
+impl<'a> LogKey<'a> {
+    fn parse(key: &'a str) -> Result<Self> {
+        let bad = || format!("unexpected key {key:?} (expected logs:<ms>:<hex>)");
+        let (ms, id) = key
+            .strip_prefix("logs:")
+            .and_then(|rest| rest.split_once(':'))
+            .ok_or_else(bad)?;
+        let digits = !ms.is_empty() && ms.bytes().all(|b| b.is_ascii_digit());
+        let hex = !id.is_empty() && id.bytes().all(|b| b.is_ascii_hexdigit());
+        if !digits || !hex {
+            return Err(bad());
+        }
+        let millis = ms.parse().map_err(|_| bad())?;
+        Ok(Self { key, millis, id })
+    }
+
+    fn archive_filename(&self) -> String {
+        format!("volya-log-{}-{}.zip", self.millis, self.id)
+    }
+
+    fn url(&self, cfg: &Config) -> String {
+        format!("{}/v1/logs/{}", cfg.endpoint, percent_encode(self.key))
+    }
+}
+
+fn parse_keys<'a>(command: &str, keys: &[&'a str]) -> Result<Vec<LogKey<'a>>> {
+    if keys.is_empty() {
+        return Err(format!("{command}: missing <key>..."));
+    }
+    keys.iter().map(|key| LogKey::parse(key)).collect()
+}
+
+fn load_config(config_path: Option<PathBuf>) -> Result<(Config, p256::SecretKey)> {
+    let path = match config_path {
+        Some(p) => p,
+        None => default_config_path()?,
+    };
+    Config::load(&path)
+}
+
+fn cmd_list(mut args: &[&str]) -> Result {
+    let mut config_path: Option<PathBuf> = None;
+    while !args.is_empty() {
+        match args {
+            ["--config", path, rest @ ..] => {
+                config_path = Some(PathBuf::from(path));
+                args = rest;
+            }
+            other => return Err(format!("list: unexpected arguments {}", other.join(" "))),
+        }
+    }
+    let (cfg, _) = load_config(config_path)?;
+    let tz = TimeZone::system();
+    for line in list_lines(&list_logs(&cfg)?, &tz) {
+        println!("{line}");
+    }
+    Ok(())
+}
+
+fn list_logs(cfg: &Config) -> Result<Vec<RemoteLogKey>> {
+    let url = format!("{}/v1/logs", cfg.endpoint);
+    let bytes = curl_authed("GET", &url, &cfg.admin_token)?;
+    let listed: ListLogsResponse =
+        serde_json::from_slice(&bytes).map_err(|e| format!("invalid JSON from {url}: {e}"))?;
+    Ok(listed.keys)
+}
+
+/// `list`'s output: a header, then one row per upload, oldest first: its
+/// local upload time (from the key), size, local expiry and key.
+fn list_lines(keys: &[RemoteLogKey], tz: &TimeZone) -> Vec<String> {
+    let local = |ts: Option<Timestamp>| {
+        ts.map_or_else(
+            || "?".to_owned(),
+            |ts| {
+                ts.to_zoned(tz.clone())
+                    .strftime("%Y-%m-%d %H:%M:%S")
+                    .to_string()
+            },
+        )
+    };
+    let mut rows: Vec<(Option<i64>, [String; 4])> = keys
+        .iter()
+        .map(|entry| {
+            let millis = LogKey::parse(&entry.name).ok().map(|key| key.millis);
+            let uploaded = local(millis.and_then(|ms| Timestamp::from_millisecond(ms).ok()));
+            let size = entry.bytes.map_or_else(
+                || "?".to_owned(),
+                |b| format!("{:.1} KiB", b as f64 / 1024.0),
+            );
+            let expires = local(
+                entry
+                    .expiration
+                    .and_then(|s| Timestamp::from_second(s).ok()),
+            );
+            (millis, [uploaded, size, expires, entry.name.clone()])
+        })
+        .collect();
+    rows.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1[3].cmp(&b.1[3])));
+
+    let header = ["UPLOADED", "SIZE", "EXPIRES", "KEY"].map(str::to_owned);
+    let mut widths = header.clone().map(|h| h.len());
+    for (_, cells) in &rows {
+        for (width, cell) in widths.iter_mut().zip(cells) {
+            *width = (*width).max(cell.len());
+        }
+    }
+    std::iter::once(&header)
+        .chain(rows.iter().map(|(_, cells)| cells))
+        .map(|cells| {
+            format!(
+                "{:<w0$}  {:>w1$}  {:<w2$}  {}",
+                cells[0],
+                cells[1],
+                cells[2],
+                cells[3],
+                w0 = widths[0],
+                w1 = widths[1],
+                w2 = widths[2],
+            )
+        })
+        .collect()
+}
+
+fn cmd_get(mut args: &[&str]) -> Result {
     let mut out_dir: Option<PathBuf> = None;
     let mut config_path: Option<PathBuf> = None;
-    let mut delete = false;
-
+    let mut keys = Vec::new();
     while !args.is_empty() {
         match args {
             ["--out", dir, rest @ ..] => {
@@ -141,103 +285,87 @@ fn cmd_pull(mut args: &[&str]) -> Result {
                 config_path = Some(PathBuf::from(path));
                 args = rest;
             }
-            ["--delete", rest @ ..] => {
-                delete = true;
+            [key, rest @ ..] if !key.starts_with('-') => {
+                keys.push(*key);
                 args = rest;
             }
-            other => return Err(format!("pull: unexpected arguments {}", other.join(" "))),
+            other => return Err(format!("get: unexpected arguments {}", other.join(" "))),
         }
     }
-
-    let cfg_path = match config_path {
-        Some(p) => p,
-        None => default_config_path()?,
-    };
-    let out = match out_dir {
-        Some(d) => d,
-        None => default_out_dir()?,
-    };
-    let (cfg, secret) = Config::load(&cfg_path)?;
-    let pulled = pull_logs(&cfg, &secret, &out, delete)?;
-    match pulled.skipped.len() {
+    let keys = parse_keys("get", &keys)?;
+    let out_dir = out_dir.ok_or("get: missing --out <dir>")?;
+    let (cfg, secret) = load_config(config_path)?;
+    let got = get_logs(&cfg, &secret, &keys, &out_dir)?;
+    match got.failed.len() {
         0 => Ok(()),
-        n => Err(format!("skipped {n} upload(s) that couldn't be decoded")),
+        n => Err(format!("couldn't get {n} upload(s)")),
     }
 }
 
-/// What one `pull` did: the archives it saved, and the uploads it couldn't
-/// decode, left unsaved and on the relay.
+/// What one `get` did: the archives it saved, and the uploads it couldn't
+/// download or decode, left unsaved.
 #[derive(Debug, Default)]
-struct Pulled {
+struct Got {
     saved: Vec<PathBuf>,
-    skipped: Vec<String>,
+    failed: Vec<String>,
 }
 
-fn pull_logs(
+/// Downloads, decrypts and unpacks exactly `keys` into `out_dir`, one `.zip`
+/// each; reports an upload it can't download or decode on stderr and goes on.
+fn get_logs(
     cfg: &Config,
     secret: &p256::SecretKey,
+    keys: &[LogKey],
     out_dir: &Path,
-    delete: bool,
-) -> Result<Pulled> {
+) -> Result<Got> {
     fs::create_dir_all(out_dir).map_err(|e| format!("{}: {e}", out_dir.display()))?;
-
-    let list_url = format!("{}/v1/logs", cfg.endpoint);
-    let list_bytes = curl_authed("GET", &list_url, &cfg.admin_token)?;
-    let listed: ListLogsResponse = serde_json::from_slice(&list_bytes)
-        .map_err(|e| format!("invalid JSON from {list_url}: {e}"))?;
-
-    let mut pulled = Pulled::default();
-    for entry in &listed.keys {
-        let filename = archive_filename_for_key(&entry.name)?;
-        let dest = out_dir.join(&filename);
-        if dest.exists() {
-            continue;
-        }
-
-        let item_url = format!("{}/v1/logs/{}", cfg.endpoint, percent_encode(&entry.name));
-        let envelope = curl_authed("GET", &item_url, &cfg.admin_token)?;
-        let zip_bytes = match open_to_zip(secret, &envelope) {
-            Ok(bytes) => bytes,
-            Err(e) => {
-                eprintln!("skipped {}: {e}", entry.name);
-                pulled.skipped.push(entry.name.clone());
-                continue;
+    let mut got = Got::default();
+    for key in keys {
+        let zip_bytes = curl_authed("GET", &key.url(cfg), &cfg.admin_token)
+            .and_then(|envelope| open_to_zip(secret, &envelope));
+        match zip_bytes {
+            Ok(bytes) => {
+                let dest = out_dir.join(key.archive_filename());
+                write_atomic(&dest, &bytes)?;
+                println!("{}", dest.display());
+                got.saved.push(dest);
             }
-        };
-
-        write_atomic(&dest, &zip_bytes)?;
-        if delete {
-            curl_authed("DELETE", &item_url, &cfg.admin_token)?;
+            Err(e) => {
+                eprintln!("couldn't get {}: {e}", key.key);
+                got.failed.push(key.key.to_owned());
+            }
         }
-        println!("{}", dest.display());
-        pulled.saved.push(dest);
     }
-
-    println!("Pulled {} new log(s).", pulled.saved.len());
-    Ok(pulled)
+    Ok(got)
 }
 
-fn archive_filename_for_key(key: &str) -> Result<String> {
-    let Some(rest) = key.strip_prefix("logs:") else {
-        return Err(format!(
-            "unexpected remote key {key:?} (expected logs:<ts>:<id>)"
-        ));
-    };
-    let Some((ts, id)) = rest.split_once(':') else {
-        return Err(format!(
-            "unexpected remote key {key:?} (expected logs:<ts>:<id>)"
-        ));
-    };
-    let is_safe = |part: &str| {
-        !part.is_empty()
-            && part
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
-    };
-    if !is_safe(ts) || !is_safe(id) {
-        return Err(format!("unsafe characters in remote key {key:?}"));
+fn cmd_delete(mut args: &[&str]) -> Result {
+    let mut config_path: Option<PathBuf> = None;
+    let mut keys = Vec::new();
+    while !args.is_empty() {
+        match args {
+            ["--config", path, rest @ ..] => {
+                config_path = Some(PathBuf::from(path));
+                args = rest;
+            }
+            [key, rest @ ..] if !key.starts_with('-') => {
+                keys.push(*key);
+                args = rest;
+            }
+            other => return Err(format!("delete: unexpected arguments {}", other.join(" "))),
+        }
     }
-    Ok(format!("volya-log-{ts}-{id}.zip"))
+    let keys = parse_keys("delete", &keys)?;
+    let (cfg, _) = load_config(config_path)?;
+    delete_logs(&cfg, &keys)
+}
+
+fn delete_logs(cfg: &Config, keys: &[LogKey]) -> Result {
+    for key in keys {
+        curl_authed("DELETE", &key.url(cfg), &cfg.admin_token)?;
+        println!("deleted {}", key.key);
+    }
+    Ok(())
 }
 
 fn percent_encode(input: &str) -> String {
@@ -719,226 +847,334 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
-    #[test]
-    fn pull_downloads_decrypts_unpacks_bundles_to_zip_and_deletes_when_requested() {
-        let dir = temp_test_dir("pull");
-        let cfg_path = dir.join("logs.toml");
-        let out_dir = dir.join("pulled");
+    type Store = Arc<Mutex<BTreeMap<String, Vec<u8>>>>;
 
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let addr = listener.local_addr().unwrap();
-        let endpoint = format!("http://{addr}");
+    /// A local stand-in for the relay's admin API (`GET /v1/logs`,
+    /// `GET`/`DELETE /v1/logs/<key>`), checking the bearer token. Each stored
+    /// upload expires at its key's time plus 7 days, like the relay's KV TTL.
+    struct MockRelay {
+        dir: PathBuf,
+        cfg: Config,
+        secret: SecretKey,
+        recipient_pub: [u8; PUBKEY_LEN],
+        store: Store,
+        addr: std::net::SocketAddr,
+        server: Option<thread::JoinHandle<()>>,
+    }
 
-        let mut cfg = Config::generate(&endpoint).unwrap();
-        cfg.endpoint = endpoint.clone();
-        cfg.save(&cfg_path, true).unwrap();
-        let (_, secret) = Config::load(&cfg_path).unwrap();
-        let (_, recipient_pub) = parse_public_key_hex(&cfg.public_key).unwrap();
+    impl MockRelay {
+        fn start(label: &str) -> Self {
+            let dir = temp_test_dir(label);
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            let cfg = Config::generate(&format!("http://{addr}")).unwrap();
+            let cfg_path = dir.join("logs.toml");
+            cfg.save(&cfg_path, true).unwrap();
+            let (_, secret) = Config::load(&cfg_path).unwrap();
+            let (_, recipient_pub) = parse_public_key_hex(&cfg.public_key).unwrap();
+            let store: Store = Arc::default();
+            let server_store = Arc::clone(&store);
+            let expected_auth = format!("Bearer {}", cfg.admin_token);
+            let server = thread::spawn(move || serve(listener, server_store, expected_auth));
+            Self {
+                dir,
+                cfg,
+                secret,
+                recipient_pub,
+                store,
+                addr,
+                server: Some(server),
+            }
+        }
 
-        let (bundle_one, game_one, trace_one) = sample_log_bundle("one");
-        let (bundle_two, game_two, trace_two) = sample_log_bundle("two");
-        let store: Arc<Mutex<BTreeMap<String, Vec<u8>>>> = Arc::new(Mutex::new(BTreeMap::from([
-            (
-                "logs:1764460000001:a1b2c3d4".to_owned(),
-                seal(&recipient_pub, &bundle_one).unwrap(),
-            ),
-            (
-                "logs:1764460000002:e5f60718".to_owned(),
-                seal(&recipient_pub, &bundle_two).unwrap(),
-            ),
-        ])));
+        fn put(&self, key: &str, envelope: Vec<u8>) {
+            self.store.lock().unwrap().insert(key.to_owned(), envelope);
+        }
 
-        let server_store = Arc::clone(&store);
-        let expected_auth = format!("Bearer {}", cfg.admin_token);
-        let server = thread::spawn(move || {
-            for stream in listener.incoming() {
-                let Ok(mut stream) = stream else { break };
-                let mut reader = BufReader::new(stream.try_clone().unwrap());
-                let mut req_line = String::new();
-                if reader.read_line(&mut req_line).unwrap_or(0) == 0 {
-                    continue;
-                }
-                let parts: Vec<&str> = req_line.split_whitespace().collect();
-                if parts.len() < 2 {
-                    continue;
-                }
-                let (method, path) = (parts[0], parts[1]);
-                if method == "SHUTDOWN" {
+        fn put_sealed(&self, key: &str, bundle: &[u8]) {
+            self.put(key, seal(&self.recipient_pub, bundle).unwrap());
+        }
+
+        fn keys(&self) -> Vec<String> {
+            self.store.lock().unwrap().keys().cloned().collect()
+        }
+    }
+
+    impl Drop for MockRelay {
+        fn drop(&mut self) {
+            if let Ok(mut conn) = std::net::TcpStream::connect(self.addr) {
+                let _ = conn.write_all(b"SHUTDOWN / HTTP/1.1\r\n\r\n");
+            }
+            if let Some(server) = self.server.take() {
+                let _ = server.join();
+            }
+            let _ = fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    fn respond(stream: &mut std::net::TcpStream, status: &str, body: &[u8]) {
+        let header = format!(
+            "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            body.len()
+        );
+        let _ = stream.write_all(header.as_bytes());
+        let _ = stream.write_all(body);
+    }
+
+    fn serve(listener: TcpListener, store: Store, expected_auth: String) {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { break };
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut req_line = String::new();
+            if reader.read_line(&mut req_line).unwrap_or(0) == 0 {
+                continue;
+            }
+            let parts: Vec<&str> = req_line.split_whitespace().collect();
+            if parts.len() < 2 {
+                continue;
+            }
+            let (method, path) = (parts[0], parts[1]);
+            if method == "SHUTDOWN" {
+                break;
+            }
+            let mut auth_ok = false;
+            let mut content_len = 0usize;
+            loop {
+                let mut line = String::new();
+                reader.read_line(&mut line).unwrap();
+                let trimmed = line.trim();
+                if trimmed.is_empty() {
                     break;
                 }
-                let mut auth_ok = false;
-                let mut content_len = 0usize;
-                loop {
-                    let mut line = String::new();
-                    reader.read_line(&mut line).unwrap();
-                    let trimmed = line.trim();
-                    if trimmed.is_empty() {
-                        break;
+                if let Some((name, val)) = trimmed.split_once(':') {
+                    if name.eq_ignore_ascii_case("authorization") && val.trim() == expected_auth {
+                        auth_ok = true;
                     }
-                    if let Some((name, val)) = trimmed.split_once(':') {
-                        if name.eq_ignore_ascii_case("authorization") && val.trim() == expected_auth
-                        {
-                            auth_ok = true;
-                        }
-                        if name.eq_ignore_ascii_case("content-length") {
-                            content_len = val.trim().parse().unwrap_or(0);
-                        }
-                    }
-                }
-                if content_len > 0 {
-                    let mut discard = vec![0u8; content_len];
-                    let _ = reader.read_exact(&mut discard);
-                }
-
-                if !auth_ok {
-                    let _ = stream.write_all(
-                        b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
-                    );
-                    continue;
-                }
-
-                if method == "GET" && path == "/v1/logs" {
-                    let guard = server_store.lock().unwrap();
-                    let entries: Vec<String> = guard
-                        .keys()
-                        .map(|k| format!(r#"{{"name":"{k}"}}"#))
-                        .collect();
-                    let body = format!(r#"{{"keys":[{}]}}"#, entries.join(","));
-                    let header = format!(
-                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                        body.len()
-                    );
-                    let _ = stream.write_all(header.as_bytes());
-                    let _ = stream.write_all(body.as_bytes());
-                } else if let Some(encoded) = path.strip_prefix("/v1/logs/") {
-                    let key = encoded.replace("%3A", ":").replace("%3a", ":");
-                    let mut guard = server_store.lock().unwrap();
-                    if method == "GET" {
-                        if let Some(blob) = guard.get(&key) {
-                            let header = format!(
-                                "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                                blob.len()
-                            );
-                            let _ = stream.write_all(header.as_bytes());
-                            let _ = stream.write_all(blob);
-                        } else {
-                            let _ = stream.write_all(
-                                b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
-                            );
-                        }
-                    } else if method == "DELETE" {
-                        guard.remove(&key);
-                        let body = br#"{"deleted":true}"#;
-                        let header = format!(
-                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                            body.len()
-                        );
-                        let _ = stream.write_all(header.as_bytes());
-                        let _ = stream.write_all(body);
+                    if name.eq_ignore_ascii_case("content-length") {
+                        content_len = val.trim().parse().unwrap_or(0);
                     }
                 }
             }
-        });
+            if content_len > 0 {
+                let mut discard = vec![0u8; content_len];
+                let _ = reader.read_exact(&mut discard);
+            }
+            if !auth_ok {
+                respond(&mut stream, "401 Unauthorized", b"");
+                continue;
+            }
 
-        let check_saved_zip = |zip_path: PathBuf, expected_game: &[u8], expected_trace: &str| {
-            let zip_bytes = fs::read(zip_path).unwrap();
-            assert!(is_zip_archive(&zip_bytes));
-            let unzipped: BTreeMap<String, Vec<u8>> =
-                zip::read_entries(&zip_bytes).unwrap().into_iter().collect();
-            assert_eq!(
-                unzipped.get("xray_player.log").map(Vec::as_slice),
-                Some(expected_game)
-            );
-            let orig_val: serde_json::Value = serde_json::from_str(expected_trace).unwrap();
-            let got_val: serde_json::Value =
-                serde_json::from_slice(unzipped.get("performance-log.json").unwrap()).unwrap();
-            assert_eq!(got_val, orig_val);
-        };
-
-        // First pull without --delete pulls both and leaves remote keys intact.
-        let pulled = pull_logs(&cfg, &secret, &out_dir, false).unwrap();
-        assert_eq!(pulled.saved.len(), 2);
-        assert!(pulled.skipped.is_empty());
-        check_saved_zip(
-            out_dir.join("volya-log-1764460000001-a1b2c3d4.zip"),
-            &game_one,
-            &trace_one,
-        );
-        check_saved_zip(
-            out_dir.join("volya-log-1764460000002-e5f60718.zip"),
-            &game_two,
-            &trace_two,
-        );
-        assert_eq!(store.lock().unwrap().len(), 2);
-
-        // Second pull skips already-downloaded files.
-        let pulled_again = pull_logs(&cfg, &secret, &out_dir, false).unwrap();
-        assert!(pulled_again.saved.is_empty());
-
-        // Add a third key and pull with --delete: pulls only the third and deletes it remotely.
-        store.lock().unwrap().insert(
-            "logs:1764460000003:99887766".to_owned(),
-            seal(&recipient_pub, &bundle_one).unwrap(),
-        );
-        let pulled_third = pull_logs(&cfg, &secret, &out_dir, true).unwrap();
-        assert_eq!(pulled_third.saved.len(), 1);
-        assert!(
-            !store
-                .lock()
-                .unwrap()
-                .contains_key("logs:1764460000003:99887766")
-        );
-
-        // Add a fourth key with invalid LogBundle plaintext, then a good fifth: pull with
-        // --delete skips the fourth (neither saved nor deleted) and pulls and deletes the fifth.
-        store.lock().unwrap().insert(
-            "logs:1764460000004:bad00001".to_owned(),
-            seal(&recipient_pub, b"not a valid log bundle").unwrap(),
-        );
-        store.lock().unwrap().insert(
-            "logs:1764460000005:600d0001".to_owned(),
-            seal(&recipient_pub, &bundle_two).unwrap(),
-        );
-        let pulled_past_bad = pull_logs(&cfg, &secret, &out_dir, true).unwrap();
-        assert_eq!(pulled_past_bad.skipped, ["logs:1764460000004:bad00001"]);
-        assert_eq!(
-            pulled_past_bad.saved,
-            [out_dir.join("volya-log-1764460000005-600d0001.zip")]
-        );
-        check_saved_zip(
-            out_dir.join("volya-log-1764460000005-600d0001.zip"),
-            &game_two,
-            &trace_two,
-        );
-        assert!(
-            !out_dir
-                .join("volya-log-1764460000004-bad00001.zip")
-                .exists()
-        );
-        {
-            let guard = store.lock().unwrap();
-            assert!(guard.contains_key("logs:1764460000004:bad00001"));
-            assert!(!guard.contains_key("logs:1764460000005:600d0001"));
+            let mut guard = store.lock().unwrap();
+            if method == "GET" && path == "/v1/logs" {
+                let entries: Vec<String> = guard
+                    .iter()
+                    .map(|(k, v)| {
+                        let ms: i64 = k.split(':').nth(1).unwrap().parse().unwrap();
+                        let expiration = ms / 1000 + 7 * 24 * 3600;
+                        format!(
+                            r#"{{"name":"{k}","bytes":{},"expiration":{expiration}}}"#,
+                            v.len()
+                        )
+                    })
+                    .collect();
+                let body = format!(r#"{{"keys":[{}]}}"#, entries.join(","));
+                respond(&mut stream, "200 OK", body.as_bytes());
+            } else if let Some(encoded) = path.strip_prefix("/v1/logs/") {
+                let key = encoded.replace("%3A", ":").replace("%3a", ":");
+                match method {
+                    "GET" => match guard.get(&key) {
+                        Some(blob) => respond(&mut stream, "200 OK", blob),
+                        None => respond(&mut stream, "404 Not Found", b""),
+                    },
+                    "DELETE" => {
+                        guard.remove(&key);
+                        respond(&mut stream, "200 OK", br#"{"deleted":true}"#);
+                    }
+                    _ => respond(&mut stream, "404 Not Found", b""),
+                }
+            } else {
+                respond(&mut stream, "404 Not Found", b"");
+            }
         }
+    }
 
-        // An envelope that isn't a Protobuf at all is skipped the same way, every pull.
-        store.lock().unwrap().insert(
-            "logs:1764460000006:bad00002".to_owned(),
+    fn check_saved_zip(zip_path: &Path, expected_game: &[u8], expected_trace: &str) {
+        let zip_bytes = fs::read(zip_path).unwrap();
+        assert!(is_zip_archive(&zip_bytes));
+        let unzipped: BTreeMap<String, Vec<u8>> =
+            zip::read_entries(&zip_bytes).unwrap().into_iter().collect();
+        assert_eq!(
+            unzipped.get("xray_player.log").map(Vec::as_slice),
+            Some(expected_game)
+        );
+        let orig_val: serde_json::Value = serde_json::from_str(expected_trace).unwrap();
+        let got_val: serde_json::Value =
+            serde_json::from_slice(unzipped.get("performance-log.json").unwrap()).unwrap();
+        assert_eq!(got_val, orig_val);
+    }
+
+    #[test]
+    fn keys_are_taken_as_list_prints_them() {
+        let key = LogKey::parse("logs:1764460000001:a1b2c3d4").unwrap();
+        assert_eq!(key.millis, 1764460000001);
+        assert_eq!(
+            key.archive_filename(),
+            "volya-log-1764460000001-a1b2c3d4.zip"
+        );
+        for bad in [
+            "",
+            "logs:",
+            "logs:1764460000001",
+            "logs::a1b2c3d4",
+            "logs:1764460000001:",
+            "logs:17644x0000001:a1b2c3d4",
+            "logs:1764460000001:a1b2/../x",
+            "1764460000001:a1b2c3d4",
+        ] {
+            assert!(LogKey::parse(bad).is_err(), "{bad:?}");
+        }
+        assert!(cmd_get(&["--out", "x"]).is_err());
+        assert!(cmd_get(&["logs:1:a"]).is_err());
+        assert!(cmd_delete(&[]).is_err());
+        assert!(cmd_get(&["--delete", "logs:1:a", "--out", "x"]).is_err());
+    }
+
+    #[test]
+    fn list_shows_each_upload_oldest_first_and_downloads_nothing() {
+        let relay = MockRelay::start("list");
+        relay.put("logs:1764460000002:e5f60718", vec![0u8; 2048]);
+        relay.put("logs:1764460000001:a1b2c3d4", vec![0u8; 512]);
+
+        let listed = list_logs(&relay.cfg).unwrap();
+        assert_eq!(
+            listed[0],
+            RemoteLogKey {
+                name: "logs:1764460000001:a1b2c3d4".into(),
+                bytes: Some(512),
+                expiration: Some(1764460000 + 7 * 24 * 3600),
+            }
+        );
+        let lines = list_lines(&listed, &TimeZone::UTC);
+        assert_eq!(
+            lines,
+            [
+                "UPLOADED                SIZE  EXPIRES              KEY",
+                "2025-11-29 23:46:40  0.5 KiB  2025-12-06 23:46:40  logs:1764460000001:a1b2c3d4",
+                "2025-11-29 23:46:40  2.0 KiB  2025-12-06 23:46:40  logs:1764460000002:e5f60718",
+            ]
+        );
+        assert_eq!(relay.keys().len(), 2);
+
+        // Uploads stored without a size or an expiry still list.
+        let bare = [RemoteLogKey {
+            name: "logs:1764460000003:99887766".into(),
+            bytes: None,
+            expiration: None,
+        }];
+        assert_eq!(
+            list_lines(&bare, &TimeZone::UTC)[1],
+            "2025-11-29 23:46:40     ?  ?        logs:1764460000003:99887766"
+        );
+    }
+
+    #[test]
+    fn get_saves_exactly_the_named_uploads_and_goes_on_past_undecodable_ones() {
+        let relay = MockRelay::start("get");
+        let out_dir = relay.dir.join("out");
+        let (bundle_one, game_one, trace_one) = sample_log_bundle("one");
+        let (bundle_two, game_two, trace_two) = sample_log_bundle("two");
+        relay.put_sealed("logs:1764460000001:a1b2c3d4", &bundle_one);
+        relay.put_sealed("logs:1764460000002:e5f60718", &bundle_two);
+        relay.put_sealed("logs:1764460000003:99887766", &bundle_one);
+        relay.put_sealed("logs:1764460000004:bad00001", b"not a valid log bundle");
+        relay.put(
+            "logs:1764460000005:bad00002",
             b"\x0e not an envelope".to_vec(),
         );
-        let pulled_bad_only = pull_logs(&cfg, &secret, &out_dir, true).unwrap();
-        assert!(pulled_bad_only.saved.is_empty());
-        assert_eq!(
-            pulled_bad_only.skipped,
-            ["logs:1764460000004:bad00001", "logs:1764460000006:bad00002"]
-        );
-        assert_eq!(store.lock().unwrap().len(), 4);
 
-        // Shut down mock server cleanly.
-        if let Ok(mut conn) = std::net::TcpStream::connect(addr) {
-            let _ = conn.write_all(b"SHUTDOWN / HTTP/1.1\r\n\r\n");
-        }
-        server.join().unwrap();
-        let _ = fs::remove_dir_all(&dir);
+        let keys = [
+            "logs:1764460000004:bad00001",
+            "logs:1764460000001:a1b2c3d4",
+            "logs:1764460000005:bad00002",
+            "logs:1764460000009:0000beef",
+            "logs:1764460000002:e5f60718",
+        ];
+        let keys = parse_keys("get", &keys).unwrap();
+        let got = get_logs(&relay.cfg, &relay.secret, &keys, &out_dir).unwrap();
+        assert_eq!(
+            got.failed,
+            [
+                "logs:1764460000004:bad00001",
+                "logs:1764460000005:bad00002",
+                "logs:1764460000009:0000beef",
+            ]
+        );
+        assert_eq!(
+            got.saved,
+            [
+                out_dir.join("volya-log-1764460000001-a1b2c3d4.zip"),
+                out_dir.join("volya-log-1764460000002-e5f60718.zip"),
+            ]
+        );
+        check_saved_zip(&got.saved[0], &game_one, &trace_one);
+        check_saved_zip(&got.saved[1], &game_two, &trace_two);
+        let mut written: Vec<_> = fs::read_dir(&out_dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .collect();
+        written.sort();
+        assert_eq!(
+            written,
+            [
+                "volya-log-1764460000001-a1b2c3d4.zip",
+                "volya-log-1764460000002-e5f60718.zip",
+            ]
+        );
+        // Nothing is deleted, and getting again overwrites rather than skips.
+        assert_eq!(relay.keys().len(), 5);
+        let again = get_logs(&relay.cfg, &relay.secret, &keys[1..2], &out_dir).unwrap();
+        assert_eq!(again.saved.len(), 1);
+
+        // The command exits non-zero when any named upload failed.
+        let cfg_path = relay.dir.join("logs.toml");
+        let out = out_dir.to_str().unwrap();
+        let cfg_str = cfg_path.to_str().unwrap();
+        assert!(
+            cmd_get(&[
+                "logs:1764460000001:a1b2c3d4",
+                "--out",
+                out,
+                "--config",
+                cfg_str
+            ])
+            .is_ok()
+        );
+        assert!(
+            cmd_get(&[
+                "logs:1764460000004:bad00001",
+                "--out",
+                out,
+                "--config",
+                cfg_str
+            ])
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn delete_removes_exactly_the_named_uploads() {
+        let relay = MockRelay::start("delete");
+        relay.put("logs:1764460000001:a1b2c3d4", vec![1]);
+        relay.put("logs:1764460000002:e5f60718", vec![2]);
+        relay.put("logs:1764460000003:99887766", vec![3]);
+        let cfg_path = relay.dir.join("logs.toml");
+        cmd_delete(&[
+            "logs:1764460000001:a1b2c3d4",
+            "--config",
+            cfg_path.to_str().unwrap(),
+            "logs:1764460000003:99887766",
+        ])
+        .unwrap();
+        assert_eq!(relay.keys(), ["logs:1764460000002:e5f60718"]);
     }
 }
