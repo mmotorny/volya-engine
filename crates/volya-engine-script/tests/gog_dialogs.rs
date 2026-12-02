@@ -341,3 +341,56 @@ fn the_traders_start_dialog_with_the_shipped_functions() {
     say(&mut talk, "0", w);
     assert_eq!(sayable(&talk), ["15"]);
 }
+
+/// 4.2 step 2.1 with `IP` 3.4 and 9: the trader's 32111 gives
+/// `esc_trader_can_leave` and then `tutorial_wounded_start`, each
+/// transfer's callbacks raised on the player character before the next
+/// give: `inventory_info` for the first, then the second's task
+/// (`task_state`) and its `inventory_info`.
+#[test]
+fn phrase_32111s_portions_run_their_script_part_before_the_next_give() {
+    let Some(mut g) = game() else {
+        return;
+    };
+    let dialog = Arc::clone(&g.dialog);
+    let w = world(&mut g, &[]);
+    let callbacks = r#"
+volya_test.raised = {}
+local function raised(text) table.insert(volya_test.raised, text) end
+local player = volya_test.player
+player:set_callback(callback.task_state, function(task, objective)
+  raised("task " .. task:get_id() .. " " .. objective:get_idx())
+end)
+player:set_callback(callback.inventory_info, function(who, portion)
+  local wounded = tostring(player:has_info("tutorial_wounded_start"))
+  raised("info " .. who:id() .. " " .. portion .. " " .. wounded)
+end)
+function volya_test.taken_raised()
+  local r = table.concat(volya_test.raised, ", ")
+  volya_test.raised = {}
+  return r
+end
+"#;
+    w.exec("=callbacks", callbacks.as_bytes()).unwrap();
+    let raised = |w: &mut Scripts| {
+        let r = w.exec("=raised", b"return volya_test.taken_raised()");
+        match r.unwrap().as_slice() {
+            [Value::String(s)] => String::from_utf8_lossy(s).into_owned(),
+            other => panic!("{other:?}"),
+        }
+    };
+    let mut talk = DialogInProgress::start(dialog, TRADER, PLAYER);
+    for id in ["0", "12", "3", "32", "321", "3211"] {
+        assert!(!say(&mut talk, id, w), "{id}");
+    }
+    assert_eq!(
+        raised(w),
+        "info 0 esc_trader_experienced false, info 0 esc_trader_tutorial_chosen false"
+    );
+    assert!(!say(&mut talk, "32111", w));
+    assert_eq!(
+        raised(w),
+        "info 0 esc_trader_can_leave false, task esc_flash_task 0, \
+         info 0 tutorial_wounded_start true"
+    );
+}

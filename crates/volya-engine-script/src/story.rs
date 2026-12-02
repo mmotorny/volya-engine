@@ -338,28 +338,53 @@ impl Context {
     /// receiving asks: its functions as requests, a task's data path, the
     /// rest as events. An undeclared id stops the game.
     pub fn give_portion(&self, story: &mut Story, holder: u16, id: &[u8]) -> Result<(), String> {
-        let now = self.now();
-        let Some(portions) = story.info_portions.clone() else {
-            return Err("the information portions aren't set".into());
-        };
-        let given = portions.borrow_mut().give(holder, &cp1251::decode(id), now);
-        self.after_portions(story, given)
+        let events = self.transfer_portion(story, holder, id, info_portions::Change::Give)?;
+        self.portion_events(story, events)
     }
 
     /// Disables `id` on `holder` by a transfer (`IP` 4.1).
     pub fn disable_portion(&self, story: &mut Story, holder: u16, id: &[u8]) -> Result<(), String> {
+        let events = self.transfer_portion(story, holder, id, info_portions::Change::Disable)?;
+        self.portion_events(story, events)
+    }
+
+    /// Gives (`IP` 3.1) or disables (4.1) `id` on `holder` by a transfer:
+    /// its events, its log lines written and its error the game's stop.
+    pub(crate) fn transfer_portion(
+        &self,
+        story: &mut Story,
+        holder: u16,
+        id: &[u8],
+        change: info_portions::Change,
+    ) -> Result<Vec<info_portions::Event>, String> {
+        let now = self.now();
         let Some(portions) = story.info_portions.clone() else {
             return Err("the information portions aren't set".into());
         };
-        let disabled = portions.borrow_mut().disable(holder, &cp1251::decode(id));
-        self.after_portions(story, disabled)
+        let id = cp1251::decode(id);
+        let result = match change {
+            info_portions::Change::Give => portions.borrow_mut().give(holder, &id, now),
+            info_portions::Change::Disable => portions.borrow_mut().disable(holder, &id),
+        };
+        self.taken_portion_events(story, result)
     }
 
     /// The log lines and events of the portions after `result`, and its
     /// error as the game's stop.
     fn after_portions(&self, story: &mut Story, result: io::Result<()>) -> Result<(), String> {
+        let events = self.taken_portion_events(story, result)?;
+        self.portion_events(story, events)
+    }
+
+    /// The portions' log lines written and their events taken after
+    /// `result`, whose error is the game's stop.
+    fn taken_portion_events(
+        &self,
+        story: &mut Story,
+        result: io::Result<()>,
+    ) -> Result<Vec<info_portions::Event>, String> {
         let Some(portions) = story.info_portions.clone() else {
-            return Ok(());
+            return Ok(Vec::new());
         };
         let (log, events) = {
             let mut portions = portions.borrow_mut();
@@ -374,6 +399,16 @@ impl Context {
         if let Err(e) = result {
             return Err(self.fatal("CInfoPortion::Load", line!(), &e.to_string()));
         }
+        Ok(events)
+    }
+
+    /// What receiving and disabling ask (`IP` 3.3, 3.4): the portions'
+    /// functions as requests, a task's data path, the rest as events.
+    fn portion_events(
+        &self,
+        story: &mut Story,
+        events: Vec<info_portions::Event>,
+    ) -> Result<(), String> {
         for event in events {
             match event {
                 info_portions::Event::Action { holder, function } => {
@@ -937,6 +972,25 @@ impl Scripts {
     /// returning messages): what receiving asks is run now (`IP` 3.3, 3.4).
     pub fn info_portions_changed(&mut self) -> Result<(), Error> {
         self.with_story(|ctx, story| ctx.after_portions(story, Ok(())))
+    }
+
+    /// The script part of one transfer's `events` (`IP` 3.3, 3.4), run now
+    /// and each event before the next, as a dialog's effect needs it before
+    /// its next effect (`DG-2` 4.2 step 2.1): a portion's `action`
+    /// functions called, then the player's callbacks raised
+    /// ([`Scripts::raise_story_callbacks`]: `task_state`,
+    /// `inventory_info`). The story's other events, `article_info` and the
+    /// dialogue window's mark among them, are left for the engine's next
+    /// take, in order.
+    pub fn portion_events(&mut self, events: Vec<info_portions::Event>) -> Result<(), Error> {
+        let mut rest = Vec::new();
+        for event in events {
+            self.with_story(|ctx, story| ctx.portion_events(story, vec![event]))?;
+            rest.extend(self.raise_story_callbacks()?);
+        }
+        let ctx = self.story_context()?;
+        ctx.story.borrow_mut().events.extend(rest);
+        Ok(())
     }
 
     /// The task part of the player's scheduled update (5.1), in a

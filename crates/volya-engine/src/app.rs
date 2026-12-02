@@ -508,10 +508,14 @@ impl DialogFunctions for ScriptFunctions<'_> {
             .map_err(|e| io::Error::other(e.message))
     }
 
-    /// TODO(#1063): the script part of receiving a portion; the level drops
-    /// its other portions' events too.
-    fn portion_events(&mut self, _: Vec<crate::core::info_portions::Event>) -> io::Result<()> {
-        Ok(())
+    /// Run through the scripts' story (`Scripts::portion_events`); without
+    /// scripts (unit tests) they are dropped, as the level drops them.
+    fn portion_events(&mut self, events: Vec<crate::core::info_portions::Event>) -> io::Result<()> {
+        let Some(s) = &mut self.0 else {
+            return Ok(());
+        };
+        s.portion_events(events)
+            .map_err(|e| io::Error::other(e.message))
     }
 }
 

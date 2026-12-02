@@ -31,6 +31,7 @@ use crate::core::collision::geometry::Vec3;
 use crate::core::dialogs::Dialogs;
 use crate::core::dialogs::conditions::{DialogFunctions, DialogWorld, dialog_test};
 use crate::core::dialogs::flow::{DialogFlow, TalkWorld};
+use crate::core::info_portions::InfoPortions;
 use crate::core::particles::random::Shared;
 use crate::core::talk::{Speakers, TalkSides};
 #[cfg(test)]
@@ -92,9 +93,28 @@ struct Talking<'a, 'b> {
     lines: Vec<(u16, String)>,
 }
 
-/// The dialogs and trade's world (DG-2 3, 4.2): a transfer's receiving and
-/// its script part (`IP` 3.3, 3.4) are the portions' and the scripts'
-/// story's, which takes their events.
+impl Talking<'_, '_> {
+    /// A transfer on the player character (`IP` 3.1, 4.1), then its events
+    /// handed to the functions before the next effect (DG-2 4.2 step 2.1).
+    fn transfer(
+        &mut self,
+        change: impl FnOnce(&mut InfoPortions, u16) -> io::Result<()>,
+    ) -> io::Result<()> {
+        let events = {
+            let mut p = self.story.portions.borrow_mut();
+            let player = p.player();
+            change(&mut p, player)?;
+            p.take_events()
+        };
+        if events.is_empty() {
+            return Ok(());
+        }
+        self.story.functions.portion_events(events)
+    }
+}
+
+/// The dialogs and trade's world (DG-2 3, 4.2): a transfer's receiving is
+/// the portions', its script part (`IP` 3.3, 3.4) the functions'.
 impl DialogWorld for Talking<'_, '_> {
     fn player_holds(&mut self, id: &str) -> bool {
         let p = self.story.portions.borrow();
@@ -102,15 +122,12 @@ impl DialogWorld for Talking<'_, '_> {
     }
 
     fn give_to_player(&mut self, id: &str) -> io::Result<()> {
-        let mut p = self.story.portions.borrow_mut();
-        let player = p.player();
-        p.give(player, id, self.story.now)
+        let now = self.story.now;
+        self.transfer(|p, player| p.give(player, id, now))
     }
 
     fn disable_on_player(&mut self, id: &str) -> io::Result<()> {
-        let mut p = self.story.portions.borrow_mut();
-        let player = p.player();
-        p.disable(player, id)
+        self.transfer(|p, player| p.disable(player, id))
     }
 
     fn call_precondition(

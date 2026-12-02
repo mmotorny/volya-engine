@@ -82,19 +82,20 @@ impl Scripts {
         Ok(())
     }
 
-    /// A transfer to the player character through the story.
+    /// A transfer to the player character through the story, its script
+    /// part run before this returns ([`Scripts::portion_events`]).
     fn transfer(&mut self, id: &str, change: Change) -> io::Result<()> {
         let id = cp1251::encode(id).unwrap_or_else(|| id.as_bytes().to_vec());
+        let mut events = Vec::new();
         self.with_story(|ctx, story| {
             let Some(player) = story.info_portions.as_ref().map(|p| p.borrow().player()) else {
                 return Err("the information portions aren't set".into());
             };
-            match change {
-                Change::Give => ctx.give_portion(story, player, &id),
-                Change::Disable => ctx.disable_portion(story, player, &id),
-            }
+            events = ctx.transfer_portion(story, player, &id, change)?;
+            Ok(())
         })
-        .map_err(io_error)
+        .map_err(io_error)?;
+        self.portion_events(events).map_err(io_error)
     }
 }
 
