@@ -991,6 +991,8 @@ pub struct Input {
     /// What the clipboard held at this frame's Insert presses, in order
     /// ([`Input::clipboard_read`]).
     clipboard: std::collections::VecDeque<Clipboard>,
+    /// Events for the next frame ([`Input::handle_next_frame`]).
+    next_frame: Vec<Event>,
 }
 
 impl Default for Input {
@@ -1028,6 +1030,7 @@ impl Default for Input {
             wheel_due: 0.0,
             text: Vec::new(),
             clipboard: Default::default(),
+            next_frame: Vec::new(),
         }
     }
 }
@@ -1258,11 +1261,15 @@ impl Input {
             c.previous = c.at;
             c.new = false;
         }
+        for event in std::mem::take(&mut self.next_frame) {
+            self.handle(event);
+        }
     }
 
     /// Releases every held control, e.g. when the platform stops delivering
     /// input (focus lost) and releases would otherwise never arrive.
     pub fn release_all(&mut self) {
+        self.next_frame.clear();
         while let Some(&(source, control)) = self.held.last() {
             self.set(source, control, false, false);
         }
@@ -1308,6 +1315,15 @@ impl Input {
     /// [`Clipboard::Unavailable`] where the platform read none.
     pub fn take_clipboard(&mut self) -> Clipboard {
         self.clipboard.pop_front().unwrap_or(Clipboard::Unavailable)
+    }
+
+    /// Handles `event` as [`Input::end_frame`] clears this frame's actions,
+    /// so the next frame's consumers see it: for events made after this
+    /// frame's consumers ran (a tap's release let go after the app's
+    /// update, #1381), which [`Input::handle`] would add to actions about to
+    /// be cleared unseen.
+    pub fn handle_next_frame(&mut self, event: Event) {
+        self.next_frame.push(event);
     }
 
     pub fn handle(&mut self, event: Event) {

@@ -197,7 +197,11 @@ export const tests = {
     key("Enter");
     s = await until((s) => s.menu?.message, "the quit box");
     assertEqual(s.menu.message.name, "message_box_quit_game", "box");
-    await answerBox("no");
+    // "Нет" by trackpad emulation: a slide onto it and a single tap, a
+    // click the box takes on its release, sent once the tap's drag wait is
+    // over with no other touch or call to send it (#1381).
+    await slideTo(centreOf(s.menu.message.buttons.find((b) => b.answer === "no")));
+    await tapClick();
     await until((s) => inGame(s) && !s.menu.message, "the box to close");
     assertEqual((await state()).phase, "level", "still in the game");
     key("Enter");

@@ -650,7 +650,7 @@ pub fn frame(time: f64) {
     if let Some((reason, message)) = quit {
         stop(reason, &message);
     } else {
-        crate::input::sync_touch_controls();
+        crate::input::sync_touch_controls_after_update();
     }
 }
 

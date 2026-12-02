@@ -3367,6 +3367,44 @@ mod tests {
         assert_eq!(tc.sync_state(level_state(), t.get() + 10.0), [click(false)]);
     }
 
+    /// A tap's release, let go by the synchronization after the app's
+    /// update once its drag wait is over, reaches the next frame's update
+    /// rather than this frame's actions, which end unseen (#1381).
+    #[test]
+    fn a_taps_release_let_go_after_the_update_reaches_the_next_frame() {
+        use crate::core::input::{Action, Control, Input, MouseButton};
+        let left = Control::Mouse(MouseButton::Left);
+        let mut input = Input::default();
+        input.set_pad_cursor(true);
+        let mut tc = TouchControls::new(true);
+        assert!(tc.sync_state(cursor_state(), 0.0).is_empty());
+        for (phase, time) in [(PointerPhase::Down, 1000.0), (PointerPhase::Up, 1050.0)] {
+            let out = tc.on_pointer(1, PointerKind::Touch, phase, [500.0, 400.0], time);
+            for event in out.events {
+                input.handle(event);
+            }
+        }
+        // The frame whose update takes the press.
+        assert_eq!(
+            input.actions(),
+            [Action::Press {
+                control: left,
+                double: false
+            }]
+        );
+        assert!(tc.sync_state(cursor_state(), 1060.0).is_empty());
+        input.end_frame();
+        // A later frame: the wait is over after its update.
+        assert!(input.actions().is_empty());
+        for event in tc.sync_state(cursor_state(), 1050.0 + TAP_DRAG_MS) {
+            input.handle_next_frame(event);
+        }
+        assert!(input.actions().is_empty());
+        input.end_frame();
+        assert_eq!(input.actions(), [Action::Release { control: left }]);
+        assert!(input.held().is_empty());
+    }
+
     #[test]
     fn cursor_mode_pinch_magnifies_the_picture_and_never_reaches_the_game() {
         let mut tc = TouchControls::new(true);

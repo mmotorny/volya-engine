@@ -182,6 +182,18 @@ pub fn set_console_focused(focused: bool) {
 /// Synchronizes [`EngineControlState`] from [`crate::engine`] into
 /// [`TouchControls`], feeding any transition events into [`Input`].
 pub fn sync_touch_controls() {
+    sync(false);
+}
+
+/// [`sync_touch_controls`] after the app's update within a frame: its events
+/// (a tap's release once its wait is over, releases as the view changes) go
+/// to the next frame ([`Input::handle_next_frame`]), as this frame's actions
+/// are cleared unseen at its end (#1381).
+pub fn sync_touch_controls_after_update() {
+    sync(true);
+}
+
+fn sync(after_update: bool) {
     let (capture, xr, console_focused) = STATE.with(|s| {
         let s = s.borrow();
         (s.capture, s.xr, s.console_focused)
@@ -194,7 +206,13 @@ pub fn sync_touch_controls() {
             s.direct_touches.clear();
             s.touch_down = false;
             if s.capture {
-                with_recent(&mut s, |input| input.handle(Event::TouchDropped));
+                with_recent(&mut s, |input| {
+                    if after_update {
+                        input.handle_next_frame(Event::TouchDropped);
+                    } else {
+                        input.handle(Event::TouchDropped);
+                    }
+                });
             }
         }
         s.was_cursor_shown = ecs.cursor_shown;
@@ -208,7 +226,11 @@ pub fn sync_touch_controls() {
         if s.capture && !events.is_empty() {
             with_recent(&mut s, |input| {
                 for event in events {
-                    input.handle(event);
+                    if after_update {
+                        input.handle_next_frame(event);
+                    } else {
+                        input.handle(event);
+                    }
                 }
             });
         }
@@ -450,7 +472,7 @@ pub fn with_input_mut<T>(f: impl FnOnce(&mut Input) -> T) -> T {
 
 /// Ends the frame: this frame's actions have been consumed.
 pub fn end_frame() {
-    STATE.with(|s| s.borrow_mut().input.end_frame());
+    STATE.with(|s| with_recent(&mut s.borrow_mut(), Input::end_frame));
 }
 
 /// Handles one input message from the page; ignored unless capturing.
