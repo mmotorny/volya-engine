@@ -43,7 +43,7 @@ Conventions:
 `checks/creature-sounds/run_all.py` (`python3 -I run_all.py`), reading the binaries' bytes and run-time type
 information, the evidence of read-only headless static analysis it produces (helpers beside it), T's evidence it
 cites, the extracted scripts and configuration, the records of `spawns\all.spawn` and the sound files. All checks
-pass (`ALL PASS 17`).
+pass (`ALL PASS 18`).
 
 ## 1. The player's life (static)
 
@@ -71,10 +71,10 @@ In OB's order:
 2. **The engine reinitialisation** (OB step 4) of a stalker sets the sound prefix to the text of the stalker's
    specific character's `snd_config` (an empty text when the description has none), then registers the stalker's
    collections (section 4) with that prefix in force [C-8].
-3. **The binder's `net_spawn`** (OB step 7): for stalkers, `xr_motivator.script` calls `sound_theme.load_sound`,
-   which registers the script themes (section 7) [C-15]. **Disputed in review:** the binder reaches
-   `sound_theme.load_sound` through `xr_sound.load_sound`, and only for a stalker alive at `net_spawn`: for a dead
-   one the binder's `net_spawn` returns before it, so a dead stalker gets no theme collections.
+3. **The binder's `net_spawn`** (OB step 7): for a stalker alive at that moment, `xr_motivator.script` calls
+   `xr_sound.load_sound`, which calls `sound_theme.load_sound`; that registers the script themes (section 7) and
+   then gives the stalker an empty theme record (no themes set) [C-15]. For a stalker dead at `net_spawn` the
+   binder's `net_spawn` returns before that call, so a dead stalker gets no theme collections [C-15].
 
 ### 1.3 Destruction
 
@@ -254,10 +254,19 @@ Single kinds add, after these, collections read unconditionally from their secti
 | | 16385 | `sound_tele_attack` | 0x20002000 | 11 | 0x80 |
 | pseudo-dog (`SM_P_DOG`) and the kinds built on it | 16384 | `sound_psy_attack` | 0x20002000 | 11 | 0x80 |
 
-The pseudo-dog's collection is registered only while a flag of the object is clear; which state the flag marks is
-**unestablished** (the same flag also skips another part of the reload) [C-10]. That the psy dog (`SM_DOG_P`) and
-its phantom reach this registration is **believed** (the phantom's reload leads to it; the psy dog's was not
-traced) [C-10].
+The pseudo-dog's collection is registered only while the creature's **old-corpse flag** is clear [C-10, C-18]: the
+flag of `character-bodies.md` 2.2's old corpse. It is cleared when the object is made and again when its model is
+chosen at spawning, which comes before the engine reload (OB step 2); that choice sets it only for a creature
+spawned dead (health at or below 0) with a recorded game time of death, an id field of its record at −1
+(**believed**: no story id, as `character-bodies.md` 2.2), and more than `[monsters_common]
+corpse_remove_game_time_interval` (36) game hours after that time, which then takes its section's `corpse_visual`;
+nothing else sets it [C-18]. So every pseudo-dog has the collection except one spawned as an old corpse. The same
+flag also skips other parts of the reload that are not sounds (not this spec's) [C-18]. The pseudo-dog
+(`SM_P_DOG`), the psy dog (`SM_DOG_P`) and its phantom (`SM_DOG_F`) all reach this registration: the engine reload
+of each is the pseudo-dog's, the psy dog's passing straight on to it [C-18]. **Disputed in review:** the
+approved `character-bodies.md` 2.2 describes no old corpse, no such flag and no story-id test, so neither
+reference to it backs anything; the condition stated in this paragraph stands on its own check, and the story id
+remains believed without that support.
 
 The other sound keys of single kinds (`PsyAura_SoundLeftPath`, `PsyAura_SoundRightPath`, `Sound_Idle`,
 `flame_sound`, `flame_scan_sound`, `scan_sound`, `sound_control_hit`, `sound_control_start`, `sound_gravi_wave`,
@@ -292,13 +301,14 @@ So the delay is silence **after** each sound, during which the pause phase (2.2)
 sound from interrupting it unless that sound's priority number is lower (T 6.3 step 1; mask 0x80). That the player
 character is the object measured from is **believed** (the object read there is the one the game holds as the
 player's). The rounding is **believed** round-to-nearest (the processor's default mode). A script action's monster
-sound (V 7.3; **believed** to be the request path that reads the kind and delay of the action) plays the same
-collections with its own delay, or with the delay of the kind (`idle_sound_delay` for
-idle, `eat_sound_delay` for eat, `attack_sound_delay` for attack, threaten, steal and panic) when its delay is −1,
-as `play_sound(id, 0, 0, delay, 0)` [C-11]. **Disputed in review:** only the kinds idle (1), eat (2), aggressive
-(3), threaten (9), steal (10) and panic (11) use the action's delay (or the kind's when it is −1); attack-hit (4),
-take-damage (5) and die (7) are played as `play_sound(id, 0, 0, 0, 0)` whatever the action's delay; any other
-kind (among them strike, die in anomaly and distant idle) plays nothing.
+sound (V 7.3; **believed** to be the request path that reads the kind and delay of the action) plays the
+collection of its kind *k* [C-11]:
+
+- idle (1), eat (2), aggressive (3), threaten (9), steal (10) and panic (11): `play_sound(k, 0, 0, delay, 0)` with
+  the action's delay, or, when that is −1, the kind's (`idle_sound_delay` for idle, `eat_sound_delay` for eat,
+  `attack_sound_delay` for aggressive, threaten, steal and panic);
+- attack-hit (4), take-damage (5) and die (7): `play_sound(k, 0, 0, 0, 0)` whatever the action's delay;
+- any other kind (among them strike 6, die in anomaly 8 and distant idle 12): nothing.
 
 For example `[dog_normal]` has `idle_sound_delay` 80000, `distant_idle_sound_delay` 80000 and
 `distant_idle_sound_range` 30.0: a dog alone more than 30 m from the player plays `monsters\dog\bdog_distant_*`, and
@@ -322,9 +332,10 @@ The stalker's requests with fixed delays (the situations that make them are CH-1
 | 3 `sound_humming` | 10,000 … 59,999 (minimum 10,000, maximum 60,000) | 0 | 2 |
 | 18 `sound_need_backup` | 3,000 (minimum = maximum) | 10,000 (minimum = maximum) | 1 |
 | 8 `sound_backup` | computed at the place (**unestablished**) | 4,000 … 5,999 (minimum 4,000, maximum 6,000) | 1 |
-| 4 `sound_alarm`; 15, 17, 19, 21, 22 | 0 | 0 | 1 each |
+| 4 `sound_alarm`; 2, 15, 17, 19, 21, 22 | 0 | 0 | 1 each |
 
-The other places compute their collection or delays; their values and situations are **unestablished** here.
+Collection 2's place in the table is one that also plays collection 21 (both with no delays) [C-13]. The other
+places compute their collection or delays; their values and situations are **unestablished** here.
 
 ## 7. The scripts' themes (measured)
 
@@ -332,10 +343,13 @@ The scripts (run as shipped) drive the player through T's members only; this sec
 that the effect follows from sections 2 – 3 and T.
 
 - **Registration** (`sound_theme.load_sound`, at `net_spawn`, 1.2): for each theme with a section `<theme>_rnd`,
-  `<theme>_seq` or `<theme>_single` in `script_sound.ltx`, the value chosen for the character (by story id, profile,
-  community, else the `stalker` line) is `<flag>,<path>`; the theme's collection is registered with
-  `add_sound(path, 64, snd_type.talk, 2, 1, id)`, with the character's own prefix (`snd_config`) when the flag is 1,
-  and with the prefix `characters_voice\` (restored afterwards) when it is 0 [C-15]. The ids are
+  `<theme>_seq` or `<theme>_single` in `script_sound.ltx`, the value for the character is the section's line named
+  by its story id (as text), else by its profile, else by its community, else the `stalker` line; a section with
+  none of these lines registers nothing [C-15]. The value's first character is the flag and the text from its
+  third character on is the path (the second, `,` in the shipped values, is skipped) [C-15]. The theme's collection
+  is registered with `add_sound(path, 64, snd_type.talk, 2, 1, id)`: with the prefix `characters_voice\`
+  (restored afterwards) when the flag is `0`, and with the character's own prefix (`snd_config`) for any other
+  flag character [C-15]. The ids are
   `stalker_ids.sound_script` + 10000 (the listing's 23: 10023) onwards, two per theme (`rnd_id`, `into_id`) in the
   order of `sound_theme.script`'s table [C-15].
 - **Playing** (`xr_sound.play_sound`): a sequence theme (`into_id`) is played as `play_sound(id, 1, 0, 1, 0, i)`
@@ -343,12 +357,25 @@ that the effect follows from sections 2 – 3 and T.
   none), *i* the index the script chose [C-15]. By T 6.3 step 6 the first form has no start delay and no pause;
   the second starts exactly *t* ms later (the maximum exceeds the minimum by 1, so the draw is 0) and has no
   pause. The theme's own idle interval is the scripts' timing, not the player's.
-- **Interrupting** (`stop_play_sound`): `set_sound_mask(-1)` then `set_sound_mask(0)`: every queued sound is
-  removed and stopped at once, and nothing stays blocked [C-15]. **Disputed in review:** `stop_play_sound`
-  does this only while the object is alive; on a dead one it does nothing. `xr_sound.set_sound_play` does this before every
-  play [C-15].
-- **Waiting**: `xr_sound.update` (from the stalker binder's update) does nothing while `active_sound_count()` is
-  not 0; members of one sound group (`soundgroup`) take turns [C-15].
+- **Interrupting** (`stop_play_sound`): on a living object, `set_sound_mask(-1)` then `set_sound_mask(0)`: every
+  queued sound is removed and stopped at once, and nothing stays blocked; on a dead one it does nothing [C-15].
+  `xr_sound.set_sound_play` does this before every play [C-15].
+- **Waiting**: the stalker binder's update calls `xr_sound.update` only while the stalker is alive [C-15]. Its
+  **group** is the `soundgroup` of the stalker's current scheme, else the stalker alone (keyed by its id); the
+  group counts its members and keeps a busy mark, its last speaker, the time of its last play and an idle interval
+  (`xr_sound.set_sound`, which sets a stalker's themes, also sets that time to now and the interval to the caller's
+  entry timeout, or 0 when none) [C-15]. `xr_sound.update` does, in this order [C-15]:
+  1. nothing while `active_sound_count()` is not 0;
+  2. nothing while the stalker's theme record has no themes set (as after `net_spawn`, 1.2);
+  3. if the group is busy: nothing when its last speaker is another stalker; otherwise the busy mark is cleared;
+  4. nothing when the group has more than one member and its last speaker is this stalker;
+  5. nothing when the stalker's set themes are an empty list;
+  6. when the group has no time of last play, or now − that time ≥ its idle interval: the set themes are played
+     (`xr_sound.play_sound`, which sets the group's idle interval to `math.random(min_snd, max_snd)` · 1000 ms from
+     the chosen theme's `min_snd` and `max_snd` seconds), the group becomes busy, its time of last play becomes now
+     and its last speaker this stalker (an idle interval still unset becomes 0).
+
+  So members of one group take turns, and none speaks twice in a row while it has company.
 
 ### 7.1 Worked example: the beginners' village campfire on `l01_escape`
 
@@ -411,7 +438,7 @@ only once it is 0 again, about 22 s later [2.2, 2.4]. A hit on the storyteller m
 - That running the update in the frame, right after the object's update, reproduces the second thread's job (2.1,
   believed).
 - Whether queued sounds or the player's state are saved with a game (not examined; the saved state is CH-27's).
-- The flag that gates the pseudo-dog's collection; whether the psy dog reaches it (5.1).
+- That the id field of the old-corpse test is the story id (5.1, believed).
 - The rounding mode of 5.2 (believed nearest); that the distance of 5.2 is the player character's (believed).
 - When and where the single kinds' plain sounds play (5.1).
 - Which situations make the engine's requests, and the computed collections and delays of the places not in 6's
@@ -423,26 +450,14 @@ only once it is 0 again, about 22 s later [2.2, 2.4]. A hit on the storyteller m
 
 ## Provenance
 
-- Date: 2026-11-28.
+- Date: 2026-11-28; revised 2026-12-02.
 - Edition: S.T.A.L.K.E.R.: Shadow of Chernobyl, Russian edition (GOG build); `xrGame.dll`, `xrSound.dll` and
   `XR_3DA.exe` as identified above; the scripts, configuration, records and sound files of the archives
   `gamedata.db0` … `gamedata.dbd` as extracted for the approved specs.
 - Analysis: static analysis of the three binaries with Ghidra (headless, read-only: decompilation and disassembly
   of the sound player's routines and their callers, the creatures' spawning, update, death and registration
-  routines, the engine's per-frame job runner; run-time type information for which objects own them); reading of
+  routines, the creatures' model choice at spawning, the engine's per-frame job runner; run-time type information
+  for which objects own them); reading of
   the shipped scripts and configuration; Ogg page headers of the sound files. No binary was executed.
 - No leaked source code, derived engines, third-party engine documentation or recollection was used.
 
-## Gaps found in review
-
-- Section 6's table omits a stalker request with constant arguments: collection 2 (`sound_hit`) played with no
-  delays (start 0, pause 0) at a place that also plays collection 21 with no delays.
-- Section 7's "Waiting" omits the other conditions of `xr_sound.update`: it runs only while the stalker is alive
-  (the binder calls it only then), does nothing while no theme is set for the stalker, while another member of the
-  sound group is the group's busy speaker, or when the stalker spoke last in a group of more than one, and plays
-  the set themes only once the group's idle interval (drawn from the theme's `min_snd` … `max_snd` seconds) has
-  passed since the group's last play.
-- Section 7's registration does not state how the chosen value splits: only its first character is the flag (any
-  character other than `0` keeps the character's prefix) and the path is the text from its third character on; a
-  theme section with no line for the character (no story id, profile, community or `stalker` line) registers
-  nothing.
