@@ -259,7 +259,9 @@ fn check_inventory(state: &CharacterState) {
     let slots: BTreeSet<_> = inv.items.iter().map(|i| format!("{:?}", i.place)).collect();
     assert_eq!(slots.len(), 6);
     assert!(inv.belt.is_empty());
-    assert_eq!(inv.active_slot, Some(4));
+    // Slot 4 pending, the active slot at the player's first update
+    // (active-slot.md 3, 7).
+    assert_eq!((inv.active_slot, inv.pending_slot()), (None, Some(4)));
     near(inv.weight(), 4.3, 1e-6);
     let weights: Vec<f32> = inv.items.iter().map(|i| i.config.inv_weight).collect();
     assert_eq!(weights, [0.0, 0.0, 3.0, 1.0, 0.3, 0.0]);

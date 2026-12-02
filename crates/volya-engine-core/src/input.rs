@@ -648,10 +648,16 @@ pub enum TouchButton {
     Pda,
     /// The `use` action on the object under the crosshair (#874).
     Use,
+    /// The slot key `wpn_<n>`, `n` 1 … 6 (docs/behavior/active-slot.md 4).
+    Slot(u8),
+    /// `use_medkit` (active-slot.md 9).
+    Medkit,
+    /// `use_bandage` (active-slot.md 9).
+    Bandage,
 }
 
 impl TouchButton {
-    pub const ALL: [TouchButton; 10] = [
+    pub const ALL: [TouchButton; 18] = [
         TouchButton::Jump,
         TouchButton::Crouch,
         TouchButton::CrouchLow,
@@ -662,6 +668,14 @@ impl TouchButton {
         TouchButton::Console,
         TouchButton::Pda,
         TouchButton::Use,
+        TouchButton::Slot(1),
+        TouchButton::Slot(2),
+        TouchButton::Slot(3),
+        TouchButton::Slot(4),
+        TouchButton::Slot(5),
+        TouchButton::Slot(6),
+        TouchButton::Medkit,
+        TouchButton::Bandage,
     ];
 
     pub fn name(self) -> &'static str {
@@ -676,6 +690,15 @@ impl TouchButton {
             TouchButton::Console => "console",
             TouchButton::Pda => "pda",
             TouchButton::Use => "use",
+            TouchButton::Slot(1) => "slot_1",
+            TouchButton::Slot(2) => "slot_2",
+            TouchButton::Slot(3) => "slot_3",
+            TouchButton::Slot(4) => "slot_4",
+            TouchButton::Slot(5) => "slot_5",
+            TouchButton::Slot(6) => "slot_6",
+            TouchButton::Slot(_) => "slot",
+            TouchButton::Medkit => "medkit",
+            TouchButton::Bandage => "bandage",
         }
     }
 
@@ -891,6 +914,15 @@ impl Control {
             Control::Touch(TouchButton::Console) => "touch_console",
             Control::Touch(TouchButton::Pda) => "touch_pda",
             Control::Touch(TouchButton::Use) => "touch_use",
+            Control::Touch(TouchButton::Slot(1)) => "touch_slot_1",
+            Control::Touch(TouchButton::Slot(2)) => "touch_slot_2",
+            Control::Touch(TouchButton::Slot(3)) => "touch_slot_3",
+            Control::Touch(TouchButton::Slot(4)) => "touch_slot_4",
+            Control::Touch(TouchButton::Slot(5)) => "touch_slot_5",
+            Control::Touch(TouchButton::Slot(6)) => "touch_slot_6",
+            Control::Touch(TouchButton::Slot(_)) => "touch_slot",
+            Control::Touch(TouchButton::Medkit) => "touch_medkit",
+            Control::Touch(TouchButton::Bandage) => "touch_bandage",
         }
     }
 }

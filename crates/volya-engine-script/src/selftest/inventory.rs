@@ -452,6 +452,9 @@ pub fn slots() -> Result<(), String> {
     for item in [107, 111] {
         t.take(PLAYER, item)?;
     }
+    // The first slot taken is pending, active at the update
+    // (docs/behavior/active-slot.md 3, 7).
+    t.s.update_inventories(None).map_err(message)?;
     t.lua(
         "slots",
         "eq(actor:item_in_slot(2):id(), 107, 'slot 2')\n\
@@ -478,25 +481,26 @@ pub fn activate_slot() -> Result<(), String> {
     for item in [108, 107, 110] {
         t.take(PLAYER, item)?;
     }
+    t.s.update_inventories(None).map_err(message)?;
     t.lua(
         "pending",
         "eq(actor:active_slot(), 1, 'the knife first')\n\
          actor:activate_slot(2)\n\
          eq(actor:active_slot(), 1, 'pending until the update')",
     )?;
-    t.s.update_inventories().map_err(message)?;
+    t.s.update_inventories(None).map_err(message)?;
     t.lua(
         "after update",
         "eq(actor:active_slot(), 2, 'active')\n\
          actor:activate_slot(7) actor:activate_slot(4)",
     )?;
-    t.s.update_inventories().map_err(message)?;
+    t.s.update_inventories(None).map_err(message)?;
     t.lua(
         "refused",
         "eq(actor:active_slot(), 2, 'inactive and empty slots refused')\n\
          actor:activate_slot(-1)",
     )?;
-    t.s.update_inventories().map_err(message)?;
+    t.s.update_inventories(None).map_err(message)?;
     (t.inventories().borrow_mut().owner_mut(PLAYER))
         .ok_or("no player inventory")?
         .inventory
@@ -507,7 +511,7 @@ pub fn activate_slot() -> Result<(), String> {
          eq(actor:item_in_slot(3), nil, 'the grenade in the backpack')\n\
          actor:activate_slot(3)",
     )?;
-    t.s.update_inventories().map_err(message)?;
+    t.s.update_inventories(None).map_err(message)?;
     t.lua(
         "grenade",
         "eq(actor:active_slot(), 3, 'the grenade slot')\n\
@@ -641,7 +645,7 @@ pub fn dropped_marks() -> Result<(), String> {
          actor:mark_item_dropped(obj(101))\n\
          eq(actor:marked_dropped(obj(101)), true, 'a loose item keeps it')",
     )?;
-    t.s.update_inventories().map_err(message)?;
+    t.s.update_inventories(None).map_err(message)?;
     t.serve()?;
     ensure(t.parent(100).is_none(), || "dropped at the update".into())?;
     t.take(PLAYER, 101)?;

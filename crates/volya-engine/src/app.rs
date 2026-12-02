@@ -826,6 +826,9 @@ pub struct LevelControls {
     /// The touch Use button shows: an object under the crosshair has a
     /// hint (use-action.md 2.2).
     pub usable: bool,
+    /// The touch slot, Medkit and Bandage buttons
+    /// ([`crate::level::LevelScreen::slot_buttons`]).
+    pub slot_buttons: crate::level::SlotButtons,
 }
 
 /// [`App::device_destroyed`], with the fields it takes.
@@ -1512,6 +1515,37 @@ impl App {
     /// it is written as `<user>_autosave` by the writer of every save
     /// (sav.md 1.1, 1.4; [`App::write_game`]); then its picture is
     /// requested (save-picture.md 1, [`App::request_picture`]); then the
+    /// Quick use's message (docs/behavior/active-slot.md 9 step 5): the
+    /// game interface's single `item_used` static, its text `st_item_used`,
+    /// `: ` and the item's name (its section's `inv_name`, translated;
+    /// missing, it is fatal, ltx-config.md 11), shown until 3 global
+    /// seconds from now.
+    fn quick_use_messages(&mut self) {
+        let Some(Phase::Level { level, .. }) = &mut self.phase else {
+            return;
+        };
+        let used = level.take_quick_used();
+        let seconds = self.global_clock.now() as f32 / 1000.0;
+        for item in used {
+            let name = match self.data.system.read(&item.config.section, "inv_name") {
+                Ok(v) => crate::core::config::value::unquote(v).trim(),
+                Err(e) => {
+                    self.failed.get_or_insert(e.to_string());
+                    return;
+                }
+            };
+            let strings = &self.data.strings;
+            let text = format!(
+                "{}: {}",
+                strings.get(custom_statics::ITEM_USED_TEXT),
+                strings.get(name)
+            );
+            let end = seconds + custom_statics::ITEM_USED_SECONDS;
+            let hud = &mut self.hud.borrow_mut();
+            custom_statics::add(hud, custom_statics::ITEM_USED, true, text, end);
+        }
+    }
+
     /// HUD message `autosave`, "Автосохранение...", is added to show until
     /// 3.0 s of the world clock after the check (save-load-screens.md 10).
     /// Then the game
@@ -1609,6 +1643,7 @@ impl App {
         let targets = self.cursor_targets();
         input.pad_cursor_frame(time_ms, &targets, !self.pda_map_shown());
         self.update_phase(tree, time_ms, input, audio);
+        self.quick_use_messages();
         self.autosave_frame();
         // The level's camera applies its values to the device scripts see,
         // once a frame (script API B 3.2), before the scripts' frame.
@@ -2690,6 +2725,9 @@ impl App {
                     }
                     return;
                 }
+                // docs/behavior/active-slot.md 6: the inventory screen's
+                // opening and closing block and unblock the player's slots.
+                level.set_inventory_screen_open(inventory.as_deref().is_some_and(|i| i.is_open()));
                 // The console opens over the level whose controls are live
                 // (our choice: not under the loading image), the inventory
                 // screen included (console-window.md section 1).
@@ -3550,6 +3588,7 @@ impl App {
                     // The touch Use button shows for a character under
                     // the crosshair too (our design, #874).
                     usable: level.usable(),
+                    slot_buttons: level.slot_buttons(),
                 })
             }
             _ => None,
@@ -5582,6 +5621,59 @@ mod tests {
         inv.take(item);
         app.update(&tree, 48.0, &mut input, &mut audio);
         ends_saying_why(&app);
+    }
+
+    /// docs/behavior/active-slot.md 9: `use_medkit` uses the first medkit
+    /// and shows `item_used`, "<st_item_used>: <name>", for 3 global
+    /// seconds; a second use restarts the same entry.
+    #[test]
+    fn quick_use_shows_the_item_used_message() {
+        let (tree, mut app, mut input, mut audio) = in_level_with_inventory();
+        let Some(Phase::Level { level, .. }) = &mut app.phase else {
+            panic!()
+        };
+        level.controls_mut().bindings =
+            crate::controls::Bindings::read(&[b"bind use_medkit kLBRACKET
+"]);
+        let c = level.character_mut().unwrap();
+        let system = crate::inventory_screen::tests::items();
+        for id in [7, 8] {
+            let config =
+                crate::core::character::inventory::ItemConfig::read(&system, "medkit").unwrap();
+            c.take(crate::core::character::inventory::InventoryItem::create(
+                config, id, None, 0, "",
+            ));
+        }
+        let item_used = |app: &App| {
+            (custom_statics::entries(&mut app.hud.borrow_mut()).into_iter())
+                .filter(|e| e.name == crate::custom_statics::ITEM_USED)
+                .map(|e| (e.text, e.end))
+                .collect::<Vec<_>>()
+        };
+        press(&mut input, Key::LeftBracket);
+        app.update(&tree, 32.0, &mut input, &mut audio);
+        input.end_frame();
+        let start = app.global_clock.now() as f32 / 1000.0;
+        assert_eq!(
+            item_used(&app),
+            [("Использовано: medkit".to_owned(), start + 3.0)]
+        );
+        let Some(Phase::Level { level, .. }) = &app.phase else {
+            panic!()
+        };
+        let inv = &level.character().unwrap().inventory;
+        assert!(
+            inv.item(7).is_none() && inv.item(8).is_some(),
+            "the first taken"
+        );
+        press(&mut input, Key::LeftBracket);
+        app.update(&tree, 48.0, &mut input, &mut audio);
+        input.end_frame();
+        let again = app.global_clock.now() as f32 / 1000.0;
+        assert_eq!(
+            item_used(&app),
+            [("Использовано: medkit".to_owned(), again + 3.0)]
+        );
     }
 
     #[test]

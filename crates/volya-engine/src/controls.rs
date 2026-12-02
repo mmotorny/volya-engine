@@ -27,6 +27,9 @@
 //! | `torch` (docs/behavior/torch.md 8) | right stick pressed (`R3`) | Torch, at the top right beside Inventory (#363) |
 //! | `night_vision` (15.3) | left shoulder + right stick pressed (`LB + R3`) | Night vision, beside Torch, shown while it can act (#363) |
 //! | open and close the PDA as `active_jobs` (docs/behavior/pda-window.md 4.1) | View (Select / Share); in the window, east (B / circle) or Menu closes it as the key bound to `quit` | PDA, at the top right beside Inventory, shown over the open window too (#730) |
+//! | `next_slot`, `prev_slot` (docs/behavior/active-slot.md 5.1) | d-pad right, left | the slot buttons below (each selects its slot directly) |
+//! | `wpn_1` … `wpn_6` (active-slot.md 4) | right shoulder as `wpn_6` (the bolt); left shoulder + right shoulder as the key of the active slot (puts the item in the hands away) | a row of slot buttons 1 … 6 under the top right buttons, each shown while its slot holds an item and lit while it is the active slot |
+//! | `use_medkit`, `use_bandage` (active-slot.md 9) | d-pad up, down | Medkit and Bandage, left of Night vision, each shown while one can be used |
 //!
 //! Climbing ladders (docs/behavior/climbing.md) has no control of its own
 //! on any path: forward climbs up, back or looking down past 20° climbs
@@ -68,11 +71,26 @@ use crate::core::input::{
 use crate::core::movement::{PlayerState, Request, Settings};
 use volya_engine_formats::cp1251;
 
+/// A press of docs/behavior/active-slot.md's actions (1).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SlotAction {
+    /// `wpn_<n>`, `n` 1 … 6.
+    Key(u8),
+    /// The key of the active slot (the gamepad's, our design).
+    ActiveKey,
+    Next,
+    Prev,
+    Bandage,
+    Medkit,
+}
+
 /// The actions of section 2.2 this engine acts on, the inventory screen's
 /// (`inventory`, `drop`; docs/behavior/inventory-screen.md 6.1) and the
 /// torch's (`torch`, `night_vision`; docs/behavior/torch.md 8, 15.3) and
 /// the PDA window's (`active_jobs`, `map`, `contacts`;
-/// docs/behavior/pda-window.md 4.1).
+/// docs/behavior/pda-window.md 4.1), and the active slot's and quick use's
+/// (`wpn_1` … `wpn_6`, `next_slot`, `prev_slot`, `use_bandage`,
+/// `use_medkit`; docs/behavior/active-slot.md 1).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum MoveAction {
     Forward,
@@ -97,10 +115,20 @@ pub enum MoveAction {
     Map,
     Contacts,
     Use,
+    Wpn1,
+    Wpn2,
+    Wpn3,
+    Wpn4,
+    Wpn5,
+    Wpn6,
+    NextSlot,
+    PrevSlot,
+    UseBandage,
+    UseMedkit,
 }
 
 impl MoveAction {
-    pub const ALL: [MoveAction; 22] = [
+    pub const ALL: [MoveAction; 32] = [
         MoveAction::Forward,
         MoveAction::Back,
         MoveAction::LStrafe,
@@ -123,6 +151,16 @@ impl MoveAction {
         MoveAction::Map,
         MoveAction::Contacts,
         MoveAction::Use,
+        MoveAction::Wpn1,
+        MoveAction::Wpn2,
+        MoveAction::Wpn3,
+        MoveAction::Wpn4,
+        MoveAction::Wpn5,
+        MoveAction::Wpn6,
+        MoveAction::NextSlot,
+        MoveAction::PrevSlot,
+        MoveAction::UseBandage,
+        MoveAction::UseMedkit,
     ];
 
     /// The action's name in `bind` lines.
@@ -150,6 +188,16 @@ impl MoveAction {
             MoveAction::Map => "map",
             MoveAction::Contacts => "contacts",
             MoveAction::Use => "use",
+            MoveAction::Wpn1 => "wpn_1",
+            MoveAction::Wpn2 => "wpn_2",
+            MoveAction::Wpn3 => "wpn_3",
+            MoveAction::Wpn4 => "wpn_4",
+            MoveAction::Wpn5 => "wpn_5",
+            MoveAction::Wpn6 => "wpn_6",
+            MoveAction::NextSlot => "next_slot",
+            MoveAction::PrevSlot => "prev_slot",
+            MoveAction::UseBandage => "use_bandage",
+            MoveAction::UseMedkit => "use_medkit",
         }
     }
 }
@@ -567,6 +615,92 @@ impl Controls {
             pad,
             TouchButton::NightVision,
         )
+    }
+
+    /// The active slot's and quick use's presses this frame
+    /// (docs/behavior/active-slot.md 1), in order: the keys bound to them,
+    /// then the gamepad's and touch buttons (see the module docs); while a
+    /// screen takes the mouse, only keys it does not use.
+    pub fn slot_actions(&self, input: &Input) -> Vec<SlotAction> {
+        let only = self.keys_only.as_ref();
+        let of = |a: MoveAction| match a {
+            MoveAction::Wpn1 => Some(SlotAction::Key(1)),
+            MoveAction::Wpn2 => Some(SlotAction::Key(2)),
+            MoveAction::Wpn3 => Some(SlotAction::Key(3)),
+            MoveAction::Wpn4 => Some(SlotAction::Key(4)),
+            MoveAction::Wpn5 => Some(SlotAction::Key(5)),
+            MoveAction::Wpn6 => Some(SlotAction::Key(6)),
+            MoveAction::NextSlot => Some(SlotAction::Next),
+            MoveAction::PrevSlot => Some(SlotAction::Prev),
+            MoveAction::UseBandage => Some(SlotAction::Bandage),
+            MoveAction::UseMedkit => Some(SlotAction::Medkit),
+            _ => None,
+        };
+        let mut actions = Vec::new();
+        for &(c, pressed) in input.device_changes() {
+            if !pressed
+                || only.is_some_and(|kept| !matches!(c, Control::Key(_)) || kept.contains(&c))
+            {
+                continue;
+            }
+            actions.extend(
+                (MoveAction::ALL.into_iter())
+                    .filter(|&a| self.bindings.controls(a).any(|b| b == c))
+                    .filter_map(of),
+            );
+        }
+        if only.is_some() {
+            return actions;
+        }
+        let shoulder = input.pad_held(GamepadButton::LeftShoulder);
+        for &(button, pressed) in input.pad_changes() {
+            let action = match button {
+                GamepadButton::DpadRight => SlotAction::Next,
+                GamepadButton::DpadLeft => SlotAction::Prev,
+                GamepadButton::DpadUp => SlotAction::Medkit,
+                GamepadButton::DpadDown => SlotAction::Bandage,
+                GamepadButton::RightShoulder if shoulder => SlotAction::ActiveKey,
+                GamepadButton::RightShoulder => SlotAction::Key(6),
+                _ => continue,
+            };
+            if pressed {
+                actions.push(action);
+            }
+        }
+        for a in input.actions() {
+            let Action::Press {
+                control: Control::Touch(b),
+                ..
+            } = a
+            else {
+                continue;
+            };
+            let action = match b {
+                TouchButton::Slot(key) => SlotAction::Key(*key),
+                TouchButton::Medkit => SlotAction::Medkit,
+                TouchButton::Bandage => SlotAction::Bandage,
+                _ => continue,
+            };
+            actions.push(action);
+        }
+        actions
+    }
+
+    /// The mouse wheel's total this frame (docs/behavior/active-slot.md
+    /// 5.2): + 1 a step turned up (away from the user, believed a positive
+    /// DirectInput total), − 1 a step down; 0 while a screen takes the
+    /// mouse.
+    pub fn wheel_total(&self, input: &Input) -> i32 {
+        if self.keys_only.is_some() {
+            return 0;
+        }
+        (input.actions().iter())
+            .map(|a| match a {
+                Action::Wheel { up: true } => 1,
+                Action::Wheel { up: false } => -1,
+                _ => 0,
+            })
+            .sum()
     }
 
     /// Whether the player pressed `use` this frame: a key bound to it, a
@@ -1770,5 +1904,78 @@ bind sprint_toggle kX\nbind wpn_fire mouse1\nbind quit kESCAPE\n";
         assert!(c.use_pressed(&i));
         i.end_frame();
         assert!(!c.use_pressed(&i));
+    }
+
+    /// docs/behavior/active-slot.md 1: the bound keys in press order, then
+    /// the gamepad's and touch buttons (our design); the wheel's total
+    /// (5.2); under a screen only the keys it does not use.
+    #[test]
+    fn slot_actions_follow_the_bindings_the_gamepad_and_touch() {
+        let mut c = controls();
+        c.bindings = Bindings::read(&[
+            DEFAULTS,
+            b"bind wpn_1 k1\nbind wpn_6 k6\nbind next_slot kN\nbind_sec prev_slot mouse3\n\
+              bind use_bandage kRBRACKET\nbind use_medkit kLBRACKET\n",
+        ]);
+        let mut i = Input::new();
+        key(&mut i, Key::Digit6, true);
+        key(&mut i, Key::Digit1, true);
+        key(&mut i, Key::RightBracket, true);
+        i.handle(Event::PointerButton {
+            at: None,
+            button: MouseButton::Middle,
+            pressed: true,
+            time: 0.0,
+        });
+        let pad =
+            |i: &mut Input, button, pressed| i.handle(Event::GamepadButton { button, pressed });
+        pad(&mut i, GamepadButton::DpadUp, true);
+        pad(&mut i, GamepadButton::RightShoulder, true);
+        i.handle(Event::TouchButton {
+            button: TouchButton::Slot(3),
+            pressed: true,
+        });
+        i.handle(Event::Wheel { steps: -2 });
+        assert_eq!(
+            c.slot_actions(&i),
+            [
+                SlotAction::Key(6),
+                SlotAction::Key(1),
+                SlotAction::Bandage,
+                SlotAction::Prev,
+                SlotAction::Medkit,
+                SlotAction::Key(6),
+                SlotAction::Key(3),
+            ]
+        );
+        assert_eq!(c.wheel_total(&i), 2, "turned up twice");
+        i.end_frame();
+        assert!(c.slot_actions(&i).is_empty(), "held, not pressed");
+        pad(&mut i, GamepadButton::LeftShoulder, true);
+        pad(&mut i, GamepadButton::RightShoulder, false);
+        i.end_frame();
+        pad(&mut i, GamepadButton::RightShoulder, true);
+        pad(&mut i, GamepadButton::DpadDown, true);
+        pad(&mut i, GamepadButton::DpadLeft, true);
+        pad(&mut i, GamepadButton::DpadRight, true);
+        assert_eq!(
+            c.slot_actions(&i),
+            [
+                SlotAction::ActiveKey,
+                SlotAction::Bandage,
+                SlotAction::Prev,
+                SlotAction::Next
+            ]
+        );
+        i.end_frame();
+        // Under a screen that uses `1`: only the other keys.
+        c.keys_only = Some(vec![Control::Key(Key::Digit1)]);
+        key(&mut i, Key::Digit1, true);
+        key(&mut i, Key::N, true);
+        pad(&mut i, GamepadButton::DpadUp, false);
+        pad(&mut i, GamepadButton::DpadUp, true);
+        i.handle(Event::Wheel { steps: 1 });
+        assert_eq!(c.slot_actions(&i), [SlotAction::Next]);
+        assert_eq!(c.wheel_total(&i), 0);
     }
 }

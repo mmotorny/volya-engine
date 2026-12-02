@@ -14,6 +14,7 @@
 //! Death, artefacts, sleeping, trading, dialogs and scripts are out of
 //! scope (section 9). The game here is always single-player.
 
+pub mod active_slot;
 pub mod condition;
 pub mod hits;
 pub mod inventory;
@@ -25,11 +26,12 @@ use volya_engine_formats::packet::Writer;
 
 use crate::config::Config;
 use crate::movement::Limits;
+use active_slot::RequestKind;
 use condition::{Activity, ConditionConfig, Conditions, Load};
 use hits::{Hit, HitConfig, HitType};
 use inventory::{
     BOLT_SECTION, IdPool, Inventory, InventoryConfig, InventoryItem, ItemConfig, ItemState, Owner,
-    PDA_SECTION, Rand15, Supplies, SupplyEntry, read_supplies,
+    PDA_SECTION, Place, Rand15, Supplies, SupplyEntry, read_supplies,
 };
 
 fn invalid(message: impl Into<String>) -> io::Error {
@@ -102,6 +104,9 @@ pub struct CharacterState {
     /// (eaten, section 5), oldest first: the scripts' event (script API O
     /// 4, id 15).
     used: Vec<u16>,
+    /// The take-restore slot (active-slot.md 2, 8): the saved active slot
+    /// to request when an item of that slot is taken.
+    pub take_restore: Option<u8>,
 }
 
 /// What a hit asks of the movement (player-hits.md 4.1).
@@ -146,6 +151,7 @@ impl CharacterState {
             random: Rand15(1),
             last_update: None,
             used: Vec::new(),
+            take_restore: None,
         }
     }
 
@@ -210,6 +216,7 @@ impl CharacterState {
             random: Rand15(1),
             last_update: None,
             used: Vec::new(),
+            take_restore: None,
         })
     }
 
@@ -236,29 +243,82 @@ impl CharacterState {
         };
         let (condition_config, hits) = configs(system, player)?;
         let owner = Owner::of(player);
-        let mut inventory = Inventory::new(InventoryConfig::read(system)?);
+        let mut s = Self {
+            hits,
+            ..Self::new(
+                owner,
+                Conditions::new_game(p.creature.health),
+                condition_config,
+                Inventory::new(InventoryConfig::read(system)?),
+            )
+        };
+        // TODO(#1412): the conditions, wounds and active slot of the
+        // player's client data, the slot through
+        // [`CharacterState::restore_active_slot`] before the items are
+        // taken (active-slot.md 8); until then a save holds it empty, which
+        // starts them as at a New Game (sav.md 8).
+        // TODO(#1412, #1415): the radiation from the player's update, saved
+        // × 100 (sav.md 7.4.2), so read back ÷ 100.
         let mut children: Vec<_> = (records.iter())
             .filter(|r| r.header.parent_id == owner.id)
             .collect();
         children.sort_by_key(|r| r.header.id);
         for r in children {
             let code = InventoryItem::stored_place(r)?;
-            inventory.take_stored(InventoryItem::of_record(r, system)?, code);
+            s.take_stored(InventoryItem::of_record(r, system)?, code);
         }
-        // TODO(#1412): the conditions, wounds and active slot of the
-        // player's client data; until then a save holds it empty, which
-        // starts them as at a New Game (sav.md 8).
-        // TODO(#1412, #1415): the radiation from the player's update, saved
-        // × 100 (sav.md 7.4.2), so read back ÷ 100.
-        Ok(Self {
-            hits,
-            ..Self::new(
-                owner,
-                Conditions::new_game(p.creature.health),
-                condition_config,
-                inventory,
-            )
-        })
+        Ok(s)
+    }
+
+    /// The client data's active-slot byte `byte` read as the player comes
+    /// online (active-slot.md 8): the inventory's recorded slot or none,
+    /// and the take-restore slot `byte` (255 for none, which no item's slot
+    /// equals).
+    pub fn restore_active_slot(&mut self, byte: u8) {
+        self.inventory.restore_saved_slot(byte);
+        self.take_restore = Some(byte);
+    }
+
+    /// Takes `item` by `pstate` 3.3 ([`Inventory::take`]), then the
+    /// take-restore rule (active-slot.md 8).
+    pub fn take(&mut self, item: InventoryItem) -> Place {
+        let slot = item.config.slot_number();
+        let place = self.inventory.take(item);
+        self.taken(slot);
+        place
+    }
+
+    /// Takes `item` into stored place `code` ([`Inventory::take_stored`]),
+    /// then the take-restore rule (active-slot.md 8).
+    pub fn take_stored(&mut self, item: InventoryItem, code: u8) -> Place {
+        let slot = item.config.slot_number();
+        let place = self.inventory.take_stored(item, code);
+        self.taken(slot);
+        place
+    }
+
+    /// After an item of section slot `slot` was placed (active-slot.md 8):
+    /// if the take-restore slot is that slot, it is requested and the
+    /// take-restore slot becomes none, whether or not it was accepted.
+    fn taken(&mut self, slot: Option<u8>) {
+        if let Some(restore) = self.take_restore
+            && slot == Some(restore)
+        {
+            self.inventory.request(Some(restore), RequestKind::Other);
+            self.take_restore = None;
+        }
+    }
+
+    /// **Quick use** of a bandage or a medkit, object class `class`
+    /// (active-slot.md 9 steps 3, 4): the first usable item of that class
+    /// is used as section 5 uses it. The item used, if any.
+    pub fn quick_use(&mut self, class: &str) -> io::Result<Option<InventoryItem>> {
+        let Some(id) = self.inventory.quick_use_item(class) else {
+            return Ok(None);
+        };
+        let item = self.inventory.item(id).cloned();
+        self.eat(id)?;
+        Ok(item)
     }
 
     /// The player's model is set, with these bone names by number: the
@@ -350,7 +410,7 @@ impl CharacterState {
     /// id `id` from the simulation's pool (offline-simulation.md: requested
     /// once every New Game record exists).
     pub fn receive_bolt(&mut self, system: &Config, id: u16) -> io::Result<()> {
-        self.inventory.take(InventoryItem::create(
+        self.take(InventoryItem::create(
             ItemConfig::read(system, BOLT_SECTION)?,
             id,
             None,
@@ -404,11 +464,15 @@ impl CharacterState {
         self.conditions.jump(&self.condition_config, &load);
     }
 
-    /// The condition update at game time `now` (game ms) after a movement
-    /// update that left `activity` (4.1, 4.2): `dt` is the game time since
-    /// the previous update, 0 for the first. Nothing changes once health is
-    /// 0 or less (dead; death is out of scope).
+    /// The player's scheduled update at game time `now` (game ms) after a
+    /// movement update that left `activity` (4.1, 4.2): first the
+    /// inventory's update (active-slot.md 3), then the conditions': `dt` is
+    /// the game time since the previous update, 0 for the first. The
+    /// conditions change no more once health is 0 or less (dead; death is
+    /// out of scope).
     pub fn update(&mut self, now: u64, activity: Activity) {
+        // active-slot.md 3: the inventory's update first, alive or not.
+        self.inventory.update();
         let dt = self
             .last_update
             .map_or(0.0, |last| now.saturating_sub(last) as f32 * 0.001);
@@ -541,8 +605,9 @@ impl CharacterState {
         w.float(self.conditions.satiety);
     }
 
-    /// The active slot as the inventory-owner block stores it (section 6:
-    /// believed its `u8`, 0xFF none).
+    /// The active slot as the inventory-owner block stores it
+    /// (active-slot.md 8: its `u8`, 0xFF none; the active slot, not the
+    /// pending one).
     pub fn active_slot_byte(&self) -> u8 {
         self.inventory.active_slot.unwrap_or(0xFF)
     }

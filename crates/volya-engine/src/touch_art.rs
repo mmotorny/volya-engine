@@ -106,6 +106,10 @@ pub(crate) struct AtlasRects {
     pub sprint_hint: [f32; 4],
     pub edge_chevron: [f32; 4],
     pub strip_labels: [[f32; 4]; 7],
+    /// The slot buttons' numbers 1 … 6.
+    pub slot_labels: [[f32; 4]; 6],
+    pub medkit: [f32; 4],
+    pub bandage: [f32; 4],
 }
 
 impl AtlasRects {
@@ -121,6 +125,11 @@ impl AtlasRects {
             ButtonGlyph::Jump => self.jump,
             ButtonGlyph::CrouchNormal | ButtonGlyph::CrouchOn => self.crouch,
             ButtonGlyph::CrouchLow => self.creep,
+            ButtonGlyph::Slot(n) | ButtonGlyph::SlotOn(n) => {
+                self.slot_labels[usize::from(n.clamp(1, 6) - 1)]
+            }
+            ButtonGlyph::Medkit => self.medkit,
+            ButtonGlyph::Bandage => self.bandage,
         }
     }
 }
@@ -582,6 +591,12 @@ fn pack_atlas(
         let label = CONSOLE_STRIP_KEYS[i].label;
         p.push(rasterize_strip_label(label), true)
     });
+    let slot_labels = std::array::from_fn(|i| {
+        let label = SLOT_LABELS[i];
+        p.push(rasterize_strip_label(label), true)
+    });
+    let medkit = p.push(rasterize_vector_glyph(VectorGlyph::Medkit), true);
+    let bandage = p.push(rasterize_vector_glyph(VectorGlyph::Bandage), true);
 
     let atlas = p.finish();
     (
@@ -603,6 +618,9 @@ fn pack_atlas(
             sprint_hint,
             edge_chevron,
             strip_labels,
+            slot_labels,
+            medkit,
+            bandage,
         },
     )
 }
@@ -698,7 +716,12 @@ enum VectorGlyph {
     Torch,
     Use,
     Jump,
+    Medkit,
+    Bandage,
 }
+
+/// The slot buttons' labels: the numbers of the keys `wpn_1` … `wpn_6`.
+const SLOT_LABELS: [&str; 6] = ["1", "2", "3", "4", "5", "6"];
 
 /// Rasterizes a vector glyph, drawn in a `24 × 24` box, at `96 × 96` with
 /// 4×4 supersampling.
@@ -748,6 +771,22 @@ fn rasterize_vector_glyph(glyph: VectorGlyph) -> Rgba {
                     && !in_round_rect(p, [8.0, 14.4, 8.0, 5.2, 1.4]);
                 let inside = in_round_rect(p, [9.5, 15.9, 5.0, 2.2, 0.6]);
                 loop_ring || bag || inside
+            }
+            // A case with a handle and a cross.
+            VectorGlyph::Medkit => {
+                let case = (-1.0..=1.0).contains(&sd_round_rect(p, [3.0, 6.0, 18.0, 14.5], 2.5));
+                let handle =
+                    in_polyline_round(p, &[[9.0, 6.0], [9.0, 3.5], [15.0, 3.5], [15.0, 6.0]], 1.8);
+                let cross = in_rect(p, [10.6, 8.9, 2.8, 8.6]) || in_rect(p, [7.7, 11.8, 8.6, 2.8]);
+                case || handle || cross
+            }
+            // A roll with its free end.
+            VectorGlyph::Bandage => {
+                let d = (p[0] - 9.5).hypot(p[1] - 10.5);
+                let ring = (d - 6.0).abs() <= 1.1;
+                let core = d <= 2.0;
+                let end = in_rect(p, [9.5, 15.4, 11.5, 2.2]);
+                ring || core || end
             }
         };
         if hit { 1.0 } else { 0.0 }
@@ -992,6 +1031,7 @@ fn glyph_advance(ch: char) -> f32 {
         't' => 4.8,
         'e' => 6.6,
         '↑' | '↓' => 9.0,
+        '1'..='6' => 7.0,
         _ => 6.0,
     }
 }
@@ -1064,6 +1104,27 @@ fn glyph_hit(ch: char, p: [f32; 2]) -> bool {
             seg([4.5, 1.8], [4.5, 11.2])
                 || in_polyline_round(p, &[[1.6, 8.0], [4.5, 11.2], [7.4, 8.0]], W)
         }
+        '1' => seg([1.6, 3.8], [4.0, 2.2]) || seg([4.0, 2.2], [4.0, 11.2]),
+        '2' => {
+            arc([3.6, 4.6], [2.4, 2.4], PI, PI * 1.25)
+                || seg([5.3, 6.3], [1.2, 11.2])
+                || seg([1.2, 11.2], [6.2, 11.2])
+        }
+        '3' => {
+            arc([3.4, 4.5], [2.3, 2.3], PI, PI * 1.5)
+                || arc([3.4, 8.7], [2.5, 2.5], -FRAC_PI_2, PI * 1.5)
+        }
+        '4' => {
+            seg([4.8, 2.2], [1.0, 8.4])
+                || seg([1.0, 8.4], [6.4, 8.4])
+                || seg([4.8, 2.2], [4.8, 11.2])
+        }
+        '5' => {
+            seg([5.8, 2.2], [1.9, 2.2])
+                || seg([1.9, 2.2], [1.5, 6.3])
+                || arc([3.5, 8.3], [2.5, 2.9], PI * 1.25, PI * 1.5)
+        }
+        '6' => seg([5.2, 2.2], [1.5, 7.6]) || arc([3.6, 8.6], [2.3, 2.6], 0.0, TAU),
         _ => false,
     }
 }
@@ -1490,10 +1551,13 @@ mod tests {
             built.rects.jump,
             built.rects.sprint_hint,
             built.rects.edge_chevron,
+            built.rects.medkit,
+            built.rects.bandage,
         ];
         for (i, &r) in all_rects
             .iter()
             .chain(built.rects.strip_labels.iter())
+            .chain(built.rects.slot_labels.iter())
             .enumerate()
         {
             assert!(

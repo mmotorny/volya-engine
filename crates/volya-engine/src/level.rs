@@ -29,15 +29,18 @@ use serde::Serialize;
 
 use crate::attached_items::{self, AttachedItems, Holder, Holdings, ItemSection, ShownItem};
 use crate::characters::{self, Characters};
-use crate::controls::Controls;
+use crate::controls::{Controls, SlotAction};
 use crate::core::artefacts::{
     ArtefactRecord, ArtefactSection, Artefacts, Behaviour as ArtefactBehaviour,
 };
 use crate::core::autosave::Schedule;
 use crate::core::camera::{self, Angles, Mat4, Vec3};
+use crate::core::character::active_slot::{
+    ALL_SLOTS, BANDAGE_CLASS, MEDKIT_CLASS, RIFLE_SLOT_MASK, SLOT_KEYS,
+};
 use crate::core::character::condition::Activity;
 use crate::core::character::hits::{Hit, HitType, TYPE_COUNT};
-use crate::core::character::inventory::{Inventory, Place};
+use crate::core::character::inventory::{Inventory, InventoryItem, Place};
 use crate::core::character::{self, CharacterState, HitMovement, SpecificCharacter};
 use crate::core::character_identity::Identities;
 use crate::core::climbing::Ladder;
@@ -431,6 +434,14 @@ pub struct LevelScreen {
     /// The object the player's use action targeted since last taken
     /// ([`LevelScreen::take_used`]).
     used: Option<u16>,
+    /// Whether the inventory screen was open at the last
+    /// [`LevelScreen::set_inventory_screen_open`] (active-slot.md 6).
+    inventory_screen_open: bool,
+    /// The movement state's climbing flag as last seen (active-slot.md 6).
+    climbing: bool,
+    /// The items quick use used since last taken
+    /// ([`LevelScreen::take_quick_used`]).
+    quick_used: Vec<InventoryItem>,
     /// The crosshair record from this frame's pick (use-action.md 2.1,
     /// 2.2).
     crosshair: CrosshairRecord,
@@ -903,6 +914,16 @@ pub struct CharacterReport {
     pub active_slot: Option<u8>,
     /// In the order the player lists them.
     pub items: Vec<ItemReport>,
+}
+
+/// What the touch slot and quick-use buttons show
+/// ([`LevelScreen::slot_buttons`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SlotButtons {
+    /// Slot keys 1 … 6: `None` hidden, else whether lit (the active slot).
+    pub slots: [Option<bool>; 6],
+    pub medkit: bool,
+    pub bandage: bool,
 }
 
 /// The player's money and identity as the engine interface reports them.
@@ -3285,6 +3306,9 @@ impl NewGameLoad {
             startup_animations: HashMap::new(),
             destroyed_shells: Vec::new(),
             used: None,
+            inventory_screen_open: false,
+            climbing: false,
+            quick_used: Vec::new(),
             crosshair: CrosshairRecord::default(),
             take_dist,
             tip_texts: BTreeMap::new(),
@@ -3852,6 +3876,7 @@ impl LevelScreen {
                 self.fall_hit();
             });
         });
+        self.slot_frame(input);
         if let Some(c) = &mut self.character {
             if self.player.jump_started() {
                 c.jump();
@@ -6462,6 +6487,116 @@ impl LevelScreen {
         self.used.take()
     }
 
+    /// The player's part of a frame for the active slot
+    /// (docs/behavior/active-slot.md): the climbing flag's blocking (6),
+    /// the frame for the marked one (8), then the slot keys, cycling, quick
+    /// use (4, 5.1, 9) and the wheel (5.2), which reach the player with no
+    /// window open (`KB` 5) and are handled while it is alive (`use` 1.2;
+    /// TODO(#1133): a monster's control of the player filters them). The
+    /// inventory's update that switches the item in the hands is the
+    /// player's scheduled update's ([`CharacterState::update`]).
+    fn slot_frame(&mut self, input: &Input) {
+        let climbing = self.player.state().flags.climbing;
+        if climbing != self.climbing {
+            self.climbing = climbing;
+            self.block_player_slots(RIFLE_SLOT_MASK, climbing);
+        }
+        let frame = self.frame;
+        let Some(c) = &mut self.character else {
+            return;
+        };
+        c.inventory.set_frame(frame);
+        // TODO(#1533): nor while the player-input switch is on.
+        if self.controls.keys_only.is_some() || !c.conditions.alive() {
+            return;
+        }
+        // The item in the hands is offered each action first; no item kind
+        // takes these (4.1).
+        for action in self.controls.slot_actions(input) {
+            let class = match action {
+                SlotAction::Key(key) => {
+                    c.inventory.slot_key(key);
+                    continue;
+                }
+                SlotAction::ActiveKey => {
+                    if let Some(slot) = c.inventory.active_slot.filter(|&s| s < SLOT_KEYS) {
+                        c.inventory.slot_key(slot + 1);
+                    }
+                    continue;
+                }
+                SlotAction::Next | SlotAction::Prev => {
+                    c.inventory.cycle(action == SlotAction::Next);
+                    continue;
+                }
+                SlotAction::Bandage => BANDAGE_CLASS,
+                SlotAction::Medkit => MEDKIT_CLASS,
+            };
+            match c.quick_use(class) {
+                Ok(Some(item)) => self.quick_used.push(item),
+                Ok(None) => {}
+                Err(e) => {
+                    self.fatal.get_or_insert(e.to_string());
+                }
+            }
+        }
+        // 5.2: one wheel event a frame with its total.
+        // TODO(#1754): offered to the item in the hands first, as
+        // `wpn_zoom_dec` (positive) or `wpn_zoom_inc`, which a zoomed weapon
+        // takes.
+        let total = self.controls.wheel_total(input);
+        if total != 0 {
+            c.inventory.cycle(total > 0);
+        }
+    }
+
+    /// Event 40 through the player (docs/behavior/active-slot.md 6): the
+    /// slots of `mask` blocked (`on`) or unblocked, sent only while the
+    /// player is alive (and the level's controlled object, which it always
+    /// is here, TODO(#1057)). The event comes back at once (our choice; the
+    /// spec believes within the next frames). Its senders here: the
+    /// inventory screen, `hide_weapon` and climbing; TODO(#1814): a drag;
+    /// TODO(#1057, #1762): entering and leaving a holder; TODO(#1133): the
+    /// bloodsucker's control and a controller's psy attack.
+    pub fn block_player_slots(&mut self, mask: u32, on: bool) {
+        if let Some(c) = &mut self.character
+            && c.conditions.alive()
+        {
+            c.inventory.block_slots(mask, on);
+        }
+    }
+
+    /// The inventory screen is open (`open`) or not: its opening and
+    /// closing block and unblock every slot (docs/behavior/active-slot.md
+    /// 6), so the item in the hands is put away while it is open.
+    pub fn set_inventory_screen_open(&mut self, open: bool) {
+        if open != self.inventory_screen_open {
+            self.inventory_screen_open = open;
+            self.block_player_slots(ALL_SLOTS, open);
+        }
+    }
+
+    /// The items quick use used since the last call, oldest first
+    /// (docs/behavior/active-slot.md 9: the app shows their message).
+    pub fn take_quick_used(&mut self) -> Vec<InventoryItem> {
+        std::mem::take(&mut self.quick_used)
+    }
+
+    /// What the touch slot and quick-use buttons show (our design): each
+    /// slot key's, `None` while its slot is empty, else whether it is the
+    /// active slot; whether a medkit and a bandage can be used (active-slot.md
+    /// 9). All hidden while the player is dead.
+    pub fn slot_buttons(&self) -> SlotButtons {
+        let Some(c) = self.character.as_ref().filter(|c| c.conditions.alive()) else {
+            return SlotButtons::default();
+        };
+        let inv = &c.inventory;
+        SlotButtons {
+            slots: std::array::from_fn(|s| inv.slots[s].map(|_| inv.active_slot == Some(s as u8))),
+            medkit: inv.quick_use_item(MEDKIT_CLASS).is_some(),
+            bandage: inv.quick_use_item(BANDAGE_CLASS).is_some(),
+        }
+    }
+
     /// Queues what script API R's members, or the use action's accepted
     /// talk offer, asked of the talk ([`crate::scripts::apply_events`]; the
     /// trader members' are the motion channels').
@@ -7032,6 +7167,9 @@ impl LevelScreen {
             startup_animations: HashMap::new(),
             destroyed_shells: Vec::new(),
             used: None,
+            inventory_screen_open: false,
+            climbing: false,
+            quick_used: Vec::new(),
             crosshair: CrosshairRecord::default(),
             take_dist: 2.0,
             tip_texts: BTreeMap::new(),
@@ -7195,6 +7333,108 @@ mod tests {
             [(owner, ObjectEvent::Death { killer: None }), left(6)]
         );
         assert_eq!(level.take_object_events(), []);
+    }
+
+    /// docs/behavior/active-slot.md: the slot keys, cycling (by keys, the
+    /// gamepad and the wheel), the touch slot buttons and quick use reach
+    /// the player's inventory with no window open while it is alive (4.1,
+    /// 5, 9); the inventory screen and climbing block slots (6); the
+    /// inventory's update switches the item in the hands (3).
+    #[test]
+    fn the_player_handles_the_slot_actions() {
+        use crate::controls::Bindings;
+        use crate::core::input::{Event, GamepadButton, Key, TouchButton};
+        use crate::core::movement::Settings;
+        let character = crate::inventory_screen::tests::character(&[
+            ("wpn_pm", 1, 0),
+            ("wpn_ak74", 2, 0),
+            ("medkit", 3, 3),
+        ]);
+        let bindings =
+            Bindings::read(&[b"bind wpn_2 k2\nbind wpn_3 k3\nbind use_medkit kLBRACKET\n"]);
+        let controls = Controls::new(bindings, Settings::default());
+        let mut level = LevelScreen::empty(controls, 0).with_character(character);
+        let mut input = Input::new();
+        // One frame: the actions, then the player's update.
+        let frame = |level: &mut LevelScreen, input: &mut Input| {
+            level.slot_frame(input);
+            level.character_mut().unwrap().inventory.update();
+            input.end_frame();
+            level.character().unwrap().inventory.active_slot
+        };
+        let key = |input: &mut Input, name: &str| {
+            let key = Key::from_dik_name(name).unwrap();
+            input.handle(Event::Key { key, pressed: true });
+            input.handle(Event::Key {
+                key,
+                pressed: false,
+            });
+        };
+        let pad = |input: &mut Input, button: GamepadButton, pressed: bool| {
+            input.handle(Event::GamepadButton { button, pressed });
+        };
+        assert_eq!(
+            frame(&mut level, &mut input),
+            Some(1),
+            "the first slot taken"
+        );
+        key(&mut input, "k3");
+        assert_eq!(frame(&mut level, &mut input), Some(2));
+        // The wheel turned down: prev_slot.
+        input.handle(Event::Wheel { steps: 1 });
+        assert_eq!(frame(&mut level, &mut input), Some(1));
+        pad(&mut input, GamepadButton::DpadRight, true);
+        assert_eq!(frame(&mut level, &mut input), Some(2), "next_slot");
+        pad(&mut input, GamepadButton::DpadRight, false);
+        for pressed in [true, false] {
+            let button = TouchButton::Slot(2);
+            input.handle(Event::TouchButton { button, pressed });
+        }
+        assert_eq!(
+            frame(&mut level, &mut input),
+            Some(1),
+            "the touch slot 2 button"
+        );
+        assert_eq!(
+            level.slot_buttons().slots,
+            [None, Some(true), Some(false), None, None, None]
+        );
+        // Left + right shoulder: the active slot's key puts it away.
+        pad(&mut input, GamepadButton::LeftShoulder, true);
+        pad(&mut input, GamepadButton::RightShoulder, true);
+        assert_eq!(frame(&mut level, &mut input), None);
+        pad(&mut input, GamepadButton::LeftShoulder, false);
+        pad(&mut input, GamepadButton::RightShoulder, false);
+        frame(&mut level, &mut input);
+        // Quick use: the medkit used, its message's item taken.
+        assert!(level.slot_buttons().medkit);
+        key(&mut input, "kLBRACKET");
+        frame(&mut level, &mut input);
+        let used = level.take_quick_used();
+        assert_eq!(used.len(), 1);
+        assert_eq!(used[0].config.section, "medkit");
+        assert!(level.character().unwrap().inventory.item(3).is_none());
+        assert!(!level.slot_buttons().medkit);
+        // A window open: nothing reaches the player.
+        level.controls_mut().keys_only = Some(Vec::new());
+        key(&mut input, "k2");
+        assert_eq!(frame(&mut level, &mut input), None);
+        level.controls_mut().keys_only = None;
+        // The inventory screen open puts the pistol away; closed, it comes
+        // back.
+        key(&mut input, "k2");
+        assert_eq!(frame(&mut level, &mut input), Some(1));
+        level.set_inventory_screen_open(true);
+        assert_eq!(frame(&mut level, &mut input), None);
+        level.set_inventory_screen_open(true);
+        level.set_inventory_screen_open(false);
+        assert_eq!(frame(&mut level, &mut input), Some(1));
+        // Dead: nothing reaches the player, nor is any slot blocked.
+        level.character_mut().unwrap().conditions.health = 0.0;
+        assert_eq!(level.slot_buttons(), SlotButtons::default());
+        key(&mut input, "k3");
+        level.block_player_slots(ALL_SLOTS, true);
+        assert_eq!(frame(&mut level, &mut input), Some(1));
     }
 
     /// level.md 3: an entry no draw uses is still created, so one the

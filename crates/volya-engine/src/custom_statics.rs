@@ -8,8 +8,9 @@
 //! time in global seconds, updated and drawn every frame while the
 //! indicators switch is on (GI 3.4, 6.2). The engine's own entries here:
 //! the periodic automatic save's `autosave` (autosave-timing.md 2.4,
-//! save-load-screens.md 10) and a manual save's `game_saved`
-//! (save-load-screens.md 8.3).
+//! save-load-screens.md 10), a manual save's `game_saved`
+//! (save-load-screens.md 8.3) and quick use's `item_used`
+//! (active-slot.md 9).
 
 use std::io;
 
@@ -36,6 +37,12 @@ pub const GAME_SAVED_TEXT: &str = "st_game_saved";
 /// How long the save messages show, global seconds (autosave-timing.md
 /// 2.4; save-picture.md 1; save-load-screens.md 8.3).
 pub const SAVE_MESSAGE_SECONDS: f32 = 3.0;
+/// Quick use's static (active-slot.md 9 step 5).
+pub const ITEM_USED: &str = "item_used";
+/// Its text's string-table id, followed by `: ` and the item's name.
+pub const ITEM_USED_TEXT: &str = "st_item_used";
+/// How long it shows, global seconds (active-slot.md 9 step 5).
+pub const ITEM_USED_SECONDS: f32 = 3.0;
 
 /// The engine's own entry `name` (GI 3.1 steps 1, 2 and 4, without `ttl`:
 /// the engine then sets the end time, as the save messages' 3.0 s,

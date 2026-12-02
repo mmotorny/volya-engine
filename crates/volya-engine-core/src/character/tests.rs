@@ -242,8 +242,14 @@ fn a_new_game_supplies_the_inventory() {
             ("bolt", 6, Place::Slot(5), 1.0),
         ]
     );
-    assert_eq!(inv.active_slot, Some(4));
+    // Slot 4 pending, active at the first update (active-slot.md 3).
+    assert_eq!((inv.active_slot, inv.pending_slot()), (None, Some(4)));
+    assert_eq!(s.active_slot_byte(), 0xFF);
+    let mut s = s;
+    s.update(0, Activity::default());
+    assert_eq!(s.inventory.active_slot, Some(4));
     assert_eq!(s.active_slot_byte(), 4);
+    let inv = &s.inventory;
     assert!(inv.belt.is_empty());
     let load = s.load();
     assert!((load.weight - 4.3).abs() < 1e-6);

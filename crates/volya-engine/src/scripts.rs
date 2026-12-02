@@ -18,6 +18,7 @@ use crate::attached_items::Holdings;
 use crate::characters::Characters;
 use crate::console_window::ConsoleWindow;
 use crate::core::camera;
+use crate::core::character::active_slot::ALL_SLOTS;
 use crate::core::character::hits::{Hit, HitType};
 use crate::core::character::inventory::{Inventory, ItemState, Place};
 use crate::core::character_identity::owner_trader_like;
@@ -826,7 +827,8 @@ fn sync_player(
 /// the scripts left it as given; otherwise theirs, `scripted`, but without
 /// the items the level removed meanwhile, with each item the scripts left
 /// as given as the character holds it now, in the scripts' place (a hit
-/// wore the worn outfit), the active slot likewise, and the items the
+/// wore the worn outfit), the active slot and the rest of the slot state
+/// (docs/behavior/active-slot.md 2) likewise, and the items the
 /// level added meanwhile taken by player-state.md 3.3's rules (our
 /// choice).
 fn merged(given: &Inventory, scripted: &Inventory, now: &Inventory) -> Option<Inventory> {
@@ -848,8 +850,9 @@ fn merged(given: &Inventory, scripted: &Inventory, now: &Inventory) -> Option<In
             item.place = place;
         }
     }
-    if scripted.active_slot == given.active_slot {
+    if scripted.active_slot == given.active_slot && scripted.slot_state == given.slot_state {
         m.active_slot = now.active_slot;
+        m.slot_state = now.slot_state.clone();
     }
     for i in &now.items {
         if given.item(i.id).is_none() && m.item(i.id).is_none() {
@@ -884,7 +887,8 @@ fn inventory_frame(
     level: &mut LevelScreen,
     system: &Config,
 ) -> Result<(), Error> {
-    scripts.scripts().update_inventories()?;
+    let player = level.character().map(|c| c.owner.id);
+    scripts.scripts().update_inventories(player)?;
     let mut enabled = Vec::new();
     let mut destroyed = Vec::new();
     for event in scripts.scripts().serve_inventory_events()? {
@@ -1617,9 +1621,11 @@ pub fn apply_events(scripts: &mut GameScripts, level: &mut LevelScreen) {
                 }
             }
             Event::Visibility { object, hidden } => level.set_object_hidden(object, hidden),
-            // What the player does with it is unestablished, and it holds
-            // no weapon in hand (TODO(#1134)).
-            Event::HideWeapon { .. } => {}
+            // Script API X 10.4: event 40 for every slot
+            // (docs/behavior/active-slot.md 6).
+            Event::HideWeapon { player, hide, .. } if player == ACTOR_ID => {
+                level.block_player_slots(ALL_SLOTS, hide);
+            }
             _ => {}
         }
     }

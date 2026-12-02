@@ -454,11 +454,15 @@ fn dragging_moves_items_between_places() {
         .find(|c| c.section == "wpn_ak74")
         .unwrap();
     assert_eq!(rifles.items, [3, 2]);
-    // Case 6: a rifle onto the automatic list: to its slot, in the hands;
+    // Case 6: a rifle onto the automatic list: to its slot, requested for
+    // the hands (with its slots unblocked; the level blocks them while the
+    // screen is open, active-slot.md 6), taken out at the player's update;
     // the other stays in the cell.
     let from = centre(&s, 2);
     let s = r.drag(from, [300.0, 150.0]);
     assert_eq!(r.place(3), Place::Slot(2));
+    assert_eq!(r.character.inventory.pending_slot(), Some(2));
+    r.character.inventory.update();
     assert_eq!(r.character.inventory.in_hands(), Some(3));
     assert_eq!(cells(&s, ListKind::Automatic)[0].items, [3]);
     assert_eq!(r.sounds().last(), Some(&"inv_slot.ogg"));

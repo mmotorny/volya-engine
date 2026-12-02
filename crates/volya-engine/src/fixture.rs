@@ -303,7 +303,7 @@ const MOVIES: &str = r#"<intro_logo>
   <video_wnd x="0" y="0" width="1024" height="768" stretch="1"><texture x="0" y="0" width="512" height="288">intro\intro_stalker</texture></video_wnd></item>
 </intro_game>"#;
 
-const STRINGS: [(&str, &str); 28] = [
+const STRINGS: [(&str, &str); 29] = [
     // The PDA's tab captions (pda-window.md 3.1).
     ("pda_btn_quests", "Задачи"),
     ("pda_btn_map", "План"),
@@ -330,6 +330,8 @@ const STRINGS: [(&str, &str); 28] = [
     ("ui_mm_novice", "Новичок"),
     // A manual save's HUD message (save-load-screens.md 8.3).
     ("st_game_saved", "игра сохранена"),
+    // Quick use's HUD message (active-slot.md 9).
+    ("st_item_used", "Использовано"),
     ("ui_mm_stalker", "Сталкер"),
     ("ui_mm_veteran", "Ветеран"),
     ("ui_mm_master", "Мастер"),

@@ -275,6 +275,34 @@ impl ViewportLayout {
                 64.0,
                 64.0,
             ],
+            // Left of Night vision in the top row.
+            ButtonId::Medkit => [
+                w - safe.right - EDGE - 224.0 - 44.0,
+                safe.top + EDGE,
+                44.0,
+                44.0,
+            ],
+            ButtonId::Bandage => [
+                w - safe.right - EDGE - 280.0 - 44.0,
+                safe.top + EDGE,
+                44.0,
+                44.0,
+            ],
+            // A second row under the top row, slot 6 under Inventory.
+            ButtonId::Slot1
+            | ButtonId::Slot2
+            | ButtonId::Slot3
+            | ButtonId::Slot4
+            | ButtonId::Slot5
+            | ButtonId::Slot6 => {
+                let key = button.slot_key().unwrap_or(6);
+                [
+                    w - safe.right - EDGE - 44.0 - f32::from(6 - key) * 56.0,
+                    safe.top + EDGE + 56.0,
+                    44.0,
+                    44.0,
+                ]
+            }
         }
     }
 
@@ -338,10 +366,20 @@ pub enum ButtonId {
     Use,
     Jump,
     Crouch,
+    /// The slot keys `wpn_1` … `wpn_6` (docs/behavior/active-slot.md 4).
+    Slot1,
+    Slot2,
+    Slot3,
+    Slot4,
+    Slot5,
+    Slot6,
+    /// `use_medkit` and `use_bandage` (active-slot.md 9).
+    Medkit,
+    Bandage,
 }
 
 impl ButtonId {
-    pub const ALL: [ButtonId; 9] = [
+    pub const ALL: [ButtonId; 17] = [
         ButtonId::Menu,
         ButtonId::Console,
         ButtonId::Inventory,
@@ -351,7 +389,28 @@ impl ButtonId {
         ButtonId::Use,
         ButtonId::Jump,
         ButtonId::Crouch,
+        ButtonId::Slot1,
+        ButtonId::Slot2,
+        ButtonId::Slot3,
+        ButtonId::Slot4,
+        ButtonId::Slot5,
+        ButtonId::Slot6,
+        ButtonId::Medkit,
+        ButtonId::Bandage,
     ];
+
+    /// The slot key `wpn_<n>` of a slot button, `n` 1 … 6.
+    pub fn slot_key(self) -> Option<u8> {
+        match self {
+            ButtonId::Slot1 => Some(1),
+            ButtonId::Slot2 => Some(2),
+            ButtonId::Slot3 => Some(3),
+            ButtonId::Slot4 => Some(4),
+            ButtonId::Slot5 => Some(5),
+            ButtonId::Slot6 => Some(6),
+            _ => None,
+        }
+    }
 
     pub fn name(self) -> &'static str {
         match self {
@@ -364,6 +423,14 @@ impl ButtonId {
             ButtonId::Use => "use",
             ButtonId::Jump => "jump",
             ButtonId::Crouch => "crouch",
+            ButtonId::Slot1 => "slot_1",
+            ButtonId::Slot2 => "slot_2",
+            ButtonId::Slot3 => "slot_3",
+            ButtonId::Slot4 => "slot_4",
+            ButtonId::Slot5 => "slot_5",
+            ButtonId::Slot6 => "slot_6",
+            ButtonId::Medkit => "medkit",
+            ButtonId::Bandage => "bandage",
         }
     }
 
@@ -374,7 +441,15 @@ impl ButtonId {
             | ButtonId::Inventory
             | ButtonId::Pda
             | ButtonId::Torch
-            | ButtonId::NightVision => 44.0,
+            | ButtonId::NightVision
+            | ButtonId::Slot1
+            | ButtonId::Slot2
+            | ButtonId::Slot3
+            | ButtonId::Slot4
+            | ButtonId::Slot5
+            | ButtonId::Slot6
+            | ButtonId::Medkit
+            | ButtonId::Bandage => 44.0,
             ButtonId::Use | ButtonId::Crouch => 64.0,
             ButtonId::Jump => 80.0,
         }
@@ -477,6 +552,10 @@ pub struct EngineControlState {
     pub night_vision: Option<bool>,
     pub pda: bool,
     pub usable: bool,
+    /// The slot buttons 1 … 6: `None` hidden, else whether lit.
+    pub slots: [Option<bool>; 6],
+    pub medkit: bool,
+    pub bandage: bool,
     pub cursor_shown: bool,
     pub console_open: bool,
     pub console_opens_over_menu: bool,
@@ -506,6 +585,9 @@ impl EngineControlState {
             night_vision: lc.and_then(|c| c.night_vision),
             pda: app.pda_over_level(),
             usable: lc.is_some_and(|c| c.usable),
+            slots: lc.map_or([None; 6], |c| c.slot_buttons.slots),
+            medkit: lc.is_some_and(|c| c.slot_buttons.medkit),
+            bandage: lc.is_some_and(|c| c.slot_buttons.bandage),
             cursor_shown: app.cursor_shown(),
             console_open: app.console_open(),
             console_opens_over_menu: app.console_opens_over_menu(),
@@ -599,6 +681,12 @@ pub enum ButtonGlyph {
     CrouchNormal,
     CrouchOn,
     CrouchLow,
+    /// A slot button's number, `wpn_<n>`'s.
+    Slot(u8),
+    /// The same, lit: the active slot.
+    SlotOn(u8),
+    Medkit,
+    Bandage,
 }
 
 impl ButtonGlyph {
@@ -615,6 +703,9 @@ impl ButtonGlyph {
             ButtonGlyph::CrouchNormal | ButtonGlyph::CrouchOn | ButtonGlyph::CrouchLow => {
                 [64.0 * 0.62, 64.0 * 0.62]
             }
+            // The console strip's labels at 1.5 times their size.
+            ButtonGlyph::Slot(_) | ButtonGlyph::SlotOn(_) => [12.0, 21.0],
+            ButtonGlyph::Medkit | ButtonGlyph::Bandage => [44.0 * 0.56, 44.0 * 0.56],
         }
     }
 
@@ -625,12 +716,16 @@ impl ButtonGlyph {
             | ButtonGlyph::Inventory
             | ButtonGlyph::Pda
             | ButtonGlyph::TorchOff
-            | ButtonGlyph::NightOff => GlyphColor::Grey,
+            | ButtonGlyph::NightOff
+            | ButtonGlyph::Slot(_)
+            | ButtonGlyph::Medkit
+            | ButtonGlyph::Bandage => GlyphColor::Grey,
             ButtonGlyph::Use | ButtonGlyph::Jump | ButtonGlyph::CrouchNormal => GlyphColor::Teal,
             ButtonGlyph::TorchOn
             | ButtonGlyph::NightOn
             | ButtonGlyph::CrouchOn
-            | ButtonGlyph::CrouchLow => GlyphColor::TealHi,
+            | ButtonGlyph::CrouchLow
+            | ButtonGlyph::SlotOn(_) => GlyphColor::TealHi,
         }
     }
 }
@@ -964,7 +1059,7 @@ pub struct TouchControls {
     let_go: Option<LockedStick>,
     locked_stick: Option<LockedStick>,
     looking: HashMap<i32, LookDrag>,
-    buttons: [ButtonRuntime; 9],
+    buttons: [ButtonRuntime; ButtonId::ALL.len()],
     trackpad: Trackpad,
     /// The pinch's magnification of the picture (#1360), `1.0..=MAX_ZOOM`.
     zoom: f32,
@@ -1187,6 +1282,18 @@ impl TouchControls {
         if !self.state.usable {
             self.release_button(ButtonId::Use, &mut events);
         }
+        for id in ButtonId::ALL {
+            let hidden = match id {
+                ButtonId::Medkit => !self.state.medkit,
+                ButtonId::Bandage => !self.state.bandage,
+                _ => id
+                    .slot_key()
+                    .is_some_and(|k| self.state.slots[usize::from(k - 1)].is_none()),
+            };
+            if hidden {
+                self.release_button(id, &mut events);
+            }
+        }
 
         if self.state.lock && self.stick.is_none() {
             self.locked_stick = Some(self.let_go.unwrap_or(LockedStick {
@@ -1306,7 +1413,7 @@ impl TouchControls {
                 ButtonId::Crouch => (self.state.crouch, self.state.crouch && self.state.low),
                 ButtonId::Torch => (self.state.torch == Some(true), false),
                 ButtonId::NightVision => (self.state.night_vision == Some(true), false),
-                _ => (false, false),
+                _ => (self.slot_lit(id), false),
             };
             buttons.push(ButtonSnapshot {
                 name: id.name(),
@@ -1521,7 +1628,24 @@ impl TouchControls {
             ButtonId::Torch => self.view == View::Level && self.state.torch.is_some(),
             ButtonId::NightVision => self.view == View::Level && self.state.night_vision.is_some(),
             ButtonId::Use => self.view == View::Level && self.state.usable,
+            ButtonId::Medkit => self.view == View::Level && self.state.medkit,
+            ButtonId::Bandage => self.view == View::Level && self.state.bandage,
+            ButtonId::Slot1
+            | ButtonId::Slot2
+            | ButtonId::Slot3
+            | ButtonId::Slot4
+            | ButtonId::Slot5
+            | ButtonId::Slot6 => {
+                let key = id.slot_key().unwrap_or(1);
+                self.view == View::Level && self.state.slots[usize::from(key - 1)].is_some()
+            }
         }
+    }
+
+    /// A slot button lit: its slot is the active one.
+    fn slot_lit(&self, id: ButtonId) -> bool {
+        id.slot_key()
+            .is_some_and(|k| self.state.slots[usize::from(k - 1)] == Some(true))
     }
 
     fn is_button_down(&self, id: ButtonId) -> bool {
@@ -2175,6 +2299,14 @@ impl TouchControls {
             ButtonId::Use => TouchButton::Use,
             ButtonId::Jump => TouchButton::Jump,
             ButtonId::Crouch => TouchButton::Crouch,
+            ButtonId::Medkit => TouchButton::Medkit,
+            ButtonId::Bandage => TouchButton::Bandage,
+            ButtonId::Slot1
+            | ButtonId::Slot2
+            | ButtonId::Slot3
+            | ButtonId::Slot4
+            | ButtonId::Slot5
+            | ButtonId::Slot6 => TouchButton::Slot(button.slot_key().unwrap_or(1)),
         };
         PressedButtonEvent::Touch(tb)
     }
@@ -2348,7 +2480,7 @@ impl TouchControls {
                 ButtonId::Crouch => self.state.crouch,
                 ButtonId::Torch => self.state.torch == Some(true),
                 ButtonId::NightVision => self.state.night_vision == Some(true),
-                _ => false,
+                _ => self.slot_lit(id),
             };
             let rim = if down {
                 ButtonRim::White
@@ -2378,6 +2510,21 @@ impl TouchControls {
                 }
                 ButtonId::Use => ButtonGlyph::Use,
                 ButtonId::Jump => ButtonGlyph::Jump,
+                ButtonId::Medkit => ButtonGlyph::Medkit,
+                ButtonId::Bandage => ButtonGlyph::Bandage,
+                ButtonId::Slot1
+                | ButtonId::Slot2
+                | ButtonId::Slot3
+                | ButtonId::Slot4
+                | ButtonId::Slot5
+                | ButtonId::Slot6 => {
+                    let key = id.slot_key().unwrap_or(1);
+                    if active {
+                        ButtonGlyph::SlotOn(key)
+                    } else {
+                        ButtonGlyph::Slot(key)
+                    }
+                }
                 ButtonId::Crouch => {
                     if self.state.crouch && self.state.low {
                         ButtonGlyph::CrouchLow
@@ -2623,6 +2770,73 @@ mod tests {
                 bottom: 0.0,
                 left: 59.0,
             }
+        );
+    }
+
+    /// The slot buttons show while their slots hold an item, lit for the
+    /// active one, the quick-use buttons while one can be used; each presses
+    /// its action, and hiding releases it (docs/behavior/active-slot.md,
+    /// our design).
+    #[test]
+    fn slot_and_quick_use_buttons_follow_the_inventory() {
+        let mut tc = TouchControls::new(true);
+        let mut state = EngineControlState {
+            capture: true,
+            level: true,
+            slots: [None, Some(true), None, None, Some(false), Some(false)],
+            medkit: true,
+            ..EngineControlState::default()
+        };
+        tc.sync_state(state, 0.0);
+        let snap = tc.snapshot(0.0);
+        let shown: Vec<&str> = (snap.buttons.iter())
+            .map(|b| b.name)
+            .filter(|n| n.starts_with("slot") || *n == "medkit" || *n == "bandage")
+            .collect();
+        assert_eq!(shown, ["slot_2", "slot_5", "slot_6", "medkit"]);
+        assert!(
+            snap.button("slot_2").unwrap().pressed,
+            "lit: the active slot"
+        );
+        assert!(!snap.button("slot_5").unwrap().pressed);
+        // Fixed places: slot 6 under Inventory, a row of 56 px steps.
+        let inventory = snap.button("inventory").unwrap().rect;
+        let six = snap.button("slot_6").unwrap().rect;
+        let five = snap.button("slot_5").unwrap().rect;
+        assert_eq!((six[0], six[1]), (inventory[0], inventory[1] + 56.0));
+        assert_eq!(five[0], six[0] - 56.0);
+        let slot_pt = rect_centre(six);
+        let medkit_pt = rect_centre(snap.button("medkit").unwrap().rect);
+        assert_eq!(
+            tc.on_pointer(1, PointerKind::Touch, PointerPhase::Down, slot_pt, 10.0)
+                .events,
+            vec![Event::TouchButton {
+                button: TouchButton::Slot(6),
+                pressed: true
+            }]
+        );
+        assert_eq!(
+            tc.on_pointer(2, PointerKind::Touch, PointerPhase::Down, medkit_pt, 10.0)
+                .events,
+            vec![Event::TouchButton {
+                button: TouchButton::Medkit,
+                pressed: true
+            }]
+        );
+        state.slots[5] = None;
+        state.medkit = false;
+        assert_eq!(
+            tc.sync_state(state, 20.0),
+            vec![
+                Event::TouchButton {
+                    button: TouchButton::Slot(6),
+                    pressed: false
+                },
+                Event::TouchButton {
+                    button: TouchButton::Medkit,
+                    pressed: false
+                },
+            ]
         );
     }
 

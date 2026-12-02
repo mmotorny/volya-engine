@@ -9,7 +9,7 @@
 //!
 //! What scripts read and change is [`Inventories`]: each owner's
 //! inventory (`volya_engine_core`'s [`Inventory`], made on first need,
-//! with its money and pending slot), the state of the items no inventory
+//! with its slot state, and its money), the state of the items no inventory
 //! holds, the items' dropped and enabled marks, and the events members send
 //! to the game's server ([`Event`]). The engine serves the take and drop
 //! events ([`Scripts::serve_inventory_events`]), takes items into an
@@ -23,10 +23,11 @@ use std::collections::BTreeMap;
 use std::collections::btree_map::Entry;
 use std::rc::Rc;
 
+use volya_engine_core::character::active_slot::{RequestKind, can_be_active};
 use volya_engine_core::character::condition::Eatable;
 use volya_engine_core::character::inventory::{
-    GRENADE_SLOT, INACTIVE_SLOTS, Inventory, InventoryConfig, InventoryItem, ItemConfig, ItemState,
-    OUTFIT_SLOT, Place, SLOT_COUNT,
+    GRENADE_SLOT, Inventory, InventoryConfig, InventoryItem, ItemConfig, ItemState, OUTFIT_SLOT,
+    Place, SLOT_COUNT,
 };
 use volya_engine_core::config::{Config, value};
 use volya_engine_formats::cp1251;
@@ -115,9 +116,6 @@ pub struct OwnerInventory {
     pub slots_count: bool,
     /// The restock record (5.6 step 5): each line's section with its value.
     pub restock: Vec<(Vec<u8>, f32)>,
-    /// The pending slot (4.1): `Some(None)` puts the item in the hands
-    /// away.
-    pub pending: Option<Option<u8>>,
     /// Stamped by each take (2.2).
     pub changed: u32,
 }
@@ -486,7 +484,6 @@ fn make_owner<'a>(
                 belt_counts: player,
                 slots_count: true,
                 restock: Vec::new(),
-                pending: None,
                 changed: 0,
             }))
         }
@@ -1070,42 +1067,18 @@ fn default_trade(c: &Call) -> Result<TradeParameters, String> {
     Ok(d.default_trade.clone().expect("made above"))
 }
 
-/// `activate_slot(n)` (4.1). No restored slot is ever marked, no slot
-/// blocked and no item busy here (the engine has neither).
+/// `activate_slot(n)` (4.1): the inventory's request
+/// (docs/behavior/active-slot.md 2.1); a slot outside the slots is a failed
+/// check.
 fn activate_slot(c: &mut Call, id: u16, n: u32) -> Result<(), String> {
     if n != NO_SLOT && n as usize >= SLOT_COUNT {
         return Err(c.ctx.failed_check("activate_slot", "slot out of range"));
     }
     let slot = (n != NO_SLOT).then_some(n as u8);
-    if slot.is_some_and(|s| INACTIVE_SLOTS.contains(&s)) {
+    if slot.is_some_and(|s| !can_be_active(s)) {
         return Ok(());
     }
-    let o = c.owner(id)?;
-    let held = |o: &OwnerInventory, s: u8| o.inventory.slots[usize::from(s)].is_some();
-    match (o.inventory.active_slot, slot) {
-        (Some(a), Some(s)) if a == s && held(o, s) => return Ok(()),
-        (None, None) => return Ok(()),
-        (None, Some(s)) if !held(o, s) => {
-            if s != GRENADE_SLOT {
-                return Ok(());
-            }
-            let grenade = (o.inventory.items.iter())
-                .find(|i| {
-                    i.place == Place::Backpack && i.config.slot_number() == Some(GRENADE_SLOT)
-                })
-                .map(|i| i.id);
-            let Some(grenade) = grenade else {
-                return Ok(());
-            };
-            o.inventory.slots[usize::from(GRENADE_SLOT)] = Some(grenade);
-            if let Some(i) = o.inventory.items.iter_mut().find(|i| i.id == grenade) {
-                i.place = Place::Slot(GRENADE_SLOT);
-            }
-        }
-        (Some(_), Some(s)) if !held(o, s) => return Ok(()),
-        _ => {}
-    }
-    o.pending = Some(slot);
+    c.owner(id)?.inventory.request(slot, RequestKind::Other);
     Ok(())
 }
 
@@ -1626,17 +1599,19 @@ impl Scripts {
         Ok(others)
     }
 
-    /// The inventories' update (4.1, 5.4), each frame: each pending slot
-    /// becomes the active slot, and every marked item of a slot, the
-    /// backpack or the belt loses its mark and is dropped (event 3).
-    pub fn update_inventories(&mut self) -> Result<(), Error> {
+    /// The inventories' update (4.1, 5.4), each frame: each inventory's
+    /// update (docs/behavior/active-slot.md 3; but `engine_updated`'s, the
+    /// player's, which its own scheduled update runs), and every marked
+    /// item of a slot, the backpack or the belt loses its mark and is
+    /// dropped (event 3).
+    pub fn update_inventories(&mut self, engine_updated: Option<u16>) -> Result<(), Error> {
         let ctx = self.inventory_context()?;
         let mut state = ctx.state.borrow_mut();
         let state = &mut *state;
         let mut drops = Vec::new();
         for (&id, o) in &mut state.owners {
-            if let Some(pending) = o.pending.take() {
-                o.inventory.active_slot = pending;
+            if Some(id) != engine_updated {
+                o.inventory.update();
             }
             for i in &o.inventory.items {
                 if i.place != Place::None

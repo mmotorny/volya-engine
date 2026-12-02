@@ -205,6 +205,9 @@ pub fn control_state(
         night_vision: lc.and_then(|c| c.night_vision),
         pda: pda_over_level(),
         usable: lc.is_some_and(|c| c.usable),
+        slots: lc.map_or([None; 6], |c| c.slot_buttons.slots),
+        medkit: lc.is_some_and(|c| c.slot_buttons.medkit),
+        bandage: lc.is_some_and(|c| c.slot_buttons.bandage),
         cursor_shown: cursor_shown(),
         console_open: console_open(),
         console_opens_over_menu: console_opens_over_menu(),
@@ -934,6 +937,7 @@ pub fn level_controls() -> Option<app::LevelControls> {
             torch: None,
             night_vision: None,
             usable: false,
+            slot_buttons: Default::default(),
         });
     }
     RUNNING.with(|r| r.borrow().as_ref()?.app.level_controls())

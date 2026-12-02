@@ -313,9 +313,11 @@ fn the_players_state_at_a_save() {
             c.inventory.items.iter_mut().find(|i| i.id == id).unwrap()
         }
         item(&mut character, outfit).condition = 0.75;
-        // The binoculars taken in the hands: their slot is the active one.
+        // The binoculars taken in the hands: their slot is the active one
+        // at the player's update (active-slot.md 3).
         character.inventory.move_to_backpack(binoculars);
         character.inventory.move_to_slot(binoculars);
+        character.inventory.update();
         let active = character.inventory.active_slot;
         assert!(active.is_some());
         assert_eq!(

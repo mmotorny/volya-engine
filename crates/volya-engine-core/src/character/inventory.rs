@@ -20,6 +20,7 @@ use volya_engine_formats::object::{
 };
 use volya_engine_formats::packet::Reader;
 
+use super::active_slot::{Hand, RequestKind, SlotState};
 use super::condition::{DRINK_CLASS, Eatable};
 use super::hits::OutfitProtection;
 use crate::config::{Config, Section, value};
@@ -152,6 +153,8 @@ pub struct ItemConfig {
     pub inv_grid: Option<InvGrid>,
     /// `quest_item = true`: never dropped (screen 5.6, 5.7).
     pub quest_item: bool,
+    /// `can_take`, true when absent: the take flag (active-slot.md 9).
+    pub can_take: bool,
     /// An outfit's `nightvision_sect`, the section of its night-vision
     /// effect; `None` when absent or for other items (torch.md 15.1).
     pub nightvision_sect: Option<String>,
@@ -229,6 +232,7 @@ impl ItemConfig {
             eatable,
             inv_grid,
             quest_item: get("quest_item").is_some_and(value::bool),
+            can_take: get("can_take").is_none_or(value::bool),
             nightvision_sect: (get("nightvision_sect").filter(|_| outfit))
                 .map(|v| value::unquote(v).to_owned()),
             protection: if outfit {
@@ -441,6 +445,8 @@ pub struct InventoryItem {
     pub state: ItemState,
     /// An eatable's remaining portions (section 5 item 8).
     pub portions: Option<i32>,
+    /// Its hand state in the player's hands (active-slot.md 3.1).
+    pub hand: Hand,
 }
 
 /// One entry of a `[spawn]` supply section (3.1 item 1).
@@ -669,6 +675,7 @@ impl InventoryItem {
             condition,
             place: Place::None,
             state,
+            hand: Hand::default(),
         }
     }
 
@@ -704,6 +711,7 @@ impl InventoryItem {
             condition: item.condition,
             place: Place::None,
             state,
+            hand: Hand::default(),
         })
     }
 
@@ -940,7 +948,9 @@ pub struct Owner {
 }
 
 /// The inventory: its items in the order the player lists them as
-/// children (3.1), with their places and the active slot (3.3).
+/// children (3.1), which is the order taken (script-api-inventory.md 2.2),
+/// with their places, the active slot (3.3) and the rest of the slot state
+/// (active-slot.md 2).
 #[derive(Clone, Debug, PartialEq)]
 pub struct Inventory {
     pub config: InventoryConfig,
@@ -948,8 +958,11 @@ pub struct Inventory {
     /// The item in each slot.
     pub slots: [Option<u16>; SLOT_COUNT],
     pub belt: Vec<u16>,
-    /// None at first (3.3).
+    /// None at first (3.3); changed by the update
+    /// ([`Inventory::update`], active-slot.md 3).
     pub active_slot: Option<u8>,
+    /// The pending slot and the rest of active-slot.md 2.
+    pub slot_state: SlotState,
 }
 
 impl Inventory {
@@ -960,6 +973,7 @@ impl Inventory {
             slots: [None; SLOT_COUNT],
             belt: Vec::new(),
             active_slot: None,
+            slot_state: SlotState::default(),
         }
     }
 
@@ -1008,39 +1022,29 @@ impl Inventory {
     }
 
     fn attach(&mut self, item: InventoryItem) {
-        match item.place {
-            Place::Slot(s) => {
-                self.slots[usize::from(s)] = Some(item.id);
-                // 3.3: the first item put into a slot that can be active
-                // makes it the active slot (no pending state: our choice,
-                // nothing animates bringing it into the hands).
-                if self.active_slot.is_none() && !INACTIVE_SLOTS.contains(&s) {
-                    self.active_slot = Some(s);
-                }
-            }
-            Place::Belt => self.belt.push(item.id),
-            Place::Backpack | Place::None => {}
+        let place = item.place;
+        if place == Place::Belt {
+            self.belt.push(item.id);
         }
+        let id = item.id;
         self.items.push(item);
+        if let Place::Slot(s) = place {
+            self.slots[usize::from(s)] = Some(id);
+            self.put_into_slot(s);
+        }
     }
 
     pub fn item(&self, id: u16) -> Option<&InventoryItem> {
         self.items.iter().find(|i| i.id == id)
     }
 
-    /// Removes and returns item `id`. Its slot stops being active (our
-    /// choice).
+    /// Removes and returns item `id`: it leaves its place first (put away
+    /// if in the hands, active-slot.md 7), then the inventory.
     pub fn remove(&mut self, id: u16) -> Option<InventoryItem> {
+        self.item(id)?;
+        self.leave_place(id);
         let index = self.items.iter().position(|i| i.id == id)?;
-        let item = self.items.remove(index);
-        if let Place::Slot(s) = item.place {
-            self.slots[usize::from(s)] = None;
-            if self.active_slot == Some(s) {
-                self.active_slot = None;
-            }
-        }
-        self.belt.retain(|&b| b != id);
-        Some(item)
+        Some(self.items.remove(index))
     }
 
     /// The carried weight `M` (3.4): every item's `inv_weight`, in any
@@ -1067,11 +1071,12 @@ impl Inventory {
         self.config.persistent.get(usize::from(slot)) == Some(&true)
     }
 
-    /// Item `id` leaves its slot or the belt; if it was in the hands it is
-    /// put away first: the active slot becomes none (screen 5.4).
+    /// Item `id` leaves its slot or the belt; if it was in the hands,
+    /// "no slot" is requested first (active-slot.md 7: the active slot
+    /// becomes the pending one at the next update).
     fn leave_place(&mut self, id: u16) {
         if self.in_hands() == Some(id) {
-            self.active_slot = None;
+            self.request(None, RequestKind::Other);
         }
         for s in self.slots.iter_mut().filter(|s| **s == Some(id)) {
             *s = None;
@@ -1144,10 +1149,13 @@ impl Inventory {
     /// **To slot**, without swap (screen 5.4): fails unless the item can go
     /// to its slot. For the grenades' slot nothing further happens
     /// ([`SlotMove::Done`]). Otherwise the item goes into the slot (out of
-    /// the backpack and the belt) and the slot is asked to become the
-    /// active slot: when it can be active, the item in the hands is put away
-    /// and this one taken. For slots 0, 4, 5 and 7–10 the original's outcome
-    /// is unestablished; they are treated as slots 1, 2 and 6 (our choice).
+    /// the backpack and the belt), which requests the slot by
+    /// active-slot.md 7, and event 33 requests it again (7: the screen
+    /// sends it after the move; it comes back at once here, our choice).
+    /// While the screen is open every slot is blocked, so neither request
+    /// is accepted (active-slot.md 6). For slots 0, 4, 5 and 7–10 the
+    /// original's outcome is unestablished; they are treated as slots 1, 2
+    /// and 6 (our choice).
     pub fn move_to_slot(&mut self, id: u16) -> SlotMove {
         if !self.can_go_to_slot(id) {
             return SlotMove::Failed;
@@ -1161,10 +1169,8 @@ impl Inventory {
         self.leave_place(id);
         self.slots[usize::from(slot)] = Some(id);
         self.set_place(id, Place::Slot(slot));
-        if !INACTIVE_SLOTS.contains(&slot) {
-            // Taken at once, nothing animates it (our choice, as in 3.3).
-            self.active_slot = Some(slot);
-        }
+        self.put_into_slot(slot);
+        self.request(Some(slot), RequestKind::Other);
         SlotMove::Moved
     }
 
@@ -1380,7 +1386,10 @@ mod tests {
         }
         let places: Vec<_> = inv.items.iter().map(|i| i.place).collect();
         assert_eq!(places, [8, 9, 6, 4, 7, 5].map(Place::Slot),);
-        // Detector, torch and outfit go to slots that cannot be active.
+        // Detector, torch and outfit go to slots that cannot be active: the
+        // binoculars' slot is the first pending one, active at the update.
+        assert_eq!((inv.active_slot, inv.pending_slot()), (None, Some(4)));
+        inv.update();
         assert_eq!(inv.active_slot, Some(4));
         assert!(inv.belt.is_empty());
         assert!((inv.weight() - 4.3).abs() < 1e-6);
@@ -1396,9 +1405,12 @@ mod tests {
         assert_eq!(inv.take(item(&system, "af_medusa", 25)), Place::Backpack);
         // Children keep the order taken.
         assert_eq!(inv.items.last().unwrap().id, 25);
-        // Removing the active slot's item clears it.
+        // Removing the item in the hands puts it away: none active at the
+        // update (active-slot.md 7).
         inv.remove(4).unwrap();
-        assert_eq!((inv.slots[4], inv.active_slot), (None, None));
+        assert_eq!((inv.slots[4], inv.active_slot), (None, Some(4)));
+        inv.update();
+        assert_eq!(inv.active_slot, None);
     }
 
     #[test]
@@ -1614,15 +1626,20 @@ mod tests {
     fn moves_to_the_backpack_and_the_belt() {
         let (system, mut inv) = screen_inventory();
         inv.take(item(&system, "wpn_pm", 1));
+        inv.update();
         assert_eq!((inv.slots[1], inv.active_slot), (Some(1), Some(1)));
         assert_eq!(inv.in_hands(), Some(1));
-        // The item in the hands is put away.
+        // The item in the hands is put away: "no slot" pending, the slot
+        // emptied, and none active at the update.
         assert!(inv.move_to_backpack(1));
         assert_eq!(inv.item(1).unwrap().place, Place::Backpack);
         assert_eq!(
-            (inv.slots[1], inv.active_slot, inv.in_hands()),
-            (None, None, None)
+            (inv.slots[1], inv.active_slot, inv.pending_slot()),
+            (None, Some(1), None)
         );
+        assert_eq!(inv.in_hands(), None);
+        inv.update();
+        assert_eq!(inv.active_slot, None);
         // Already in the backpack: fails; unknown: fails.
         assert!(!inv.move_to_backpack(1));
         assert!(!inv.move_to_backpack(99));
@@ -1655,8 +1672,9 @@ mod tests {
         inv.take_stored(item(&system, "wpn_ak74", 1), 3);
         inv.take_stored(item(&system, "wpn_ak74", 2), 3);
         inv.take_stored(item(&system, "wpn_pm", 3), 3);
-        // To its slot: taken into the hands.
+        // To its slot: taken into the hands at the update.
         assert_eq!(inv.move_to_slot(1), SlotMove::Moved);
+        inv.update();
         assert_eq!((inv.slots[2], inv.active_slot), (Some(1), Some(2)));
         // The slot is taken: no swap fails, with swap the old rifle goes to
         // the backpack and the new one into the hands.
@@ -1667,6 +1685,7 @@ mod tests {
         assert_eq!(inv.in_hands(), Some(2));
         // Another active slot: its item is put away, this one taken.
         assert_eq!(inv.move_to_slot(3), SlotMove::Moved);
+        inv.update();
         assert_eq!((inv.active_slot, inv.in_hands()), (Some(1), Some(3)));
         assert_eq!(inv.item(2).unwrap().place, Place::Slot(2));
         // The outfit slot cannot be active.
