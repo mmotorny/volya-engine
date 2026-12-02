@@ -9,11 +9,9 @@
 //! `--rev`, on the test site built at another revision, so two builds are
 //! measured by the same page.
 
-use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
-use volya_engine_common::{Result, cmd, output, root, step};
-use volya_engine_site::copy_dir;
+use volya_engine_common::{Result, root, step};
 
 /// The measurements, each a page in `tests/browser/`.
 const MEASUREMENTS: &[&str] = &["audio-load", "campfire", "io-ring", "frame-cost"];
@@ -96,7 +94,7 @@ fn run(args: &[&str]) -> Result {
                 volya_engine_common::data("VOLYA_SITE_NEXT")?,
             )
         }
-        Some(rev) => sites_at(rev)?,
+        Some(rev) => volya_engine_suite::sites_at(rev)?,
     };
     volya_engine_suite::run_on(
         args.target,
@@ -106,37 +104,6 @@ fn run(args: &[&str]) -> Result {
         &root().join("tests/browser"),
         None,
     )
-}
-
-/// The test sites built at `rev`, kept by commit under `target/measure/`
-/// (built in a worktree there on first use).
-fn sites_at(rev: &str) -> Result<(PathBuf, PathBuf)> {
-    let rev = output(&mut cmd("git", &["rev-parse", "--verify", rev]))?;
-    let rev = rev.trim();
-    let dir = root().join("target/measure");
-    let site = dir.join(format!("site-{rev}"));
-    let next = dir.join(format!("next-{rev}"));
-    if site.is_dir() && next.is_dir() {
-        step(&format!("The test site at {rev}, built before"));
-        return Ok((site, next));
-    }
-    step(&format!("The test site at {rev}"));
-    let src = dir.join("src");
-    volya_engine_common::checkout(&src, rev)?;
-    copy_site(&src, "//platforms/web:site_test", &site)?;
-    copy_site(&src, "//platforms/web:site_next", &next)?;
-    Ok((site, next))
-}
-
-/// `target` built in `workspace`, copied to `to`.
-fn copy_site(workspace: &Path, target: &str, to: &Path) -> Result {
-    let built = volya_engine_common::build_output(workspace, target)?;
-    let partial = to.with_extension("partial");
-    if partial.exists() {
-        std::fs::remove_dir_all(&partial).map_err(|e| format!("{}: {e}", partial.display()))?;
-    }
-    copy_dir(&built, &partial).map_err(|e| format!("{}: {e}", built.display()))?;
-    std::fs::rename(&partial, to).map_err(|e| format!("{}: {e}", to.display()))
 }
 
 #[cfg(test)]

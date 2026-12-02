@@ -1638,7 +1638,6 @@ name = "volya-engine-measure"
 version = "0.1.0"
 dependencies = [
  "volya-engine-common",
- "volya-engine-site",
  "volya-engine-suite",
 ]
 
@@ -1741,6 +1740,7 @@ version = "0.1.0"
 dependencies = [
  "volya-engine-common",
  "volya-engine-devserver",
+ "volya-engine-site",
 ]
 
 [[package]]

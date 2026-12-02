@@ -19,6 +19,9 @@ use volya_engine_common::machine::{self, SimulatorLock};
 use volya_engine_common::{Result, cmd, output, root, run as run_cmd, runfile, step};
 use volya_engine_devserver::{BASE, Server};
 
+mod rev;
+pub use rev::sites_at;
+
 /// A Simulator tool's `main`: handles the hidden [`REAPER`] subprocess that
 /// [`Simulator::take`] spawns, otherwise [`volya_engine_common::main`].
 pub fn main(usage: &str, task: impl FnOnce(&[&str]) -> Option<Result>) -> ExitCode {
@@ -241,7 +244,7 @@ fn serve(
     tests: &Path,
     kept: bool,
 ) -> Result<(Arc<Server>, u16, Receiver<String>)> {
-    let (server, reports) = server(dist, next, tests)?;
+    let (server, reports) = server(dist, next, tests, true)?;
     let (port, listeners) = listen(kept)?;
     let server = Arc::new(server);
     for listener in listeners {
@@ -254,13 +257,20 @@ fn serve(
 /// The dev server the suites run on, for the sites `dist` and `next` and
 /// the suites in `tests` (their own directory, not a link to it), serving
 /// VOLYA_GOG_INSTALLER, VOLYA_DUMP_DIR and VOLYA_COMPARE_DIR where set,
-/// with the reports pages post; not yet listening.
-pub fn server(dist: &Path, next: &Path, tests: &Path) -> Result<(Server, Receiver<String>)> {
+/// with the reports pages post; not yet listening. With `pages_caching`
+/// the app's files are cached as GitHub Pages caches them, so browser
+/// caches are tested too (#446); without it they are `no-store`, so a page
+/// loaded after [`Server::set_next`] gets the other build's files.
+pub fn server(
+    dist: &Path,
+    next: &Path,
+    tests: &Path,
+    pages_caching: bool,
+) -> Result<(Server, Receiver<String>)> {
     let (tx, reports) = mpsc::channel();
-    // Cached as GitHub Pages caches, so browser caches are tested too (#446).
     let server = Server::new(dist)
         .and_then(|s| s.with_next(next))
-        .map(Server::with_pages_caching)
+        .map(|s| if pages_caching { s.with_pages_caching() } else { s })
         .and_then(|s| {
             s.with_tests(
                 tests,

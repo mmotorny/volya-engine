@@ -40,6 +40,8 @@ import {
 } from "./game.js";
 
 const SETTLE_MS = 3000;
+/** Less than the store holds once a New Game's files are imported (3.59 GiB). */
+const IMPORTED_BYTES = 2 ** 30;
 /** How long the page waits for the tool at each stage. */
 const TOOL_MS = 300000;
 /** How long each frame's WebGL passes are recorded. */
@@ -232,7 +234,10 @@ export const tests = {
   "imports what a New Game reads from the Mac's installer": async () => {
     await readGpu();
     await volya.call("forget_user_config");
-    return importGameData(true);
+    // The session's first load imports; later ones (the tool's runs, the
+    // store the origin's) find the game and import only what it lacks.
+    const { usage } = await navigator.storage.estimate();
+    return importGameData(usage < IMPORTED_BYTES);
   },
   "launches into the title menu": async () => {
     needsGame();

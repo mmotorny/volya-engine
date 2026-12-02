@@ -10,8 +10,12 @@
 //! which imports what a New Game reads (each session's store starts empty),
 //! starts one and runs a fixed path through the level; keeps the screen's
 //! wake lock taken by driven taps; prints each session's report and the
-//! import times. One run at a time holds the phone ([`PhoneLock`]). It
-//! changes nothing on the phone beyond the session's own (ephemeral) store.
+//! import times. A session may load the page several times ([`plan`]):
+//! another revision's build and this tree's in turn, or with more console
+//! lines, the game imported by the first load only (the store is the
+//! origin's, kept across loads). One run at a time holds the phone
+//! ([`PhoneLock`]). It changes nothing on the phone beyond the session's
+//! own (ephemeral) store.
 
 mod trace;
 mod webdriver;
@@ -32,7 +36,8 @@ use volya_engine_devserver::{BASE, tls};
 use webdriver::{Driver, Session};
 
 const USAGE: &str = "\
-Usage: bazel run //tools/iphone [-- [--sessions N] [--trace] [--console LINE]...]
+Usage: bazel run //tools/iphone [-- [--sessions N] [--trace] [--console LINE]...
+                                     [--rev REV [--rounds N]] [--extra LINE]...]
        bazel run //tools/iphone -- --summarise XML
 
 Drives Safari on the tethered iPhone (paired, Developer Mode, Web
@@ -43,6 +48,11 @@ through the level, then reports the import time and the frames.
 
 --console LINE  typed into the game's console in the level before the
                 path, in order (e.g. `_preset Extreme`, `vid_restart`).
+--rev REV       in each session, loads the page on the test site built at
+                git revision REV, then on this tree's, N rounds (default 1),
+                so two builds run the same path on the same phone.
+--extra LINE    one more load of this tree's build in each session, with
+                LINE and `vid_restart` typed after the --console lines.
 --trace         records a Metal System Trace of the phone while the path
                 runs, exports its GPU intervals and prints Safari's GPU
                 process's per-pass GPU times with the frames' WebGL passes.
@@ -78,6 +88,57 @@ struct Options {
     console: Vec<String>,
     /// An exported trace's GPU intervals to summarise, instead of a run.
     summarise: Option<String>,
+    /// Another revision whose build each session runs too.
+    rev: Option<String>,
+    /// How many times each session runs REV's build and this tree's.
+    rounds: u32,
+    /// Lines each of which makes one more run of this tree's build.
+    extras: Vec<String>,
+}
+
+/// One load of the page in a session.
+#[derive(Debug, PartialEq)]
+struct Run {
+    /// What the report calls it.
+    label: String,
+    /// Whether REV's build is served (the server's next build).
+    rev: bool,
+    /// The console lines typed before the path.
+    console: Vec<String>,
+}
+
+/// A session's runs: REV's build and this tree's in turn for each round
+/// (this tree's alone without REV), then one of this tree's per extra line.
+fn plan(options: &Options) -> Vec<Run> {
+    let mut runs = Vec::new();
+    for round in 1..=options.rounds {
+        if let Some(rev) = &options.rev {
+            runs.push(Run {
+                label: format!("{rev}, round {round}"),
+                rev: true,
+                console: options.console.clone(),
+            });
+        }
+        let label = match options.rev {
+            Some(_) => format!("this tree, round {round}"),
+            None => "this tree".into(),
+        };
+        runs.push(Run {
+            label,
+            rev: false,
+            console: options.console.clone(),
+        });
+    }
+    for extra in &options.extras {
+        let mut console = options.console.clone();
+        console.extend([extra.clone(), "vid_restart".into()]);
+        runs.push(Run {
+            label: format!("this tree with {extra}"),
+            rev: false,
+            console,
+        });
+    }
+    runs
 }
 
 fn parse(args: &[&str]) -> Result<Options> {
@@ -86,6 +147,9 @@ fn parse(args: &[&str]) -> Result<Options> {
         trace: false,
         console: Vec::new(),
         summarise: None,
+        rev: None,
+        rounds: 1,
+        extras: Vec::new(),
     };
     let mut args = args.iter();
     while let Some(&arg) = args.next() {
@@ -98,6 +162,21 @@ fn parse(args: &[&str]) -> Result<Options> {
                     })?;
             }
             "--trace" => options.trace = true,
+            "--rev" => {
+                let rev = args.next().ok_or("--rev: expected a revision")?;
+                options.rev = Some((*rev).to_owned());
+            }
+            "--rounds" => {
+                let n = args.next().ok_or("--rounds: expected a number")?;
+                options.rounds =
+                    n.parse().ok().filter(|&n| n > 0).ok_or_else(|| {
+                        format!("--rounds: expected a positive number, got {n}")
+                    })?;
+            }
+            "--extra" => {
+                let line = args.next().ok_or("--extra: expected a line")?;
+                options.extras.push((*line).to_owned());
+            }
             "--console" => {
                 let line = args.next().ok_or("--console: expected a line")?;
                 options.console.push((*line).to_owned());
@@ -110,10 +189,13 @@ fn parse(args: &[&str]) -> Result<Options> {
             }
             _ => {
                 return Err(format!(
-                    "unexpected {arg}: expected [--sessions N] [--trace] [--console LINE]... or --summarise XML"
+                    "unexpected {arg}: expected [--sessions N] [--trace] [--console LINE]... [--rev REV [--rounds N]] [--extra LINE]... or --summarise XML"
                 ));
             }
         }
+    }
+    if options.rounds > 1 && options.rev.is_none() {
+        return Err("--rounds needs --rev".into());
     }
     Ok(options)
 }
@@ -121,9 +203,14 @@ fn parse(args: &[&str]) -> Result<Options> {
 fn run(args: &[&str]) -> Result {
     let options = parse(args)?;
     if let Some(xml) = &options.summarise {
-        return summarise(&root().join(xml), None);
+        return summarise(&root().join(xml), None).map(drop);
     }
     let sessions = options.sessions;
+    // Another revision's build, served as the server's next build.
+    let rev_site = match &options.rev {
+        Some(rev) => Some(volya_engine_suite::sites_at(rev)?.0),
+        None => None,
+    };
     machine::wait_memory()?;
     let _lock = PhoneLock::acquire()?;
     let udid = phone()?;
@@ -135,66 +222,96 @@ fn run(args: &[&str]) -> Result {
     // a link out of its mount.
     let tests = root().join("tests/browser");
     let tests = fs::canonicalize(&tests).map_err(|e| format!("{}: {e}", tests.display()))?;
-    let (server, reports) = volya_engine_suite::server(&site, &next, &tests)?;
+    // With two builds, the app's files are `no-store`: a load gets the
+    // build served then, not one cached from the other's.
+    let (server, reports) = match &rev_site {
+        Some(rev_site) => volya_engine_suite::server(&site, rev_site, &tests, false)?,
+        None => volya_engine_suite::server(&site, &next, &tests, true)?,
+    };
     let listener =
         TcpListener::bind((IpAddr::V4(address), 0)).map_err(|e| format!("bind {address}: {e}"))?;
     let port = listener.local_addr().map_err(|e| e.to_string())?.port();
     let (config, _) = tls::self_signed()?;
     let server = Arc::new(server);
-    thread::spawn(move || server.run_tls(listener, config));
+    let serving = Arc::clone(&server);
+    thread::spawn(move || serving.run_tls(listener, config));
     let driver = Driver::start()?;
     let mut imports = Vec::new();
     let traces = std::env::temp_dir().join(format!("volya-engine-iphone-{}", std::process::id()));
     if options.trace {
         fs::create_dir_all(&traces).map_err(|e| format!("{}: {e}", traces.display()))?;
     }
+    let runs = plan(&options);
+    let mut summaries = Vec::new();
     for n in 1..=sessions {
-        wait_unlocked(&udid)?;
-        step(&format!("Session {n} of {sessions} on the iPhone"));
-        let id = volya_engine_suite::run_id("tethered", "iphone");
-        let url = format!("https://{address}:{port}{BASE}__test/run/{id}/{SUITE}.html");
-        let session = driver.session(&udid)?;
-        let trace = options
-            .trace
-            .then(|| (udid.as_str(), traces.join(format!("session-{n}.trace"))));
-        let report = run_session(&session, &url, &id, &reports, &options.console, trace);
-        // Released before the session goes (its window closing drops it too).
-        let _ = session.execute(
-            "globalThis.volyaTethered?.release(); return null;",
-            Duration::from_secs(30),
-        );
+        let mut session: Option<Session> = None;
+        for (k, r) in runs.iter().enumerate() {
+            wait_unlocked(&udid)?;
+            step(&format!(
+                "Session {n} of {sessions} on the iPhone, run {} of {}: {}",
+                k + 1,
+                runs.len(),
+                r.label
+            ));
+            server.set_next(r.rev);
+            let id = volya_engine_suite::run_id("tethered", "iphone");
+            let url = format!("https://{address}:{port}{BASE}__test/run/{id}/{SUITE}.html");
+            let current = match &mut session {
+                Some(s) => s,
+                None => session.insert(driver.session(&udid)?),
+            };
+            let trace = options
+                .trace
+                .then(|| (udid.as_str(), traces.join(format!("session-{n}-run-{}.trace", k + 1))));
+            let report = run_session(current, &url, &id, &reports, &r.console, trace);
+            // Released before the next load (a load drops it too).
+            let _ = current.execute(
+                "globalThis.volyaTethered?.release(); return null;",
+                Duration::from_secs(30),
+            );
+            let (report, trace) = report?;
+            println!("{report}");
+            if let Some(trace) = trace {
+                step(&format!("Session {n}, run {}'s GPU intervals", k + 1));
+                let xml = trace.with_extension("xml");
+                trace::export(&trace, &xml)?;
+                println!("==> The trace: {}", trace.display());
+                println!("==> Its GPU intervals: {}", xml.display());
+                let lines = summarise(&xml, Some(&report))?;
+                summaries.push((format!("session {n}, {}", r.label), lines));
+            }
+            if let Some(import) = import_note(&report) {
+                imports.push(format!("session {n}, {}: {import}", r.label));
+            }
+            if !volya_engine_suite::passed(&report) {
+                return Err(format!("session {n}, {}: the {SUITE} suite failed", r.label));
+            }
+        }
+        // Its window closing drops the wake lock too.
         drop(session);
-        let (report, trace) = report?;
-        println!("{report}");
-        if let Some(trace) = trace {
-            step(&format!("Session {n}'s GPU intervals"));
-            let xml = trace.with_extension("xml");
-            trace::export(&trace, &xml)?;
-            println!("==> The trace: {}", trace.display());
-            println!("==> Its GPU intervals: {}", xml.display());
-            summarise(&xml, Some(&report))?;
-        }
-        if let Some(import) = import_note(&report) {
-            imports.push(import.to_owned());
-        }
-        if !volya_engine_suite::passed(&report) {
-            return Err(format!("session {n}: the {SUITE} suite failed"));
+    }
+    for (label, lines) in &summaries {
+        println!("==> {label}: per-pass GPU times of {GPU_PROCESS}");
+        for line in lines {
+            println!("    {line}");
         }
     }
-    for (n, import) in imports.iter().enumerate() {
-        println!("==> Session {}: imported {import}", n + 1);
+    for import in &imports {
+        println!("==> {import}");
     }
     Ok(())
 }
 
 /// Prints the per-pass GPU times of Safari's GPU process in exported GPU
 /// intervals `xml`, and the WebGL passes of the session's commonest frames
-/// from its `report` where given, which its render commands follow.
-fn summarise(xml: &Path, report: Option<&str>) -> Result {
+/// from its `report` where given, which its render commands follow; the
+/// per-pass lines.
+fn summarise(xml: &Path, report: Option<&str>) -> Result<Vec<String>> {
     let text = fs::read_to_string(xml).map_err(|e| format!("{}: {e}", xml.display()))?;
     let intervals = trace::intervals(&text, GPU_PROCESS)?;
     println!("==> Per-pass GPU times of {GPU_PROCESS} (Vertex, Fragment, Compute)");
-    for line in trace::summary(&intervals) {
+    let lines = trace::summary(&intervals);
+    for line in &lines {
         println!("    {line}");
     }
     if let Some(report) = report {
@@ -203,7 +320,7 @@ fn summarise(xml: &Path, report: Option<&str>) -> Result {
             println!("    {line}");
         }
     }
-    Ok(())
+    Ok(lines)
 }
 
 /// The report's frames' WebGL passes, the commonest sequences first: each
@@ -494,6 +611,9 @@ mod tests {
             trace: false,
             console: Vec::new(),
             summarise: None,
+            rev: None,
+            rounds: 1,
+            extras: Vec::new(),
         };
         assert_eq!(parse(&[]), Ok(sessions(1)));
         assert_eq!(parse(&["--sessions", "3"]), Ok(sessions(3)));
@@ -510,12 +630,60 @@ mod tests {
                 trace: true,
                 console: vec!["_preset Extreme".into(), "vid_restart".into()],
                 summarise: None,
+                rev: None,
+                rounds: 1,
+                extras: Vec::new(),
             })
         );
+        assert!(parse(&["--rounds", "2"]).is_err());
+        assert!(parse(&["--rev"]).is_err());
         assert!(parse(&["--console"]).is_err());
         assert!(parse(&["--sessions", "0"]).is_err());
         assert!(parse(&["--sessions"]).is_err());
         assert!(parse(&["3"]).is_err());
+    }
+
+    #[test]
+    fn plans_the_runs() {
+        let options = parse(&[
+            "--console",
+            "_preset Extreme",
+            "--rev",
+            "main",
+            "--rounds",
+            "2",
+            "--extra",
+            "r__tf_aniso 1",
+        ])
+        .unwrap();
+        let extreme = || vec!["_preset Extreme".to_owned()];
+        let run = |label: &str, rev, console| Run {
+            label: label.into(),
+            rev,
+            console,
+        };
+        assert_eq!(
+            plan(&options),
+            [
+                run("main, round 1", true, extreme()),
+                run("this tree, round 1", false, extreme()),
+                run("main, round 2", true, extreme()),
+                run("this tree, round 2", false, extreme()),
+                run(
+                    "this tree with r__tf_aniso 1",
+                    false,
+                    vec![
+                        "_preset Extreme".into(),
+                        "r__tf_aniso 1".into(),
+                        "vid_restart".into()
+                    ]
+                ),
+            ]
+        );
+        assert_eq!(
+            plan(&parse(&[]).unwrap()),
+            [run("this tree", false, Vec::new())]
+        );
     }
 
     #[test]

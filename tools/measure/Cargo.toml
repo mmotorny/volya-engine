@@ -19,5 +19,4 @@ path = "src/main.rs"
 
 [dependencies]
 volya-engine-common = { path = "../common" }
-volya-engine-site = { path = "../site" }
 volya-engine-suite = { path = "../suite" }

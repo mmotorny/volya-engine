@@ -18,6 +18,7 @@ rust_library(
     deps = [
         "//tools/common:volya-engine-common",
         "//tools/devserver:volya-engine-devserver",
+        "//tools/site:volya-engine-site",
     ],
 )
 
