@@ -33,6 +33,7 @@ pub mod entry_points;
 mod ffi;
 pub mod files;
 pub mod game_object;
+pub mod hud;
 pub mod inventory;
 pub mod level;
 mod libc;

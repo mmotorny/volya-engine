@@ -121,6 +121,7 @@ fn started(trees: Rc<GameTrees>, aliases: &PathAliases) -> GameScripts {
         simulation: Rc::default(),
         level: Rc::default(),
         effects_and_weather: Rc::default(),
+        hud: Rc::default(),
         files,
         window_files: Rc::default(),
     })
@@ -216,5 +217,5 @@ fn a_new_games_calls_into_the_shipped_scripts() {
     for f in &failures {
         eprintln!("not loaded: {} ({})", f.name, f.message);
     }
-    assert_eq!(STAND_IN_BASES.len(), 6);
+    assert_eq!(STAND_IN_BASES.len(), 5);
 }

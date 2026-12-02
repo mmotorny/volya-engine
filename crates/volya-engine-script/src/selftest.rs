@@ -8,7 +8,7 @@
 //! dialogs and trade, time, the sound, the simulation registry, the
 //! scripted actions, the window description files, movement, sight
 //! and memory, relations, community and ranking, the level, effects and
-//! weather, and the action planner,
+//! weather, the action planner and the in-game interface,
 //! checked on every target: natively by `cargo test`, in the browser by
 //! the `script_selftest` op
 //! (docs/testing.md, Shared conformance checks).
@@ -25,6 +25,7 @@ pub mod effects_and_weather;
 pub mod entry_points;
 pub mod files;
 pub mod game_object;
+pub mod hud;
 pub mod inventory;
 pub mod level;
 mod loading;
@@ -138,6 +139,9 @@ pub fn check() -> Result<(), String> {
         fail(e);
     }
     if let Err(e) = effects_and_weather::check() {
+        fail(e);
+    }
+    if let Err(e) = hud::check() {
         fail(e);
     }
     if let Err(e) = action_planner::check() {

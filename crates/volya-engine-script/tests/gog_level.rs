@@ -330,6 +330,7 @@ fn start() -> Option<(GameScripts, Rc<RefCell<LevelState>>)> {
         window_files: Rc::default(),
         level: Rc::clone(&state),
         effects_and_weather: Rc::default(),
+        hud: Rc::default(),
     })
     .unwrap();
     scripts

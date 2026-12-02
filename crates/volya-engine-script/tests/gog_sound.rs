@@ -202,6 +202,7 @@ fn sound_objects_of_the_games_files() {
         window_files: Rc::default(),
         level: Rc::default(),
         effects_and_weather: Rc::default(),
+        hud: Rc::default(),
     })
     .unwrap();
     let s = scripts.scripts();

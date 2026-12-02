@@ -2,10 +2,11 @@
 // SPDX-License-Identifier: BSD-3-Clause
 
 //! The game interface's custom statics
-//! (docs/behavior/script-api-in-game-interface-hud.md 3, cited as GI):
-//! a list of entries, each a name, a text shown in the static of
-//! `ui_custom_msgs.xml` with that name, and an end time in global seconds,
-//! updated and drawn every frame (GI 3.4). The engine's own entries here:
+//! (docs/behavior/script-api-in-game-interface-hud.md 3, cited as GI), the
+//! list of the shared [`Hud`]'s game interface: each entry a name, a text
+//! shown in the static of `ui_custom_msgs.xml` with that name, and an end
+//! time in global seconds, updated and drawn every frame while the
+//! indicators switch is on (GI 3.4, 6.2). The engine's own entries here:
 //! the periodic automatic save's `autosave` (autosave-timing.md 2.4,
 //! save-load-screens.md 10) and a manual save's `game_saved`
 //! (save-load-screens.md 8.3).
@@ -15,12 +16,13 @@ use std::io;
 use crate::core::ui::load_ui_file;
 use crate::draw::Ctx;
 use crate::scene::Scene;
+use crate::script::hud::{CustomStatic, Hud};
 use volya_engine_formats::text::layout::TextBox;
 use volya_engine_formats::ui::Resolution;
 use volya_engine_formats::ui::layout::{StaticDesc, require};
 
 /// The statics' layout file (GI 2, hud-scope.md 1.3).
-pub const FILE: &str = "ui_custom_msgs.xml";
+pub const FILE: &str = crate::script::hud::CUSTOM_STATICS_FILE;
 /// The sprites' layer.
 pub const LAYER: &str = "hud custom statics";
 /// The periodic automatic save's static (save-load-screens.md 10).
@@ -35,90 +37,68 @@ pub const GAME_SAVED_TEXT: &str = "st_game_saved";
 /// 2.4; save-picture.md 1; save-load-screens.md 8.3).
 pub const SAVE_MESSAGE_SECONDS: f32 = 3.0;
 
-/// An entry of the list (GI 3).
-#[derive(Clone, Debug, PartialEq)]
-pub struct Entry {
-    pub name: String,
-    /// The window's text, as the string table gives it.
-    pub text: String,
-    /// The end time, global seconds; negative: no end.
-    pub end: f32,
+/// The engine's own entry `name` (GI 3.1 steps 1, 2 and 4, without `ttl`:
+/// the engine then sets the end time, as the save messages' 3.0 s,
+/// autosave-timing.md 2.4) given `text` and end time `end`, on the level's
+/// game interface if there is one. With `single_instance` the list's first
+/// entry of that name, if any, is given them instead of a new one, so a
+/// save's message replaces the previous one and restarts its time
+/// (save-load-screens.md 8.3).
+pub fn add(hud: &mut Hud, name: &str, single_instance: bool, text: String, end: f32) {
+    if let Some(g) = hud.game_interface() {
+        let i = g.add_custom_static(name, single_instance);
+        let entry = &mut g.custom_statics[i];
+        entry.text = text;
+        entry.end = end;
+    }
 }
 
-/// The list (GI 3) and the statics read for it, by name.
+/// The level's game interface's entries, in list order.
+pub fn entries(hud: &mut Hud) -> Vec<CustomStatic> {
+    hud.game_interface()
+        .map(|g| g.custom_statics.clone())
+        .unwrap_or_default()
+}
+
+/// The statics read from the layout for drawing, by name.
 #[derive(Debug, Default)]
 pub struct CustomStatics {
-    entries: Vec<Entry>,
     /// The layout read, and whether for a wide resolution.
     statics: Vec<(String, StaticDesc)>,
     wide: Option<bool>,
 }
 
 impl CustomStatics {
-    /// Appends entry `name` with `text` ending at global seconds `end` (GI
-    /// 3.1 step 2 with the end time the engine then sets, as the save
-    /// messages' 3.0 s: a `ttl` of the layout does not change it,
-    /// autosave-timing.md 2.4). Not single-instance (GI 3.1 step 1 with
-    /// `single_instance` false; our reading for the engine's own adds).
-    pub fn add(&mut self, name: &str, text: String, end: f32) {
-        self.entries.push(Entry {
-            name: name.to_owned(),
-            text,
-            end,
-        });
-    }
-
-    /// Entry `name` as a single instance (GI 3.1 step 1 with
-    /// `single_instance` true): the list's first entry of that name, else
-    /// a new one appended, then given `text` and end time `end`. The save's
-    /// message so replaces the previous one and restarts its time
-    /// (save-load-screens.md 8.3).
-    pub fn set_single(&mut self, name: &str, text: String, end: f32) {
-        match self.entries.iter_mut().find(|e| e.name == name) {
-            Some(e) => {
-                e.text = text;
-                e.end = end;
-            }
-            None => self.add(name, text, end),
-        }
-    }
-
-    /// The frame's update at global seconds `now` (GI 3.4): an entry stays
-    /// while its end time is negative or later than now; the others are
-    /// removed.
-    pub fn update(&mut self, now: f32) {
-        self.entries.retain(|e| e.end < 0.0 || e.end > now);
-    }
-
-    pub fn entries(&self) -> &[Entry] {
-        &self.entries
-    }
-
-    /// Draws every entry in list order (GI 3.4): its text in its static,
+    /// Draws every entry of `hud`'s game interface in list order (GI 3.4)
+    /// while the indicators switch is on (GI 6.2): its text in its static,
     /// the layout read for `resolution` when first needed.
     pub fn draw(
         &mut self,
         ctx: &mut Ctx,
         scene: &mut Scene,
         resolution: Resolution,
+        hud: &mut Hud,
     ) -> io::Result<()> {
-        if self.entries.is_empty() {
+        if !hud.indicators() {
+            return Ok(());
+        }
+        let entries = entries(hud);
+        if entries.is_empty() {
             return Ok(());
         }
         if self.wide != Some(resolution.is_wide()) {
             self.statics.clear();
             self.wide = Some(resolution.is_wide());
         }
-        for i in 0..self.entries.len() {
-            let name = &self.entries[i].name;
+        for entry in &entries {
+            let name = &entry.name;
             if !self.statics.iter().any(|(n, _)| n == name) {
                 let doc = load_ui_file(ctx.tree, &ctx.data.aliases, FILE, resolution)?;
                 let desc = StaticDesc::read(require(&doc, name, 0)?, &ctx.data.colors)?;
                 self.statics.push((name.clone(), desc));
             }
-            let entry = &self.entries[i];
             let (_, desc) = (self.statics.iter())
-                .find(|(n, _)| *n == entry.name)
+                .find(|(n, _)| n == name)
                 .expect("read above");
             let (text_box, font) = TextBox::of_static(desc, desc.window.rect());
             let text = crate::data::encode(&entry.text);
@@ -132,38 +112,71 @@ impl CustomStatics {
 mod tests {
     use super::*;
 
+    fn loaded() -> Hud {
+        let mut hud = Hud::new();
+        hud.load();
+        hud
+    }
+
+    fn names(hud: &mut Hud) -> Vec<String> {
+        entries(hud).into_iter().map(|e| e.name).collect()
+    }
+
     /// GI 3.4: an entry lasts until its end time; a negative one has no
     /// end. autosave-timing.md 2.4: the save message shows for 3.0 s.
     #[test]
     fn entries_end_at_their_end_time() {
-        let mut c = CustomStatics::default();
-        c.add(
-            AUTOSAVE,
-            "Автосохранение...".into(),
-            10.0 + SAVE_MESSAGE_SECONDS,
-        );
-        c.add("main_task", String::new(), -1.0);
-        c.update(12.9);
-        assert_eq!(c.entries().len(), 2);
-        c.update(13.0);
-        let names: Vec<&str> = c.entries().iter().map(|e| &*e.name).collect();
-        assert_eq!(names, ["main_task"]);
-        c.update(1.0e6);
-        assert_eq!(c.entries().len(), 1);
+        let mut hud = loaded();
+        let end = 10.0 + SAVE_MESSAGE_SECONDS;
+        add(&mut hud, AUTOSAVE, false, "Автосохранение...".into(), end);
+        add(&mut hud, "main_task", false, String::new(), -1.0);
+        hud.frame(12.9);
+        assert_eq!(entries(&mut hud).len(), 2);
+        hud.frame(13.0);
+        assert_eq!(names(&mut hud), ["main_task"]);
+        hud.frame(1.0e6);
+        assert_eq!(entries(&mut hud).len(), 1);
     }
 
     /// save-load-screens.md 8.3: a new save message replaces the previous
     /// one and restarts its 3 s.
     #[test]
     fn a_single_instance_is_replaced() {
-        let mut c = CustomStatics::default();
-        c.set_single(GAME_SAVED, "игра сохранена: a".into(), 13.0);
-        c.add(AUTOSAVE, String::new(), 13.0);
-        c.set_single(GAME_SAVED, "игра сохранена: b".into(), 14.0);
-        c.update(13.5);
-        assert_eq!(c.entries().len(), 1);
-        assert_eq!(c.entries()[0].text, "игра сохранена: b");
-        c.update(14.0);
-        assert!(c.entries().is_empty());
+        let mut hud = loaded();
+        add(&mut hud, GAME_SAVED, true, "игра сохранена: a".into(), 13.0);
+        add(&mut hud, AUTOSAVE, false, String::new(), 13.0);
+        add(&mut hud, GAME_SAVED, true, "игра сохранена: b".into(), 14.0);
+        hud.frame(13.5);
+        let e = entries(&mut hud);
+        assert_eq!(e.len(), 1);
+        assert_eq!(e[0].text, "игра сохранена: b");
+        hud.frame(14.0);
+        assert!(entries(&mut hud).is_empty());
+    }
+
+    /// GI 3.4, 6.2: hidden indicators stop the update; the end times run
+    /// on, so an entry past its end goes at the first update shown.
+    #[test]
+    fn hidden_indicators_stop_the_update() {
+        let mut hud = loaded();
+        add(&mut hud, AUTOSAVE, false, String::new(), 2.0);
+        hud.level_interface.as_mut().unwrap().indicators = false;
+        hud.frame(5.0);
+        assert_eq!(names(&mut hud), [AUTOSAVE]);
+        hud.level_interface.as_mut().unwrap().indicators = true;
+        hud.frame(5.1);
+        assert!(names(&mut hud).is_empty());
+    }
+
+    /// Without a level's HUD the engine's statics have no list to join.
+    #[test]
+    fn nothing_is_added_without_a_hud() {
+        let mut hud = Hud::new();
+        add(&mut hud, AUTOSAVE, false, String::new(), 2.0);
+        assert!(entries(&mut hud).is_empty());
+        let mut hud = loaded();
+        add(&mut hud, AUTOSAVE, false, String::new(), 2.0);
+        hud.unload();
+        assert!(entries(&mut hud).is_empty());
     }
 }

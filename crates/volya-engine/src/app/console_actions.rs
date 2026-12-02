@@ -305,7 +305,8 @@ impl App {
         let text = format!("{translation}: {name}");
         let seconds = self.global_clock.now() as f32 / 1000.0;
         let end = seconds + custom_statics::SAVE_MESSAGE_SECONDS;
-        (self.custom_statics).set_single(custom_statics::GAME_SAVED, text, end);
+        let hud = &mut self.hud.borrow_mut();
+        custom_statics::add(hud, custom_statics::GAME_SAVED, true, text, end);
     }
 
     /// The writer (sav.md 1.4) for save `name` of the running game: `name`

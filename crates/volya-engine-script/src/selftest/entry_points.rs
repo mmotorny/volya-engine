@@ -152,7 +152,7 @@ const SCRIPTS: &[(&str, &str)] = &[
         "_g.script",
         "calls = {} state_loads = (state_loads or 0) + 1
          function note(what) calls[#calls + 1] = what end
-         class 'stand_in' (UIGame_custom_script)
+         class 'stand_in' (game_cl_mp_script)
          function start_game_callback() note('start ' .. tostring(alive)) started = (started or 0) + 1 end
          function bad_callback() error('callback failed', 0) end
          function on_actor_psy() note('psy') end",
@@ -247,6 +247,7 @@ fn startup(
         simulation: Rc::default(),
         level: Rc::default(),
         effects_and_weather: Rc::default(),
+        hud: Rc::default(),
         files: Rc::clone(&fs),
         window_files: Rc::default(),
     };
@@ -325,10 +326,10 @@ pub fn initialize() -> Result<(), String> {
     let noted = noted(&mut g)?;
     ensure(noted == "register|init 0", || format!("noted: {noted}"))?;
     // The engine bases no spec registers yet are stand-ins: `_G`'s class
-    // deriving from `UIGame_custom_script` loaded.
+    // deriving from `game_cl_mp_script` loaded.
     let r = g
         .scripts()
-        .exec("=t", b"return type(stand_in), type(UIGame_custom_script)")
+        .exec("=t", b"return type(stand_in), type(game_cl_mp_script)")
         .map_err(|e| e.message)?;
     ensure(r == ["userdata".into(), "userdata".into()], || {
         format!("stand-ins: {r:?}")

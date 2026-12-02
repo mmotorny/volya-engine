@@ -298,6 +298,7 @@ fn the_names_on_a_started_game_state() {
         window_files: Rc::default(),
         level: Rc::default(),
         effects_and_weather: Rc::default(),
+        hud: Rc::default(),
     })
     .unwrap();
     times

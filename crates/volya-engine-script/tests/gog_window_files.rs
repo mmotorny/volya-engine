@@ -82,6 +82,7 @@ fn started() -> Option<(GameScripts, Rc<RefCell<EngineServices>>)> {
         window_files: Rc::new(RefCell::new(window_files)),
         level: Rc::default(),
         effects_and_weather: Rc::default(),
+        hud: Rc::default(),
     })
     .unwrap();
     Some((scripts, services))

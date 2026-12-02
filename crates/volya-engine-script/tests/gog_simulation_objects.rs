@@ -194,6 +194,7 @@ fn started_over(
         simulation,
         level: Rc::default(),
         effects_and_weather: Rc::default(),
+        hud: Rc::default(),
         files,
         window_files: Rc::default(),
     })

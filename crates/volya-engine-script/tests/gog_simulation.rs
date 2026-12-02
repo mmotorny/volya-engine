@@ -83,6 +83,7 @@ fn start() -> Option<(GameScripts, Rc<RefCell<AlifeSimulator>>)> {
         window_files: Rc::default(),
         level: Rc::default(),
         effects_and_weather: Rc::default(),
+        hud: Rc::default(),
     })
     .unwrap();
     {

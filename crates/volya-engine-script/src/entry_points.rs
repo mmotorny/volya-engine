@@ -26,6 +26,7 @@ use crate::dialogs::DialogsAndTrade;
 use crate::effects_and_weather::EffectsAndWeather;
 use crate::files::FileSystem;
 use crate::game_object::GameObjects;
+use crate::hud::Hud;
 use crate::level::LevelState;
 use crate::loader::{Common, Prefix, Scripts, Trees};
 use crate::object_factory::{CreatedObject, class_id, id_text, keeps_lua};
@@ -43,14 +44,12 @@ const ENTRY: &str = "volya.entry_points";
 /// The engine bases of script API A (its 1.3) the shipped scripts derive
 /// from that no implemented spec registers yet. Startup registers each one
 /// still undefined as an engine class without members, so the scripts
-/// deriving from it load. The other 27 of A 1.3's 33 bases are their specs'
+/// deriving from it load. The other 28 of A 1.3's 33 bases are their specs'
 /// classes. TODO(#1022): each is replaced by its spec's class:
-/// `CUIListItemEx` by G1's (#207), `UIGame_custom_script` by G4's (#1150),
-/// the `game_…` bases by Z's (#227).
-pub const STAND_IN_BASES: [&str; 6] = [
+/// `CUIListItemEx` by G1's (#1506), the `game_…` bases by Z's (#227).
+pub const STAND_IN_BASES: [&str; 5] = [
     "CUIListItemEx",
     "game_sv_mp_script",
-    "UIGame_custom_script",
     "game_PlayerState",
     "game_cl_mp_script",
     "game_sv_Deathmatch",
@@ -113,6 +112,8 @@ pub struct Startup {
     pub level: Rc<RefCell<LevelState>>,
     /// The player's screen effects and the environment (script API U).
     pub effects_and_weather: Rc<RefCell<EffectsAndWeather>>,
+    /// The in-game interface (script API G4).
+    pub hud: Rc<RefCell<Hud>>,
 }
 
 impl Startup {
@@ -153,7 +154,7 @@ impl Startup {
     }
 
     /// The engine interface of the specs implemented (B, F, I, H, M, N, P, R,
-    /// T, Y, K, J, V, G3, S, U, Q, W; A, C and E [`Scripts::new`]
+    /// T, Y, K, J, V, G3, S, U, Q, W, G4; A, C and E [`Scripts::new`]
     /// registers).
     fn register_interface(&self, scripts: &mut Scripts) -> Result<(), Error> {
         scripts.register_engine_services(Rc::clone(&self.services))?;
@@ -183,7 +184,14 @@ impl Startup {
         scripts.register_relations()?;
         scripts.register_action_planner()?;
         scripts.register_level(Rc::clone(&self.level))?;
-        scripts.register_effects_and_weather(Rc::clone(&self.effects_and_weather))
+        scripts.register_effects_and_weather(Rc::clone(&self.effects_and_weather))?;
+        scripts.register_hud(
+            Rc::clone(&self.hud),
+            Rc::clone(&self.services),
+            Rc::clone(&self.window_files),
+            Rc::clone(&self.trees),
+            self.aliases.clone(),
+        )
     }
 }
 
@@ -396,6 +404,11 @@ impl GameScripts {
     /// The player's screen effects and the environment (script API U).
     pub fn effects_and_weather(&self) -> &Rc<RefCell<EffectsAndWeather>> {
         &self.startup.effects_and_weather
+    }
+
+    /// The in-game interface (script API G4).
+    pub fn hud(&self) -> &Rc<RefCell<Hud>> {
+        &self.startup.hud
     }
 
     /// The engine's calls into scripts so far, oldest first.

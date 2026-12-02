@@ -142,6 +142,7 @@ fn the_games_effects_and_weather() {
         window_files: Rc::default(),
         level: Rc::default(),
         effects_and_weather: Rc::clone(&state),
+        hud: Rc::default(),
     })
     .unwrap();
     let s = scripts.scripts();

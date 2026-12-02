@@ -275,6 +275,7 @@ fn started() -> Option<(GameScripts, Rc<RefCell<GameObjects>>)> {
         window_files: Rc::default(),
         level: Rc::default(),
         effects_and_weather: Rc::default(),
+        hud: Rc::default(),
     })
     .unwrap();
     let s = scripts.scripts();

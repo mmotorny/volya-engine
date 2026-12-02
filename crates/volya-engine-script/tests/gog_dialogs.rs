@@ -125,6 +125,7 @@ fn game() -> Option<Game> {
         window_files: Rc::default(),
         level: Rc::default(),
         effects_and_weather: Rc::default(),
+        hud: Rc::default(),
     })
     .unwrap();
     {

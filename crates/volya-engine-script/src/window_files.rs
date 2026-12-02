@@ -32,6 +32,7 @@ use volya_engine_formats::ui::{ColorDefs, Resolution, float_attr};
 use volya_engine_formats::xml::{self, Document, Element};
 
 use crate::classes::{EngineClass, EnginePart, ObjectMaker, Objects, Operand};
+use crate::hud::Holder;
 use crate::loader::{Scripts, Trees};
 use crate::services::{EngineServices, Fatal, report_fatal};
 use crate::values::Frect;
@@ -98,6 +99,14 @@ pub struct Window {
     pub relayout: bool,
     /// The "auto-delete" mark: the window it is attached to destroys it.
     pub owned: bool,
+    /// Shown and enabled (G1 3.3), as script API G4 shows and hides
+    /// windows over the level (G4 4, 5): a new window is both, a new
+    /// dialog window (a script window) neither (G1 3.1, 4.1, 5.1).
+    pub shown: bool,
+    pub enabled: bool,
+    /// The holder that started the dialog window (G1 4.1; G4 5.2 step 5),
+    /// until stopped.
+    pub holder: Option<Holder>,
 }
 
 impl Window {
@@ -113,6 +122,9 @@ impl Window {
             items: Vec::new(),
             relayout: false,
             owned: false,
+            shown: kind != WindowKind::ScriptWindow,
+            enabled: kind != WindowKind::ScriptWindow,
+            holder: None,
         }
     }
 }
@@ -153,7 +165,7 @@ impl Default for WindowFiles {
 }
 
 impl WindowFiles {
-    fn add(&mut self, window: Window) -> WindowId {
+    pub(crate) fn add(&mut self, window: Window) -> WindowId {
         self.windows.push(window);
         self.windows.len() - 1
     }
@@ -544,18 +556,18 @@ pub fn texture_rect(d: &TextureDesc) -> Frect {
     }
 }
 
-/// What the names share.
+/// What the names share (and script API G4's, [`crate::hud`]).
 #[derive(Clone)]
-struct Context {
-    services: Rc<RefCell<EngineServices>>,
-    files: Rc<RefCell<WindowFiles>>,
+pub(crate) struct Context {
+    pub services: Rc<RefCell<EngineServices>>,
+    pub files: Rc<RefCell<WindowFiles>>,
     trees: Rc<dyn Trees>,
     aliases: PathAliases,
-    fatal: Rc<RefCell<Option<String>>>,
+    pub fatal: Rc<RefCell<Option<String>>>,
 }
 
 impl Context {
-    fn stopped(&self) -> Result<(), String> {
+    pub(crate) fn stopped(&self) -> Result<(), String> {
         match &*self.fatal.borrow() {
             Some(message) => Err(message.clone()),
             None => Ok(()),
@@ -563,7 +575,13 @@ impl Context {
     }
 
     /// The game stops (UL 1): reported and the state stopped. The error.
-    fn stop(&self, function: &str, line: u32, description: &str, arguments: &[&str]) -> String {
+    pub(crate) fn stop(
+        &self,
+        function: &str,
+        line: u32,
+        description: &str,
+        arguments: &[&str],
+    ) -> String {
         report_fatal(
             &self.services,
             &self.fatal,
@@ -581,7 +599,7 @@ impl Context {
     /// Reads the `ui` file `name` (UL 1.1, 1.2) and parses it (1.3):
     /// `Ok(None)` when it can't be opened, an include that can't be opened
     /// or a parse error stops the game.
-    fn load(&self, function: &str, name: &str) -> Result<Option<Document>, String> {
+    pub(crate) fn load(&self, function: &str, name: &str) -> Result<Option<Document>, String> {
         let resolution = self.files.borrow().resolution;
         let mut loaded: io::Result<Option<(String, Vec<u8>)>> = Ok(None);
         let lent = self.trees.with_trees(&mut |tree, _| {
@@ -601,7 +619,7 @@ impl Context {
     }
 
     /// The string table, built at the first lookup (TF 1.2).
-    fn strings(&self, function: &str) -> Result<Arc<StringTable>, String> {
+    pub(crate) fn strings(&self, function: &str) -> Result<Arc<StringTable>, String> {
         if let Some(strings) = &self.files.borrow().strings {
             return Ok(Arc::clone(strings));
         }
@@ -625,14 +643,14 @@ fn arg(args: &[Value], i: usize) -> &Value {
 
 /// Text argument `i` (1: only a Lua string matches; our wording for a
 /// mismatch, depends on A).
-fn text_arg(args: &[Value], i: usize, what: &str) -> Result<String, String> {
+pub(crate) fn text_arg(args: &[Value], i: usize, what: &str) -> Result<String, String> {
     match arg(args, i) {
         Value::String(s) => Ok(cp1251::decode(s)),
         _ => Err(format!("{what}: string expected")),
     }
 }
 
-fn number_arg(args: &[Value], i: usize, what: &str) -> Result<f64, String> {
+pub(crate) fn number_arg(args: &[Value], i: usize, what: &str) -> Result<f64, String> {
     match arg(args, i) {
         Value::Number(n) => Ok(*n),
         _ => Err(format!("{what}: number expected")),
@@ -657,7 +675,7 @@ fn window_arg(
 }
 
 /// `text` as the game's bytes.
-fn lua_text(text: &str) -> Value {
+pub(crate) fn lua_text(text: &str) -> Value {
     Value::String(cp1251::encode(text).unwrap_or_else(|| text.as_bytes().to_vec()))
 }
 
@@ -744,6 +762,12 @@ fn build(
     let id = files.add(window);
     add_auto_statics(&mut files, id, &r.auto_statics, e);
     Ok(id)
+}
+
+/// A static built from `e` (S, 3.2's `InitStatic` without attaching), for
+/// script API G4's custom statics (G4 3.1 step 2).
+pub(crate) fn build_static(c: &Context, function: &str, e: &Element) -> Result<WindowId, String> {
+    build(c, function, WindowKind::Static, e, Reading::Static)
 }
 
 /// The `auto_static` children of `e` made statics of `parent` (3.3): named
@@ -1104,6 +1128,24 @@ fn register(scripts: &mut Scripts, ctx: &Context) -> Result<(), Error> {
 }
 
 impl Scripts {
+    /// The context of the window description files' names, for the specs
+    /// building on them (script API G4).
+    pub(crate) fn window_files_context(
+        &self,
+        services: Rc<RefCell<EngineServices>>,
+        files: Rc<RefCell<WindowFiles>>,
+        trees: Rc<dyn Trees>,
+        aliases: PathAliases,
+    ) -> Context {
+        Context {
+            services,
+            files,
+            trees,
+            aliases,
+            fatal: self.fatal_flag(),
+        }
+    }
+
     /// Registers the window description files' names (1) over `files`,
     /// reading the game's files over `trees` and reporting fatal errors to
     /// the console of `services`: before [`Scripts::load_globals`].
@@ -1114,13 +1156,7 @@ impl Scripts {
         trees: Rc<dyn Trees>,
         aliases: PathAliases,
     ) -> Result<(), Error> {
-        let ctx = Context {
-            services,
-            files,
-            trees,
-            aliases,
-            fatal: self.fatal_flag(),
-        };
+        let ctx = self.window_files_context(services, files, trees, aliases);
         register(self, &ctx)
     }
 }

@@ -410,6 +410,7 @@ fn started() -> Option<Started> {
         window_files: Rc::default(),
         level: Rc::default(),
         effects_and_weather: Rc::default(),
+        hud: Rc::default(),
     })
     .unwrap();
     let find = |f: &dyn Fn(&volya_engine_formats::object::ObjectRecord) -> bool| {

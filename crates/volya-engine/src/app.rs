@@ -55,6 +55,7 @@ use crate::saved_games::{SavedGames, WriteFailure, autosave_name, save_path};
 use crate::scene::{Scene, Sprite, TextureId};
 use crate::script::dialogs::Event as DialogEvent;
 use crate::script::entry_points::{EngineCall, GameScripts};
+use crate::script::hud::{Hud, HudEvent};
 use crate::script::loader::Trees;
 use crate::script::simulation_objects::Creation;
 use crate::scripts::Services;
@@ -621,9 +622,29 @@ fn start_talk(
     now: u64,
     audio: &mut dyn AudioOut,
 ) -> io::Result<bool> {
-    let Some(screen) = w.talk.as_deref_mut() else {
+    if w.talk.is_none() {
         return Ok(false);
-    };
+    }
+    let w = close_topmost(data, level, w, sides, audio);
+    let screen = w.talk.as_deref_mut().expect("tested above");
+    let start = level.talk_set_up(tree, data, partner, sides, functions)?;
+    screen.show(data, start, partner, input.cursor_ui())?;
+    level.give_player(&screen.take_portions());
+    talk_update(tree, data, level, screen, sides, functions, now, 0)?;
+    level.give_player(&screen.take_portions());
+    Ok(true)
+}
+
+/// The topmost in-game window, if one is open, toggled off with its own
+/// closing (talk-window-input.md 1.1; script-api-in-game-interface-hud.md
+/// 6.1). The windows back.
+fn close_topmost<'a>(
+    data: &GameData,
+    level: &mut LevelScreen,
+    w: Windows<'a>,
+    sides: &mut ScriptSides,
+    audio: &mut dyn AudioOut,
+) -> Windows<'a> {
     if let Some(i) = w.inventory.as_deref_mut().filter(|i| i.is_open()) {
         i.close(data, audio);
         level.controls_mut().keys_only = None;
@@ -631,16 +652,11 @@ fn start_talk(
         p.close();
         level.give_player(&p.take_portions());
         level.controls_mut().keys_only = None;
-    } else if screen.is_open() {
+    } else if let Some(screen) = w.talk.as_deref_mut().filter(|t| t.is_open()) {
         close_talk(level, screen, sides);
         level.give_player(&screen.take_portions());
     }
-    let start = level.talk_set_up(tree, data, partner, sides, functions)?;
-    screen.show(data, start, partner, input.cursor_ui())?;
-    level.give_player(&screen.take_portions());
-    talk_update(tree, data, level, screen, sides, functions, now, 0)?;
-    level.give_player(&screen.take_portions());
-    Ok(true)
+    w
 }
 
 /// Closing the talk screen (talk-window-input.md 5): the screen, then the
@@ -970,8 +986,10 @@ pub struct App {
     /// The hint line's state (hud-pickup-hint.md 2.2), one for the whole
     /// run.
     hint_line: HintLine,
-    /// The game interface's custom statics
-    /// (script-api-in-game-interface-hud.md 3), made empty with each level.
+    /// The in-game interface (script-api-in-game-interface-hud.md), shared
+    /// with the scripts: its game interface made with each level's HUD.
+    hud: Rc<RefCell<Hud>>,
+    /// The custom statics' layout as drawn (3.4).
     custom_statics: CustomStatics,
     /// The game's scripts, once the platform started them
     /// ([`App::start_scripts`]).
@@ -1158,6 +1176,8 @@ pub enum AppState {
         /// (script-api-in-game-interface-hud.md 3).
         #[serde(skip_serializing_if = "Vec::is_empty")]
         custom_statics: Vec<String>,
+        /// The level interface's indicators switch (6.1).
+        indicators: bool,
     },
 }
 
@@ -1208,6 +1228,7 @@ impl App {
             menu_was_active: false,
             quick_info: None,
             hint_line: HintLine::default(),
+            hud: Rc::default(),
             custom_statics: CustomStatics::default(),
             scripts: None,
             stereo_view: None,
@@ -1273,7 +1294,8 @@ impl App {
     /// ([`crate::scripts`]). A script error is the original's fatal error
     /// at startup.
     pub fn start_scripts(&mut self, trees: Rc<dyn Trees>) -> io::Result<()> {
-        let scripts = crate::scripts::start(&self.data, trees, self.video, &self.services)?;
+        let scripts =
+            crate::scripts::start(&self.data, trees, self.video, &self.services, &self.hud)?;
         self.scripts = Some(scripts);
         Ok(())
     }
@@ -1506,9 +1528,44 @@ impl App {
                 .get(custom_statics::AUTOSAVE_TEXT)
                 .to_owned();
             let end = seconds + custom_statics::SAVE_MESSAGE_SECONDS;
-            (self.custom_statics).add(custom_statics::AUTOSAVE, text, end);
+            let hud = &mut self.hud.borrow_mut();
+            custom_statics::add(hud, custom_statics::AUTOSAVE, false, text, end);
         }
-        self.custom_statics.update(seconds);
+        self.hud.borrow_mut().frame(seconds);
+    }
+
+    /// What the in-game interface asked of the engine this frame
+    /// (script-api-in-game-interface-hud.md): `level.hide_indicators()`
+    /// closes the single-player game's topmost window when it is the
+    /// inventory, PDA or talk window (6.1).
+    fn hud_events(&mut self, audio: &mut dyn AudioOut) {
+        let events = self.hud.borrow_mut().take_events();
+        for event in events {
+            match event {
+                HudEvent::CloseGameWindows => {
+                    let Some(Phase::Level {
+                        level,
+                        inventory,
+                        pda,
+                        talk,
+                        ..
+                    }) = &mut self.phase
+                    else {
+                        continue;
+                    };
+                    let mut sides = ScriptSides::of(self.scripts.as_ref());
+                    let windows = Windows {
+                        inventory,
+                        pda,
+                        talk,
+                    };
+                    close_topmost(&self.data, level, windows, &mut sides, audio);
+                }
+                // TODO(#1530): a script window started over the level stops
+                // the player and its fire and zoom (5.2 step 7).
+                HudEvent::MenuStarted => {}
+            }
+        }
     }
 
     /// The saved-games folder as the game sees it.
@@ -1624,6 +1681,7 @@ impl App {
                 }
             });
         }
+        self.hud_events(audio);
         // The scripts' `show()` and `hide()` (script API B 2.4).
         self.services.apply_console_window(&mut self.window);
         // A fatal error the level met, or a placed effect's group
@@ -2186,6 +2244,9 @@ impl App {
                         self.failed.get_or_insert(e.message);
                         return;
                     }
+                    // The level's HUD goes with it
+                    // (script-api-in-game-interface-hud.md 2).
+                    self.hud.borrow_mut().unload();
                     crate::scripts::new_game(&self.services, &self.server_options);
                 }
             }
@@ -2372,9 +2433,16 @@ impl App {
                         // (pda-window.md 1, 3.2).
                         let video = ui_video;
                         // The talk window with them (talk-window.md 1).
-                        // The game interface's custom statics start empty
+                        // The level's HUD loads: its level interface and a
+                        // new game interface, with no custom statics,
+                        // which `get_hud()` returns
                         // (script-api-in-game-interface-hud.md 2).
-                        self.custom_statics = CustomStatics::default();
+                        self.hud.borrow_mut().load();
+                        if let Some(scripts) = &mut self.scripts
+                            && let Err(e) = scripts.scripts().start_hud()
+                        {
+                            self.failed.get_or_insert(e.message);
+                        }
                         let interface = InventoryScreen::load(tree, data, video).and_then(|i| {
                             let fonts = self.assets.fonts(tree, data, video.height)?;
                             let pda = PdaWindow::load(tree, data, video, fonts)?;
@@ -2514,6 +2582,7 @@ impl App {
                     {
                         self.failed.get_or_insert(e.message);
                     }
+                    self.hud.borrow_mut().unload();
                     menu.stop(audio);
                     intro.stop(audio);
                     if let Some(o) = overlay.take() {
@@ -3375,7 +3444,9 @@ impl App {
                 }
                 // script-api-in-game-interface-hud.md 3.4: the game
                 // interface's custom statics, with the HUD.
-                self.custom_statics.draw(&mut ctx, &mut scene, resolution)?;
+                let hud = &mut self.hud.borrow_mut();
+                self.custom_statics
+                    .draw(&mut ctx, &mut scene, resolution, hud)?;
                 let mut scene = compose(scene, intro, overlay.as_ref(), &mut ctx)?;
                 // inventory-screen.md 3.1: over the rendered level.
                 if let (Some(screen), Some(character)) = (inventory, level.character()) {
@@ -3764,8 +3835,12 @@ impl App {
                     .filter(|t| t.is_open())
                     .map(|t| Box::new(t.state())),
                 hint_line: (self.hint_line.shown).then(|| self.hint_line.text.clone()),
-                custom_statics: (self.custom_statics.entries().iter())
-                    .map(|e| e.name.clone())
+                indicators: {
+                    let hud = self.hud.borrow();
+                    hud.indicators()
+                },
+                custom_statics: (custom_statics::entries(&mut self.hud.borrow_mut()).into_iter())
+                    .map(|e| e.name)
                     .collect(),
             },
         }
@@ -4375,6 +4450,8 @@ mod tests {
             talk: Some(Box::new(TalkScreen::new(talk))),
             dropped: Vec::new(),
         });
+        // The level's HUD, as a load's end loads it.
+        app.hud.borrow_mut().load();
         app.update(&tree, 16.0, &mut input, &mut audio);
         (tree, app, input, audio)
     }
@@ -4505,9 +4582,9 @@ mod tests {
 
     /// The text of the save's HUD message while it shows.
     fn game_saved(app: &App) -> Option<String> {
-        (app.custom_statics.entries().iter())
+        (custom_statics::entries(&mut app.hud.borrow_mut()).into_iter())
             .find(|e| e.name == crate::custom_statics::GAME_SAVED)
-            .map(|e| e.text.clone())
+            .map(|e| e.text)
     }
 
     /// save-load-screens.md 8.3: after `save N` the HUD shows
@@ -4576,7 +4653,8 @@ mod tests {
             app.update(&tree, t, &mut input, &mut audio);
         }
         assert_eq!(game_saved(&app).as_deref(), Some("игра сохранена: second"));
-        assert_eq!(app.custom_statics.entries().len(), 1, "replaced");
+        let entries = custom_statics::entries(&mut app.hud.borrow_mut());
+        assert_eq!(entries.len(), 1, "replaced");
         while app.global_clock.now() < restart + 2900 {
             assert!(game_saved(&app).is_some());
             t += 16.0;

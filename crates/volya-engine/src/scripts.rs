@@ -48,6 +48,7 @@ use crate::script::game_object::physics::{LevelQueries, PhysicsEvent, PhysicsShe
 use crate::script::game_object::{
     EngineState, Event, GameObjects, Kinds, ObjectClass, Physics, Restrictor, SpawnData, Visual,
 };
+use crate::script::hud::Hud;
 use crate::script::inventory::{Event as InventoryEvent, Inventories};
 use crate::script::level::{Level, LevelEvent, LevelVertices};
 use crate::script::loader::{Prefix, Trees};
@@ -166,12 +167,14 @@ pub fn device_camera(view: &View, width: u32, height: u32) -> DeviceCamera {
 
 /// Program start (3.1 step 2): the engine state the script interface
 /// reads, and startup on the first game state, over the game's trees.
-/// `services` are the app's ([`Services`]).
+/// `services` are the app's ([`Services`]), and so is the in-game interface
+/// `hud`.
 pub fn start(
     data: &GameData,
     trees: Rc<dyn Trees>,
     resolution: Resolution,
     services: &Services,
+    hud: &Rc<RefCell<Hud>>,
 ) -> io::Result<GameScripts> {
     let mut game = Err(io::Error::other("the game's files are unavailable"));
     trees.with_trees(&mut |tree, _| {
@@ -210,6 +213,7 @@ pub fn start(
         window_files: Rc::new(RefCell::new(window_files(data, resolution))),
         level: Rc::default(),
         effects_and_weather: Rc::default(),
+        hud: Rc::clone(hud),
     })
     .map_err(fatal)
 }
@@ -319,8 +323,10 @@ pub fn new_game(services: &Services, options: &str) {
 /// emptied, none of it called (spec O 6.5), the simulation's server
 /// objects unregistered and released (script API J 5.5), the default trade
 /// parameters dropped (script API R 5.2), the game clock gone (script
-/// API H), the creatures' sound state forgotten (script API T) and the
-/// player's screen effects (script API U). A script error is fatal.
+/// API H), the creatures' sound state forgotten (script API T), the
+/// player's screen effects (script API U) and the HUD's game interface
+/// object released (script API G4 2; the app unloads the HUD). A script
+/// error is fatal.
 pub fn level_ended(scripts: &mut GameScripts) -> Result<(), Error> {
     let ids: Vec<u16> = scripts.objects().borrow().iter().map(|o| o.id).collect();
     for id in ids {
@@ -360,6 +366,7 @@ pub fn level_ended(scripts: &mut GameScripts) -> Result<(), Error> {
     scripts.scripts().end_level()?;
     scripts.level().borrow_mut().patrol_paths = None;
     scripts.level().borrow_mut().take_events();
+    scripts.scripts().end_hud()?;
     scripts.scripts().destroy_default_trade()
 }
 
