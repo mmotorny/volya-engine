@@ -5,9 +5,11 @@
 //! online or are destroyed during play, at a New Game on the Russian
 //! edition's data (BYOA): an object going offline or destroyed has its
 //! counterpart destroyed (offline-simulation.md 6.3), and with it its shell
-//! (script-api-object-binders.md 6, physics-world.md 4.3); one coming
-//! online spawns with its shell built from its record
-//! (docs/behavior/physics-shells.md 1, 7), as one online at the start is.
+//! (docs/behavior/physics-shells.md 1.1: alike for physics objects,
+//! skeleton objects and hanging lamps, active or resting), and nothing of
+//! the shell is written back into its record; one coming online spawns
+//! with its shell built from its record (physics-shells.md 1, 7), as one
+//! online at the start is.
 //! Skips when `VOLYA_GOG_INSTALLER` is unset.
 
 #![cfg(not(target_arch = "wasm32"))]
@@ -131,6 +133,19 @@ fn shells_of_physics_objects_switching_and_destroyed() {
         frame(&mut level);
     }
     assert!(!online(&level, id));
+    // physics-shells.md 1.1: its record keeps its transform and bone state.
+    {
+        let sim = level.simulation().unwrap();
+        let now = &sim.object(id).unwrap().record;
+        assert_eq!(now.header.position, object.record.header.position);
+        assert_eq!(now.header.angles, object.record.header.angles);
+        match (&now.object, &object.record.object) {
+            (Object::PhysicsObject(a), Object::PhysicsObject(b)) => {
+                assert_eq!(a.skeleton, b.skeleton);
+            }
+            _ => unreachable!(),
+        }
+    }
     frame(&mut level);
     {
         let physics = level.physics();
@@ -162,7 +177,47 @@ fn shells_of_physics_objects_switching_and_destroyed() {
     // Destroyed (script API K's `release`): its shell goes too.
     level.release_object(id);
     frame(&mut level);
-    let physics = level.physics();
-    assert!(physics.shell_of(id).is_none());
-    assert_eq!(physics.report().shells, start.shells - 1);
+    {
+        let physics = level.physics();
+        assert!(physics.shell_of(id).is_none());
+        assert_eq!(physics.report().shells, start.shells - 1);
+    }
+
+    // physics-shells.md 1.1: alike for an active shell (taken out of the
+    // simulation first), and for the other kinds with a shell.
+    type Kind = fn(&Object, bool) -> bool;
+    let kinds: [(&str, Kind); 3] = [
+        ("an active shell", |_, active| active),
+        ("a hanging lamp", |o, _| matches!(o, Object::HangingLamp(_))),
+        ("a skeleton object", |o, _| {
+            matches!(o, Object::SkeletonObject(_))
+        }),
+    ];
+    for (what, kind) in kinds {
+        let physics = level.physics();
+        let found = objects.iter().find(|o| {
+            (physics.shell_of(o.id)).is_some_and(|(_, active)| kind(&o.record.object, active))
+        });
+        let Some(o) = found else {
+            eprintln!("{what}: none on the level");
+            continue;
+        };
+        let other = o.id;
+        let active = physics.shell_of(other).unwrap().1;
+        let before = physics.report();
+        drop(physics);
+        eprintln!(
+            "{what}: {} (active {active})",
+            o.record.header.name.as_str()
+        );
+        level.release_object(other);
+        frame(&mut level);
+        let physics = level.physics();
+        assert!(physics.shell_of(other).is_none(), "{what}");
+        assert!(physics.drawn_of(other).is_none(), "{what}");
+        let after = physics.report();
+        assert_eq!(after.shells, before.shells - 1, "{what}");
+        drop(physics);
+        assert_eq!(level.take_fatal(), None, "{what}");
+    }
 }

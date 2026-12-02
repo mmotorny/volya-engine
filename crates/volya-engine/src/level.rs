@@ -4916,10 +4916,16 @@ impl LevelScreen {
                 // One destroyed and not yet deleted goes first.
                 if let Some(i) = self.destroyed_shells.iter().position(|&d| d == id) {
                     self.destroyed_shells.remove(i);
-                    if physics.destroy_shell(id)
-                        && let Some(&k) = self.instances.get(&id)
-                    {
-                        self.motions.destroyed(k);
+                    match physics.destroy_shell(id) {
+                        Ok(true) => {
+                            if let Some(&k) = self.instances.get(&id) {
+                                self.motions.destroyed(k);
+                            }
+                        }
+                        Ok(false) => {}
+                        Err(e) => {
+                            self.fatal.get_or_insert(e.to_string());
+                        }
                     }
                 }
                 match physics.spawn_shell(id, &o.record) {
@@ -4949,10 +4955,16 @@ impl LevelScreen {
         }
         let mut physics = self.physics.borrow_mut();
         for id in self.destroyed_shells.drain(..) {
-            if physics.destroy_shell(id)
-                && let Some(&k) = self.instances.get(&id)
-            {
-                self.motions.destroyed(k);
+            match physics.destroy_shell(id) {
+                Ok(true) => {
+                    if let Some(&k) = self.instances.get(&id) {
+                        self.motions.destroyed(k);
+                    }
+                }
+                Ok(false) => {}
+                Err(e) => {
+                    self.fatal.get_or_insert(e.to_string());
+                }
             }
         }
     }

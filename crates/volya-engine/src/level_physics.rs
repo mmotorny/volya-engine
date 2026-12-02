@@ -503,15 +503,20 @@ impl LevelPhysics {
         Ok(true)
     }
 
-    /// Object `object`'s destroying deletes its shell (script API L 6, a
-    /// physics object's; a hanging lamp's and a skeleton object's taken
-    /// alike, TODO(#1446)): out of the world with its per-step actions and
-    /// its place on the resting list (physics-world.md 4.3, 4.4), its
-    /// bodies and joints with it. Whether a shell was deleted.
-    pub fn destroy_shell(&mut self, object: u16) -> bool {
+    /// physics-shells.md 1.1: object `object`'s destroying (or going
+    /// offline) deletes its shell, alike for physics objects, skeleton
+    /// objects and hanging lamps. The shell, activated ([`Self::add_shell`],
+    /// switched off or not), is first taken out of the simulation
+    /// (physics-world.md 5, with its fatal checks: errors here), leaving the
+    /// resting list (4.4); then it is destroyed, its bodies and joints with
+    /// it, and its per-step actions removed (4.3). Nothing of it is written
+    /// back into the object's record. Whether a shell was deleted.
+    pub fn destroy_shell(&mut self, object: u16) -> io::Result<bool> {
         let Some(k) = self.shells.iter().position(|s| s.object == object) else {
-            return false;
+            return Ok(false);
         };
+        let id = self.shells[k].id;
+        self.world.deactivate(id).map_err(|e| invalid(e.0))?;
         let s = self.shells.remove(k);
         if let Some(LevelBody::Shell(body)) = self.world.remove(s.id) {
             self.world.solver_mut().delete_shell(body);
@@ -522,7 +527,7 @@ impl LevelPhysics {
                 *c -= 1;
             }
         }
-        true
+        Ok(true)
     }
 
     /// Activates object `object`'s shell built from `model` (`shells` 2.1):
