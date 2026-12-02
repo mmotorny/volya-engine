@@ -25,35 +25,55 @@ local planner_action = rawget(_G, "planner_action")
 local game_object = rawget(_G, "game_object")
 
 -- The engine takes over the script objects added to a planner (6.2): the
--- planner object keeps them in a field of its own, by kind and id, so the
--- script side collects them with it and not before.
+-- planner object keeps them in a field of its own, so the script side
+-- collects them with it and not before. Evaluators are kept by id (one
+-- added under an id there replaces the old, 6.1); actions by object, with
+-- the number of entries holding it, as two may share an id (6.1).
 local HELD = "__volya_planner_parts"
 
-local function keep(self, kind, id, object)
-  if id == nil then return end
+local function held_parts(self)
   local held = self[HELD]
   if held == nil then
     held = {action = {}, evaluator = {}}
     self[HELD] = held
   end
-  held[kind][id] = object
+  return held
+end
+
+local function keep(self, id, object)
+  if id == nil then return end
+  held_parts(self).evaluator[id] = object
+end
+
+local function keep_action(self, id, action)
+  if id == nil then return end
+  local held = held_parts(self).action
+  held[action] = (held[action] or 0) + 1
+end
+
+local function drop_action(self, id, action)
+  if id == nil or action == nil then return end
+  local held = held_parts(self).action
+  local n = held[action]
+  if n == nil then return end
+  held[action] = n > 1 and n - 1 or nil
 end
 
 local members = {
   setup = function(self, object) raw("setup", self, object) end,
   update = function(self) raw("update", self) end,
   add_action = function(self, id, action)
-    keep(self, "action", raw("add_action", self, id, action), action)
+    keep_action(self, raw("add_action", self, id, action), action)
   end,
   remove_action = function(self, id)
-    keep(self, "action", raw("remove_action", self, id), nil)
+    drop_action(self, raw("remove_action", self, id))
   end,
   action = function(self, id) return raw("action", self, id) end,
   add_evaluator = function(self, id, evaluator)
-    keep(self, "evaluator", raw("add_evaluator", self, id, evaluator), evaluator)
+    keep(self, raw("add_evaluator", self, id, evaluator), evaluator)
   end,
   remove_evaluator = function(self, id)
-    keep(self, "evaluator", raw("remove_evaluator", self, id), nil)
+    keep(self, raw("remove_evaluator", self, id), nil)
   end,
   evaluator = function(self, id) return raw("evaluator", self, id) end,
   set_goal_world_state = function(self, s) raw("set_goal_world_state", self, s) end,

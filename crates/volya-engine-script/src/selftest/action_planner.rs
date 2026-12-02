@@ -278,7 +278,7 @@ st:set_property(8, false)
 st:set_property(7, false)
 eq(st:property(7), false, "replaced")
 eq(st:property(8), false, "appended")
-raises(function() st:property(9) end, "#1696", "an id not stored: leftover memory")
+raises(function() st:property(9) end, "leftover memory", "an id not stored: leftover memory")
 -- A planner's setup empties its store without clearing it.
 local pl = action_planner()
 pl:setup(obj(10))
@@ -290,9 +290,9 @@ eq(pl.storage:property(4), false, "past the end: the first pair before setup")
 pl.storage:set_property(5, true)
 eq(pl.storage:property(9), true, "an add with room: the next pair before setup")
 pl.storage:set_property(6, false)
-raises(function() pl.storage:property(9) end, "#1696", "a full storage: memory after it")
+raises(function() pl.storage:property(9) end, "leftover memory", "a full storage: memory after it")
 pl.storage:set_property(7, false)
-raises(function() pl.storage:property(9) end, "#1696", "a replaced storage: leftover memory")
+raises(function() pl.storage:property(9) end, "leftover memory", "a replaced storage: leftover memory")
 "##,
     )?;
     access_violation("property_storage():property(1)")
@@ -378,11 +378,11 @@ fn planner_members() -> Result<(), String> {
         r##"
 local pl = action_planner()
 eq(pl:initialized(), false, "not initialized")
-raises(function() pl:current_action_id() end, "#1696", "before setup")
-raises(function() pl:actual() end, "#1696", "actual before setup")
-raises(function() return pl.object end, "#1696", "object before setup")
-raises(function() pl:update() end, "#1696", "update before setup")
-raises(function() pl:add_action(1, test_action("z")) end, "#1696", "add_action before setup")
+raises(function() pl:current_action_id() end, "leftover memory", "before setup")
+raises(function() pl:actual() end, "leftover memory", "actual before setup")
+raises(function() return pl.object end, "leftover memory", "object before setup")
+raises(function() pl:update() end, "leftover memory", "update before setup")
+raises(function() pl:add_action(1, test_action("z")) end, "leftover memory", "add_action before setup")
 local g1 = world_state() g1:add_property(world_property(1, true))
 pl:set_goal_world_state(g1)
 eq(pl:actual(), false, "before setup: a new goal clears actual")
@@ -399,13 +399,25 @@ eq(a.storage:property(3), true, "and store")
 eq(pl:actual(), false, "add_action: not actual")
 eq(pl:action(4), a, "action: the first id at least")
 eq(pl:action(5), a, "action")
-raises(function() pl:action(6) end, "#1696", "action past the end: leftover memory")
-raises(function() pl:add_action(5, test_action("b")) end, "#1696", "an id already there")
+raises(function() pl:action(6) end, "leftover memory", "action past the end: leftover memory")
+-- Under an id already there both are kept, the one added last first (6.1),
+-- and the planner keeps holding each (6.2).
+pl:add_action(5, test_action("b"))
+pl:add_action(5, test_action("c"))
+eq(taken(), "setupb setupc", "an id already there: added and set up")
+collectgarbage("collect")
+eq(pl:action(5).name, "c", "an id already there: the one added last first")
+eq(pl:action(4).name, "c", "an id already there: the first at least")
+pl:remove_action(5)
+collectgarbage("collect")
+eq(pl:action(5).name, "b", "remove_action: the one added last, then the one before it")
+pl:remove_action(5)
+eq(pl:action(5), a, "and then the first")
 local e = test_eval("e", true)
 pl:add_evaluator(9, e)
 eq(e.object:id(), 10, "add_evaluator sets the evaluator up")
 eq(pl:evaluator(9), e, "evaluator")
-raises(function() pl:evaluator(8) end, "#1696", "evaluator: exactly the id")
+raises(function() pl:evaluator(8) end, "leftover memory", "evaluator: exactly the id")
 local e2 = property_evaluator_const(false)
 pl:add_evaluator(9, e2)
 eq(pl:evaluator(9), e2, "replaced")
@@ -437,7 +449,7 @@ r:remove_evaluator(2)
 r:add_evaluator(4, test_eval("r4", true))
 eq(r:evaluator(5), r3, "an add with room: the copy a removal left")
 r:add_evaluator(5, test_eval("r5", true))
-raises(function() r:evaluator(6) end, "#1696", "a full storage: memory after it")
+raises(function() r:evaluator(6) end, "leftover memory", "a full storage: memory after it")
 -- set_goal_world_state's rule.
 local q = action_planner() q:setup(obj(10))
 local g = world_state() g:add_property(world_property(1, true))
@@ -539,7 +551,7 @@ eq(taken(), "e1 wtruetrue e5 wtruefalse iB xB", "the cheaper route; weight's sta
 local q = make_planner({{7, true}})
 q:add_evaluator(1, test_eval("1", false))
 q:add_action(1, make_action("D", {}, {{7, true}}))
-raises(function() q:update() end, "#1696", "no evaluator: leftover memory")
+raises(function() q:update() end, "leftover memory", "no evaluator: leftover memory")
 local u = make_planner({{3, true}})
 u:add_evaluator(1, test_eval("1", false))
 u:add_evaluator(4, test_eval("4", false))
@@ -563,6 +575,16 @@ r:evaluator(6).value = true
 taken()
 r:update()
 eq(taken(), "e1 e6 e1 e6 xE", "no plan found: E stays")
+-- Two actions under one id (6.2): the search considers both, a step runs
+-- the one found first.
+local d = make_planner({{1, true}})
+d:add_evaluator(1, test_eval("1", false))
+d:add_evaluator(8, test_eval("8", false))
+d:add_action(2, make_action("F", {}, {{1, true}}))
+d:add_action(2, make_action("G", {{8, true}}, {{1, true}}))
+taken()
+d:update()
+eq(taken(), "e1 e8 iG xG", "F's step runs G, found first")
 "##,
     )
 }
@@ -700,7 +722,34 @@ fn saving() -> Result<(), String> {
     ensure(loaded.load(&out) == Some(out.len()), || "loaded".into())?;
     ensure(loaded.pairs() == [(300, false), (7, true)], || {
         format!("load sets each pair: {:?}", loaded.pairs())
-    })
+    })?;
+    // A planner loads its store, then sets its loaded flag; setup clears
+    // it, and it is leftover memory before setup (6.1, 11).
+    let mut planner = crate::action_planner::Planner::default();
+    ensure(planner.loaded().is_none(), || "loaded before setup".into())?;
+    planner.setup(None);
+    ensure(planner.loaded() == Some(false), || {
+        "loaded after setup".into()
+    })?;
+    planner.storage.set(5, true);
+    let mut saved = Vec::new();
+    planner.save(&mut saved);
+    ensure(saved == [1, 0, 0, 0, 5, 0, 0, 0, 1], || {
+        format!("a planner saves its store: {saved:?}")
+    })?;
+    ensure(planner.load(&out) == Some(out.len()), || {
+        "a planner loads its store".into()
+    })?;
+    ensure(planner.loaded() == Some(true), || {
+        "loaded after load".into()
+    })?;
+    ensure(
+        planner.storage.pairs() == [(5, true), (7, true), (300, false)],
+        || format!("load sets each pair: {:?}", planner.storage.pairs()),
+    )?;
+    ensure(planner.load(&out[..3]).is_none(), || "a short load".into())?;
+    planner.setup(None);
+    ensure(planner.loaded() == Some(false), || "setup clears it".into())
 }
 
 /// Section 12.3: the camp fire's plans on the motivation manager, with

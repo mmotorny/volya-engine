@@ -48,13 +48,11 @@ type Results = Result<Vec<Value>, String>;
 
 /// The review marks, which leave their statements unestablished.
 const REVIEW: &str = "#1213";
-/// The review's gaps, among them which leftover memory reads 0 (6.6).
-const REVIEW_GAPS: &str = "#1696";
-
-/// The script error of an outcome that reads leftover memory (6.4 to 6.6,
-/// unestablished).
+/// The script error of an outcome that reads leftover memory (6.4 to 6.6):
+/// what it holds depends on the program's earlier use of that memory, and
+/// no block is established to read 0 (6.6).
 fn leftover(what: &str) -> String {
-    format!("{what}: reads leftover memory, the outcome is unestablished (TODO({REVIEW_GAPS}))")
+    format!("{what}: reads leftover memory, whose value is unestablished (6.6)")
 }
 
 /// The registry key of the Lua side's entry function.
@@ -321,6 +319,9 @@ pub struct Planner {
     pub initialized: bool,
     /// `None` while leftover memory (6.5).
     actual: Option<bool>,
+    /// Set by loading, cleared by `setup` (11); `None` while leftover
+    /// memory (6.1).
+    loaded: Option<bool>,
 }
 
 impl Planner {
@@ -335,7 +336,29 @@ impl Planner {
         self.object = object;
         self.storage.clear();
         self.initialized = false;
+        self.loaded = Some(false);
         self.set_up = true;
+    }
+
+    /// Saves what a planner of this spec's evaluators and actions saves:
+    /// its store (11).
+    pub fn save(&self, out: &mut Vec<u8>) {
+        self.storage.save(out);
+    }
+
+    /// Loads what [`Planner::save`] wrote, setting each pair as
+    /// `set_property` does, then sets the loaded flag (11); the bytes
+    /// read, or `None` when `bytes` ends early.
+    pub fn load(&mut self, bytes: &[u8]) -> Option<usize> {
+        let read = self.storage.load(bytes)?;
+        self.loaded = Some(true);
+        Some(read)
+    }
+
+    /// The loaded flag (11), unless it is leftover memory (6.1). No member
+    /// of this spec reads it; the engine's combat planner does (CH-17).
+    pub fn loaded(&self) -> Option<bool> {
+        self.loaded
     }
 
     /// The object, or the error of reading it before `setup` (6.5).
@@ -409,30 +432,23 @@ impl Planner {
         }
     }
 
-    /// Adds `action` under its id, making the plan invalid (6.2). An id
-    /// already there is the review's gap (TODO(#1696)).
-    pub fn put_action(&mut self, action: HeldAction) -> Result<(), String> {
-        match self.actions.binary_search_by_key(&action.id, |a| a.id) {
-            Ok(_) => Err(format!(
-                "add_action: an action of id {} is there already, the outcome is unestablished (TODO({REVIEW_GAPS}))",
-                action.id
-            )),
-            Err(at) => {
-                self.actions.insert(at, action);
-                self.actions_beyond.added();
-                self.actual = Some(false);
-                Ok(())
-            }
-        }
+    /// Adds `action` under its id, making the plan invalid (6.2): just
+    /// before the first entry whose id is not below it, so under an id
+    /// already there both are kept, the new one first (6.1).
+    pub fn put_action(&mut self, action: HeldAction) {
+        let at = self.actions.partition_point(|a| a.id < action.id);
+        self.actions.insert(at, action);
+        self.actions_beyond.added();
+        self.actual = Some(false);
     }
 
-    /// Removes the action at `at` (6.2, 6.4): its id.
-    fn remove_action_at(&mut self, at: usize) -> u32 {
+    /// Removes the action at `at` (6.2, 6.4): its id and object.
+    fn remove_action_at(&mut self, at: usize) -> (u32, EnginePart) {
         let removed = self.actions.remove(at);
         let held = self.actions.get(at..).and_then(|rest| rest.last());
         self.actions_beyond.vacated(held.map(|a| a.object));
         self.actual = Some(false);
-        removed.id
+        (removed.id, removed.object)
     }
 
     /// Removes the evaluator at `at` (6.2, 6.4): its id.
@@ -1307,7 +1323,7 @@ impl Call<'_> {
                     id: i,
                     object: *part,
                     action,
-                })?;
+                });
                 self.set_up_part(planner, *part, what)?;
                 Ok(vec![number_value(i)])
             }
@@ -1320,7 +1336,8 @@ impl Call<'_> {
                     drop(p);
                     return Err(self.ctx.access_violation(what));
                 };
-                Ok(vec![number_value(p.remove_action_at(at))])
+                let (id, object) = p.remove_action_at(at);
+                Ok(vec![number_value(id), Value::Object(object)])
             }
             "action" => {
                 let i = id(args, 0, what)?;
@@ -1736,7 +1753,7 @@ impl Scripts {
                 action,
             })
         });
-        put.ok_or_else(|| api("not a planner"))?.map_err(api)?;
+        put.ok_or_else(|| api("not a planner"))?;
         Ok(part)
     }
 
@@ -1780,7 +1797,7 @@ impl Scripts {
                 action,
             })
         });
-        put.ok_or_else(|| api("not a planner"))?.map_err(api)?;
+        put.ok_or_else(|| api("not a planner"))?;
         Ok(part)
     }
 
