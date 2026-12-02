@@ -41,7 +41,7 @@ Conventions:
 **Checks.** Every claim carries a tag [V-*n*]. The checks are one script in the dirty workspace,
 `checks/script-api-scripted-actions/run_all.py` (`python3 -I run_all.py`): it reads the binary's bytes and run-time
 type information, the evidence of read-only headless static analysis (produced by `gh.py` beside it), the
-listing, the scoping spec's scan and the shipped scripts. All checks pass (`ALL PASS 22`).
+listing, the scoping spec's scan and the shipped scripts. All checks pass (`ALL PASS 23`).
 
 ## 1. What this spec owns
 
@@ -238,8 +238,27 @@ Every constructor with arguments makes a part that is not done [V-11]. With `b` 
 ### 4.3 Members
 
 `body(b)`, `move(m)`, `path(p)` set that value; `object(obj)` sets the target to that object (nil: no object);
-`patrol(path, name)` sets the target to that patrol path; `position(v)` sets the target to the position; `input(keys)`
-sets the target to input keys [V-11]. Each clears the done flag. `completed()` returns the done flag [V-3, V-11].
+`position(v)` sets the target to the position; `input(keys)` sets the target to input keys [V-11]. Each clears the
+done flag. `completed()` returns the done flag [V-3, V-11].
+
+`patrol(path, name)` has one form, with two parameters; no script value can fill the second [V-23]:
+
+- `path` is the engine's own patrol path, the path object itself, not spec N's `patrol` object. No class registered
+  for scripts is of that type or converts to it, so the only value that matches it is nil (an absent path).
+  **Disputed in review:** nil is not the only match. For an object of a class registered for scripts that neither
+  is nor converts to the path's type, this parameter's match adds 1 to the failed conversion's −1 when the object is
+  not held as constant, scoring 0, a match; so such an object also matches this parameter, and only one held as
+  constant fails. Which objects are held as constant is unestablished here.
+  The conclusion below is unchanged: `name` matches no value, so no call matches.
+- `name` is the engine's internal string type, not a text: it matches only an object of a class registered for
+  scripts of that type or converting to it, and there is none. A text, a number, nil and every object fail to match.
+
+So every call `m:patrol(...)`, with any arguments and any number of them, matches no form; what that does is A's
+[V-23]. The member's own effect, which no call reaches: it sets the target to the patrol path `path` with `name`, the
+two values the patrol forms of 4.2 take from the `patrol` object (its path and, **believed**, the path's name), leaves
+the patrol's further values (start type, route type, flag, point index) as they were, and clears the done flag
+[V-23]. No shipped script calls it: every `:patrol(` call in the scripts has no arguments, so none is this
+member's [V-23].
 
 ### 4.4 Applying it (static)
 
@@ -428,6 +447,7 @@ it walks along the path); when the movement part becomes done, callback 18 is ca
 
 - Items 147, used names 65, loadable scripts 30 (106); candidate `class` a configuration key [V-2].
 - Registration: 9 classes, no base; constructor arities as 1.2; 88 constants equal to the listing [V-3].
+- `move:patrol`: one form of two parameters; no class registered for scripts of either parameter's type [V-23].
 - Scripted kind: 19 creature classes, `CCar`, and the objects of `O_SEARCH` and `SCRPTOBJ` [V-4].
 - `car.script`: 6 actions, each with a time condition of 1000 to 8000 ms, the car's object parts on bones
   `phy_door_left`, `phy_door_right`, `phy_door_rear` [V-22].
@@ -448,7 +468,7 @@ it walks along the path); when the movement part becomes done, callback 18 is ca
 
 ## Provenance
 
-- Date: 2026-11-28.
+- Date: 2026-11-28; `move:patrol` (4.3) revised 2026-12-02.
 - Edition: S.T.A.L.K.E.R.: Shadow of Chernobyl, Russian edition (GOG build); `xrGame.dll` as identified above; the
   scripts of the archives `gamedata.db0` … `gamedata.dbd` as extracted for the approved script specs.
 - Analysis: static analysis of `xrGame.dll` with Ghidra (headless, read-only: decompilation and disassembly of the
