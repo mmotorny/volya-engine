@@ -21,6 +21,7 @@ Builds on (not repeated):
 - `docs/behavior/physics-contacts.md` (cited as `contacts`), `docs/behavior/physics-world.md` (cited as `world`):
   collision passes, merged groups, the step and the list of active objects;
 - `docs/behavior/physics-scope.md` (cited as `scope`; terms *body*, *shell*, *step*);
+- `docs/behavior/climbing.md` (cited as `climbing`): the climbing states of a character body (2.2);
 - not approved, cited by name: collision damage PH-12 (`collision-damage.md`: what a creature's crash speeds and kept
   impact cause), ragdolls PH-15 (the death shell).
 
@@ -52,7 +53,9 @@ When a creature's section is loaded (stalkers and monsters alike, the same routi
 - `ph_crash_speed_min`, `ph_crash_speed_max`, `ph_mass` (required);
 - `actor_restrictor`, when the key exists: the body's spacing type and requested spacing type become the token's
   value, `actor` 4, `medium_monster` 2, `stalker` 0, `none` 3 (`pbc` 3.5);
-- `ph_collision_damage_factor`, optional (1 when absent); above 1 it is a fatal error.
+- `ph_collision_damage_factor`, optional (1 when absent); above 1 it is a fatal error;
+- `material` (required), read by the creatures' load as well: the name of a game material (`gamemtl.xr`), looked up
+  among the game materials without regard to case [M4].
 
 The mass is handed to the body at once and kept for its making (2.1). The crash speeds and the damage factor are
 PH-12's (the kept impact and the damage fraction of section 3.4) [C1].
@@ -84,6 +87,10 @@ with their inherited keys) [D1]:
 | `SM_TUSHK` (3) | 0.35, 0.9, 0.35 | 0.40, 0.6, 0.40 | 20 | — | 0.35 | 3 |
 | `SM_ZOMBI` (5) | 0.35, 0.9, 0.35 | 0.40, 0.6, 0.40 | 80 | — | 0.35 | 3 |
 
+`material` is `creatures\human` in every stalker section; `creatures\hoof` for `SM_BOARW` and `SM_FLESH`,
+`creatures\large` for `SM_BURER`, `SM_GIANT` and `SM_POLTR`, `creatures\small` for `SM_CAT_S` and `creatures\medium`
+for every other monster section; each of the five is a material of `gamemtl.xr` [M4].
+
 `r` is from box 0, the box the body is made with (2.1); the spacing type is 0 for stalkers and 3 for monsters unless
 `actor_restrictor` sets it (`pbc` 3.5) (**derived**). Box 1 is loaded but no use of it for these bodies was found
 (**unestablished**).
@@ -98,8 +105,10 @@ to a parent object (**believed**: the tested field is the parent) and has no bod
 - made with the current box (box 0 after loading: `E = 2 × ph_box0_size`), in the creature's physics kind (stalker or
   monster, `pbc` 1.1), so with the four shapes of `cform` 5.1 for `r` and `E.y`, on one body of mass `ph_mass`
   [M1, M2];
-- given the material the movement holds (which one is **unestablished**) and the damage factor squared (`pbc` 5.1's
-  `K`), and placed with its feet at the creature's position [M1];
+- given the material the movement holds and the damage factor squared (`pbc` 5.1's `K`), and placed with its feet
+  at the creature's position [M1]. The movement's material is the section's `material` (1.1): the creature's
+  reinitialisation (stalkers and monsters, at each spawn) hands it to the movement, which keeps it for every making
+  of the body, and to the body as well [M4];
 - then switched on and placed at the creature's position again [M1].
 
 The player's three cylinders are not made for it (`pbc` 1.1). The body is never rotated (the rotation reset of
@@ -109,8 +118,12 @@ The player's three cylinders are not made for it (`pbc` 1.1). The body is never 
 
 The body is destroyed [M3]:
 
-- when the creature dies: its update finds health at or below 0 and, unless a further condition holds
-  (**unestablished**), hands over to the death shell (PH-15) and destroys the body;
+- when the creature dies: its update finds health at or below 0 and, unless the creature is an **old corpse**,
+  hands over to the death shell (PH-15) and destroys the body. A creature is an old corpse when it was spawned dead
+  (health at or below 0) with a recorded game time of death, an id field of its record at −1 (**believed**: no
+  story id), and more than `[monsters_common] corpse_remove_game_time_interval` (36) game hours after that time (it
+  then takes its section's `corpse_visual`); nothing else sets it [M5]. Such a creature never had a body (2.1)
+  (**derived**);
 - when a stalker is set wounded by the scripts (`wounded(true)`); setting it not wounded while alive makes it again;
 - when the creature is attached to a parent object; made again when it becomes independent, if it had a body before
   (**believed**: these two events are attaching and detaching);
@@ -126,23 +139,43 @@ by its own while hidden [W6]. Its step 3 ("the body moves it") is this section.
 
 ### 3.2 The step
 
-With the new position `p'` the walking step computed (`walk` 6.1, steps 1 – 3) and its velocity `u` (the unit
-direction with the vertical part limited, times *v*): if the creature has no body (2.2), the step ends at once and
-the creature does not move; otherwise [W1]:
+The walking step of `walk` 6.1, when its conditions hold (movement enabled, the path up to date and not finished,
+*v* not 0), goes as follows [W1, W7]:
 
-1. The objects within **2 m** of `p'` are gathered by the engine's query of nearest objects (the creature itself
-   excluded), within **2.5 m** when the body is active or a push is pending (3.5) [W1]. How that query measures the
-   distance to an object is **unestablished** here.
-   **Disputed in review:** the query's centre is not `p'`: it is the creature's position at the start of the step,
-   or, when the step passes path points, the last path point it passes; `p'` is reached from that centre by the
-   remaining part of the step's distance after the query.
-2. **No object near**: the body is placed at `p'` (feet) and switched off; the creature's position is `p'`; the step is
+1. If the creature has no body (2.2), or the frame time is below 10⁻⁵ s, the step ends at once: the creature does
+   not move and nothing else changes (its reported speed keeps its value) [W1, W7].
+2. The hops of `walk` 6.1, steps 1 – 2, are taken: the creature's position is put on each path point the step
+   reaches. If the last hop considered is shorter than 0.001 m, the path's last point becomes current, the reported
+   speed becomes 0 and the step ends: the body is not placed, tried or driven [W7].
+3. The objects near are gathered by the engine's query of nearest objects (the creature itself excluded), with radius
+   **2 m**, **2.5 m** when the body is active or a push is pending (3.5), around the **query centre**: the creature's
+   position at the start of the step or, when the step passed path points, the last point it passed. Then the new
+   position `p'` is the query centre moved by the rest of the step toward the next point (`walk` 6.1, step 3), and
+   its velocity `u` is the unit direction with the vertical part limited, times *v* [W1, W7].
+4. **No object near**: the body is placed at `p'` (feet) and switched off; the creature's position is `p'`; the step is
    marked "placed" [W1, W4b].
-3. **Objects near**: unless the body is active and either a jump is requested or in progress or its gravity is off
+   **Disputed in review:** the setting of the body's velocity to `u` described in item 5 (unless the body is active
+   and a jump is requested or in progress or its gravity is off) comes before the test for objects near, so it is
+   made in this case too, before the body is placed and switched off.
+5. **Objects near**: unless the body is active and either a jump is requested or in progress or its gravity is off
    (by the scripts), the body's velocity is set to `u`. Then the body **tries** the move (3.3). If the try succeeds
    and no push is pending, the step is "placed" [W1a]. Otherwise the body is **driven** along the path (3.4) and the
    collision hit of PH-12 may follow [W1, W2].
-4. The creature's position becomes the body's (its feet) [W1].
+6. The creature's position becomes the body's (its feet) [W1].
+7. The reported speed is the mean of *v* and the planned distance (the hops and the rest of the step) divided by the
+   frame time, so *v* (**derived**). Then, when the path's current point is its last and the test of item 5 (body
+   active and a jump requested or in progress or its gravity off) does not hold, the velocity the movement keeps
+   (3.4) and the body's velocity are set to 0 and the reported speed to 0 [W7].
+
+**The query of nearest objects** [Q1, Q1b]: the candidates are the objects the engine's spatial index returns for
+the box centred at the query centre with half size the radius on each axis, among the objects marked collidable (an
+object is marked while it is enabled and has a collision form). A candidate other than the creature is gathered when
+the distance from the query centre to the centre of its **sphere** is less than the radius plus the sphere's radius
+(strictly). An object's sphere is the bounding sphere of its visual model, its centre placed by the object's
+transform; stalkers and the player add to the radius that of the item in their inventory's active slot
+(**believed**: the item in hand); monsters, physics objects, vehicles and breakable objects use the sphere
+unchanged; classes that report a sphere of their own (lamps, items, weapons among them) are not covered here. The
+sphere used is the one last recorded in the index; when the engine refreshes it is **unestablished** here.
 
 ### 3.3 The try
 
@@ -162,8 +195,17 @@ The try moves the body from its position `q` toward `p'` as a sequence of physic
   the body's, and the velocity the body reports is its displacement divided by the frame time; on success the body is
   switched off (and the step is "placed").
 
-Contacts with the level do not make a try fail (they join no other body) (**derived**); how the step alone treats the
-level geometry is `contacts`' and the common step's (**believed**: as in the world step).
+The physics step of a sub-move is the body's alone and differs from the world's [W3, W8]:
+
+- its collision pass is only the pass with other objects (`contacts` 1.1, item 2): no motion rays and no pass with
+  the level. So the level does not hold the body during a try: its sub-moves pass through the level's geometry, and
+  the level neither makes a try fail nor acts on it;
+- none of the common step of character bodies runs (`movement` 6.1 – 6.3, `cform` 5.4, 6.2 – 6.4): no drive, side or
+  down force, speed cap or drag, no rotation reset, no airborne or climbing rules. The library steps the body's
+  group with the velocity set, its gravity off and the contacts of the pass that joined no other body (those with
+  objects without bodies, `contacts` 2.3, item 7) (**derived**);
+- after the step the body's box and its entry in the physics objects' index are updated, and it is marked to be
+  collided again.
 
 ### 3.4 The drive
 
@@ -173,15 +215,68 @@ When the try fails, the body is driven by the common step of character bodies (`
 - **speed limit** `v_max` = *v* (the walking speed), not `0.1 × |a|`;
 - **acceleration** `a_k` = the horizontal unit direction (y = 0) toward the path, accepted without the player's filter
   of `movement` 6.1 (every value replaces `a_k`); a non-zero direction switches the body on [W4, W4c];
-- the direction: when the previous step was "placed", toward the next point of the path from the current point (the
-  last point: from the body's feet), horizontally; otherwise toward a travel point on the path found by a search from
-  the body's feet (its rule is **unestablished**); with no path points, 0 and *v* = 0 [W4].
+- the direction [W4, W9]:
+  - with no path points: 0, and the speed limit 0;
+  - when the previous step was "placed": toward the next point of the path from the current point (the last point:
+    from the body's feet), horizontally; the kept travel point (below) becomes the body's feet and the kept index
+    the path's current point;
+  - otherwise, on a path of one point: 0, and the speed limit 0; the kept travel point becomes that point;
+  - otherwise (two or more points): the **travel-point search** below gives a travel point, its index and its kind
+    (inside a segment or at a point); the path's current point and the kept index become that index; the direction
+    is the kind's (below); when *v* is practically 0 (within 10⁻⁷) it is 0;
+  - then its vertical part is dropped and it is made unit.
+
+**The travel-point search** [W9, W9a]. With `q` the body's feet, `k` the kept index (0 at first), `n` the number of points
+`P_0 … P_(n−1)`, segment `i` from `P_i` to `P_(i+1)` with unit direction `t_i`, and the reach `D` = 2 × the distance
+from `q` to the travel point kept by the previous drive; the best distance starts infinite, and a candidate is taken
+only when it is nearer to `q` than the best so far (strictly), its distance, point, index and kind then kept with the
+segment's `t` as the **path direction**:
+
+1. When `k < n`, **upward**: for `i = k, k + 1, …` while `i < n − 1`, with `s = (q − P_i)·t_i` and
+   `e = (q − P_(i+1))·t_i`:
+   - `s ≥ 0` and `e ≥ 0` (`q` beyond the segment): the mark *passed* is set; the search stops if
+     `|q − P_(i+1)| > D`;
+   - `s ≥ 0` and `e < 0`: the foot `F = P_i + s·t_i` is a candidate (index `i`, inside a segment); the search stops if
+     `|q − F| > D`;
+   - `s < 0` (`q` before the segment): `P_i` is a candidate (index `i`, at a point) if *passed* is set; the search
+     stops if `|q − P_i| > D`; *passed* is cleared.
+
+   *Passed* is set at the start. If the loop ran to its end and the best is still infinite, the travel point is
+   `P_(n−1)` (index `n − 1`, at a point).
+2. When `k < n`, **downward**: for `i = k, k − 1, …` while `i > 1`, segment `P_(i−1)` to `P_i` with unit direction
+   `t`, `s' = (q − P_i)·t`, `e' = (q − P_(i−1))·t`:
+   - `s' ≤ 0` and `e' ≤ 0` (`q` before the segment): *passed* is set; the search stops if `|q − P_(i−1)| > D`;
+   - `s' ≤ 0 < e'`: the foot `F = P_i + s'·t` is a candidate (index `i − 1`, inside a segment); the search stops if
+     `|q − F| > D`;
+   - `s' > 0` (`q` beyond the segment): `P_i` is a candidate (index `i`, at a point) if *passed* is set; the search
+     stops if `|q − P_i| > D`; *passed* is cleared.
+
+   *Passed* is set at the start. If the loop ended at `i = 1` and the best is still infinite, the travel point is
+   `P_1` (index 1, at a point).
+3. If the best distance is then above `D` (always when `k ≥ n`), the **whole path**: as the upward search for
+   `i = 0 … n − 2`, without stopping and keeping the best found so far; if the best is still infinite, `P_(n−1)`
+   (index `n − 1`, at a point).
+
+In a fallback the path direction is the `t` of the last segment examined, (0, 0, 1) if none was.
+
+**The direction by kind** [W9b], with `w` = travel point − `q`, `L = |w|`, `ŵ = w / L`, `r` the body radius, and
+`κ` = 0.5 when `L > r`, else 0.5 · `L`:
+
+- the **tangent** `T`, from the path direction `v` and the found index `i`: if the horizontal length of `v` (its x
+  and z) is at least 0.1, `T = v`; else if it is at least 10⁻⁵, `T` is `v`'s horizontal unit vector; else, if `i`
+  is the last point, `T = v`, otherwise `v` becomes the unit direction of the segment from `P_i` to `P_(i+1)`, `i`
+  the next index, and the test repeats;
+- inside a segment: `T` when `L < 10⁻⁵`; else `T + κ·ŵ`, made unit;
+- at a point: `T` when `L < 10⁻⁵`; else `ŵ` at the last point; else `T` when `ŵ`'s horizontal length is below
+  10⁻⁵; else `m + κ·ŵ`, made unit, where `m` is (`ŵ.z`, 0, `−ŵ.x`) made unit and reversed when its scalar product
+  with `T` is negative.
 
 So the driven body accelerates at the drive of `movement` 6.2 (25 m/s² on flat ground at traction 1) up to *v* and
 slides along walls with friction 0, like the player's (**derived**). Then the movement keeps, for the creature, the
-body's reported velocity, its speed, its environment (2 while airborne; else 1 in either of two movement states
-of the body, **believed** to be climbing; else 0), the kept impact speed and the damage fraction of PH-12; "placed" is
-cleared [W4].
+body's reported velocity, its speed, its environment (2 while airborne; else 1 while the body's climbing state,
+`climbing` 2.2, is *climbing up* or *climbing down*: the climbing rules belong to the common step and so run for
+a creature's body too; else 0), the kept impact speed and the damage fraction of PH-12; "placed" is cleared
+[W4, W10].
 
 ### 3.5 A pending push
 
@@ -194,12 +289,11 @@ not count (3.2).
 
 When the walking step does not move the creature (movement disabled, no path, the path finished or not up to date,
 or speed 0), its reported speed is 0 and, if the body is active or a push is pending, the body is driven (3.4) with
-speed 0: with no path points, or on a path of two or more points when the previous step was not "placed", the
-direction is 0 too, and the body stops by its contacts' friction; otherwise the direction is toward the path with a
-speed limit of 0, and on the ground its velocity is set to 0 after each step (`movement` 6.3) (**derived**); its
-position is then the body's [W1b, W4].
-**Disputed in review:** on a path of exactly one point when the previous step was not "placed", the direction is 0
-as well (not toward the path), with a speed limit of 0.
+speed 0: with no path points, or whenever the previous step was not "placed", the direction is 0 too (on a path of
+two or more points the travel-point search still runs and sets the path's current point), and the body stops by its
+contacts' friction; otherwise the direction is toward the path with a speed limit of 0, and on the ground its
+velocity is set to 0 after each step (`movement` 6.3) (**derived**); its position is then the body's
+[W1b, W4, W9].
 
 ## 4. Contacts
 
@@ -213,6 +307,10 @@ material) [K1]. Its object callback then (`pbc` 3.4) [K1, K2]:
   along a path), **airborne** (`cform` 6.4: set by the departure rule and by a jump) or a **jump is in progress** (from
   the step that applies a requested jump until the jump ends); these are the two further states of `pbc` 3.4;
 - when both geometries belong to character bodies, sets its touch flag and clears its obstacle contact for the step.
+
+Pass-through level triangles (`cform` 3.2) never hold the body, those of an actor-obstacle material included: that
+flag is read only by the player's object callback, which makes such contacts for the player; a creature's callback
+leaves a pass-through contact not made [K3].
 
 The impact by energy and by velocity are recorded for it as for the player (`pbc` 5.1 – 5.3), with its own mass and
 damage factor; their use is PH-12's.
@@ -280,7 +378,8 @@ objects (lifting, holding, throwing: the other `Tele_*` keys) is not part of thi
 
 ## 6. Dependencies outside this specification
 
-- The travel-point search of the drive (3.4); the distance measure of the nearest-object query (3.2).
+- When the engine refreshes an object's sphere in its spatial index, and the spheres of classes that report their
+  own (3.2).
 - Which hits leave a push pending and how the body takes it (3.5; PH-9).
 - What the crash speeds and kept impact cause (PH-12); the death shell (PH-15).
 
@@ -300,20 +399,21 @@ objects (lifting, holding, throwing: the other `Tele_*` keys) is not part of thi
   in progress (4.1).
 - `pbc` 3.5 and its review note: a stalker's body radius is 0.35, below 0.825, so the switch to type 1 holds (4.2);
   the other creature's mark is read by nothing (4.3); how the requested type becomes the type (4.3).
+- `cform` 3.2 ("the player is blocked, other bodies pass"): a creature's body is not held by actor-obstacle
+  triangles (4.1).
 - `walk` 6.1 step 3: "the body moves it, considering objects within 2 m (2.5 m when active)" is section 3; the review
   note on its step 2 ("unless the stalker's body is active in a state in which it keeps moving"): the state is a jump
-  requested or in progress, or the body's gravity switched off, the same test as 3.2, item 3 [W1a].
+  requested or in progress, or the body's gravity switched off, the same test as 3.2, item 5 [W1a].
 
 ## 9. Worked example: novices at the Rookie Village campfire
 
 A novice stalker of `l01_escape` walking to its seat (`walk` 7) at 1.8 m/s (**derived**):
 
 - its body is made when it comes online: `r` = 0.35, mass 80 kg, the shapes of section 7;
-- each frame, with nothing within 2 m of its next position (2.5 m while its body is active), it is placed there and
-  its body switched off; next to the campfire's other novices, the player or physics objects it tries the move as
-  section 3.3, and if another body joins it, it is driven at up to 1.8 m/s along the path, sliding along the obstacle with friction 0;
-  **Disputed in review:** the 2 m (2.5 m) are measured from the query centre of 3.2, item 1 (its position at the
-  start of the step or the last path point the step passes), not from its next position;
+- each frame, with no object's sphere within 2 m (2.5 m while its body is active) of its position at the step's
+  start (or of the last path point the step passes), it is placed at its next position and its body switched off;
+  next to the campfire's other novices, the player or physics objects it tries the move as section 3.3, and if
+  another body joins it, it is driven at up to 1.8 m/s along the path, sliding along the obstacle with friction 0;
 - when one of its shapes reaches the player's kind-0 cylinder (radius 0.55 about the player's axis, 0.35 to 2.15 m
   above the player's feet), it is switched to type 1, after which the player's kind-1 cylinder holds the player away
   from it (`pbc` 3.5).
@@ -322,9 +422,11 @@ A novice stalker of `l01_escape` walking to its seat (`walk` 7) at 1.8 m/s (**de
 
 - Any use of box 1 for these bodies (1.2).
 - That the field tested at making is the parent; that the attach events are attaching and detaching (2.1, 2.2).
-- The distance measure of the nearest-object query (3.2); how the step alone treats the level geometry (3.3).
-- Which material the body is given (2.1); the further condition at death (2.2); that environment 1 is climbing (3.4).
-- The travel-point search (3.4); which hits leave a push pending (3.5).
+- That the id field tested for an old corpse is the story id (2.2).
+- When the engine refreshes an object's sphere; the spheres of classes that report their own; that the stalkers'
+  and player's addition is the item in hand (3.2).
+- The kept travel point before the first drive (3.4).
+- Which hits leave a push pending (3.5).
 - That no writer raises the count of the player's list; the fit test of the type routine (4.3).
 - That the burer's centre is its enemy; that the monster's list holds its telekinesis objects (5).
 - The poltergeist's retry before its visibility test (5).
@@ -333,24 +435,23 @@ A novice stalker of `l01_escape` walking to its seat (`walk` 7) at 1.8 m/s (**de
 
 - Date: 2026-12-02.
 - Edition: S.T.A.L.K.E.R.: Shadow of Chernobyl, Russian edition (GOG), archives `gamedata.db0` … `gamedata.dbd`
-  (merged view); binary `bin\xrGame.dll`.
-- Data examined: the configuration tree from `config\system.ltx` (every creature section, the burer and poltergeist
-  sections' `Tele_*` keys), `spawns\all.spawn` (every record's custom data), the class registrations of the scripts.
+  (merged view); binaries `bin\xrGame.dll` and `bin\XR_3DA.exe`.
+- Data examined: the configuration tree from `config\system.ltx` (every creature section with its `material`, the
+  burer and poltergeist sections' `Tele_*` keys, `[monsters_common]`), `gamemtl.xr` (material names),
+  `spawns\all.spawn` (every record's custom data), the class registrations of the scripts.
 - Analysis: static analysis of `bin\xrGame.dll` (headless decompilation and instruction listings with Ghidra) of the
   creatures' section loading, the making, switching and destroying of their bodies and its callers, the walking step
   and its object gathering, the try of a move and the step of one object alone, the drive along a path and the pending
   push, the common character step's flags, the other creatures' contact callback, the spacing type routines and their
   callers, the burer's and poltergeist's telekinesis gathering and key loading, the shell and element queries they
-  use; type information of the binary's classes; constants read from the binary. No execution or debugging; the game
-  was not run. The checks in `checks/character-bodies/` reproduce every fact.
+  use, the creatures' material keeper and their corpse rule, the travel-point searches and directions of the drive,
+  the contact callbacks' material tests; of `bin\XR_3DA.exe` the nearest-object query, the objects' spheres and
+  their collidable mark; type information of the binaries' classes; constants read from the binaries. No execution
+  or debugging; the game was not run. The checks in `checks/character-bodies/` reproduce every fact.
 - No leaked source code, derived projects or third-party documentation of the engine were used.
 
 ## Gaps found in review
 
-- The walking step (3.2) does nothing when the frame time is below 10⁻⁵ s; and when, after passing path points, the
-  distance to the next point is below 0.001 m at the path's end, the creature is put on the last point passed, the
-  path is marked at its last point and the reported speed is 0, without the body being placed, tried or driven.
-- After the walking step (3.2) the reported speed is the mean of *v* and the path distance the step planned divided
-  by the frame time; then, when the path is at its last point and the test of 3.2, item 3 (body active and a jump
-  requested or in progress or gravity off) does not hold, the kept velocity and the body's velocity are set to 0
-  and the reported speed to 0.
+- The movement is made with "placed" set, so a creature's first drive takes the "placed" branch of 3.4, which sets the
+  kept travel point (the body's feet) before any travel-point search uses it (**believed**: nothing else clears
+  "placed" before the first drive).
