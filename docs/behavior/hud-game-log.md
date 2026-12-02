@@ -22,6 +22,10 @@ Builds on (not repeated):
   `get_texture_info` (5), the "has no entry" log line (6).
 - `docs/behavior/pda-window.md` (`PW`): the PDA's new-content marks (2.4) and the HUD's flashing PDA icon (2.5).
 - `docs/behavior/inventory-screen.md` (`IS`): what opening a screen over the level does to the HUD (1.3).
+- `docs/behavior/options-screens.md` (`OS`): the vertical scroll bar of the `default` profile (4.8);
+  `docs/behavior/save-load-screens.md` (`SL`): how its track and box pictures are drawn (3.5).
+- `docs/formats/sav.md` (`SAV`): the level-change save and restart (1.2), loading a saved game (11.2).
+- `docs/behavior/game-news.md` (`GN`): `send_tip` (5.1).
 - `docs/behavior/pda-scope.md` PD-11 (`game-news`, not yet specified): the player's news list, which the same
   delivery fills; `docs/behavior/hud-scope.md` spec 2 (`hud-visibility`, not yet specified): the HUD flags and
   the indicators switch in general; spec 12 (`hud-pda-indicators`): the flashing PDA icon and new-contact sounds.
@@ -95,6 +99,10 @@ bottom_indent 0, vert_interval 3, inverse_dir 1, flip_vert 0, always_show_scroll
 lines are taller than the list), scroll_profile `default` (`UL` 9.1) [L1, L3d]. The log list lays out and draws
 its lines as `UL` 9.1 says (lines are its items); its own behaviour is only its update (4) [L3c].
 
+Setting the list up also makes its **scroll bar** (4.4): a vertical scroll bar of the profile `default`, as long
+as the list is high (270) and as wide as the profile's `height` attribute (16 in `config\ui\scroll_bar.xml`), at
+the list's right edge: (784, 0) in the list, absolute (799, 365)–(815, 635) [L15, L15b].
+
 ### 2.2 Drawing
 
 Each time the HUD draws its windows [L11b]:
@@ -112,12 +120,36 @@ log is still drawn without the other indicators; while the PDA is open it is not
 and the two HUD flags, and what the flags mean, is spec 2's.
 
 The log list draws as `UL` 9.1: its lines clipped to its rectangle, and its scroll bar only when always_show_scroll
-is set or the lines are taller than the list [L11e].
+is set or the lines are taller than the list [L11e]. The scroll bar is drawn after the lines, so over them [L15e].
 
 ### 2.3 Update
 
 The messages window, and so the log list (4), is updated on every update of the HUD, whatever is drawn and
 whichever screen is open [L11]. (**Believed** once per frame, as the HUD's update is its per-frame step.)
+
+### 2.4 Lifetime: loading and level changes
+
+The HUD, and with it the messages window and the log list, outlives the level:
+
+- Loading a level uses the HUD that exists and makes one only when there is none [L16]. Loading a HUD that
+  already has its interface keeps that interface, the messages window included, and only connects it to the new
+  level's game [L16b]. The messages window is made only when the HUD's interface is made (2.1) [L16b].
+- The HUD is destroyed only when the program ends, and when a game is started whose **game type** differs from
+  the previous game's: the game type is the second part of the server options split at `/` (lower-cased), e.g.
+  `single` in `all/single/alife` and in `<name>/single/alife/load` [L16c, L16d] (**believed** for the game
+  library, which was searched for a destruction of the HUD and has none [L16e, L16g]).
+- Leaving a game (back to the title menu) destroys the level, not the HUD [L16e]. A level change restarts the
+  server with options of game type `single` (`SAV` 1.2); loading a saved game either does the same or reloads in
+  place without starting a game (`SAV` 11.2) [L16h]. The in-place reload's removal of the level's objects sets up
+  again the main HUD window and the single-play screens, not the messages window [L16e].
+- Nothing removes the log's lines except the log list's update (4.2): no routine of the messages window empties
+  the list [L16f].
+
+So in single play the log's lines survive loading a saved game (both ways), changing level, and leaving for the
+title menu and then starting or loading a single-play game. They keep their places in the list, and their fade
+(4.1) runs on the interface clock, which goes on during the loading (`CA` 4.2) [L16h]: a line whose show time and
+fade ended meanwhile is removed by the log's first update afterwards (4.2). Whether the log is updated or drawn
+while the title menu or the loading screen is shown is not established here.
 
 ## 3. From news item to line
 
@@ -153,14 +185,20 @@ loading a saved game.
   path (`UL` 5.2), with shader `hud\default`; then the picture's texture rectangle is set to (*n*₁, *n*₂) –
   (*n*₁ + *n*₃, *n*₂ + *n*₄) pixels, replacing any rectangle of the id [L7, L5d]. So the four numbers are read as
   x, y, width, height (`WF` 5.2: `get_texture_info` gives them in that form).
+- **Icon without a texture name.** When the news item has no texture name, the icon is given none [L17]. On
+  hardware with pixel shader model 2.0 or higher (the test `UL` 6.3 states for the choice of `hud\movie`), setting
+  up the icon's texture first looks for `textures\<name>.ogm`, and that lookup reads the characters of the absent
+  name through a null pointer [L17b]: an access violation, which crashes the program (**believed**: no handler for it was traced;
+  the game was not run). On other hardware the outcome is **unestablished**. Whether a script can give
+  `give_game_news` no texture name is **unestablished**; every shipped call gives `ui\ui_iconsTotal` [L17c].
 - **Show time.** The news item's show time *S* in milliseconds (`P` 7.1: 5,000 when `give_game_news` was given 0),
   converted to a single [L6].
 
 ### 3.3 The line's elements and size
 
 A line is a static element (`UL` 5) with no picture and no text of its own. It is made at (0, 0) with width
-*W* = the list's width (800), less the scroll bar's width when always_show_scroll is set or the lines currently
-laid out are taller than the list, less right_ident and left_ident (both 0); height 10 [L6b]. It is set up from
+*W* = the list's width (800), less the scroll bar's width (16, 2.1) when always_show_scroll is set or the lines
+currently laid out are taller than the list, less right_ident and left_ident (both 0); height 10 [L6b, L15c]. It is set up from
 `maingame_pda_msg.xml`, attaching three statics in this order (`UL` 4.3: later on top) [L6d]:
 
 1. `icon_static`: (0, 3), 49 × 29, `stretch` on, so the icon's texture rectangle is drawn at 49 × 29 (`UL` 5.3);
@@ -175,7 +213,8 @@ Then [L7b, L7c]:
   (0 by default);
 - the line's height becomes max(29, *H*), the icon's height and the text static's.
 
-The line's width *W* does not change after it is made. With the shipped data and no scroll bar, *W* = 800.
+The line's width *W* does not change after it is made. With the shipped data, *W* = 800, or 784 for a line made
+while the scroll bar is shown (4.3).
 
 The text is drawn in complex mode (`TF` 4.3): its colour codes and `\n` sequences apply; the text static's colour is
 white, so text before the first code and after `%c[default]` is white.
@@ -230,13 +269,27 @@ lines from *i* to the newest satisfy Σ (*h*ⱼ + 3) ≤ 273; so step 4 of 4.2 d
 need more than that. With every line 32 high, at most 7 lines are shown (7 × 35 = 245; 8 × 35 = 280 > 273).
 
 The block can be up to 273 units high while the list is 270, i.e. taller than the list by up to 3 units (e.g.
-three lines of 29 and five of 32: 271). Then the scroll bar is drawn (`UL` 9.1, always_show_scroll 0), and a line
-made while it is so is narrower by the scroll bar's width (3.3). The scroll bar's look (`scroll_profile`
-`default`) and width are not specified here (`UL` 9.1).
+three lines of 29 and five of 32: 271). Then the scroll bar is drawn (`UL` 9.1, always_show_scroll 0; 4.4), and a
+line made while it is so is narrower by the scroll bar's width, 16 (3.3).
 
 The icon extends 3 units below its line when the line's height is 29 (icon at y 3 to 32); the newest such line's
 icon is then cut at the list's bottom by the list's clipping (`UL` 4.3, 9.1) (**believed**, from `UL`; with
 `letterica16` at 1024 × 768 every shipped news line has two text lines, *H* = 32, so it does not arise there). **Disputed in review:** that every shipped news line has exactly two text lines is unbacked: the shipped texts have a title, a line break and a text, so at least two (*H* ≥ 32, and the conclusion holds), but the wrapping of the text after the break was not checked, and long tip texts (e.g. `tips_esc_trader_about_anomalies`, about 80 characters) may wrap to more lines.
+
+### 4.4 The scroll bar
+
+The log list's scroll bar (2.1) is the vertical scroll bar of the profile `default` that `OS` 4.8 describes, with
+*t* = 16 and *H* = 270: arrows `ui_scroll_btn_up` at its top and `ui_scroll_btn_down` at its bottom, the track
+`ui_scroll_back` between them and the box `ui_scroll_box` (their pictures drawn as `OS` 4.8 and `SL` 3.5 state)
+[L15, L15b]. It is shown while the block of lines (4.3), of height *B*, is taller than the list (2.2).
+
+Its value model is `OS` 4.8's, set after every layout of the list [L15d]: minimum 0, maximum trunc(*B*), page
+trunc(270) = 270, step 27; the position is how far the block reaches above the list's top, trunc(*B* − 270), or 0
+when the block is not taller than the list (it is kept within [0, maximum − page + 1]). The box's length and
+place follow from these by `OS` 4.8. Example: a block of 273 gives maximum 273 and position 3, the largest
+position allowed being 4. The lines are placed by the layout (4.3), not by the position.
+
+Whether the scroll bar's arrows, box or the mouse wheel do anything during play is **unestablished**.
 
 ## 5. Other kinds of lines
 
@@ -266,6 +319,19 @@ in grey (160, 160, 160), a line break, then the text in white (`TF` 4.3).
 (332, 893), `ecolog` (498, 0) [L13c]. While the player is talking, the calls of the second row other than `send_treasure`'s
 call `give_talk_message` instead (the talk screen's, `hud-scope` 1.7) and add no line [L13g].
 
+`send_tip(actor, news_id, timeout, sender, showtime, sender_id)` sends nothing, adds no line and plays no sound
+(it returns false before its sounds) [L18]:
+
+- when it is given no `news_id`;
+- when it is given a `sender_id`, the simulation has a story object with that story id, that object is online and
+  the scripts' wound check finds it heavily wounded (its wounded logic has a current wound state) [L18];
+- when, for such a story object (online or not), its `alive()` equals the number 1 [L18]. `alive()` gives a
+  boolean, which never equals a number in the script language, so this test never stops a tip, a dead sender's
+  included (`GN` 5.1) [L18b].
+
+Without a `sender_id`, or when the simulation or the story object is missing, these tests are skipped [L18]. The
+`sender` argument (the icon's sender, `default` when absent) is not tested.
+
 ## 7. Worked example
 
 `send_treasure` (called by `treasure_manager`) at 1024 × 768 [L13d, L13e, L13f]: news text
@@ -293,30 +359,36 @@ call `give_talk_message` instead (the talk screen's, `hud-scope` 1.7) and add no
 - The x87 precision of the removal test (4.2).
 - That a line's icon can be cut at the list's bottom (4.3).
 - That the anti-cheat messages never occur in single play (5).
-- Whether lines survive loading a saved game or changing level (the log is made with the HUD; when the HUD is made
-  again is not established here) (3.1).
-- The scroll bar's width (4.3).
+- That the game library never destroys the HUD (2.4).
+- Whether the log is updated or drawn while the title menu or the loading screen is shown (2.4).
+- That an icon without a texture name crashes the program on hardware with pixel shader model 2.0 or higher; its
+  outcome on other hardware; whether a script can give no texture name (3.2).
+- Whether the scroll bar reacts to the mouse or the wheel during play (4.4).
 
 ## Provenance
 
 - Date: 2026-12-02.
 - Edition: S.T.A.L.K.E.R.: Shadow of Chernobyl, Russian edition (GOG), archives `gamedata.db0` … `gamedata.dbd`
-  (merged view); binaries of `bin\` (`xrGame.dll` analysed; all searched for names).
+  (merged view); binaries of `bin\` (`xrGame.dll`, `XR_3DA.exe` and `xrCore.dll` analysed; all searched for
+  names).
 - Data examined: `config\ui\messages_window.xml`, `maingame_pda_msg.xml`, `news.xml`, `news_templates.xml`,
-  `ui_iconstotal.xml`; `config\system.ltx` (`[maingame_ui]`); the string tables of `config\text\rus\`; `lanims.xr`
-  (`ui_main_msgs_short`); the shipped scripts (`news_manager`, `mob_remark`, `treasure_manager`, `_test`,
-  `test_heli_2`, `lua_help`); the archive listing.
+  `ui_iconstotal.xml`, `scroll_bar.xml`; `config\system.ltx` (`[maingame_ui]`); the string tables of
+  `config\text\rus\`; `lanims.xr` (`ui_main_msgs_short`); the shipped scripts (`news_manager`, `mob_remark`,
+  `treasure_manager`, `xr_wounded`, `_g`, `_test`, `test_heli_2`, `lua_help`); the archive listing.
 - Analysis: static analysis of `bin\xrGame.dll` (headless decompilation and instruction listings with Ghidra;
-  vtables from its run-time type information): the HUD's construction, update and drawing; the messages window's
-  set-up; the scroll list's attribute reading, layout, update and drawing and the log list's own update; the news
-  item's construction, delivery, queue and its sort; the line text's construction; the line's construction, set-up,
-  icon, text and size; a static's colour-animation update and the line's colour forwarding; the other log line
-  makers and their owners; the readers of `news.xml`. Constants read from the binary. No execution or debugging; the
-  game was not run.
+  vtables from its run-time type information; imports from its import table): the HUD's construction, load,
+  disconnect step, update and drawing; the messages window's set-up and routines; the scroll list's attribute
+  reading, scroll bar set-up, layout, scroll range, update and drawing and the log list's own update; the scroll
+  bar's set-up; the news item's construction, delivery, queue and its sort; the line text's construction; the
+  line's construction, set-up, icon, text and size; the icon's texture set-up; a static's colour-animation update
+  and the line's colour forwarding; the other log line makers and their owners; the readers of `news.xml`; the
+  level's network messages that restart or reload the game; the removal of a level's objects. Static analysis of
+  `bin\XR_3DA.exe` (the level's load, the game start and disconnect, the HUD's global and its destruction) and of
+  `bin\xrCore.dll` (the file lookup with an extension). Constants read from the binaries. No execution or
+  debugging; the game was not run.
 - The checks in `checks/hud-game-log/` (`checks.py`) reproduce every fact.
 - No leaked source code, derived projects or third-party documentation of the engine were used.
 
 ## Gaps found in review
 
-- What a line's icon shows when the news item has no texture name (the line maker passes none on to the icon); not described.
-- `send_tip` sends nothing when it is given no news id, or when its sender is named and that character is online and heavily wounded, or when the result of its sender's `alive()` equals 1 (a script test whose outcome for a dead sender was not established); these conditions are not described in section 6.
+- Leaving a game (2.4) also clears a flag of the HUD without which the HUD's update (2.3) and its drawing (2.2) do nothing, so the log is neither updated nor drawn from then on until the flag is set again; when it is set again (believed: when the next level's game is connected) is not described.
