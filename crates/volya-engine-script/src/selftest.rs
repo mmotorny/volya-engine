@@ -73,6 +73,7 @@ pub mod services;
 pub mod simulation;
 pub mod simulation_objects;
 pub mod smart_terrain_jobs;
+pub mod smart_terrains;
 pub mod sound;
 pub mod stalker_planner;
 pub mod story;
@@ -187,6 +188,9 @@ pub fn check() -> Result<(), String> {
         fail(e);
     }
     if let Err(e) = smart_terrain_jobs::check() {
+        fail(e);
+    }
+    if let Err(e) = smart_terrains::check() {
         fail(e);
     }
     if failures.is_empty() {

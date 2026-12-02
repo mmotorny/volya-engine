@@ -1882,6 +1882,22 @@ mod smart_terrain_jobs {
     }
 }
 
+/// The smart terrains' engine checks, one test per section of
+/// docs/behavior/smart-terrains.md (all of them run in [`selftest`] too,
+/// on every target).
+mod smart_terrains {
+    use crate::selftest::smart_terrains::SECTIONS;
+
+    #[test]
+    fn every_section() {
+        let failures: Vec<String> = SECTIONS
+            .iter()
+            .filter_map(|(what, f)| f().err().map(|e| format!("{what}: {e}")))
+            .collect();
+        assert!(failures.is_empty(), "{}", failures.join("\n"));
+    }
+}
+
 /// The in-game interface's checks, one test per section of
 /// docs/behavior/script-api-in-game-interface-hud.md (all of them run in
 /// [`selftest`] too, on every target).

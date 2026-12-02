@@ -7,9 +7,12 @@
 //! the shipped scripts' replacements) and the rule, evaluated once at the
 //! start positions (6.5.3).
 //!
-//! No scripts run here. The scripts' inputs at a New Game are taken as
-//! section 9.1 states them: no job-online value is set, the actor holds no
-//! information portion, so no `[spawner]` condition holds.
+//! No scripts run here. Without them, the scripts' inputs are taken as
+//! section 9.1 states them for a New Game: the job-online value the record
+//! holds, the actor holds no information portion, so no `[spawner]`
+//! condition holds. Once the scripts run, the switch pass takes their
+//! replacements instead (smart-terrains.md 9, 10.3:
+//! [`crate::simulation::Simulation::set_scripted_switching`]).
 
 use std::io;
 
@@ -29,6 +32,8 @@ pub const STATE_SWITCH_OFFLINE: u32 = 0x04;
 pub const LAMP_FIRST_RENDERER: u16 = 0x04;
 /// … for the second renderer.
 pub const LAMP_SECOND_RENDERER: u16 = 0x08;
+/// Job-online mode meaning true (smart-terrains.md 9).
+const JOB_ONLINE_TRUE: u8 = 0;
 /// Job-online mode meaning "not set" (9.1: 2 in every record).
 const JOB_ONLINE_NOT_SET: u8 = 2;
 /// Job-online mode followed by a condition list.
@@ -162,6 +167,31 @@ impl Candidate {
             },
             job_online: job_online(o),
             spawner: has_spawner(&o.object_block().custom_data),
+        }
+    }
+
+    /// What the engine's own predicates read of `record` (6.5.2), without
+    /// the scripts' inputs (its job-online value and `[spawner]` section):
+    /// a scripted class's base predicates, read at each call.
+    pub fn engine_of(record: &ObjectRecord) -> Self {
+        let o = &record.object;
+        Self {
+            kind: record.kind(),
+            scripted: Scripted::None,
+            position: record.header.position,
+            has_parent: record.header.parent_id != 0xFFFF,
+            state_flags: o.object_block().state_flags,
+            health: o.creature().map(|c| c.health),
+            rounds_left: match o {
+                Object::Ammunition(a) => Some(a.rounds_left),
+                _ => None,
+            },
+            lamp_flags: match o {
+                Object::HangingLamp(l) => Some(l.light_flags),
+                _ => None,
+            },
+            job_online: None,
+            spawner: false,
         }
     }
 
@@ -300,20 +330,29 @@ pub fn switched(
     }
 }
 
-/// A stalker's or monster's job-online value: `None` when not set. Modes
-/// 0 and 1 are taken for false and true, and a condition list for false
-/// (our reading and choice: 6.5.4 names the values, not their codes,
-/// and no record at a New Game has one set).
+/// A stalker's or monster's job-online value as its record holds it:
+/// `None` when not set. The saved byte is 0 true, 1 false, 2 none, 3 a
+/// condition list (smart-terrains.md 9). A condition list holds when the
+/// scripts evaluate it, which they do in their own replacements (the app's
+/// switch pass takes those, [`crate::simulation::Simulation::set_scripted_switching`]);
+/// without the scripts it is taken for false (our choice: no information
+/// portion is held without them).
 fn job_online(object: &Object) -> Option<bool> {
     let script = match object {
         Object::Stalker(s) => s.script.as_ref(),
         Object::Monster(m) => m.script.as_ref(),
         _ => None,
     }?;
-    match script.job_online.as_ref()?.mode {
+    job_online_of(script.job_online.as_ref()?.mode)
+}
+
+/// The job-online value of saved byte `mode` ([`job_online`]).
+fn job_online_of(mode: u8) -> Option<bool> {
+    match mode {
+        JOB_ONLINE_TRUE => Some(true),
         JOB_ONLINE_NOT_SET => None,
         JOB_ONLINE_CONDITION_LIST => Some(false),
-        m => Some(m == 1),
+        _ => Some(false),
     }
 }
 
@@ -385,6 +424,16 @@ mod tests {
         assert!(SwitchDistances::read(&ltx::parse(b"[alife]\n").unwrap()).is_err());
         assert!(has_spawner("[spawner]\ncond = {+esc_dog_spawn}\n"));
         assert!(!has_spawner("[logic]\nactive = walker\n"));
+    }
+
+    #[test]
+    fn job_online_bytes() {
+        // smart-terrains.md 9: 0 true, 1 false, 2 none, 3 a condition list
+        // (false without the scripts).
+        assert_eq!(job_online_of(0), Some(true));
+        assert_eq!(job_online_of(1), Some(false));
+        assert_eq!(job_online_of(2), None);
+        assert_eq!(job_online_of(3), Some(false));
     }
 
     #[test]

@@ -397,6 +397,39 @@ fn the_switch_rule() {
 }
 
 #[test]
+fn the_scripts_predicates_decide_the_switch() {
+    // smart-terrains.md 9: a member whose job-online value is true is
+    // online at the next switch pass whatever its distance, one whose value
+    // is false never; the scripts' server object answers the predicates.
+    // The first 9.9 m from the actor, beyond the online distance; the
+    // second where the actor stands.
+    let records = vec![
+        actor([0.0, 0.0, 7.0], 2, 10),
+        flesh(1, 1, 110, [7.0, 0.0, 0.0]),
+        flesh(2, 2, 10, [0.0, 0.0, 7.0]),
+    ];
+    let mut sim = simulation(records, config(3.0, 5.0));
+    let all = |sim: &Simulation| sim.switch_candidates().collect::<Vec<_>>();
+    assert_eq!(all(&sim), [(0, false), (1, false), (2, false)]);
+    // The job-online value true: off false, on true.
+    sim.set_scripted_switching(1, Some((true, false)));
+    // The value false: on false.
+    sim.set_scripted_switching(2, Some((false, true)));
+    assert!(sim.object(1).unwrap().may_switch_online());
+    let c = sim.update(START, 10.0, 5).unwrap();
+    assert_eq!(c.online, [0, 1]);
+    assert_eq!(all(&sim), [(0, true), (1, true), (2, false)]);
+    // Its job freed: the engine's own predicates again, by distance.
+    sim.set_scripted_switching(1, None);
+    let c = sim.update(START + SECOND, 10.0, 5).unwrap();
+    assert_eq!(c.offline, [1]);
+    sim.set_scripted_switching(2, None);
+    assert_eq!(sim.update(START + 2 * SECOND, 10.0, 5).unwrap().online, [2]);
+    // An object the simulation doesn't hold: nothing.
+    sim.set_scripted_switching(99, Some((true, false)));
+}
+
+#[test]
 fn level_list_registries_and_client_data() {
     let mut on_two = flesh(3, 4, 0, [0.0; 3]);
     on_two.object.object_block_mut().story_id = 77;

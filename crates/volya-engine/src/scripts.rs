@@ -486,7 +486,21 @@ pub fn creating_new_game(
         vertices: None,
     })?;
     let created = (scripts.scripts()).create_simulation_objects(&data.system, creation);
-    created.map_err(|f| override_fatal(scripts, f))
+    created.map_err(|f| override_fatal(scripts, f))?;
+    // smart-terrains.md 9, 10.3: the stalkers that joined and began a job
+    // during the post-registration step switch by its job-online value at
+    // the first switch pass (`st_loading_ai_objects`).
+    scripted_switching(scripts)
+}
+
+/// The scripted classes' switch predicates for the simulation's next
+/// switch pass (offline-simulation.md 6.5.4, smart-terrains.md 9;
+/// `Scripts::scripted_switching`): our placement, after the scripts' part
+/// of a frame, as the level's update runs the pass before it. A script
+/// error is fatal.
+fn scripted_switching(scripts: &mut GameScripts) -> Result<(), Error> {
+    let asked = scripts.scripts().scripted_switching();
+    asked.map_err(|f| override_fatal(scripts, f))
 }
 
 /// `st_client_spawning` (3.3 step 11.4), after the caption's own work
@@ -617,6 +631,10 @@ pub fn level_frame(
     if !paused {
         scheduled_updates(scripts, now as u32)?;
     }
+    // The next switch pass takes the scripted classes' predicates, the
+    // job-online values the smart terrains set meanwhile among them
+    // (smart-terrains.md 9; [`scripted_switching`]).
+    scripted_switching(scripts)?;
     let mut bodies = level.stalker_bodies(&data.system);
     let walked = (scripts.scripts()).client_updates_with(now as u32, paused, &mut bodies);
     walked.map_err(|message| Error {

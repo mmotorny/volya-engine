@@ -206,6 +206,28 @@ fn a_new_games_calls_into_scripts_before_the_first_frame() {
     // `generic_physics_binder` (script API L 8).
     let level = app.level().unwrap();
     let sim = level.simulation().unwrap();
+    // smart-terrains.md 10.3: `esc_shustryi` joined `esc_lager` in the
+    // post-registration step and began a job whose online value is true,
+    // so the first switch pass brought it online, 392.4 m from the player;
+    // `esc_vagon_wounded`'s job keeps it offline.
+    let by_name = |name: &str| {
+        (sim.objects())
+            .find(|o| o.record.header.name.as_str() == name)
+            .unwrap_or_else(|| panic!("{name}"))
+    };
+    let shustryi = by_name("esc_shustryi");
+    let terrain = shustryi
+        .record
+        .object
+        .monster_like()
+        .unwrap()
+        .smart_terrain_id;
+    assert_eq!(
+        sim.object(terrain).map(|t| t.record.header.name.as_str()),
+        Some("esc_lager")
+    );
+    assert!(shustryi.online, "esc_shustryi online by its job");
+    assert!(!by_name("esc_vagon_wounded").online);
     let online: Vec<(u16, Option<String>)> = (sim.level_list())
         .filter_map(|id| sim.object(id))
         .filter(|o| o.online && o.record.header.parent_id == NO_ID)

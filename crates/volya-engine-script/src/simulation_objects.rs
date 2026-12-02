@@ -607,6 +607,53 @@ impl Scripts {
         self.boolean_call(part, "can_switch_offline")
     }
 
+    /// The switch predicates of the objects the next switch pass visits
+    /// (offline-simulation.md 6.2 step 3) whose server object was made from
+    /// a script entry: `can_switch_online()` and `can_switch_offline()`
+    /// (5.6) asked in the order the rule of 6.5.3 asks them (an offline
+    /// object's *off* only when its *on* holds, an online object's *on*
+    /// only when its *off* holds), and handed to the simulation
+    /// ([`volya_engine_core::simulation::Simulation::set_scripted_switching`]),
+    /// so the shipped classes' replacements decide, the job-online value a
+    /// smart terrain set among them (offline-simulation.md 6.5.4,
+    /// smart-terrains.md 9). Our placement: asked between switch passes,
+    /// not during one, as the simulation is not held while scripts run (J
+    /// 5.9). Without a simulation, nothing.
+    pub fn scripted_switching(&mut self) -> Result<(), OverrideFailure> {
+        let ctx = self.simulation_context()?;
+        let Some(alife) = ctx.alife.clone() else {
+            return Ok(());
+        };
+        let visited: Vec<(u16, bool)> = {
+            let a = alife.borrow();
+            let Some(sim) = a.simulation.as_ref() else {
+                return Ok(());
+            };
+            sim.switch_candidates().collect()
+        };
+        let mut answers = Vec::new();
+        for (id, online) in visited {
+            let held = ctx.state.borrow().held.get(&id).copied();
+            let Some(held) = held.filter(|h| h.scripted) else {
+                continue;
+            };
+            let predicates = if online {
+                let off = self.can_switch_offline(held.part)?;
+                (!off || self.can_switch_online(held.part)?, off)
+            } else {
+                let on = self.can_switch_online(held.part)?;
+                (on, !on || self.can_switch_offline(held.part)?)
+            };
+            answers.push((id, predicates));
+        }
+        if let Some(sim) = alife.borrow_mut().simulation.as_mut() {
+            for (id, predicates) in answers {
+                sim.set_scripted_switching(id, Some(predicates));
+            }
+        }
+        Ok(())
+    }
+
     /// `used_ai_locations()` (3.3, 5.6).
     pub fn used_ai_locations(&mut self, part: EnginePart) -> Result<bool, OverrideFailure> {
         self.boolean_call(part, "used_ai_locations")

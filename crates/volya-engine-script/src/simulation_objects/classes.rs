@@ -617,7 +617,7 @@ fn set_flag(flags: &mut u32, bit: u32, on: bool) {
 /// The engine's predicates *on* and *off* (offline 6.5.2) with the first
 /// renderer in use.
 fn predicate(r: &ObjectRecord, online: bool) -> Result<bool> {
-    let candidate = Candidate::of(r);
+    let candidate = Candidate::engine_of(r);
     let m = candidate.renderer_match().map_err(|e| e.to_string())?;
     Ok(if online {
         candidate.engine_on(m)

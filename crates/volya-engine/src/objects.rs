@@ -60,10 +60,10 @@ pub struct LevelObject {
 
 /// The objects of `simulation`'s current level whose visuals the level
 /// loads: those of its list without a parent that are online, or for which
-/// the engine's *on* can hold (offline-simulation.md 6.5.2). The others
-/// never come online here: the scripts' replacements only make *on* false
-/// where the engine's is (offline-simulation.md 6.5.4; a job-online value
-/// set true by a smart terrain's script would not, but no script runs yet).
+/// the engine's *on* can hold (offline-simulation.md 6.5.2), or the
+/// scripts' *on* holds now (a job-online value true, smart-terrains.md 9).
+/// The others come online here only by a scripted *on* that changes later
+/// (TODO(#1828): their visuals then).
 /// Objects inside a container are left out (our choice: none on the level
 /// has one, offline-simulation.md 9.1).
 pub fn level_objects(simulation: &Simulation) -> Vec<LevelObject> {

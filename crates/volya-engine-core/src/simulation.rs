@@ -121,6 +121,10 @@ pub struct SimObject {
     pub uses_level_graph: bool,
     /// The switch predicates' inputs that do not change.
     candidate: Candidate,
+    /// The predicates `(on, off)` the scripts' server object last gave
+    /// (6.5.2, 6.5.4: a scripted class's replacements), taken instead of
+    /// [`Candidate`]'s ([`Simulation::set_scripted_switching`]).
+    scripted_switching: Option<(bool, bool)>,
     /// Stalkers and monsters: travel (section 7).
     pub travel: Option<Box<Travel>>,
 }
@@ -168,7 +172,8 @@ impl SimObject {
     /// or the electra artefacts' scripted rule, which does not test the
     /// engine's (6.5.4: true at night 50 m away or more).
     pub fn may_switch_online(&self) -> bool {
-        self.candidate.is_electra()
+        self.scripted_switching.is_some_and(|(on, _)| on)
+            || self.candidate.is_electra()
             || self
                 .candidate
                 .renderer_match()
@@ -458,6 +463,28 @@ impl Simulation {
         self.scheduled_by_scripts = true;
     }
 
+    /// The switch predicates `(on, off)` of object `id` as its scripted
+    /// server object answers `can_switch_online()` and
+    /// `can_switch_offline()` (6.5.2, 6.5.4; script API J 5.6), which the
+    /// switch pass takes from now on instead of its own reading of the
+    /// shipped scripts' replacements; `None` returns to that reading. So a
+    /// job-online value a smart terrain set (smart-terrains.md 9) switches
+    /// its member. Nothing for an object the simulation doesn't hold.
+    pub fn set_scripted_switching(&mut self, id: u16, predicates: Option<(bool, bool)>) {
+        if let Some(o) = self.objects.get_mut(&id) {
+            o.scripted_switching = predicates;
+        }
+    }
+
+    /// The objects the switch pass visits (6.2 step 3): those of the
+    /// current level's list without a parent, each with its online state.
+    pub fn switch_candidates(&self) -> impl Iterator<Item = (u16, bool)> + '_ {
+        (self.level_list.iter())
+            .filter_map(|id| self.objects.get(id))
+            .filter(|o| o.parent() == NO_ID)
+            .map(|o| (o.id, o.online))
+    }
+
     /// The scheduled objects due since the last call, in the order their
     /// updates are due (7.1), once [`Simulation::schedule_by_scripts`].
     pub fn take_scheduled(&mut self) -> Vec<u16> {
@@ -664,6 +691,7 @@ impl Simulation {
             spawn_index,
             uses_level_graph: uses_level_graph(&record),
             candidate: Candidate::of(&record),
+            scripted_switching: None,
             online: false,
             travel,
             record,
@@ -993,8 +1021,11 @@ impl Simulation {
                     }
                 }
                 let o = self.objects.get_mut(&id).expect("visited object");
-                let predicates = (o.candidate().predicates_in(&state, online, node))
-                    .map_err(|e| invalid(format!("{}: {e}", o.record.header.name)))?;
+                let predicates = match o.scripted_switching {
+                    Some(p) => p,
+                    None => (o.candidate().predicates_in(&state, online, node))
+                        .map_err(|e| invalid(format!("{}: {e}", o.record.header.name)))?,
+                };
                 let now_online = switched(online, predicates, d, &self.config.distances);
                 if !online && now_online {
                     self.switch_online(id, changes);
