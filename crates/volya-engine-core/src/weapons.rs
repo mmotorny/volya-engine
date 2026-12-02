@@ -37,6 +37,7 @@ pub mod firing;
 pub mod flight;
 pub mod impacts;
 pub mod knife;
+pub mod recoil;
 pub mod reloading;
 pub mod shot_effects;
 pub mod throwing;
@@ -47,6 +48,7 @@ pub use dispersion::{DispersionConfig, PdmFactors, PlayerAim, PlayerDispersion};
 pub use firing::{Bullet, FireConfig, FireEffect, FireFrame, FiringKind, Round, Trigger};
 pub use flight::{BulletFlight, FlightSettings, FlightWorld, FlyingBullet};
 pub use knife::{KnifeConfig, Strike};
+pub use recoil::{Kick, RecoilKeys, ShotEffect};
 pub use reloading::{AmmoBox, ShownAmmo, Step};
 pub use shot_effects::{EffectKeys, ShotEffects};
 pub use tracers::{Tracer, TracerBullet, TracerCamera, Tracers};
@@ -457,6 +459,9 @@ pub struct Weapon {
     pub motions: Option<Arc<WeaponMotions>>,
     /// Its firing keys, once loaded; a weapon without them does not fire.
     pub fire: Option<Arc<FireConfig>>,
+    /// Its recoil keys, once loaded (weapon-recoil.md 1.1); a weapon
+    /// without them kicks nothing.
+    pub recoil: Option<Arc<RecoilKeys>>,
     /// The trigger and fire mode (WP-2).
     pub trigger: Trigger,
     /// Its dispersion keys, once loaded (WP-4).
@@ -525,6 +530,7 @@ impl Weapon {
             rocket_shown: (false, false),
             motions: None,
             fire: None,
+            recoil: None,
             trigger: Trigger::default(),
             dispersion: None,
             k_disp: 1.0,
@@ -595,9 +601,10 @@ impl Weapon {
     /// cleared (hud-first-person-model.md 2), firing stops (WP-2), the
     /// busy flag cleared, idle requested, not zoomed; the strapped mark
     /// cleared after the transform update (weapon-attachment.md 5.4).
-    // TODO(#1748): the holder is told (4.5: the player's shot camera effect
-    // ends, WP-5).
+    /// First the holder is told (4.5: the player's shot camera effect
+    /// ends, weapon-recoil.md 7).
     pub fn leave_holder(&mut self) {
+        self.effects.push(FireEffect::Hidden);
         self.mount.left();
         self.shot_effects.first_person = false;
         self.hud.left_holder(true);
@@ -736,8 +743,9 @@ impl Weapon {
                 // a held object is not drawn on its own (object-visibility.md
                 // 2.1) and its holder draws the item in its active slot
                 // (character-items.md 8.5, weapon-attachment.md 5.1).
-                // TODO(#1748): the holder told (the player's shot camera
-                // effect ends, WP-5).
+                // The holder told: the player's shot camera effect ends
+                // (weapon-recoil.md 7).
+                self.effects.push(FireEffect::Hidden);
             }
             // TODO(#1753, #1755): the entries of misfire (7) and the
             // grenade-mode switch (9) are WP-10's and WP-12's.
@@ -1136,12 +1144,16 @@ impl Inventory {
     }
 
     /// What the player's weapons' firing and reloading handed on since
-    /// last taken, weapon by weapon in inventory order.
+    /// last taken: those of the weapons that left the inventory first, in
+    /// the order they left, then weapon by weapon in inventory order.
     pub fn take_fire_effects(&mut self) -> Vec<FireEffect> {
-        (self.items.iter_mut())
-            .filter_map(|i| i.weapon.as_mut())
-            .flat_map(Weapon::take_fire_effects)
-            .collect()
+        let mut effects = std::mem::take(&mut self.released_fire_effects);
+        effects.extend(
+            (self.items.iter_mut())
+                .filter_map(|i| i.weapon.as_mut())
+                .flat_map(Weapon::take_fire_effects),
+        );
+        effects
     }
 
     /// The boxes the player's weapons' returned rounds make since last

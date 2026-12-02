@@ -35,6 +35,7 @@ use crate::core::artefacts::{
 };
 use crate::core::autosave::Schedule;
 use crate::core::camera::{self, Angles, Mat4, Vec3};
+use crate::core::camera_effects::CameraEffects;
 use crate::core::character::active_slot::{
     ALL_SLOTS, BANDAGE_CLASS, MEDKIT_CLASS, RIFLE_SLOT_MASK,
 };
@@ -90,6 +91,7 @@ use crate::core::weapons::flight::{
     Struck, Target as BulletTarget,
 };
 use crate::core::weapons::impacts::{self, ImpactSettings, Response};
+use crate::core::weapons::recoil::{self, RecoilKeys, ShotEffect};
 use crate::core::weapons::shot_effects::{EffectKeys, Mount, Scene as ShotScene};
 use crate::core::weapons::throwing::{ThrowConfig, ThrowEvent, ThrowHolder};
 use crate::core::weapons::tracers::{self, Tracer, TracerBullet, TracerCamera, Tracers};
@@ -491,6 +493,12 @@ pub struct LevelScreen {
     /// The weapons' zoom keys and the player's zoom state
     /// (weapon-zoom.md).
     zoom: LevelZoom,
+    /// The weapons' recoil keys and the player's shot seed
+    /// (weapon-recoil.md).
+    recoil: LevelRecoil,
+    /// The player's camera manager's camera effects
+    /// (script-api-effects-and-weather.md 6.2).
+    camera_effects: CameraEffects<PlayerCameraEffect>,
     /// The weapons' effect keys by weapon section, as loaded, with their
     /// first-person model's fire bone, its index and bind matrix
     /// (shot-effects.md 2, 3.2).
@@ -1570,9 +1578,47 @@ struct LevelZoom {
     configs: HashMap<String, Arc<ZoomConfig>>,
     /// The player's aiming flag (5), as its latest update left it.
     aiming: bool,
-    /// The zoom inertia in the player's camera manager (7).
-    inertia: Option<ZoomInertia>,
     /// The zoom seed (2).
+    seed: u32,
+}
+
+/// The zoom inertia's number in the player's camera manager
+/// (weapon-zoom.md 7: kind 5).
+const ZOOM_INERTIA: u32 = 5;
+
+/// A camera effect of the player's camera manager
+/// (script-api-effects-and-weather.md 6.2).
+#[derive(Clone, Debug)]
+enum PlayerCameraEffect {
+    /// weapon-zoom.md 7, number [`ZOOM_INERTIA`].
+    ZoomInertia(ZoomInertia),
+    /// weapon-recoil.md 2, number [`recoil::SHOT_EFFECT`].
+    Shot(ShotEffect),
+}
+
+impl PlayerCameraEffect {
+    fn zoom_inertia(&mut self) -> Option<&mut ZoomInertia> {
+        match self {
+            Self::ZoomInertia(z) => Some(z),
+            Self::Shot(_) => None,
+        }
+    }
+
+    fn shot(&mut self) -> Option<&mut ShotEffect> {
+        match self {
+            Self::Shot(s) => Some(s),
+            Self::ZoomInertia(_) => None,
+        }
+    }
+}
+
+/// The weapons' recoil keys and the player's shot seed
+/// (weapon-recoil.md 1, 9).
+#[derive(Default)]
+struct LevelRecoil {
+    /// The weapons' recoil keys by weapon section, as loaded.
+    keys: HashMap<String, Arc<RecoilKeys>>,
+    /// The player's shot seed (9).
     seed: u32,
 }
 
@@ -3637,6 +3683,8 @@ impl NewGameLoad {
             weapon_fire: HashMap::new(),
             weapon_knife: HashMap::new(),
             zoom: LevelZoom::default(),
+            recoil: LevelRecoil::default(),
+            camera_effects: CameraEffects::default(),
             weapon_effects: HashMap::new(),
             first_person,
             hud_weapon: true,
@@ -4325,8 +4373,39 @@ impl LevelScreen {
                     FireEffect::Sound(_) | FireEffect::SoundStopped(_) => {}
                     // TODO(#142): the knife's strike sound (S19).
                     FireEffect::StrikeSound { .. } => {}
-                    // TODO(#1748): the shot camera effect (WP-5).
-                    FireEffect::Shot | FireEffect::FiringStopped => {}
+                    // weapon-recoil.md 3: the shot effect found in the
+                    // player's manager, or made and added; its deltas
+                    // moved into the first-person camera (6).
+                    FireEffect::Shot(Some(kick)) => {
+                        let seed = self.recoil.seed;
+                        let player = &mut self.player;
+                        let effect = self.camera_effects.find_or_add(recoil::SHOT_EFFECT, || {
+                            PlayerCameraEffect::Shot(ShotEffect::new(kick.values))
+                        });
+                        if let Some(effect) = effect.shot() {
+                            effect.player_shot(&kick, seed, &mut |dv, dh| {
+                                player.move_into_camera(dv, dh)
+                            });
+                        }
+                    }
+                    FireEffect::Shot(None) => {}
+                    // weapon-recoil.md 7.
+                    FireEffect::FiringStopped => {
+                        let effect = self.camera_effects.find_mut(recoil::SHOT_EFFECT);
+                        if let Some(effect) = effect.and_then(PlayerCameraEffect::shot) {
+                            effect.firing_stopped();
+                        }
+                    }
+                    FireEffect::Hidden => {
+                        let effect = self.camera_effects.find_mut(recoil::SHOT_EFFECT);
+                        if let Some(e) = effect.and_then(PlayerCameraEffect::shot)
+                            && e.active
+                            && e.mode
+                        {
+                            self.player.move_into_camera(e.dv, e.dh);
+                        }
+                        self.camera_effects.remove(recoil::SHOT_EFFECT);
+                    }
                     // bullet-flight.md 1.2: made in this frame.
                     FireEffect::Bullet(b) => {
                         if let Some(flight) = &mut self.bullets.flight {
@@ -7729,7 +7808,8 @@ impl LevelScreen {
     /// cleared; the camera step (view-projection.md 3.1): the field of
     /// view, 67.5 or the zoomed weapon in the active slot's, which the
     /// player's camera manager smooths (1 step 2, over `f_time_delta`),
-    /// then its effects, the zoom inertia turning the view's direction (7);
+    /// then its effects, the zoom inertia (7) and the shot effect
+    /// (weapon-recoil.md 5) turning the view's direction;
     /// then, with the item in the active slot a zoomed weapon, the zoom
     /// inertia's parameters from its dispersion and the flag set. The
     /// movement reads the flag from the next frame.
@@ -7740,26 +7820,46 @@ impl LevelScreen {
         for event in c.inventory.take_zoom_events() {
             match event {
                 ZoomEvent::InertiaAdded(base, keys) => {
-                    let effect = self.zoom.inertia.get_or_insert_with(|| {
+                    let effect = self.camera_effects.find_or_add(ZOOM_INERTIA, || {
                         let mut effect = ZoomInertia::new(base);
                         effect.keys = keys;
-                        effect
+                        PlayerCameraEffect::ZoomInertia(effect)
                     });
-                    effect.set_seed(self.zoom.seed);
+                    if let Some(effect) = effect.zoom_inertia() {
+                        effect.set_seed(self.zoom.seed);
+                    }
                 }
-                ZoomEvent::InertiaRemoved => self.zoom.inertia = None,
+                ZoomEvent::InertiaRemoved => {
+                    self.camera_effects.remove(ZOOM_INERTIA);
+                }
             }
         }
         self.zoom.aiming = false;
         let zoomed = c.inventory.weapon_in_hands().filter(|w| w.zoomed);
         let fov = zoomed.map_or(zoom::UNZOOMED, |w| w.fov());
         self.player.set_fov(fov, self.frame_time);
-        if let Some(effect) = &mut self.zoom.inertia {
-            let d = effect.process(self.player.view().direction, self.time_delta);
+        // view-projection.md 1 step 3, script-api-effects-and-weather.md
+        // 6.2: the effects from the last added to the first, each given
+        // the direction the one before left; the direction renormalised
+        // after them. The zoom inertia's time is the frame's elapsed
+        // milliseconds, the shot effect's `f_time_delta`.
+        let (elapsed, dt) = (self.time_delta, self.frame_time);
+        let mut d = self.player.view().direction;
+        let mut processed = false;
+        self.camera_effects.update(|effect| {
+            processed = true;
+            d = match effect {
+                PlayerCameraEffect::ZoomInertia(z) => z.process(d, elapsed),
+                PlayerCameraEffect::Shot(s) => s.process(d, dt),
+            };
+            true
+        });
+        if processed {
             self.player.set_view_direction(d);
         }
         if zoomed.is_some() {
-            if let Some(effect) = &mut self.zoom.inertia {
+            let effect = self.camera_effects.find_mut(ZOOM_INERTIA);
+            if let Some(effect) = effect.and_then(PlayerCameraEffect::zoom_inertia) {
                 effect.parameters(self.dispersion.theta);
             }
             self.zoom.aiming = true;
@@ -7839,6 +7939,11 @@ impl LevelScreen {
             // server time; the global clock stands in.
             if matches!(action, WeaponAction::ZoomPress | WeaponAction::ZoomRelease) {
                 self.zoom.seed = now;
+            }
+            // weapon-recoil.md 9: `wpn_fire` likewise sets the shot seed,
+            // from the same time (TODO(#1875)).
+            if matches!(action, WeaponAction::FirePress | WeaponAction::FireRelease) {
+                self.recoil.seed = now;
             }
             let draw = &mut || random.next_k();
             (c.inventory).weapon_action(action, now, sprint, fire, draw, &mut || crt.next_k());
@@ -7949,6 +8054,12 @@ impl LevelScreen {
                     .insert(section.clone(), Arc::new(motions));
             }
             w.motions = self.weapon_motions.get(section).cloned();
+            // weapon-recoil.md 1.1: every weapon's recoil keys.
+            if !self.recoil.keys.contains_key(section) {
+                let keys = RecoilKeys::read(&data.system, section)?;
+                self.recoil.keys.insert(section.clone(), Arc::new(keys));
+            }
+            w.recoil = self.recoil.keys.get(section).cloned();
             // weapon-zoom.md 1, 3.1, 6, 7: every weapon's zoom keys.
             if !self.zoom.configs.contains_key(section) {
                 let config = ZoomConfig::read(&data.system, &item.config, w.kind)?;
@@ -9074,6 +9185,8 @@ impl LevelScreen {
             weapon_fire: HashMap::new(),
             weapon_knife: HashMap::new(),
             zoom: LevelZoom::default(),
+            recoil: LevelRecoil::default(),
+            camera_effects: CameraEffects::default(),
             weapon_effects: HashMap::new(),
             first_person: FirstPersonModels::default(),
             hud_weapon: true,
@@ -9408,6 +9521,20 @@ mod tests {
             min_radius: 30.0,
             max_radius: 100.0,
         }));
+        let degrees = |x: f32| x * dispersion::DEGREES;
+        w.recoil = Some(Arc::new(RecoilKeys {
+            max_angle: degrees(10.0),
+            relax_speed: degrees(5.0),
+            relax_speed_ai: degrees(5.0),
+            max_angle_horz: degrees(20.0),
+            step_angle_horz: degrees(1.1),
+            dispertion_frac: 0.9,
+            kick: Some(recoil::KickKeys {
+                dispersion: degrees(0.15),
+                dispersion_inc: degrees(0.3),
+            }),
+            silencer_k: 1.0,
+        }));
         let mut level = level.with_character(character);
         level.set_frame_time(1.0 / 60.0);
         let mut input = Input::new();
@@ -9446,6 +9573,18 @@ mod tests {
         // About a shot every 0.1 s: 1 + 30 / 6 in 31 frames.
         frames(&mut level, &mut input, 31);
         assert_eq!(rounds(&level), 24);
+        // weapon-recoil.md 3, 11: in automatic fire each kick turned the
+        // first-person camera up at once (1 … 6: 0.36 × … 0.45 × each
+        // angle); the effect is inactive, its offset the sum.
+        let up = -level.player().angles().pitch;
+        let angles: f32 = (1..=6).map(|n| degrees(0.15 + 0.3 * n as f32)).sum();
+        assert!(up >= 0.8 * angles - 1e-5 && up <= angles + 1e-5, "{up}");
+        let shot = |level: &LevelScreen| match level.camera_effects.find(recoil::SHOT_EFFECT) {
+            Some(PlayerCameraEffect::Shot(s)) => s.clone(),
+            other => panic!("{other:?}"),
+        };
+        let effect = shot(&level);
+        assert!(!effect.active && (effect.v - up).abs() < 1e-5);
         input.handle(Event::GamepadAxis {
             axis: GamepadAxis::RightTrigger,
             value: 0.0,
@@ -9454,6 +9593,9 @@ mod tests {
         assert_eq!(rounds(&level), 24);
         let inv = &level.character().unwrap().inventory;
         assert_eq!(inv.weapon_in_hands().unwrap().state, hand::IDLE);
+        // 7: firing stopped reset the offsets; the camera keeps its turn.
+        assert_eq!((shot(&level).v, shot(&level).h), (0.0, 0.0));
+        assert_eq!(-level.player().angles().pitch, up);
     }
 
     /// knife.md 2, 3: the knife in the hands attacks on the gamepad's right
@@ -9623,7 +9765,7 @@ mod tests {
         let w = weapon(&level).unwrap();
         assert!(w.zoomed && level.aiming() && level.player().aiming);
         assert_eq!(w.played.unwrap().motion, "idle_aim");
-        assert!(level.zoom.inertia.is_some());
+        assert!(level.camera_effects.find(ZOOM_INERTIA).is_some());
         // view-projection.md 1: smoothed by 10 × 1/60 a frame.
         let fov = level.player().fov();
         assert!((fov - (67.5 - (67.5 - 37.5) / 6.0)).abs() < 1e-4, "{fov}");
@@ -9639,7 +9781,9 @@ mod tests {
             value: 0.0,
         });
         frames(&mut level, &mut input, 1);
-        assert!(!weapon(&level).unwrap().zoomed && level.zoom.inertia.is_none());
+        assert!(
+            !weapon(&level).unwrap().zoomed && level.camera_effects.find(ZOOM_INERTIA).is_none()
+        );
         frames(&mut level, &mut input, 60);
         assert!(!level.aiming());
         assert!((level.player().fov() - 67.5).abs() < 0.01);
@@ -10001,6 +10145,8 @@ mod tests {
               bullet_speed = 400\nuse_aim_bullet = false\nfire_dispersion_base = 0.5\n\
               fire_dispersion_condition_factor = 5\nmin_radius = 30\nmax_radius = 100\n\
               PDM_disp_base = 1.25\nzoom_enabled = false\n\
+              cam_max_angle = 10\ncam_relax_speed = 5\ncam_max_angle_horz = 20\n\
+              cam_step_angle_horz = 1.1\ncam_dispersion = 0.15\n\
               light_disabled = true\nshell_point = 0\nfire_point = 0\n\
               grenade_flame_particles = weapons\\generic_weapon01\n\
               hand_dependence = 1\nposition = 0, 0, 0\norientation = 0, 0, 0\n\
@@ -10044,6 +10190,12 @@ mod tests {
             .map(|i| i.weapon.as_ref().unwrap().motions.clone().unwrap())
             .collect();
         assert!(Arc::ptr_eq(&lists[0], &lists[1]), "once per section");
+        // weapon-recoil.md 1.1: the recoil keys, once per section.
+        let recoil: Vec<_> = (inv.items.iter())
+            .map(|i| i.weapon.as_ref().unwrap().recoil.clone().unwrap())
+            .collect();
+        assert!(Arc::ptr_eq(&recoil[0], &recoil[1]));
+        assert_eq!(recoil[0].max_angle, 10.0 * dispersion::DEGREES);
         // hud-first-person-model.md 1.2: one record per hud section.
         let record = |i: usize| inv.items[i].hud().unwrap().record.clone().unwrap();
         assert!(Arc::ptr_eq(&record(0), &record(1)));

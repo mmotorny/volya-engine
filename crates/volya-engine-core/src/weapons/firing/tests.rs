@@ -152,7 +152,10 @@ fn bullets(effects: &[FireEffect]) -> Vec<&Bullet> {
 }
 
 fn shots(effects: &[FireEffect]) -> usize {
-    effects.iter().filter(|e| **e == FireEffect::Shot).count()
+    effects
+        .iter()
+        .filter(|e| matches!(e, FireEffect::Shot(_)))
+        .count()
 }
 
 #[test]
@@ -223,7 +226,7 @@ fn an_automatic_weapon_fires_while_the_trigger_is_held() {
     let effects = w.take_fire_effects();
     assert_eq!(
         effects[..2],
-        [FireEffect::Sound("snd_shoot"), FireEffect::Shot]
+        [FireEffect::Sound("snd_shoot"), FireEffect::Shot(None)]
     );
     assert_eq!(w.played.as_ref().unwrap().motion, "anim_shoot");
     let b = bullets(&effects);
@@ -581,6 +584,45 @@ fn hiding_and_leaving_the_holder_stop_firing() {
     w.trigger.held = true;
     w.leave_holder();
     assert!(!w.trigger.held);
+    // weapon-states.md 2: the holder is told (4.5), then firing stops.
+    assert_eq!(
+        w.take_fire_effects(),
+        [FireEffect::Hidden, FireEffect::FiringStopped]
+    );
+}
+
+/// weapon-recoil.md 3: each shot hands on its kick, *a* = *n* ×
+/// `cam_dispersion_inc` + `cam_dispersion` with the counter counting the
+/// shot, and whether the fire mode is 1.
+#[test]
+fn a_shot_hands_on_its_kick() {
+    use crate::weapons::recoil::{Kick, RecoilKeys};
+    let text = "[w]\nclass = WP_AK74\ncam_max_angle = 10\ncam_relax_speed = 5\n\
+        cam_max_angle_horz = 20\ncam_step_angle_horz = 1.1\ncam_dispersion = 0.15\n\
+        cam_dispersion_inc = 0.3\n";
+    let recoil = RecoilKeys::read(&ltx::parse(text.as_bytes()).unwrap(), "w").unwrap();
+    let k = recoil.kick.unwrap();
+    let mut w = ak74();
+    w.recoil = Some(Arc::new(recoil.clone()));
+    let mut run = Run::new(30);
+    run.act(&mut w, WeaponAction::FirePress);
+    for _ in 0..14 {
+        run.frame(&mut w);
+    }
+    let kicks: Vec<Kick> = (w.take_fire_effects().into_iter())
+        .filter_map(|e| match e {
+            FireEffect::Shot(k) => k,
+            _ => None,
+        })
+        .collect();
+    assert!(kicks.len() >= 2);
+    for (i, kick) in kicks.iter().enumerate() {
+        let n = i as f32 + 1.0;
+        assert_eq!(kick.angle, n * k.dispersion_inc + k.dispersion);
+        // Automatic: the queue −1, the last of `fire_modes`.
+        assert!(!kick.single);
+        assert_eq!(kick.values, recoil.values());
+    }
 }
 
 #[test]

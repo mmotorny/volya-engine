@@ -1215,3 +1215,27 @@ fn the_latest_desired_acceleration() {
     run(&mut p, &world, now, &Request::default(), 0.016);
     assert_eq!(p.acceleration(), [0.0; 3]);
 }
+
+/// weapon-recoil.md 6: the shot effect's deltas turn the camera up and to
+/// the left; the pitch is brought within `lim_pitch` first and kept
+/// within it after; the yaw is not limited off a ladder.
+#[test]
+fn the_shot_effects_deltas_move_into_the_camera() {
+    let mut p = Player::new(config(), settings(), [0.0; 3], Angles::default(), 0);
+    p.turn_camera(0.5, 0.2);
+    p.move_into_camera(0.1, 0.05);
+    let a = p.angles();
+    assert!(
+        (a.pitch - 0.1).abs() < 1e-6 && (a.yaw - 0.45).abs() < 1e-6,
+        "{a:?}"
+    );
+    p.turn_camera(10.0, -1.45);
+    p.move_into_camera(0.2, -0.1);
+    let a = p.angles();
+    assert_eq!(a.pitch, -1.5);
+    assert!((a.yaw - 10.1).abs() < 1e-5);
+    // A pitch above the upper limit is first brought down by 2π.
+    p.turn_camera(0.0, 2.0);
+    p.move_into_camera(0.0, 0.0);
+    assert_eq!(p.angles().pitch, -1.5);
+}

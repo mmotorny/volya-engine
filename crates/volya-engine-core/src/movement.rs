@@ -652,6 +652,44 @@ impl Player {
         self.angles.pitch = pitch;
     }
 
+    /// The shot effect's deltas `dv`, `dh` **moved into the camera**
+    /// (weapon-recoil.md 6): with its pitch limited (`lim_pitch` not 0, 0)
+    /// the pitch is first brought within the limits by adding 2π while
+    /// below the lower one, then subtracting it while above the upper one;
+    /// then pitch − `dv` and yaw − `dh`, each then kept within its limits
+    /// when limited (the yaw only on a ladder, climbing.md 3.6). The view
+    /// follows at the next frame.
+    pub fn move_into_camera(&mut self, dv: f32, dh: f32) {
+        let [lo, hi] = self.config.lim_pitch;
+        let pitch_limited = lo != 0.0 || hi != 0.0;
+        let a = &mut self.angles;
+        if pitch_limited {
+            while a.pitch < lo {
+                a.pitch += std::f32::consts::TAU;
+            }
+            while a.pitch > hi {
+                a.pitch -= std::f32::consts::TAU;
+            }
+        }
+        a.pitch -= dv;
+        a.yaw -= dh;
+        let within = |x: f32, lo: f32, hi: f32| {
+            if x < lo {
+                lo
+            } else if x > hi {
+                hi
+            } else {
+                x
+            }
+        };
+        if let Some([lo, hi]) = self.yaw_limits {
+            a.yaw = within(a.yaw, lo, hi);
+        }
+        if pitch_limited {
+            a.pitch = within(a.pitch, lo, hi);
+        }
+    }
+
     /// Synchronises the player's movement heading and angles to a 6DoF XR head
     /// pose (`docs/architecture/vr.md` §Camera, movement and comfort), so
     /// thumbstick locomotion and ladder climbing follow the physical head

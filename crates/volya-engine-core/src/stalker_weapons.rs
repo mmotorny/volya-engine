@@ -10,9 +10,10 @@
 //!
 //! Each rule takes what it reads of the stalker as arguments; the engine
 //! supplies them from the stalker's state. The stalker's own shot effect
-//! is the recoil's kind (`RC` 2), which waits on it (TODO(#1748)); here are
-//! only its offsets' uses (4.2, 4.5). The scripts' part (9) is the shipped
-//! scripts' own.
+//! is the recoil's kind (`RC` 2, [`crate::weapons::recoil::ShotEffect`]:
+//! its set-up, shot and relaxation, 4.5); here are its offsets' uses (4.2,
+//! 4.5). Running it per stalker is #1132's, with the stalker's shot seed
+//! (TODO(#1907)). The scripts' part (9) is the shipped scripts' own.
 
 pub mod item_handler;
 
@@ -159,51 +160,7 @@ pub fn queue_by_distance(weapon_type: Option<i32>, d: f32, keys: &StalkerWeaponK
 
 pub type Vec3 = [f32; 3];
 
-/// dir(*a*, *b*) (conventions).
-pub fn dir(a: f32, b: f32) -> Vec3 {
-    [-a.sin() * b.cos(), b.sin(), a.cos() * b.cos()]
-}
-
-/// The heading *H* and elevation *E* of direction `d` (`RC` 5 step 1).
-pub fn heading_elevation(d: Vec3) -> (f32, f32) {
-    const E: f32 = 1e-7;
-    let [x, y, z] = d;
-    let flat = x.abs() < E && z.abs() < E;
-    let h = if flat {
-        0.0
-    } else if z.abs() < E {
-        if x > 0.0 {
-            -std::f32::consts::FRAC_PI_2
-        } else {
-            std::f32::consts::FRAC_PI_2
-        }
-    } else if z >= 0.0 {
-        -(x / z).atan()
-    } else {
-        std::f32::consts::PI - (x / z).atan()
-    };
-    let root = (x * x + z * z).sqrt();
-    let e = if flat || root < E {
-        if y.abs() < E {
-            0.0
-        } else if y > 0.0 {
-            std::f32::consts::FRAC_PI_2
-        } else {
-            -std::f32::consts::FRAC_PI_2
-        }
-    } else {
-        (y / root).atan()
-    };
-    (h, e)
-}
-
-/// The stalker's shot effect's offsets (*v*, *h*) while it is active
-/// (4.5).
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
-pub struct ShotOffsets {
-    pub v: f32,
-    pub h: f32,
-}
+pub use crate::weapons::recoil::{ShotOffsets, dir, heading_elevation};
 
 /// Direction `d` **turned by the shot effect** (4.2): unchanged while
 /// the effect is inactive (`None`).

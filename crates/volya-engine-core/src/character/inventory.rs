@@ -1039,6 +1039,9 @@ pub struct Inventory {
     /// The shot effects of weapons that left the inventory, not yet ended
     /// (shot-effects.md 8).
     pub released_effects: Vec<crate::weapons::ShotEffects>,
+    /// What weapons that left the inventory handed on as they left
+    /// (weapon-states.md 2: the holder told), not yet taken.
+    pub released_fire_effects: Vec<crate::weapons::FireEffect>,
 }
 
 impl Inventory {
@@ -1051,6 +1054,7 @@ impl Inventory {
             active_slot: None,
             slot_state: SlotState::default(),
             released_effects: Vec::new(),
+            released_fire_effects: Vec::new(),
         }
     }
 
@@ -1137,6 +1141,7 @@ impl Inventory {
         if let Some(w) = &mut item.weapon {
             w.leave_holder();
             (self.released_effects).push(std::mem::take(&mut w.shot_effects));
+            (self.released_fire_effects).extend(w.take_fire_effects());
         }
         // hud-first-person-model.md 2: a throwable's model no longer
         // animated either.

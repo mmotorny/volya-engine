@@ -10,6 +10,7 @@ pub mod autosave;
 #[cfg(target_arch = "wasm32")]
 pub use volya_engine_ode::c_heap;
 pub mod camera;
+pub mod camera_effects;
 pub mod character;
 pub mod character_identity;
 pub mod climbing;

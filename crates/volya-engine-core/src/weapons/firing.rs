@@ -9,7 +9,8 @@
 //!
 //! What the shot hands on to other systems is kept as [`FireEffect`]s for
 //! the holder to take: the sounds started (S19), the holder told of a shot
-//! and of firing stopping (WP-5) and the bullets made (WP-6). The player's
+//! with its kick and of firing stopping (WP-5, [`super::recoil`]) and the
+//! bullets made (WP-6). The player's
 //! second trigger (7) is not here: `wpn_zoom` is always taken by zooming
 //! first (every shotgun section has `zoom_enabled`), so the player never
 //! pulls it. A `wpn_fire` press refused while busy is offered to the
@@ -20,6 +21,7 @@ use std::io;
 use crate::config::{Config, Section, value};
 
 use super::hand::*;
+use super::recoil::Kick;
 use super::{Holder, ListKey, Weapon, WeaponAction, WeaponKind, dispersion, invalid};
 
 /// The three ways weapons fire (section 1).
@@ -340,10 +342,13 @@ pub enum FireEffect {
     /// A sound of the hud section, by its key, stopped (S19).
     SoundStopped(&'static str),
     /// The holder is told of a shot (the player's shot camera effect,
-    /// WP-5).
-    Shot,
-    /// The holder is told that firing stopped (WP-5).
+    /// weapon-recoil.md 3), with the kick, `None` without recoil keys.
+    Shot(Option<Kick>),
+    /// The holder is told that firing stopped (weapon-recoil.md 7).
     FiringStopped,
+    /// The holder is told that the weapon is hidden (weapon-states.md 4.5,
+    /// 2: also as it leaves the holder; weapon-recoil.md 7).
+    Hidden,
     /// A bullet made by a trace or a knife's strike (WP-6).
     Bullet(Bullet),
     /// The knife's strike sound started at `origin`: one of its sounds,
@@ -693,7 +698,16 @@ impl Weapon {
         } else {
             "snd_shoot"
         }));
-        self.effects.push(FireEffect::Shot);
+        // weapon-recoil.md 3: the kick with the counter, which already
+        // counts this shot, and the current fire mode.
+        let kick = (self.recoil.as_ref()).and_then(|r| {
+            Some(Kick {
+                values: r.values(),
+                angle: r.angle(self.trigger.counter, holder.silencer)?,
+                single: self.fire_mode() == 1,
+            })
+        });
+        self.effects.push(FireEffect::Shot(kick));
         let rounds = holder.rounds;
         let (key, mixing): (ListKey, bool) = match self.kind {
             WeaponKind::Pistol => {

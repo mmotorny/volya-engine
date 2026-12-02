@@ -472,8 +472,9 @@ impl ItemHandler {
 
     /// **Taken** (2.6): after the inventory's own step, a weapon's or a
     /// missile's properties and actions are added; other items add
-    /// nothing. TODO(#1748): the stalker's shot effect is set up from a
-    /// weapon (4.5). TODO(#1776): a torch is switched on.
+    /// nothing. The stalker's shot effect is set up from a weapon (4.5:
+    /// [`crate::weapons::recoil::ShotEffect::set_up`]) by what runs the
+    /// stalker (TODO(#1132)). TODO(#1776): a torch is switched on.
     pub fn taken(&mut self, item: &InventoryItem) {
         let Some(kind) = ItemKind::of(item) else {
             return;
