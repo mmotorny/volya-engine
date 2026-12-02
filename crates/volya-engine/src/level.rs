@@ -63,6 +63,7 @@ use crate::core::particles::random::Shared;
 use crate::core::physics::Timers;
 use crate::core::physics::collision_damage::CollisionConstants;
 use crate::core::physics::contact_events::{CollideVolume, ContactSound};
+use crate::core::physics::shell::ItemBuild;
 use crate::core::simulation::graph::Graph;
 use crate::core::simulation::navigation::Navigation;
 use crate::core::simulation::saving::{read_save, spawn_binding};
@@ -109,7 +110,7 @@ use crate::scripts::{ClientObject, ClientSpawning};
 use crate::shading::{self, ShaderLibrary};
 use crate::sky::{self, Flares, SkyCamera, SunFade};
 use crate::torch::{PlayerTorchData, PlayerTorches, TorchReport, TorchSound};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use volya_engine_formats::env_mod::{self, EnvModifier};
 use volya_engine_formats::game_graph::GameGraph;
 use volya_engine_formats::gamemtl;
@@ -519,8 +520,12 @@ pub struct LevelScreen {
     motion_channels: crate::level_motion_channels::LevelMotionChannels,
     stalker_motions: crate::level_stalker_motions::LevelStalkerMotions,
     /// Instance of each object id with a loaded visual, but the items
-    /// shown on their holders.
+    /// shown on their holders and the items held (until dropped,
+    /// [`Self::item_left`]).
     instances: HashMap<u16, usize>,
+    /// Instance of each item with a loaded visual, held or not
+    /// (item-physics.md 4).
+    item_instances: HashMap<u16, usize>,
     /// The stalkers' items shown on them (character-items.md 8).
     attached_items: AttachedItems,
     /// The level's particle objects: the effects of `level.ps_static`
@@ -1880,6 +1885,10 @@ pub struct NewGameLoad {
     /// The items the stalkers of `level_objects` may show
     /// ([`attached_items::carried_items`]), whose visuals it loads too.
     carried_items: Vec<(objects::LevelObject, ItemSection)>,
+    /// The other items the objects of `level_objects` hold
+    /// ([`objects::held_items`]), whose visuals it loads too, not drawn
+    /// while held.
+    held_items: Vec<objects::LevelObject>,
     /// Those of them with a model and their holders, once loaded.
     attached_items: Option<AttachedItems>,
     spawned: Option<objects::Spawned>,
@@ -2236,8 +2245,9 @@ impl NewGameLoad {
         let collision = earlier(self.collision.as_ref(), "level.cform")?;
         let doors = earlier(self.doors.as_ref(), "objects")?;
         let shown = earlier(self.attached_items.as_ref(), "objects")?;
+        let held: HashSet<u16> = self.held_items.iter().map(|o| o.id).collect();
         let models: HashMap<u16, usize> = (spawned.instances.iter())
-            .filter(|i| !shown.holds(i.id))
+            .filter(|i| !shown.holds(i.id) && !held.contains(&i.id))
             .map(|i| (i.id, i.model))
             .collect();
         // The player's model is not drawn (its own, `player_model`).
@@ -2719,6 +2729,15 @@ impl NewGameLoad {
                     &self.level_objects,
                     materials,
                 )?;
+                // item-physics.md 1.3: the models of the items that may
+                // leave their holders, for their shells.
+                let items: Vec<objects::LevelObject> = (self.level_objects.iter())
+                    .filter(|o| crate::core::simulation::is_item(o.record.kind()))
+                    .chain(self.carried_items.iter().map(|(o, _)| o))
+                    .chain(&self.held_items)
+                    .cloned()
+                    .collect();
+                (physics.borrow_mut()).load_item_models(tree, data, &dir, &items)?;
                 let doors = LevelDoors::load(tree, data, &self.level_objects, &physics.borrow())?;
                 self.doors = Some(doors);
                 self.talk = Some(LevelTalk::default());
@@ -2747,6 +2766,8 @@ impl NewGameLoad {
                 let carried = std::mem::take(&mut self.carried_items);
                 let own = level_objects.len();
                 level_objects.extend(carried.iter().map(|(o, _)| o.clone()));
+                // item-physics.md 4.2: the other items held, after them.
+                level_objects.extend(self.held_items.iter().cloned());
                 let mut spawned = objects::spawn(
                     tree,
                     data,
@@ -3080,6 +3101,10 @@ impl NewGameLoad {
                 // character-items.md 8: the items the stalkers may show.
                 self.carried_items =
                     attached_items::carried_items(sim, &data.system, &self.level_objects);
+                // item-physics.md 4.2: the other items they hold, which
+                // lie in the world with their visuals once dropped.
+                let shown: Vec<u16> = self.carried_items.iter().map(|(o, _)| o.id).collect();
+                self.held_items = objects::held_items(sim, &self.level_objects, &shown);
                 let collision = earlier(self.collision.as_mut(), "level.cform")?;
                 let collision = Arc::get_mut(collision)
                     .ok_or_else(|| invalid("the collision world is shared before its ladders"))?;
@@ -3174,11 +3199,16 @@ impl NewGameLoad {
             .map(|i| i.online.then_some(i.transform))
             .collect();
         let attached_items = earlier(self.attached_items, "objects")?;
+        let held: HashSet<u16> = self.held_items.iter().map(|o| o.id).collect();
         let instances = objects
             .instances
             .iter()
             .enumerate()
-            .filter(|(_, i)| !attached_items.holds(i.id))
+            .filter(|(_, i)| !attached_items.holds(i.id) && !held.contains(&i.id))
+            .map(|(k, i)| (i.id, k))
+            .collect();
+        let item_instances = (objects.instances.iter().enumerate())
+            .filter(|(_, i)| crate::core::simulation::is_item(i.kind))
             .map(|(k, i)| (i.id, k))
             .collect();
         let motion_channels = crate::level_motion_channels::LevelMotionChannels::new(&objects);
@@ -3292,6 +3322,7 @@ impl NewGameLoad {
             placements: Arc::new(placements),
             character_placements: HashMap::new(),
             instances,
+            item_instances,
             attached_items,
             effects,
             view_size: std::cell::Cell::new((1024, 768)),
@@ -4687,6 +4718,236 @@ impl LevelScreen {
         }
     }
 
+    /// Item `item` left holder `holder` (script API S 5.1 step 5: event 3
+    /// served; `use` 9.2) and lies in the world (item-physics.md 4.2):
+    /// its record without a parent; unless it is `unusable` (an eatable no
+    /// longer usable, 4.2: invisible, no shell), its transform updated
+    /// (5.1, 5.2), its record at that position (our choice: the switch
+    /// pass measures from where it lies; what the original's record holds
+    /// meanwhile is its update's), its shell made and activated (5.3) and
+    /// its visual drawn where the shell holds it. `system` gives the
+    /// owners' weapon bones (5.1). An item the simulation doesn't hold (the
+    /// player's own, TODO(#111)) or without a loaded visual lies nowhere
+    /// here. A build's fatal error is fatal.
+    pub fn item_left(&mut self, item: u16, holder: u16, unusable: bool, system: &Config) {
+        let no_id = crate::core::simulation::NO_ID;
+        let (record, holder_record) = {
+            let mut shared = self.simulation.borrow_mut();
+            let Some(sim) = shared.simulation.as_mut() else {
+                return;
+            };
+            sim.set_parent(item, no_id);
+            let record = |id| sim.object(id).map(|o| o.record.clone());
+            (record(item), record(holder))
+        };
+        let (Some(record), Some(&k)) = (record, self.item_instances.get(&item)) else {
+            return;
+        };
+        if unusable {
+            return;
+        }
+        let x = self.left_transform(item, k, &record, holder, holder_record.as_ref(), system);
+        if let Some(sim) = self.simulation.borrow_mut().simulation.as_mut()
+            && let Some(o) = sim.object_mut(item)
+        {
+            o.record.header.position = [x[3][0], x[3][1], x[3][2]];
+        }
+        let build = ItemBuild::of(record.class_id.as_str());
+        let made = self.physics.borrow_mut().drop_item(item, build, x);
+        self.instances.insert(item, k);
+        if self.placements[k] != Some(x) {
+            Arc::make_mut(&mut self.placements)[k] = Some(x);
+        }
+        match made {
+            Ok(true) => {
+                if let Err(e) = self.spawn_shells(&[item]) {
+                    self.fatal.get_or_insert(e.to_string());
+                }
+            }
+            Ok(false) => {}
+            Err(e) => {
+                self.fatal.get_or_insert(e.to_string());
+            }
+        }
+    }
+
+    /// Item `item`'s transform as it leaves `holder` (item-physics.md 5.1,
+    /// 5.2), `k` its instance, `record` its record: its transform as it
+    /// stands (as drawn while attached to its holder, else its record's),
+    /// then by its holder: an owner's position bone gives its position
+    /// ([`Self::owner_bone_position`]); another object that is not a
+    /// living being gives its whole transform, but to weapons and the
+    /// torch (5.2). TODO(#1771): the transform update of weapons,
+    /// artefacts, grenades and the bolt (5.1.1), here the other items'
+    /// (5.1); and with a monster as parent, here none.
+    fn left_transform(
+        &self,
+        item: u16,
+        k: usize,
+        record: &ObjectRecord,
+        holder: u16,
+        holder_record: Option<&ObjectRecord>,
+        system: &Config,
+    ) -> Mat4 {
+        let h = &record.header;
+        let x = model_math::transform(h.position, h.angles);
+        if self
+            .attached_items
+            .attached(holder)
+            .iter()
+            .any(|a| a.item == item)
+        {
+            // 5.1: in the owner's list of attached objects, nothing changes.
+            return self.placements[k].unwrap_or(x);
+        }
+        let kind = if holder == self.player_id() && self.character.is_some() {
+            Some(record::Kind::Player)
+        } else {
+            holder_record.map(ObjectRecord::kind)
+        };
+        match kind {
+            Some(record::Kind::Player | record::Kind::Stalker | record::Kind::Trader) => {
+                let section = holder_record.map_or("", |r| r.header.section.as_str());
+                let mut x = x;
+                if let Some(p) = self.owner_bone_position(holder, kind, section, system) {
+                    x[3][..3].copy_from_slice(&p);
+                }
+                x
+            }
+            Some(record::Kind::Monster) => x,
+            _ => {
+                use record::Kind::*;
+                let own = matches!(
+                    record.kind(),
+                    Knife | MagazineWeapon | WeaponWithGrenadeLauncher | Shotgun | Torch
+                );
+                let parent = (self.instances.get(&holder)).and_then(|&p| self.placements[p]);
+                let parent = parent.or_else(|| {
+                    holder_record.map(|r| model_math::transform(r.header.position, r.header.angles))
+                });
+                match parent {
+                    Some(p) if !own => p,
+                    _ => x,
+                }
+            }
+        }
+    }
+
+    /// item-physics.md 5.1: the position an item leaving owner `owner`
+    /// (`kind`, its section `section`) takes: the model-space position of
+    /// its position bone carried into the world by its transform, its
+    /// bones as last posed (at rest while it plays no motion; the player's
+    /// own model at rest, drawn nowhere); the model-space position itself
+    /// when the direction from it to the direction bone, normalised, is
+    /// shorter than 1e-7. The player's bones are its section's
+    /// `weapon_bone0` and `weapon_bone1`, the trader's `bip01_r_hand` and
+    /// `bip01_l_finger1`, a stalker's `weapon_bone0` (TODO(#1771): its
+    /// bone tied to its active weapon and its direction bone; no direction
+    /// test here). `None` without its model or bone (TODO(#1771)), or
+    /// where it is not drawn. TODO(#1238): a stalker's corpse model, taken
+    /// as never shown.
+    fn owner_bone_position(
+        &self,
+        owner: u16,
+        kind: Option<record::Kind>,
+        section: &str,
+        system: &Config,
+    ) -> Option<Vec3> {
+        let key = |k: &str| system.get(section, k).flatten().map(str::trim);
+        let (position, direction) = match kind? {
+            record::Kind::Player => (key("weapon_bone0")?, key("weapon_bone1")),
+            record::Kind::Trader => ("bip01_r_hand", Some("bip01_l_finger1")),
+            _ => (key("weapon_bone0")?, None),
+        };
+        let objects = &self.world.objects;
+        let (model, names, posed, x) = match kind? {
+            record::Kind::Player => {
+                let (model, names) = self.player_model.as_deref()?;
+                (model, names, None, self.player_transform())
+            }
+            _ => {
+                let &k = self.instances.get(&owner)?;
+                let model = &objects.models[objects.instances[k].model];
+                let x = (self.placements[k])
+                    .or_else(|| self.character_placements.get(&owner).copied())?;
+                (model, &objects.names, self.motions.bone_poses(k), x)
+            }
+        };
+        let bone = |name: &str| {
+            (0..model.bone_count())
+                .find(|&b| names.get(model.bone_name(b)).eq_ignore_ascii_case(name))
+        };
+        let at = |b: usize| {
+            let m = posed
+                .and_then(|p| p.get(b).copied())
+                .unwrap_or_else(|| model.bind(b));
+            [m[3][0], m[3][1], m[3][2]]
+        };
+        let p = at(bone(position)?);
+        if let Some(d) = direction {
+            let d = at(bone(d)?);
+            let v = [d[0] - p[0], d[1] - p[1], d[2] - p[2]];
+            let n = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt();
+            let v = if n > 0.0 { v.map(|c| c / n) } else { v };
+            if (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt() < 1e-7 {
+                return Some(p);
+            }
+        }
+        Some(model_math::transform_point(&x, p))
+    }
+
+    /// Item `item` taken by `taker` (`use` 9.2: event 1 granted and
+    /// accepted; item-physics.md 4.3): its record's parent `taker`, its
+    /// shell deleted and its visual no longer drawn. A deletion's fatal
+    /// error is fatal.
+    pub fn item_taken(&mut self, item: u16, taker: u16) {
+        if let Some(sim) = self.simulation.borrow_mut().simulation.as_mut() {
+            sim.set_parent(item, taker);
+        }
+        let deleted = self.physics.borrow_mut().destroy_shell(item);
+        match deleted {
+            Ok(true) => {
+                if let Some(&k) = self.instances.get(&item) {
+                    self.motions.destroyed(k);
+                }
+            }
+            Ok(false) => {}
+            Err(e) => {
+                self.fatal.get_or_insert(e.to_string());
+            }
+        }
+        if let Some(k) = self.instances.remove(&item)
+            && self.placements[k].is_some()
+        {
+            Arc::make_mut(&mut self.placements)[k] = None;
+        }
+    }
+
+    /// Event 29 (script API S 5.2, believed): item `item`, lying in the
+    /// world, put at `position`: its record's position, and its shell
+    /// moved there ([`LevelPhysics::move_item`]) or, without one, its
+    /// visual. An item a holder holds is left (our reading; TODO(#1772)).
+    pub fn put_item_at(&mut self, item: u16, position: Vec3) {
+        {
+            let mut shared = self.simulation.borrow_mut();
+            let Some(o) = shared.simulation.as_mut().and_then(|s| s.object_mut(item)) else {
+                return;
+            };
+            if o.record.header.parent_id != crate::core::simulation::NO_ID {
+                return;
+            }
+            o.record.header.position = position;
+        }
+        if self.physics.borrow_mut().move_item(item, position) {
+            self.sync_drawn_shells();
+        } else if let Some(&k) = self.instances.get(&item)
+            && let Some(mut x) = self.placements[k]
+        {
+            x[3][..3].copy_from_slice(&position);
+            Arc::make_mut(&mut self.placements)[k] = Some(x);
+        }
+    }
+
     /// The player character's object id (0 without one).
     fn player_id(&self) -> u16 {
         self.character.as_ref().map_or(0, |c| c.owner.id)
@@ -5374,6 +5635,10 @@ impl LevelScreen {
             self.attached_items
                 .placements_into(&placement, &pose, placed);
         }
+        // An item lying in the world is drawn where it lies
+        // (item-physics.md 4.2).
+        let instances = &self.instances;
+        placed.retain(|&(k, _)| !instances.contains_key(&objects.instances[k].id));
         if placed.iter().any(|&(k, p)| self.placements[k] != p) {
             let all = Arc::make_mut(&mut self.placements);
             for &(k, p) in placed.iter() {
@@ -6765,6 +7030,7 @@ impl LevelScreen {
             motion_channels: Default::default(),
             stalker_motions: Default::default(),
             instances: HashMap::new(),
+            item_instances: HashMap::new(),
             attached_items: AttachedItems::default(),
             effects: None,
             view_size: std::cell::Cell::new((1024, 768)),

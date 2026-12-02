@@ -43,7 +43,7 @@ use crate::core::physics::ode::collide::{Draft, Geom};
 use crate::core::physics::ode::shell::OdeShell;
 use crate::core::physics::ode::{GroupId, Grouped, JointId, OdeSolver};
 use crate::core::physics::shell::{
-    self, BoneState, LampRecord, PhysicsRecord, Shape, Shell, ShellModel, turn,
+    self, BoneState, ItemBuild, LampRecord, PhysicsRecord, Shape, Shell, ShellModel, turn,
 };
 use crate::core::physics::{
     INITIAL_STEP, Kind, LIBRARY_ITERATIONS, Object, ObjectId, Params, Timers, World,
@@ -256,6 +256,10 @@ pub struct LevelPhysics {
     /// The models the shells are built from, by object (read at loading,
     /// or why not), and the game materials (`shells` 1, 7).
     models: HashMap<u16, Result<Rc<ShellModel>, String>>,
+    /// The models the items' shells are built from as they leave their
+    /// holders (item-physics.md 1.3), by item (read at loading, or why
+    /// not).
+    item_models: HashMap<u16, Result<Rc<ShellModel>, String>>,
     /// The destroyable physics objects' model user data, includes
     /// resolved (or why not), by object (collision-damage.md 4.2).
     user_data: HashMap<u16, UserData>,
@@ -330,6 +334,7 @@ impl LevelPhysics {
             iterations_runs: settings.iterations_runs,
             shells: Vec::new(),
             models: HashMap::new(),
+            item_models: HashMap::new(),
             user_data: HashMap::new(),
             materials: Vec::new(),
             collision_groups: 0,
@@ -639,6 +644,76 @@ impl LevelPhysics {
             self.spawn_shell(o.id, &o.record)?;
         }
         Ok(())
+    }
+
+    /// The models of `items`, the items that may leave their holders in
+    /// play (item-physics.md 1.3: each item's shell comes from its model's
+    /// bone data), each file read once; one without a visual has none. A
+    /// model that fails to read fails that item's drop.
+    pub fn load_item_models(
+        &mut self,
+        tree: &dyn Vfs,
+        data: &GameData,
+        dir: &str,
+        items: &[LevelObject],
+    ) -> io::Result<()> {
+        let mut models: HashMap<String, Result<Rc<ShellModel>, String>> = HashMap::new();
+        for o in items {
+            let Some(name) = crate::objects::visual_name(o) else {
+                continue;
+            };
+            let path = locate_model(tree, data, dir, &name)?;
+            let model = models
+                .entry(path.clone())
+                .or_insert_with(|| {
+                    (vfs::read(tree, &path))
+                        .and_then(|bytes| ShellModel::read(&bytes))
+                        .map(Rc::new)
+                        .map_err(|e| format!("{path}: {e}"))
+                })
+                .clone();
+            self.item_models.insert(o.id, model);
+        }
+        Ok(())
+    }
+
+    /// item-physics.md 5.3 steps 1, 2, 6 and 7: item `object`, its
+    /// transform `x`, gets its shell by `build` (section 1) when it has a
+    /// model and no shell yet, activated at `x`, not switched off, every
+    /// element's linear velocity **v** = R[2] · 2 · 2 (its third axis
+    /// times 4) and its angular velocity zero. Whether one was made. The
+    /// shell's transform is read back by the level's frame update
+    /// (section 7: the blended read). TODO(#1771): step 5, the
+    /// free-place search, whose probe's motion and contacts are open: the
+    /// shell stays where it was activated.
+    pub fn drop_item(&mut self, object: u16, build: ItemBuild, x: Mat4) -> io::Result<bool> {
+        if self.shell(object).is_some() {
+            return Ok(false);
+        }
+        let Some(model) = self.item_models.get(&object) else {
+            return Ok(false);
+        };
+        let model = model.clone().map_err(invalid)?;
+        let shell = shell::item(&model, build, x, &self.materials)?;
+        self.add_shell(object, &shell, &model, false)?;
+        let v = [x[2][0], x[2][1], x[2][2]].map(|c| c * 2.0 * 2.0);
+        self.with_ode_shell(object, |s, solver| s.set_linear_velocity(solver, v));
+        Ok(true)
+    }
+
+    /// Item `object`'s shell moved so that the object's position is `to`,
+    /// its rotation and velocities kept (script API S 5.2, event 29,
+    /// believed; TODO(#1772): what else it does); whether it has one.
+    pub fn move_item(&mut self, object: u16, to: Vec3) -> bool {
+        let Some(k) = self.shells.iter().position(|s| s.object == object) else {
+            return false;
+        };
+        let at = self.shells[k].transform[3];
+        let by = std::array::from_fn(|c| to[c] - at[c]);
+        let params = *self.world.params();
+        self.with_ode_shell(object, |s, solver| s.translate(solver, &params, by));
+        self.update_shell(k, true);
+        true
     }
 
     /// `shells` 1, 7: object `object` spawns from its record `record`
@@ -1440,6 +1515,118 @@ mod tests {
         p.contact_events([strike]);
         assert!(p.take_contact_sounds().is_empty());
         assert_eq!(p.queued(), 1);
+    }
+
+    /// A one-bone item model: a box of material `objects\clothes`,
+    /// mass 10 (item-physics.md 8's medkit, synthetic).
+    fn item_model() -> ShellModel {
+        use volya_engine_formats::bone_physics::{
+            AxisLimits, BonePhysics, BoxShape, Cylinder, JointType, Shape as BoneShape, ShapeType,
+            Sphere,
+        };
+        let axes = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
+        let physics = BonePhysics {
+            version: 1,
+            material: "objects\\clothes".into(),
+            shape: BoneShape {
+                kind: ShapeType::Box,
+                flags: 0,
+                cuboid: BoxShape {
+                    axes,
+                    centre: [0.0; 3],
+                    half_size: [0.1, 0.05, 0.1],
+                },
+                sphere: Sphere {
+                    centre: [0.0; 3],
+                    radius: 0.1,
+                },
+                cylinder: Cylinder {
+                    centre: [0.0; 3],
+                    direction: [0.0, 0.0, 1.0],
+                    height: 0.1,
+                    radius: 0.1,
+                },
+            },
+            joint: JointType::Rigid,
+            limits: [AxisLimits {
+                low: 0.0,
+                high: 0.0,
+                spring_factor: 1.0,
+                damping_factor: 1.0,
+            }; 3],
+            spring: 1.0,
+            damping: 1.0,
+            joint_flags: 0,
+            break_force: 0.0,
+            break_torque: 0.0,
+            friction: None,
+            mass: 10.0,
+            centre_of_mass: [0.0; 3],
+        };
+        ShellModel {
+            header: volya_engine_formats::model::Header {
+                kind: 10,
+                shader: 0,
+                box_min: [-0.1, -0.05, -0.1],
+                box_max: [0.1, 0.05, 0.1],
+                sphere_centre: [0.0; 3],
+                sphere_radius: 0.15,
+            },
+            bones: vec![volya_engine_formats::model::Bone {
+                name: "bone01".into(),
+                parent: None,
+                box_rotation: axes,
+                box_centre: [0.0; 3],
+                box_half_size: [0.0; 3],
+                bind_rotation: [0.0; 3],
+                bind_position: [0.0; 3],
+                physics,
+            }],
+            user_data: None,
+        }
+    }
+
+    #[test]
+    fn a_dropped_item_gets_its_shell_moving_along_its_third_axis() {
+        let mut p = LevelPhysics::new(PhysicsSettings::default(), -100.0);
+        p.materials = vec![GameMaterial {
+            name: "objects\\clothes".into(),
+            flags: volya_engine_formats::gamemtl::DYNAMIC,
+            ..GameMaterial::default()
+        }];
+        // Without a model read for it: no shell.
+        let x = transform([1.0, 2.0, 3.0], [0.0, std::f32::consts::FRAC_PI_2, 0.0]);
+        assert!(!p.drop_item(7, ItemBuild::Item, x).unwrap());
+        p.item_models.insert(7, Ok(Rc::new(item_model())));
+        assert!(p.drop_item(7, ItemBuild::Item, x).unwrap());
+        // Only once.
+        assert!(!p.drop_item(7, ItemBuild::Item, x).unwrap());
+        let (body, id) = p.ode_shell(7).unwrap();
+        assert!(p.world.is_active(id));
+        let b = body.body(p.world.solver(), 0).unwrap();
+        // 5.3: v = R[2] · 4, zero angular velocity, switched on; the item
+        // build's drags (1.2).
+        let v = [x[2][0] * 4.0, x[2][1] * 4.0, x[2][2] * 4.0];
+        assert!(
+            (0..3).all(|c| (b.linear[c] - v[c]).abs() < 1e-5),
+            "{:?}",
+            b.linear
+        );
+        assert_eq!(b.angular, [0.0; 3]);
+        assert!(b.enabled);
+        assert!((0..3).all(|c| (b.position[c] - x[3][c]).abs() < 1e-5));
+        // Event 29: moved to its position, its velocity kept.
+        assert!(p.move_item(7, [5.0, 6.0, 7.0]));
+        let (body, _) = p.ode_shell(7).unwrap();
+        let b = body.body(p.world.solver(), 0).unwrap();
+        assert!((0..3).all(|c| (b.position[c] - [5.0, 6.0, 7.0][c]).abs() < 1e-5));
+        assert!((0..3).all(|c| (b.linear[c] - v[c]).abs() < 1e-5));
+        let drawn = p.drawn_of(7).unwrap().transform;
+        assert!((0..3).all(|c| (drawn[3][c] - [5.0, 6.0, 7.0][c]).abs() < 1e-5));
+        assert!(!p.move_item(8, [0.0; 3]));
+        // Taken: deleted (4.3).
+        assert!(p.destroy_shell(7).unwrap());
+        assert!(p.ode_shell(7).is_none());
     }
 
     #[test]

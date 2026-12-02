@@ -57,6 +57,18 @@ pub enum Event {
     Take { taker: u16, item: u16 },
     /// Event 3: `holder` drops `item` (5.1).
     Drop { holder: u16, item: u16 },
+    /// Event 3 served (5.1 step 5): `item` left `holder` and lies in the
+    /// world, for the level to drop it (`use` 9.2); `unusable` when it is
+    /// an eatable no longer useful as it leaves (no portions left or not
+    /// to be taken, script-api-script-and-smart-zones.md 5.2.1: made
+    /// invisible; item-physics.md 4.2: it gets no shell).
+    Dropped {
+        holder: u16,
+        item: u16,
+        unusable: bool,
+    },
+    /// Event 1 granted and accepted (`use` 9.2): `taker` now holds `item`.
+    Taken { taker: u16, item: u16 },
     /// Event 8: destroy `object`.
     Destroy { object: u16 },
     /// Event 29: put `item` at `position` (5.2).
@@ -1593,7 +1605,9 @@ impl Scripts {
 
     /// Serves the take and drop events as the game's server does in
     /// single play, in order, and hands their outcome back (5.1, `use`
-    /// 9.2); the other events are returned, oldest first, for the engine.
+    /// 9.2); the other events, and each drop and take served
+    /// ([`Event::Dropped`], [`Event::Taken`]), are returned, oldest first,
+    /// for the engine.
     pub fn serve_inventory_events(&mut self) -> Result<Vec<Event>, Error> {
         let ctx = self.inventory_context()?;
         let events = ctx.state.borrow_mut().take_events();
@@ -1602,12 +1616,9 @@ impl Scripts {
             let r = match event {
                 Event::Drop { holder, item } => serve_drop(&ctx, holder, item),
                 Event::Take { taker, item } => serve_take(&ctx, taker, item),
-                other => {
-                    others.push(other);
-                    Ok(())
-                }
+                other => Ok(Some(other)),
             };
-            r.map_err(|m| self.stop_with(m))?;
+            others.extend(r.map_err(|m| self.stop_with(m))?);
         }
         Ok(others)
     }
@@ -1655,8 +1666,8 @@ fn name_of(objects: &GameObjects, id: u16) -> String {
         .unwrap_or_default()
 }
 
-/// The server's handling of event 3 (5.1).
-fn serve_drop(ctx: &Context, holder: u16, item: u16) -> Result<(), String> {
+/// The server's handling of event 3 (5.1): the drop served, if it was.
+fn serve_drop(ctx: &Context, holder: u16, item: u16) -> Result<Option<Event>, String> {
     let frame = ctx.services.borrow().device.frame_count();
     let mut objects = ctx.objects.borrow_mut();
     let (p, e) = (name_of(&objects, holder), name_of(&objects, item));
@@ -1675,7 +1686,7 @@ fn serve_drop(ctx: &Context, holder: u16, item: u16) -> Result<(), String> {
         ctx.log(&format!(
             "~ ERROR: can't detach independant object. entity[{e}:{item}], parent[{p}:{holder}], section[{section}]"
         ));
-        return Ok(());
+        return Ok(None);
     };
     if current != holder {
         return Err(ctx.failed_check(
@@ -1683,14 +1694,21 @@ fn serve_drop(ctx: &Context, holder: u16, item: u16) -> Result<(), String> {
             "the item's parent is another object",
         ));
     }
-    release(&mut objects, &mut state, &ctx.system(), item);
-    Ok(())
+    let system = ctx.system();
+    release(&mut objects, &mut state, &system, item);
+    let unusable = (state.loose.get(&item))
+        .is_some_and(|i| of_class(i, &EATABLE_ITEMS) && !useful(&system, &state, i));
+    Ok(Some(Event::Dropped {
+        holder,
+        item,
+        unusable,
+    }))
 }
 
 /// The server's handling of event 1 and its outcome (`use` 9.2): granted
 /// when the item has no holder; the taker accepts unless the item is
-/// marked for removal.
-fn serve_take(ctx: &Context, taker: u16, item: u16) -> Result<(), String> {
+/// marked for removal. The take served, if it was.
+fn serve_take(ctx: &Context, taker: u16, item: u16) -> Result<Option<Event>, String> {
     let frame = ctx.services.borrow().device.frame_count();
     let mut objects = ctx.objects.borrow_mut();
     let (p, e) = (name_of(&objects, taker), name_of(&objects, item));
@@ -1706,16 +1724,17 @@ fn serve_take(ctx: &Context, taker: u16, item: u16) -> Result<(), String> {
         ctx.log(&format!(
             "sv !ownership (entity already has parent) new_parent {p} id_parent {c} id_entity {e} [{frame}]"
         ));
-        return Ok(());
+        return Ok(None);
     }
     let Some(object) = objects.get(item) else {
-        return Ok(());
+        return Ok(None);
     };
     // What a taker that isn't an owner does is unestablished (5.3):
     // nothing here.
     if object.destroying || !objects.get(taker).is_some_and(is_owner) {
-        return Ok(());
+        return Ok(None);
     }
     let system = ctx.system();
-    take(ctx, &mut objects, &mut state, &system, taker, item)
+    take(ctx, &mut objects, &mut state, &system, taker, item)?;
+    Ok(Some(Event::Taken { taker, item }))
 }

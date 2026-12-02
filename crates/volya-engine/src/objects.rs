@@ -81,6 +81,31 @@ pub fn level_objects(simulation: &Simulation) -> Vec<LevelObject> {
         .collect()
 }
 
+/// The items of `simulation` whose holders are among `holders` (the level's
+/// objects), but those of `shown` (the items their holders may show,
+/// loaded already), each with its record's visual: the level loads their
+/// visuals so that one leaving its holder lies in the world with it
+/// (docs/behavior/item-physics.md 4.2), as it loads the objects'.
+pub fn held_items(
+    simulation: &Simulation,
+    holders: &[LevelObject],
+    shown: &[u16],
+) -> Vec<LevelObject> {
+    let holders: std::collections::HashSet<u16> = holders.iter().map(|h| h.id).collect();
+    simulation
+        .objects()
+        .filter(|o| crate::core::simulation::is_item(o.record.kind()))
+        .filter(|o| holders.contains(&o.record.header.parent_id) && !shown.contains(&o.id))
+        .map(|o| LevelObject {
+            id: o.id,
+            index: o.spawn_index.unwrap_or(u32::from(o.id)),
+            online: false,
+            record: o.record.clone(),
+            visual: None,
+        })
+        .collect()
+}
+
 /// The visual name an online object shows (`OV` 2): the record's
 /// Visual block, which a stalker's or trader's specific character has
 /// already set (docs/behavior/character-identity.md 3 step 2, 4.2): a

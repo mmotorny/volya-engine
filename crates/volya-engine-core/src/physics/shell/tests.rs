@@ -520,3 +520,22 @@ fn rest_values_resting_5_1() {
     let s = skeleton_object(&model, 0, IDENTITY, BoneState::default(), &materials()).unwrap();
     assert!(s.elements.iter().all(|e| e.rest == RestValues::default()));
 }
+
+#[test]
+fn items_1_the_plain_build_with_their_builds_drags() {
+    assert_eq!(ItemBuild::of("AF_MEDUSA"), ItemBuild::Artefact);
+    assert_eq!(ItemBuild::of("SCRPTART"), ItemBuild::Artefact);
+    assert_eq!(ItemBuild::of("ARTEFACT"), ItemBuild::Artefact);
+    assert_eq!(ItemBuild::of("II_MEDKI"), ItemBuild::Item);
+    let model = door();
+    let x = transform([1.0, 2.0, 3.0], [0.0, 0.5, 0.0]);
+    let s = item(&model, ItemBuild::Item, x, &materials()).unwrap();
+    assert!(!s.switched_off && s.fixed.is_empty());
+    assert_eq!(s.transform, x);
+    assert_eq!(s.elements.len(), 2);
+    let m = s.elements[1].motion;
+    assert_eq!((m.linear_drag, m.angular_drag), (0.001, 0.02));
+    let s = item(&model, ItemBuild::Artefact, x, &materials()).unwrap();
+    let m = s.elements[1].motion;
+    assert_eq!((m.linear_drag, m.angular_drag), (0.0002, 0.05));
+}

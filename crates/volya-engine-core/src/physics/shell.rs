@@ -826,5 +826,45 @@ pub fn skeleton_object(
     Ok(s)
 }
 
+/// The two ways an item makes its shell (item-physics.md 1).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ItemBuild {
+    /// Artefacts (1.1).
+    Artefact,
+    /// Every other item (1.2).
+    Item,
+}
+
+impl ItemBuild {
+    /// The build of the item of class id `class_id` (item-physics.md 1):
+    /// the artefact build for `AF_*`, `ARTEFACT` and `SCRPTART`.
+    pub fn of(class_id: &str) -> Self {
+        if class_id.starts_with("AF_") || matches!(class_id, "ARTEFACT" | "SCRPTART") {
+            Self::Artefact
+        } else {
+            Self::Item
+        }
+    }
+}
+
+/// An item's shell (item-physics.md 1.1, 1.2): the plain build from the
+/// bone data without fixed bones, at `transform`, not switched off, with
+/// the artefact build's drags 0.0002 / 0.05 or the item build's
+/// 0.001 / 0.02. Its masses are the bone data's (item-physics.md 2).
+pub fn item(
+    model: &ShellModel,
+    build: ItemBuild,
+    transform: Mat4,
+    materials: &[GameMaterial],
+) -> io::Result<Shell> {
+    let (mut s, _) = from_bones(model, BoneState::default(), materials)?;
+    s.transform = transform;
+    s.set_drags(match build {
+        ItemBuild::Artefact => BUILD_DRAGS,
+        ItemBuild::Item => OBJECT_DRAGS,
+    });
+    Ok(s)
+}
+
 #[cfg(test)]
 pub(crate) mod tests;

@@ -31,6 +31,7 @@ use volya_engine_script::Value;
 use volya_engine_script::entry_points::{GameScripts, Startup};
 use volya_engine_script::files::FileSystem;
 use volya_engine_script::game_object::{GameObjects, ObjectClass, SpawnData};
+use volya_engine_script::inventory::Event;
 use volya_engine_script::loader::{Prefix, Scripts};
 use volya_engine_script::object_factory::class_id;
 use volya_engine_script::services::EngineServices;
@@ -327,7 +328,17 @@ fn the_traders_document_tests_and_transfer() {
     s.call("volya_test_transfer", &args).unwrap();
     let parent = |o: &Rc<RefCell<GameObjects>>| o.borrow().get(DOCUMENT).and_then(|d| d.parent);
     assert_eq!(parent(&objects), Some(TRADER), "nothing at once");
-    assert!(s.serve_inventory_events().unwrap().is_empty());
+    let served = s.serve_inventory_events().unwrap();
+    let dropped = Event::Dropped {
+        holder: TRADER,
+        item: DOCUMENT,
+        unusable: false,
+    };
+    let taken = Event::Taken {
+        taker: PLAYER,
+        item: DOCUMENT,
+    };
+    assert_eq!(served, [dropped, taken]);
     assert_eq!(parent(&objects), Some(PLAYER));
     assert!(precondition(s, has, PLAYER, TRADER));
 }

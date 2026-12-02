@@ -816,6 +816,31 @@ impl OdeShell {
         true
     }
 
+    /// item-physics.md 3, 5.3: every element's linear velocity set to
+    /// `velocity` (m/s, world axes).
+    pub fn set_linear_velocity(&mut self, solver: &OdeSolver, velocity: Vec3) {
+        if !solver.live(self.serial, self.group) {
+            return;
+        }
+        for e in &self.elements {
+            // SAFETY: the body lives while its group does.
+            unsafe { dBodySetLinearVel(e.body, velocity[0], velocity[1], velocity[2]) };
+        }
+    }
+
+    /// Every element's body moved by `by` (world axes), its rotation kept,
+    /// through [`OdeShell::place_element`].
+    pub fn translate(&mut self, solver: &OdeSolver, params: &Params, by: Vec3) {
+        for e in 0..self.elements.len() {
+            if let Some(mut frame) = self.frame(solver, e) {
+                for (c, d) in by.iter().enumerate() {
+                    frame[3][c] += d;
+                }
+                self.place_element(solver, params, e, &frame);
+            }
+        }
+    }
+
     /// `script` 4.3: fixes an element as 5.1 does.
     pub fn fix_element(&mut self, solver: &OdeSolver, element: usize) {
         if !solver.live(self.serial, self.group) {

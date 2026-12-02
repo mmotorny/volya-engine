@@ -192,7 +192,7 @@ impl SimObject {
 }
 
 /// Whether `kind` is an item (has the Item block).
-fn is_item(kind: Kind) -> bool {
+pub fn is_item(kind: Kind) -> bool {
     use Kind::*;
     matches!(
         kind,
@@ -857,6 +857,19 @@ impl Simulation {
     /// The object with name `name` (tests, debugging).
     pub fn by_name(&self, name: &str) -> Option<&SimObject> {
         self.objects.values().find(|o| o.record.header.name == name)
+    }
+
+    /// Object `id`'s holder becomes `parent` (`NO_ID` for none) as the
+    /// server serves a drop or a granted take (script API S 5.1, use
+    /// action 9.2): its record's parent id, and its place in the current
+    /// level's list (6.1: an item a holder holds is not in it). Nothing for
+    /// an object the simulation doesn't hold.
+    pub fn set_parent(&mut self, id: u16, parent: u16) {
+        let Some(o) = self.objects.get_mut(&id) else {
+            return;
+        };
+        o.record.header.parent_id = parent;
+        self.enter_level_list(id);
     }
 
     /// Places the actor at `position` (the player's feet).

@@ -188,7 +188,9 @@ impl Simulation {
     }
 
     /// [`Self::save`] with `held`, the player's items, written right after
-    /// the player's record.
+    /// the player's record; a record of the simulation with the id of one
+    /// of them (an item the player took from a holder of the simulation) is
+    /// written as `held` has it, once.
     fn save_with(
         &self,
         game_time: GameTime,
@@ -197,6 +199,9 @@ impl Simulation {
     ) -> io::Result<Save> {
         let mut objects = Vec::with_capacity(self.len());
         for id in self.saved_order() {
+            if held.iter().any(|h| h.header.id == id) {
+                continue;
+            }
             let record = &self.objects[&id].record;
             let player = objects.is_empty();
             if player && !is_actor(record) {

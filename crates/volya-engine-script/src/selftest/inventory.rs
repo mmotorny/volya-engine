@@ -536,10 +536,25 @@ pub fn drop_and_transfer() -> Result<(), String> {
         || format!("transfer events {events:?}"),
     )?;
     ensure(t.parent(104) == Some(TRADER), || "nothing at once".into())?;
-    t.serve()?;
+    let served = t.serve()?;
     ensure(t.parent(104) == Some(PLAYER), || {
         "the player holds it".into()
     })?;
+    ensure(
+        served
+            == [
+                Event::Dropped {
+                    holder: TRADER,
+                    item: 104,
+                    unusable: false,
+                },
+                Event::Taken {
+                    taker: PLAYER,
+                    item: 104,
+                },
+            ],
+        || format!("served {served:?}"),
+    )?;
     t.lua(
         "player",
         "eq(actor:object('dar_document4'):id(), 104, 'taken')\n\
@@ -547,7 +562,15 @@ pub fn drop_and_transfer() -> Result<(), String> {
     )?;
     // A loose item: the error line, then taken.
     t.lua("loose", "trader:transfer_item(obj(100), stalker)")?;
-    t.serve()?;
+    let served = t.serve()?;
+    ensure(
+        served
+            == [Event::Taken {
+                taker: STALKER,
+                item: 100,
+            }],
+        || format!("only the take served: {served:?}"),
+    )?;
     ensure(t.parent(100) == Some(STALKER), || {
         "a loose item is taken".into()
     })?;
@@ -572,10 +595,22 @@ pub fn drop_and_transfer() -> Result<(), String> {
     })?;
     ensure(
         others
-            == [Event::PutAt {
-                item: 104,
-                position: [1.0, 2.0, 3.0],
-            }],
+            == [
+                Event::Dropped {
+                    holder: STALKER,
+                    item: 100,
+                    unusable: false,
+                },
+                Event::Dropped {
+                    holder: PLAYER,
+                    item: 104,
+                    unusable: false,
+                },
+                Event::PutAt {
+                    item: 104,
+                    position: [1.0, 2.0, 3.0],
+                },
+            ],
         || format!("put at {others:?}"),
     )?;
     // Another owner's item: fatal.
@@ -652,7 +687,23 @@ pub fn eat() -> Result<(), String> {
         ),
         || format!("used up: {events:?}"),
     )?;
-    t.serve()?;
+    let served = t.serve()?;
+    ensure(
+        matches!(
+            served.as_slice(),
+            [
+                Event::Eat { .. },
+                Event::UseObject { .. },
+                Event::Dropped {
+                    holder: PLAYER,
+                    item: 101,
+                    unusable: true
+                },
+                Event::Destroy { object: 101 }
+            ]
+        ),
+        || format!("a used-up eatable's drop: {served:?}"),
+    )?;
     let r = t.s.exec("=not held", b"obj(30):eat(obj(100))");
     ensure(r.is_err(), || {
         "an item not in the inventory is fatal".into()

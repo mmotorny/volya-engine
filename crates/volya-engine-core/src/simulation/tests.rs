@@ -419,6 +419,26 @@ fn level_list_registries_and_client_data() {
 }
 
 #[test]
+fn a_drop_and_a_take_change_the_parent_and_the_level_list() {
+    let records = vec![
+        actor([0.35, 0.0, 0.35], 0, 0),
+        inventory_box(1, 0, 0, [0.0; 3]),
+        bread(2, 1),
+    ];
+    let mut sim = simulation(records, config(3.0, 5.0));
+    assert_eq!(sim.level_list().collect::<Vec<_>>(), [0, 1]);
+    sim.set_parent(2, NO_ID);
+    assert_eq!(sim.object(2).unwrap().record.header.parent_id, NO_ID);
+    assert_eq!(sim.level_list().collect::<Vec<_>>(), [0, 1, 2]);
+    sim.set_parent(2, ACTOR_ID);
+    assert_eq!(sim.object(2).unwrap().record.header.parent_id, ACTOR_ID);
+    assert_eq!(sim.level_list().collect::<Vec<_>>(), [0, 1]);
+    // One the simulation doesn't hold: nothing.
+    sim.set_parent(9, NO_ID);
+    assert!(sim.object(9).is_none());
+}
+
+#[test]
 fn walking_switches_by_distance_and_carried_items_follow() {
     let records = vec![
         actor([0.0, 0.0, 7.0], 2, 10),

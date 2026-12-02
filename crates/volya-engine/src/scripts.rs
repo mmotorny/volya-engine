@@ -684,7 +684,7 @@ pub fn level_frame(
     apply_physics_events(scripts, level)?;
     apply_simulation_events(scripts, level);
     place_characters(scripts, level);
-    inventory_frame(scripts, level)?;
+    inventory_frame(scripts, level, &data.system)?;
     let gone = sync_player(scripts, level, tree, data)?;
     if !gone.is_empty() {
         let destroyed = scripts.scripts().release_destroyed(&gone);
@@ -860,7 +860,12 @@ fn merged(given: &Inventory, scripted: &Inventory, now: &Inventory) -> Option<In
 /// Script API S's engine side in a level frame: the inventories' update
 /// (4.1, 5.4: each pending slot active, the marked items dropped, believed
 /// each frame), then the take and drop events served as the single-player
-/// server (5.1, `use` 9.2) and the rest acted on, in order: event 8
+/// server (5.1, `use` 9.2) and the rest acted on, in order: a drop served
+/// drops the item into the level's world and a take served takes it from
+/// there (their records' parents with them, [`LevelScreen::item_left`],
+/// [`LevelScreen::item_taken`]; `system` gives the owners' weapon bones),
+/// event 29 puts an item lying there at its position
+/// ([`LevelScreen::put_item_at`]), event 8
 /// destroys the object (released at once, as K's `release`; one the
 /// simulation doesn't hold, an item of the player's, destroyed in the
 /// scripts at once), event 32 stores an owner's money in its record's
@@ -872,11 +877,12 @@ fn merged(given: &Inventory, scripted: &Inventory, now: &Inventory) -> Option<In
 /// then the attachments asked for and the inventories as they stand reach
 /// the items shown on their holders (character-items.md 8.4). A script
 /// error is fatal.
-fn inventory_frame(scripts: &mut GameScripts, level: &mut LevelScreen) -> Result<(), Error> {
+fn inventory_frame(
+    scripts: &mut GameScripts,
+    level: &mut LevelScreen,
+    system: &Config,
+) -> Result<(), Error> {
     scripts.scripts().update_inventories()?;
-    // TODO(#1190): a served take or drop changes the item's record parent,
-    // a dropped item lies in the world, and event 29 puts it at its
-    // position (5.2).
     let mut enabled = Vec::new();
     let mut destroyed = Vec::new();
     for event in scripts.scripts().serve_inventory_events()? {
@@ -912,9 +918,15 @@ fn inventory_frame(scripts: &mut GameScripts, level: &mut LevelScreen) -> Result
                 holder,
                 attached,
             } => enabled.push((item, holder, attached)),
-            InventoryEvent::PutAt { .. }
-            | InventoryEvent::Take { .. }
-            | InventoryEvent::Drop { .. } => {}
+            InventoryEvent::Dropped {
+                holder,
+                item,
+                unusable,
+            } => level.item_left(item, holder, unusable, system),
+            InventoryEvent::Taken { taker, item } => level.item_taken(item, taker),
+            InventoryEvent::PutAt { item, position } => level.put_item_at(item, position),
+            // Served by the scripts' server.
+            InventoryEvent::Take { .. } | InventoryEvent::Drop { .. } => {}
         }
     }
     if !destroyed.is_empty() {
