@@ -22,7 +22,9 @@ It builds on, without repeating:
 - `docs/behavior/use-action.md` 6.2 (a talk being accepted and the window shown),
   `docs/behavior/original-determinism.md` 2.2 (the shared random generator), `docs/behavior/console-log.md` 3.8
   and 3.10 (fatal errors);
-- `docs/behavior/dialogue-scope.md` (cited as `DG`; *player character*, *partner*).
+- `docs/behavior/dialogue-scope.md` (cited as `DG`; *player character*, *partner*);
+- `docs/behavior/script-api-relations-community-and-ranking.md` (cited as Q: the attitude of one character
+  towards another, 4.4, and `general_goodwill`, 4.3).
 
 How a talk starts and ends, which dialogs a character offers and the start dialog are DG-3's; the window's
 input (which click reaches the flow, when the window closes) DG-6's; the drawing of the lines and entries
@@ -43,9 +45,10 @@ Conventions:
   *n*" is the remainder of that draw divided by *n*.
 - Every fact carries its check, cited by label in brackets: `D`*n* are assertions of `checks/dialog-flow/c_data.py`
   (the game data), `B`*n* of `checks/dialog-flow/c_bin.py` (static analysis of the program, read from the
-  decompilation and disassembly that `checks/dialog-flow/ghidra.py` re-creates) and, from `B10` on, of
+  decompilation and disassembly that `checks/dialog-flow/ghidra.py` re-creates), from `B10` to `B12` of
   `checks/dialog-flow/c_fix.py` (read from the full decompilation and instruction listing of the program and its
-  run-time type information). `run_all.py` runs all three; all pass. **Static** marks a fact read from the
+  run-time type information) and from `B13` on of `checks/dialog-flow/c_att.py` (the same listing, with the
+  checks of Q). `run_all.py` runs all four; all pass. **Static** marks a fact read from the
   program and not observed at run time; **believed** a reading with its reason; **unestablished** what could not
   be settled statically.
 
@@ -153,13 +156,16 @@ says it, in the same step, before control returns to whatever made the other spe
 [B1b, B5, B5b, B5c, B5d]. The choices are in goodwill order (section 6.1), *n* of them (at least one: an
 unfinished dialog without choices is the fatal error of 3 step 4).
 
-The choice (static) [B5, B5b, B5c]:
+The choice (static) [B5, B5b, B5c, B13, B13b, B13c, B13d]:
 
-- Let *a* be the value the program computes for the pair of the answering character and the other speaker
-  with the routine from which the trade price takes its value *v* (R 5.3; **believed** the answering
-  character's attitude towards the other speaker, spec Q of `script-api-scope`), and *g* the goodwill of the
-  last choice (the lowest).
-- If all *n* choices have the same goodwill, or *a* is less than *g*, one of all *n* choices is taken: choice
+- Let *a* be the **attitude of the other speaker towards the answering character** (Q 4.4: the sum of its five
+  terms, with the other speaker as A and the answering character as B), the value
+  `other:general_goodwill(answerer)` returns (Q 4.3), taken as the integer it is, with no further change [B13,
+  B13b, B13c, B13d]. In a talk the answering character is the partner and the other speaker the player
+  character, so *a* is the player character's attitude towards the partner, not the partner's towards the
+  player character. (The trade price takes its value *v* from the same routine, R 5.3 [B5].) Let *g* be the
+  goodwill of the last choice (the lowest).
+- If all *n* choices have the same goodwill, or *a* is less than *g* (a signed comparison), one of all *n* choices is taken: choice
   number (*r* mod *n*), counting from 0, for one draw *r*.
 - Otherwise (the goodwills differ and *a* ≥ *g*), no choice qualifies, and the division by the count 0 is an
   integer division by zero (**believed** a crash).
@@ -169,7 +175,7 @@ speaker and says it (section 3) [B5d].
 
 In this edition every phrase has the goodwill −10000: the files give none (`files` 5.2: default −10000) and
 every phrase the shipped scripts add is given −10000 [D1]. So **the partner takes one of its sayable
-continuations uniformly at random** (one draw, *r* mod *n*), whatever its attitude.
+continuations uniformly at random** (one draw, *r* mod *n*), whatever the attitude *a*.
 
 ## 5. The player character's choices
 
@@ -274,7 +280,7 @@ not start the partner's start dialog or `hello_dialog` again.
 |---|---|
 | a phrase with links none of which is sayable is said | fatal error, description `No available phrase to say, dialog[`*id*`]` (3 step 4) [B3d] |
 | a question click whose dialog id is empty or not in the player character's list | the text `ID = [`*d*`] of selected question is out of range of available dialogs ` is formatted and discarded; then a fatal error whose description is *d* (2.2) [B9b, B9c]; believed unreachable from the window's own questions |
-| the partner's choices differ in goodwill and its value *a* is at least the lowest | integer division by zero (4), believed a crash; impossible in this edition, where all goodwills are equal [D1] |
+| the partner's choices differ in goodwill and the attitude *a* (the player character's towards the partner) is at least the lowest | integer division by zero (4), believed a crash; impossible in this edition, where all goodwills are equal [D1] |
 
 Neither fatal check can be skipped: the program reads its skip flag only at the check itself and sets it nowhere
 else [B3d, B9c]. A phrase none of whose continuations is sayable stops the game only when it is said; a phrase
@@ -342,8 +348,6 @@ the trader continues with 321 and the path of 32 [D6b, D6c, D6d].
 
 ## 10. Unestablished
 
-- What the value *a* of the partner's choice is (4; believed its attitude, spec Q); it matters only when
-  goodwills differ, which no phrase of this edition does.
 - What the division by zero of 4 leads to (believed a crash).
 - That the fetch of 2.2 step 1 can never be reached from the window's own questions (believed).
 - The order of equal entries in a list of more than 32 entries (6; none in this edition).
@@ -365,20 +369,21 @@ dialog flow.
 
 ## Provenance
 
-- Date: 2026-11-28. Edition: S.T.A.L.K.E.R.: Shadow of Chernobyl, Russian edition (GOG), archives
+- Date: 2026-11-28, revised 2026-12-02 (the value of 4). Edition: S.T.A.L.K.E.R.: Shadow of Chernobyl, Russian edition (GOG), archives
   `gamedata.db0` … `gamedata.dbd`; binary `bin\xrGame.dll` (6,246,400 bytes).
 - Data examined: the winning copies of `config\` and `scripts\` as extracted for the approved `pda-scope`: the
   listed dialog files, the specific characters of `[profiles]`, the `[info_portions]` files, the shipped
   scripts.
 - Analysis: static analysis (decompilation and instruction listings with Ghidra, headless and read-only) of the
   program's routines that start a dialog, say a phrase, test and order its continuations, let a stalker or
-  trader answer, build the characters' dialog lists, and, in the talk window, open a talk, refill the question
+  trader answer (with the arguments of the value its choice weighs, compared with those of `general_goodwill`),
+  build the characters' dialog lists, and, in the talk window, open a talk, refill the question
   list and handle a question click, close the talk screen and switch to trade and back; the characters' records
   of their dialogs and the end of a side; the sorting routines they use; the shared generator's import; the
   program's run-time type information; constants and strings read from the binary. No program was executed; the
   game was not run.
-- Checks: `checks/dialog-flow/c_data.py`, `c_bin.py` and `c_fix.py`, run with `python3 -I` (`run_all.py` runs
-  all three), with the `dialogue-scope`, `pda-scope`, `dialog-files`, `talk-window` and `game-object-basics`
-  helpers, the `dialog-files` and `script-api-dialogs-and-trade` evidence and the full headless decompilation of
-  the program; all pass.
+- Checks: `checks/dialog-flow/c_data.py`, `c_bin.py`, `c_fix.py` and `c_att.py`, run with `python3 -I`
+  (`run_all.py` runs all four; `c_att.py` also runs the checks of Q), with the `dialogue-scope`, `pda-scope`,
+  `dialog-files`, `talk-window` and `game-object-basics` helpers, the `dialog-files` and
+  `script-api-dialogs-and-trade` evidence and the full headless decompilation of the program; all pass.
 - No leaked source code, derived projects or third-party documentation of the engine were used.
