@@ -43,7 +43,7 @@ Conventions:
   part of this spec (**believed**: it ends). The lowest 64 KB of a Windows process's address space are never
   accessible (documented, Microsoft), so a read through an absent object (a null pointer) is one.
 - **Leftover memory**: the game's memory allocator does not clear what it hands out [W-21], so a value the engine
-  never wrote is whatever that memory held before; its value is **unestablished**.
+  never wrote is whatever that memory held before; its value is **unestablished** (6.6).
 - Each fact is **static** (from static analysis of the binaries, not observed at run time), **measured** (from game
   data or file bytes), **believed** (inferred; the reason is given) or **unestablished**. No binary was run.
 
@@ -51,7 +51,7 @@ Conventions:
 `checks/script-api-action-planner/run_all.py` (`python3 -I run_all.py`): it reads the binaries' bytes, the evidence
 of read-only headless static analysis (produced by `gh.py` beside it, and the full decompilation the
 simulation-objects checks produced), the listing, the scoping spec's scan and the shipped scripts and configuration.
-All checks pass (`ALL PASS 29`).
+All checks pass (`ALL PASS 31`).
 
 ## 1. What this spec owns
 
@@ -329,6 +329,17 @@ the entry in the position just after the last entry, without testing it [W-22]. 
   holding what they held [W-24, W-25].
 - Adding an entry never writes past the new last entry; when the storage is replaced by a larger one, the entries
   move to the new storage and the positions after them are leftover memory [W-22].
+- Each list has a **capacity**, the number of entries its storage holds (0 while it has no storage). Adding entries
+  replaces the storage only when the new number of entries exceeds the capacity: the new capacity is the old one
+  plus half of it (rounded down), or the new number of entries when that is larger, and the old storage is
+  released [W-30]. One entry at a time (an action, an evaluator, a pair of a store) the capacities are 1, 2, 3, 4,
+  6, 9, 13, 19, 28, …, so the storage is replaced exactly when an entry is added to a list whose number of entries
+  equals its capacity [W-30]. The plan is replaced when a planning finds a plan longer than its capacity (the new
+  number of entries is the new plan's length) [W-30]. Nothing else replaces or releases a list's storage while the
+  planner exists: removals, `clear`, `setup` and a shorter plan keep it [W-30].
+- So after an entry is added to a list with room for it, the position past the end is the one after the previous
+  position past the end, and it holds what it held before the addition (for example what a removal or `setup` left
+  there, by the next rule); after an addition that replaced the storage it is leftover memory [W-22, W-30].
 - A position holds what the last of these writes left there; a position never written in the current storage, and
   memory after the storage (when the list fills its storage), is leftover memory (**unestablished**) [W-22].
 
@@ -347,6 +358,18 @@ Until its first `setup`, a planner's actual flag, current action id and object a
   (**unestablished**) [W-21]. `pl:add_action` and `pl:add_evaluator` set the action or evaluator up with that same
   leftover object and the planner's (empty) store [W-21].
 - `pl:initialized()` is false [W-21].
+
+### 6.6 What leftover memory holds (static)
+
+The allocator hands out each block either from a pool of blocks of its size class (requests up to 862 bytes, among
+them a planner and short lists) or from the C runtime's `malloc` [W-31]; neither clears the block (`malloc`'s
+contents are indeterminate, documented, Microsoft) [W-31]. The allocator itself writes only its own bookkeeping
+just before a block and, while a pooled block is free, a link to the next free block in the 4 bytes from one byte
+before the block's start; none of this reaches the bytes this spec reads as leftover memory (a planner's actual
+flag, current action id and object, and positions past a list's first entry, the first being written whenever a
+storage is made) [W-31]. What those bytes hold is therefore what earlier users of the same memory in the same run
+of the program left there, which depends on everything the program did before: it is **unestablished**, and no
+static analysis can establish it. Memory after a full list's storage is likewise **unestablished**.
 
 ## 7. Planning (static)
 
@@ -593,20 +616,23 @@ In each of these situations there is only one route to the goal, so the order of
 
 ## 13. Verification facts
 
-All checks pass (`ALL PASS 29`): the binary identified, the 176 items and usage counts [W-1]; the registrations
+All checks pass (`ALL PASS 31`): the binary identified, the 176 items and usage counts [W-1]; the registrations
 [W-2 … W-4]; the 119 constants [W-5]; the absent names and `ef_storage` [W-6]; the state and property rules
 [W-7 … W-9]; evaluators, actions, planners, update, search and planner actions [W-10 … W-15]; the motivation manager
 [W-16, W-18]; saving [W-17]; the example's data and plans, the plans computed by the check with the rules of
 section 7 [W-19, W-20]; a planner before `setup` [W-21]; lookups and removals past the end [W-22, W-23, W-24]; the
 plan's first id [W-25]; a condition without an evaluator [W-26]; a motivation manager asked of another object
-[W-27]; the constants' sign [W-28]; the states handed to `weight` [W-29].
+[W-27]; the constants' sign [W-28]; the states handed to `weight` [W-29]; when a list's storage is replaced
+[W-30]; what the allocator writes [W-31].
 
 ## 14. Unestablished
 
 - Adding an action or evaluator under an id that is already in the planner. **Disputed in review:** for an
   evaluator this is established in 6.1 (the old one is replaced); only the action case is open here.
-- What leftover memory holds (6.4, 6.5): the values of a planner's actual flag, current action id and object before
-  `setup`, and of a position past the end that was never written; what follows an access violation.
+- What leftover memory holds (6.4, 6.5, 6.6): the values of a planner's actual flag, current action id and object
+  before `setup`, of a position past the end never written in its list's current storage, and of memory after a full
+  list's storage; they depend on the program's earlier use of that memory in the same run (6.6). What follows an
+  access violation.
 - Whether the engine takes over an added evaluator (believed, 6.2).
 - Who saves the motivation manager and when (11); when the engine updates it, how it sets its goal in full, and
   what its own actions and evaluators do (CH-17).
@@ -614,7 +640,8 @@ plan's first id [W-25]; a condition without an evaluator [W-26]; a motivation ma
 
 ## Provenance
 
-- Date: 2026-11-28; revised 2026-12-02 (the outcomes of sections 2.2, 3, 6.2 to 6.5, 7.2, 7.3, 9 and 10).
+- Date: 2026-11-28; revised 2026-12-02 (the outcomes of sections 2.2, 3, 6.2 to 6.5, 7.2, 7.3, 9 and 10; then when a list's storage
+  is replaced, 6.4, and what leftover memory holds, 6.6).
 - Edition: S.T.A.L.K.E.R.: Shadow of Chernobyl, Russian edition (GOG build); `xrGame.dll` as identified above; the
   shipped scripts (`scripts\*.script`, among them `lua_help.script`, `xr_kamp.script`, `xr_motivator.script`,
   `xr_evaluators_id.script`, `xr_actions_id.script`, `gulag_escape.script`) and configuration
@@ -624,8 +651,9 @@ plan's first id [W-25]; a condition without an evaluator [W-26]; a motivation ma
   the registration code of these classes, their members, the planner's update and search, the script call-outs, the
   registration of the `stalker_ids` constants and of the motivation manager's own actions); string searches of the
   files under `bin\`; reading the shipped scripts and configuration; a small model of section 7 run on the example.
-  For the revision also: the allocator of `xrCore.dll` and the constant lookup of the script binding library in
-  `xrLUA.dll` (decompilation, read-only). No binary was executed.
+  For the revisions also: the allocator of `xrCore.dll` (its pools and their blocks), the growth of the planner's
+  lists in `xrGame.dll`, and the constant lookup of the script binding library in `xrLUA.dll` (decompilation,
+  read-only). No binary was executed.
 - No leaked source code, derived engines, third-party engine documentation or recollection was used.
 
 ## Gaps found in review
@@ -633,3 +661,6 @@ plan's first id [W-25]; a condition without an evaluator [W-26]; a motivation ma
 - Adding an action under an id already in the planner is established statically: the new entry is inserted before
   the existing one and both are kept, so lookups and removals by that id find the new one first.
 - Loading a planner (11) also sets a flag of the planner that `setup` clears; what reads that flag is not given.
+- Memory the process has not used before (6.6): pages Windows commits to a process are zero-filled (documented,
+  Microsoft), so leftover memory in a block carved from memory never used earlier in the run reads 0; which blocks
+  are such (for example a pool's first blocks, or a planner made early in a run) is not examined.
