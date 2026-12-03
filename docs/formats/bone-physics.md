@@ -28,7 +28,8 @@ box). "Above" a bone is its parent, its parent's parent and so on.
 
 **Checks.** Every claim carries a tag: [D*n*] data checks (`data.py`, over every `.ogf` file of the archives and
 `gamemtl.xr`), [B*n*] checks against the shipped binaries (`bin.py`, on exports made by `export.py`). Both are in
-the dirty workspace, `checks/bone-physics/`; `run_all.py` regenerates missing exports and runs both.
+the dirty workspace, `checks/bone-physics/`; `run_all.py` regenerates missing exports and runs both. Tags [CF-*n*]
+are run by `checks/spec-conflicts/checks.py` in the same workspace (`python3 -I checks.py`).
 
 ## 1. The record
 
@@ -123,7 +124,7 @@ bones, 4 on 646, 1 on 12, 2 on 8) [B4c, B5f, D5b].
 | Type | Meaning | Bones |
 |---|---|---|
 | 0 | **rigid**: no body of its own; the bone's used shape and its mass are added to the body above (a bone without a used shape adds nothing); with joint-flag bit 1 it is a breakable part of that body (3.5) | 12,982 |
-| 1 | **ball**: free rotation about the anchor; no limits; spring and damping apply | 48 |
+| 1 | **ball**: free rotation about the anchor; no limits; spring and damping have no effect (3.3) | 48 |
 | 2 | **jointed by its limits**: a hinge or a three-axis joint, chosen by which axes have equal limits (3.2) | 2,854 |
 | 3 | **two-axis hinge**: rotation about the bone's x axis (limited by the x limits) and its z axis (no limits) | 70 |
 | 4 | **none**: the bone has its own body but no joint (a free body) | 4,710 |
@@ -187,9 +188,12 @@ bone [D5f, D5g].
 
 ### 3.3 Spring and damping
 
-**Spring** and **damping** scale the stiffness of the joint (its error reduction and constraint-force mixing, the
-library's softening of a constraint) against the world's own [B7, B7b]. With the step length *dt* (0.01 s,
-`level-cform.md` 6.1):
+**Spring** and **damping** give the joint its own error reduction and constraint-force mixing (the library's
+softening of a constraint), scaled against the world's own [B7, B7b]. They act only where the joint hands them to
+the library: the mixing of its motor rows (except the two-axis hinge's) and, for the two-axis hinge, the error reduction and mixing of its
+suspension; the stop rows use the limit factors below and every other row the world's values, and a ball has no
+parameters, so on a ball they do nothing (`docs/behavior/physics-joints.md` 1, 3.1, 3.3) [CF-4]. With the step
+length *dt* (0.01 s, `level-cform.md` 6.1):
 
 - error reduction = *Ks* · spring · *dt* / (*Ks* · spring · *dt* + *Kd* · damping), constraint-force mixing =
   1 / (*Ks* · spring · *dt* + *Kd* · damping);
@@ -292,10 +296,12 @@ Besides joints, the limits are read by:
 
 ## 8. Roots and building
 
-A shell built from the bone data (physics type 3 of `physics-scope.md` 1.2) fails fatally if the root bone has no
-used shape (`physics-scope.md` 1.2). 284 models have a root without a used shape (e.g.
-`meshes\actors\bandit\stalker_bandit_1.ogf`) [D13]; which objects build shells from them is PH-3 and
-PH-15. Bones that are hidden when the shell is built are passed over, their children still built [B4d].
+A root bone without a used shape is not fatal in itself: the build from the bone data gives the root an element
+of its own without geometry. Only one of the build's two entries then fails fatally, the one that tests that the
+shell's first element has a geometry; the build of physics objects of physics type 3 (`physics-scope.md` 1.2) does
+not use it, so such an object is built normally (`docs/behavior/physics-shells.md` 1, 3.5) [CF-1]. 284 models have a
+root without a used shape (e.g. `meshes\actors\bandit\stalker_bandit_1.ogf`) [D13]; which objects build shells from
+them is PH-3 and PH-15. Bones that are hidden when the shell is built are passed over, their children still built [B4d].
 
 ## 9. Unestablished and believed
 
@@ -323,6 +329,9 @@ PH-15. Bones that are hidden when the shell is built are passed over, their chil
   the joint kinds and their default axes, the stiffness conversions and the world constants they derive from, the
   limit handling, the breaking test of joints, the material lookup, the removal test, and every reader of the
   friction, joint-flag and limit fields found by field offset.
+- Revision 2026-12-02 (sections 3.1, 3.3, 8): static analysis of `bin\xrGame.dll` (the same kind of decompilation
+  and instruction listing) of the physics object's type-3 build and the two entries of the bone-data build, and of
+  the joints' making and parameters, with public ODE 0.5.0's joint rows; the checks [CF-1], [CF-4].
 
 ## Gaps found in review
 

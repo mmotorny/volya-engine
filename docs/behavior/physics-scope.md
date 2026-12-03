@@ -26,7 +26,8 @@ object; a **joint** connects two bodies (or a body and the world). "Step" is one
 "frame" one rendered frame. "Scripts" are the shipped Lua scripts (`scripts\*.script`) and "logic" the scheme
 sections that a record's custom data or a logic file gives it; both are data. Class ids and section names are
 those of the game's configuration (`config\system.ltx` tree). Every fact carries the name of its check, a
-function of `checks.py` in `checks/physics-scope/` of the dirty workspace (`run_all.py` runs them all).
+function of `checks.py` in `checks/physics-scope/` of the dirty workspace (`run_all.py` runs them all); checks
+[CF-*n*] are run by `checks/spec-conflicts/checks.py` there (`python3 -I checks.py`).
 
 ## 1. What produces each in the original
 
@@ -43,14 +44,14 @@ its capped cylinders or its triangle meshes [B1c]: resting and the collision wit
 own, and so (believed) is the collision of the cylinders of the bone data (PH-4, PH-5).
 
 **The world.** One world per level (believed). Each frame whole steps of a stored step length (initially 0.01 s;
-`ph_frequency` sets it, `level-cform` 6.1) are run from a time accumulator, the remainder kept for the next
-frame; more than 20 steps in one frame logs a diagnostic message [B2] (the frame time is limited to 0.1 s,
-`player-movement` 6.1, so at most 10 steps run at the default step [A2b]). `ph_frequency` and `ph_iterations` are
-console variables [B2b] (`console-scope`, `r1-settings-scope`). The world as a whole can be frozen and
-unfrozen [B2c]; when the game does so is **unestablished** (believed: while the game is paused). Gravity is
-19.62 m/s² downward (`player-movement` 6.1); that the same value acts on every body is **believed**.
-**Disputed in review:** not every body: `environment-hits` 6.5 establishes that the no-gravity zone kind
-(`Z_NOGRAV`, one record, `zone_no_gravity` on `l11_pripyat`) switches the gravity of the objects in its list
+`ph_frequency` sets it, `level-cform` 6.1) are run from a time accumulator, the remainder kept for the next frame;
+a diagnostic message for more than 20 steps in one frame exists but is never logged (`physics-world.md` 6) [B2,
+CF-8] (the frame time is limited to 0.1 s, `player-movement` 6.1, so at most 10 steps run at the default step
+[A2b]). `ph_frequency` and `ph_iterations` are console variables [B2b] (`console-scope`, `r1-settings-scope`). The
+world as a whole can be frozen and unfrozen [B2c]; when the game does so is **unestablished** (believed: while the
+game is paused). Gravity is 19.62 m/s² downward (`player-movement` 6.1); that the same value acts on every body is
+**believed**. **Disputed in review:** not every body: `environment-hits` 6.5 establishes that the no-gravity zone
+kind (`Z_NOGRAV`, one record, `zone_no_gravity` on `l11_pripyat`) switches the gravity of the objects in its list
 and of objects entering and leaving it.
 
 **Resting.** Every shell has rest thresholds that start at 0.001 and 0.1 (linear), 0.005 and 0.05 (angular)
@@ -68,24 +69,26 @@ records that resting also stops an object's per-frame processing [A2c].
 | destroyable physics object (`P_DSTRBL`, `physic_destroyable_object`) | 1,420 (127 on `l01_escape`) | by its physics type; destroyed into part models (1.4) [D1, D10b] |
 | breakable (`O_BRKBL`, `breakable_object`) | 406 (49 on `l01_escape`) | from its level-local model `levels\<level>\meshes\brkbl#n.ogf` [D1, D10] |
 | skeleton object (`P_SKELET`, `ph_skeleton_object`) | 0: created at run time for parts that break off (1.4) | from its model [D1, D3c, B10b] |
-| items (inventory objects lying in the level) | 459 items, 96 ammunition, 44 outfits, 34 weapons (`sav.md` 15) [A2] | a one-body box (or box-and-sphere) shell from the model's bounds [B5]; whether every item kind uses one is for PH-6 |
+| items (inventory objects lying in the level) | 459 items, 96 ammunition, 44 outfits, 34 weapons (`sav.md` 15) [A2] | from the model's bone physics data: artefacts by their own build, every other item by the item build (`item-physics.md` 1); no code path found makes an item the one-body box or box-and-sphere shell from the model's bounds [B5] (**believed** none does, `item-physics.md` 1.4) [CF-2] |
 | hanging lamps (`O_HLAMP`) | 745; 10 with the physics-shell bit [D13] | from the model with fixed bones (`hanging-lamps` 3.4) |
 | characters and monsters | 1,073 stalkers, 276 monsters, the trader, the player [A2] | a character body while alive (the player's: `level-cform` 5); a jointed skeleton shell at death (ragdoll, 1.4) [B7b] |
 | crows (`AI_CROW`) | 197 | a shell at death (`trader-and-crows-scope` 1.2) |
 | vehicles (`SCRPTCAR`), helicopters (`C_HLCP_S`) | 6, 27 | believed from their models, with `[car_definition]` / `[helicopter_definition]` [D1, D5d] |
 | thrown and launched objects | bolt (`II_BOLT`), grenades, rockets: created by the player's and characters' actions | believed item shells; rockets build their own [D7b, B12] |
 
-Records of physics objects carry, after their Skeleton block, a `u32` physics type, a `float` mass and a
-`stringZ` of fixed bones (`sav.md` 7.4.2). The program builds the shell by the type [B4]: **0**, one body whose
-box is the model's bounding box, of the record's mass [B4b]; **1** and **2**, one body per bone from the bone's
-box, recursively from the root, with joints between them (type 2 does not fix the root) [B4c]; **3**, from the
-model's bone physics data (1.3), with the named bones fixed; a fixed-bone name the model lacks is fatal ("wrong
-fixed bone") [B4d], and a model whose root bone has no shape is fatal [B4e]. In the data type 3 is in 1,895
-records and 0 in 10 (`O_PHYS_S`: nine character models on `l05_bar` and `l12_stancia_2`, one garbage model);
-types 1 and 2 are unused; the mass is 10 in 1,890 records; 512 records name fixed bones [D2, D2b, D2c, D2f]. The
-startup animation of the Skeleton block is `$editor` in 1,688 records, empty in 179, `idle` in 18 and other
-names in 20 [D2d]. 303 physics-object records have script logic [D2e]. Both physics-object sections keep a
-removed object for `remove_time` 60 s and bind `bind_physic_object.init` [D3].
+Records of physics objects carry, after their Skeleton block, a `u32` physics type, a `float` mass and a `stringZ`
+of fixed bones (`sav.md` 7.4.2). The program builds the shell by the type [B4]: **0**, one body whose box is the
+model's bounding box, of the record's mass [B4b]; **1** and **2**, one body per bone from the bone's box,
+recursively from the root, with joints between them (type 2 does not fix the root) [B4c]; **3**, from the model's
+bone physics data (1.3), with the named bones fixed; a fixed-bone name the model lacks is fatal ("wrong fixed
+bone") [B4d]; a model whose root bone has no shape is built normally, its root fixed without geometry
+(`physics-shells.md` 1, 3.5) [CF-1] (the fatal test of the root [B4e] belongs to another entry of the bone-data
+build, which physics objects do not use). In the data type 3 is in 1,895 records and 0 in 10 (`O_PHYS_S`: nine
+character models on `l05_bar` and `l12_stancia_2`, one garbage model); types 1 and 2 are unused; the mass is 10 in
+1,890 records; 512 records name fixed bones [D2, D2b, D2c, D2f]. The startup animation of the Skeleton block is
+`$editor` in 1,688 records, empty in 179, `idle` in 18 and other names in 20 [D2d]. 303 physics-object records have
+script logic [D2e]. Both physics-object sections keep a removed object for `remove_time` 60 s and bind
+`bind_physic_object.init` [D3].
 
 On the first level: 137 of its 196 physics objects have one-bone models and 28 name fixed bones [D9b]. The
 trader's door `trader_door`, 1.7 m from the player's start in the bunker [A2d], is type 3 with the fixed bone `link`; its model's
@@ -308,6 +311,10 @@ added for the game; PH-2 and PH-4 state what they do.
   keys read for shells, collisions, destruction, breaking, ragdolls, impulses, explosions, zones, characters'
   bodies and dragging; constants read from the binary. No execution or debugging; the game was not run. The
   checks in `checks/physics-scope/` reproduce every fact.
+- Revision 2026-12-02 (sections 1.1, 1.2): static analysis of `bin\xrGame.dll` (the same decompilation and its
+  instruction listing) of the switch of the too-many-steps message, the items' shell builders and their callers,
+  and the physics object's type-3 build and the two entries of the bone-data build. Tags [CF-*n*] are run by
+  `checks/spec-conflicts/checks.py` in the dirty workspace (`python3 -I checks.py`).
 - No leaked source code, derived projects or third-party documentation of the engine were used.
 
 ## Gaps found in review

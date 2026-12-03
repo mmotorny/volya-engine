@@ -59,7 +59,8 @@ Conventions:
 `checks/script-api-physics/run_all.py` (`python3 -I run_all.py`): it reads the game library's bytes and run-time
 type information, the evidence of read-only headless static analysis (produced by `gh.py` beside it), the
 listing, the scoping spec's scan and the shipped scripts and data. All checks pass (`ALL PASS 15`). Tags
-[TD-*n*] are run by `checks/trader-door-retire/run_all.py` in the same workspace (`python3 run_all.py`).
+[TD-*n*] are run by `checks/trader-door-retire/run_all.py` in the same workspace (`python3 run_all.py`), tags
+[CF-*n*] by `checks/spec-conflicts/checks.py` there (`python3 -I checks.py`).
 
 ## 1. What this spec owns
 
@@ -330,12 +331,14 @@ or has no body; the stored force and velocity are 0 and 0, and the joint has no 
 ### 5.5 Setting up anchor and axes
 
 - `set_anchor_global(x, y, z)`, `set_anchor_vs_first_element(x, y, z)`, `set_anchor_vs_second_element(x, y, z)`:
-  store the anchor point and the frame it is given in (the world, the first element's, the second element's)
-  [Y-9]. Nothing is handed to the library: an active joint is not changed (**believed**: the values are used when
-  the joint is made, PH-7).
+  store the anchor point and the frame it is given in (the first element's, the second element's, or for the
+  "global" setter the **shell's transform**, the transform the shell the joint was added to hands its elements when
+  it is activated: not the world, so a "global" value is carried by that transform when the joint is made, `joints`
+  2.2) [Y-9, CF-5]. Nothing is handed to the library: an active joint is not changed (**believed**: the values are
+  used when the joint is made, PH-7).
 - `set_axis_dir_global(x, y, z, n)`, `set_axis_dir_vs_first_element(x, y, z, n)`,
-  `set_axis_dir_vs_second_element(x, y, z, n)`: likewise for the direction of axis *n* (*n* adjusted; −1: nothing)
-  [Y-9].
+  `set_axis_dir_vs_second_element(x, y, z, n)`: likewise for the direction of axis *n* (*n* adjusted; −1: nothing),
+  the "global" direction being turned by the shell's transform's rotation (`joints` 2.3) [Y-9, CF-5].
 
 ### 5.6 Stiffness
 
@@ -605,4 +608,7 @@ All reproduced by `run_all.py` (15 PASS lines, no failure):
   and explosion timer, and the helicopter's movement, members and loading of its section; constants read from the
   file bytes; the scoping spec's script scan reused; the scripts and configuration read as text. No binary was
   executed.
+- Revision 2026-12-02 (section 5.5): static analysis of the game library (the same kind of headless decompilation
+  and instruction listing) of the joint's anchor and axis setters, the shell's adding of a joint, the shell's
+  transform and its setters, and the making of each joint kind.
 - No leaked source code, derived engines, third-party engine documentation or recollection was used.

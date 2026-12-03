@@ -41,7 +41,8 @@ Conventions:
 - Bracketed ids are the checks reproducing a statement: functions of `checks.py` in the dirty workspace's
   `checks/physics-contacts/` (`python3 checks.py` runs them all); ids `SR-…` are run by `shapeless_root.py` in
   the same folder (`python3 shapeless_root.py`), ids `CL…`, `CS…` and `CB…` by `cyl.py` there (`python3 cyl.py`),
-  ids `N…`, `X…` and `Q…` by `levels.py` there (`python3 levels.py`).
+  ids `N…`, `X…` and `Q…` by `levels.py` there (`python3 levels.py`); ids `CF-…` by `checks/spec-conflicts/checks.py`
+  (`python3 -I checks.py`).
 
 ## 1. Which pairs are collided
 
@@ -568,13 +569,16 @@ its flip is set; depth `−best`.
 
 ## 5. The player's body
 
-The player's body is an object of 1.1 like the others: class bits 0x4 and 0x10, group number 0 [P4, P10]. Its
-box is that of its four shapes, the outer sphere included. In a pair met in its own pass its shapes are the
-first geometries, so contact normals point from the movable body towards the player's shape; in a pair met in
-the other object's pass (that object active and earlier in the active objects) the order and the normal's sign
-are reversed. Its contact rules for movable bodies (the touch flag, traction 1, the normal softening) are PH-8's
-(`pbc` 2, `step`). It has no motion rays [P9]. The liquid damping reaches it (2.4: through its pre-step)
-[C5]. Its class word never gets 0x8, 0x20 or 0x200 (only shells' setters write them) [R3, R6].
+The player's body is an object of 1.1 like the others: class bits 0x4 and 0x10, group number 0 [P4, P10]. Its box
+is that of its collision space: its four shapes, the outer sphere included, and, in single play, the three
+cylinders that the player's body adds to the same space (`pbc` 1.1, 1.2), which reach 2.15 m above the feet
+(**believed**, as in `pbc` 1.2: that the space's box is the union of its shapes' boxes, as in public 0.5.0)
+[CF-6]. In a pair met in its own pass its shapes are the first geometries, so contact normals point from the
+movable body towards the player's shape; in a pair met in the other object's pass (that object active and earlier
+in the active objects) the order and the normal's sign are reversed. Its contact rules for movable bodies (the
+touch flag, traction 1, the normal softening) are PH-8's (`pbc` 2, `step`). It has no motion rays [P9]. The liquid
+damping reaches it (2.4: through its pre-step) [C5]. Its class word never gets 0x8, 0x20 or 0x200 (only shells'
+setters write them) [R3, R6].
 
 **Material.** Its four shapes get material index 0 (`default`) when the body is made (`cform` 5.1) [M1]. The
 actor's spawn then, in one routine, (re)builds the body and gives its four shapes the material named by the
@@ -687,6 +691,9 @@ player's rules of PH-8.
   No execution or debugging; the game was not run. The checks in `checks/physics-contacts/` reproduce every fact
   (the `SR-…` checks, moved here with sections 1.1, 1.2, 1.5, 1.6 and 7's facts from an earlier specification of
   the trader's door's shell, through `shapeless_root.py`).
+- Revision 2026-12-02 (section 5): static analysis of `bin\xrGame.dll` (the same decompilation and listing) of the
+  character body's box update, its collision space and the adding of the player's cylinders to it; public ODE
+  0.5.0's space box.
 - No leaked source code, derived projects or third-party documentation of the engine were used.
 
 
@@ -694,3 +701,4 @@ player's rules of PH-8.
 
 - Cylinder–cylinder contacts (4.3): their axes and contacts remain unestablished.
 - The cylinder's ordinary contacts with the level's triangles (3.4): their rules remain unestablished.
+- Section 7 (the trader's door) leaves out the player's three single-play cylinders that section 5 now adds to the player's box: their reach in item 2, their tests against the leaf's box in item 3, and their contacts, which only set the "blocked" flag (`pbc` 3.5), in item 5.

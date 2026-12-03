@@ -34,7 +34,8 @@ Conventions:
 - Statements are **static** (read from the program and the shipped library; the game was not run). Inferred
   statements are marked **believed**; what could not be established is marked **unestablished**.
 - Bracketed ids are the checks reproducing a statement: functions of `checks.py` in the dirty workspace's
-  `checks/physics-world/` (`python3 checks.py` runs them all; `export.py` re-creates the evidence they read).
+  `checks/physics-world/` (`python3 checks.py` runs them all; `export.py` re-creates the evidence they read); ids
+  `CF-…` are run by `checks/spec-conflicts/checks.py` (`python3 -I checks.py`).
 
 ## 1. The world
 
@@ -98,12 +99,13 @@ started with [P2d]; the world spring and damping are recomputed from the new ste
 
 ### 1.4 Gravity for every body
 
-Every body has its own gravity switch, on when the body is made; the library applies the world's gravity to
-every body whose switch is on [G1, G1b]. The game switches it for bodies of several of its own procedures (31
-places) [G1c]; which bodies and when belongs to the specs of those behaviours. Among them, the search for a
-free place (section 5) switches off the gravity of its own probing body [G1d]; dragging (PH-16) is
-**believed** to be another. Apart from those switches and the no-gravity zone
-below, every body falls with 19.62 m/s².
+Every body has its own gravity switch, on when the body is made; the library applies the world's gravity to every
+body whose switch is on [G1, G1b]. The game switches it for bodies of several of its own procedures (31 places)
+[G1c]; which bodies and when belongs to the specs of those behaviours. Among them, an explosive's search for a free
+place (section 5) switches off the gravity of its own probing body [G1d]; of the four procedures that run that
+search, it is the only one that does: the others, an item's activation among them, leave their probe's gravity on,
+so it falls during the search (`docs/behavior/item-physics.md` 5.3.1) [CF-3]. Dragging (PH-16) is **believed** to be another
+switch. Apart from those switches and the no-gravity zone below, every body falls with 19.62 m/s².
 
 **The no-gravity zone** (`Z_NOGRAV`, `hits` 6.5). For every object in its list at each zone update, and for
 an object when it is added to the list, gravity is switched **off**; for an object taken off the list it is
@@ -315,6 +317,8 @@ set aside (`can not deactivate freezed !!!`) [Z1f]; activating an object that ha
   `bin\ode.dll` (the system `objdump`) of its parameter setters and initial values, its load-time
   initialisers, its body gravity switch and its contact rows; constants read from the binaries. No execution or
   debugging; the game was not run.
+- Revision 2026-12-02 (section 1.4): static analysis of `bin\xrGame.dll` (the same decompilation) of every
+  procedure that runs the free-place search and its gravity switches.
 - No leaked source code, derived projects or third-party documentation of the engine were used.
 
 ## Gaps found in review

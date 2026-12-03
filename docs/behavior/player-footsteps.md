@@ -36,7 +36,8 @@ comparisons of clock values are unsigned 32-bit. "The state" is the movement sta
 `checks/player-footsteps/`: `extract.py` extracts the data into `x/`, `export.py` regenerates the
 binary evidence in `ev/` (headless Ghidra exports of the shipped program files); `run_all.py` runs
 `check_data.py` (tags D1 – D9: the game data), `check_bin.py` (B1 – B20: the program files) and
-`model.py` (M1 – M6: an implementation of sections 3 and 4 written from this text).
+`model.py` (M1 – M6: an implementation of sections 3 and 4 written from this text). Tags CF-*n* are run by
+`checks/spec-conflicts/checks.py` in the same workspace (`python3 -I checks.py`).
 
 ## 1. Configuration
 
@@ -139,11 +140,12 @@ The steps do not depend on this time (section 3) [B6].
 
 ### 3.1 The step clock
 
-The **step clock** is a millisecond clock of the engine, read once per frame [B7]: the elapsed time of a
-timer that is stopped while the game is paused (it is one of the timers the pause stops) and whose rate
-factor is 1 and never changed (nothing in the shipped program files sets it) [B7, B8]. With the device
-setting of a fixed frame time it advances by 20 ms per frame instead [B7]. It is not the frame clock that
-advances the animation (S10 section 4), which keeps running during a pause [B7].
+The **step clock** is a millisecond clock of the engine, read once per frame [B7]: the elapsed time of a timer
+that is stopped while the game is paused (it is one of the timers the pause stops) and whose rate factor is 1
+and never changed (nothing in the shipped program files sets it) [B7, B8]. With the device setting of a fixed
+frame time it advances by 20 ms per frame instead [B7]. It is the same clock that advances the animation (the
+frame clock of S10 section 4; `time_global()` of `docs/behavior/motion-playback.md` 4.1), so during a pause
+the animation and the steps stop together [CF-7].
 
 ### 3.2 Starting
 
@@ -314,6 +316,8 @@ at step clock 10,000) [M1 – M6]:
   the steps, the engine's clocks and pause, the core library's timers and the sound library's independent
   play; constants read from the binaries. No execution or debugging. A model written from sections 3
   and 4 reproduces section 7.3.
+- Revision 2026-12-02 (section 3.1): static analysis of `bin\XR_3DA.exe` (the same exports) of the clock the
+  model's tracks update reads and the device's per-frame clocks.
 - No leaked source code, derived projects or third-party documentation of the engine were used.
 
 ## Gaps found in review

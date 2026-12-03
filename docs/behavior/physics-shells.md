@@ -4,8 +4,8 @@ Behaviour specification, for S.T.A.L.K.E.R.: Shadow of Chernobyl (Russian editio
 **shells** of the objects it simulates: which objects get one and when, the parts of a shell (elements, their
 bodies, geometries, masses and frames), the build from a model's bone physics data (including a root bone
 without a used shape, which bodies a joint joins and the exact-solver request of fixed bones), the
-physics types 0 – 3 of physics objects and the record's mass, the simple shells (the box shells of type 0 and of items, the
-box-and-sphere shell), the shells of hanging lamps and breakables, fixed bones and the physics keys of a record's
+physics types 0 – 3 of physics objects and the record's mass, the simple shells (the box shell of type 0, the box shell and the
+box-and-sphere shell of section 6), the shells of hanging lamps and breakables, fixed bones and the physics keys of a record's
 custom data and of a model's user data, the shells built at spawn and the startup animation's part, the deletion of
 a shell when its object is destroyed or goes offline (and what its record keeps), the bones'
 transforms and the object's transform taken from the bodies (what is drawn), and the fatal cases. It is PH-3 of
@@ -51,7 +51,8 @@ Conventions:
 - Bracketed ids are the checks reproducing a statement: functions of `checks.py` in the dirty workspace's
   `checks/physics-shells/` (`python3 checks.py` runs them all); ids `SR-…` are run by `shapeless_root.py` in
   the same folder (`python3 shapeless_root.py`); ids `TD-…` by `checks/trader-door-retire/run_all.py`
-  (`python3 run_all.py`); ids `DS…` by `destroy.py` in `checks/physics-shells/` (`python3 destroy.py`).
+  (`python3 run_all.py`); ids `DS…` by `destroy.py` in `checks/physics-shells/` (`python3 destroy.py`); ids
+  `CF-…` by `checks/spec-conflicts/checks.py` (`python3 -I checks.py`).
 
 ## 1. Who builds a shell, and when
 
@@ -62,11 +63,12 @@ Conventions:
 | breakable (`O_BRKBL`) | not at spawn: a static geometry without bodies; a shell only when it breaks | checking build (PH-14) [S2] |
 | skeleton object (`P_SKELET`, parts split off at run time) | at its spawn | plain build, no fixed bones, switched off when skeleton flag 0x01 of its record is clear [S2b] |
 | artefacts, the helicopter | (their specs) | plain build, no fixed bones, not switched off [S2b] |
-| items | (PH-6) | the box shell or the box-and-sphere shell (section 6) [S2c] |
+| other items | (PH-6) | plain build, no fixed bones, not activated by the build (`docs/behavior/item-physics.md` 1.2) [CF-2] |
 | a character or monster at death | (PH-15) | checking build [S2b, S2d] |
 | rockets; parts of a shell that splits | (PH-17, PH-13) | their own builds [S2c] |
 
-Thirteen places in the game make a shell; besides those of the table, two are **unestablished** [S2c].
+Thirteen places in the game make a shell; besides those of the table, they are the box and box-and-sphere builders
+of section 6 and one place that is **unestablished** [S2c, CF-2].
 
 The checking build is reached only from the death shell of characters and from a breaking breakable; the
 builds of physics objects, skeleton objects, artefacts, the helicopter and hanging lamps use the plain build, so
@@ -370,16 +372,19 @@ In the data the 10 lamps with flag 0x01 name `link` (9) or nothing (1: `trader_t
 `trader_tv_0002` reads as no text (its root then fixed) or as an empty text (whose effect depends on how an empty
 list splits) is **unestablished**.
 
-## 6. Item shells
+## 6. The box and box-and-sphere shells
 
-Items build one of two simple shells (which items use which, and when they are activated, is PH-6) [S2c, I1]:
+Two simple builders make a shell from the model's bounds [S2c, I1]. They belong to the item kinds, but no code path
+found makes them for an item: every item builds its shell from the bone data (`item-physics.md` 1, 1.4;
+**believed** they are unused) [CF-2].
 
 - **box**: one element with an unrotated box at the centre of the model's bounding box, half sizes 0.5 × extent;
   density 2,000 for every element;
 - **box and spheres**: the same box with its two shorter half sizes halved (the longest kept), plus two spheres
   centred on the longest axis at ± its half size from the box centre; with *r* the smaller of the two shorter
-  half sizes, the radii are 1.4142 · *r* and 0.5 · *r* (which sphere gets which is **unestablished**); density
-  2,000; drags 0.0002 / 0.05.
+  half sizes, the sphere at the box centre plus the longest axis times its half size has radius 1.4142 · *r* and
+  is added first, the one at the box centre minus that has radius 0.5 · *r* (`item-physics.md` 1.4) [CF-2];
+  density 2,000; drags 0.0002 / 0.05.
 
 ## 7. Spawn and the startup animation
 
@@ -493,13 +498,12 @@ What building it takes, in order:
   yet objects; the fatal checks of a shell's deletion do not fire in play; nothing else writes the record transform
   of these kinds (section 1.1).
 - What the reset of its own that a `P_DSTRBL` object runs at destroying covers (section 1.1).
-- Two of the thirteen shell makers (section 1), and which object other than physics objects of type 0 uses the
+- One of the thirteen shell makers (section 1), and which object other than physics objects of type 0 uses the
   simple box shell (one other user was found); that no build other than the death shell and the breaking
   breakable uses the checking build (believed).
 - How a speed limit is enforced, and when in the step the drags and divisors act (2.4).
 - Where shells of physics types 1 and 2 are activated (4.3).
 - `[physics_common]` without `fixed_bones` (5.2); the empty fixed-bone field of `trader_tv_0002` (5.3).
-- Which sphere of the box-and-sphere shell gets which radius (section 6).
 - **Believed**: an element with several geometries has its own space for collision grouping (2.2); the type-0
   shell is not activated for an object with a parent (4.2); the bone callback runs during the startup
   computation, so the bodies take the startup pose at spawn (7); bones without a callback keep their animation or
@@ -533,6 +537,10 @@ What building it takes, in order:
   the simulation's switch to offline and its destroy message, and the collectors of object state; of
   `bin\XR_3DA.exe` (Ghidra decompilation) for the engine's base update export. The checks in
   `checks/physics-shells/destroy.py` reproduce every fact.
+- Revision 2026-12-02 (sections 1 and 6): static analysis of `bin\xrGame.dll` (the same decompilation and listing) of
+  the item kinds' shell makers, the tables of virtual functions that hold the box and box-and-sphere builders and
+  every function that reads those table entries. The checks [CF-*n*] are run by `checks/spec-conflicts/checks.py`
+  in the dirty workspace (`python3 -I checks.py`).
 - No leaked source code, derived projects or third-party documentation of the engine were used.
 
 ## Gaps found in review
