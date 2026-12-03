@@ -23,6 +23,7 @@ use crate::game_object::{
     CREATURE_CLASSES, Event, GameObjects, ITEM_CLASSES, Kinds, ObjectClass, SpawnData,
 };
 use crate::loader::{Prefix, Scripts};
+use crate::object_factory::class_id;
 use crate::services::EngineServices;
 use crate::{ErrorKind, Value};
 
@@ -402,6 +403,17 @@ pub fn kinds() -> Result<(), String> {
     ensure(!ObjectClass::Player.kinds().has(Kinds::SCRIPTED), || {
         "the player is not scripted".into()
     })?;
+    // The objects of class ids `O_SEARCH` and `SCRPTOBJ` are scripted too
+    // (22 classes), no other unnamed class's.
+    let unnamed = |id: &[u8]| {
+        ObjectClass::Unnamed(class_id(id))
+            .kinds()
+            .has(Kinds::SCRIPTED)
+    };
+    ensure(
+        unnamed(b"O_SEARCH") && unnamed(b"SCRPTOBJ") && !unnamed(b"O_INVBOX"),
+        || "the searchlight's and script objects' kinds".into(),
+    )?;
     let mut t = state()?;
     run(
         &mut t.s,

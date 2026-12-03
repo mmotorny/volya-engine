@@ -90,13 +90,13 @@ const RESTRICTOR: u16 = 4;
 const GAME: &str = "[story_ids]\r\n007 = \"esc_box\"\r\n3 = flesh_story\r\n65535 = \"Invalid\"\r\n\
 [spawn_story_ids]\r\n";
 
-const SYSTEM: &str = "[flesh]\r\nclass = AI_FLESH\r\ngoing_speed = 2\r\n\
+const SYSTEM: &str = "[flesh]\r\nclass = AI_FLESH\r\nspecies = flesh\r\ngoing_speed = 2\r\n\
 current_level_going_speed = 1\r\nsmart_terrain_choose_interval = 00:15:00\r\n\
 terrain = 255,255,255,255\r\n[bread]\r\nclass = II_FOOD\r\n[box]\r\nclass = O_INVBOX\r\n\
 [ammo_9x18_fmj]\r\nclass = AMMO\r\n[restrictor]\r\nclass = SPC_RS_S\r\n\
 [smart]\r\nclass = SMRTTRRN\r\n[scripted]\r\nclass = TS_ITEM\r\n\
-[test_stalker]\r\nclass = AI_STL_S\r\ngoing_speed = 2\r\nsmart_terrain_choose_interval = 00:15:00\r\n\
-terrain = 255,255,255,255\r\n[test_stalker_named]\r\nclass = AI_STL_S\r\ngoing_speed = 2\r\n\
+[test_stalker]\r\nclass = AI_STL_S\r\nspecies = human\r\ngoing_speed = 2\r\nsmart_terrain_choose_interval = 00:15:00\r\n\
+terrain = 255,255,255,255\r\n[test_stalker_named]\r\nclass = AI_STL_S\r\nspecies = human\r\ngoing_speed = 2\r\n\
 smart_terrain_choose_interval = 00:15:00\r\nterrain = 255,255,255,255\r\n\
 [novice_terrain]\r\n1,2,3,4\r\n[game_relations]\r\ncommunities = stalker, 5, dolg, 10\r\n";
 

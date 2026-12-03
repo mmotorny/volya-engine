@@ -601,7 +601,11 @@ pub fn movement() -> Result<(), String> {
                 random: true,
                 index: -1,
             }
-            && (stalker_move.body, stalker_move.movement, stalker_move.path) == (0, 1, 0)
+            && (
+                stalker_move.body,
+                stalker_move.movement,
+                stalker_move.detail_path,
+            ) == (0, 1, 0)
             && stalker_move.number == 3.0,
         || format!("stalker: {stalker_move:?}"),
     )

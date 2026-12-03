@@ -239,6 +239,13 @@ impl ObjectClass {
             ObjectClass::Unnamed(id) if id == class_id(DESTROYABLE_PHYSICS_OBJECT) => {
                 return Kinds::PHYSICAL;
             }
+            // Script API X 2: the searchlight's and `SCRPTOBJ`'s objects
+            // are scripted.
+            ObjectClass::Unnamed(id)
+                if id == class_id(b"O_SEARCH") || id == class_id(b"SCRPTOBJ") =>
+            {
+                return Kinds::SCRIPTED;
+            }
             ObjectClass::Unnamed(_) => return Kinds::NONE,
         };
         // Script API X 2: every creature class is scripted, the 17 but the

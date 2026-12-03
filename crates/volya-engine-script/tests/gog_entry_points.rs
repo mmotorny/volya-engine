@@ -55,7 +55,7 @@ fn the_data_naming_the_entry_points() {
         script.get("common", "ui_type_clsid_factory").flatten(),
         Some("ui_registrator.get_ui_clsid")
     );
-    // TODO(#997): gap 3; the game-type script list is empty either way.
+    // Script-usage 5.5: the game-type script list is empty.
     let single = script.get("single", "script").flatten().unwrap_or("");
     assert_eq!(single.trim(), "", "[single] script");
     let system = config::load_aliased(&tree, &aliases, "$game_config$", "system.ltx").unwrap();

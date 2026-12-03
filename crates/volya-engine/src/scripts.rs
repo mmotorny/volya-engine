@@ -293,9 +293,9 @@ pub fn stage(
     match stage {
         Stage::ServerStarting => {
             scripts.create_game_object(GAME_TYPE, true)?;
-            // TODO(#997): gap 3, where the game-type script list is made:
-            // as here (9.3), from `script.ltx [single] script`, empty in
-            // this edition, so no coroutine.
+            // The game-type script list is made here (9.3, script-usage.md
+            // 5.5), from `script.ltx [single] script`, empty in this
+            // edition. TODO(#2000): its entries.
         }
         Stage::LoadingAlifeSimulator => scripts.create_simulation(options, &data.system)?,
         // The New Game's records (offline 8.1) are the simulation's, their

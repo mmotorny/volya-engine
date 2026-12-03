@@ -60,14 +60,15 @@ pub fn check() -> Result<(), String> {
     }
 }
 
-const SYSTEM: &str = "[flesh]\r\nclass = AI_FLESH\r\nrank = 7\r\n\
-    [flesh_unranked]\r\nclass = AI_FLESH\r\n\
+const SYSTEM: &str = "[flesh]\r\nclass = AI_FLESH\r\nrank = 7\r\nspecies = dog\r\n\
+    [flesh_unranked]\r\nclass = AI_FLESH\r\nspecies = human\r\n\
     [trader]\r\nclass = AI_TRADE\r\nrank = 9\r\n\
     [smart]\r\nclass = SMRTZONE\r\n\
     [terrain]\r\nclass = SMRTTRRN\r\n\
     [medkit]\r\nclass = II_MEDKI\r\n\
     [switch]\r\nclass = O_SWITCH\r\n\
-    [game_relations]\r\ncommunities = actor, 0, stalker, 5, trader, 15\r\n";
+    [game_relations]\r\ncommunities = actor, 0, stalker, 5, trader, 15\r\n\
+    [monster_communities]\r\ncommunities = human, 255, dog, 43\r\n";
 
 /// Script classes of our own over the engine's.
 const OBJS: &str = r##"
@@ -810,19 +811,29 @@ pub fn engine_calls() -> Result<(), String> {
     ensure(taken(&mut t)? == "on_death 8", || {
         "on_death's override".into()
     })?;
-    // 5.4: a dead creature's death time.
+    // 5.4: a dead creature's death time; the team from its section's
+    // species (dog, 43).
     let dead = with_state(&mut t, "flesh", "flesh", flesh_record(12, 0.0)?)?;
     t.s.on_spawn(dead).map_err(|e| e.to_string())?;
-    let time =
-        t.s.with_simulation_object(dead, |o| {
+    let spawned = |t: &mut State, part| {
+        t.s.with_simulation_object(part, |o| {
             o.record
                 .as_ref()
                 .and_then(|r| r.object.creature())
-                .map(|c| c.death_time)
+                .map(|c| (c.death_time, c.team))
         })
-        .flatten();
-    ensure(time == Some(0), || {
-        format!("the death time at spawn: {time:?}")
+        .flatten()
+    };
+    let time = spawned(&mut t, dead);
+    ensure(time == Some((0, 43)), || {
+        format!("the death time and team at spawn: {time:?}")
+    })?;
+    // A species numbered 255 (human) leaves the team.
+    let human = with_state(&mut t, "flesh", "flesh_unranked", flesh_record(13, 1.0)?)?;
+    t.s.on_spawn(human).map_err(|e| e.to_string())?;
+    let kept = spawned(&mut t, human);
+    ensure(kept == Some((5, 1)), || {
+        format!("the human's team: {kept:?}")
     })?;
     // 5.5: on_unregister's override.
     t.s.on_unregister(killer).map_err(|e| e.to_string())?;

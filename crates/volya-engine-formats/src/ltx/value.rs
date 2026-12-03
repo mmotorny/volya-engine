@@ -125,9 +125,9 @@ pub fn bool(value: &str) -> bool {
 /// Comma-separated components, each parsed by `parse`; the first component
 /// that is missing or does not parse and all after it are `zero`.
 ///
-/// The spec does not say whether text after a component's number (before the
-/// next comma) stops the parse; we split at commas and parse each component
-/// like a single value, ignoring such text.
+/// For the packed colour the spec does not say whether text after a
+/// component's number (before the next comma) stops the parse; we split at
+/// commas and parse each component like a single value, ignoring such text.
 fn components<T: Copy, const N: usize>(
     value: &str,
     zero: T,
@@ -143,14 +143,56 @@ fn components<T: Copy, const N: usize>(
     out
 }
 
-/// A vector of `N` floats (`N` is 2, 3 or 4 in the game).
-pub fn floats<const N: usize>(value: &str) -> [f32; N] {
-    components(value, 0.0, parse_float)
+/// One integer as `scanf`'s `%d` scans it: leading whitespace skipped,
+/// the longest integer prefix, and the text after it; `None` without one.
+fn scan_int(value: &str) -> Option<(i64, &str)> {
+    let skipped = value.len() - skip_space(value.as_bytes()).len();
+    let s = &value[skipped..];
+    let sign = usize::from(matches!(s.as_bytes().first(), Some(b'+' | b'-')));
+    let digits = s.as_bytes()[sign..]
+        .iter()
+        .take_while(|b| b.is_ascii_digit())
+        .count();
+    (digits > 0).then(|| (int(s), &s[sign + digits..]))
 }
 
-/// A vector of `N` integers (`N` is 2, 3 or 4 in the game).
+/// `N` components read as by `sscanf` with the format of `N` conversions
+/// joined by commas (section 7): each is scanned by `scan` into components
+/// that start at `zero`, and the next is read only when a comma directly
+/// follows the one read; the reading stops at the first component that
+/// does not parse or is followed by anything but a comma.
+fn scanned<T: Copy, const N: usize>(
+    value: &str,
+    zero: T,
+    scan: impl Fn(&str) -> Option<(T, &str)>,
+) -> [T; N] {
+    let mut out = [zero; N];
+    let mut rest = value;
+    for slot in out.iter_mut() {
+        let Some((v, after)) = scan(rest) else {
+            break;
+        };
+        *slot = v;
+        match after.strip_prefix(',') {
+            Some(next) => rest = next,
+            None => break,
+        }
+    }
+    out
+}
+
+/// A vector of `N` floats (`N` is 2, 3 or 4 in the game), as by `%f,%f`
+/// (section 7).
+pub fn floats<const N: usize>(value: &str) -> [f32; N] {
+    scanned(value, 0.0, |s| {
+        scan_double(s).map(|(v, rest)| (v as f32, rest))
+    })
+}
+
+/// A vector of `N` integers (`N` is 2, 3 or 4 in the game), as by `%d,%d`
+/// (section 7).
 pub fn ints<const N: usize>(value: &str) -> [i64; N] {
-    components(value, 0, parse_int)
+    scanned(value, 0, scan_int)
 }
 
 /// Packed colour `r,g,b,a` as `a·2²⁴ + r·2¹⁶ + g·2⁸ + b`, components modulo
@@ -254,6 +296,15 @@ mod tests {
         assert_eq!(floats::<2>("1.0,0.05,9"), [1.0, 0.05]);
         assert_eq!(ints::<4>("13,18,22,36"), [13, 18, 22, 36]);
         assert_eq!(ints::<3>("1,,3"), [1, 0, 0]);
+        // Text after a component other than the last ends the reading; a
+        // comma must follow a component directly; after the last, anything.
+        assert_eq!(floats::<3>("1f,2,3"), [1.0, 0.0, 0.0]);
+        assert_eq!(floats::<3>("1,2,3f"), [1.0, 2.0, 3.0]);
+        assert_eq!(floats::<3>("1 ,2,3"), [1.0, 0.0, 0.0]);
+        assert_eq!(floats::<3>("1,  2,\t3"), [1.0, 2.0, 3.0]);
+        assert_eq!(ints::<3>("1x,2,3"), [1, 0, 0]);
+        assert_eq!(ints::<3>("-1,+2,3 "), [-1, 2, 3]);
+        assert_eq!(ints::<2>("1.5,2"), [1, 0]);
     }
 
     #[test]

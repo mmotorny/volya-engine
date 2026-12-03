@@ -187,7 +187,9 @@ pub enum MoveTarget {
 pub struct MovePart {
     pub body: i32,
     pub movement: i32,
-    pub path: i32,
+    /// The detail path type (1.2; spec X 3), which the stalker takes as its
+    /// own (4.4).
+    pub detail_path: i32,
     pub target: MoveTarget,
     /// "The number" (4.4: its effect unestablished).
     pub number: f32,
@@ -204,7 +206,7 @@ impl Default for MovePart {
         MovePart {
             body: STANDING,
             movement: STAND,
-            path: LINE,
+            detail_path: LINE,
             target: MoveTarget::None,
             number: 0.0,
             monster_move: None,
@@ -772,7 +774,7 @@ fn move_class() -> EngineClass {
     fn stalker(p: &mut MovePart, a: &[Value]) {
         p.body = int(a, 0);
         p.movement = int(a, 1);
-        p.path = int(a, 2);
+        p.detail_path = int(a, 2);
         p.number = float(a, 4);
     }
     let class = form(
@@ -939,7 +941,7 @@ fn move_class() -> EngineClass {
     let setters: [(&str, Set); 4] = [
         ("body", |p, v| p.body = v),
         ("move", |p, v| p.movement = v),
-        ("path", |p, v| p.path = v),
+        ("path", |p, v| p.detail_path = v),
         ("input", |p, v| p.target = MoveTarget::Input(v as u32)),
     ];
     for (name, set) in setters {

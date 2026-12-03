@@ -14,8 +14,10 @@
 
 use std::rc::Rc;
 
+use volya_engine_core::config::{Config, value};
 use volya_engine_core::simulation::uses_level_graph;
 use volya_engine_core::switching::Candidate;
+use volya_engine_formats::cp1251;
 use volya_engine_formats::object::{Kind, Object, ObjectRecord, TraderLike};
 
 use super::{Context, SimulationObject, truth};
@@ -769,7 +771,28 @@ fn creature_spawn_step(owner: &str) -> bool {
             | "cse_alife_monster_zombie"
             | "cse_alife_monster_base"
             | "cse_alife_psydog_phantom"
+            | "cse_alife_human_abstract"
+            | "cse_alife_human_stalker"
     )
+}
+
+/// The creatures' team at `on_spawn` (5.4, state-at-creation.md 7 step 3):
+/// the number paired with `section`'s `species` in `[monster_communities]
+/// communities`, `None` when it is 255 (the team unchanged). The species is
+/// read as a missing key is (fatal, `Err` its message).
+fn species_team(system: &Config, section: &str) -> Result<Option<u8>> {
+    let Some(species) = system.get(section, "species") else {
+        return Err(format!("Can't find variable species in [{section}]"));
+    };
+    let species = species.unwrap_or("").trim();
+    let list = (system.get("monster_communities", "communities").flatten()).unwrap_or("");
+    let items: Vec<&str> = list.split(',').map(str::trim).collect();
+    let number = (items.chunks(2))
+        .find(|pair| pair[0] == species)
+        .map(|pair| pair.get(1).map_or(0, |n| value::int(n) as i32));
+    // TODO(#1115): a species the list lacks is unestablished: the team is
+    // left unchanged here.
+    Ok(number.filter(|&n| n as u8 != 255).map(|n| n as u8))
 }
 
 /// Member `name` as class `owner` registers it.
@@ -948,20 +971,44 @@ fn add_member(
         "keep_saved_data_anyway" => {
             c.overridable(name, |_: &mut SimulationObject, _| Ok(boolean(false)))
         }
-        "on_spawn" => c.overridable(name, move |o: &mut SimulationObject, _| {
-            if creature_spawn_step(owner) {
-                // The death time 0 for a creature with health ≤ 0
-                // (believed). TODO(#1115): the team from `species`, a
-                // monster's item, the anomalies' artefacts (5.4, 3.9).
-                if let Ok(mut r) = o.state_mut()
-                    && let Ok(c) = creature_mut(&mut r)
-                    && c.health <= 0.0
-                {
-                    c.death_time = 0;
+        "on_spawn" => {
+            let ctx = ctx.clone();
+            c.overridable(name, move |o: &mut SimulationObject, _| {
+                if creature_spawn_step(owner) {
+                    // The team from the section's `species`, then the death
+                    // time 0 for a creature with health ≤ 0 (believed).
+                    // TODO(#1115): a monster's item, the anomalies'
+                    // artefacts (5.4, 3.9).
+                    let section = cp1251::decode(&o.section);
+                    let team = species_team(&ctx.files.borrow().system, &section);
+                    let team = team.map_err(|e| {
+                        report_fatal(
+                            &ctx.services,
+                            &ctx.fatal,
+                            Fatal {
+                                function: "CInifile::r_string",
+                                file: file!(),
+                                line: line!(),
+                                expression: "fatal error",
+                                description: "<no expression>",
+                                arguments: &[&e],
+                            },
+                        )
+                    })?;
+                    if let Ok(mut r) = o.state_mut()
+                        && let Ok(c) = creature_mut(&mut r)
+                    {
+                        if let Some(team) = team {
+                            c.team = team;
+                        }
+                        if c.health <= 0.0 {
+                            c.death_time = 0;
+                        }
+                    }
                 }
-            }
-            Ok(Vec::new())
-        }),
+                Ok(Vec::new())
+            })
+        }
         // TODO(#1115): `cse_alife_online_offline_group`'s step.
         "on_before_register" => c.overridable(name, |_: &mut SimulationObject, _| Ok(Vec::new())),
         "on_register" => {
@@ -1147,5 +1194,40 @@ fn add_member(
         "init" => c.object_method(name, |o: &mut SimulationObject, _| Ok(o.part)),
         "FillProps" => c.overridable(name, |_: &mut SimulationObject, _| Ok(Vec::new())),
         other => unreachable!("no member {other}"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 5.4, state-at-creation.md 7 step 3: every creature kind's
+    /// `on_spawn`, the stalker's and the player's among them, takes the
+    /// team of its section's species unless that number is 255; a section
+    /// without `species` is the reader's fatal error.
+    #[test]
+    fn creatures_take_the_team_of_their_species() {
+        for owner in [
+            "cse_alife_creature_actor",
+            "cse_alife_human_abstract",
+            "cse_alife_human_stalker",
+            "cse_alife_monster_base",
+        ] {
+            assert!(creature_spawn_step(owner), "{owner}");
+        }
+        assert!(!creature_spawn_step("cse_alife_trader"));
+        let system = volya_engine_formats::ltx::parse(
+            b"[monster_communities]\ncommunities = human, 255, zombie, 48\n\
+              [stalker_zombied]\nspecies = zombie\n[stalker]\nspecies = human\n\
+              [unknown]\nspecies = rat\n[none]\n",
+        )
+        .unwrap();
+        assert_eq!(species_team(&system, "stalker_zombied"), Ok(Some(48)));
+        assert_eq!(species_team(&system, "stalker"), Ok(None));
+        assert_eq!(species_team(&system, "unknown"), Ok(None));
+        assert_eq!(
+            species_team(&system, "none"),
+            Err("Can't find variable species in [none]".into())
+        );
     }
 }

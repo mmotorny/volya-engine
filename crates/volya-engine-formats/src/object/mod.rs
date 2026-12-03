@@ -88,19 +88,29 @@ pub const NOT_IN_SAVES: &[(&str, &str)] = &[
         "O_SWITCH",
         "a plain visual server object, not a simulation object",
     ),
-    ("AI_RAT", "no object kind is registered"),
-    ("AI_RAT_G", "no object kind is registered"),
-    ("AI_SPGRP", "no object kind is registered"),
-    ("EVENT", "no object kind is registered"),
-    ("II_BTTCH", "no object kind is registered"),
-    ("NW_ATTCH", "no object kind is registered"),
+];
+
+/// The class ids no object kind is registered for, each with the class id
+/// of the next larger registered one, whose kind an object of their
+/// sections is made of (section 7.4.3; script API C 2.4).
+pub const UNREGISTERED: &[(&str, &str)] = &[
+    ("AI_RAT", "AI_SNORK"),
+    ("AI_RAT_G", "AI_SNORK"),
+    ("AI_SPGRP", "AI_STL"),
+    ("EVENT", "E_STLK"),
+    ("II_BTTCH", "II_DOC"),
+    ("NW_ATTCH", "ON_OFF_G"),
 ];
 
 impl Kind {
-    /// The kind of class id `class_id`. Ids of section 7.4.3 and unknown ids
-    /// are errors.
+    /// The kind of class id `class_id`: for an id of [`UNREGISTERED`], the
+    /// next larger registered id's (7.4.3). The other ids of section 7.4.3
+    /// and unknown ids are errors.
     pub fn from_class_id(class_id: &str) -> io::Result<Self> {
         use Kind::*;
+        if let Some((_, next)) = UNREGISTERED.iter().find(|(c, _)| *c == class_id) {
+            return Self::from_class_id(next);
+        }
         Ok(match class_id {
             "O_ACTOR" => Player,
             "AI_STL" | "AI_STL_S" => Stalker,

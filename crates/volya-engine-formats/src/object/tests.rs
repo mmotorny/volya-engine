@@ -399,6 +399,13 @@ fn class_ids_map_to_kinds() {
         ("AI_FLE_G", Kind::MonsterGroup),
         ("ON_OFF_G", Kind::OnOffGroup),
         ("Z_TEAMBS", Kind::TeamBase),
+        // 7.4.3: an unregistered id, the next larger registered id's kind.
+        ("AI_RAT", Kind::Monster),
+        ("AI_RAT_G", Kind::Monster),
+        ("AI_SPGRP", Kind::Stalker),
+        ("EVENT", Kind::Outfit),
+        ("II_BTTCH", Kind::Document),
+        ("NW_ATTCH", Kind::OnOffGroup),
     ] {
         assert_eq!(Kind::from_class_id(id).unwrap(), kind, "{id}");
     }
