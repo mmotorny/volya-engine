@@ -9,7 +9,8 @@
 //! (8), and the buttons' hint window (docs/behavior/pda-controls.md 6,
 //! [`hint`]). The tabs' contents are their own specs' (pda-scope.md PD-4 …
 //! PD-17): the map tab's is [`map`]'s, the contacts tab's [`contacts`]'s,
-//! the statistics tab's [`statistics`]'s.
+//! the statistics tab's [`statistics`]'s, the encyclopedia tab's
+//! [`encyclopedia`]'s.
 //!
 //! **Input.** A mouse window drawing the game's cursor, as the inventory
 //! screen: keys it does not take reach the character. The keys bound to
@@ -37,6 +38,7 @@ pub mod animated;
 pub mod contacts;
 #[cfg(test)]
 pub(crate) mod contacts_tests;
+pub mod encyclopedia;
 pub mod hint;
 pub mod layout;
 pub mod map;
@@ -49,10 +51,12 @@ pub(crate) mod statistics_tests;
 #[cfg(test)]
 pub(crate) mod tests;
 
+use std::cell::RefCell;
 use std::io;
 
 use serde::Serialize;
 
+use crate::core::info_portions::InfoPortions;
 use crate::core::input::{Action, Control, GamepadButton, Input, Key, TouchButton};
 use crate::core::vfs::Vfs;
 use crate::data::{GameData, encode};
@@ -60,6 +64,7 @@ use crate::dialog::{self, Ev};
 use crate::draw::{Ctx, picture_desc};
 use crate::scene::Scene;
 use contacts::{ContactsFrame, ContactsState, ContactsWindow};
+use encyclopedia::{EncyclopediaState, EncyclopediaWindow, TabFrame};
 use hint::{Hint, HintDesc};
 use layout::{Layout, Placed, SEPARATOR, SEPARATOR_COLOR, TABS};
 use map::{MapFrame, MapPlayer, MapState, MapWindow};
@@ -138,6 +143,10 @@ impl Keys {
 /// One frame of the open window.
 pub struct Frame<'a> {
     pub data: &'a GameData,
+    pub tree: &'a dyn Vfs,
+    /// The player character's portions and known articles (the
+    /// encyclopedia tab, pda-encyclopedia.md 3.1, 4).
+    pub info: Option<&'a RefCell<InfoPortions>>,
     pub keys: &'a Keys,
     /// The game's current time, game milliseconds (2.3).
     pub game_time: u64,
@@ -197,6 +206,11 @@ pub struct PdaWindow {
     statistics: Option<StatisticsWindow>,
     /// The game was paused at the last update (6).
     paused: bool,
+    /// The encyclopedia tab (pda-encyclopedia.md).
+    encyclopedia: Option<EncyclopediaWindow>,
+    /// An error report of a tab's update (pda-encyclopedia.md 1, 3.2):
+    /// fatal.
+    error: Option<String>,
 }
 
 impl PdaWindow {
@@ -217,10 +231,13 @@ impl PdaWindow {
         let statistics =
             StatisticsWindow::load(tree, data, resolution, fonts, layout.background.rect)?;
         let text = |k: &str| data.strings.get(k).to_owned();
+        let bg = (layout.background.rect.x, layout.background.rect.y);
+        let encyclopedia = EncyclopediaWindow::load(tree, data, resolution, fonts, bg)?;
         Ok(Self::new(layout, hint, &text, &width)
             .with_map(map, &text, &width)
             .with_contacts(contacts)
-            .with_statistics(statistics))
+            .with_statistics(statistics)
+            .with_encyclopedia(encyclopedia))
     }
 
     /// The window of `layout` with the hint window `hint_desc`, the hints'
@@ -263,6 +280,8 @@ impl PdaWindow {
             contacts: None,
             statistics: None,
             paused: false,
+            encyclopedia: None,
+            error: None,
         }
     }
 
@@ -343,6 +362,30 @@ impl PdaWindow {
         }
     }
 
+    /// The window with the encyclopedia tab `tab`.
+    pub fn with_encyclopedia(mut self, tab: EncyclopediaWindow) -> Self {
+        self.encyclopedia = Some(tab);
+        self
+    }
+
+    pub fn encyclopedia(&self) -> Option<&EncyclopediaWindow> {
+        self.encyclopedia.as_ref()
+    }
+
+    /// The encyclopedia tab while it shows.
+    fn shown_encyclopedia(&mut self) -> Option<&mut EncyclopediaWindow> {
+        if self.open && self.active == Some(encyclopedia::TAB) {
+            self.encyclopedia.as_mut()
+        } else {
+            None
+        }
+    }
+
+    /// A tab's error report since the last call: the game stops.
+    pub fn take_error(&mut self) -> Option<String> {
+        self.error.take()
+    }
+
     /// The window with the map tab's window `map`, its tool buttons' hints
     /// as the tab buttons' (pda-controls.md 6).
     pub fn with_map(
@@ -390,6 +433,12 @@ impl PdaWindow {
             && let Some(w) = &self.statistics
         {
             targets.extend(w.cursor_targets());
+        }
+        if self.open
+            && self.active == Some(encyclopedia::TAB)
+            && let Some(tab) = &self.encyclopedia
+        {
+            targets.extend(tab.cursor_targets());
         }
         targets
     }
@@ -483,6 +532,14 @@ impl PdaWindow {
             && let Some(w) = &mut self.statistics
         {
             w.show();
+        }
+        // pda-encyclopedia.md 3.1: showing the tab marks its index stale.
+        if let Some(e) = &mut self.encyclopedia {
+            if self.active == Some(encyclopedia::TAB) {
+                e.hide();
+            } else if tab == encyclopedia::TAB {
+                e.show();
+            }
         }
         self.active = Some(tab);
         self.selected = tab;
@@ -585,7 +642,7 @@ impl PdaWindow {
             if f.paused && !matches!(e, Ev::Quit { pressed: true }) {
                 continue;
             }
-            if self.event(e, f.keys, f.input, f.global_ms) {
+            if self.event(e, &f) {
                 out.closed = true;
                 return out;
             }
@@ -611,6 +668,20 @@ impl PdaWindow {
                 global_ms: f.global_ms,
                 dt,
             });
+        }
+        if !f.paused
+            && let Some(tab) = self.shown_encyclopedia()
+        {
+            let tab_frame = TabFrame {
+                data: f.data,
+                tree: f.tree,
+                info: f.info,
+                now: f.now,
+                held: dialog::left_held(f.input),
+            };
+            if let Err(e) = tab.update(&tab_frame) {
+                self.error.get_or_insert(e.to_string());
+            }
         }
         let over = self.over_flags(self.cursor);
         for (i, &now_over) in over.iter().enumerate() {
@@ -651,7 +722,8 @@ impl PdaWindow {
     }
 
     /// One event; returns whether the window closed.
-    fn event(&mut self, e: Ev, keys: &Keys, input: &Input, global_ms: u64) -> bool {
+    fn event(&mut self, e: Ev, f: &Frame) -> bool {
+        let (keys, input, global_ms) = (f.keys, f.input, f.global_ms);
         let cursor = match e {
             Ev::Move(p) => p,
             _ => self.cursor,
@@ -685,6 +757,13 @@ impl PdaWindow {
             && !matches!(e, Ev::Quit { .. } | Ev::Key { .. })
             && let Some(w) = self.shown_statistics()
             && w.event(e, before, cursor)
+        {
+            return false;
+        }
+        if !on_tab
+            && !matches!(e, Ev::Quit { .. })
+            && let Some(tab) = self.shown_encyclopedia()
+            && tab.event(e, cursor, f.data, f.info)
         {
             return false;
         }
@@ -818,6 +897,11 @@ impl PdaWindow {
         {
             w.draw(ctx, s, self.cursor)?;
         }
+        if self.active == Some(encyclopedia::TAB)
+            && let Some(tab) = &self.encyclopedia
+        {
+            tab.draw(ctx, s)?;
+        }
         for (i, b) in l.buttons.iter().enumerate() {
             let mark = if self.new_content[i] {
                 &l.updated_mark
@@ -869,6 +953,7 @@ impl PdaWindow {
             map: self.map.as_ref().map(MapWindow::state),
             contacts: self.contacts.as_ref().map(ContactsWindow::state),
             statistics: self.statistics.as_ref().map(StatisticsWindow::state),
+            encyclopedia: self.encyclopedia.as_ref().map(EncyclopediaWindow::state),
             hint: self.hint.as_ref().map(|h| HintState {
                 tab: h.owner,
                 text: h.text.clone(),
@@ -953,6 +1038,7 @@ pub struct PdaState {
     pub map: Option<MapState>,
     pub contacts: Option<ContactsState>,
     pub statistics: Option<StatisticsState>,
+    pub encyclopedia: Option<EncyclopediaState>,
     pub hint: Option<HintState>,
 }
 

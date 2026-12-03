@@ -12,7 +12,10 @@
 //! (pda-contacts.md) with synthetic contacts whose rank, reputation,
 //! community and relation are read with the game's tables
 //! (character-ratings.md 2, 3), their pictures the game's specific
-//! characters', one dead, the first selected (frame `pda-contacts`).
+//! characters', one dead, the first selected (frame `pda-contacts`). The
+//! encyclopedia tab (pda-encyclopedia.md) with the data's first
+//! encyclopedia articles known: groups opened by clicks down to an article,
+//! shown, and the cursor resting on a row (frame `pda-encyclopedia`).
 
 use super::{Context, Outcome, Run, capture, ensure};
 use crate::character_ratings::{Ratings, UNSET};
@@ -33,6 +36,9 @@ pub const CHECKS: &[(&str, Run)] = &[
     ("pda window draws", |c| Box::pin(draws(c))),
     ("pda map draws", |c| Box::pin(map_draws(c))),
     ("pda contacts draws", |c| Box::pin(contacts_draws(c))),
+    ("pda encyclopedia draws", |c| {
+        Box::pin(encyclopedia_draws(c))
+    }),
 ];
 
 const XGA: Resolution = Resolution::new(1024, 768);
@@ -69,6 +75,8 @@ async fn draws(cx: &Context<'_>) -> Outcome {
     for now in (16..=3616).step_by(16) {
         let out = window.update(Frame {
             data: &data,
+            tree,
+            info: None,
             keys: &keys,
             game_time: NEW_GAME,
             now,
@@ -120,6 +128,7 @@ const START_YAW: f32 = 1.3962544;
 /// Runs `window` for `ms` from `*now`, a frame every 16 ms, the cursor at
 /// `cursor`, clicking there first when `click`.
 fn run(
+    tree: &dyn crate::core::vfs::Vfs,
     window: &mut PdaWindow,
     data: &GameData,
     now: &mut u64,
@@ -147,6 +156,8 @@ fn run(
         }
         let out = window.update(Frame {
             data,
+            tree,
+            info: None,
             keys: &keys,
             game_time: NEW_GAME,
             now: *now,
@@ -227,10 +238,10 @@ async fn map_draws(cx: &Context<'_>) -> Outcome {
     window.open(centre);
     // The flight and more, the cursor resting on the player's mark.
     let mut now = 0;
-    run(&mut window, &data, &mut now, 9000, centre, false)?;
+    run(tree, &mut window, &data, &mut now, 9000, centre, false)?;
     // A move over the mark names its level (pda-map.md 7.1).
     let nudged = [centre[0] + 1.0, centre[1]];
-    run(&mut window, &data, &mut now, 100, nudged, false)?;
+    run(tree, &mut window, &data, &mut now, 100, nudged, false)?;
     let s = window.state().map.ok_or("no map state")?;
     ensure!(!s.moving, "still moving: {s:?}");
     ensure!((s.scale - 6.0).abs() < 1e-3, "zoom {}", s.scale);
@@ -249,7 +260,7 @@ async fn map_draws(cx: &Context<'_>) -> Outcome {
     draw_frame(cx, &window, &data, &mut assets, "pda-map").await?;
     // The global map button, then the cursor on Escape's picture.
     let at = [tool.x + tool.width / 2.0, tool.y + tool.height / 2.0];
-    run(&mut window, &data, &mut now, 2000, at, true)?;
+    run(tree, &mut window, &data, &mut now, 2000, at, true)?;
     let s = window.state().map.ok_or("no map state")?;
     ensure!((s.scale - s.min_zoom).abs() < 1e-3, "zoomed out: {s:?}");
     let k = s.scale;
@@ -257,7 +268,7 @@ async fn map_draws(cx: &Context<'_>) -> Outcome {
         frame.x + s.picture[0] + k * (escape[0] + escape[2]) / 2.0,
         frame.y + s.picture[1] + k * (escape[1] + escape[3]) / 2.0,
     ];
-    run(&mut window, &data, &mut now, 1000, on, false)?;
+    run(tree, &mut window, &data, &mut now, 1000, on, false)?;
     let s = window.state().map.ok_or("no map state")?;
     let hint = s.hint.ok_or("the level's hint")?;
     ensure!(
@@ -369,6 +380,8 @@ async fn contacts_draws(cx: &Context<'_>) -> Outcome {
         }
         let out = window.update(Frame {
             data: &data,
+            tree,
+            info: None,
             keys: &keys,
             game_time: NEW_GAME,
             now,
@@ -433,5 +446,194 @@ async fn contacts_draws(cx: &Context<'_>) -> Outcome {
     ensure!(errors.is_empty(), "{errors:?}");
     let pixels = capture(&mut r, &list, XGA.width, XGA.height).await?;
     cx.dump("pda-contacts", XGA.width, XGA.height, &pixels);
+    Ok(String::new())
+}
+
+/// How many of the data's encyclopedia articles the player knows.
+const KNOWN: usize = 12;
+
+/// Runs `window` ten frames from `*now` with the cursor at `at`, clicking
+/// there on the second when `click`.
+#[allow(clippy::too_many_arguments)]
+fn encyclopedia_frames(
+    tree: &dyn crate::core::vfs::Vfs,
+    data: &GameData,
+    info: &std::cell::RefCell<crate::core::info_portions::InfoPortions>,
+    window: &mut PdaWindow,
+    now: &mut u64,
+    at: [f32; 2],
+    click: bool,
+) -> Outcome {
+    let mut input = Input::new();
+    input.handle(Event::PointerMoved { at });
+    let keys = Keys::default();
+    for frame in 0..10 {
+        *now += 16;
+        if click && frame == 1 {
+            for pressed in [true, false] {
+                input.handle(Event::PointerButton {
+                    at: None,
+                    button: MouseButton::Left,
+                    pressed,
+                    time: *now as f64,
+                });
+            }
+        }
+        let out = window.update(Frame {
+            data,
+            tree,
+            info: Some(info),
+            keys: &keys,
+            game_time: NEW_GAME,
+            now: *now,
+            global_ms: *now,
+            input: &input,
+            paused: false,
+            alive: true,
+            player: None,
+        });
+        ensure!(!out.closed, "closed");
+        if let Some(e) = window.take_error() {
+            return Err(format!("the tab: {e}").into());
+        }
+        input.end_frame();
+    }
+    Ok(String::new())
+}
+
+fn encyclopedia_state(
+    w: &PdaWindow,
+) -> Result<crate::pda_window::encyclopedia::EncyclopediaState, super::Problem> {
+    Ok(w.state().encyclopedia.ok_or("no encyclopedia state")?)
+}
+
+async fn encyclopedia_draws(cx: &Context<'_>) -> Outcome {
+    use crate::core::info_portions::InfoPortions;
+    use crate::pda_window::encyclopedia;
+    let tree = cx.tree;
+    let data = GameData::read(tree, None, XGA).map_err(|e| format!("game data: {e}"))?;
+    let mut assets = Assets::default();
+    let fonts = assets
+        .fonts(tree, &data, XGA.height)
+        .map_err(|e| format!("fonts: {e}"))?;
+    let mut window =
+        PdaWindow::load(tree, &data, XGA, fonts).map_err(|e| format!("pda window: {e}"))?;
+    let tab = window.encyclopedia().ok_or("no encyclopedia tab")?;
+    let (textures, strings) = tab.layout().references();
+    for id in &textures {
+        ensure!(data.descriptions.get(id).is_some(), "texture id {id}");
+    }
+    for key in &strings {
+        ensure!(data.strings.get(key) != key.as_str(), "string {key}");
+    }
+    let declarations = data
+        .info_portions(tree)
+        .map_err(|e| format!("declarations: {e}"))?;
+    // The first declared articles of type 0, all unread.
+    let ids: Vec<String> = (declarations.articles.ids().iter())
+        .filter(|id| {
+            (declarations.article(id)).is_some_and(|a| {
+                (a.article_type.as_deref()).is_none_or(|t| t.eq_ignore_ascii_case("encyclopedia"))
+            })
+        })
+        .take(KNOWN)
+        .cloned()
+        .collect();
+    ensure!(ids.len() == KNOWN, "{} encyclopedia articles", ids.len());
+    let mut held = InfoPortions::new(declarations.clone(), 0);
+    for id in &ids {
+        held.learn_article(id, NEW_GAME)
+            .map_err(|e| format!("article {id}: {e}"))?;
+    }
+    let info = std::cell::RefCell::new(held);
+    window.switch_to(encyclopedia::TAB);
+    window.open([512.0, 384.0]);
+    let mut now = 0;
+    let (d, i) = (&data, &info);
+    encyclopedia_frames(tree, d, i, &mut window, &mut now, [512.0, 384.0], false)?;
+    let s = encyclopedia_state(&window)?;
+    ensure!(s.articles == ids, "the tab's articles: {:?}", s.articles);
+    // 3.2, 3.3: the top-level rows are closed groups, one per first level.
+    let text = |k: &str| data.strings.get(k).to_owned();
+    let mut firsts: Vec<String> = Vec::new();
+    for id in &ids {
+        let a = declarations.article(id).ok_or("no article")?;
+        let first = format!("+{}", text(a.group.split('/').next().unwrap_or("")));
+        if !firsts.contains(&first) {
+            firsts.push(first);
+        }
+    }
+    let rows: Vec<&str> = s.rows.iter().map(|r| r.caption.as_str()).collect();
+    ensure!(rows == firsts, "the index: {rows:?}, wanted {firsts:?}");
+    // Groups opened from the top until an article row, which is clicked.
+    let mut row = 0;
+    loop {
+        let s = encyclopedia_state(&window)?;
+        let r = s.rows.get(row).ok_or("no article row")?;
+        let leaf = !r.group;
+        let at = [r.rect[0] + r.rect[2] / 2.0, r.rect[1] + r.rect[3] / 2.0];
+        encyclopedia_frames(tree, d, i, &mut window, &mut now, at, true)?;
+        if leaf {
+            break;
+        }
+        row += 1;
+    }
+    let s = encyclopedia_state(&window)?;
+    let item = s.item.as_ref().ok_or("no article shown")?;
+    let a = declarations.article(&item.article).ok_or("no article")?;
+    let title = format!("# /{}/{}", text(&a.group), text(&a.name));
+    ensure!(s.title == title, "the title: {}, wanted {title}", s.title);
+    ensure!(s.header == text(&a.name), "the header: {}", s.header);
+    let k = ids
+        .iter()
+        .position(|id| *id == item.article)
+        .ok_or("unknown")?;
+    ensure!(info.borrow().articles()[k].read, "the article marked read");
+    let (green, white) = ([0, 255, 0, 255], [255, 255, 255, 255]);
+    ensure!(
+        s.rows[row].color == white,
+        "the read row: {:?}",
+        s.rows[row]
+    );
+    ensure!(
+        s.rows[0].color == green || s.rows[0].read,
+        "the top row: {:?}",
+        s.rows[0]
+    );
+    // The cursor resting on the top row: its highlight.
+    let r = s.rows[0].rect;
+    let at = [r[0] + r[2] / 2.0, r[1] + r[3] / 2.0];
+    encyclopedia_frames(tree, d, i, &mut window, &mut now, at, false)?;
+    ensure!(
+        encyclopedia_state(&window)?.rows[0].highlighted,
+        "the highlight"
+    );
+    let mut ctx = Ctx {
+        tree,
+        data: &data,
+        assets: &mut assets,
+        resolution: XGA,
+        surface: crate::draw::Surface::screen(XGA),
+        clock_ms: 1000,
+    };
+    let mut scene = Scene::new(XGA);
+    window
+        .draw(&mut ctx, &mut scene)
+        .map_err(|e| format!("draw: {e}"))?;
+    for layer in [
+        "pda encyclopedia row",
+        "pda encyclopedia text",
+        "pda encyclopedia highlight",
+        "pda encyclopedia anim",
+    ] {
+        ensure!(scene.first(layer).is_some(), "{layer} drawn");
+    }
+    let mut r = cx.renderer();
+    let mut presenter = Presenter::new();
+    let list = presenter.draw_list(&mut r, tree, &scene, 1000);
+    let errors = presenter.take_errors();
+    ensure!(errors.is_empty(), "{errors:?}");
+    let pixels = capture(&mut r, &list, XGA.width, XGA.height).await?;
+    cx.dump("pda-encyclopedia", XGA.width, XGA.height, &pixels);
     Ok(String::new())
 }

@@ -108,6 +108,8 @@ async fn draws(cx: &Context<'_>) -> Outcome {
     for now in (16..=1600).step_by(16) {
         let out = window.update(Frame {
             data: &data,
+            tree: cx.tree,
+            info: None,
             keys: &keys,
             game_time: 0,
             now,

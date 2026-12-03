@@ -598,6 +598,15 @@ pub fn tree() -> MemVfs {
         &format!("{c}ui/pda_dialog_character.xml"),
         crate::pda_window::statistics_tests::PANEL.into(),
     );
+    // The PDA's encyclopedia tab (pda-encyclopedia.md 1, 2, 5.2).
+    add(
+        &format!("{c}ui/encyclopedia.xml"),
+        crate::pda_window::encyclopedia::tests::ENCYCLOPEDIA.into(),
+    );
+    add(
+        &format!("{c}ui/encyclopedia_item.xml"),
+        crate::pda_window::encyclopedia::tests::ITEMS.into(),
+    );
     add(
         &format!("{c}ui/game_tutorials.xml"),
         b"<window>\r\n#include \"ui\\ui_movies.xml\"\r\n</window>".into(),
@@ -645,6 +654,12 @@ pub fn tree() -> MemVfs {
     add(&format!("{t}ui/ui_global_map.dds"), dds(1024, 2048));
     add(&format!("{t}map/map_escape.dds"), dds(512, 1024));
     add(&format!("{t}ui/ui_old_textures.dds"), dds(1024, 1024));
+    // The encyclopedia tab's pictures (pda-controls.md 1, 7, 10).
+    add(&format!("{t}ui/ui_pda_anims_04.dds"), dds(256, 64));
+    add(&format!("{t}ui/ui_pda_over_list.dds"), dds(256, 32));
+    add(&format!("{t}ui/ui_pda_vertical_line_r_l.dds"), dds(4, 512));
+    add(&format!("{t}ui/ui_pda_vertical_line_r_r.dds"), dds(4, 512));
+    add(&format!("{t}ui/ui_pda_horizontal_line.dds"), dds(16, 4));
     add(&format!("{t}ui/ui_iconstotal.dds"), dds(1024, 1024));
     // The talk window (talk-window.md 1).
     add(&format!("{t}ui/ui_top_background.dds"), dds(1024, 32));

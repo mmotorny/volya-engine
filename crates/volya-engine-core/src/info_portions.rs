@@ -199,12 +199,23 @@ impl Portion {
     }
 }
 
-/// An article's declaration, as receiving it needs (3.4 step 1).
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+/// An article's declaration, as receiving it needs (3.4 step 1) and the
+/// PDA's encyclopedia tab shows it (pda-encyclopedia.md 3.2, 4, 5.3, 5.4:
+/// the fields it names). TODO(#913): the article's format is PD-9's.
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct Article {
     /// The attribute `article_type`. TODO(#913): its meaning and the
     /// number `sav` 9 part 4 saves are PD-9's.
     pub article_type: Option<String>,
+    /// The attributes `name` and `group`: string keys, empty when absent.
+    pub name: String,
+    pub group: String,
+    /// The `text` child's value: a string key, empty when absent.
+    pub text: String,
+    /// The `ltx` child's value: an item section of the game's settings.
+    pub ltx: Option<String>,
+    /// The `texture` child, read as a static's texture by its user.
+    pub texture: Option<Element>,
 }
 
 /// What the start step reads (1, `dialog-files` 1): the information
@@ -214,7 +225,7 @@ pub struct Article {
 /// The original reads a portion's children the first time its data is used
 /// (1.2) and keeps them; here they are read with the index, which nothing
 /// observes otherwise (every child is text, 1.3).
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct Declarations {
     pub portions: Index,
     portion_data: Vec<Portion>,
@@ -269,8 +280,18 @@ impl Declarations {
             .collect();
         let (article_index, elements) = Index::read(articles, "article")?;
         let article_data = (elements.into_iter())
-            .map(|e| Article {
-                article_type: e.element.attr("article_type").map(str::to_owned),
+            .map(|e| {
+                let e = e.element;
+                let attr = |name| e.attr(name).unwrap_or("").to_owned();
+                let child = |name| (e.child(name)).map(|c| c.value().unwrap_or("").to_owned());
+                Article {
+                    article_type: e.attr("article_type").map(str::to_owned),
+                    name: attr("name"),
+                    group: attr("group"),
+                    text: child("text").unwrap_or_default(),
+                    ltx: child("ltx"),
+                    texture: e.child("texture").cloned(),
+                }
             })
             .collect();
         let (dialog_index, elements) = Index::read(dialogs, DIALOG)?;
@@ -526,6 +547,12 @@ impl InfoPortions {
     /// The player character's articles (3.4 step 1).
     pub fn articles(&self) -> &[KnownArticle] {
         &self.articles
+    }
+
+    /// The player character's articles, to mark them read (the PDA's
+    /// encyclopedia tab, pda-encyclopedia.md 4).
+    pub fn articles_mut(&mut self) -> &mut [KnownArticle] {
+        &mut self.articles
     }
 
     /// The player character's tasks (3.4 step 2).

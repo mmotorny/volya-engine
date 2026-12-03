@@ -3422,8 +3422,11 @@ impl App {
                         position: [x, z],
                         yaw: level.camera().yaw,
                     };
+                    let info = level.info_portions().cloned();
                     window.update(pda_window::Frame {
                         data,
+                        tree,
+                        info: info.as_deref(),
                         keys: &keys,
                         game_time: level.clock().time(),
                         now,
@@ -3455,6 +3458,10 @@ impl App {
                     }
                     for line in window.take_log() {
                         self.services.console_mut().log_mut().message(&line);
+                    }
+                    // pda-encyclopedia.md 1, 3.2: an error report.
+                    if let Some(e) = window.take_error() {
+                        self.failed.get_or_insert(e);
                     }
                     level.controls_mut().keys_only = Some(window.kept(&keys));
                     if let Err(e) = pda_handoff(tree, data, level, window) {

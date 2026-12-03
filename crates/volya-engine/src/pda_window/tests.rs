@@ -100,6 +100,8 @@ pub(crate) struct Run {
     pub(crate) alive: bool,
     /// The player's level, position and yaw.
     pub(crate) player: Option<(String, [f32; 2], f32)>,
+    /// The player character's portions and known articles.
+    pub(crate) info: Option<std::rc::Rc<std::cell::RefCell<InfoPortions>>>,
 }
 
 impl Run {
@@ -113,6 +115,7 @@ impl Run {
             paused: false,
             alive: true,
             player: None,
+            info: None,
         }
     }
 
@@ -138,6 +141,8 @@ impl Run {
         (self.input).pad_cursor_frame(self.now as f64, &targets, scrolls);
         let out = self.window.update(Frame {
             data: &data,
+            tree: &self.tree,
+            info: self.info.as_deref(),
             keys: &keys(),
             game_time,
             now: self.now,
