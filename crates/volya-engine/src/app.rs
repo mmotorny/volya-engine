@@ -2153,10 +2153,19 @@ impl App {
         // The scripts' `show()` and `hide()` (script API B 2.4).
         self.services.apply_console_window(&mut self.window);
         // hud-game-log.md 3.1 step 3: the news delivered makes its line in
-        // the HUD's log.
-        if let Some(Phase::Level { level, .. }) = &mut self.phase {
+        // the HUD's log; game-news.md 2.2 step 4, pda-diary.md 6.1: it and
+        // the articles received mark the PDA's tabs.
+        if let Some(Phase::Level { level, pda, .. }) = &mut self.phase {
             for item in level.take_news_lines() {
                 self.game_log.deliver(item);
+                if let Some(p) = pda {
+                    p.news_added();
+                }
+            }
+            for article_type in level.take_articles_received() {
+                if let Some(p) = pda {
+                    p.article_received(article_type.as_deref());
+                }
             }
         }
         // sound-notifications.md 4: the player's PDAs' reports to the
@@ -3082,7 +3091,16 @@ impl App {
                         let hud = Rc::clone(&self.hud);
                         let interface = InventoryScreen::load(tree, data, video).and_then(|i| {
                             let fonts = self.assets.fonts(tree, data, video.height)?;
-                            let pda = PdaWindow::load(tree, data, video, fonts)?;
+                            let mut pda = PdaWindow::load(tree, data, video, fonts)?;
+                            // pda-diary.md 4.1, 5.1: the player's articles
+                            // and news.
+                            pda.attach_diary(
+                                pda_window::diary::Sources {
+                                    news: Rc::clone(level.news()),
+                                    portions: level.info_portions().cloned(),
+                                },
+                                &data.system,
+                            );
                             let talk = TalkWindow::load(tree, data, video, fonts)?;
                             // trade-window.md 1: made with the talk screen.
                             let mut trade = TradeWindow::load(tree, data, video)?;

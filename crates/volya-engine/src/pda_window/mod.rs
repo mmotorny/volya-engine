@@ -10,7 +10,7 @@
 //! [`hint`]). The tabs' contents are their own specs' (pda-scope.md PD-4 …
 //! PD-17): the map tab's is [`map`]'s, the contacts tab's [`contacts`]'s,
 //! the statistics tab's [`statistics`]'s, the encyclopedia tab's
-//! [`encyclopedia`]'s, the tasks tab's [`tasks`]'.
+//! [`encyclopedia`]'s, the tasks tab's [`tasks`]', the diary's [`diary`]'s.
 //!
 //! **Input.** A mouse window drawing the game's cursor, as the inventory
 //! screen: keys it does not take reach the character. The keys bound to
@@ -38,6 +38,7 @@ pub mod animated;
 pub mod contacts;
 #[cfg(test)]
 pub(crate) mod contacts_tests;
+pub mod diary;
 pub mod encyclopedia;
 pub mod hint;
 pub mod layout;
@@ -65,6 +66,7 @@ use crate::dialog::{self, Ev};
 use crate::draw::{Ctx, picture_desc};
 use crate::scene::Scene;
 use contacts::{ContactsFrame, ContactsState, ContactsWindow};
+use diary::{ArticleType, Ctl, DIARY_TAB, Diary, DiaryState, Sources};
 use encyclopedia::{EncyclopediaState, EncyclopediaWindow, TabFrame};
 use hint::{Hint, HintDesc};
 use layout::{Layout, Placed, SEPARATOR, SEPARATOR_COLOR, TABS};
@@ -181,12 +183,14 @@ pub struct Outcome {
 pub struct PdaWindow {
     hint_desc: HintDesc,
     /// The buttons' hint texts and their widths in units, if any: the tab
-    /// buttons', the map's tool buttons' from [`PdaWindow::map_hints`] and
-    /// the tasks tab's keys ([`TasksTab::hint_keys`]) from
-    /// [`PdaWindow::tasks_hints`].
+    /// buttons', the map's tool buttons' from [`PdaWindow::map_hints`], the
+    /// tasks tab's keys ([`TasksTab::hint_keys`]) from
+    /// [`PdaWindow::tasks_hints`] and the diary's filter buttons' from
+    /// [`PdaWindow::diary_hints`].
     hints: Vec<Option<(String, f32)>>,
     map_hints: usize,
     tasks_hints: usize,
+    diary_hints: usize,
     /// The hint window, while a button holds it.
     hint: Option<Hint>,
     /// When the cursor entered each hint target
@@ -226,6 +230,8 @@ pub struct PdaWindow {
     error: Option<String>,
     /// The tasks tab (pda-tasks.md).
     tasks: Option<TasksTab>,
+    /// The diary tab's window (pda-diary.md).
+    diary: Option<Box<Diary>>,
 }
 
 impl PdaWindow {
@@ -250,12 +256,14 @@ impl PdaWindow {
         let bg = (layout.background.rect.x, layout.background.rect.y);
         let encyclopedia = EncyclopediaWindow::load(tree, data, resolution, fonts, bg)?;
         let tasks = TasksTab::load(tree, data, resolution, fonts, bg)?;
+        let diary = Diary::load(tree, data, resolution, fonts, bg)?;
         Ok(Self::new(layout, hint, &text, &width)
             .with_map(map, &text, &width)
             .with_contacts(contacts)
             .with_statistics(statistics)
             .with_encyclopedia(encyclopedia)
-            .with_tasks(tasks, &text, &width))
+            .with_tasks(tasks, &text, &width)
+            .with_diary(diary, &text, &width))
     }
 
     /// The window of `layout` with the hint window `hint_desc`, the hints'
@@ -298,6 +306,8 @@ impl PdaWindow {
             last_update: None,
             portions: Vec::new(),
             map: None,
+            diary: None,
+            diary_hints: TABS,
             contacts: None,
             statistics: None,
             paused: false,
@@ -504,6 +514,60 @@ impl PdaWindow {
         self
     }
 
+    /// The window with the diary tab's window `diary`, its filter buttons'
+    /// hints as the tab buttons' (pda-controls.md 6).
+    pub fn with_diary(
+        mut self,
+        diary: Diary,
+        text: &dyn Fn(&str) -> String,
+        width: &dyn Fn(UiFont, &[u8]) -> f32,
+    ) -> Self {
+        let keys: Vec<Option<String>> = (diary.layout().filter.iter())
+            .map(|b| b.hint.clone())
+            .collect();
+        let texts = self.hint_texts(&keys, text, width);
+        self.diary_hints = self.hints.len();
+        self.hints.extend(texts);
+        self.diary = Some(Box::new(diary));
+        self
+    }
+
+    pub fn diary(&self) -> Option<&Diary> {
+        self.diary.as_deref()
+    }
+
+    /// The level's news and portions for the diary (pda-diary.md 4.1, 5.1),
+    /// the articles' icons from `system` (4.4).
+    pub fn attach_diary(&mut self, sources: Sources, system: &volya_engine_formats::ltx::Config) {
+        if let Some(d) = &mut self.diary {
+            d.attach(sources, system);
+        }
+    }
+
+    /// A news item added to the player's news (2.4; game-news.md 2.2 step
+    /// 4; pda-diary.md 6.1): the diary tab's flag and the diary's own.
+    /// TODO(#740): the HUD's flashing icon.
+    pub fn news_added(&mut self) {
+        match &mut self.diary {
+            Some(d) => d.news_added(&mut self.new_content),
+            None => self.new_content[DIARY_TAB] = true,
+        }
+    }
+
+    /// An article new to the player received, its `article_type`
+    /// `article_type` (pda-diary.md 6.1).
+    pub fn article_received(&mut self, article_type: Option<&str>) {
+        let (Some(t), Some(d)) = (ArticleType::of(article_type), &mut self.diary) else {
+            return;
+        };
+        d.article_received(t, &mut self.new_content);
+    }
+
+    /// Whether the diary tab shows.
+    fn diary_shown(&self) -> bool {
+        self.open && self.active == Some(DIARY_TAB) && self.diary.is_some()
+    }
+
     pub fn map(&self) -> Option<&MapWindow> {
         self.map.as_ref()
     }
@@ -541,6 +605,11 @@ impl PdaWindow {
             && let Some(t) = &self.tasks
         {
             targets.extend(t.cursor_targets());
+        }
+        if self.diary_shown()
+            && let Some(d) = &self.diary
+        {
+            targets.extend(d.cursor_targets());
         }
         targets
     }
@@ -597,9 +666,14 @@ impl PdaWindow {
     /// Every texture id the window draws and its string keys, the hint
     /// window's included, for checks.
     pub fn references(&self) -> (Vec<String>, Vec<String>) {
-        let (mut textures, strings) = self.layout.references();
+        let (mut textures, mut strings) = self.layout.references();
         let line = &self.hint_desc.line;
         textures.extend(["b", "back", "e"].map(|p| format!("{line}_{p}")));
+        if let Some(d) = &self.diary {
+            let (t, s) = d.layout().references();
+            textures.extend(t);
+            strings.extend(s);
+        }
         (textures, strings)
     }
 
@@ -666,6 +740,16 @@ impl PdaWindow {
             }
         }
         self.active = Some(tab);
+        // pda-diary.md 3.2: the diary shows its view each time it becomes
+        // the active tab.
+        if tab == DIARY_TAB
+            && let Some(d) = &mut self.diary
+        {
+            d.show(&mut Ctl {
+                flags: &mut self.new_content,
+                portions: &mut self.portions,
+            });
+        }
         self.selected = tab;
         self.new_content[tab] = false;
         self.portions.extend(TAB_PORTIONS[tab]);
@@ -822,6 +906,12 @@ impl PdaWindow {
             };
             t.update(frame, f.input, f.paused);
         }
+        if !f.paused && self.diary_shown() {
+            let (cursor, held) = (self.cursor, dialog::left_held(f.input));
+            if let Some(d) = &mut self.diary {
+                d.update(f.now, f.global_ms, cursor, held);
+            }
+        }
         self.follow_targets();
         let over = self.over_flags(self.cursor);
         for (i, &now_over) in over.iter().enumerate() {
@@ -925,6 +1015,20 @@ impl PdaWindow {
         {
             return false;
         }
+        if !on_tab && !matches!(e, Ev::Quit { .. } | Ev::Key { .. }) && self.diary_shown() {
+            let mut ctl = Ctl {
+                flags: &mut self.new_content,
+                portions: &mut self.portions,
+            };
+            if let Some(d) = &mut self.diary
+                && d.event(e, cursor, &mut ctl)
+            {
+                if let Ev::Move(p) = e {
+                    self.cursor = p;
+                }
+                return false;
+            }
+        }
         match e {
             // 4.1: an action's key switches to its tab, then closes the
             // window; 5 item 2: `quit` closes it (a gamepad's east too).
@@ -960,7 +1064,7 @@ impl PdaWindow {
 
     /// The buttons that may hold the hint window, and their texts' indexes
     /// into [`PdaWindow::hints`]: the tab buttons, then the active tab's:
-    /// the map's tools, or the tasks tab's buttons.
+    /// the map's tools, the tasks tab's buttons or the diary's filter.
     fn hint_targets(&self) -> Vec<(Rect, Option<usize>)> {
         let mut out: Vec<(Rect, Option<usize>)> = (self.layout.buttons.iter().enumerate())
             .map(|(i, b)| (b.rect, Some(i)))
@@ -976,6 +1080,12 @@ impl PdaWindow {
                 if let Some(t) = &self.tasks {
                     let targets = t.hint_targets().into_iter();
                     out.extend(targets.map(|(r, k)| (r, Some(self.tasks_hints + k))));
+                }
+            }
+            Some(DIARY_TAB) => {
+                if let Some(d) = &self.diary {
+                    let filter = d.filter_rects().into_iter().enumerate();
+                    out.extend(filter.map(|(i, r)| (r, Some(self.diary_hints + i))));
                 }
             }
             _ => {}
@@ -1109,6 +1219,11 @@ impl PdaWindow {
         {
             tasks.draw(ctx, s)?;
         }
+        if self.active == Some(DIARY_TAB)
+            && let Some(d) = &self.diary
+        {
+            d.draw(ctx, s, &self.new_content)?;
+        }
         for (i, b) in l.buttons.iter().enumerate() {
             let mark = if self.new_content[i] {
                 &l.updated_mark
@@ -1162,6 +1277,7 @@ impl PdaWindow {
             statistics: self.statistics.as_ref().map(StatisticsWindow::state),
             encyclopedia: self.encyclopedia.as_ref().map(EncyclopediaWindow::state),
             tasks: self.tasks.as_ref().map(TasksTab::state),
+            diary: (self.diary.as_ref()).map(|d| d.state(&self.new_content)),
             hint: self.hint.as_ref().map(|h| HintState {
                 tab: h.owner,
                 text: h.text.clone(),
@@ -1248,13 +1364,15 @@ pub struct PdaState {
     pub statistics: Option<StatisticsState>,
     pub encyclopedia: Option<EncyclopediaState>,
     pub tasks: Option<TasksState>,
+    pub diary: Option<DiaryState>,
     pub hint: Option<HintState>,
 }
 
 /// The hint window as tests see it.
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct HintState {
-    /// The button holding it: a tab, or [`TABS`] + a map tool.
+    /// The button holding it: a tab, [`TABS`] + a map tool, then the
+    /// diary's filter buttons.
     pub tab: usize,
     pub text: String,
     pub rect: [f32; 4],

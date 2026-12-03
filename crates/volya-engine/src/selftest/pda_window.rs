@@ -19,6 +19,10 @@
 //! tasks tab (pda-tasks.md) with synthetic tasks, one objective active and
 //! one task with a time limit, in map mode (frame `pda-tasks`), then in
 //! description mode with a synthetic article (frame `pda-tasks-text`).
+//! The diary tab (pda-diary.md) on the game's articles and synthetic
+//! news: the journal with its first group open and an article with a
+//! picture shown, the cursor on a row (frame `pda-diary`), then the news
+//! view (frame `pda-diary-news`).
 
 use super::{Context, Outcome, Run, capture, ensure};
 use crate::character_ratings::{Ratings, UNSET};
@@ -46,6 +50,7 @@ pub const CHECKS: &[(&str, Run)] = &[
         Box::pin(encyclopedia_draws(c))
     }),
     ("pda tasks draws", |c| Box::pin(tasks_draws(c))),
+    ("pda diary draws", |c| Box::pin(diary_draws(c))),
 ];
 
 const XGA: Resolution = Resolution::new(1024, 768);
@@ -619,34 +624,20 @@ async fn encyclopedia_draws(cx: &Context<'_>) -> Outcome {
         encyclopedia_state(&window)?.rows[0].highlighted,
         "the highlight"
     );
-    let mut ctx = Ctx {
-        tree,
-        data: &data,
-        assets: &mut assets,
-        resolution: XGA,
-        surface: crate::draw::Surface::screen(XGA),
-        clock_ms: 1000,
-    };
-    let mut scene = Scene::new(XGA);
-    window
-        .draw(&mut ctx, &mut scene)
-        .map_err(|e| format!("draw: {e}"))?;
-    for layer in [
-        "pda encyclopedia row",
-        "pda encyclopedia text",
-        "pda encyclopedia highlight",
-        "pda encyclopedia anim",
-    ] {
-        ensure!(scene.first(layer).is_some(), "{layer} drawn");
-    }
-    let mut r = cx.renderer();
-    let mut presenter = Presenter::new();
-    let list = presenter.draw_list(&mut r, tree, &scene, 1000);
-    let errors = presenter.take_errors();
-    ensure!(errors.is_empty(), "{errors:?}");
-    let pixels = capture(&mut r, &list, XGA.width, XGA.height).await?;
-    cx.dump("pda-encyclopedia", XGA.width, XGA.height, &pixels);
-    Ok(String::new())
+    draw_tab(
+        cx,
+        &window,
+        &data,
+        &mut assets,
+        "pda-encyclopedia",
+        &[
+            "pda encyclopedia row",
+            "pda encyclopedia text",
+            "pda encyclopedia highlight",
+            "pda encyclopedia anim",
+        ],
+    )
+    .await
 }
 
 /// A synthetic task `id` with objectives of `states` (0 the task's), the
@@ -734,15 +725,15 @@ fn run_tasks(
     Ok(())
 }
 
-/// Draws `window` and keeps the frame as `name`, `layer` among its
-/// layers.
-async fn draw_tasks(
+/// Draws `window` and keeps the frame as `name`, `layers` among its
+/// sprites.
+async fn draw_tab(
     cx: &Context<'_>,
     window: &PdaWindow,
     data: &GameData,
     assets: &mut Assets,
     name: &str,
-    layer: &str,
+    layers: &[&str],
 ) -> Outcome {
     let mut ctx = Ctx {
         tree: cx.tree,
@@ -756,7 +747,9 @@ async fn draw_tasks(
     window
         .draw(&mut ctx, &mut scene)
         .map_err(|e| format!("draw: {e}"))?;
-    ensure!(scene.first(layer).is_some(), "{name}: {layer} drawn");
+    for layer in layers {
+        ensure!(scene.first(layer).is_some(), "{name}: {layer} drawn");
+    }
     let mut r = cx.renderer();
     let mut presenter = Presenter::new();
     let list = presenter.draw_list(&mut r, cx.tree, &scene, 1000);
@@ -838,13 +831,13 @@ async fn tasks_draws(cx: &Context<'_>) -> Outcome {
         remaining.ends_with("дн."),
         "the remaining time: {remaining}"
     );
-    draw_tasks(
+    draw_tab(
         cx,
         &window,
         &data,
         &mut assets,
         "pda-tasks",
-        "pda tasks item 0 caption",
+        &["pda tasks item 0 caption"],
     )
     .await?;
     // The first task's switch: the description view with its article.
@@ -863,5 +856,189 @@ async fn tasks_draws(cx: &Context<'_>) -> Outcome {
     ensure!(s.mode == Mode::Description, "description mode");
     ensure!(s.articles.len() == 1, "the article: {:?}", s.articles);
     let layer = "pda tasks article 0 text";
-    draw_tasks(cx, &window, &data, &mut assets, "pda-tasks-text", layer).await
+    draw_tab(cx, &window, &data, &mut assets, "pda-tasks-text", &[layer]).await
+}
+
+/// One frame of `window` with the cursor at `at`, the left button clicked
+/// there when `click`; then 300 ms pass (past a double click).
+fn diary_frame(
+    tree: &dyn crate::core::vfs::Vfs,
+    window: &mut PdaWindow,
+    data: &GameData,
+    now: &mut u64,
+    at: [f32; 2],
+    click: bool,
+) -> Result<(), super::Problem> {
+    let mut input = Input::new();
+    input.handle(Event::PointerMoved { at });
+    if click {
+        for pressed in [true, false] {
+            input.handle(Event::PointerButton {
+                at: Some(at),
+                button: MouseButton::Left,
+                pressed,
+                time: *now as f64,
+            });
+        }
+    }
+    let keys = Keys::default();
+    *now += 16;
+    let out = window.update(Frame {
+        data,
+        tree,
+        info: None,
+        keys: &keys,
+        game_time: NEW_GAME,
+        now: *now,
+        global_ms: *now,
+        input: &input,
+        paused: false,
+        alive: true,
+        player: None,
+        tasks: None,
+    });
+    ensure!(!out.closed, "closed");
+    *now += 300;
+    Ok(())
+}
+
+async fn diary_draws(cx: &Context<'_>) -> Outcome {
+    use crate::core::info_portions::InfoPortions;
+    use crate::core::news::{News, NewsItem};
+    use crate::pda_window::diary::{ArticleType, DIARY_TAB, ICON_TEXTURE, Sources, View};
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    let tree = cx.tree;
+    let data = GameData::read(tree, None, XGA).map_err(|e| format!("game data: {e}"))?;
+    let mut assets = Assets::default();
+    let fonts = assets
+        .fonts(tree, &data, XGA.height)
+        .map_err(|e| format!("fonts: {e}"))?;
+    let mut window =
+        PdaWindow::load(tree, &data, XGA, fonts).map_err(|e| format!("pda window: {e}"))?;
+    let declarations = data
+        .info_portions(tree)
+        .map_err(|e| format!("declarations: {e}"))?;
+    // The game's journal articles (pda-diary.md 4.1, D7: 48), one with a
+    // picture in a group of one level received first.
+    let journal: Vec<String> = (declarations.articles.ids().iter())
+        .filter(|id| {
+            declarations.article(id).is_some_and(|a| {
+                ArticleType::of(a.article_type.as_deref()) == Some(ArticleType::Journal)
+            })
+        })
+        .cloned()
+        .collect();
+    ensure!(
+        journal.len() == 48,
+        "48 journal articles: {}",
+        journal.len()
+    );
+    let pictured = (journal.iter())
+        .find(|id| {
+            (declarations.article(id)).is_some_and(|a| {
+                let named =
+                    (a.texture.as_ref()).is_some_and(|t| t.value().is_some_and(|v| !v.is_empty()));
+                named && !a.group.contains('/')
+            })
+        })
+        .ok_or("a journal article with a picture")?
+        .clone();
+    let mut portions = InfoPortions::new(declarations, 0);
+    for (i, id) in std::iter::once(&pictured).chain(&journal).enumerate() {
+        portions
+            .learn_article(id, NEW_GAME + i as u64)
+            .map_err(|e| format!("{id}: {e}"))?;
+    }
+    // Synthetic news: two items and a talk record (game-news.md 1).
+    let mut news = News::new();
+    let icon = ICON_TEXTURE.as_bytes().to_vec();
+    let texts = [
+        "Stalker: the first news",
+        "Stalker: a longer second news item, wrapped over more than one line of the view",
+    ];
+    for (i, text) in texts.iter().enumerate() {
+        let item = NewsItem::news(
+            text.as_bytes().to_vec(),
+            icon.clone(),
+            [0.0, 0.0, 50.0, 50.0],
+            0,
+        );
+        news.add(item, NEW_GAME + i as u64 * 60_000);
+    }
+    news.add_talk_record(
+        b"Stalker >> Hello".to_vec(),
+        icon,
+        [50.0, 0.0, 50.0, 50.0],
+        NEW_GAME,
+    );
+    window.attach_diary(
+        Sources {
+            news: Rc::new(RefCell::new(news)),
+            portions: Some(Rc::new(RefCell::new(portions))),
+        },
+        &data.system,
+    );
+    window.news_added();
+    window.switch_to(DIARY_TAB);
+    window.open([512.0, 384.0]);
+    let list = window.diary().ok_or("no diary")?.layout().list.rect;
+    let row = |i: usize| [list.x + 40.0, list.y + 20.0 * i as f32 + 10.0];
+    let mut now = 16;
+    // The first group opened, its first leaf: the article with a picture;
+    // then the cursor resting on the next row.
+    diary_frame(tree, &mut window, &data, &mut now, row(0), true)?;
+    diary_frame(tree, &mut window, &data, &mut now, row(1), true)?;
+    diary_frame(tree, &mut window, &data, &mut now, row(2), false)?;
+    let s = window.state().diary.ok_or("no diary state")?;
+    ensure!(s.view == Some(View::Journal), "the journal view");
+    let article = (s.article.clone())
+        .ok_or_else(|| format!("no article shown: rows {:?}, list {list:?}", s.rows))?;
+    ensure!(article.image.is_some(), "the article's picture");
+    ensure!(s.rows[1].read && !s.rows[0].read, "rows {:?}", s.rows);
+    draw_tab(
+        cx,
+        &window,
+        &data,
+        &mut assets,
+        "pda-diary",
+        &[
+            "pda diary left frame",
+            "pda diary anim",
+            "pda diary row 0",
+            "pda diary highlight",
+            "pda diary article 0 image",
+            "pda diary article 0 text",
+            "pda diary mark 0",
+        ],
+    )
+    .await?;
+    let b = window.diary().ok_or("no diary")?.layout().filter[1].rect;
+    let at = [b.x + b.width / 2.0, b.y + b.height / 2.0];
+    diary_frame(tree, &mut window, &data, &mut now, at, true)?;
+    let s = window.state().diary.ok_or("no diary state")?;
+    ensure!(
+        s.view == Some(View::News) && s.news.len() == 3,
+        "the news view: {:?}",
+        s.news
+    );
+    ensure!(
+        s.news[1].date.as_deref() == Some("01/05/2012 05:31"),
+        "the date {:?}",
+        s.news[1].date
+    );
+    draw_tab(
+        cx,
+        &window,
+        &data,
+        &mut assets,
+        "pda-diary-news",
+        &[
+            "pda diary news 0 image",
+            "pda diary news 1 text",
+            "pda diary news 1 date",
+        ],
+    )
+    .await
 }

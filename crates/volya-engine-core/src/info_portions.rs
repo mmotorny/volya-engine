@@ -200,8 +200,9 @@ impl Portion {
 }
 
 /// An article's declaration, as receiving it needs (3.4 step 1) and the
-/// PDA's encyclopedia tab shows it (pda-encyclopedia.md 3.2, 4, 5.3, 5.4:
-/// the fields it names). TODO(#913): the article's format is PD-9's.
+/// PDA's encyclopedia and diary tabs show it (pda-encyclopedia.md 3.2, 4,
+/// 5.3, 5.4; pda-diary.md 4.2, 4.4: the fields they name). TODO(#913): the
+/// article's format is PD-9's.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Article {
     /// The attribute `article_type`. TODO(#913): its meaning and the

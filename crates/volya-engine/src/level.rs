@@ -621,6 +621,10 @@ pub struct LevelScreen {
     /// [`LevelScreen::take_pda_changed`] (script API P 4.1 step 6, 5.2
     /// step 6).
     pda_changed: bool,
+    /// The `article_type` of each article the player character received
+    /// since the last call of [`LevelScreen::take_articles_received`], for
+    /// the PDA (pda-diary.md 6.1).
+    articles_received: Vec<Option<String>>,
     /// The sequences the scripts started since the last call of
     /// [`LevelScreen::take_sequences`] (script API P 11.1), by name.
     sequences: Vec<Vec<u8>>,
@@ -3839,6 +3843,7 @@ impl NewGameLoad {
             object_forms: self.object_forms,
             news_lines: Vec::new(),
             pda_changed: false,
+            articles_received: Vec::new(),
             sequences: Vec::new(),
             motions: crate::level_motions::LevelMotions::new(placements.len()),
             motion_channels,
@@ -5854,6 +5859,32 @@ impl LevelScreen {
     /// call.
     pub fn take_pda_changed(&mut self) -> bool {
         std::mem::take(&mut self.pda_changed)
+    }
+
+    /// The portions' events for the PDA: each article the player character
+    /// received (info-portions.md 3.4 step 1, the callback `article_info`)
+    /// by its `article_type` (pda-diary.md 6.1).
+    pub fn pda_portion_events<'a>(
+        &mut self,
+        events: impl IntoIterator<Item = &'a crate::core::info_portions::Event>,
+    ) {
+        let Some(shared) = &self.info_portions else {
+            return;
+        };
+        let portions = shared.borrow();
+        for e in events {
+            if let crate::core::info_portions::Event::ArticleInfo { article } = e {
+                let t =
+                    (portions.declarations().article(article)).and_then(|a| a.article_type.clone());
+                self.articles_received.push(t);
+            }
+        }
+    }
+
+    /// The `article_type` of each article received since the last call,
+    /// in order.
+    pub fn take_articles_received(&mut self) -> Vec<Option<String>> {
+        std::mem::take(&mut self.articles_received)
     }
 
     /// The scripts started sequence `name` (script API P 11.1): the app
@@ -9826,6 +9857,7 @@ impl LevelScreen {
             object_forms: crosshair::SharedForms::default(),
             news_lines: Vec::new(),
             pda_changed: false,
+            articles_received: Vec::new(),
             sequences: Vec::new(),
             placements: Arc::new(Vec::new()),
             character_placements: HashMap::new(),

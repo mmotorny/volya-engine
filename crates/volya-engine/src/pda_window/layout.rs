@@ -182,7 +182,7 @@ impl Layout {
 /// The tab bar laid out again from left to right (3.2): the buttons'
 /// `x` and `width` overridden, a separator before every button but the
 /// first, each tab's mark point.
-fn lay_out(
+pub(crate) fn lay_out(
     bar: Rect,
     buttons: Vec<StaticDesc>,
     hints: Vec<Option<String>>,

@@ -617,6 +617,15 @@ pub fn tree() -> MemVfs {
         &format!("{c}ui/encyclopedia_item.xml"),
         crate::pda_window::encyclopedia::tests::ITEMS.into(),
     );
+    // The PDA's diary tab (pda-diary.md 1), with `encyclopedia_item.xml` above.
+    add(
+        &format!("{c}ui/events_new.xml"),
+        crate::pda_window::diary::tests::EVENTS.into(),
+    );
+    add(
+        &format!("{c}ui/news.xml"),
+        crate::pda_window::diary::tests::NEWS_XML.into(),
+    );
     add(
         &format!("{c}ui/game_tutorials.xml"),
         b"<window>\r\n#include \"ui\\ui_movies.xml\"\r\n</window>".into(),
