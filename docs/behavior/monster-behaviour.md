@@ -50,7 +50,7 @@ Conventions:
 **Checks.** Every claim carries a tag [MB-*n*]. The checks are one script in the dirty workspace,
 `checks/monster-behaviour/run_all.py` (`python3 -I run_all.py`), reading the full read-only decompilation and the
 instruction listing of the game library made for earlier specifications, its symbol listing, run-time type information
-and initial values, and the winning copies of `config\` and `spawns\all.spawn`. All 57 checks pass.
+and initial values, and the winning copies of `config\`, `scripts\` and `spawns\all.spawn`. All 72 checks pass.
 
 ## 1. Data (measured; readers static)
 
@@ -156,6 +156,10 @@ After its memories (CM 8), at each memory update while alive, the monster sets [
   **believed**: the count read is that memory's), or a non-empty hit memory [MB-8c]. Both are read by CH-12
   (**believed**).
 - **hit**: the hit memory (CM 8.4) is not empty [MB-7d].
+- **enemy seen since**: while there is an enemy, the time from which it has been seen without a break: when the enemy is
+  seen now (V `see`) and the time is 0 it becomes now; when the enemy is not seen it becomes 0; with no enemy it is left
+  as it is [MB-24]. No reader of it was found in the states of the four kinds; its only reader found belongs to another
+  kind's machine (section 13, item 1) [MB-24b].
 - **help sound**: H 4.1's note to step 4 stores the time and source of a sound whose type has all of the bits
   0x20002000, 0x20010000 and 0x20020000, when none is stored [MB-8d]. No routine clearing it was found
   (**unestablished**). Since no AI sound type of this edition has those bits (H 4.1), none is ever stored (**derived**).
@@ -184,6 +188,20 @@ The pseudo-dog's choice is the same without rows 1 and 4 [MB-7c]. With an enemy 
 and sub-state of this specification behaves the same in the four kinds, which differ only in their data, their
 top-level choice and the abilities of 6.1 [MB-5b, MB-5c, MB-5d].
 
+### 2.4 Scripts (measured)
+
+`scripts\modules.script` loads 13 monster schemes: `mob_remark`, `mob_walker`, `mob_combat`, `mob_death`, `mob_trade`,
+`mob_kicker`, `mob_eluder`, `mob_jump`, `mob_camp`, `mob_home`, `mob_fake_death`, `mob_panic`, `mob_trader` [MB-27].
+Six of them (`mob_camp`, `mob_eluder`, `mob_jump`, `mob_kicker`, `mob_remark`, `mob_walker`) take the monster over
+through `xr_logic`'s capture (`script(true, …)`); what the engine does while a script holds a monster, and so whether
+this machine runs then, is CH-24's [MB-27]. Besides capture, the schemes reach this machine only through X's members:
+`mob_home` sets and removes the home area (`set_home`, `remove_home`), `mob_panic` sets the panic threshold of 2.2
+(`set_custom_panic_threshold`, `set_default_panic_threshold`), `mob_camp` also sets `skip_transfer_enemy` (its use is CM's),
+`mob_combat` reads the enemy (`get_enemy`); `mob_death` calls no member of the monster, `mob_fake_death` the zombie's
+fake death (CH-23), `mob_trade` and `mob_trader` the trader's trade and talk callbacks [MB-27]. `mob_state_mgr` acts
+only on a bloodsucker (its invisibility); for any other monster a non-empty state it is given is fatal (the script
+aborts) [MB-27]. The scripts run as shipped; this specification adds nothing to them.
+
 ## 3. Common pieces (static)
 
 - **Move to a point**, **look to a point**, **look at an unprotected area**, **hide from a point**, **custom action**:
@@ -206,9 +224,11 @@ At each update rest picks, by the first that may run or matches [MB-9]:
 
 When rest starts, *t* is now or 0 by an even/odd random draw (**unestablished** which generator), and the monster's
 anomaly detector (CM 8.6) is turned on; it is turned off when rest ends [MB-9b]. So a resting monster idles 60 s and
-then walks 30 s in turn, starting either with a full idle or, when *t* is 0 and now ≥ 90,000, with a new mark (an idle)
-(**derived**). **Disputed in review:** the derivation omits a case: with *t* = 0 and now below 90,000, the monster idles
-while now < 60,000 and walks the graph while 60,000 ≤ now < 90,000.
+then walks 30 s in turn [MB-18]: when *t* is now, starting with a full idle; when *t* is 0, by the clock alone: it idles
+while now < 60,000, walks the graph while 60,000 ≤ now < 90,000, and from now ≥ 90,000 takes a new mark (an idle)
+(**derived**).
+
+Rest also holds a **sleep** and a **fun** sub-state, which its choice never picks, so they never run [MB-19].
 
 **Idle.** When it starts, a cover point is sought by the cover search (SD 5.2) with the monster's own evaluator
 (**unestablished** rule) between 5 and 10 m, else between 10 and 30 m; the point found is reserved in the squad
@@ -233,23 +253,21 @@ Its sub-states, chosen when none is current [MB-10c]:
 3. after check: **drag** when the kind drags corpses (all four do [MB-10e]; the drag's movement is CH-12's); after check
    (non-draggers) or drag: **eating** when it may start, else **approach again** (move to the corpse walking, action 3);
    after approach again: the same test;
-4. after eating ends: the meal's end time becomes now; within 20,000 ms of the previous end (always, as it was just set)
-   **approach again**, else **move away** (hide from the corpse's position) then **rest** (a custom action 8 for
-   8,500 ms with the idle state sound).
-   **Disputed in review:** the test is the reverse: approach again is chosen only when 20,000 ms or more have passed
-   since the meal's end (or none ended), so, the end having just been set, the monster always moves away from the
-   corpse (then rests); approach again never follows eating.
+4. after eating ends: the meal's end time becomes now; then **approach again** when no meal end is set or it is more
+   than 20,000 ms ago, else **move away** (hide from the corpse's position); after move away: **rest** (a custom action
+   8 for 8,500 ms with the idle state sound) [MB-20, MB-20b]. The end having just been set, eating is always followed
+   by move away, never by approach again (**derived**).
 
 **Eating** may start when the distance from the monster to the corpse's target point (as in 1) plus 0.5 is below
 `distance_to_corpse`; it is done after 20,000 ms from its start, when the chosen corpse changed, or when that distance
 exceeds `distance_to_corpse` + 0.5 [MB-10d]. While it runs: action 6, the eat state sound, and every 1000 / `eat_freq`
 ms the corpse's food loses `eat_slice_weight` [MB-10d].
 
-Since a meal's end makes eat done (by its done rule), eat ends at the update after eating ends, so the move-away and rest
-steps run for at most one update (**derived**). **Disputed in review:** the meal's end time is set only when eat next
-chooses (the update after eating is done), so eat still runs at that update, starting move away, and ends at the update
-after it: move away runs for one update and the rest step never runs. With the first level's values a monster eats for up to 20 s, taking 10
-food every 200 ms, and may start another meal 20 s after (**derived**).
+Eat chooses only when no sub-state is current (the default of 2.1), and its done is read only by the top-level choice,
+before eat runs [MB-20, MB-20c]. Eating is finished at the update in which it is done; at the next update eat is not yet
+done, chooses, sets the meal's end and starts move away; at the update after, eat is done (2.3 then picks another
+state) [MB-20c]. So move away runs for one update and the rest step never runs (**derived**). With the first level's
+values a monster eats for up to 20 s, taking 10 food every 200 ms, and may start another meal 20 s after (**derived**).
 
 ## 6. Attack (static)
 
@@ -295,18 +313,19 @@ command **lateral** the target is a squad-given point instead (**unestablished**
 heading, else (0, 0.2618) (**unestablished** what the two settings are; the facing is CH-12's); the aggressive state
 sound [MB-11e]. The hits themselves are section 11's.
 
-**Facing rule** (hide while in melee): when the enemy is outside 120° of the monster's heading a timer starts; inside
-90° it is cleared; after 2,000 ms outside, the monster **hides** for 3,000 ms (the rule holds during that time) and the
-timer is cleared [MB-11f]. **Disputed in review:** clearing the timer inside 90° does not cancel the hide: in the same
-test the cleared timer counts as started at time 0, so (once now ≥ 2,000 ms) the hide starts at once when the enemy
-comes back within 90° while the timer runs.
+**Facing rule** (hide while in melee): when no timer runs and the enemy is outside 120° of the monster's heading, the
+timer starts (now). While it runs, each test first clears it to 0 when the enemy is inside 90°, then, when now is at
+least the timer's value + 2,000 ms, the monster **hides** for 3,000 ms (the rule holds during that time) and the timer
+is cleared [MB-11f, MB-21]. So the hide starts 2,000 ms after the timer started, or at once (once now ≥ 2,000 ms) when
+the enemy comes back within 90° while the timer runs: coming back does not cancel it (**derived**).
 
-**Morale rule**: never while a facing hide is under way, nor when the enemy is the player; when hide is the previous
-sub-state, it holds until hide is done, and when it is done it sets a pause of 10,000 ms; otherwise it holds when the
-morale (section 9) is below `Morale_Despondent_Threashold` (or the morale mode is 2) and no pause is running
-[MB-11g]. **Disputed in review:** the test that the enemy is not the player applies only when hide is not the previous
-sub-state; while hide is the previous sub-state and not done the rule holds whoever the enemy is. So a monster despondent toward another creature (not the player) breaks off to hide, and resumes after hiding
-(**derived**).
+**Morale rule**: never while a facing hide is under way. When hide is the previous sub-state, it holds while hide is
+not done, whoever the enemy is and whatever the morale; when hide is done it does not hold and sets a pause of
+10,000 ms [MB-11g, MB-22]. Otherwise it holds when the enemy is not the player, the morale (section 9) is below
+`Morale_Despondent_Threashold` (or the morale mode is 2) and no pause is running [MB-11g, MB-22]. Attack has one hide
+sub-state, which both this rule and the facing rule pick [MB-22b]; so a hide the facing rule started is also held by
+this rule while it is the previous sub-state and not done (**derived**). A monster despondent toward another creature
+(not the player) breaks off to hide, and resumes after hiding (**derived**).
 
 **Steal** may start when: the enemy is seen now; the monster remembers fewer than 2 enemies; the enemy is new, or it is
 standing and not seeing the monster but not moving away slowly; no dangerous sound; the hit memory is empty; and the
@@ -316,8 +335,16 @@ sound (CS 5.2) [MB-11h]; when it is done is **unestablished**.
 **Camp** may start (for kinds with the ability) when the enemy's remembered position is 20 m or more away and a cover
 point between 10 and 30 m is found [MB-11i].
 
-**Find enemy**: runs, looks around, and walks about the enemy's last place (four sub-states); their rules are
-**unestablished** here (section 13).
+**Find enemy**: runs, looks around, threatens and walks about the enemy's last place (four sub-states: run, look,
+**angry**, walk around) [MB-26]; their rules are **unestablished** here (section 13). The angry sub-state asks CH-12
+for action 0 with the special parameter that plays the threaten motion (CH-12 5.2: role 46, `stand_threaten_`, for the
+dog, the pseudo-dog and the flesh; the boar's kind has no handling of it), with state sounds of kinds 4 and 3 (CS 5.2)
+[MB-26].
+
+**Threatening.** The angry sub-state is the only threatening found in the four kinds' machines: the only other routine
+found asking for that special parameter is another kind's state [MB-26b], and no state of the four kinds plays the
+threaten state sound (kind 9), which only a scripted action's sound (`script-api-scripted-actions.md`, its `threaten`
+sound; CH-24) and another kind's state ask for [MB-26]. Other kinds' threats are section 13's (item 1).
 
 ## 7. Panic (static)
 
@@ -355,6 +382,10 @@ done when a hit newer than its start is remembered, or within 3 m of the positio
 
 Being hit while alive also makes the monster hear a shot from the hitter at power 1 (H 4.1), play the take-damage state
 sound, enter the hitter in its hit memory and lower its morale (section 9) [MB-13d].
+
+A **near bullet hit** (H 4.1 step 6) enters the sound's source in the hit memory (CM 8.4) as a hit does, with the value
+0 [MB-23]. So it counts as a hit wherever this specification reads the hit memory: 2.2's hit and danger, 2.3 row 3,
+steal (6.3) and this state (**derived**); the take-damage sound and the morale loss are the hit's only.
 
 ### 8.4 Help sound
 
@@ -403,6 +434,13 @@ the others around it (**believed**: points 20 m in front, behind and to the side
 reserved corpses (5) and cover points (4) [MB-16]. Who leads, the exact placement, and when the squad updates are
 **unestablished** (section 13).
 
+A monster that dies (CHT 6.3) leaves its squad: its goal is removed; when it had a goal, its command is removed; when it
+had both and was the leader, another member holding a goal becomes the leader (**unestablished** which), or none when no
+goal remains; and when no goal remains, the squad's reserved cover points and corpses are all released [MB-25].
+**Disputed in review:** the leader change and the release both happen only when the monster had both a goal and a
+command; a monster with a goal but no command leaves only its goal, and then nothing is released even when no goal
+remains.
+
 ## 13. Not covered: proposed further specifications
 
 Each item below names a part of this behaviour or a key family that this specification leaves; the clean side may make
@@ -414,7 +452,8 @@ each a specification of its own:
 3. The jump control (`jump_*` keys, `Velocity_JumpGround`, `Velocity_JumpPrepare`): which kinds use it and how.
 4. The run-attack control (`Run_Attack_Delay`, `Run_Attack_Dist`, `Velocity_RunAttack`; the boar's keys).
 5. Squads in full: leader, goals, commands, attack and rest placement, update.
-6. Finding the enemy, stealing and camping: the find-enemy, steal and camp sub-states.
+6. Finding the enemy, stealing and camping: the find-enemy (with its angry sub-state's threat), steal and camp
+   sub-states.
 7. The home point, restrictor and smart-terrain task sub-states of rest, attack, panic, dangerous sound and hit.
 8. The monster's cover evaluator (idle and camp searches).
 9. The pseudo-dog's anger thresholds.
@@ -437,6 +476,7 @@ each a specification of its own:
 - The morale's mode and starting value.
 - The monster's cover evaluator; the random draws of rest and of the idle look.
 - Whether anything clears the help-sound note.
+- Which member leads a squad after its leader dies.
 - The sub-states listed in section 13; the details marked in sections 6 – 12.
 - Everything here is static: nothing was observed in the running game.
 
@@ -444,25 +484,11 @@ each a specification of its own:
 
 - Date: 2026-12-02. Edition: S.T.A.L.K.E.R.: Shadow of Chernobyl, Russian edition (GOG), archives `gamedata.db0` …
   `gamedata.dbd`; binary `bin\xrGame.dll`.
-- Data examined: the winning copies of `config\` (`config\creatures\`) and `spawns\all.spawn`, as extracted for the
-  approved `pda-scope`.
+- Data examined: the winning copies of `config\` (`config\creatures\`), `scripts\` (the monster schemes) and
+  `spawns\all.spawn`, as extracted for the approved `pda-scope`.
 - Analysis: static analysis of `xrGame.dll` (a full decompilation and instruction listing made earlier with Ghidra in
   headless mode, its symbol listing, run-time type information and initial values); reading of the configuration and
   of the spawn records. No debugging or execution; the game was not run.
 - Checks: `checks/monster-behaviour/run_all.py` with its helpers `x.py`, `mbvt.py`, `ctor.py`, `cmpkinds.py`,
-  `keys.py`, `strref.py`, run with `python3 -I`; all 57 pass.
+  `keys.py`, `strref.py`, run with `python3 -I`; all 72 pass.
 - No leaked source code, derived projects or third-party documentation of the engine were used.
-
-## Gaps found in review
-
-- The near bullet hit a monster's hearing notes (H 4.1 step 6, whose use is given to this specification): how the
-  states use it is not described.
-- The time since which the enemy has been seen continuously (renewed with the enemy at each memory update, cleared when
-  it is not seen; CM 8.5 gives it to this specification) is not described.
-- A dying monster leaving its squad (CHT 6.3) is not described.
-- Threatening (`scope` 2.4; the threaten state sound, kind 9) is neither described nor listed as left to another
-  specification.
-- The rest state has two further sub-states (a sleep and a fun state) that its choice never picks; the text does not
-  say so.
-- How the scripts named for this part (the 13 monster schemes and `mob_state_mgr`) take part, or that they are left to
-  CH-24, is not stated.
