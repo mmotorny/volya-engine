@@ -52,7 +52,8 @@ Conventions:
   game was not run) or **measured** (from the game data) unless marked **believed** (with the reason) or
   **unestablished**.
 - **Checks**: every claim carries a label in brackets, an assertion of `checks/talk/checks.py` in the dirty
-  workspace (`python3 -I checks.py`; `B` from the static analysis, `D` from the data). All 43 pass.
+  workspace (`python3 -I checks.py`; `B` from the static analysis, `D` from the data). All 43 pass. [T*n*] are the
+  assertions of `checks/tutorial-sequence-stop/check.py` (`python3 -I check.py`); all 7 pass.
 
 ## 1. The talk state of a character
 
@@ -76,8 +77,9 @@ Conventions:
 | `obj:switch_to_talk()` | nothing, on any object (`R` 4.3) |
 
 In the shipped scripts `run_talk_dialog` is called on the player character by `xr_meet` (when its condition list
-picks `self` and the character is not talking) and by `xr_effects.esc_init_dialod` (with the object of story id 3, the
-trader; the function the tutorial `part_1_pda` names on its stop, `dialogue-scope` 3) [D5, D6]. `xr_sos` and
+picks `self` and the character is not talking) [D5]. `xr_effects.esc_init_dialod` also calls it (with the object of
+story id 3, the trader) [D6], but nothing calls that function: the tutorial `part_1_pda` names it directly under the
+sequence, not in an item, where it is never called (`hud-tutorials` 1.1, `P` 11.2, `dialogue-scope` 3) [T1–T7]. `xr_sos` and
 `xr_zoneguard` also call it, but no other script and no configuration file names either of them, so they never
 load (`script-loading`) and never run [D7]. `xr_sos` calls it on the character its storage holds as the one in
 distress (`npc`), with its own stalker as the partner; no shipped script ever sets that field (`xr_sos` only clears
@@ -94,8 +96,8 @@ partner [B1], the topmost open in-game window, if any, is toggled off, and the t
 **Believed** (from these steps): `run_talk_dialog` while the talk window is open toggles the talk window itself
 off (5.2: hiding it stops the player character's side), so the following toggle shows it with the player
 character not talking, its set-up (3) does nothing and the window closes at its first update (5.2). The new
-partner's side then stops at its scheduled update (5.1). The shipped calls test `is_talking` first or follow the
-end of a talk (`xr_meet`, `dialogue-scope` 3) [D5, D6].
+partner's side then stops at its scheduled update (5.1). The shipped call that runs (`xr_meet`) tests `is_talking`
+first [D5].
 
 ## 3. The talk's set-up
 
@@ -324,8 +326,8 @@ both sides start, and the talk window is shown (3):
 
 Along answer 32 the dialog reaches phrase 32111, which gives `esc_trader_can_leave`, and then 321111, whose action
 `dialogs.break_dialog` stops both sides (5.3): the window closes at its next update. Along answer 31, phrase 31's
-actions stop both sides and start the tutorial `part_1_pda`, whose stop runs `xr_effects.esc_init_dialod` (2.1):
-a new talk with the trader, set up again from 3 (`dialogue-scope` 3) [D4, D6]. Had the player character walked
+actions stop both sides and start the tutorial `part_1_pda`, whose end starts no talk (2.1): a new talk with the trader
+starts only by a route of 2.1, such as the use action, and is set up again from 3 (`dialogue-scope` 3) [D4, T1–T7]. Had the player character walked
 more than 3 m away first, the window would have closed (5.2 rule 3) and the trader's side stopped at his next
 scheduled update.
 
@@ -371,9 +373,9 @@ and 3.3). The disputed `dlg:info_portion/dialog` (scope 7, DG-4's row): its use 
   the talk window's show, set-up, update and hide, the opening list and the trying of dialogs, the player
   character's list, the sort and its comparison, starting and choosing dialogs, saying a phrase and receiving it,
   the camera turn, the start dialog at coming online, the stalker's update export and its simulation object's
-  update, and the save registries; static analysis of `bin\XR_3DA.exe` (its headless Ghidra decompilation): the
+  update, the save registries, and a tutorial sequence's reading of its items and their script functions; static analysis of `bin\XR_3DA.exe` (its headless Ghidra decompilation): the
   scheduler's run of real-time and queued objects and the destruction mark. No debugging or execution; the game was
   not run.
 - Checks: `checks/talk/checks.py` (with the `talk-window` and `game-object-basics` helpers), run with `python3 -I`;
-  43 pass.
+  43 pass. `checks/tutorial-sequence-stop/check.py` (with the `hud-tutorials` helpers): 7 pass.
 - No leaked source code, derived projects or third-party documentation of the engine were used.

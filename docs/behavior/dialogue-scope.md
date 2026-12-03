@@ -29,7 +29,8 @@ Conventions:
   establishes them; they fix what each spec must cover, not how the part behaves. **Unestablished** marks
   what this scoping work could not settle and leaves to the proposed spec.
 - Every fact carries its check, an assertion of `checks/dialogue-scope/checks.py` or `coverage.py` in the
-  dirty workspace, cited by label in brackets (e.g. [F2]). `run_all.py` runs both. File paths are archive
+  dirty workspace, cited by label in brackets (e.g. [F2]). `run_all.py` runs both. [T*n*] are the assertions of
+  `checks/tutorial-sequence-stop/check.py`. File paths are archive
   paths of the winning copies (the later archive wins, `db-archive`); dialog and character files are in
   `config\gameplay\`, layout files in `config\ui\`, string tables in `config\text\rus\`. "Script" means a
   file of `scripts\`; calls are counted outside comments, and the shipped API listing
@@ -223,8 +224,8 @@ has to change.
 
 ### 2.3 Talk start and end (DG-3)
 
-How a talk starts: the use action on a character (1.5), `run_talk_dialog` from scripts (the PDA tutorial's
-end, section 3; `xr_meet`), `switch_to_talk`; what a character must be for it (talk enabled: `enable_talk`,
+How a talk starts: the use action on a character (1.5), `run_talk_dialog` from scripts (`xr_meet`; the PDA
+tutorial's `esc_init_dialod` is never called, section 3), `switch_to_talk`; what a character must be for it (talk enabled: `enable_talk`,
 `disable_talk`, `is_talk_enabled`; alive or wounded; not already talking). Which dialogs a talk offers: the
 partner's start dialog (`start_dialog`, `set_start_dialog`, `restore_default_start_dialog`,
 `get_start_dialog`), the partner's actor dialogs and the player character's own (1.3, the `dialog` children
@@ -343,10 +344,12 @@ The dialog (`dialogs_escape.xml`, 51 phrases, no dialog-level conditions) [F5]:
   `dialogs.break_dialog` and which has no next [F5g];
 - 31 gives `esc_trader_newbie`, `esc_trader_tutorial_chosen`, with the actions `dialogs.break_dialog` and
   `escape_dialog.run_tutorial_pda`; next 311 [F5f]. `run_tutorial_pda` stops the talk on both speakers and
-  starts the tutorial `part_1_pda` [F5o], whose `function_on_stop` is `xr_effects.esc_init_dialod`, which
-  makes the player character run a talk with the object of story id 3 [F5p, F5q]; there 15
-  (`escape_dialog.is_tutorial`, holding `esc_trader_tutorial_chosen`, not holding `esc_trader_can_leave`
-  nor `esc_return`) leads to 321 and the same end [F5c];
+  starts the tutorial `part_1_pda` [F5o]. The sequence's own `function_on_stop`, `xr_effects.esc_init_dialod`
+  (which would make the player character run a talk with the object of story id 3 [F5q]), stands directly
+  under the sequence, not in an item, and is never called (`hud-tutorials` 1.1, `P` 11.2) [F5p, T1–T5];
+  no other data or script calls it [T6, T7]. The tutorial's end therefore starts no talk. In a later talk
+  with the trader, 15 (`escape_dialog.is_tutorial`, holding `esc_trader_tutorial_chosen`, not holding
+  `esc_trader_can_leave` nor `esc_return`) leads to 321 and the same end [F5c];
 - the texts of 3, 31, 32, 321, 3211, 32111 and 321111 are the string ids
   `escape_trader_start_dialog_<id>`, all in the string table [F5h]; phrases 3 and 321 have voice files
   (and 111, off this path) [F10c].
@@ -496,9 +499,12 @@ reproduced here:
   approved `pda-scope` (`checks/pda-scope/extract.py`); the shipped API listing `scripts\lua_help.script`.
 - Analysis: searches of the dialog, character, information-portion, layout, texture-description,
   string-table and logic files and the scripts; a walk of each dialog's phrases; printable-string scans of
-  `xrGame.dll`. No disassembly, debugging or execution; the game was not run.
+  `xrGame.dll`; for [T*n*], static analysis of `xrGame.dll` (its headless Ghidra decompilation and
+  instruction listing): how a tutorial sequence reads its items and their script functions. No debugging or
+  execution; the game was not run.
 - Checks: `checks/dialogue-scope/checks.py` and `coverage.py`, run with `python3 -I` (`run_all.py` runs
-  both), with `lib.py` and the `pda-scope` helpers `tree.py`, `ltx.py`; all pass.
+  both), with `lib.py` and the `pda-scope` helpers `tree.py`, `ltx.py`; all pass. `checks/tutorial-sequence-stop/check.py`
+  (with the `hud-tutorials` helpers), run with `python3 -I`: 7 pass.
 - No leaked source code, derived projects or third-party documentation of the engine were used.
 
 ## Gaps found in review
@@ -514,3 +520,7 @@ reproduced here:
   restores).
 - No spec owns what an information portion's `dialog` child does: `pda-scope` PD-8 leaves it to the
   dialogue window, and this draft leaves it to PD-8.
+- `dialog-flow` 9.2 still describes "the talk that the end of the tutorial starts (`DG` 3)"; by section 3 the
+  tutorial's end starts no talk, so that paragraph holds only for a later talk with the trader.
+- `hud-scope` 1.4 lists `esc_init_dialod` among the functions sequence items call on stop; it stands outside
+  any item and is never called (section 3).
