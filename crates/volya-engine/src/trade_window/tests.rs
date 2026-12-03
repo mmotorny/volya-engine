@@ -445,7 +445,7 @@ fn set_up_show_and_hide() {
         Some(Standing {
             relation: 0,
             relation_name: "friend".into(),
-            health: 1.0,
+            health: Some(1.0),
         })
     };
     w.update(&data, 1, 0.0, 0, &standing, &mut NoSides).unwrap();

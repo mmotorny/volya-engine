@@ -65,7 +65,7 @@ async fn draws(cx: &Context<'_>, res: Resolution, frame: &str) -> Outcome {
         Some(Standing {
             relation: i32::from(id),
             relation_name: "neutral".into(),
-            health: 1.0,
+            health: Some(1.0),
         })
     };
     window.update(&data, 1, &lookup);

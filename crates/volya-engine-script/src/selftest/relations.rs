@@ -49,6 +49,7 @@ pub const SECTIONS: &[(&str, Check)] = &[
     ("4.1 relation", relation),
     ("4.2 personal goodwill", personal_goodwill),
     ("4.3 4.4 the attitude", attitude),
+    ("4.4 the records' attitude", record_attitude),
     ("5.1 rank", rank),
     ("5.2 reputation", reputation),
     ("5.3 community", community),
@@ -667,6 +668,48 @@ pub fn attitude() -> Result<(), String> {
         "return stalker:general_goodwill(item)",
         "not an inventory owner",
     )
+}
+
+/// character-ratings.md 3.3: the attitude of two simulation records, read
+/// from their Trader-like blocks, not the online values; none without such
+/// a block.
+pub fn record_attitude() -> Result<(), String> {
+    let t = state()?;
+    let attitude = |of, towards| t.s.record_attitude(of, towards).map_err(message);
+    let want = |of, towards, want: Option<i32>| match attitude(of, towards)? {
+        got if got == want => Ok(()),
+        got => Err(format!(
+            "record_attitude({of}, {towards}) {got:?}, want {want:?}"
+        )),
+    };
+    want(STALKER, PLAYER, Some(33))?;
+    want(TRADER, PLAYER, Some(7))?;
+    t.alife
+        .borrow_mut()
+        .relations
+        .personal
+        .entry(STALKER)
+        .or_default()
+        .insert(PLAYER, 100);
+    {
+        let mut alife = t.alife.borrow_mut();
+        let sim = alife.simulation.as_mut().ok_or("no simulation")?;
+        let record = &mut sim.object_mut(STALKER).ok_or("no stalker")?.record;
+        let Object::Stalker(o) = &mut record.object else {
+            return Err("not a stalker".into());
+        };
+        // Rank 100: novice towards novice, 0 by `[rank_relations]`.
+        o.trader.rank = 100;
+    }
+    want(STALKER, PLAYER, Some(103))?;
+    want(DOG, PLAYER, None)?;
+    want(PLAYER, LONE, None)?;
+    // The online value is unchanged: rank 30 and the personal 100.
+    let mut t = t;
+    match t.s.general_goodwill(STALKER, PLAYER).map_err(message)? {
+        133 => Ok(()),
+        got => Err(format!("the online attitude {got}, want 133")),
+    }
 }
 
 /// 5.1: `rank` of stalkers, `character_rank` of monsters and owners;

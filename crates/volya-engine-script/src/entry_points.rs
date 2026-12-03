@@ -350,6 +350,11 @@ impl GameScripts {
         &mut self.scripts
     }
 
+    /// The current game state, to read.
+    pub fn scripts_ref(&self) -> &Scripts {
+        &self.scripts
+    }
+
     /// The engine state the services read and change.
     pub fn services(&self) -> &Rc<RefCell<EngineServices>> {
         &self.startup.services

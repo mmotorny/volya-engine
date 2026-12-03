@@ -191,8 +191,8 @@ pub trait ContactWorld {
     fn character(&self, id: u16) -> io::Result<Character>;
 
     /// The record of `id` looked up again (character-ratings.md 3.3):
-    /// `None` when it is gone.
-    fn standing(&self, id: u16) -> Option<Standing>;
+    /// `None` when it is gone; an error is fatal.
+    fn standing(&self, id: u16) -> io::Result<Option<Standing>>;
 }
 
 /// One update of the shown tab (4.2).
@@ -375,7 +375,8 @@ impl ContactsWindow {
         for character in std::mem::take(&mut self.selections) {
             // 6.2 step 2: a panel without a record reads through none
             // (believed an access fault).
-            if character.and_then(|id| f.world.standing(id)).is_none() {
+            let standing = character.map(|id| f.world.standing(id)).transpose()?;
+            if standing.flatten().is_none() {
                 return Err(invalid(format!(
                     "pda contacts: the selected row's character {character:?} has no record"
                 )));
@@ -404,9 +405,17 @@ impl ContactsWindow {
             self.reload = false;
         }
         self.anim.update(f.now);
-        let lookup = |id: u16| f.world.standing(id);
+        // The first error of the look-ups ends the update.
+        let failed = std::cell::RefCell::new(None);
+        let lookup = |id: u16| match f.world.standing(id) {
+            Ok(s) => s,
+            Err(e) => {
+                failed.borrow_mut().get_or_insert(e);
+                None
+            }
+        };
         update_panels(&mut self.rows, f.data, f.player, f.frame, &lookup);
-        Ok(())
+        failed.into_inner().map_or(Ok(()), Err)
     }
 
     /// The gamepad cursor's targets: the rows seen and the bars' arrows.

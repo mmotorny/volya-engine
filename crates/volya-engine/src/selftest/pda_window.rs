@@ -298,8 +298,8 @@ impl ContactWorld for Contacts {
             .ok_or_else(|| std::io::Error::other(format!("no contact {id}")))
     }
 
-    fn standing(&self, id: u16) -> Option<Standing> {
-        (self.0.iter().find(|(c, _)| c.id == id)).map(|(_, s)| s.clone())
+    fn standing(&self, id: u16) -> std::io::Result<Option<Standing>> {
+        Ok((self.0.iter().find(|(c, _)| c.id == id)).map(|(_, s)| s.clone()))
     }
 }
 
@@ -344,7 +344,7 @@ fn contacts(tree: &dyn crate::core::vfs::Vfs, data: &GameData) -> Result<Contact
         };
         let id = 100 + k as u16;
         let c = (ratings.character(id, &record, &sc.icon)).map_err(|e| e.to_string())?;
-        out.push((c, ratings.standing(attitude, health)));
+        out.push((c, ratings.standing(attitude, Some(health))));
     }
     Ok(Contacts(out))
 }

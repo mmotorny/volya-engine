@@ -396,7 +396,7 @@ fn panels_refresh_their_relation_and_tint() {
     let data = fixture::data(&tree);
     let mut w = window_of(TALK);
     w.start(&data, &hero(), &wolf(), false);
-    let standing = std::cell::Cell::new((2, 1.0));
+    let standing = std::cell::Cell::new((2, Some(1.0)));
     let lookup = |_: u16| {
         let (relation, health) = standing.get();
         Some(Standing {
@@ -411,7 +411,7 @@ fn panels_refresh_their_relation_and_tint() {
     assert!(s.panels[1].relation_shown);
     assert_eq!(s.panels[1].relation.as_deref(), Some("relation 2"));
     assert_eq!(s.panels[1].relation_color, Some([255, 0, 0, 255]));
-    standing.set((0, 0.0));
+    standing.set((0, Some(0.0)));
     w.update(&data, 8, &lookup);
     assert_eq!(w.state().panels[1].relation_color, Some([255, 0, 0, 255]));
     w.update(&data, 100, &lookup);

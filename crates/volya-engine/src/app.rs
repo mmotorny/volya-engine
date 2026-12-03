@@ -529,17 +529,32 @@ fn apply_tasks_requests(scripts: Option<&GameScripts>, requests: Vec<pda_window:
     }
 }
 
-/// The rows' characters of the PDA's contacts tab: none is read yet, so a
-/// row is an error (TODO(#2007)).
-struct NoContactRecords;
+/// The simulation's records and the level's objects as character panels
+/// read them (character-ratings.md 3.2, 3.3): from the scripts' state;
+/// without scripts (unit tests) there are none.
+struct ScriptRecords<'a>(Option<&'a GameScripts>);
 
-impl pda_window::contacts::ContactWorld for NoContactRecords {
-    fn character(&self, id: u16) -> io::Result<crate::talk_window::Character> {
-        Err(io::Error::other(format!("pda contacts: no record of {id}")))
+impl crate::character_ratings::Records for ScriptRecords<'_> {
+    fn has_inventory(&self, id: u16) -> bool {
+        self.0.is_some_and(|s| {
+            let inventories = s.objects().borrow().inventories();
+            inventories.borrow().owner(id).is_some()
+        })
     }
 
-    fn standing(&self, _: u16) -> Option<crate::talk_window::Standing> {
-        None
+    fn record(&self, id: u16) -> Option<(volya_engine_formats::object::TraderLike, Option<f32>)> {
+        let alife = self.0?.simulation().borrow();
+        let record = &alife.simulation.as_ref()?.object(id)?.record;
+        let trader = crate::core::character_identity::owner_trader_like(record)?;
+        let health = record.object.creature().map(|c| c.health);
+        Some((trader.clone(), health))
+    }
+
+    fn attitude(&self, of: u16, towards: u16) -> io::Result<Option<i32>> {
+        match self.0 {
+            Some(s) => (s.scripts_ref().record_attitude(of, towards)).map_err(script_error),
+            None => Ok(None),
+        }
     }
 }
 
@@ -1088,7 +1103,7 @@ fn talk_update(
         Some(crate::talk_window::Standing {
             relation: 1,
             relation_name: String::new(),
-            health,
+            health: Some(health),
         })
     };
     // trade-window.md 10: the shown children updated; while trading the
@@ -1368,6 +1383,9 @@ pub struct App {
     /// The game's scripts, once the platform started them
     /// ([`App::start_scripts`]).
     scripts: Option<GameScripts>,
+    /// The character panels' tables (character-ratings.md 2), read on
+    /// first use.
+    ratings: std::cell::OnceCell<crate::character_ratings::Ratings>,
     /// Active WebXR stereo head pose and per-eye asymmetric inputs
     /// (`docs/architecture/vr.md` §Stereo rendering).
     stereo_view: Option<(
@@ -1615,6 +1633,7 @@ impl App {
             game_log: GameLog::default(),
             sequences: crate::sequences::Sequences::new(),
             scripts: None,
+            ratings: std::cell::OnceCell::new(),
             stereo_view: None,
             xr_eye_height: None,
             xr_oversample: 1.0,
@@ -3550,7 +3569,8 @@ impl App {
                     // pda-contacts.md 4.2: the player's PDA is the item in
                     // slot 7, its living-contact list's entries' slot-7
                     // items' original owners the rows (sound-notifications.md
-                    // 3.4). TODO(#2007): the rows' characters.
+                    // 3.4), their characters from the simulation's records
+                    // (character-ratings.md 3.2, 3.3).
                     let character = level.character();
                     let slot_item =
                         character.and_then(|c| c.inventory.slots[pda_window::contacts::PDA_SLOT]);
@@ -3562,13 +3582,22 @@ impl App {
                         }
                         _ => Vec::new(),
                     };
+                    let player = character.map(|c| c.owner.id);
+                    let records = ScriptRecords(self.scripts.as_ref());
+                    let world = crate::character_ratings::RecordPanels::new(
+                        tree,
+                        data,
+                        &self.ratings,
+                        &records,
+                        player,
+                    );
                     let contacts = window.update_contacts(pda_window::contacts::ContactsFrame {
                         data,
                         now,
                         frame: level.frame_number(),
-                        player: character.map(|c| c.owner.id),
+                        player,
                         pda: slot_item.map(|_| owners.as_slice()),
-                        world: &NoContactRecords,
+                        world: &world,
                     });
                     if let Err(e) = contacts {
                         // An error is fatal, as in the original.

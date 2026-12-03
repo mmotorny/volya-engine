@@ -132,8 +132,9 @@ pub struct Standing {
     pub relation: i32,
     pub relation_name: String,
     /// The value whose being 0 or less tints the picture (believed its
-    /// health).
-    pub health: f32,
+    /// health); `None` for an object that is not a creature, never tinted
+    /// (character-ratings.md 3.3).
+    pub health: Option<f32>,
 }
 
 /// A record of the player character's news (6.1 item 4).
@@ -201,7 +202,7 @@ impl Panel {
             self.relation = Some(data.strings.get(&s.relation_name).to_owned());
             self.relation_color = Some(relation_color(s.relation));
         }
-        if s.health <= 0.0 {
+        if s.health.is_some_and(|h| h <= 0.0) {
             self.icon_color = Some(TINT);
         }
     }

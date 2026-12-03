@@ -77,18 +77,20 @@ fn layout() -> ContactsLayout {
 #[derive(Default)]
 struct World {
     characters: HashMap<u16, (Character, Standing)>,
+    /// The character whose look-up fails.
+    failing: Option<u16>,
 }
 
 impl World {
     fn with(ids: &[u16]) -> Self {
         let mut w = Self::default();
         for &id in ids {
-            w.add(id, 1, 1.0);
+            w.add(id, 1, Some(1.0));
         }
         w
     }
 
-    fn add(&mut self, id: u16, relation: i32, health: f32) {
+    fn add(&mut self, id: u16, relation: i32, health: Option<f32>) {
         let c = Character {
             id,
             name: format!("name {id}"),
@@ -113,8 +115,11 @@ impl ContactWorld for World {
             .ok_or_else(|| io::Error::other("no object"))
     }
 
-    fn standing(&self, id: u16) -> Option<Standing> {
-        self.characters.get(&id).map(|(_, s)| s.clone())
+    fn standing(&self, id: u16) -> io::Result<Option<Standing>> {
+        if self.failing == Some(id) {
+            return Err(io::Error::other("a fatal error"));
+        }
+        Ok(self.characters.get(&id).map(|(_, s)| s.clone()))
     }
 }
 
@@ -322,7 +327,7 @@ fn the_rows_panels_follow_their_characters() {
     let (mut t, mut world) = Tab::listing(&[1, PLAYER, 3]);
     let s = t.state();
     assert!(!s.rows[1].relation_shown, "the player's own relation");
-    world.add(1, 2, 0.0);
+    world.add(1, 2, Some(0.0));
     world.characters.remove(&3);
     while !(t.frame + 1).is_multiple_of(100) {
         t.step(&world, None).unwrap();
@@ -335,6 +340,19 @@ fn the_rows_panels_follow_their_characters() {
     assert_eq!(s.rows[0].icon_color, Some([TINT.r, TINT.g, TINT.b, TINT.a]));
     assert_eq!(s.rows[2].character, None, "gone");
     assert_eq!(s.rows[2].name.as_deref(), Some("name 3"), "its texts stay");
+    // A record that is not a creature: never tinted.
+    let (mut t, mut world) = Tab::listing(&[1]);
+    world.add(1, 1, None);
+    while !t.frame.is_multiple_of(100) {
+        t.step(&world, None).unwrap();
+    }
+    assert_eq!(t.state().rows[0].icon_color, None);
+    // A look-up's error is the update's.
+    world.failing = Some(1);
+    while !(t.frame + 1).is_multiple_of(100) {
+        t.step(&world, None).unwrap();
+    }
+    assert!(t.step(&world, None).is_err());
 }
 
 /// 6: a left press on a row selects it, the others not; one counted as a

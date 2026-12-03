@@ -507,6 +507,42 @@ fn team(o: &GameObject) -> Result<Team, String> {
         .ok_or_else(|| unestablished("the team of an object without a simulation object"))
 }
 
+/// The attitude of `a` towards `b` (4.4), each an object id with its
+/// community, rank and reputation: the sum of the five terms.
+fn attitude_of(
+    ctx: &Context,
+    relations: &Relations,
+    (a, ca): (u16, CharacterValues),
+    (b, cb): (u16, CharacterValues),
+) -> Result<i32, String> {
+    let communities = ctx.list(COMMUNITIES)?;
+    let position = |c: i32| {
+        usize::try_from(c)
+            .ok()
+            .filter(|&p| p < communities.len())
+            .ok_or_else(|| unestablished("a community of -1 in the relations tables"))
+    };
+    let (pa, pb) = (position(ca.community)?, position(cb.community)?);
+    let reputations = ctx.list(REPUTATION)?;
+    let ranks = ctx.list(RATING)?;
+    let terms = [
+        relations.personal_goodwill(a, b),
+        cell(
+            &ctx.table(REPUTATION_RELATIONS)?,
+            category(&reputations, ca.reputation)?,
+            category(&reputations, cb.reputation)?,
+        ),
+        cell(
+            &ctx.table(RANK_RELATIONS)?,
+            category(&ranks, ca.rank)?,
+            category(&ranks, cb.rank)?,
+        ),
+        relations.community_goodwill(ca.community, b),
+        cell(&ctx.table(COMMUNITIES_RELATIONS)?, pa, pb),
+    ];
+    Ok(terms.into_iter().fold(0i32, i32::wrapping_add))
+}
+
 /// The state the raw function works on, borrowed once.
 struct Call<'a> {
     ctx: &'a Context,
@@ -591,33 +627,7 @@ impl Call<'_> {
     fn attitude(&self, a: u16, b: u16) -> Result<i32, String> {
         let (oa, ob) = (self.object(a)?, self.object(b)?);
         let (ca, cb) = (character(oa)?, character(ob)?);
-        let ctx = self.ctx;
-        let communities = ctx.list(COMMUNITIES)?;
-        let position = |c: i32| {
-            usize::try_from(c)
-                .ok()
-                .filter(|&p| p < communities.len())
-                .ok_or_else(|| unestablished("a community of -1 in the relations tables"))
-        };
-        let (pa, pb) = (position(ca.community)?, position(cb.community)?);
-        let reputations = ctx.list(REPUTATION)?;
-        let ranks = ctx.list(RATING)?;
-        let terms = [
-            self.alife.relations.personal_goodwill(a, b),
-            cell(
-                &ctx.table(REPUTATION_RELATIONS)?,
-                category(&reputations, ca.reputation)?,
-                category(&reputations, cb.reputation)?,
-            ),
-            cell(
-                &ctx.table(RANK_RELATIONS)?,
-                category(&ranks, ca.rank)?,
-                category(&ranks, cb.rank)?,
-            ),
-            self.alife.relations.community_goodwill(ca.community, b),
-            cell(&ctx.table(COMMUNITIES_RELATIONS)?, pa, pb),
-        ];
-        Ok(terms.into_iter().fold(0i32, i32::wrapping_add))
+        attitude_of(self.ctx, &self.alife.relations, (a, ca), (b, cb))
     }
 
     /// `obj:general_goodwill(other)` of object `id` (4.3): the attitude
@@ -1231,6 +1241,44 @@ impl Scripts {
                 alife: &mut alife,
             };
             call.attitude_relation(of, towards)
+        });
+        result.map_err(|message| {
+            let kind = if self.fatal_flag().borrow().is_some() {
+                ErrorKind::Fatal
+            } else {
+                ErrorKind::Api
+            };
+            Error { kind, message }
+        })
+    }
+
+    /// The attitude of object `of` towards object `towards` from their
+    /// simulation objects' Trader-like blocks (character-ratings.md 3.3:
+    /// 4.4's five terms over the two records, not the online values).
+    /// `None` when either has no such block; fails when the relations
+    /// aren't registered.
+    pub fn record_attitude(&self, of: u16, towards: u16) -> Result<Option<i32>, Error> {
+        let Some(r) = &self.relations_state else {
+            return Err(Error {
+                kind: ErrorKind::Api,
+                message: "the relations aren't registered".into(),
+            });
+        };
+        let ctx = &r.ctx;
+        let result = ctx.stopped().and_then(|()| {
+            let alife = (ctx.alife.try_borrow()).map_err(|_| "the simulation is in use")?;
+            let values = |id: u16| {
+                let t = trader_like(&alife.simulation.as_ref()?.object(id)?.record)?;
+                Some(CharacterValues {
+                    community: t.community,
+                    rank: t.rank,
+                    reputation: t.reputation,
+                })
+            };
+            let (Some(ca), Some(cb)) = (values(of), values(towards)) else {
+                return Ok(None);
+            };
+            attitude_of(ctx, &alife.relations, (of, ca), (towards, cb)).map(Some)
         });
         result.map_err(|message| {
             let kind = if self.fatal_flag().borrow().is_some() {

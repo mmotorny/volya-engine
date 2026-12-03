@@ -21,11 +21,13 @@
 //! the first time a talk needs it (6: coming online; nothing changes it
 //! before here); saving it is the saved games' (roadmap, Saved games).
 
+use std::cell::OnceCell;
 use std::io;
 use std::sync::Arc;
 
 use serde::Serialize;
 
+use crate::character_ratings::Ratings;
 use crate::characters::Characters;
 use crate::core::camera::Mat4;
 use crate::core::collision::geometry::Vec3;
@@ -67,11 +69,11 @@ pub struct Partner<'a> {
     pub section: &'a str,
 }
 
-/// The player character as the talk needs it.
+/// The player character as the talk needs it: its record's Trader-like
+/// block.
 pub struct Player<'a> {
     pub id: u16,
-    pub name: &'a str,
-    pub specific_character: &'a str,
+    pub trader: &'a TraderLike,
 }
 
 /// What the talk's dialogs reach (DG-2 3, 4.2; DG-4's [`TalkWorld`]): the
@@ -273,6 +275,8 @@ pub struct LevelTalk {
     names: Vec<(u16, String)>,
     /// The characters' trades (trade-window.md 8.1).
     pub trades: Trades,
+    /// The panels' tables (character-ratings.md 2), read on first use.
+    ratings: OnceCell<Ratings>,
 }
 
 /// The two speakers' names for the panels and the frame titles
@@ -281,7 +285,7 @@ pub struct LevelTalk {
 /// looked up again.
 fn speaker_names(player: &Player, partner: &Partner) -> [(u16, String); 2] {
     [
-        (player.id, player.name.to_owned()),
+        (player.id, player.trader.character_name.as_str().to_owned()),
         (
             partner.id,
             partner.trader.character_name.as_str().to_owned(),
@@ -289,21 +293,28 @@ fn speaker_names(player: &Player, partner: &Partner) -> [(u16, String); 2] {
     ]
 }
 
-/// A panel's character (talk-window.md 5): its name and its specific
-/// character's icon.
-// TODO(#279): the rank, community and reputation names.
-fn panel(id: u16, name: &str, specific: Option<&SpecificCharacter>) -> Character {
-    Character {
+/// A panel's character (talk-window.md 5): its name, the string ids of
+/// the rank's and reputation's categories and of the community's name of
+/// its record `trader` (character-ratings.md 3.2; a community outside the
+/// list is fatal) and its specific character's icon.
+fn panel(
+    id: u16,
+    name: &str,
+    trader: &TraderLike,
+    ratings: &Ratings,
+    specific: Option<&SpecificCharacter>,
+) -> io::Result<Character> {
+    Ok(Character {
         id,
         name: name.to_owned(),
-        rank: String::new(),
-        community: String::new(),
-        reputation: String::new(),
+        rank: ratings.rating.category(trader.rank).to_owned(),
+        community: ratings.community(trader.community)?.to_owned(),
+        reputation: ratings.reputation.category(trader.reputation).to_owned(),
         icon: specific.filter(|s| !s.icon.is_empty()).map(|s| Icon {
             texture: s.icon.clone(),
             rect: None,
         }),
-    }
+    })
 }
 
 impl LevelTalk {
@@ -391,13 +402,14 @@ impl LevelTalk {
             return Ok(None);
         }
         let mut characters = Characters::new(tree, data);
-        let own = match player.specific_character {
+        let own = match player.trader.specific_character.as_str() {
             "" => None,
             id => Some(characters.specific_character(id)?.clone()),
         };
         let specific = characters.for_trader(partner.trader)?.cloned();
         self.names = speaker_names(player, partner).to_vec();
         let partner_name = self.names[1].1.clone();
+        let player_name = self.names[0].1.clone();
         // 3.3: reading the actor dialogs needs a specific character.
         self.actor_dialogs = match &specific {
             Some(s) => s.actor_dialogs.clone(),
@@ -417,9 +429,17 @@ impl LevelTalk {
             flow.set_shown(true);
             flow.talk_start(world, player.id, partner.id, start_dialog)
         })?;
+        let ratings = match self.ratings.get() {
+            Some(r) => r,
+            None => {
+                let r = Ratings::load(tree, &data.aliases, &data.system)?;
+                self.ratings.get_or_init(|| r)
+            }
+        };
+        let (me, other) = (player.trader, partner.trader);
         Ok(Some(TalkStart {
-            player: panel(player.id, player.name, own.as_ref()),
-            partner: panel(partner.id, &partner_name, specific.as_ref()),
+            player: panel(player.id, &player_name, me, ratings, own.as_ref())?,
+            partner: panel(partner.id, &partner_name, other, ratings, specific.as_ref())?,
             special_mode: talk_window::has_special_mode(data, partner.section),
             said,
         }))
@@ -592,6 +612,42 @@ mod tests {
         );
     }
 
+    /// talk-window.md 5 with character-ratings.md 3.2: a record of rank
+    /// 330, reputation 23 and community position 2 gives the string ids of
+    /// `experienced`, `neutral` and the third community; a community
+    /// outside the list is fatal.
+    #[test]
+    fn the_panels_rank_and_community_are_the_records() {
+        let relations = volya_engine_formats::ltx::parse(
+            b"[game_relations]\n\
+              rating_names = novice, 300, experienced, 600, veteran, 900, master\n\
+              reputation_names = bad, -50, neutral, 50, good\n\
+              goodwill_names = enemy, -400, indifferent, 500, friendly\n\
+              attitude_neutal_threshold = -400\nattitude_friend_threshold = 500\n",
+        )
+        .unwrap();
+        let communities = ["actor", "stalker", "trader"].map(String::from).to_vec();
+        let ratings = Ratings::read(&relations, communities).unwrap();
+        let mut trader = TraderLike {
+            money: 0,
+            specific_character: "sc".into(),
+            trader_flags: 0,
+            character_profile: "sc".into(),
+            community: 2,
+            rank: 330,
+            reputation: 23,
+            character_name: "trader_name".into(),
+        };
+        let c = panel(7, "Trader", &trader, &ratings, None).unwrap();
+        assert_eq!(
+            (c.rank.as_str(), c.community.as_str(), c.reputation.as_str()),
+            ("experienced", "trader", "neutral")
+        );
+        assert_eq!(c.name, "Trader");
+        trader.community = 3;
+        assert!(panel(7, "Trader", &trader, &ratings, None).is_err());
+    }
+
     /// talk.md 5.1, 5.2: hiding stops the player character's side, the
     /// partner's at its scheduled update; beyond 3 m the window closes.
     #[test]
@@ -626,10 +682,13 @@ mod tests {
             reputation: 0,
             character_name: "some_string_id".into(),
         };
+        let player_trader = TraderLike {
+            character_name: "other_string_id".into(),
+            ..trader.clone()
+        };
         let player = Player {
             id: 0,
-            name: "other_string_id",
-            specific_character: "",
+            trader: &player_trader,
         };
         let partner = Partner {
             id: 7,

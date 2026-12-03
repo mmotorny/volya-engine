@@ -6414,8 +6414,7 @@ impl LevelScreen {
         let portions = shared;
         let player = level_talk::Player {
             id: c.owner.id,
-            name: me.character_name.as_str(),
-            specific_character: me.specific_character.as_str(),
+            trader: me,
         };
         let partner = level_talk::Partner {
             id: partner,

@@ -10,12 +10,18 @@
 //!
 //! The attitude (3.3's sum of script API Q 4.4's five terms) is the
 //! caller's: [`Ratings::standing`] turns it into the relation shown.
+//! [`RecordPanels`] fills and refreshes panels from the simulation's
+//! records ([`Records`]), as the PDA's contacts tab reads them.
 
+use std::cell::{OnceCell, RefCell};
 use std::collections::BTreeMap;
 use std::io;
 
+use crate::characters::Characters;
 use crate::core::config::{self, Config, PathAliases};
 use crate::core::vfs::Vfs;
+use crate::data::GameData;
+use crate::pda_window::contacts::ContactWorld;
 use crate::talk_window::{Character, Icon, Standing};
 use volya_engine_formats::object::TraderLike;
 
@@ -210,14 +216,112 @@ impl Ratings {
     }
 
     /// What a panel's update shows of a character with attitude `attitude`
-    /// towards the player and health `health` (3.3): the relation's kind,
-    /// the string id of the attitude's `goodwill_names` category.
-    pub fn standing(&self, attitude: i32, health: f32) -> Standing {
+    /// towards the player and health `health` (3.3; `None` when not a
+    /// creature): the relation's kind, the string id of the attitude's
+    /// `goodwill_names` category.
+    pub fn standing(&self, attitude: i32, health: Option<f32>) -> Standing {
         Standing {
             relation: self.relation(attitude),
             relation_name: self.goodwill.category(attitude).to_owned(),
             health,
         }
+    }
+}
+
+/// What panels filled from records read of the game (3.2, 3.3).
+pub trait Records {
+    /// Whether the level has an object of id `id` with an inventory.
+    fn has_inventory(&self, id: u16) -> bool;
+
+    /// The Trader-like block of the simulation object `id` (`identity`
+    /// 1.1) and, when it is a creature, its Creature block's health; `None`
+    /// when the simulation has no such object or it has no such block.
+    fn record(&self, id: u16) -> Option<(TraderLike, Option<f32>)>;
+
+    /// The attitude of the record of `of` towards that of `towards` (3.3:
+    /// script API Q 4.4's five terms over the two records); `None` when
+    /// either has no record. An error is fatal.
+    fn attitude(&self, of: u16, towards: u16) -> io::Result<Option<i32>>;
+}
+
+/// Character panels' characters and standings read from the simulation's
+/// records: the PDA's contacts tab's [`ContactWorld`] (pda-contacts.md
+/// 4.3, 4.4).
+pub struct RecordPanels<'a> {
+    pub tree: &'a dyn Vfs,
+    pub data: &'a GameData,
+    /// The tables, read on first use ([`Ratings::load`]) and kept by the
+    /// caller.
+    pub ratings: &'a OnceCell<Ratings>,
+    pub records: &'a dyn Records,
+    /// The specific characters, for their pictures.
+    pub characters: RefCell<Characters<'a>>,
+    /// The player character's object id, whose record is the attitude's
+    /// other side (3.3).
+    pub player: Option<u16>,
+}
+
+impl<'a> RecordPanels<'a> {
+    /// Panels over `records` with the player character `player`.
+    pub fn new(
+        tree: &'a dyn Vfs,
+        data: &'a GameData,
+        ratings: &'a OnceCell<Ratings>,
+        records: &'a dyn Records,
+        player: Option<u16>,
+    ) -> Self {
+        Self {
+            tree,
+            data,
+            ratings,
+            records,
+            characters: RefCell::new(Characters::new(tree, data)),
+            player,
+        }
+    }
+
+    fn ratings(&self) -> io::Result<&Ratings> {
+        if let Some(r) = self.ratings.get() {
+            return Ok(r);
+        }
+        let r = Ratings::load(self.tree, &self.data.aliases, &self.data.system)?;
+        Ok(self.ratings.get_or_init(|| r))
+    }
+}
+
+impl ContactWorld for RecordPanels<'_> {
+    /// 3.2 with pda-contacts.md 4.3: the level object must have an
+    /// inventory and a record (believed access faults otherwise); the
+    /// picture is its specific character's `icon`.
+    fn character(&self, id: u16) -> io::Result<Character> {
+        if !self.records.has_inventory(id) {
+            return Err(invalid(format!(
+                "object {id}: no level object with an inventory"
+            )));
+        }
+        let (record, _) =
+            (self.records.record(id)).ok_or_else(|| invalid(format!("object {id}: no record")))?;
+        let icon = match record.specific_character.as_str() {
+            // `Ratings::character` fails the check.
+            "" => String::new(),
+            id => (self.characters.borrow_mut())
+                .specific_character(id)?
+                .icon
+                .clone(),
+        };
+        self.ratings()?.character(id, &record, &icon)
+    }
+
+    /// 3.3: `None` without a record; the attitude towards the player's
+    /// record and the creature's health.
+    fn standing(&self, id: u16) -> io::Result<Option<Standing>> {
+        let Some((_, health)) = self.records.record(id) else {
+            return Ok(None);
+        };
+        let player = (self.player).ok_or_else(|| invalid("no player character"))?;
+        let attitude = (self.records.attitude(id, player)?)
+            .ok_or_else(|| invalid(format!("object {player}: the player has no record")))?;
+        Ok(Some(self.ratings()?.standing(attitude, health)))
     }
 }
 
@@ -296,9 +400,9 @@ mod tests {
         assert_eq!(r.relation(-400), NEUTRAL);
         assert_eq!(r.relation(499), NEUTRAL);
         assert_eq!(r.relation(500), FRIEND);
-        let s = r.standing(UNSET, 1.0);
+        let s = r.standing(UNSET, Some(1.0));
         assert_eq!((s.relation, s.relation_name.as_str()), (NEUTRAL, "enemy"));
-        let s = r.standing(0, 0.5);
+        let s = r.standing(0, Some(0.5));
         assert_eq!(
             (s.relation, s.relation_name.as_str()),
             (NEUTRAL, "indifferent")
@@ -335,5 +439,104 @@ mod tests {
             r.character(7, &record, "i").is_err(),
             "no specific character"
         );
+    }
+
+    /// Synthetic records: by id, whether the level object has an
+    /// inventory, its Trader-like block and creature health, and the
+    /// attitudes by (of, towards).
+    #[derive(Default)]
+    struct Game {
+        owners: Vec<u16>,
+        records: BTreeMap<u16, (TraderLike, Option<f32>)>,
+        attitudes: BTreeMap<(u16, u16), i32>,
+    }
+
+    impl Records for Game {
+        fn has_inventory(&self, id: u16) -> bool {
+            self.owners.contains(&id)
+        }
+
+        fn record(&self, id: u16) -> Option<(TraderLike, Option<f32>)> {
+            self.records.get(&id).cloned()
+        }
+
+        fn attitude(&self, of: u16, towards: u16) -> io::Result<Option<i32>> {
+            let has = |id| self.records.contains_key(&id);
+            Ok((has(of) && has(towards)).then(|| self.attitudes[&(of, towards)]))
+        }
+    }
+
+    fn record(specific: &str, community: i32, rank: i32, reputation: i32) -> TraderLike {
+        TraderLike {
+            money: 0,
+            specific_character: specific.into(),
+            trader_flags: 0,
+            character_profile: "p".into(),
+            community,
+            rank,
+            reputation,
+            character_name: format!("name of {specific}").as_str().into(),
+        }
+    }
+
+    /// 3.2, 3.3 from the records: the specific character's picture, the
+    /// relation from the attitude towards the player's record, the health
+    /// only of a creature; a missing object, inventory or record.
+    #[test]
+    fn panels_read_the_records() {
+        use crate::characters::CharacterFiles;
+        use crate::fixture;
+        let mut tree = fixture::tree();
+        tree.insert(
+            "gamedata/config/gameplay/sc.xml",
+            "<xml><specific_character id=\"wolf\"><name>n</name><icon>ui_npc_wolf</icon>\
+             <community>stalker</community><rank>0</rank><reputation>0</reputation>\
+             </specific_character></xml>",
+        );
+        let mut data = fixture::data(&tree);
+        let system = format!(
+            "[profiles]\nspecific_characters_files = sc\n{RELATIONS}\
+             communities = actor, 0, stalker, 1, trader, 2\n"
+        );
+        data.system = ltx::parse(system.as_bytes()).unwrap();
+        data.characters = CharacterFiles::register(&tree, &data.aliases, &data.system).unwrap();
+        let ratings = OnceCell::new();
+        let (player, wolf, trader, lone, item) = (0, 1, 2, 3, 4);
+        let game = Game {
+            owners: vec![player, wolf, trader, lone],
+            records: [
+                (player, (record("wolf", 0, 100, 0), Some(1.0))),
+                (wolf, (record("wolf", 1, 330, 23), Some(0.0))),
+                (trader, (record("wolf", 2, 650, 200), None)),
+                (item, (record("", 0, 0, 0), None)),
+            ]
+            .into(),
+            attitudes: [((wolf, player), -401), ((trader, player), 500)].into(),
+        };
+        let panels = RecordPanels::new(&tree, &data, &ratings, &game, Some(player));
+        let c = panels.character(wolf).unwrap();
+        assert_eq!(
+            (c.name.as_str(), c.rank.as_str(), c.community.as_str()),
+            ("name of wolf", "experienced", "stalker")
+        );
+        assert_eq!(c.reputation, "neutral");
+        assert_eq!(c.icon.unwrap().texture, "ui_npc_wolf");
+        let s = panels.standing(wolf).unwrap().unwrap();
+        assert_eq!((s.relation, s.relation_name.as_str()), (ENEMY, "enemy"));
+        assert_eq!(s.health, Some(0.0));
+        let s = panels.standing(trader).unwrap().unwrap();
+        assert_eq!((s.relation, s.relation_name.as_str()), (FRIEND, "friendly"));
+        assert_eq!(s.health, None, "not a creature");
+        assert!(panels.standing(lone).unwrap().is_none(), "no record");
+        assert!(panels.character(lone).is_err(), "no record");
+        assert!(panels.character(item).is_err(), "no inventory");
+        assert!(panels.character(9).is_err(), "no object");
+        let mut alone = Game {
+            records: game.records.clone(),
+            ..Game::default()
+        };
+        alone.records.remove(&player);
+        let panels = RecordPanels::new(&tree, &data, &ratings, &alone, Some(player));
+        assert!(panels.standing(wolf).is_err(), "the player has no record");
     }
 }
