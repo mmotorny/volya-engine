@@ -440,6 +440,16 @@ pub struct StalkerMotionParts<'a> {
     pub random: &'a mut crate::core::sound::random::SharedRandom,
 }
 
+/// The parts of an online monster's frame
+/// ([`LevelScreen::with_monster_motions`]); the generator is the one the
+/// stalkers' motions draw from.
+pub struct MonsterMotionParts<'a> {
+    pub model: &'a mut crate::core::motion_playback::AnimatedModel,
+    pub notified: Vec<crate::core::motion_playback::Notified>,
+    pub clock: crate::core::motion_playback::Clock,
+    pub random: &'a mut crate::core::sound::random::SharedRandom,
+}
+
 /// The level shown.
 pub struct LevelScreen {
     world: Arc<LevelWorld>,
@@ -627,6 +637,7 @@ pub struct LevelScreen {
     /// The traders' motion channels (scripted-motion-channels.md).
     motion_channels: crate::level_motion_channels::LevelMotionChannels,
     stalker_motions: crate::level_stalker_motions::LevelStalkerMotions,
+    monster_motions: crate::level_monster_motions::LevelMonsterMotions,
     /// Instance of each object id with a loaded visual, but the items
     /// shown on their holders and the items held (until dropped,
     /// [`Self::item_left`]).
@@ -3691,9 +3702,11 @@ impl NewGameLoad {
             .collect();
         let motion_channels = crate::level_motion_channels::LevelMotionChannels::new(&objects);
         let mut stalker_motions = crate::level_stalker_motions::LevelStalkerMotions::default();
+        let mut monster_motions = crate::level_monster_motions::LevelMonsterMotions::default();
         for (k, i) in objects.instances.iter().enumerate() {
             if i.online {
                 stalker_motions.spawned(k, &i.class_id);
+                monster_motions.spawned(k, &i.class_id);
             }
         }
         // The first update after loading receives the rest of the load's
@@ -3830,6 +3843,7 @@ impl NewGameLoad {
             motions: crate::level_motions::LevelMotions::new(placements.len()),
             motion_channels,
             stalker_motions,
+            monster_motions,
             placements: Arc::new(placements),
             character_placements: HashMap::new(),
             network: Default::default(),
@@ -4575,6 +4589,7 @@ impl LevelScreen {
             // (stalker-motions.md 3.5).
             let notified = self.motions.take_notifications();
             self.stalker_motions.tracks_updated(notified);
+            self.monster_motions.tracks_updated(notified);
             (self.motion_channels).tracks_updated(notified);
             // character-items.md 8.5: the attached items placed as their
             // holders' bones were computed.
@@ -6643,6 +6658,7 @@ impl LevelScreen {
                 let class_id = &self.world.objects.instances[k].class_id;
                 self.motion_channels.spawned(k, class_id);
                 self.stalker_motions.spawned(k, class_id);
+                self.monster_motions.spawned(k, class_id);
             }
         }
         for &id in changes.offline.iter().chain(&changes.removed) {
@@ -6655,6 +6671,7 @@ impl LevelScreen {
             if let Some(&k) = self.instances.get(&id) {
                 self.motion_channels.destroyed(k);
                 self.stalker_motions.destroyed(k);
+                self.monster_motions.destroyed(k);
             }
         }
         let shared = self.simulation.borrow();
@@ -7224,6 +7241,43 @@ impl LevelScreen {
         Some(Ok(f(StalkerMotionParts {
             model: animated,
             give,
+            notified,
+            clock,
+            random: &mut self.stalker_motions.random,
+        })))
+    }
+
+    /// `f` on online monster `object`'s motion parts (monster-movement.md
+    /// 4.1, 5, 10): its model's playbacks (made the first time), the ends
+    /// reached since its last frame, the clock and the generator. `None`
+    /// for an object that isn't an online monster with a loaded visual;
+    /// reading its motions fails as the stalkers' do.
+    pub fn with_monster_motions<R>(
+        &mut self,
+        tree: &dyn Vfs,
+        data: &GameData,
+        object: u16,
+        f: impl FnOnce(MonsterMotionParts<'_>) -> R,
+    ) -> Option<io::Result<R>> {
+        let &k = self.instances.get(&object)?;
+        if !self.monster_motions.is_online(k) {
+            return None;
+        }
+        let objects = &self.world.objects;
+        let model = objects.instances[k].model;
+        let (loaded, names, dir) = (&objects.models[model], &objects.names, &self.world.dir);
+        let read = || crate::level_motions::model_motions(tree, data, dir, loaded, names);
+        let animated = match self.motions.animate(k, model, read) {
+            Ok(a) => a,
+            Err(e) => return Some(Err(e)),
+        };
+        let notified = self.monster_motions.take_notified(k);
+        let clock = crate::core::motion_playback::Clock {
+            time_global: self.global_ms as u32,
+            frame: self.frame as u32,
+        };
+        Some(Ok(f(MonsterMotionParts {
+            model: animated,
             notified,
             clock,
             random: &mut self.stalker_motions.random,
@@ -9780,6 +9834,7 @@ impl LevelScreen {
             motions: Default::default(),
             motion_channels: Default::default(),
             stalker_motions: Default::default(),
+            monster_motions: Default::default(),
             instances: HashMap::new(),
             item_instances: HashMap::new(),
             attached_items: AttachedItems::default(),

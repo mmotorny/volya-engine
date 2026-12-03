@@ -30,6 +30,7 @@ use crate::classes::EngineClass;
 use crate::loader::Scripts;
 use crate::values::{Vector, to_bits32, to_f32};
 use volya_engine_core::config::{Config, value};
+use volya_engine_core::monster_movement::{Kind as MonsterKind, MonsterConfig};
 use volya_engine_core::motion_playback::{AnimatedModel, Clock, Notified};
 use volya_engine_core::particles::random::Shared;
 use volya_engine_core::simulation::graph::{Graph, terrain_masks};
@@ -387,6 +388,18 @@ pub(crate) fn load(o: &mut GameObject, system: Option<&Config>) -> Result<(), St
         let threshold = required_float(system, &cp1251::decode(&section), "panic_threshold")?;
         monster.panic_threshold = threshold;
         monster.default_panic_threshold = threshold;
+        // CH-12 2, 4: its velocities as its section loads; its motions'
+        // variants are counted from its model at its first frame (4.1).
+        let class_id = String::from_utf8_lossy(&o.class_id.to_be_bytes()).into_owned();
+        if let Some(kind) = MonsterKind::of_class_id(&class_id) {
+            let name = cp1251::decode(&section);
+            let config = MonsterConfig::read(system, &name, kind)?;
+            monster.config = Some(std::rc::Rc::new(config));
+            let k = o.placement[2];
+            monster.movement.spawn(k[0].atan2(k[2]));
+            monster.movement.reinitialise();
+            monster.frame_at = None;
+        }
     }
     if let Some(s) = &mut o.movement.stalker {
         s.ignore_monster_threshold = float_or(system, &section, "ignore_monster_threshold", 1.0);
@@ -481,7 +494,7 @@ pub(crate) fn set_movement_enabled(o: &mut GameObject, on: bool) {
     }
 }
 
-fn position(o: &GameObject) -> [f32; 3] {
+pub(super) fn position(o: &GameObject) -> [f32; 3] {
     let p = o.placement[3];
     [p[0], p[1], p[2]]
 }
@@ -1116,7 +1129,7 @@ pub enum MovementStep {
 }
 
 /// The game graph search of one stalker (character-paths.md 6.2, 6.3).
-struct GameSearch<'a> {
+pub(super) struct GameSearch<'a> {
     graph: &'a Graph,
     /// Its game vertex.
     start: u16,
@@ -1126,20 +1139,20 @@ struct GameSearch<'a> {
 /// The paths of one stalker's movement (CH-10's [`Paths`]): the level
 /// graph under its restrictions (character-paths.md 3 – 6.1), the patrol
 /// paths and the game graph.
-struct StalkerPaths<'a> {
-    graph: LevelGraph<'a>,
-    order: Option<&'a [u32]>,
-    restrictions: restrictions::Restrictions<'a>,
-    border: &'a [u32],
-    step: &'a mut LevelPathStep,
-    level_path: &'a mut Option<Vec<u32>>,
-    log: &'a mut Vec<String>,
-    patrol_paths: Option<&'a PatrolPaths>,
-    game: Option<GameSearch<'a>>,
-    random: Option<&'a Shared>,
+pub(super) struct StalkerPaths<'a> {
+    pub(super) graph: LevelGraph<'a>,
+    pub(super) order: Option<&'a [u32]>,
+    pub(super) restrictions: restrictions::Restrictions<'a>,
+    pub(super) border: &'a [u32],
+    pub(super) step: &'a mut LevelPathStep,
+    pub(super) level_path: &'a mut Option<Vec<u32>>,
+    pub(super) log: &'a mut Vec<String>,
+    pub(super) patrol_paths: Option<&'a PatrolPaths>,
+    pub(super) game: Option<GameSearch<'a>>,
+    pub(super) random: Option<&'a Shared>,
     /// Its name and its default out-, default in-, out- and in-restriction
     /// texts.
-    report: (String, [String; 4]),
+    pub(super) report: (String, [String; 4]),
 }
 
 impl Paths for StalkerPaths<'_> {
@@ -1294,7 +1307,7 @@ fn sync_headings(o: &mut GameObject) {
     }
 }
 
-fn translation(m: &model::Mat4) -> [f32; 3] {
+pub(super) fn translation(m: &model::Mat4) -> [f32; 3] {
     [m[3][0], m[3][1], m[3][2]]
 }
 
@@ -1635,7 +1648,7 @@ impl Scripts {
 
     /// The movement update's fatal error `description` (console-log.md
     /// 3.8; our function name).
-    fn movement_fatal(&mut self, description: String) -> crate::Error {
+    pub(crate) fn movement_fatal(&mut self, description: String) -> crate::Error {
         let services = match self.registered() {
             Ok(r) => std::rc::Rc::clone(&r.services),
             Err(e) => return e,
@@ -1658,7 +1671,7 @@ impl Scripts {
         }
     }
 
-    fn write_log(&mut self, log: Vec<String>) {
+    pub(crate) fn write_log(&mut self, log: Vec<String>) {
         if log.is_empty() {
             return;
         }

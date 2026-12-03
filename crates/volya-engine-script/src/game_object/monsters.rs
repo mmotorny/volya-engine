@@ -13,6 +13,7 @@ use super::{BLOODSUCKER, Context, Event, ObjectClass};
 use crate::Value;
 use crate::classes::{EngineClass, EnginePart, Objects, Operand};
 use crate::values::{Vector, lua_number, to_bits32, to_f32};
+use volya_engine_core::monster_movement::{Behaviour, MonsterConfig, MonsterMovement};
 
 /// The zombie class `fake_death_*` test for (2).
 pub const ZOMBIE: &str = "CZombie";
@@ -53,6 +54,18 @@ pub struct Monster {
     pub alien_control: Option<bool>,
     /// A zombie's fake death.
     pub fake_death: Option<bool>,
+    /// What its section gives its movement and motions (CH-12 2, 4),
+    /// `None` without a system configuration or for a class that is not a
+    /// monster's kind.
+    pub config: Option<std::rc::Rc<MonsterConfig>>,
+    /// Its movement and motions (CH-12).
+    pub movement: MonsterMovement,
+    /// What its behaviour (CH-22, TODO(#2037)) or a script holding it
+    /// (TODO(#1136)) asks of its movement at each scheduled update: until
+    /// then it stands idle.
+    pub behaviour: Behaviour,
+    /// `time_global()` at its last frame, ms.
+    pub frame_at: Option<u32>,
 }
 
 impl Monster {

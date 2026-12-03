@@ -249,6 +249,14 @@ impl Motions {
         self.partitions.len()
     }
 
+    /// The partition named `name` (those of motion file 0,
+    /// skeletal-motions 4.3), names compared byte for byte.
+    pub fn partition_named(&self, name: &str) -> Option<u16> {
+        let set = self.sets.first()?;
+        let i = (set.params.partitions.iter()).position(|p| p.name == name)?;
+        u16::try_from(i).ok()
+    }
+
     /// The model bones partition `i` applies to.
     pub fn partition_bones(&self, i: usize) -> &[usize] {
         &self.partitions[i]

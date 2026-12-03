@@ -113,7 +113,7 @@ pub(super) fn state() -> Result<State, String> {
     });
     let system = ltx::parse(
         concat!(
-            "[sys]\r\n[bloodsucker_weak]\r\npanic_threshold = 0.1\r\n",
+            "[sys]\r\n[bloodsucker_weak]\r\npanic_threshold = 0.1\r\nAccel_Calm = 2.5\r\nAccel_Aggressive = 20\r\n",
             stalker_section!()
         )
         .as_bytes(),

@@ -28,6 +28,7 @@ mod engine_classes;
 pub mod evaluation_functions;
 pub mod item_handler;
 pub mod members;
+pub mod monster_movement;
 pub mod monsters;
 pub mod movement;
 pub mod object_binder;

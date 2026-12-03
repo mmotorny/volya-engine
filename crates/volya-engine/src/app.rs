@@ -2085,6 +2085,19 @@ impl App {
                 {
                     self.failed.get_or_insert(e.message);
                 }
+                // The monsters' movement and motions (monster-movement.md 5).
+                if let (Some(Phase::Level { level, .. }), Some(scripts)) =
+                    (&mut self.phase, &mut self.scripts)
+                    && let Err(e) = crate::scripts::monsters_frame(
+                        scripts,
+                        level,
+                        tree,
+                        &self.data,
+                        self.services.paused(),
+                    )
+                {
+                    self.failed.get_or_insert(e.message);
+                }
                 // The traders' motion channels follow, their check after the level
                 // update (scripted-motion-channels.md 4.1).
                 if let (Some(Phase::Level { level, .. }), Some(scripts)) =

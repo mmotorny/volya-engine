@@ -334,6 +334,13 @@ impl TravelTable {
         Self { entries }
     }
 
+    /// A table of `entries` (another creature's, as a monster's,
+    /// monster-movement.md 2.2), kept in increasing code.
+    pub fn of(mut entries: Vec<TravelEntry>) -> Self {
+        entries.sort_by_key(|e| e.code);
+        Self { entries }
+    }
+
     /// The entries in increasing code.
     pub fn entries(&self) -> &[TravelEntry] {
         &self.entries
@@ -904,7 +911,7 @@ impl Movement {
             return None;
         }
         if self.moving
-            && let Some(pending) = self.pipeline(config, at, paths, patrol)
+            && let Some(pending) = self.pipeline(&config.table, at, paths, patrol)
         {
             if matches!(pending, Pending::Fatal(_)) {
                 self.suspended = false;
@@ -917,6 +924,52 @@ impl Movement {
         self.run_test(at.position);
         self.sight_targets(config, sight);
         None
+    }
+
+    /// Another creature's path building over the level path type, as a
+    /// monster's (monster-movement.md 8.1): steps 1 – 4 of 3.1 and the
+    /// pipeline of 4 with its own travel table `table`, its masks `masks`
+    /// (`None`: building switched off, nothing runs) and its shortest
+    /// choice `shortest`, no current states, sight or torso rule. It stops
+    /// only at a fatal error ([`Pending::Fatal`]).
+    pub fn path_update(
+        &mut self,
+        table: &TravelTable,
+        request: &Request,
+        masks: Option<Masks>,
+        shortest: bool,
+        at: Situation,
+        paths: &mut dyn Paths,
+    ) -> Option<Pending> {
+        self.suspended = false;
+        self.moving = masks.is_some() && at.enabled;
+        if !self.moving {
+            return None;
+        }
+        self.outdated |= at.outdated;
+        self.working = *request;
+        let mut request = *request;
+        let mut patrol = PatrolState::default();
+        self.path_settings(&mut request, &patrol);
+        if self.masks != masks {
+            self.masks = masks;
+            self.outdated = true;
+        }
+        self.shortest = shortest;
+        if self.outdated {
+            self.restart(paths);
+        }
+        self.pipeline(table, at, paths, &mut patrol)
+    }
+
+    /// Another creature's walk of a frame of `dt` seconds along its detail
+    /// path at speed `speed` (6.1; monster-movement.md 6: its own speed),
+    /// `body` whether it has a body: what the walk asks of the body, and
+    /// the speed after it (0 once the path's last point is reached).
+    pub fn walk_at(&mut self, dt: f32, position: [f32; 3], speed: f32, body: bool) -> (Walk, f32) {
+        self.speed = speed;
+        let walk = self.walk(dt, position, body);
+        (walk, self.speed)
     }
 
     /// The extrapolate callback's answer (character-paths.md 6.4 state 6)
@@ -988,7 +1041,7 @@ impl Movement {
     /// callback or a fatal error.
     fn pipeline(
         &mut self,
-        config: &MovementConfig,
+        table: &TravelTable,
         at: Situation,
         paths: &mut dyn Paths,
         patrol: &mut PatrolState,
@@ -1061,7 +1114,7 @@ impl Movement {
                         _ => false,
                     };
                     let length = extrapolate.then_some(at.extrapolate_length);
-                    let built = self.build(config, at, paths, length);
+                    let built = self.build(table, at, paths, length);
                     self.state = if built { STATE_FOLLOW } else { STATE_SEARCH };
                     if !built {
                         return None;
@@ -1167,7 +1220,7 @@ impl Movement {
     /// when given (5.4).
     fn build(
         &mut self,
-        config: &MovementConfig,
+        table: &TravelTable,
         at: Situation,
         paths: &mut dyn Paths,
         extrapolate: Option<f32>,
@@ -1177,7 +1230,7 @@ impl Movement {
         else {
             return false;
         };
-        let (candidates, fastest) = config.table.candidates(masks);
+        let (candidates, fastest) = table.candidates(masks);
         let h = self.body.heading;
         let build = detail_path::Build {
             start: at.position,

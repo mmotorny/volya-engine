@@ -41,6 +41,7 @@ pub mod input;
 pub mod level;
 pub mod lights;
 pub mod memory_manager;
+pub mod monster_movement;
 pub mod motion_playback;
 pub mod movement;
 pub mod news;

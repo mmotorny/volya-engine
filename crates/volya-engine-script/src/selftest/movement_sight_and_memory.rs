@@ -95,8 +95,8 @@ always_visible_distance = 1\r\ntime_quant = 0.005\r\ndecrease_value = 0.1\r\n\
 velocity_factor = 0.5\r\nluminocity_factor = 0.5\r\ntransparency_threshold = 0.4\r\n\
 still_visible_time = 5000\r\n",
     movement_speeds!(),
-    "[dog]\r\npanic_threshold = 0.1\r\n[bloodsucker]\r\npanic_threshold = 0.2\r\n\
-[zombie]\r\npanic_threshold = 0.5\r\n[no_threshold]\r\n[no_speeds]\r\npanic_threshold = 0\r\n\
+    "[dog]\r\npanic_threshold = 0.1\r\n[bloodsucker]\r\npanic_threshold = 0.2\r\nAccel_Calm = 2.5\r\nAccel_Aggressive = 20\r\n\
+[zombie]\r\npanic_threshold = 0.5\r\nAccel_Calm = 2.5\r\nAccel_Aggressive = 7.5\r\n[no_threshold]\r\n[no_speeds]\r\npanic_threshold = 0\r\n\
 [wpn_ak74]\r\nanimation_slot = 2\r\n[grenade_f1]\r\nanimation_slot = 7\r\n\
 [af_medusa]\r\nanimation_slot = 11\r\n[device_torch]\r\n"
 );

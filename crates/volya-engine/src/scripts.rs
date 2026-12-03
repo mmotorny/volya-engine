@@ -1627,6 +1627,17 @@ fn scheduled_updates(scripts: &mut GameScripts, now: u32) -> Result<(), Error> {
         }
         let updated = scripts.scripts().scheduled_update(id, delta);
         updated.map_err(|f| override_fatal(scripts, f))?;
+        // A monster's movement after its binder's update (monster-
+        // movement.md 3; its behaviour, CH-22, TODO(#2037), runs before).
+        let monster = (scripts.objects().borrow().get(id)).is_some_and(|o| {
+            o.movement
+                .monster
+                .as_ref()
+                .is_some_and(|m| m.config.is_some())
+        });
+        if monster {
+            scripts.scripts().monster_movement_update(id)?;
+        }
         if stalker {
             scripts.scripts().think_step(id)?;
             // Stalker-weapons.md 2.1: its item handler, until it has run.
@@ -2143,6 +2154,47 @@ pub fn stalker_motions_frame(
                 .map(drop)
         });
         match updated {
+            None => {}
+            Some(Ok(result)) => result?,
+            Some(Err(e)) => return Err(io_fatal(e)),
+        }
+    }
+    Ok(())
+}
+
+/// The monsters' frames of a level frame (monster-movement.md 5 – 7, 10),
+/// unless the game is `paused`: each online monster in the scripts on its
+/// model. A script's or the motions' fatal error, or the motions unread, is
+/// fatal.
+pub fn monsters_frame(
+    scripts: &mut GameScripts,
+    level: &mut LevelScreen,
+    tree: &dyn Vfs,
+    data: &GameData,
+    paused: bool,
+) -> Result<(), Error> {
+    if paused {
+        return Ok(());
+    }
+    let monsters: Vec<u16> = {
+        let o = scripts.objects().borrow();
+        (o.iter())
+            .filter(|o| {
+                o.movement
+                    .monster
+                    .as_ref()
+                    .is_some_and(|m| m.config.is_some())
+            })
+            .map(|o| o.id)
+            .collect()
+    };
+    for id in monsters {
+        let framed = level.with_monster_motions(tree, data, id, |p| {
+            let random = p.random;
+            let mut draw = || random.draw();
+            (scripts.scripts()).monster_frame(id, p.model, &p.notified, p.clock, &mut draw)
+        });
+        match framed {
             None => {}
             Some(Ok(result)) => result?,
             Some(Err(e)) => return Err(io_fatal(e)),
