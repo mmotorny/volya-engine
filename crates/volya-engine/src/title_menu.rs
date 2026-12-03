@@ -450,18 +450,12 @@ impl TitleMenu {
             }
         }
         self.animate(data, now);
+        // Section 6: the music restarts only while the game is not paused,
+        // but the menu pauses it on the title screen and during every game
+        // Volya Engine plays (single-player, section 2), so the track plays
+        // once and is not restarted while the menu stays open.
         if self.quit {
             self.stop(audio);
-            return;
-        }
-        // Section 6: on the title screen the game is never paused, so a
-        // stopped channel restarts the pair; during a game the menu pauses
-        // it, so the track plays once.
-        if !self.opening.in_game
-            && let Some([l, r]) = self.music
-            && !(audio.is_playing(l) && audio.is_playing(r))
-        {
-            self.start_music(data, audio);
         }
     }
 
@@ -478,8 +472,7 @@ impl TitleMenu {
     }
 
     /// A frame at `now` while a sub-screen hides the menu window: the bar
-    /// finishes its move; the music plays on but is not restarted, which
-    /// happens only while the window is open (section 6).
+    /// finishes its move; the music plays on (section 6).
     pub fn update_hidden(&mut self, data: &GameData, now: u64) {
         self.animate(data, now);
     }
@@ -1155,8 +1148,10 @@ mod tests {
         click(&mut r, now + 2000);
         assert_eq!(r.state(now + 2000).activations[0].item, "btn_credits");
     }
+    /// Section 6: the menu pauses the game on the title screen too, so the
+    /// track plays once as a stereo pair and is not restarted.
     #[test]
-    fn music_repeats_as_a_stereo_pair() {
+    fn music_plays_once_as_a_stereo_pair() {
         let mut r = Run::open(0);
         let started: Vec<(&str, f32, Category, bool)> = r
             .audio
@@ -1183,16 +1178,15 @@ mod tests {
         );
         r.frame(100);
         assert_eq!(r.audio.started.len(), 2);
-        // Either channel stopping restarts both.
-        let right = r.state(100).music.voices.unwrap()[1];
-        r.audio.end(right);
+        for v in r.state(100).music.voices.unwrap() {
+            r.audio.end(v);
+        }
         r.frame(200);
         let s = r.state(200);
-        assert_eq!(r.audio.started.len(), 4);
-        assert_eq!(s.music.starts, 2);
-        assert_eq!(r.audio.playing.len(), 2);
+        assert_eq!(r.audio.started.len(), 2);
+        assert_eq!(s.music.starts, 1);
+        assert!(r.audio.playing.is_empty());
         assert_eq!(s.music.track.as_deref(), Some("music\\wasteland2"));
-        assert!(r.audio.started[2].1.ends_with("wasteland2_l.ogg"));
     }
 
     #[test]

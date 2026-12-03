@@ -201,8 +201,8 @@ impl Host for AppHost<'_> {
     }
 
     fn set_clock_paused(&mut self, on: bool) {
-        // AT 4: in a single-player game, which is every game Volya Engine
-        // plays.
+        // AT 4: takes effect with game type none (the title screen) or
+        // single-player, which is every game Volya Engine plays.
         self.services.pause_mut().device(on);
     }
 

@@ -1135,6 +1135,8 @@ mod tests {
         assert_eq!(r.commands(), ["load mine"]);
     }
 
+    /// title-menu.md 6: the menu pauses the game, so its music is not
+    /// restarted under a sub-screen or back on the menu.
     #[test]
     fn title_music_does_not_restart_under_a_sub_screen() {
         let mut r = Run::new(false);
@@ -1146,7 +1148,7 @@ mod tests {
         assert_eq!(r.state().menu.music.starts, 1, "not under the load screen");
         r.key(Key::Escape);
         r.frame();
-        assert_eq!(r.state().menu.music.starts, 2, "again on the menu");
+        assert_eq!(r.state().menu.music.starts, 1, "nor back on the menu");
     }
 
     #[test]

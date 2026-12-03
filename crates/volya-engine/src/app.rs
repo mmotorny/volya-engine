@@ -345,6 +345,33 @@ const BEFORE_CONSOLE_LINES: [&str; 6] = [
 /// inventory screen, the others the PDA window (pda-window.md 4.1).
 const INTERFACE_TAKES: [&str; 4] = ["inventory", "active_jobs", "map", "contacts"];
 
+/// The in-game interface's own key handling (console-key-bindings.md
+/// section 5, rule 3; hud-visibility.md 3.1), by key code whatever the key
+/// is bound to: with neither Shift key held, numpad minus turns the
+/// indicators switch off and numpad plus turns it on; with one held, they
+/// do nothing. Either way the press is taken (used up), so it reaches
+/// neither a console-line binding nor the player character. Nothing is
+/// taken while the in-game interface does not exist.
+fn interface_keys(hud: &mut Hud, input: &mut Input) {
+    let Some(li) = hud.level_interface.as_mut() else {
+        return;
+    };
+    let presses: Vec<Key> = (input.device_changes().iter())
+        .filter_map(|&(c, pressed)| match c {
+            Control::Key(k @ (Key::NumpadSubtract | Key::NumpadAdd)) if pressed => Some(k),
+            _ => None,
+        })
+        .collect();
+    for key in presses {
+        let shift = input.device_held(Control::Key(Key::LeftShift))
+            || input.device_held(Control::Key(Key::RightShift));
+        if !shift {
+            li.indicators = key == Key::NumpadAdd;
+        }
+        input.use_up_press(Control::Key(key));
+    }
+}
+
 /// The keyboard's and mouse's presses reaching the level this frame
 /// (console-key-bindings.md section 5), the caller having checked rule 3
 /// but for the interface's actions, which take a press while `alive` (a
@@ -3314,6 +3341,12 @@ impl App {
                     self.after_update(audio);
                     return;
                 }
+                // The in-game interface's own key handling, before the
+                // level tests the pause (console-key-bindings.md section 5,
+                // rule 3). TODO(#1993): also under an in-game window.
+                if overlay.is_none() {
+                    interface_keys(&mut self.hud.borrow_mut(), input);
+                }
                 // The level takes key presses while it runs with the
                 // player's controls live, the pause off and no window open
                 // (console-key-bindings.md section 5, rule 3; under the
@@ -5955,6 +5988,58 @@ mod tests {
         input.end_frame();
         assert!(!app.inventory_open());
         assert_eq!(logged(&app, start), 1);
+    }
+
+    /// console-key-bindings.md section 5, rule 3; hud-visibility.md 3.1:
+    /// numpad minus and plus switch the indicators off and on whatever is
+    /// bound to them, also while paused, and with a Shift key held do
+    /// nothing; either way the press is taken, so a line bound to them is
+    /// never executed.
+    #[test]
+    fn numpad_minus_and_plus_switch_the_indicators() {
+        let (tree, mut app, mut input, mut audio) = in_level_with_inventory();
+        let start = "- --- Action list start ---";
+        app.exec("bind_console list_actions kSUBTRACT");
+        app.exec("bind_console list_actions kADD");
+        let indicators = |app: &App| app.hud.borrow().indicators();
+        let mut frame = |app: &mut App, input: &mut Input, keys: &[Key], now: f64| {
+            for &k in keys {
+                input.handle(Event::Key {
+                    key: k,
+                    pressed: true,
+                });
+            }
+            for &k in keys.iter().rev() {
+                input.handle(Event::Key {
+                    key: k,
+                    pressed: false,
+                });
+            }
+            app.update(&tree, now, input, &mut audio);
+            input.end_frame();
+        };
+        assert!(indicators(&app));
+        frame(&mut app, &mut input, &[Key::NumpadSubtract], 32.0);
+        assert!(!indicators(&app));
+        frame(&mut app, &mut input, &[Key::NumpadAdd], 48.0);
+        assert!(indicators(&app));
+        for shift in [Key::LeftShift, Key::RightShift] {
+            input.handle(Event::Key {
+                key: shift,
+                pressed: true,
+            });
+            frame(&mut app, &mut input, &[Key::NumpadSubtract], 64.0);
+            assert!(indicators(&app), "{shift:?}");
+            input.handle(Event::Key {
+                key: shift,
+                pressed: false,
+            });
+        }
+        app.services.pause_mut().device(true);
+        frame(&mut app, &mut input, &[Key::NumpadSubtract], 80.0);
+        assert!(app.services.paused());
+        assert!(!indicators(&app), "while paused");
+        assert_eq!(logged(&app, start), 0);
     }
 
     /// pda-window.md 8, info-portions.md 7.3: the window's portions reach
