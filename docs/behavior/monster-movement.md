@@ -194,6 +194,9 @@ motions named prefix + `0`, prefix + `1`, … present in the model, counting fro
 [MM-9]. A role with none writes `Error! No animation: <prefix> for monster <section>` to the log and is a fatal error
 (the failed check `count != 0`) [MM-9].
 
+The table has 62 places, roles 0 … 61, each **empty** until the kind sets that role; the variant counting skips empty
+places [MM-36]. Every role a kind's tables (4.2) name is below 62 [MM-36].
+
 ### 4.2 The tables
 
 The tables list the roles in the order the kind adds them [MM-8]. The velocity column names the key of the entry the
@@ -640,6 +643,15 @@ Each frame, unless the monster's motion is **locked** (5.8), in this order [MM-1
    (5.5).
 5. If the role differs from the role being played, the new role is played (section 10).
 
+**A role the kind does not set.** The only actions whose role (4.2's actions → roles) has an empty place in the kind's
+table are the pseudo-dog's action 4, the flesh's action 4 and the bloodsucker's actions 4 and 9, all giving role 16;
+no replacement pair of any kind starts from an empty place [MM-36]. When step 2 gives role 16 there and the kind's
+special-parameter handling (5.2) does not set another role, step 3 reads that role's entry: the transition scan
+(5.4) reads it when the motion sequence is free to start, and otherwise the turn choice (5.6) does, after the
+replacements leave the role unchanged [MM-36]. An empty place holds no entry, so this read is an **access violation**
+(a read of memory the process cannot access: the lowest 64 KB of a Windows process's address space never are,
+documented by Microsoft); what the program does then is not part of this spec (**believed**: it ends) [MM-36].
+
 ### 5.2 The action and special parameters
 
 The action is the requested one (section 3), except while path moving: then it comes from the travel code of the
@@ -749,11 +761,19 @@ From the chosen role (after 5.3 – 5.6, before 5.5), each frame [MM-21]:
 when the flag deciding is off, the acceleration is unlimited; when on, it is the aggressive acceleration for type
 aggressive and the calm one otherwise (2.4). Braking toward 0 uses the same rule with braking on.
 
-**Braking** applies when braking on, path moving, and with *a* the acceleration by type, *s₀* the current speed (or the
-role's speed once braking has started) and *v* the role's speed: *b* = *s₀* · *v* / (2*a*) − 2; braking starts when the
-rest of the path (from the monster to the next point, then point to point) is shorter than *b*, or when the summed
-lengths of the path's segments from the current point up to the next point of code 0x10 are shorter than *b*
-[MM-21]. Otherwise braking stops.
+**Braking** applies when braking on, the detail path has a current point that is not the last and movement is enabled
+(path moving's conditions but one: whether path building is switched on is not read here) [MM-21, MM-38], and with *a*
+the acceleration by type, *s₀* the current speed (or the role's speed once braking has started) and *v* the role's
+speed: *b* = *s₀* · *v* / (2*a*) − 2; braking starts when either test is met [MM-21]:
+
+1. **The rest of the path**: not met while the monster's path is not up to date (marked to be rebuilt, CP 6, or a
+   part its path type uses out of date); met while it is up to date and its path-building state is 8 (CP 6.1: the
+   destination reached); otherwise met when the rest of the path (from the monster to the next point, then point to
+   point) is shorter than *b* [MM-21, MM-38].
+2. **The run to the next stand point**: met when the summed lengths of the path's segments from the current point up
+   to the next point of code 0x10 are shorter than *b* [MM-21].
+
+Otherwise braking stops.
 
 **The speed ramp**, each frame [MM-23]: with *c* the current speed, *t* the target, *a* the acceleration and *dt* the
 frame time (from whole milliseconds): when |*t* − *c*| ≥ 10⁻⁵, then if *c* < *t*: *c* ← min(*c* + *a* · *dt*, *t*);
@@ -767,7 +787,26 @@ back next frame). *c* is the monster's speed: the speed SM 6.1 walks it with, an
 While path moving, the target heading is the heading of the current path direction (the unit vector from the current
 point to the next; (0, 0, 1) without one), plus π when special parameter 0x01 is set (moving backward: the monster faces
 away) [MM-26]. A direction whose heading is within 10⁻⁷ of 0 leaves the target unchanged [MM-26]. The behaviour may
-instead face a position: target = heading from the monster to it, plus an offset (CH-22) [MM-26].
+instead face a position (CH-22) [MM-26].
+
+**Facing a position** takes a minimum interval *t* (ms) and an offset *o* (radians) [MM-37]:
+
+1. The request is ignored when now (the global clock in milliseconds, as `monster-behaviour`'s conventions; unsigned
+   32-bit) is less than the time of the last accepted request plus *t* [MM-37].
+2. Otherwise, with *h* the heading from the monster's position to the given one (conventions; 0 when both horizontal
+   differences are within 10⁻⁷ of 0) and *e* = *h* minus the body's heading (7.2), normalised: the target heading
+   becomes *h* + *o* when *e* > 0, else *h* − *o*, brought into [0, 2π) [MM-37].
+3. Now becomes the time of the last accepted request [MM-37].
+
+Facing an object is facing its position [MM-37]. The time of the last accepted request is set to 0 when the monster's
+direction control is reset, which also sets the target heading to the movement's target body angle (**believed**: at
+the reinitialisation as it comes online, 4.1, as that setting suggests) [MM-37]. The controller faces positions by
+the same rule [MM-37].
+
+Melee (`monster-behaviour`'s melee) faces the enemy with *t* = 800 and *o* = 0 when the enemy lies within 60° of the
+monster's heading, else with *t* = 0 and *o* = 0.2618 (15°) [MM-37]. So, derived: while the enemy is in front, the
+target heading is set to the enemy's direction at most every 0.8 s; otherwise at each request, 15° beyond the enemy,
+on its far side as seen from the body's heading.
 
 ### 7.2 Each frame
 
@@ -920,6 +959,8 @@ Variant counts in the first level's visuals (4.1) [MM-32]:
   transitions' second flag.
 - The source fields of the actual speed (5.5); the ragdoll exception of the world rotation (7.2); the three kinds'
   target pitch (7.3).
+- What the program does at the access violation of a role the kind does not set (5.1); when the direction control's
+  reset runs (7.1).
 - The accessible-target search of the path builder (8.1); when the behaviour switches the shortest choice on.
 - The step event that triggers the giant's effect and the composition of its three angles (11).
 - The speed-change event's meaning (12).
@@ -936,20 +977,10 @@ Variant counts in the first level's visuals (4.1) [MM-32]:
   specifications; read-only headless instruction listings, symbol and run-time type information, initial values read
   from the file): the monsters' section loading, velocity reading, motion tables, scheduled and frame updates, motion
   choice, speed chains, speed ramp, turning, path builder, velocity masks, motion playing, the scripted monster actions
-  and the giant's step effect; of `bin\xrCore.dll` the list-item reader. No debugging or execution; the game was not
+  and the giant's step effect; for the revision of 2026-12-02, the role table's places, the facing request and
+  the braking test's path tests; of `bin\xrCore.dll` the list-item reader. No debugging or execution; the game was not
   run.
 - Checks: `checks/monster-movement/checks.py` (with `tables.py`, `gen.py`, `data.py`, `ev.py` beside it and the
   `stalker-planner`, `characters-scope`, `stalker-motions` and `skeletal-motions` helpers), run with `python3 -I`; all
   pass.
 - No leaked source code, derived projects or third-party documentation of the engine were used.
-
-## Gaps found in review
-
-- The pseudo-dog's, flesh's and bloodsucker's action 4 (and the bloodsucker's action 9) map to role 16, which none of
-  their tables defines; what choosing that role does is not stated.
-- Facing a position (7.1) also takes a minimum interval: a request made sooner than that interval (ms) after the last
-  accepted one is ignored; this, and when the offset is added or subtracted, are not described (`monster-behaviour`'s
-  melee facing settings, 800 and 0 or 0 and 0.2618, are these two values, believed).
-- The braking test (section 6) has further conditions that are not described: it does not brake while the monster's
-  path is not up to date, and it always brakes in one
-  further state of the path's movement (unestablished which).
