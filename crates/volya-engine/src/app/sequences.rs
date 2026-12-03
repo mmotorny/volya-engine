@@ -18,6 +18,8 @@ pub(super) enum Source {
     /// A keyboard key, a mouse button or a touch button.
     Control(Control),
     Pad(GamepadButton),
+    /// The page lost its pointer lock.
+    Unlock,
 }
 
 /// The action a gamepad button acts as, and whether it is the quit key's
@@ -72,11 +74,21 @@ fn touch_action(button: TouchButton) -> (Option<String>, bool) {
 /// (`KB`; mouse buttons 1 to 3 arrive as mouse presses, 3.5, and are not
 /// key presses), then the gamepad's and the touch controls' buttons as the
 /// actions they act as. A key bound to `quit` (either slot) is the quit
-/// key's.
+/// key's, and so is a lost pointer lock: the browser takes Escape to leave
+/// it, so the key never reaches the page (docs/architecture/input.md; the
+/// lost lock opens the menu likewise).
 pub(super) fn presses(input: &Input, console: &Console) -> Vec<(Press, Source)> {
     let quit = action_index("quit");
     let quit_keys = quit.map_or([None; 2], |q| console.keys(q));
     let mut out = Vec::new();
+    if input.pointer_unlocked() {
+        let press = Press {
+            code: None,
+            action: quit,
+            quit: true,
+        };
+        out.push((press, Source::Unlock));
+    }
     for &(control, pressed) in input.device_changes() {
         if !pressed {
             continue;
@@ -142,6 +154,7 @@ pub(super) fn use_up(input: &mut Input, source: Source) {
     match source {
         Source::Control(c) => input.use_up_press(c),
         Source::Pad(b) => input.use_up_pad_press(b),
+        Source::Unlock => input.use_up_unlock(),
     }
 }
 

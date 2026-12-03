@@ -6196,9 +6196,38 @@ mod tests {
         assert!(app.inventory_open(), "keys reach the game again");
     }
 
+    /// hud-tutorials.md 5.2 step 3: a lost pointer lock is the quit key's
+    /// press (the browser takes Escape to leave it): it ends a sequence
+    /// whose item passes input on, and goes no further, so no menu opens.
+    #[test]
+    fn a_lost_pointer_lock_ends_a_sequence_instead_of_opening_the_menu() {
+        let (tree, mut app, mut input, mut audio) = in_level_with_inventory();
+        start_sequence(&mut app, SEQUENCES, "hint");
+        app.update(&tree, 32.0, &mut input, &mut audio);
+        input.end_frame();
+        assert!(sequence(&app).is_some_and(|s| !s.grabs));
+        input.handle(Event::PointerUnlocked);
+        app.update(&tree, 48.0, &mut input, &mut audio);
+        input.end_frame();
+        assert!(sequence(&app).is_none(), "the lost lock ends it");
+        assert!(
+            matches!(app.state(), AppState::Level { menu: None, .. }),
+            "no menu"
+        );
+        input.handle(Event::PointerUnlocked);
+        app.update(&tree, 64.0, &mut input, &mut audio);
+        input.end_frame();
+        assert!(
+            matches!(app.state(), AppState::Level { menu: Some(_), .. }),
+            "without a sequence it opens the menu"
+        );
+    }
+
     /// hud-tutorials.md 5: an item that grabs input keeps every press from
     /// the game, the gamepad's and the touch controls' too; the gamepad's
-    /// and the touch controls' Menu end the sequence as the quit key does.
+    /// and the touch controls' Menu end the sequence as the quit key does,
+    /// and so does a lost pointer lock (the browser takes Escape to leave
+    /// it).
     #[test]
     fn a_grabbing_sequence_keeps_gamepad_and_touch_presses() {
         use crate::core::input::{GamepadButton, TouchButton};
@@ -6212,6 +6241,7 @@ mod tests {
                 button: TouchButton::Menu,
                 pressed: true,
             },
+            Event::PointerUnlocked,
         ]
         .into_iter()
         .enumerate()
@@ -6242,17 +6272,19 @@ mod tests {
                 "no menu"
             );
             let release = match menu {
-                Event::GamepadButton { button, .. } => Event::GamepadButton {
+                Event::GamepadButton { button, .. } => Some(Event::GamepadButton {
                     button,
                     pressed: false,
-                },
-                Event::TouchButton { button, .. } => Event::TouchButton {
+                }),
+                Event::TouchButton { button, .. } => Some(Event::TouchButton {
                     button,
                     pressed: false,
-                },
-                other => other,
+                }),
+                _ => None,
             };
-            input.handle(release);
+            if let Some(release) = release {
+                input.handle(release);
+            }
             app.update(&tree, t + 80.0, &mut input, &mut audio);
             input.end_frame();
         }

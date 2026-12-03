@@ -1399,6 +1399,12 @@ impl Input {
         self.pointer_unlocked
     }
 
+    /// Uses up this frame's loss of the pointer lock: whoever reads the
+    /// frame after sees none.
+    pub fn use_up_unlock(&mut self) {
+        self.pointer_unlocked = false;
+    }
+
     /// The characters typed through text entry this frame
     /// ([`Event::Text`]), in order.
     pub fn text(&self) -> &[char] {
