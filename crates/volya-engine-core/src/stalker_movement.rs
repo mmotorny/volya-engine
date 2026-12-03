@@ -11,8 +11,10 @@
 //! head (6).
 //!
 //! [`Movement`] keeps one stalker's state. [`Movement::update`] is the
-//! scheduled update's part (3.1, 6.2, 6.3), [`Movement::frame`] the
-//! per-frame part (6.1, 6.4). What they need of the level and of the
+//! scheduled update's part (3.1), [`Movement::frame`] the stalker's frame
+//! update (6.6: 6.1, then 6.3 and 6.2, then 6.4), [`turn_bone`] and
+//! [`Movement::bone_angles`] the turns of its head, shoulder and spine
+//! bones (6.5). What they need of the level and of the
 //! stalker's restrictions comes through [`Paths`]. An update stops at each
 //! script callback its pipeline calls ([`Pending`]): the caller calls it
 //! and the update goes on with [`Movement::resume`].
@@ -189,6 +191,13 @@ const SHORT: f32 = 0.001;
 const MIN_DT: f32 = 1e-5;
 /// A speed below this is none (6.3).
 const STILL_SPEED: f32 = 1e-7;
+/// How far behind the server time the recorded pitch is taken, ms (6.5).
+const RECORD_LAG: i64 = 50;
+/// The most records of its state a stalker keeps (6.5 doesn't state the
+/// original's count; only the newest at or before the time taken and those
+/// after it are read, so the bound only matters while no client update
+/// takes the pitch).
+const MAX_RECORDS: usize = 64;
 /// The vertical part of the walking direction: its limit and the value it
 /// is limited to (6.1).
 const STEEP: f32 = 0.9;
@@ -781,6 +790,14 @@ pub struct Movement {
     /// The sight flag *A* of the sight running, `None` when none runs
     /// (6.5).
     pub sight_a: Option<bool>,
+    /// The speed it reports (6.1 step 4), which the torso rule (6.3) and
+    /// the motions (CH-11) read.
+    pub reported_speed: f32,
+    /// Its recorded states (6.5): server time, ms, and head pitch, oldest
+    /// first.
+    records: std::collections::VecDeque<(u32, f32)>,
+    /// The recorded pitch the bones take (6.5).
+    pub recorded_pitch: f32,
 }
 
 impl Default for Movement {
@@ -816,6 +833,9 @@ impl Default for Movement {
             remembered_point: None,
             last_move_heading: None,
             sight_a: None,
+            reported_speed: 0.0,
+            records: std::collections::VecDeque::new(),
+            recorded_pitch: 0.0,
         }
     }
 }
@@ -847,25 +867,21 @@ impl Movement {
     }
 
     /// The scheduled update's movement (3.1; the script-control step,
-    /// CH-24's, is the caller's), then the sight's targets (6.2) and the
-    /// standing torso rule (6.3); `patrol` the stalker's patrol path (X
+    /// CH-24's, is the caller's); `patrol` the stalker's patrol path (X
     /// 4.1). It stops at a callback or a fatal error its pipeline meets
     /// ([`Pending`]), and goes on with [`Self::resume`]. With movement
-    /// disabled only the sight's targets and the torso rule run: 3.1 gates
-    /// its steps 1 – 5 on movement being enabled, 6.2 and 6.3 run at each
-    /// update (TODO(#2010): the speed and current states meanwhile).
+    /// disabled it does nothing (6.6): the states, speeds, turn rates and
+    /// the torso rule's on/off keep their values.
     pub fn update(
         &mut self,
         config: &MovementConfig,
         request: &mut Request,
-        sight: Option<Sight>,
         at: Situation,
         paths: &mut dyn Paths,
         patrol: &mut PatrolState,
     ) -> Option<Pending> {
         self.suspended = false;
         if !at.enabled {
-            self.sight_targets(config, sight);
             return None;
         }
         self.outdated |= at.outdated;
@@ -893,16 +909,15 @@ impl Movement {
             }
         }
         self.suspended = true;
-        self.resume(config, sight, at, paths, patrol)
+        self.resume(config, at, paths, patrol)
     }
 
     /// The update stopped for [`Pending`] goes on, its caller having done
-    /// it: the rest of the pipeline (4), then step 5, the sight's targets
-    /// and the torso rule. Nothing when no update stopped.
+    /// it: the rest of the pipeline (4), then step 5. Nothing when no
+    /// update stopped.
     pub fn resume(
         &mut self,
         config: &MovementConfig,
-        sight: Option<Sight>,
         at: Situation,
         paths: &mut dyn Paths,
         patrol: &mut PatrolState,
@@ -922,7 +937,6 @@ impl Movement {
         // Step 5.
         self.current_states(config);
         self.run_test(at.position);
-        self.sight_targets(config, sight);
         None
     }
 
@@ -1395,12 +1409,22 @@ impl Movement {
         }
     }
 
-    /// 6.2 and 6.3: the head target from the sight, the standing torso
-    /// rule, then a path-direction sight's body target. Types other than
-    /// current direction, path direction and direction keep the head
-    /// target (TODO(#1525)).
-    fn sight_targets(&mut self, config: &MovementConfig, sight: Option<Sight>) {
+    /// The sight update (6.6 step 2): while the standing torso rule is on,
+    /// the rule (6.3), then the sight's targets (6.2). Flag *A* of the
+    /// running sight is taken for the bones (6.5) either way.
+    fn sight_update(&mut self, config: &MovementConfig, sight: Option<Sight>) {
         self.sight_a = sight.map(|s| s.a);
+        if !self.torso_rule {
+            return;
+        }
+        self.torso(config.max_left_torso_angle, config.max_right_torso_angle);
+        self.sight_targets(sight);
+    }
+
+    /// 6.2: the head target from the sight, a path-direction sight's body
+    /// target too. Types other than current direction, path direction and
+    /// direction keep the head target (TODO(#1525)).
+    fn sight_targets(&mut self, sight: Option<Sight>) {
         let mut path_direction = false;
         match sight.map(|s| (s.sight_type, s.vector)) {
             Some((SIGHT_CURRENT_DIRECTION, _)) => {
@@ -1427,19 +1451,16 @@ impl Movement {
             }
             _ => {}
         }
-        self.torso(config.max_left_torso_angle, config.max_right_torso_angle);
         if path_direction {
             self.body.target_heading = self.head.target_heading;
         }
     }
 
-    /// 6.3, with the torso limits `left` and `right`.
+    /// 6.3, with the torso limits `left` and `right`, on the reported
+    /// speed (6.1).
     fn torso(&mut self, left: f32, right: f32) {
-        if self.speed >= STILL_SPEED {
+        if self.reported_speed >= STILL_SPEED {
             self.turning = false;
-            return;
-        }
-        if !self.torso_rule {
             return;
         }
         if !self.turning {
@@ -1463,16 +1484,36 @@ impl Movement {
         }
     }
 
-    /// One frame of `dt` seconds (6.1, 6.4): walking along the detail path
-    /// from `position`, then the turning of body and head. What the walk
-    /// asks of the stalker's body (character-bodies.md 3.2, 3.6), `body`
-    /// whether it has one.
-    pub fn frame(&mut self, dt: f32, position: [f32; 3], enabled: bool, body: bool) -> Walk {
+    /// The frame update of a living stalker (6.6), `dt` seconds after the
+    /// previous one: the walking step along the detail path from
+    /// `position` (6.1; none with movement disabled, `enabled` false), the
+    /// sight update with the running sight `sight` (6.3, 6.2), then the
+    /// turning of body and head (6.4). What the walk asks of the stalker's
+    /// body (character-bodies.md 3.2, 3.6), `body` whether it has one.
+    pub fn frame(
+        &mut self,
+        config: &MovementConfig,
+        dt: f32,
+        position: [f32; 3],
+        enabled: bool,
+        body: bool,
+        sight: Option<Sight>,
+    ) -> Walk {
         let walk = if enabled {
             self.walk(dt, position, body)
         } else {
             Walk::Stand
         };
+        // 6.1 step 4 and its last paragraph; character-bodies.md 3.2
+        // items 1, 2 and 7.
+        match walk {
+            Walk::Skip => {}
+            Walk::Stand | Walk::Put(_) | Walk::Move { stop: true, .. } => {
+                self.reported_speed = 0.0;
+            }
+            Walk::Move { speed, .. } => self.reported_speed = speed,
+        }
+        self.sight_update(config, sight);
         self.turn(dt);
         walk
     }
@@ -1617,19 +1658,92 @@ impl Movement {
         self.head.pitch = step(self.head.pitch, self.head.target_pitch, head);
     }
 
-    /// The turns of the bones named by `bone_head`, `bone_shoulder` and
-    /// `bone_spin` (6.5) with the extra heading and pitch `extra` from the
-    /// stalker's aiming (its shot effect's, stalker-weapons.md 4.5,
-    /// [`crate::stalker_weapons::bone_turning`]): heading and pitch of the
-    /// head bone, then of the shoulder and spine bones (each).
-    /// TODO(#1526): applied to the model.
-    pub fn bone_turns(&self, extra: (f32, f32)) -> [(f32, f32); 2] {
-        let delta = normalised(self.head.heading + extra.0 - self.body.heading);
-        let pitch = normalised(self.head.pitch + extra.1);
-        if self.sight_a == Some(false) {
-            [(0.5 * delta, pitch), (0.25 * delta, 0.0)]
+    /// Its state recorded at server time `time` ms (6.5: at each update):
+    /// the head pitch.
+    pub fn record(&mut self, time: u32) {
+        if self.records.len() == MAX_RECORDS {
+            self.records.pop_front();
+        }
+        self.records.push_back((time, self.head.pitch));
+    }
+
+    /// The recorded pitch taken in the client update at server time `now`
+    /// ms (6.5): at `now` less 50 ms, from the records.
+    pub fn take_recorded_pitch(&mut self, now: u32) {
+        let t = i64::from(now) - RECORD_LAG;
+        let time = |r: &(u32, f32)| i64::from(r.0);
+        let Some(newest) = self.records.back() else {
+            return;
+        };
+        if time(newest) < t || self.records.len() == 1 {
+            self.recorded_pitch = newest.1;
         } else {
-            [(0.0, 0.0), (0.5 * delta, 0.5 * pitch)]
+            let enclosing = (0..self.records.len() - 1).rev().find(|&i| {
+                let (a, b) = (&self.records[i], &self.records[i + 1]);
+                time(a) <= t && t <= time(b)
+            });
+            if let Some(i) = enclosing {
+                let (a, b) = (self.records[i], self.records[i + 1]);
+                let span = time(&b) - time(&a);
+                let fraction = if span == 0 {
+                    1.0
+                } else {
+                    (t - time(&a)) as f32 / span as f32
+                };
+                let mut d = b.1 - a.1;
+                if d > PI {
+                    d -= TAU;
+                } else if d < -PI {
+                    d += TAU;
+                }
+                self.recorded_pitch = a.1 + fraction * d;
+            }
+        }
+        // The server time only grows: the records before the newest at or
+        // before `t` are not read again.
+        if let Some(k) = self.records.iter().rposition(|r| time(r) <= t) {
+            self.records.drain(..k);
         }
     }
+
+    /// The angles (*u*, *v*) of the bone named by `bone_head`, then of
+    /// those named by `bone_shoulder` and `bone_spin` (each), for
+    /// [`turn_bone`] (6.5): from Δ, the head's heading plus the extra
+    /// heading of `extra` less the body's, and *p*, the recorded pitch
+    /// plus the extra pitch, shared by flag *A* of the running sight;
+    /// `extra` the stalker's aiming (its shot effect's, stalker-weapons.md
+    /// 4.5, [`crate::stalker_weapons::bone_turning`]).
+    pub fn bone_angles(&self, extra: (f32, f32)) -> [(f32, f32); 2] {
+        let delta = normalised(self.head.heading + extra.0 - self.body.heading);
+        let p = normalised(self.recorded_pitch + extra.1);
+        let (head, others) = if self.sight_a == Some(false) {
+            ((0.5, 1.0), (0.25, 0.0))
+        } else {
+            ((0.0, 0.0), (0.5, 0.5))
+        };
+        let angles = |(h, s): (f32, f32)| (normalised(-delta * h), normalised(-p * s));
+        [angles(head), angles(others)]
+    }
+}
+
+/// A bone's current matrix *T* (model space, row vectors) turned by the
+/// heading angle `u` and the pitch angle `v` (6.5): rows 0 – 2 become
+/// (rows 0 – 2 of *T*) · *X*(*v*) · *Y*(*u*), row 3 is kept and column 3
+/// is (0, 0, 0, 1).
+pub fn turn_bone(t: &mut [[f32; 4]; 4], u: f32, v: f32) {
+    let (su, cu) = u.sin_cos();
+    let (sv, cv) = v.sin_cos();
+    let r = [
+        [cu, 0.0, su],
+        [sv * su, cv, -sv * cu],
+        [-cv * su, sv, cv * cu],
+    ];
+    for row in &mut t[..3] {
+        let x = [row[0], row[1], row[2]];
+        for (c, value) in row[..3].iter_mut().enumerate() {
+            *value = (0..3).map(|k| x[k] * r[k][c]).sum();
+        }
+        row[3] = 0.0;
+    }
+    t[3][3] = 1.0;
 }

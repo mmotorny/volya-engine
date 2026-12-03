@@ -22,6 +22,7 @@ use crate::core::head_bone_turning::{turn, turning_angle};
 use crate::core::motion_playback::{AnimatedModel, Clock, Motions, Notified};
 use crate::core::physics::bone_callbacks::rigid_pose;
 use crate::core::physics::shell::inverse_rigid;
+use crate::core::stalker_movement::turn_bone;
 use crate::core::vfs::Vfs;
 use crate::core::weapons::ModelCycles;
 use crate::data::GameData;
@@ -158,6 +159,16 @@ pub struct HeadCallback {
     pub transform: Mat4,
 }
 
+/// A stalker's head and spine callbacks (stalker-movement.md 6.5): its
+/// model's bones named by `bone_head`, `bone_shoulder` and `bone_spin`
+/// (each `None` when it has no callback) and their turns, (*u*, *v*) of
+/// the head bone, then of the shoulder and spine bones.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct StalkerBones {
+    pub bones: [Option<usize>; 3],
+    pub turns: [(f32, f32); 2],
+}
+
 /// The bone callbacks of an instance's shell (physics-shells.md 8.1): the
 /// poses of the bones with one, by bone, and for a model without motions
 /// its bones' bind poses *B* and parents, from which the others are
@@ -179,6 +190,8 @@ pub struct LevelMotions {
     animated: Vec<Option<AnimatedModel>>,
     /// By instance: the head callback attached to its head bone.
     head_callbacks: HashMap<usize, HeadCallback>,
+    /// By instance: a stalker's head and spine callbacks.
+    stalker_bones: HashMap<usize, StalkerBones>,
     /// By instance: its shell's bone callbacks, and whether their poses
     /// changed since the matrices were last computed.
     shell_callbacks: HashMap<usize, ShellCallbacks>,
@@ -259,6 +272,7 @@ impl LevelMotions {
         if let Some(p) = self.bone_poses.get_mut(instance) {
             p.clear();
         }
+        self.stalker_bones.remove(&instance);
         if self.shell_callbacks.remove(&instance).is_some() {
             self.shell_order.retain(|&i| i != instance);
         }
@@ -269,6 +283,30 @@ impl LevelMotions {
     /// (head-bone-turning.md 2), replacing any it had.
     pub fn attach_head_callback(&mut self, instance: usize, callback: HeadCallback) {
         self.head_callbacks.insert(instance, callback);
+    }
+
+    /// Attaches a stalker's head and spine callbacks to instance
+    /// `instance`'s bones `bones` (head, shoulder, spine; stalker-movement.md
+    /// 6.5), replacing any it had, its turns none until set.
+    pub fn attach_stalker_bones(&mut self, instance: usize, bones: [Option<usize>; 3]) {
+        let callbacks = StalkerBones {
+            bones,
+            turns: Default::default(),
+        };
+        self.stalker_bones.insert(instance, callbacks);
+    }
+
+    /// The turns instance `instance`'s stalker callbacks apply, if it has
+    /// them.
+    pub fn set_stalker_turns(&mut self, instance: usize, turns: [(f32, f32); 2]) {
+        if let Some(b) = self.stalker_bones.get_mut(&instance) {
+            b.turns = turns;
+        }
+    }
+
+    /// Instance `instance`'s stalker callbacks, if attached.
+    pub fn stalker_bones(&self, instance: usize) -> Option<&StalkerBones> {
+        self.stalker_bones.get(&instance)
     }
 
     /// Attaches its shell's bone callbacks to instance `instance`'s bones
@@ -356,14 +394,25 @@ impl LevelMotions {
             // physics-shells.md 7, 8.1: a bone with its shell's callback
             // follows its body, no longer the motions.
             let shell = self.shell_callbacks.get(&i).map(|c| &c.poses[..]);
+            let stalker = self.stalker_bones.get(&i).copied();
             a.pose_following(&mut self.pose, |bone, t| {
-                if let Some(&(_, p)) = shell.and_then(|s| s.iter().find(|(b, _)| *b == bone)) {
+                let shelled = shell.and_then(|s| s.iter().find(|(b, _)| *b == bone));
+                if let Some(&(_, p)) = shelled {
                     *t = p;
                 }
                 if let Some((head, angle)) = head
                     && bone == head
                 {
                     turn(t, angle);
+                }
+                // stalker-movement.md 6.5: after the motions, before the
+                // bone's children. TODO(#2040): whether a shell's callback
+                // replaces a stalker's; here it does.
+                if let Some(s) = stalker.filter(|_| shelled.is_none())
+                    && let Some(k) = s.bones.iter().position(|&b| b == Some(bone))
+                {
+                    let (u, v) = s.turns[k.min(1)];
+                    turn_bone(t, u, v);
                 }
             });
             a.render_matrices(&self.pose, &mut self.render);
@@ -432,5 +481,65 @@ impl LevelMotions {
     /// The latest frame's render matrices.
     pub fn poses(&self) -> Arc<BonePoses> {
         self.poses.clone()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const IDENTITY: Mat4 = [
+        [1.0, 0.0, 0.0, 0.0],
+        [0.0, 1.0, 0.0, 0.0],
+        [0.0, 0.0, 1.0, 0.0],
+        [0.0, 0.0, 0.0, 1.0],
+    ];
+
+    /// stalker-movement.md 6.5: the head bone takes the first turn, the
+    /// shoulder and spine bones the second, each after the motions and
+    /// before its children; other bones and other instances keep theirs.
+    #[test]
+    fn a_stalkers_bones_turn() {
+        let names = ["root", "spine", "shoulder", "neck", "head", "hand"];
+        let parents = [None, Some(0), Some(1), Some(2), Some(3), Some(2)];
+        let binds: Vec<Mat4> = (0..names.len())
+            .map(|i| {
+                let mut m = IDENTITY;
+                m[3][1] = 0.1 * i as f32;
+                m
+            })
+            .collect();
+        let motions = Arc::new(Motions::new(&names, &parents, &binds, Vec::new()));
+        let mut level = LevelMotions::new(2);
+        level.animate_shared(0, 0, &motions);
+        level.animate_shared(1, 0, &motions);
+        level.attach_stalker_bones(0, [Some(4), Some(2), Some(1)]);
+        let turns = [(0.3, -0.2), (-0.4, 0.1)];
+        level.set_stalker_turns(0, turns);
+        let clock = Clock {
+            time_global: 20,
+            frame: 1,
+        };
+        level.update(clock);
+        let (mut want, mut plain) = (Vec::new(), Vec::new());
+        let model = level.model(0).unwrap();
+        model.pose_following(&mut want, |bone, t| match bone {
+            4 => turn_bone(t, turns[0].0, turns[0].1),
+            1 | 2 => turn_bone(t, turns[1].0, turns[1].1),
+            _ => {}
+        });
+        model.pose(&mut plain);
+        assert_eq!(level.bone_poses(0).unwrap(), &want[..]);
+        assert_eq!(level.bone_poses(1).unwrap(), &plain[..]);
+        assert_ne!(want[5], plain[5], "the hand moves with the spine");
+        // A callback on no bone turns nothing.
+        level.attach_stalker_bones(0, [None, None, None]);
+        level.set_stalker_turns(0, turns);
+        level.update(clock);
+        assert_eq!(level.bone_poses(0).unwrap(), &plain[..]);
+        // Destroyed: its callbacks go with it.
+        level.attach_stalker_bones(0, [Some(4), None, None]);
+        level.destroyed(0);
+        assert!(level.stalker_bones(0).is_none());
     }
 }

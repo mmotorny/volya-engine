@@ -284,9 +284,9 @@ fn shot_effect() -> Result<(), String> {
         let want = volya_engine_core::stalker_weapons::dir(off.h, off.v);
         let near = (0..3).all(|k| (d[k] - want[k]).abs() < 1e-5);
         ensure(near, || format!("direction {d:?}, want {want:?}"))?;
-        (off.v, off.h, s.bone_turns())
+        (off.v, off.h, s.bone_angles())
     };
-    ensure(turns[1].0 == 0.5 * (-h), || format!("bone turns {turns:?}"))?;
+    ensure(turns[1].0 == 0.5 * h, || format!("bone turns {turns:?}"))?;
     // The walk's client update relaxes it.
     t.services.borrow_mut().device.frame(10_100, 0.1, false);
     (t.s.client_updates_with(10_100, false, &mut OpenGround))?;

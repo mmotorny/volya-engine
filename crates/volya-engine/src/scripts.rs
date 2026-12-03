@@ -2123,9 +2123,11 @@ pub fn engine_state(
 
 /// The stalkers' motion updates of a level frame (stalker-motions.md
 /// 3.2), unless the game is `paused`: each online stalker in the scripts
-/// given its model's motions the first time, then its update on its model,
-/// callback 29 raised on it when a script animation ended. A script error,
-/// a fatal error of the playback or the motions unread is fatal.
+/// given its model's motions the first time (a living one then gets its
+/// head and spine callbacks, stalker-movement.md 6.5), then its update on
+/// its model, callback 29 raised on it when a script animation ended; its
+/// bones' turns follow its movement (6.5). A script error, a fatal error
+/// of the playback or the motions unread is fatal.
 // TODO(#1129): the update's further conditions (3.2: the scripted-action
 // step) and what the movement takes of its outcome (the body's target
 // heading is the scripts', the speed CH-10's) follow the movement.
@@ -2150,18 +2152,27 @@ pub fn stalker_motions_frame(
     for id in stalkers {
         let updated = level.with_stalker_motions(tree, data, id, |p| {
             let s = scripts.scripts();
+            let mut turned = None;
             if let Some(model) = p.give {
                 s.set_stalker_model(id, model)?;
+                turned = s.stalker_turned_bones(id);
             }
             let random = p.random;
             let mut draw = || random.draw();
             s.update_stalker_motions(id, p.model, &p.notified, p.clock, &mut draw)
-                .map(drop)
+                .map(|_| turned)
         });
         match updated {
             None => {}
-            Some(Ok(result)) => result?,
+            Some(Ok(result)) => {
+                if let Some(names) = result? {
+                    level.attach_stalker_bones(id, &names);
+                }
+            }
             Some(Err(e)) => return Err(io_fatal(e)),
+        }
+        if let Some(turns) = scripts.scripts().stalker_bone_angles(id) {
+            level.set_stalker_bone_turns(id, turns);
         }
     }
     Ok(())

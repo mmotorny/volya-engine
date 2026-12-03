@@ -7314,6 +7314,33 @@ impl LevelScreen {
         })))
     }
 
+    /// Stalker `object`'s head and spine callbacks (stalker-movement.md
+    /// 6.5: set up with its partition mask) attached to its model's bones
+    /// named `names` (head, shoulder, spine); a name the model lacks, or
+    /// none, gets no callback (TODO(#2038)). Whether it has an instance.
+    pub fn attach_stalker_bones(&mut self, object: u16, names: &[Option<Vec<u8>>; 3]) -> bool {
+        let Some(&k) = self.instances.get(&object) else {
+            return false;
+        };
+        let objects = &self.world.objects;
+        let model = &objects.models[objects.instances[k].model];
+        let bones = names.each_ref().map(|name| {
+            let name = name.as_deref()?;
+            (0..model.bone_count())
+                .find(|&b| objects.names.get(model.bone_name(b)).as_bytes() == name)
+        });
+        self.motions.attach_stalker_bones(k, bones);
+        true
+    }
+
+    /// Stalker `object`'s bone turns (stalker-movement.md 6.5), applied
+    /// whenever its bones are next computed.
+    pub fn set_stalker_bone_turns(&mut self, object: u16, turns: [(f32, f32); 2]) {
+        if let Some(&k) = self.instances.get(&object) {
+            self.motions.set_stalker_turns(k, turns);
+        }
+    }
+
     /// Makes `call` on object `object` (scripted-motion-channels.md 2): on
     /// an online trader with a loaded visual; a call's fatal error ends the
     /// game.

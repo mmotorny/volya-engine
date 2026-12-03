@@ -242,15 +242,19 @@ pub struct StalkerParts {
     /// kicked by its weapons' shots, relaxed at the end of each of its
     /// client updates while it lives.
     pub shot_effect: ShotEffect,
+    /// The bones its section's `bone_head`, `bone_shoulder` and `bone_spin`
+    /// name (CH-10 1.2, 6.5), each `None` when the key is absent
+    /// (TODO(#2038): how the keys are read is not stated).
+    pub turned_bones: [Option<Vec<u8>>; 3],
 }
 
 impl StalkerParts {
-    /// The turns of its head, shoulder and spine bones
-    /// (stalker-movement.md 6.5), with its shot effect's extra heading and
-    /// pitch while active (CH-20 4.5).
-    pub fn bone_turns(&self) -> [(f32, f32); 2] {
+    /// The angles of its head, shoulder and spine bones
+    /// (stalker-movement.md 6.5, [`Movement::bone_angles`]), with its shot
+    /// effect's extra heading and pitch while active (CH-20 4.5).
+    pub fn bone_angles(&self) -> [(f32, f32); 2] {
         let extra = volya_engine_core::stalker_weapons::bone_turning(self.shot_effect.offsets());
-        self.movement.bone_turns(extra)
+        self.movement.bone_angles(extra)
     }
 }
 
@@ -419,6 +423,10 @@ pub(crate) fn load(o: &mut GameObject, system: Option<&Config>) -> Result<(), St
             // CH-20 1.1, 1.2: read at its reload.
             s.weapon_keys =
                 Some(StalkerWeaponKeys::read(system, &name).map_err(|e| e.to_string())?);
+            s.turned_bones = ["bone_head", "bone_shoulder", "bone_spin"].map(|key| {
+                let bone = system.get(&name, key).flatten()?;
+                Some(bone.trim().as_bytes().to_vec())
+            });
         }
         // CH-20 2.1: its item handler set up at its reinitialisation (our
         // placement: as it loads).
@@ -1282,6 +1290,12 @@ fn core_request(r: &MovementRequest) -> Request {
     }
 }
 
+/// The sight request running: the current look of the sight's list
+/// (stalker-combat.md 6.1), else the sight's own.
+fn running_sight(s: &StalkerParts) -> &SightRequest {
+    (s.looks.list.get(s.looks.current)).map_or(&s.sight, |l| &l.request)
+}
+
 /// The sight request as CH-10 reads it, `None` before any `set_sight`.
 fn core_sight(s: &SightRequest) -> Option<Sight> {
     (s.sight_type != -1).then_some(Sight {
@@ -1393,25 +1407,22 @@ impl GameObjects {
         };
         let mut request = core_request(&s.request);
         // The looks are chosen at each sight update (stalker-combat.md 6.1,
-        // believed: at each update), here once per scheduled update.
-        let looked = match step {
-            MovementStep::Update => s.looks.choose(|| random.map_or(0, Shared::next_k)),
-            MovementStep::Resume(_) => {
-                (s.looks.list.get(s.looks.current)).map(|l| l.request.clone())
-            }
-        };
-        let sight = core_sight(looked.as_ref().unwrap_or(&s.sight));
+        // believed), here once per scheduled update (TODO(#2039): the sight
+        // update is the frame's, CH-10 6.6).
+        if step == MovementStep::Update {
+            s.looks.choose(|| random.map_or(0, Shared::next_k));
+        }
         let patrol = &mut f.patrol;
         let pending = match step {
             MovementStep::Update => {
                 s.movement
-                    .update(&config, &mut request, sight, at, &mut paths, patrol)
+                    .update(&config, &mut request, at, &mut paths, patrol)
             }
             MovementStep::Resume(answer) => {
                 if let Some(on) = answer {
                     s.movement.answer_extrapolate(on);
                 }
-                s.movement.resume(&config, sight, at, &mut paths, patrol)
+                s.movement.resume(&config, at, &mut paths, patrol)
             }
         };
         s.request.desired_position_set = request.desired_position.is_some();
@@ -1488,6 +1499,7 @@ impl GameObjects {
             })
             .collect();
         let vertices = self.level_graph.clone();
+        let server_time = self.server_time;
         let Some(o) = self.objects.get_mut(&id) else {
             return Ok(());
         };
@@ -1497,7 +1509,13 @@ impl GameObjects {
         let Some(s) = o.movement.stalker.as_mut() else {
             return Ok(());
         };
-        let walk = s.movement.frame(dt, from, enabled, bodies.has_body(id));
+        let sight = core_sight(running_sight(s));
+        let Some(config) = s.config.as_ref() else {
+            return Ok(());
+        };
+        let walk = (s.movement).frame(config, dt, from, enabled, bodies.has_body(id), sight);
+        // CH-10 6.5: the recorded pitch the bones take.
+        s.movement.take_recorded_pitch(server_time);
         let mut aim = s.movement.aim();
         let moved = bodies.walk(id, walk, aim.as_mut(), dt, &spheres);
         if let Some(aim) = aim {
@@ -1613,6 +1631,7 @@ impl Scripts {
         let objects = std::rc::Rc::clone(&basics.objects);
         let patrol_paths = self.patrol_paths();
         let simulation = (self.simulation_state.as_ref()).map(|r| std::rc::Rc::clone(&r.ctx.state));
+        objects.borrow_mut().record_stalker_state(id);
         let mut step = MovementStep::Update;
         loop {
             let (log, pending) = {
@@ -1774,14 +1793,53 @@ fn stalker_state(o: &GameObject) -> StalkerState {
         body_target_yaw: body.1,
         head_yaw: head.0,
         head_target_yaw: head.1,
-        speed: movement.map_or(0.0, |m| m.speed),
+        // CH-10 6.6: the reported speed, 0 below 10⁻⁷.
+        speed: movement
+            .map(|m| m.reported_speed)
+            .filter(|v| v.abs() >= 1e-7)
+            .unwrap_or(0.0),
         path_yaw,
         sight_turning: movement.is_some_and(|m| m.turning),
         ..StalkerState::default()
     }
 }
 
+impl GameObjects {
+    /// A living stalker's state recorded at its update, at the server time
+    /// (CH-10 6.5).
+    fn record_stalker_state(&mut self, id: u16) {
+        let time = self.server_time;
+        let Some(o) = self.objects.get_mut(&id) else {
+            return;
+        };
+        let alive = o.entity.as_ref().is_none_or(|e| e.health > 0.0);
+        if let Some(s) = o.movement.stalker.as_mut().filter(|_| alive) {
+            s.movement.record(time);
+        }
+    }
+}
+
 impl Scripts {
+    /// The bones a living stalker `id`'s head, shoulder and spine callbacks
+    /// go to (CH-10 6.5: set up with its partition mask, stalker-motions.md
+    /// 3.1): the names its section's `bone_head`, `bone_shoulder` and
+    /// `bone_spin` give; `None` for anything else.
+    pub fn stalker_turned_bones(&self, id: u16) -> Option<[Option<Vec<u8>>; 3]> {
+        let objects = self.game_object_state.as_ref()?.objects.borrow();
+        let o = objects.get(id)?;
+        let alive = o.entity.as_ref().is_some_and(|e| e.health > 0.0);
+        let s = o.movement.stalker.as_ref().filter(|_| alive)?;
+        Some(s.turned_bones.clone())
+    }
+
+    /// Stalker `id`'s bone turns (CH-10 6.5, [`Movement::bone_angles`]):
+    /// the head bone's (*u*, *v*), then the shoulder's and the spine's.
+    pub fn stalker_bone_angles(&self, id: u16) -> Option<[(f32, f32); 2]> {
+        let objects = self.game_object_state.as_ref()?.objects.borrow();
+        let s = objects.get(id)?.movement.stalker.as_ref()?;
+        Some(s.bone_angles())
+    }
+
     /// Stalker `id`'s model given to its motion state after its spawning
     /// ([`StalkerMotions::set_model`]); whether it is a stalker.
     pub fn set_stalker_model(

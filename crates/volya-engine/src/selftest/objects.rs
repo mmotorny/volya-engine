@@ -25,7 +25,122 @@ pub const CHECKS: &[(&str, Run)] = &[
     ("a played motion poses the trader", |c| {
         Box::pin(a_played_motion_poses_the_trader(c))
     }),
+    ("a stalker's spine turns with his head", |c| {
+        Box::pin(a_stalkers_spine_turns_with_his_head(c))
+    }),
 ];
+
+/// stalker-movement.md 6.5: a village novice (`esc_lager…`, online at the
+/// start) playing `norm_idle_0`, his head and spine callbacks attached to
+/// the bones his section's `bone_head`, `bone_shoulder` and `bone_spin`
+/// name, seen from 2.5 m in front: with the turns of a head 0.8 rad to his
+/// side and 0.3 rad down, flag *A* set (the shoulder and spine bones
+/// carry it), against the same view without turns, differs within his
+/// screen square only. Frame `stalker-turned`.
+pub async fn a_stalkers_spine_turns_with_his_head(cx: &Context<'_>) -> Outcome {
+    use crate::core::camera::Angles;
+    use crate::core::stalker_movement::Movement;
+    let tree = cx.tree;
+    let data = GameData::read(tree, None, SIZE).map_err(|e| format!("game data: {e}"))?;
+    let mut turns = Movement::default();
+    turns.head.heading = 0.8;
+    turns.recorded_pitch = 0.3;
+    turns.sight_a = Some(true);
+    let turned = turns.bone_angles((0.0, 0.0));
+    let mut frames = Vec::new();
+    let mut square = None;
+    let mut note = String::new();
+    for turn in [false, true] {
+        let mut screen = LevelScreen::load(tree, &data, 0).map_err(|e| format!("level: {e}"))?;
+        let sim = screen.simulation().ok_or("the simulation")?;
+        let (id, name, section) = (sim.objects())
+            .filter(|o| o.online && o.record.header.name.starts_with("esc_lager"))
+            .filter(|o| o.record.class_id.as_str() == "AI_STL_S")
+            .map(|o| {
+                let h = &o.record.header;
+                (o.id, h.name.to_string(), h.section.to_string())
+            })
+            .min_by(|a, b| a.1.cmp(&b.1))
+            .ok_or("a village novice online")?;
+        drop(sim);
+        let k = screen.instance_of(id).ok_or("his instance")?;
+        let x = screen.placement(k).ok_or("his placement")?;
+        let names = ["bone_head", "bone_shoulder", "bone_spin"].map(|key| {
+            let v = data.system.get(&section, key).flatten()?;
+            Some(v.trim().as_bytes().to_vec())
+        });
+        ensure!(names.iter().all(Option::is_some), "{section}: {names:?}");
+        let played = (screen.play_cycle(tree, &data, &name, "norm_idle_0"))
+            .map_err(|e| format!("norm_idle_0: {e}"))?;
+        ensure!(played, "{name}'s norm_idle_0");
+        ensure!(screen.attach_stalker_bones(id, &names));
+        let bones = screen
+            .motions()
+            .stalker_bones(k)
+            .ok_or("his callbacks")?
+            .bones;
+        ensure!(bones.iter().all(Option::is_some), "{bones:?}");
+        if turn {
+            screen.set_stalker_bone_turns(id, turned);
+        }
+        // In front of him, level with his sphere's centre, looking at it.
+        let i = &screen.world().objects.instances[k];
+        let c = [i.sphere[0], i.sphere[1], i.sphere[2]];
+        let r = i.sphere[3];
+        let (fx, fz) = (x[2][0], x[2][2]);
+        let l = (fx * fx + fz * fz).sqrt().max(1e-6);
+        let (fx, fz) = (fx / l, fz / l);
+        let eye = [c[0] + 2.5 * fx, c[1], c[2] + 2.5 * fz];
+        let angles = Angles {
+            yaw: (-fx).atan2(-fz),
+            pitch: 0.0,
+            roll: 0.0,
+        };
+        screen.set_camera(eye, angles);
+        for f in 1..=10 {
+            screen.set_global_clock(20 * f);
+            screen.update(20 * f, &Default::default());
+        }
+        screen.set_camera(eye, angles);
+        let mut gpu: Renderer = cx.renderer();
+        let mut presenter = Presenter::new();
+        let list = presenter.draw_list(&mut gpu, tree, &screen.scene(SIZE), 0);
+        frames.push(capture(&mut gpu, &list, SIZE.width, SIZE.height).await?);
+        let errors = presenter.take_errors();
+        ensure!(errors.is_empty(), "{errors:?}");
+        if turn {
+            note = format!("{name} ({section}), bones {bones:?}");
+            let (view, projection) = screen.view_projection(SIZE.width, SIZE.height);
+            let eye = screen.state().eye;
+            let focal = projection[1][1] * SIZE.height as f32 / 2.0;
+            let d = (0..3).map(|a| (c[a] - eye[a]).powi(2)).sum::<f32>().sqrt();
+            let (px, py) = project(&view, &projection, c).ok_or("him behind the camera")?;
+            let s = focal * r / (d - r).max(0.1) + 1.0;
+            square = Some((px - s, py - s, px + s, py + s));
+        }
+    }
+    let (plain, turned) = (&frames[0], &frames[1]);
+    cx.dump("stalker-turned", SIZE.width, SIZE.height, turned);
+    let (x0, y0, x1, y1) = square.ok_or("his square")?;
+    let (mut inside, mut outside) = (0, 0);
+    for y in 0..SIZE.height as usize {
+        for x in 0..SIZE.width as usize {
+            let i = (y * SIZE.width as usize + x) * 4;
+            if (plain[i..i + 3].iter().zip(&turned[i..i + 3])).all(|(a, b)| a.abs_diff(*b) <= 8) {
+                continue;
+            }
+            let (fx, fy) = (x as f32, y as f32);
+            if fx >= x0 && fx <= x1 && fy >= y0 && fy <= y1 {
+                inside += 1;
+            } else {
+                outside += 1;
+            }
+        }
+    }
+    ensure!(inside > 500, "{inside} pixels changed in his square");
+    ensure_eq!(outside, 0, "changed pixels outside his square");
+    Ok(format!("{note}; {inside} pixels changed in his square"))
+}
 
 /// motion-playback.md: the trader `escape_trader` playing `idle_2`
 /// (started with mixing, then 10 tracks updates of 20 ms) is drawn

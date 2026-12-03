@@ -381,7 +381,6 @@ fn walk_to(
         m.update(
             &config,
             &mut request,
-            sight,
             at,
             level,
             &mut PatrolState::default(),
@@ -391,7 +390,10 @@ fn walk_to(
             assert_eq!(m.state, STATE_TAKE, "the search stops at 5");
         }
         for _ in 0..5 {
-            if let Some(p) = m.frame(0.02, at.position, true, true).position() {
+            if let Some(p) = m
+                .frame(&config, 0.02, at.position, true, true, sight)
+                .position()
+            {
                 at.position = p;
                 at.level_vertex = level.level_vertex_of(p).unwrap();
                 trail.push(p);
@@ -451,7 +453,6 @@ fn a_walker_facing_away_turns_first() {
     m.update(
         &config,
         &mut request,
-        None,
         at,
         &mut level,
         &mut PatrolState::default(),
@@ -459,7 +460,6 @@ fn a_walker_facing_away_turns_first() {
     m.update(
         &config,
         &mut request,
-        None,
         at,
         &mut level,
         &mut PatrolState::default(),
@@ -499,7 +499,6 @@ fn without_a_body_or_time_the_walk_ends_at_once() {
     m.update(
         &config,
         &mut request,
-        None,
         at,
         &mut level,
         &mut PatrolState::default(),
@@ -507,7 +506,6 @@ fn without_a_body_or_time_the_walk_ends_at_once() {
     m.update(
         &config,
         &mut request,
-        None,
         at,
         &mut level,
         &mut PatrolState::default(),
@@ -515,12 +513,18 @@ fn without_a_body_or_time_the_walk_ends_at_once() {
     assert!(m.speed > 0.0 && m.state == STATE_FOLLOW);
     // character-bodies.md 3.2 item 1: nothing changes.
     let (detail, speed) = (m.detail.clone(), m.speed);
-    assert_eq!(m.frame(0.1, at.position, true, false), Walk::Skip);
-    assert_eq!(m.frame(1e-6, at.position, true, true), Walk::Skip);
+    assert_eq!(
+        m.frame(&config, 0.1, at.position, true, false, None),
+        Walk::Skip
+    );
+    assert_eq!(
+        m.frame(&config, 1e-6, at.position, true, true, None),
+        Walk::Skip
+    );
     assert_eq!((&m.detail, m.speed), (&detail, speed));
     // With a body: the query centre is where it stands, before any path
     // point is passed.
-    let Walk::Move { centre, .. } = m.frame(0.02, at.position, true, true) else {
+    let Walk::Move { centre, .. } = m.frame(&config, 0.02, at.position, true, true, None) else {
         panic!("a walk");
     };
     let d = m.detail.as_ref().unwrap();
@@ -555,7 +559,6 @@ fn told_to_stand_it_stops_at_once() {
     m.update(
         &config,
         &mut request,
-        None,
         at,
         &mut level,
         &mut PatrolState::default(),
@@ -563,7 +566,6 @@ fn told_to_stand_it_stops_at_once() {
     m.update(
         &config,
         &mut request,
-        None,
         at,
         &mut level,
         &mut PatrolState::default(),
@@ -573,22 +575,21 @@ fn told_to_stand_it_stops_at_once() {
     m.update(
         &config,
         &mut request,
-        None,
         at,
         &mut level,
         &mut PatrolState::default(),
     );
     assert_eq!((m.speed, m.current.movement_type), (0.0, STAND));
     assert_eq!(m.body_turn_rate, PI / 2.0, "free, without a path");
-    assert_eq!(m.frame(0.1, at.position, true, true), Walk::Stand);
+    assert_eq!(
+        m.frame(&config, 0.1, at.position, true, true, None),
+        Walk::Stand
+    );
 }
 
-/// 3.1 gates its steps on movement being enabled; 6.2 runs at each
-/// update: a disabled walker keeps its speed and states but follows its
-/// sight.
-#[test]
-fn with_movement_disabled_the_sight_still_runs() {
-    let mut level = Level::new();
+/// A free walker on its way from (5, 5) toward (5, 25), after two
+/// updates, then its movement disabled.
+fn disabled_walker(level: &mut Level) -> (Movement, Request, Situation) {
     let config = config();
     let mut m = Movement::default();
     let mut request = Request {
@@ -607,41 +608,98 @@ fn with_movement_disabled_the_sight_still_runs() {
     };
     for _ in 0..2 {
         let mut patrol = PatrolState::default();
-        m.update(&config, &mut request, None, at, &mut level, &mut patrol);
+        m.update(&config, &mut request, at, level, &mut patrol);
     }
-    let (speed, current) = (m.speed, m.current);
-    assert!(speed > 0.0);
+    assert!(m.speed > 0.0 && m.torso_rule);
     at.enabled = false;
+    (m, request, at)
+}
+
+/// 6.6: with movement disabled the update does nothing; a request made
+/// meanwhile takes effect at the first update with movement enabled.
+#[test]
+fn with_movement_disabled_the_update_does_nothing() {
+    let mut level = Level::new();
+    let config = config();
+    let (mut m, mut request, mut at) = disabled_walker(&mut level);
+    let before = m.clone();
     request.movement_type = STAND;
-    let sight = Some(Sight {
-        sight_type: SIGHT_DIRECTION,
-        vector: Some([-1.0, 0.0, 0.0]),
-        a: true,
-    });
     let pending = m.update(
         &config,
         &mut request,
-        sight,
         at,
         &mut level,
         &mut PatrolState::default(),
     );
     assert_eq!(pending, None);
+    assert_eq!(m, before);
+    at.enabled = true;
+    m.update(
+        &config,
+        &mut request,
+        at,
+        &mut level,
+        &mut PatrolState::default(),
+    );
+    assert_eq!((m.speed, m.current.movement_type), (0.0, STAND));
+}
+
+/// 6.6, 6.1, 6.3: with movement disabled the stalker stays where it is
+/// and reports speed 0 in every frame, so the torso rule turns its body
+/// toward its head's heading once the head is past the side's limit, at
+/// the body turn rate of its last update; the speed of 3.4 is kept.
+#[test]
+fn a_disabled_stalker_turns_its_body_toward_its_sight() {
+    let mut level = Level::new();
+    let config = config();
+    let (mut m, _, at) = disabled_walker(&mut level);
+    let (speed, rate) = (m.speed, m.body_turn_rate);
+    // Looking toward −x, heading −π/2.
+    let sight = Some(Sight {
+        sight_type: SIGHT_DIRECTION,
+        vector: Some([-1.0, 0.0, 0.0]),
+        a: true,
+    });
+    let mut turned = false;
+    for _ in 0..200 {
+        let body = m.body.heading;
+        let walk = m.frame(&config, 0.02, at.position, false, true, sight);
+        assert_eq!(walk, Walk::Stand);
+        assert_eq!((m.reported_speed, m.speed), (0.0, speed));
+        assert!(normalised(m.body.heading - body).abs() <= rate * 0.02 + 1e-6);
+        turned |= m.body.heading != body;
+    }
     assert!(
         (m.head.target_heading + FRAC_PI_2).abs() < 1e-6,
         "toward −x"
     );
-    assert_eq!(
-        (m.speed, m.current),
-        (speed, current),
-        "steps 1 – 5 skipped"
-    );
-    m.frame(0.1, at.position, false, true);
+    assert!(turned, "the body turned");
     assert!(
-        normalised(m.head.heading - m.head.target_heading).abs()
-            < normalised(m.body.heading - m.head.target_heading).abs(),
-        "the head turns toward it"
+        (m.body.heading + FRAC_PI_2).abs() <= 1e-3,
+        "the body faces the sight: {}",
+        m.body.heading
     );
+    assert!(!m.turning, "turning stopped at the head target");
+}
+
+/// 6.6: with the torso rule off (the last update stopped the stalker to
+/// turn) neither the rule nor the sight's targets run while movement is
+/// disabled.
+#[test]
+fn with_the_torso_rule_off_the_sight_does_not_run() {
+    let mut level = Level::new();
+    let config = config();
+    let (mut m, _, at) = disabled_walker(&mut level);
+    m.torso_rule = false;
+    let targets = (m.head.target_heading, m.body.target_heading);
+    let sight = Some(Sight {
+        sight_type: SIGHT_DIRECTION,
+        vector: Some([-1.0, 0.0, 0.0]),
+        a: false,
+    });
+    m.frame(&config, 0.02, at.position, false, true, sight);
+    assert_eq!((m.head.target_heading, m.body.target_heading), targets);
+    assert_eq!(m.sight_a, Some(false), "the running sight's flag A");
 }
 
 #[test]
@@ -664,7 +722,6 @@ fn without_a_path_it_takes_the_working_states() {
     m.update(
         &config,
         &mut request,
-        None,
         at,
         &mut level,
         &mut PatrolState::default(),
@@ -685,7 +742,6 @@ fn without_a_path_it_takes_the_working_states() {
     m.update(
         &config,
         &mut request,
-        None,
         at,
         &mut level,
         &mut PatrolState::default(),
@@ -765,14 +821,13 @@ fn the_standing_torso_rule() {
     assert!(!m.turning);
     // Moving stops turning.
     m.turning = true;
-    m.speed = 1.0;
+    m.reported_speed = 1.0;
     m.torso(config.max_left_torso_angle, config.max_right_torso_angle);
     assert!(!m.turning);
 }
 
 #[test]
 fn sight_targets() {
-    let config = config();
     let mut m = Movement::default();
     m.head.heading = 0.3;
     m.head.pitch = 0.1;
@@ -783,7 +838,7 @@ fn sight_targets() {
             a: true,
         })
     };
-    m.sight_targets(&config, direction([0.0, -1.0, -1.0]));
+    m.sight_targets(direction([0.0, -1.0, -1.0]));
     assert!((m.head.target_heading - PI).abs() < 1e-6);
     assert!(
         (m.head.target_pitch - FRAC_PI_4).abs() < 1e-6,
@@ -794,7 +849,7 @@ fn sight_targets() {
         vector: None,
         a: false,
     });
-    m.sight_targets(&config, current);
+    m.sight_targets(current);
     assert_eq!((m.head.target_heading, m.head.target_pitch), (0.3, 0.1));
     // Path direction without a path or a move: the current head.
     let path = Some(Sight {
@@ -802,7 +857,7 @@ fn sight_targets() {
         vector: None,
         a: false,
     });
-    m.sight_targets(&config, path);
+    m.sight_targets(path);
     assert_eq!(m.head.target_heading, 0.3);
     assert_eq!(
         m.body.target_heading, 0.3,
@@ -869,27 +924,162 @@ fn location_on_path() {
 }
 
 #[test]
-fn bone_shares() {
+fn bone_angles() {
+    // 6.5: u = −Δ·sₕ, v = −p·sₚ, p the recorded pitch.
     let mut m = Movement::default();
     m.head.heading = 0.4;
-    m.head.pitch = 0.2;
+    m.head.pitch = 0.9;
+    m.recorded_pitch = 0.2;
     m.sight_a = Some(false);
-    assert_eq!(m.bone_turns((0.0, 0.0)), [(0.2, 0.2), (0.1, 0.0)]);
+    assert_eq!(m.bone_angles((0.0, 0.0)), [(-0.2, -0.2), (-0.1, 0.0)]);
     m.sight_a = Some(true);
-    assert_eq!(m.bone_turns((0.0, 0.0)), [(0.0, 0.0), (0.2, 0.1)]);
+    assert_eq!(m.bone_angles((0.0, 0.0)), [(0.0, 0.0), (-0.2, -0.1)]);
     m.sight_a = None;
-    assert_eq!(m.bone_turns((0.0, 0.0)), [(0.0, 0.0), (0.2, 0.1)]);
+    assert_eq!(m.bone_angles((0.0, 0.0)), [(0.0, 0.0), (-0.2, -0.1)]);
+    // Δ normalised.
+    m.body.heading = -3.0;
+    m.head.heading = 3.0;
+    let delta = 6.0 - TAU;
+    assert!((m.bone_angles((0.0, 0.0))[1].0 + 0.5 * delta).abs() < 1e-5);
 }
 
 /// 6.5: the extra heading and pitch from the stalker's aiming add to the
-/// head's before the shares are taken.
+/// head's heading and the recorded pitch before the shares are taken.
 #[test]
-fn bone_turns_add_the_aiming_extra() {
+fn bone_angles_add_the_aiming_extra() {
     let mut m = Movement::default();
     m.head.heading = 0.5;
-    m.head.pitch = 0.25;
+    m.recorded_pitch = 0.25;
     m.sight_a = Some(false);
-    assert_eq!(m.bone_turns((0.25, 0.125)), [(0.375, 0.375), (0.1875, 0.0)]);
+    let angles = m.bone_angles((0.25, 0.125));
+    assert_eq!(angles, [(-0.375, -0.375), (-0.1875, 0.0)]);
+}
+
+/// The model's +z axis through the spine's, the shoulder's and the head's
+/// turns, each multiplying on the right (6.5, along the chain, the bones'
+/// animated rotations the identity): its heading and pitch in the
+/// conventions' terms.
+fn through_the_chain(m: &Movement) -> (f32, f32) {
+    let [(hu, hv), (u, v)] = m.bone_angles((0.0, 0.0));
+    let mut t = [
+        [1.0, 0.0, 0.0, 0.0],
+        [0.0, 1.0, 0.0, 0.0],
+        [0.0, 0.0, 1.0, 0.0],
+        [0.0, 0.0, 0.0, 1.0],
+    ];
+    turn_bone(&mut t, u, v);
+    turn_bone(&mut t, u, v);
+    turn_bone(&mut t, hu, hv);
+    let z = [t[2][0], t[2][1], t[2][2]];
+    (heading(z[0], z[2]), pitch(z))
+}
+
+#[test]
+fn the_bone_turns_worked_example() {
+    // 6.5: Δ = 0.6, p = 0.3.
+    let mut m = Movement::default();
+    m.head.heading = 0.6;
+    m.recorded_pitch = 0.3;
+    m.sight_a = Some(false);
+    let (h, p) = through_the_chain(&m);
+    assert!(
+        (h - 0.6131).abs() < 1e-4 && (p - 0.2862).abs() < 1e-4,
+        "{h} {p}"
+    );
+    m.sight_a = Some(true);
+    let (h, p) = through_the_chain(&m);
+    assert!(
+        (h - 0.6102).abs() < 1e-4 && (p - 0.2931).abs() < 1e-4,
+        "{h} {p}"
+    );
+}
+
+#[test]
+fn a_bone_turn_keeps_its_position() {
+    // 6.5: rows 0 – 2 times X(v) · Y(u); row 3 kept, column 3 (0, 0, 0, 1).
+    let mut t = [
+        [0.0, 1.0, 0.0, 0.5],
+        [-1.0, 0.0, 0.0, 0.5],
+        [0.0, 0.0, 1.0, 0.5],
+        [1.0, 2.0, 3.0, 1.0],
+    ];
+    turn_bone(&mut t, 0.0, FRAC_PI_2);
+    let want = [
+        [0.0, 0.0, -1.0, 0.0],
+        [-1.0, 0.0, 0.0, 0.0],
+        [0.0, 1.0, 0.0, 0.0],
+        [1.0, 2.0, 3.0, 1.0],
+    ];
+    for r in 0..4 {
+        for c in 0..4 {
+            assert!((t[r][c] - want[r][c]).abs() < 1e-6, "{t:?}");
+        }
+    }
+    // A positive u turns +z to heading −u, toward −x.
+    let mut t = [
+        [1.0, 0.0, 0.0, 0.0],
+        [0.0, 1.0, 0.0, 0.0],
+        [0.0, 0.0, 1.0, 0.0],
+        [0.0, 0.0, 0.0, 1.0],
+    ];
+    turn_bone(&mut t, 0.5, 0.0);
+    assert!((heading(t[2][0], t[2][2]) + 0.5).abs() < 1e-6);
+}
+
+#[test]
+fn the_recorded_pitch() {
+    // 6.5: taken at the server time less 50 ms.
+    let mut m = Movement::default();
+    // No record: as it was.
+    m.take_recorded_pitch(1000);
+    assert_eq!(m.recorded_pitch, 0.0);
+    // One record: its pitch, whatever its time.
+    m.head.pitch = 0.4;
+    m.record(1000);
+    m.take_recorded_pitch(1000);
+    assert_eq!(m.recorded_pitch, 0.4);
+    // Between two records: interpolated.
+    m.head.pitch = 0.8;
+    m.record(1100);
+    m.take_recorded_pitch(1100);
+    assert!(
+        (m.recorded_pitch - 0.6).abs() < 1e-6,
+        "{}",
+        m.recorded_pitch
+    );
+    // The newest older than now less 50 ms: its pitch.
+    m.take_recorded_pitch(1200);
+    assert_eq!(m.recorded_pitch, 0.8);
+    // All records newer than the time taken: as it was.
+    let mut m = Movement {
+        recorded_pitch: 0.1,
+        ..Movement::default()
+    };
+    m.record(1000);
+    m.record(1100);
+    m.take_recorded_pitch(1020);
+    assert_eq!(m.recorded_pitch, 0.1);
+    // Across ±π: the difference by one 2π step.
+    let mut m = Movement::default();
+    m.head.pitch = 3.0;
+    m.record(1000);
+    m.head.pitch = -3.0;
+    m.record(1100);
+    m.take_recorded_pitch(1100);
+    let d = -6.0 + TAU;
+    assert!(
+        (m.recorded_pitch - (3.0 + 0.5 * d)).abs() < 1e-5,
+        "{}",
+        m.recorded_pitch
+    );
+    // Equal times: fraction 1; the last enclosing pair counts.
+    let mut m = Movement::default();
+    m.head.pitch = 0.2;
+    m.record(1000);
+    m.head.pitch = 0.5;
+    m.record(1000);
+    m.take_recorded_pitch(1050);
+    assert_eq!(m.recorded_pitch, 0.5);
 }
 
 /// A free walker on a path whose first point is a stand point (a newly
@@ -1045,7 +1235,7 @@ fn patrol_run(
         extrapolate_length: DEFAULT_EXTRAPOLATE_LENGTH,
     };
     for _ in 0..updates {
-        let mut pending = m.update(&config, request, None, at, level, patrol);
+        let mut pending = m.update(&config, request, at, level, patrol);
         while let Some(p) = pending {
             match p {
                 Pending::InPoint(i) => met.in_point.push((i, at.position)),
@@ -1060,10 +1250,13 @@ fn patrol_run(
                     return (met, at.position);
                 }
             }
-            pending = m.resume(&config, None, at, level, patrol);
+            pending = m.resume(&config, at, level, patrol);
         }
         for _ in 0..5 {
-            if let Some(p) = m.frame(0.02, at.position, true, true).position() {
+            if let Some(p) = m
+                .frame(&config, 0.02, at.position, true, true, None)
+                .position()
+            {
                 at.position = p;
                 at.level_vertex = level.level_vertex_of(p).unwrap();
             }
