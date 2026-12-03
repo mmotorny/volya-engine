@@ -1542,6 +1542,35 @@ fn everywhere(spot: bool, position: [f32; 4], colour: [f32; 3]) -> LightPass {
     }
 }
 
+/// A screen-covering billboard at depth ½ of the first set, black with
+/// α = 128 (drawn by the blended pass only: 8 < α < 200).
+fn half_black_billboard() -> crate::billboards::BillboardFrame {
+    use crate::billboards::{BillboardDraw, BillboardFrame, BillboardVertex};
+    let vertex = |position: [f32; 3]| {
+        BillboardVertex {
+            position0: position,
+            position1: position,
+            normal0: [0.0, 1.0, 0.0],
+            normal1: [0.0, 1.0, 0.0],
+            colour: [0, 0, 128, 0],
+            uv0: [0.5, 0.5],
+            uv1: [0.5, 0.5],
+            rgbh0: [0; 4],
+            rgbh1: [0; 4],
+        }
+        .packed()
+    };
+    let (a, b, c) = ([-2.0, -2.0, 0.5], [-2.0, 4.0, 0.5], [4.0, -2.0, 0.5]);
+    BillboardFrame {
+        vertices: Arc::new(vec![vertex(a), vertex(b), vertex(c)]),
+        draws: vec![BillboardDraw {
+            set: 0,
+            first: 0,
+            count: 3,
+        }],
+    }
+}
+
 /// dynamic-lights.md 6: a light pass adds 2 · B.rgb · B.a · a₁ · a₂ · c
 /// to the image, c the light's colour times n · −l; with white
 /// attenuation textures a₁ = a₂ = 1. The alpha test, a hidden draw and a
@@ -1610,6 +1639,18 @@ pub async fn light_passes_add_to_the_image(make: Make<'_>) -> Outcome {
     let mut f = lit_frame(w.clone());
     f.lights.push(light);
     expect_near(centre(&mut r, f).await?, [255, 128, 0], "two passes")?;
+    // The billboards' blended pass follows the light passes (particle-
+    // drawing.md 7.4; dynamic-lights.md 5.1): a black billboard of alpha ½
+    // in front, which writes no depth, halves the added light.
+    r.set_billboards(&[(white.clone(), white.clone())], 1);
+    let mut f = lit_frame(w.clone());
+    f.billboards = Some(half_black_billboard());
+    expect_near(
+        centre(&mut r, f).await?,
+        [64, 32, 0],
+        "blended billboard after the light passes",
+    )?;
+    r.clear_billboards();
     // B.a = ½ halves it; alpha 2 · ½ · c.a = 1 passes a reference of 200.
     let w = world(&mut r, 1)?;
     expect_near(

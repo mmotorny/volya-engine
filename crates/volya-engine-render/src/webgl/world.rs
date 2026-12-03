@@ -3053,8 +3053,8 @@ impl Renderer {
             set_part(Part::Details);
             self.details.draw(&gl, d, multiview);
         }
-        // The billboards: element 4 before the sky, element 1 after it
-        // (static-shading.md 10.3 steps 2 – 4).
+        // The billboards: element 4 before the sky (static-shading.md 10.3
+        // step 2); element 1 after the light passes, below.
         if let Some(b) = billboards {
             set_part(Part::Billboards);
             self.billboards.draw(&gl, b, true, multiview);
@@ -3063,12 +3063,9 @@ impl Renderer {
             set_part(Part::Sky);
             resources.draw(&gl, &programs.sky, sky_frame, viewport, multiview);
         }
-        if let Some(b) = billboards {
-            set_part(Part::Billboards);
-            self.billboards.draw(&gl, b, false, multiview);
-        }
         set_part(Part::Lights);
-        // The light passes follow the sky (dynamic-lights.md 5.1).
+        // The light passes follow the sky and precede the billboards'
+        // blended pass (dynamic-lights.md 5.1; particle-drawing.md 7.4).
         if let Some(textures) = self
             .light_textures
             .as_ref()
@@ -3148,6 +3145,10 @@ impl Renderer {
                     }
                 }
             }
+        }
+        if let Some(b) = billboards {
+            set_part(Part::Billboards);
+            self.billboards.draw(&gl, b, false, multiview);
         }
         set_part(Part::WorldLate);
         draw_static_batches(

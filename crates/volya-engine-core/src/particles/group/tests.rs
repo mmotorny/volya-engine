@@ -157,6 +157,32 @@ fn stop_times_of_0_stop_only_while_t_is_0() {
 }
 
 #[test]
+fn member_bit_0x1_defers_the_stop_at_the_stop_time() {
+    // P6 5.2, 7; P1 6.2: with 0x1 the member's particles live on past its
+    // stop time, without it they are removed at once.
+    let library = Library::new(
+        vec![emitter("e", None)],
+        vec![group(
+            "g",
+            0.0,
+            vec![member("e", 0.0, 0.5, 0x4), member("e", 0.0, 0.5, 0x5)],
+        )],
+    );
+    let mut random = Random::default();
+    let mut g = GroupInstance::new(&library, 0).unwrap();
+    g.play();
+    // Past 0.5 s: 20 updates of 33 ms.
+    for _ in 0..20 {
+        g.update(33, &library, &mut random);
+    }
+    let immediate = g.member_effect(0);
+    assert!(!immediate.is_playing() && immediate.particles().is_empty());
+    let deferred = g.member_effect(1);
+    assert!(deferred.is_playing() && deferred.is_stopping());
+    assert!(!deferred.particles().is_empty());
+}
+
+#[test]
 fn birth_and_per_particle_children_follow_their_particles() {
     let mut parent = emitter("parent", None);
     parent.max_particles = 3;
@@ -186,6 +212,14 @@ fn birth_and_per_particle_children_follow_their_particles() {
         g.update(33, &library, &mut random);
     }
     assert!(!g.members[0].free.is_empty());
+    // They are stopped deferred, not removed: their particles live on
+    // (P6 6.2, P1 6.2 row 0x2).
+    assert!(
+        g.members[0]
+            .free
+            .iter()
+            .any(|c| c.is_stopping() && !c.particles().is_empty())
+    );
     // An immediate stop drops every child.
     g.stop_immediate();
     assert!(g.members[0].per_particle.is_empty() && g.members[0].free.is_empty());

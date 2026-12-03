@@ -6,7 +6,7 @@
 //! quads, built on the CPU, written into one vertex buffer made with the
 //! level for every group it has, drawn without indices: element 4 after the
 //! priority 0–1 draws (alpha test 200, depth written), element 1 after the
-//! sky (blended, alpha test 8), both faces.
+//! sky and the dynamic light passes (blended, alpha test 8), both faces.
 
 use crate::Texture;
 use crate::gl::{

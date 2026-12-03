@@ -170,6 +170,16 @@ fn lens_quad(q: &volya_engine_formats::ui::picture::Quad, size: (u32, u32), map:
     quad
 }
 
+/// Whether the presentation's noise texture is due to be made again with
+/// `resets` device resets so far, `made` the count it was last made for
+/// (none since the world's upload, which made it): at each reset after
+/// that (texture-quality-filtering.md 2).
+fn noise_due(made: &mut Option<u32>, resets: u32) -> bool {
+    let due = made.is_some_and(|m| m != resets);
+    *made = Some(resets);
+    due
+}
+
 /// The texture of the DDS file at `path` of `tree`: as the platform
 /// prefetched or prepared it, else read and uploaded
 /// ([`Renderer::create_texture`]) with
@@ -394,6 +404,9 @@ pub struct Presenter {
     /// The level whose world is kept through scenes without one
     /// ([`Presenter::hold_world`]).
     held: Option<Arc<LevelWorld>>,
+    /// The device resets the presentation's noise texture was last made
+    /// for ([`noise_due`]).
+    noise_resets: Option<u32>,
     /// `texture_lod` and its list as the latest scene had them, for the
     /// textures loaded now (texture-quality-filtering.md 1.3, 2).
     quality: TextureQuality,
@@ -497,6 +510,24 @@ impl Presenter {
         Some(player.texture.texture().clone())
     }
 
+    /// A device reset releases the presentation's noise texture and makes
+    /// it again with the `texture_lod` then in force; it loads no other
+    /// texture again (texture-quality-filtering.md 2).
+    fn noise_after_reset(&mut self, renderer: &mut Renderer, tree: &dyn Vfs, resets: u32) {
+        let Some((level, Some(_))) = &self.world else {
+            return;
+        };
+        if !noise_due(&mut self.noise_resets, resets) {
+            return;
+        }
+        if let Some(path) = &level.presentation_noise {
+            match load_texture(renderer, tree, &self.quality, path) {
+                Ok(t) => renderer.set_presentation_noise(&t),
+                Err(e) => self.errors.push(format!("{path}: {e}")),
+            }
+        }
+    }
+
     /// The GPU world of the current level, once uploaded.
     pub fn world(&self) -> Option<&World> {
         self.world.as_ref().and_then(|(_, w)| w.as_ref())
@@ -529,6 +560,7 @@ impl Presenter {
                 self.particle_shaders.clear();
                 self.glow_shaders.clear();
                 self.tracer_texture = None;
+                self.noise_resets = None;
                 renderer.clear_level_textures();
                 // The effects' textures first: the world's upload drops the
                 // prepared textures it leaves.
@@ -1362,6 +1394,7 @@ impl Presenter {
                 self.tracer_texture = None;
             }
         }
+        self.noise_after_reset(renderer, tree, scene.presentation.resets);
         // The quads of the sprites before the lens's (some may have no
         // texture).
         let mut before_lens = 0;
@@ -1466,6 +1499,17 @@ fn head_faded(set: &EffectValues, fade: f32) -> ScreenEffects {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_noise_texture_is_made_again_at_each_device_reset_after_the_upload() {
+        let mut made = None;
+        // The world's upload made it, with 3 resets so far.
+        assert!(!noise_due(&mut made, 3));
+        assert!(!noise_due(&mut made, 3));
+        assert!(noise_due(&mut made, 4));
+        assert!(!noise_due(&mut made, 4));
+        assert!(noise_due(&mut made, 6));
+    }
     use crate::core::vfs::read_ahead::READ_AHEAD;
     use crate::core::vfs::{DirEntry, VfsFile};
     use std::cell::Cell;
