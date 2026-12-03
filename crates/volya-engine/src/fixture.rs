@@ -580,6 +580,15 @@ pub fn tree() -> MemVfs {
         &format!("{c}ui/map_spots.xml"),
         crate::pda_window::map_tests::MAP_SPOTS.into(),
     );
+    // The PDA's contacts tab (pda-contacts.md 2.1, 2.2).
+    add(
+        &format!("{c}ui/pda_contacts_new.xml"),
+        crate::pda_window::contacts_tests::CONTACTS.into(),
+    );
+    add(
+        &format!("{c}ui/pda_character.xml"),
+        crate::pda_window::contacts_tests::CHARACTER.into(),
+    );
     add(
         &format!("{c}ui/game_tutorials.xml"),
         b"<window>\r\n#include \"ui\\ui_movies.xml\"\r\n</window>".into(),

@@ -17,6 +17,7 @@ pub use volya_engine_script as script;
 pub mod app;
 pub mod attached_items;
 pub mod audio;
+pub mod character_ratings;
 pub mod characters;
 pub mod console_window;
 pub mod controls;

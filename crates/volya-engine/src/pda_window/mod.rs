@@ -1,14 +1,14 @@
 // SPDX-FileCopyrightText: 2026 Maksym Motorny
 // SPDX-License-Identifier: BSD-3-Clause
 
-//! The PDA window (docs/behavior/pda-window.md, cited by section) with its
-//! seven tabs empty: built with the level's in-game interface (1), its
+//! The PDA window (docs/behavior/pda-window.md, cited by section) and its
+//! seven tabs: built with the level's in-game interface (1), its
 //! layout and drawing (2, [`layout`]), the clock (2.3), the new-content
 //! marks (2.4), the tab bar and switching tabs (3), opening and closing
 //! (4, 5), its input while open (6), the information portions it gives
 //! (8), and the buttons' hint window (docs/behavior/pda-controls.md 6,
 //! [`hint`]). The tabs' contents are their own specs' (pda-scope.md PD-4 …
-//! PD-17): the map tab's is [`map`]'s.
+//! PD-17): the map tab's is [`map`]'s, the contacts tab's [`contacts`]'s.
 //!
 //! **Input.** A mouse window drawing the game's cursor, as the inventory
 //! screen: keys it does not take reach the character. The keys bound to
@@ -32,11 +32,16 @@
 //! **What waits for other systems**: the HUD's flashing icon and the HUD
 //! hidden while open (#740).
 
+pub mod animated;
+pub mod contacts;
+#[cfg(test)]
+pub(crate) mod contacts_tests;
 pub mod hint;
 pub mod layout;
 pub mod map;
 #[cfg(test)]
 pub(crate) mod map_tests;
+pub mod scroll;
 #[cfg(test)]
 pub(crate) mod tests;
 
@@ -50,6 +55,7 @@ use crate::data::{GameData, encode};
 use crate::dialog::{self, Ev};
 use crate::draw::{Ctx, picture_desc};
 use crate::scene::Scene;
+use contacts::{ContactsFrame, ContactsState, ContactsWindow};
 use hint::{Hint, HintDesc};
 use layout::{Layout, Placed, SEPARATOR, SEPARATOR_COLOR, TABS};
 use map::{MapFrame, MapPlayer, MapState, MapWindow};
@@ -77,9 +83,11 @@ pub const TAB_PORTIONS: [Option<&str>; TABS] = [
 ];
 /// The map tab (3.1).
 pub const MAP_TAB: usize = 1;
+/// The contacts tab (3.1).
+pub const CONTACTS_TAB: usize = 3;
 
 /// The tabs the actions select (4.1): `active_jobs`, `map`, `contacts`.
-pub const ACTION_TABS: [usize; 3] = [0, MAP_TAB, 3];
+pub const ACTION_TABS: [usize; 3] = [0, MAP_TAB, CONTACTS_TAB];
 
 /// A tutorial item's `pda_section` values that name a tab (7), in tab
 /// order.
@@ -176,6 +184,10 @@ pub struct PdaWindow {
     portions: Vec<&'static str>,
     /// The map tab's window (pda-map.md).
     map: Option<MapWindow>,
+    /// The contacts tab's window (pda-contacts.md).
+    contacts: Option<ContactsWindow>,
+    /// The game was paused at the last update (6).
+    paused: bool,
 }
 
 impl PdaWindow {
@@ -192,8 +204,11 @@ impl PdaWindow {
         let layout = Layout::load(tree, data, resolution, &width)?;
         let hint = HintDesc::load(tree, data, resolution)?;
         let map = MapWindow::load(tree, data, resolution, fonts)?;
+        let contacts = ContactsWindow::load(tree, data, resolution, layout.background.rect)?;
         let text = |k: &str| data.strings.get(k).to_owned();
-        Ok(Self::new(layout, hint, &text, &width).with_map(map, &text, &width))
+        Ok(Self::new(layout, hint, &text, &width)
+            .with_map(map, &text, &width)
+            .with_contacts(contacts))
     }
 
     /// The window of `layout` with the hint window `hint_desc`, the hints'
@@ -233,6 +248,47 @@ impl PdaWindow {
             last_update: None,
             portions: Vec::new(),
             map: None,
+            contacts: None,
+            paused: false,
+        }
+    }
+
+    /// The window with the contacts tab's window `contacts`.
+    pub fn with_contacts(mut self, contacts: ContactsWindow) -> Self {
+        self.contacts = Some(contacts);
+        self
+    }
+
+    pub fn contacts(&self) -> Option<&ContactsWindow> {
+        self.contacts.as_ref()
+    }
+
+    /// The contacts tab's window while it shows.
+    fn shown_contacts(&mut self) -> Option<&mut ContactsWindow> {
+        if self.open && self.active == Some(CONTACTS_TAB) {
+            self.contacts.as_mut()
+        } else {
+            None
+        }
+    }
+
+    /// A new contact or a contact gone reported to the player character
+    /// (pda-contacts.md 4.1): the contacts tab's reload mark is set.
+    pub fn contacts_changed(&mut self) {
+        if let Some(c) = &mut self.contacts {
+            c.set_reload();
+        }
+    }
+
+    /// The contacts tab's update while it shows and the game runs
+    /// (pda-contacts.md 4.2), after [`PdaWindow::update`].
+    pub fn update_contacts(&mut self, f: ContactsFrame) -> io::Result<()> {
+        if self.paused {
+            return Ok(());
+        }
+        match self.shown_contacts() {
+            Some(c) => c.update(f),
+            None => Ok(()),
         }
     }
 
@@ -271,6 +327,12 @@ impl PdaWindow {
             && let Some(map) = &self.map
         {
             targets.extend(map.tool_rects());
+        }
+        if self.open
+            && self.active == Some(CONTACTS_TAB)
+            && let Some(c) = &self.contacts
+        {
+            targets.extend(c.cursor_targets());
         }
         targets
     }
@@ -353,6 +415,12 @@ impl PdaWindow {
                 map.show();
             }
         }
+        // pda-contacts.md 9.
+        if tab == CONTACTS_TAB
+            && let Some(c) = &mut self.contacts
+        {
+            c.show();
+        }
         self.active = Some(tab);
         self.selected = tab;
         self.new_content[tab] = false;
@@ -418,6 +486,7 @@ impl PdaWindow {
         if !self.open {
             return out;
         }
+        self.paused = f.paused;
         if !f.alive {
             self.close();
             out.closed = true;
@@ -457,6 +526,11 @@ impl PdaWindow {
                 out.closed = true;
                 return out;
             }
+        }
+        if !f.paused
+            && let Some(c) = self.shown_contacts()
+        {
+            c.held(dialog::left_held(f.input), f.global_ms);
         }
         let (player, cursor) = (f.player, self.cursor);
         if !f.paused
@@ -527,6 +601,15 @@ impl PdaWindow {
             if let Ev::Move(p) = e {
                 self.cursor = p;
             }
+            return false;
+        }
+        // pda-contacts.md 6.1: the contacts tab takes the mouse over it,
+        // never a key.
+        if !on_tab
+            && !matches!(e, Ev::Quit { .. } | Ev::Key { .. })
+            && let Some(c) = self.shown_contacts()
+            && c.event(e, cursor)
+        {
             return false;
         }
         match e {
@@ -649,6 +732,11 @@ impl PdaWindow {
         {
             map.draw(ctx, s)?;
         }
+        if self.active == Some(CONTACTS_TAB)
+            && let Some(c) = &self.contacts
+        {
+            c.draw(ctx, s)?;
+        }
         for (i, b) in l.buttons.iter().enumerate() {
             let mark = if self.new_content[i] {
                 &l.updated_mark
@@ -698,6 +786,7 @@ impl PdaWindow {
                 })
                 .collect(),
             map: self.map.as_ref().map(MapWindow::state),
+            contacts: self.contacts.as_ref().map(ContactsWindow::state),
             hint: self.hint.as_ref().map(|h| HintState {
                 tab: h.owner,
                 text: h.text.clone(),
@@ -780,6 +869,7 @@ pub struct PdaState {
     pub cursor: [f32; 2],
     pub tabs: Vec<TabState>,
     pub map: Option<MapState>,
+    pub contacts: Option<ContactsState>,
     pub hint: Option<HintState>,
 }
 

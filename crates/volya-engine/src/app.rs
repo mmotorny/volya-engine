@@ -495,6 +495,20 @@ fn inventory_keys(data: &GameData, controls: &crate::controls::Controls) -> inve
 
 /// The keys the PDA window reads, from the effective bindings
 /// (pda-window.md 4.1, 5).
+/// The rows' characters of the PDA's contacts tab: none can be asked for
+/// until the player's PDA lists contacts (TODO(#2006), TODO(#2007)).
+struct NoContactRecords;
+
+impl pda_window::contacts::ContactWorld for NoContactRecords {
+    fn character(&self, id: u16) -> io::Result<crate::talk_window::Character> {
+        Err(io::Error::other(format!("pda contacts: no record of {id}")))
+    }
+
+    fn standing(&self, _: u16) -> Option<crate::talk_window::Standing> {
+        None
+    }
+}
+
 fn pda_keys(data: &GameData, controls: &crate::controls::Controls) -> pda_window::Keys {
     use crate::controls::MoveAction;
     pda_window::Keys {
@@ -3404,6 +3418,26 @@ impl App {
                         alive: level.character().is_some_and(|c| c.conditions.alive()),
                         player: Some(player),
                     });
+                    // pda-contacts.md 4.2: the player's PDA is the item in
+                    // slot 7. TODO(#2006): its living-contact list and the
+                    // reports that set the reload mark; TODO(#2007): the
+                    // rows' characters.
+                    let character = level.character();
+                    let has_pda = character.is_some_and(|c| {
+                        c.inventory.slots[pda_window::contacts::PDA_SLOT].is_some()
+                    });
+                    let contacts = window.update_contacts(pda_window::contacts::ContactsFrame {
+                        data,
+                        now,
+                        frame: level.frame_number(),
+                        player: character.map(|c| c.owner.id),
+                        pda: has_pda.then_some(&[][..]),
+                        world: &NoContactRecords,
+                    });
+                    if let Err(e) = contacts {
+                        // An error is fatal, as in the original.
+                        self.failed.get_or_insert(e.to_string());
+                    }
                     for line in window.take_log() {
                         self.services.console_mut().log_mut().message(&line);
                     }

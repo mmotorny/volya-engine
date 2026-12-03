@@ -24,6 +24,7 @@ use std::io;
 
 use serde::Serialize;
 
+use super::scroll::BarValues;
 use crate::core::input::{GamepadAxis, Input, Key};
 use crate::core::ui::load_ui_file;
 use crate::core::vfs::Vfs;
@@ -331,65 +332,6 @@ enum Grab {
         vertical: bool,
         offset: f32,
     },
-}
-
-/// One scroll bar's values (5.6, options-screens.md 4.8).
-#[derive(Clone, Copy, Debug, PartialEq)]
-struct BarValues {
-    pos: i32,
-    max: i32,
-    page: i32,
-    step: i32,
-    /// The bar's length *H*.
-    length: f32,
-    /// Its thickness *t*.
-    t: f32,
-}
-
-impl BarValues {
-    fn limit(&self) -> i32 {
-        (self.max - self.page + 1).max(0)
-    }
-
-    fn n(&self) -> i32 {
-        (self.max - self.page + 1).max(1)
-    }
-
-    fn work(&self) -> i32 {
-        (self.length - 2.0 * self.t) as i32
-    }
-
-    /// The box length (options-screens.md 4.8, with the profile's *t*).
-    fn box_length(&self) -> f32 {
-        let room = self.length - 2.0 * self.t;
-        let l = if self.max > 0 {
-            self.work() as f32 * self.page as f32 / self.max as f32
-        } else {
-            room
-        };
-        let low = self.t.min(room);
-        l.clamp(low, room.max(low))
-    }
-
-    /// The box's start along the bar.
-    fn box_start(&self) -> f32 {
-        let l = self.box_length();
-        let n = self.n();
-        let t = self.t as i32;
-        let top = (self.pos * (self.work() - l as i32) + n * t) / n;
-        (top as f32).clamp(self.t, (self.length - self.t - l).max(self.t))
-    }
-
-    /// The position for the box's start at `y`.
-    fn drag_to(&self, y: f32) -> i32 {
-        let room = self.work() as f32 - self.box_length();
-        let pos = if room > 0.0 {
-            (self.n() as f32 * (y - self.t) / room) as i32
-        } else {
-            0
-        };
-        pos.clamp(0, self.limit())
-    }
 }
 
 /// A text's height in units, laid out in the hint's description.

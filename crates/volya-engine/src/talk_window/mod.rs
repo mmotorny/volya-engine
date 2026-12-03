@@ -160,6 +160,11 @@ impl Panel {
         self.icon = c.icon.clone();
     }
 
+    /// The character it shows, none before a fill or once gone.
+    pub(crate) fn character(&self) -> Option<u16> {
+        self.character
+    }
+
     /// A refresh (5): the character looked up first; gone, the panel
     /// forgets it.
     fn refresh(
@@ -899,6 +904,7 @@ pub struct PanelState {
     pub name: Option<String>,
     pub rank: Option<String>,
     pub community: Option<String>,
+    pub reputation: Option<String>,
     pub relation: Option<String>,
     pub relation_shown: bool,
     pub relation_color: Option<[u8; 4]>,
@@ -914,6 +920,7 @@ impl PanelState {
             name: p.name.clone(),
             rank: p.rank.clone(),
             community: p.community.clone(),
+            reputation: p.reputation.clone(),
             relation: p.relation.clone(),
             relation_shown: !p.relation_hidden,
             relation_color: p.relation_color.map(rgba),

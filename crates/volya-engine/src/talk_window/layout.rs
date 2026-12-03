@@ -52,7 +52,7 @@ pub struct FrameLine {
 }
 
 impl FrameLine {
-    fn read(e: &Element, colors: &ColorDefs, parent: Rect) -> io::Result<Self> {
+    pub(crate) fn read(e: &Element, colors: &ColorDefs, parent: Rect) -> io::Result<Self> {
         let desc = StaticDesc::read(e, colors)?;
         let rect = desc.window.absolute(parent.x, parent.y);
         let title = e
@@ -124,6 +124,17 @@ impl PanelLayout {
         at: Rect,
     ) -> io::Result<Self> {
         let rect = Rect::new(at.x, at.y, picture.window.width, picture.window.height);
+        Self::read_in(doc, colors, scroll, rect)
+    }
+
+    /// The panel over `rect` (absolute), from `doc`: its elements relative
+    /// to `rect`'s top-left.
+    pub fn read_in(
+        doc: &Document,
+        colors: &ColorDefs,
+        scroll: &Document,
+        rect: Rect,
+    ) -> io::Result<Self> {
         let at = |name: &str| -> io::Result<Option<Placed>> {
             doc.find(name, 0)
                 .map(|e| {
@@ -152,8 +163,36 @@ impl PanelLayout {
         })
     }
 
+    /// The panel moved by (`dx`, `dy`), its elements with it.
+    pub fn moved(&self, dx: f32, dy: f32) -> Self {
+        let mv = |r: Rect| Rect::new(r.x + dx, r.y + dy, r.width, r.height);
+        let placed = |p: &Option<Placed>| {
+            p.as_ref().map(|p| Placed {
+                desc: p.desc.clone(),
+                rect: mv(p.rect),
+            })
+        };
+        Self {
+            rect: mv(self.rect),
+            icon: placed(&self.icon),
+            name: placed(&self.name),
+            rank: placed(&self.rank),
+            rank_caption: placed(&self.rank_caption),
+            community: placed(&self.community),
+            community_caption: placed(&self.community_caption),
+            reputation: placed(&self.reputation),
+            reputation_caption: placed(&self.reputation_caption),
+            relation: placed(&self.relation),
+            relation_caption: placed(&self.relation_caption),
+            biography: self.biography.as_ref().map(|b| List {
+                rect: mv(b.rect),
+                ..b.clone()
+            }),
+        }
+    }
+
     /// The captions, for checks.
-    fn captions(&self) -> impl Iterator<Item = &Placed> {
+    pub(crate) fn captions(&self) -> impl Iterator<Item = &Placed> {
         [
             &self.rank_caption,
             &self.community_caption,
