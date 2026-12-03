@@ -435,6 +435,23 @@ impl GameObjects {
             .collect()
     }
 
+    /// A carried device's range test search at `q` with the radius `rho`
+    /// (sound-detector.md 4.2 step 1): the objects enabled with a collision
+    /// shape (the spatial index's entries of kind value 4) and not marked
+    /// for destruction whose sphere satisfies the range test's f32
+    /// inequality, gathered first by the box `q` ± `rho` (believed to
+    /// remove none that passes), in the index's order.
+    pub fn found_in_range(&self, q: [f32; 3], rho: f32) -> Vec<u16> {
+        let keep = |id: u16| {
+            self.get(id)
+                .is_some_and(|o| o.kind_value_4 && !o.destroying)
+        };
+        (self.index.query(q, rho, keep).into_iter())
+            .filter(|&(_, (c, r))| volya_engine_core::detector::in_range(q, c, r, rho))
+            .map(|(id, _)| id)
+            .collect()
+    }
+
     /// Whether object `id` is in contact with script zone `zone` (5.4).
     fn touches(&self, zone: u16, id: u16) -> bool {
         let shape = self.get(zone).and_then(|z| z.restrictor.as_ref());
@@ -633,6 +650,24 @@ mod tests {
         o.collision = Some(([0.0; 3], 0.5));
         o.set_enabled(true);
         assert!(o.collidable);
+    }
+
+    #[test]
+    fn the_range_search_takes_enabled_objects_with_a_shape_by_their_sphere() {
+        // sound-detector.md 4.2 step 1.
+        let mut objects = GameObjects::new();
+        for (id, x) in [(1, 10.0), (2, 11.4), (3, 11.6), (4, 5.0), (5, 6.0)] {
+            let mut o = with_model(object(id, b"O_PHYSIC", [x, -1.0, 0.0]), 0.5);
+            o.collision = Some(([0.0; 3], 0.5));
+            objects.insert(o);
+            objects.get_mut(id).unwrap().set_enabled(true);
+            objects.update_index_entry(id);
+        }
+        // Disabled, or marked for destruction: not found.
+        objects.get_mut(4).unwrap().set_enabled(false);
+        objects.get_mut(5).unwrap().destroying = true;
+        // 11.4 − 0.5 < 11 < 11.6 − 0.5.
+        assert_eq!(objects.found_in_range([0.0; 3], 11.0), [1, 2]);
     }
 
     #[test]

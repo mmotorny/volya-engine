@@ -23,7 +23,7 @@ use std::io;
 use std::sync::Arc;
 
 use crate::core::config::{self, LEVEL, PathAliases};
-use crate::core::detector::DetectorSection;
+use crate::core::detector::{DetectorSection, ListSound};
 use crate::core::sound::Fatal;
 use crate::core::sound::ambient::{self, AmbientParticles, AmbientSet, AmbientState, SetData};
 use crate::core::sound::music::{self, LevelMusic, TrackParams};
@@ -85,6 +85,8 @@ pub struct LevelSoundData {
     /// The player's detectors' sections, by item id: their sound lists are
     /// loaded with them (sound-detector.md 2.2).
     pub detectors: Vec<(u16, DetectorSection)>,
+    /// The new-contact sound list (sound-notifications.md 2.2).
+    pub new_contact: Vec<ListSound>,
     /// The sounds of each zone object (S15 2.1), by zone, created with the
     /// level's.
     pub zones: Vec<ZoneSoundNames>,
@@ -157,6 +159,7 @@ impl LevelSoundData {
             pairs: None,
             torches: Vec::new(),
             detectors: Vec::new(),
+            new_contact: Vec::new(),
             zones: Vec::new(),
             body: None,
         })
@@ -186,6 +189,8 @@ pub struct LevelSounds {
     pub torches: HashMap<u16, TorchSounds>,
     /// The detectors' sound lists, by item id (sound-detector.md 2.2).
     pub detectors: HashMap<u16, DetectorSounds>,
+    /// The new-contact sound list (sound-notifications.md 2.2).
+    pub new_contact: Vec<(SoundId, ListSound)>,
     /// The binoculars' found sounds, by item id
     /// (hud-binocular-frames.md 2).
     pub found: HashMap<u16, SoundId>,
@@ -273,6 +278,11 @@ impl LevelSounds {
         for (id, section) in &data.detectors {
             detectors.insert(*id, DetectorSounds::create(system, tree, aliases, section)?);
         }
+        // sound-notifications.md 2.2: in the effects category.
+        // TODO(#147): with the AI sound type `idle`, for the reports to the
+        // AI (S24).
+        let new_contact =
+            crate::core::detector::create_list(system, tree, aliases, &data.new_contact)?;
         let zones = (data.zones.iter())
             .map(|names| zone_sounds(system, tree, aliases, names))
             .collect::<Result<_, _>>()?;
@@ -299,6 +309,7 @@ impl LevelSounds {
             pairs,
             torches,
             detectors,
+            new_contact,
             found: HashMap::new(),
             dir: data.dir.clone(),
             zones,
@@ -368,6 +379,12 @@ impl LevelSounds {
             d.apply(system, command);
         }
         Ok(())
+    }
+
+    /// Plays the new-contact sound list (sound-notifications.md 4.1: S21 6
+    /// steps 1 – 4).
+    pub fn new_contact(&self, system: &mut SoundSystem) {
+        crate::core::detector::play_list(system, &self.new_contact);
     }
 
     /// The binoculars' found sounds as their frame sets stand
@@ -481,6 +498,9 @@ impl LevelSounds {
         }
         for d in self.detectors.values() {
             d.discard(system);
+        }
+        for &(id, _) in &self.new_contact {
+            system.discard(id);
         }
         for &id in self.found.values() {
             system.discard(id);

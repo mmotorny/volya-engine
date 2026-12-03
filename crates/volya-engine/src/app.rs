@@ -493,10 +493,8 @@ fn inventory_keys(data: &GameData, controls: &crate::controls::Controls) -> inve
     }
 }
 
-/// The keys the PDA window reads, from the effective bindings
-/// (pda-window.md 4.1, 5).
-/// The rows' characters of the PDA's contacts tab: none can be asked for
-/// until the player's PDA lists contacts (TODO(#2006), TODO(#2007)).
+/// The rows' characters of the PDA's contacts tab: none is read yet, so a
+/// row is an error (TODO(#2007)).
 struct NoContactRecords;
 
 impl pda_window::contacts::ContactWorld for NoContactRecords {
@@ -509,6 +507,8 @@ impl pda_window::contacts::ContactWorld for NoContactRecords {
     }
 }
 
+/// The keys the PDA window reads, from the effective bindings
+/// (pda-window.md 4.1, 5).
 fn pda_keys(data: &GameData, controls: &crate::controls::Controls) -> pda_window::Keys {
     use crate::controls::MoveAction;
     pda_window::Keys {
@@ -1241,6 +1241,9 @@ pub struct App {
     sound_paused: bool,
     /// The running level's sounds (crate::level_sound).
     level_sounds: Option<LevelSounds>,
+    /// The new-contact sound's plays asked for since the last sound frame
+    /// (sound-notifications.md 4.1).
+    new_contact_plays: u32,
     /// The sound rules' state kept for the whole run.
     sound_run: SoundRun,
     /// The global clock (sound-weather-ambient.md section 3.1), stopped
@@ -1592,6 +1595,7 @@ impl App {
             sound_in_level: false,
             sound_paused: false,
             level_sounds: None,
+            new_contact_plays: 0,
             sound_run: SoundRun::default(),
             global_clock: GlobalClock::default(),
             pause_item: None,
@@ -2086,6 +2090,23 @@ impl App {
                 self.game_log.deliver(item);
             }
         }
+        // sound-notifications.md 4: the player's PDAs' reports to the
+        // player's character, in a single-player game (the game type is
+        // always `single`, loading_screen::GAME_TYPE). A new contact
+        // notifies the HUD, which plays the new-contact sound when the
+        // contact was alive (4.1); a contact gone plays nothing (4.2). Each
+        // sets the contacts tab's reload mark (pda-contacts.md 4.1).
+        // TODO(#179): the HUD's PDA indicators' time the notification sets.
+        if let Some(Phase::Level { level, pda, .. }) = &mut self.phase {
+            for report in level.take_contact_reports() {
+                if let crate::core::pda::Report::New { alive: true, .. } = report {
+                    self.new_contact_plays += 1;
+                }
+                if let Some(window) = pda {
+                    window.contacts_changed();
+                }
+            }
+        }
         // A fatal error the level met, or a placed effect's group
         // (particle-groups.md 2.3): the game ends with it.
         if let Some(Phase::Level { level, .. }) = &mut self.phase {
@@ -2339,6 +2360,7 @@ impl App {
             _ => Vec::new(),
         };
         let Some(sounds) = audio.sounds() else {
+            self.new_contact_plays = 0;
             // No sound system: the scripts' sounds play nothing (script API
             // T, as with the sound system disabled).
             if let Some(scripts) = &self.scripts {
@@ -2477,6 +2499,14 @@ impl App {
                 }
                 // The binoculars' found sounds (hud-binocular-frames.md 2,
                 // 4.2): made and discarded with their frame sets.
+                // The new-contact sound (sound-notifications.md 4.1), each
+                // play cutting off the one before.
+                let plays = std::mem::take(&mut self.new_contact_plays);
+                if let Some(level_sounds) = &self.level_sounds {
+                    for _ in 0..plays {
+                        level_sounds.new_contact(sounds);
+                    }
+                }
                 let found = level.take_found_sounds();
                 if let Some(level_sounds) = &mut self.level_sounds
                     && let Err(e) =
@@ -3437,19 +3467,26 @@ impl App {
                         player: Some(player),
                     });
                     // pda-contacts.md 4.2: the player's PDA is the item in
-                    // slot 7. TODO(#2006): its living-contact list and the
-                    // reports that set the reload mark; TODO(#2007): the
-                    // rows' characters.
+                    // slot 7, its living-contact list's entries' slot-7
+                    // items' original owners the rows (sound-notifications.md
+                    // 3.4). TODO(#2007): the rows' characters.
                     let character = level.character();
-                    let has_pda = character.is_some_and(|c| {
-                        c.inventory.slots[pda_window::contacts::PDA_SLOT].is_some()
-                    });
+                    let slot_item =
+                        character.and_then(|c| c.inventory.slots[pda_window::contacts::PDA_SLOT]);
+                    let owners = match (slot_item, &self.scripts) {
+                        (Some(item), Some(scripts)) => {
+                            let living = (level.player_pdas().pda(item))
+                                .map_or(&[][..], |p| p.living.as_slice());
+                            crate::scripts::slot_seven_owners(scripts, level, living)
+                        }
+                        _ => Vec::new(),
+                    };
                     let contacts = window.update_contacts(pda_window::contacts::ContactsFrame {
                         data,
                         now,
                         frame: level.frame_number(),
                         player: character.map(|c| c.owner.id),
-                        pda: has_pda.then_some(&[][..]),
+                        pda: slot_item.map(|_| owners.as_slice()),
                         world: &NoContactRecords,
                     });
                     if let Err(e) = contacts {

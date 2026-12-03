@@ -736,6 +736,9 @@ pub fn level_frame(
     if !paused {
         scheduled_updates(scripts, now as u32)?;
     }
+    // sound-notifications.md 3.3: the player's PDAs' scheduled updates in
+    // the same pass, the player's inventory as the scripts were given it.
+    pdas_frame(scripts, level, &data.system, now as u32, paused)?;
     // The next switch pass takes the scripted classes' predicates, the
     // job-online values the smart terrains set meanwhile among them
     // (smart-terrains.md 9; [`scripted_switching`]).
@@ -879,6 +882,124 @@ fn place_characters(scripts: &GameScripts, level: &mut LevelScreen) {
         .filter(|o| o.kinds.has(Kinds::STALKER) || o.kinds.has(Kinds::MONSTER))
         .map(|o| (o.id, o.placement));
     level.place_characters(characters);
+}
+
+/// The level's objects as the scripts hold them, for the player's PDAs
+/// (sound-notifications.md 3.3, 3.4); the player's character's health is
+/// the level's.
+struct ContactView<'a> {
+    objects: &'a GameObjects,
+    inventories: &'a Inventories,
+    /// The player's character and its health.
+    player: Option<(u16, f32)>,
+}
+
+impl crate::core::pda::ContactWorld for ContactView<'_> {
+    /// The level's controlled object: the player's character (believed,
+    /// 3.3).
+    fn controlled(&self) -> Option<u16> {
+        self.player.map(|(id, _)| id)
+    }
+
+    fn position(&self, id: u16) -> Option<[f32; 3]> {
+        let o = self.objects.get(id)?;
+        Some(model::transform_point(&o.placement, [0.0; 3]))
+    }
+
+    fn health(&self, id: u16) -> Option<f32> {
+        if let Some((player, health)) = self.player
+            && player == id
+        {
+            return Some(health);
+        }
+        let o = self
+            .objects
+            .get(id)
+            .filter(|o| o.kinds.has(Kinds::LIVING))?;
+        Some(o.entity.as_ref().map_or(0.0, |e| e.health))
+    }
+
+    fn found(&self, q: [f32; 3], rho: f32) -> Vec<u16> {
+        self.objects.found_in_range(q, rho)
+    }
+
+    fn passes(&self, id: u16, pda: u16) -> bool {
+        let Some(o) = self.objects.get(id) else {
+            return false;
+        };
+        let slot = (self.inventories.owner(id))
+            .and_then(|owner| owner.inventory.slots[crate::pda_window::contacts::PDA_SLOT]);
+        contact_test(o.kinds, slot, pda)
+    }
+}
+
+/// The contact test (sound-notifications.md 3.4) of an object of `kinds`
+/// with the slot-7 item `slot_seven`, for the PDA `pda`: a kind that can
+/// own an inventory (1), whose slot-7 item is not `pda` (2), a living
+/// object (3), and not a monster (4: the kind test excludes the first
+/// level's monsters, boars, dogs, fleshes and pseudodogs; that it excludes
+/// every monster kind is believed).
+fn contact_test(kinds: Kinds, slot_seven: Option<u16>, pda: u16) -> bool {
+    kinds.has(Kinds::INVENTORY_OWNER)
+        && slot_seven != Some(pda)
+        && kinds.has(Kinds::LIVING)
+        && !kinds.has(Kinds::MONSTER)
+}
+
+/// The player's PDAs' part of a level frame (sound-notifications.md 3):
+/// they follow the player character's inventory, an object of the
+/// scripts' being in the level, then run their scheduled updates unless
+/// `paused`. A PDA's missing contact radius is fatal.
+fn pdas_frame(
+    scripts: &GameScripts,
+    level: &mut LevelScreen,
+    system: &Config,
+    clock: u32,
+    paused: bool,
+) -> Result<(), Error> {
+    let objects = scripts.objects().borrow();
+    let inventories = objects.inventories();
+    let inventories = inventories.borrow();
+    let player = (level.character()).map(|c| (c.owner.id, c.conditions.health));
+    let view = ContactView {
+        objects: &objects,
+        inventories: &inventories,
+        player,
+    };
+    let in_level = |id: u16| objects.get(id).is_some();
+    (level.pdas_frame(system, &view, in_level, clock, paused)).map_err(io_fatal)
+}
+
+/// The original owner of the slot-7 item of each of `entries` (a PDA's
+/// living-contact list), `None` for an entry without one
+/// (pda-contacts.md 4.2 step 3; sound-notifications.md 3.2): the player's
+/// character's from the level, the others' from the scripts'
+/// inventories. Only PDAs are believed to go to slot 7; another item has
+/// no original owner and gives `None`.
+pub fn slot_seven_owners(
+    scripts: &GameScripts,
+    level: &LevelScreen,
+    entries: &[u16],
+) -> Vec<Option<u16>> {
+    let slot = crate::pda_window::contacts::PDA_SLOT;
+    let objects = scripts.objects().borrow();
+    let inventories = objects.inventories();
+    let inventories = inventories.borrow();
+    let owner_of = |item: Option<&InventoryItem>| match item.map(|i| &i.state) {
+        Some(ItemState::Pda {
+            original_owner_id, ..
+        }) => Some(*original_owner_id),
+        _ => None,
+    };
+    (entries.iter())
+        .map(|&id| match level.character().filter(|c| c.owner.id == id) {
+            Some(c) => owner_of(c.inventory.slots[slot].and_then(|i| c.inventory.item(i))),
+            None => {
+                let inventory = &inventories.owner(id)?.inventory;
+                owner_of(inventory.slots[slot].and_then(|i| inventory.item(i)))
+            }
+        })
+        .collect()
 }
 
 /// The player's sight watcher and the creatures, as the scripts' objects
@@ -3106,5 +3227,31 @@ mod tests {
         let mut objects = GameObjects::new();
         objects.insert(player);
         assert_eq!(objects.get(ACTOR_ID).unwrap().visual, Some(visual));
+    }
+
+    #[test]
+    fn the_contact_test_passes_characters_without_this_pda() {
+        // sound-notifications.md 3.4.
+        let kinds = |name: &'static str| ObjectClass::Named(name).kinds();
+        let pda = 100;
+        for name in ["CAI_Stalker", "CAI_Trader"] {
+            assert!(contact_test(kinds(name), None, pda), "{name}");
+            assert!(contact_test(kinds(name), Some(101), pda), "{name}");
+            assert!(!contact_test(kinds(name), Some(pda), pda), "{name}");
+        }
+        // The player passes but for its own PDA (test 2).
+        assert!(contact_test(ObjectClass::Player.kinds(), Some(101), pda));
+        assert!(!contact_test(ObjectClass::Player.kinds(), Some(pda), pda));
+        // Monsters own an inventory but the kind test excludes them; the
+        // helicopter has no inventory.
+        for name in [
+            "CAI_Boar",
+            "CAI_Dog",
+            "CAI_Flesh",
+            "CAI_PseudoDog",
+            "CHelicopter",
+        ] {
+            assert!(!contact_test(kinds(name), None, pda), "{name}");
+        }
     }
 }

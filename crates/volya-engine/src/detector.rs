@@ -17,12 +17,13 @@ use std::io;
 
 use serde::Serialize;
 
-use crate::core::audio::Category;
 use crate::core::character::CharacterState;
 use crate::core::config::{Config, PathAliases};
-use crate::core::detector::{CLASS_ID, Detector, DetectorSection, ListSound, SoundCommand};
+use crate::core::detector::{
+    CLASS_ID, Detector, DetectorSection, ListSound, SoundCommand, create_list, play_list,
+};
 use crate::core::sound::Fatal;
-use crate::core::sound::system::{PlayFlags, SoundId, SoundSystem};
+use crate::core::sound::system::{SoundId, SoundSystem};
 use crate::core::vfs::Vfs;
 use crate::core::zones::Zones;
 
@@ -243,16 +244,7 @@ impl DetectorSounds {
         section: &DetectorSection,
     ) -> Result<Self, Fatal> {
         let lists = (section.entries.iter())
-            .map(|e| {
-                (e.sounds.iter())
-                    .map(|s| {
-                        Ok((
-                            system.create(tree, aliases, &s.name, Category::Effects)?,
-                            s.clone(),
-                        ))
-                    })
-                    .collect::<Result<Vec<_>, Fatal>>()
-            })
+            .map(|e| create_list(system, tree, aliases, &e.sounds))
             .collect::<Result<_, _>>()?;
         Ok(Self { lists })
     }
@@ -272,25 +264,8 @@ impl DetectorSounds {
                 }
             }
             SoundCommand::Tick { entry, .. } => {
-                let Some(list) = self.lists.get(entry).filter(|l| !l.is_empty()) else {
-                    return;
-                };
-                for (id, _) in list {
-                    system.stop(*id);
-                }
-                let k = system.random().draw() as usize;
-                let (id, s) = &list[k % list.len()];
-                system.play_at(
-                    *id,
-                    [0.0; 3],
-                    PlayFlags {
-                        looped: false,
-                        two_d: true,
-                        delay: s.delay,
-                    },
-                );
-                if system.has_emitter(*id) {
-                    system.set_play_volume(*id, s.volume);
+                if let Some(list) = self.lists.get(entry) {
+                    play_list(system, list);
                 }
             }
         }

@@ -23,8 +23,12 @@
 
 use std::io;
 
+use crate::audio::Category;
 use crate::character::inventory::Place;
-use crate::config::{Config, Section, value};
+use crate::config::{Config, PathAliases, Section, value};
+use crate::sound::Fatal;
+use crate::sound::system::{PlayFlags, SoundId, SoundSystem};
+use crate::vfs::Vfs;
 use crate::zones::{self, State, Zones};
 
 /// A detector's class id (1).
@@ -189,6 +193,52 @@ pub fn in_range(q: [f32; 3], centre: [f32; 3], radius: f32, rho: f32) -> bool {
     let d = |k: usize| q[k] - centre[k];
     let r = radius + rho;
     (d(0) * d(0) + d(2) * d(2)) + d(1) * d(1) < r * r
+}
+
+/// Creates the sounds of sound list `list` in the effects category (S21
+/// 2.2): fatal when a file cannot be opened (S1 section 5).
+pub fn create_list(
+    system: &mut SoundSystem,
+    tree: &dyn Vfs,
+    aliases: &PathAliases,
+    list: &[ListSound],
+) -> Result<Vec<(SoundId, ListSound)>, Fatal> {
+    (list.iter())
+        .map(|s| {
+            Ok((
+                system.create(tree, aliases, &s.name, Category::Effects)?,
+                s.clone(),
+            ))
+        })
+        .collect()
+}
+
+/// Plays sound list `list` (S21 6 steps 1 – 4): every sound of it stopped
+/// at once, one chosen with the shared generator (*k* mod *N*) played at
+/// position (0, 0, 0), 2D, not looped, with its delay, its play volume
+/// then set to its volume if it has an emitter. An empty list plays
+/// nothing.
+pub fn play_list(system: &mut SoundSystem, list: &[(SoundId, ListSound)]) {
+    if list.is_empty() {
+        return;
+    }
+    for (id, _) in list {
+        system.stop(*id);
+    }
+    let k = system.random().draw() as usize;
+    let (id, s) = &list[k % list.len()];
+    system.play_at(
+        *id,
+        [0.0; 3],
+        PlayFlags {
+            looped: false,
+            two_d: true,
+            delay: s.delay,
+        },
+    );
+    if system.has_emitter(*id) {
+        system.set_play_volume(*id, s.volume);
+    }
 }
 
 /// What the level's sound side does with a detector's sounds.

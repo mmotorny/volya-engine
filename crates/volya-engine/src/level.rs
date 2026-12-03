@@ -723,6 +723,8 @@ pub struct LevelScreen {
     frame: u64,
     /// The player's detectors (docs/behavior/sound-detector.md).
     detectors: PlayerDetectors,
+    /// The player's PDAs (docs/behavior/sound-notifications.md 3).
+    pdas: crate::player_pdas::PlayerPdas,
     /// The length of each hit type's sound list (sound-player-body.md 2).
     hit_sound_lists: [usize; TYPE_COUNT],
     /// The body sounds' events since the sound side last took them
@@ -3090,6 +3092,10 @@ impl NewGameLoad {
                     })
                     .collect();
                 self.detectors = Some(detectors);
+                // The new-contact sound list (sound-notifications.md 2.2),
+                // read as the HUD's main window is set up (believed: as
+                // the level starts) and created with the level's sounds.
+                sound.new_contact = crate::core::pda::new_contact_list(&data.system)?;
                 // The zones online at the start are created as the client
                 // creates its objects (zone-idle-effects.md 3.1), on the
                 // effects' clock brought to this frame; their sounds are
@@ -3855,6 +3861,7 @@ impl NewGameLoad {
             wind: 0.0,
             frame: 0,
             detectors: PlayerDetectors::new(detectors),
+            pdas: Default::default(),
             hit_sound_lists: self.hit_sound_lists,
             body_events: Vec::new(),
             object_events: Vec::new(),
@@ -5494,6 +5501,41 @@ impl LevelScreen {
             sets,
             found: std::mem::take(&mut self.frames_found),
         }
+    }
+
+    /// The player's PDAs (sound-notifications.md 3) in the scripts' part of
+    /// a frame, `world` the level's objects as the scripts hold them and
+    /// `in_level` whether an object is in the level: they follow the
+    /// player character's inventory, then, unless `paused`, run the
+    /// scheduler's pass at `clock` (3.3), the camera at the view's eye. A
+    /// PDA's missing contact radius is fatal (3.1).
+    pub fn pdas_frame(
+        &mut self,
+        system: &crate::core::config::Config,
+        world: &dyn crate::core::pda::ContactWorld,
+        in_level: impl Fn(u16) -> bool,
+        clock: u32,
+        paused: bool,
+    ) -> io::Result<()> {
+        if let Some(c) = &self.character {
+            (self.pdas).sync(system, c.owner.id, &c.inventory.items, in_level, world)?;
+        }
+        if !paused {
+            let camera = self.camera().view.eye;
+            self.pdas.scheduled(clock, camera, world);
+        }
+        Ok(())
+    }
+
+    /// The player's PDAs (sound-notifications.md 3).
+    pub fn player_pdas(&self) -> &crate::player_pdas::PlayerPdas {
+        &self.pdas
+    }
+
+    /// The PDAs' reports to the player's character since last taken
+    /// (sound-notifications.md 4), handled by the app.
+    pub fn take_contact_reports(&mut self) -> Vec<crate::core::pda::Report> {
+        self.pdas.take_reports()
     }
 
     /// The detectors' sound commands of this frame, taken (played by the app
@@ -9745,6 +9787,7 @@ impl LevelScreen {
             wind: 0.0,
             frame: 0,
             detectors: PlayerDetectors::default(),
+            pdas: Default::default(),
             global_ms: 0,
             hit_sound_lists: [0; TYPE_COUNT],
             body_events: Vec::new(),
