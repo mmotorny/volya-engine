@@ -255,8 +255,7 @@ impl ItemList {
                     let Some(a) = self.first_free(size, None) else {
                         return Err(io::Error::other(format!(
                             "{}: no room for item {}",
-                            self.desc.kind.element(),
-                            items[0]
+                            self.desc.element, items[0]
                         )));
                     };
                     self.cells.push(CellItem {

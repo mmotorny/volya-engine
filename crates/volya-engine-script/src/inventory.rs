@@ -1169,8 +1169,7 @@ fn offered(c: &mut Call, id: u16) -> Result<Vec<u16>, String> {
     let allowed = |item: &InventoryItem| {
         let section = cp1251::encode(&item.config.section)
             .unwrap_or_else(|| item.config.section.as_bytes().to_vec());
-        // Which part of the trade parameters is unestablished: the sell
-        // part here (our choice).
+        // The sell part's item lists (docs/behavior/trade-lists.md 2.2).
         let by_lists = trade::item_factors(&own.sell, &defaults.sell, &section).is_some();
         let dead = health(&object) <= 0.0;
         if object.kinds.has(Kinds::STALKER) {
@@ -1969,6 +1968,79 @@ impl Scripts {
     /// The inventories, shared.
     pub fn inventories(&self) -> Result<Rc<RefCell<Inventories>>, Error> {
         Ok(self.inventory_context()?.state)
+    }
+
+    /// The items owner `owner` offers for trade (3.4), in its order, its
+    /// inventory made on first need: what the trade window lists
+    /// (docs/behavior/trade-lists.md 2).
+    pub fn trade_offered(&mut self, owner: u16) -> Result<Vec<u16>, Error> {
+        let ctx = self.inventory_context()?;
+        let system = ctx.system();
+        let mut objects = ctx.objects.borrow_mut();
+        let mut state = ctx.state.borrow_mut();
+        let mut call = Call {
+            ctx: &ctx,
+            objects: &mut objects,
+            state: &mut state,
+            system,
+        };
+        let offered = offered(&mut call, owner);
+        drop(call);
+        offered.map_err(|m| self.stop_with(m))
+    }
+
+    /// The maximum weight stored in character `id`'s inventory
+    /// (docs/behavior/trade-lists.md 3.1 *M*; character-items.md 4): the
+    /// trader's section's `max_item_mass` × 1000; a stalker's section's
+    /// `inv_max_weight` when present; else `[inventory] max_weight`, as the
+    /// inventory is made (and when a section lacks its key: our choice).
+    /// The worn outfit's addition is not part of it (trade-lists.md 3.1:
+    /// whether it counts there is unestablished).
+    pub fn trade_max_weight(&mut self, id: u16) -> Result<f32, Error> {
+        let ctx = self.inventory_context()?;
+        let system = ctx.system();
+        let objects = ctx.objects.borrow();
+        let base = InventoryConfig::read(&system)
+            .map_err(|e| self.stop_with(ctx.failed_check("CInventory", &e.to_string())))?
+            .max_weight;
+        let Some(object) = objects.get(id) else {
+            return Ok(base);
+        };
+        let section = section_of(object).unwrap_or_default();
+        let float = |key: &str| system.get(&section, key).flatten().map(value::float);
+        Ok(if is_trader(object) {
+            float("max_item_mass").map_or(base, |m| m * 1000.0)
+        } else if object.kinds.has(Kinds::STALKER) {
+            float("inv_max_weight").unwrap_or(base)
+        } else {
+            base
+        })
+    }
+
+    /// Whether item section `section` is in character `id`'s own buy item
+    /// list or the default one (script API R 5.3): the first condition of
+    /// the trade window's acceptance test (docs/behavior/trade-lists.md
+    /// 3.1 item 1). A character without trade parameters has empty lists.
+    pub fn trade_buy_listed(&mut self, id: u16, section: &str) -> Result<bool, Error> {
+        let ctx = self.inventory_context()?;
+        let system = ctx.system();
+        let mut objects = ctx.objects.borrow_mut();
+        let mut state = ctx.state.borrow_mut();
+        let call = Call {
+            ctx: &ctx,
+            objects: &mut objects,
+            state: &mut state,
+            system,
+        };
+        let own = (call.objects.get(id))
+            .and_then(|o| o.owner.as_ref())
+            .map(|o| o.trade.clone())
+            .unwrap_or_default();
+        let defaults = default_trade(&call);
+        drop(call);
+        let defaults = defaults.map_err(|m| self.stop_with(m))?;
+        let section = cp1251::encode(section).unwrap_or_else(|| section.as_bytes().to_vec());
+        Ok(trade::item_factors(&own.buy, &defaults.buy, &section).is_none())
     }
 
     /// The error of a failed engine call: fatal when it stopped the state.

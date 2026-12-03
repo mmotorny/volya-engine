@@ -9,13 +9,31 @@
 //! ([`crate::talk_window::screen`]); the characters' trades it starts and
 //! stops are [`crate::core::trade`]'s.
 //!
-//! **What waits for other systems**: the four item lists, their captions'
-//! phrases and the keys and clicks on items are TR-2's (#1481); the item
-//! panel in `desc_static` TR-3's (#1482); the deal (the trade button's
-//! action), the prices, totals, money texts and money messages PS-9's
-//! (#256); the panels' values the characters scope's (#279).
+//! **The item lists** ([`lists`], trade-lists.md, TR-2): the bag lists
+//! filled with what each side offers, the marks, the captions' phrases,
+//! selection, double click and drag and drop between a bag list and its
+//! offer, the refresh of a side whose inventory changed. **The item
+//! panel** ([`item_panel`], trade-item-panel.md, TR-3) shows the selected
+//! item. What the window reads of the characters comes through
+//! [`TradeSides`].
+//!
+//! **Input.** The talk screen passes the mouse to the window
+//! ([`TradeWindow::mouse`]); touch and a gamepad reach it through the
+//! cursor controls, as the talk window's (the stick moves the cursor, a
+//! press or the gamepad's south is the left button, held for drags, the
+//! touch controls' Right-click or the gamepad's west the right one). Keys
+//! act on no item (trade-lists.md 4.4).
+//!
+//! **What waits for other systems**: the deal (the trade button's
+//! action), the prices, totals, money texts and money messages, and what
+//! the lists do after a deal (trade-lists.md 7) are PS-9's (#1464); the
+//! panels' values the characters scope's (#279).
 
+pub mod item_panel;
 pub mod layout;
+pub mod lists;
+#[cfg(test)]
+mod lists_tests;
 #[cfg(test)]
 pub(crate) mod tests;
 
@@ -23,28 +41,110 @@ use std::io;
 
 use serde::Serialize;
 
+use crate::core::character::inventory::Inventory;
 use crate::core::vfs::Vfs;
-use crate::data::GameData;
+use crate::data::{GameData, encode};
 use crate::draw::Ctx;
 use crate::scene::Scene;
 use crate::talk_window::{Character, Panel, PanelState, Standing, draw_panel, draw_static};
+use item_panel::{ItemPanel, PanelLayout};
 use layout::Layout;
-use volya_engine_formats::ui::Resolution;
-use volya_engine_formats::ui::layout::Rect;
+use lists::{PARTNER, PLAYER, TradeLists, counterpart, side};
+use volya_engine_formats::text::layout::TextBox;
+use volya_engine_formats::ui::layout::{HAlign, Rect, VAlign};
+use volya_engine_formats::ui::{Color, Resolution};
 
 /// The string key of the partner's offer caption's first phrase (7.2).
 pub const PARTNER_ITEMS: &str = "ui_st_opponent_items";
 /// The trade button and the leave button (5).
 pub const TRADE_BUTTON: usize = 0;
 pub const LEAVE_BUTTON: usize = 1;
+/// Alpha of the drag picture (`inv` 5.3).
+const DRAG_ALPHA: u8 = 0xAA;
+
+/// What the trade window reads of the characters (trade-lists.md 2, 3;
+/// trade-item-panel.md 4).
+pub trait TradeSides {
+    /// Character `id`'s inventory (script API S 2.2), `None` before it is
+    /// made.
+    fn inventory(&self, id: u16) -> Option<Inventory>;
+    /// The items character `id` offers for trade (S 3.4), in S 3.4's
+    /// order.
+    fn offered(&mut self, id: u16) -> io::Result<Vec<u16>>;
+    /// Whether item section `section` is in character `id`'s own buy item
+    /// list or the default one (script API R 5.3).
+    fn buy_listed(&mut self, id: u16, section: &str) -> io::Result<bool>;
+    /// The maximum weight stored in character `id`'s inventory
+    /// (trade-lists.md 3.1 *M*).
+    fn max_weight(&mut self, id: u16) -> io::Result<f32>;
+    /// The weapon parameter functions for weapon section `section`
+    /// (script API EP 2.5): rate of fire, accuracy, damage, handling.
+    fn weapon_parameters(&mut self, section: &str) -> io::Result<[f32; 4]>;
+}
+
+/// No characters: nothing offered, nothing made.
+pub struct NoSides;
+
+impl TradeSides for NoSides {
+    fn inventory(&self, _: u16) -> Option<Inventory> {
+        None
+    }
+
+    fn offered(&mut self, _: u16) -> io::Result<Vec<u16>> {
+        Ok(Vec::new())
+    }
+
+    fn buy_listed(&mut self, _: u16, _: &str) -> io::Result<bool> {
+        Ok(false)
+    }
+
+    fn max_weight(&mut self, _: u16) -> io::Result<f32> {
+        Ok(0.0)
+    }
+
+    fn weapon_parameters(&mut self, _: &str) -> io::Result<[f32; 4]> {
+        Ok([0.0; 4])
+    }
+}
+
+/// The mouse as the window takes it (trade-lists.md 9).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Mouse {
+    Move([f32; 2]),
+    /// A press: the right button's, or the left's (`double` the second
+    /// press of a double click, title-menu.md 4.4).
+    Press {
+        right: bool,
+        double: bool,
+    },
+    /// The left button's release.
+    Release,
+    Wheel {
+        up: bool,
+    },
+}
+
+/// A drag (trade-lists.md 4.3, `inv` 5.3).
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Drag {
+    list: usize,
+    item: u16,
+    /// From the cursor to the cell item's top-left when it began, whole
+    /// units.
+    offset: [f32; 2],
+}
 
 /// The trade window.
 pub struct TradeWindow {
     layout: Layout,
+    panel_layout: PanelLayout,
     shown: bool,
     /// The trades set up (7.2): the player character's and the one its
     /// trade records as its partner.
     trades: Option<[u16; 2]>,
+    /// The characters whose items are listed: the player character and
+    /// the talk partner (7.2; trade-lists.md 3.1).
+    characters: Option<[u16; 2]>,
     /// The left panel (the player character) and the right (the partner).
     panels: [Panel; 2],
     /// The partner's offer caption's first phrase (7.2).
@@ -53,29 +153,55 @@ pub struct TradeWindow {
     trading: bool,
     /// The buttons' looks (pda-controls.md 4).
     looks: [&'static str; 2],
+    lists: TradeLists,
+    /// Each side's items at the last set-up or update (trade-lists.md 6).
+    seen: [Vec<u16>; 2],
+    /// The selected cell item, by the item it shows (trade-lists.md 5.1).
+    selected: Option<u16>,
+    item_panel: ItemPanel,
+    cursor: [f32; 2],
+    left_held: bool,
+    drag: Option<Drag>,
 }
 
 impl TradeWindow {
-    /// The window of a level, its layout read for `resolution` (1).
+    /// The window of a level, its layout and its item panel's read for
+    /// `resolution` (1; trade-item-panel.md 1).
     pub fn load(tree: &dyn Vfs, data: &GameData, resolution: Resolution) -> io::Result<Self> {
-        Ok(Self::new(Layout::load(tree, data, resolution)?))
+        let layout = Layout::load(tree, data, resolution)?;
+        let panel = PanelLayout::load(tree, data, resolution, layout.description.rect)?;
+        Ok(Self::new(layout, panel))
     }
 
-    /// The window of `layout`, hidden, with nothing set up (1).
-    pub fn new(layout: Layout) -> Self {
+    /// The window of `layout` with the item panel of `panel_layout`,
+    /// hidden, with nothing set up (1).
+    pub fn new(layout: Layout, panel_layout: PanelLayout) -> Self {
         Self {
+            lists: TradeLists::new(layout.lists),
             layout,
+            panel_layout,
             shown: false,
             trades: None,
+            characters: None,
             panels: Default::default(),
             partner_caption: None,
             trading: false,
             looks: ["e"; 2],
+            seen: Default::default(),
+            selected: None,
+            item_panel: ItemPanel::default(),
+            cursor: [512.0, 384.0],
+            left_held: false,
+            drag: None,
         }
     }
 
     pub fn layout(&self) -> &Layout {
         &self.layout
+    }
+
+    pub fn panel_layout(&self) -> &PanelLayout {
+        &self.panel_layout
     }
 
     pub fn is_shown(&self) -> bool {
@@ -91,29 +217,46 @@ impl TradeWindow {
     /// The set-up (7.2) for `player`, the player character, and
     /// `partner`, the talk partner, with `trades`, the player character's
     /// trade and its recorded partner's: the partner's offer caption, the
-    /// panels filled (4).
+    /// panels filled (4), the lists emptied and the bag lists filled
+    /// (trade-lists.md 2.1).
     pub fn set_up(
         &mut self,
         data: &GameData,
         player: &Character,
         partner: &Character,
         trades: [u16; 2],
-    ) {
-        // TODO(#1481): the caption's drawing and the other phrases; the
-        // items listed in the bag lists (TR-2).
+        sides: &mut dyn TradeSides,
+    ) -> io::Result<()> {
         self.partner_caption = Some(data.strings.get(PARTNER_ITEMS).to_owned());
         self.panels[0].fill(data, player);
         self.panels[1].fill(data, partner);
         self.trades = Some(trades);
-        // TODO(#256): the totals and the money texts (PS-9).
+        // 7.2 item 3: which character's items the partner's bag lists when
+        // the recorded partner is not the talk partner is disputed; the
+        // talk partner's here, the same with the shipped talks.
+        let characters = [player.id, partner.id];
+        self.characters = Some(characters);
+        self.lists.clear();
+        // TODO(#1464): the totals and the money texts (PS-9).
+        for s in [PLAYER, PARTNER] {
+            self.lists.inventories[s] = sides.inventory(characters[s]);
+            self.seen[s] = lists::item_ids(self.lists.inventory(s));
+        }
+        for s in [PLAYER, PARTNER] {
+            self.lists.fill(sides, s, characters[s], partner.id)?;
+        }
+        Ok(())
     }
 
-    /// Showing (7.3): shown and enabled; the buttons' looks reset.
+    /// Showing (7.3): shown and enabled; no item selected; the buttons'
+    /// looks reset.
     pub fn show(&mut self) {
-        // TODO(#1482): no item selected; TODO(#256): a pending money
-        // message forgotten.
+        // TODO(#1464): a pending money message forgotten.
         self.shown = true;
         self.looks = ["e"; 2];
+        self.deselect();
+        self.left_held = false;
+        self.drag = None;
     }
 
     /// Records that trading started (8.2).
@@ -122,11 +265,14 @@ impl TradeWindow {
     }
 
     /// Hiding (9.3 item 2): hidden and disabled; whether trading had
-    /// started, which the hide stops (item 3).
+    /// started, which the hide stops (item 3); the four lists emptied
+    /// (item 5).
     pub fn hide(&mut self) -> bool {
-        // TODO(#256): the money messages removed (item 4); TODO(#1481): the
-        // four lists emptied (item 5).
+        // TODO(#1464): the money messages removed (item 4).
         self.shown = false;
+        self.lists.clear();
+        self.drag = None;
+        self.left_held = false;
         std::mem::take(&mut self.trading)
     }
 
@@ -140,23 +286,227 @@ impl TradeWindow {
         self.looks = looks;
     }
 
-    /// The window's update (10): its elements', the panels' refresh among
-    /// them (`TW` 5). The camera turn is the caller's.
+    /// The window's update (10) on frame number `frame`, `dt` seconds after
+    /// the last: each side whose inventory changed refreshed
+    /// (trade-lists.md 6), then its elements', the panels' refresh among
+    /// them (`TW` 5) and the item panel's bars (trade-item-panel.md 3.4).
+    /// The camera turn is the caller's.
     pub fn update(
         &mut self,
         data: &GameData,
         frame: u64,
+        dt: f32,
         lookup: &dyn Fn(u16) -> Option<Standing>,
-    ) {
-        // TODO(#256): the prices refreshed; an expired money message
-        // removed (PS-9).
+        sides: &mut dyn TradeSides,
+    ) -> io::Result<()> {
+        // TODO(#1464): an expired money message removed (PS-9).
+        self.refresh(sides)?;
         let player = self.trades.map(|[p, _]| p);
         crate::talk_window::update_panels(&mut self.panels, data, player, frame, lookup);
+        self.item_panel.update(&self.panel_layout, dt);
+        Ok(())
+    }
+
+    /// trade-lists.md 6: a side whose items differ from the last update's
+    /// has its bag list and offer emptied, then the totals refreshed, then
+    /// its bag list filled again, the player character's side first.
+    // TODO(#1943): the inventories' frame change stamps (S 2.2) in place of
+    // the comparison of their items.
+    fn refresh(&mut self, sides: &mut dyn TradeSides) -> io::Result<()> {
+        let Some(characters) = self.characters else {
+            return Ok(());
+        };
+        let mut changed = [false; 2];
+        for s in [PLAYER, PARTNER] {
+            let inv = sides.inventory(characters[s]);
+            let ids = lists::item_ids(inv.as_ref());
+            changed[s] = ids != self.seen[s];
+            self.seen[s] = ids;
+            self.lists.inventories[s] = inv;
+        }
+        if changed == [false; 2] {
+            return Ok(());
+        }
+        for s in [PLAYER, PARTNER] {
+            if changed[s] {
+                self.lists.clear_side(s);
+                if self.drag.is_some_and(|d| side(d.list) == s) {
+                    self.drag = None;
+                }
+            }
+        }
+        // TODO(#1464): the totals refreshed (PS-9).
+        for s in [PLAYER, PARTNER] {
+            if changed[s] {
+                self.lists
+                    .fill(sides, s, characters[s], characters[PARTNER])?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Selects the cell item of list `list` showing `id` (trade-lists.md
+    /// 5): when the selection changes, the item panel is given its item
+    /// (trade-item-panel.md 6).
+    fn select(
+        &mut self,
+        data: &GameData,
+        sides: &mut dyn TradeSides,
+        list: usize,
+        id: u16,
+    ) -> io::Result<()> {
+        // TODO(#1937): whether a cell item a refresh made anew for the
+        // selected item is a new selection; here it is the same.
+        if self.selected == Some(id) {
+            return Ok(());
+        }
+        self.selected = Some(id);
+        let Some(item) = self.lists.inventory(side(list)).and_then(|i| i.item(id)) else {
+            self.item_panel.clear();
+            return Ok(());
+        };
+        let mut weapon = |section: &str| sides.weapon_parameters(section);
+        self.item_panel.fill(data, item, &mut weapon)?;
+        // TODO(#1464): "n RU" in `static_cost`, the price of the item from
+        // the partner's trade for side `side(list)` (trade-item-panel.md
+        // 3.3, trade-lists.md 5.2).
+        Ok(())
+    }
+
+    /// No item selected: the panel given no item (trade-item-panel.md 6).
+    fn deselect(&mut self) {
+        self.selected = None;
+        self.item_panel.clear();
+    }
+
+    /// The partner whose acceptance the player character's moves ask
+    /// (trade-lists.md 3.1).
+    fn partner(&self) -> u16 {
+        self.characters.map_or(0, |c| c[PARTNER])
+    }
+
+    /// One mouse event on the shown window (trade-lists.md 4, 5, 9).
+    pub fn mouse(
+        &mut self,
+        data: &GameData,
+        sides: &mut dyn TradeSides,
+        e: Mouse,
+    ) -> io::Result<()> {
+        if !self.shown {
+            return Ok(());
+        }
+        match e {
+            Mouse::Move(p) => {
+                self.cursor = p;
+                // 4.3: moving with the left button held over a cell item
+                // selects it and starts dragging it.
+                if self.left_held
+                    && self.drag.is_none()
+                    && let Some((l, i)) = self.lists.cell_at(p)
+                {
+                    let id = self.lists.lists[l].cells[i].item();
+                    let r = self.lists.lists[l].cell_rect(i);
+                    self.select(data, sides, l, id)?;
+                    self.drag = Some(Drag {
+                        list: l,
+                        item: id,
+                        offset: [(r.x - p[0]).trunc(), (r.y - p[1]).trunc()],
+                    });
+                }
+            }
+            Mouse::Press { right, double } => {
+                if !right {
+                    self.left_held = true;
+                }
+                let Some((l, i)) = self.lists.cell_at(self.cursor) else {
+                    return Ok(());
+                };
+                let id = self.lists.lists[l].cells[i].item();
+                self.select(data, sides, l, id)?;
+                // 4.2: a double click then makes the move from its list.
+                if !right && double {
+                    let partner = self.partner();
+                    (self.lists).try_move(sides, partner, l, counterpart(l), id)?;
+                }
+            }
+            Mouse::Release => {
+                self.left_held = false;
+                if let Some(d) = self.drag.take() {
+                    self.drop_dragged(data, sides, d)?;
+                }
+            }
+            Mouse::Wheel { up } => {
+                if let Some(l) = self.lists.list_at(self.cursor)
+                    && self.lists.lists[l].bar_shown()
+                {
+                    self.lists.lists[l].scroll_by(if up { -1 } else { 1 });
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// The left release of a drag (4.3): the dragged cell item selected,
+    /// then by its list and the list under the cursor.
+    fn drop_dragged(
+        &mut self,
+        data: &GameData,
+        sides: &mut dyn TradeSides,
+        d: Drag,
+    ) -> io::Result<()> {
+        if self.lists.lists[d.list].find(d.item).is_none() {
+            return Ok(());
+        }
+        self.select(data, sides, d.list, d.item)?;
+        let Some(t) = self.lists.list_at(self.cursor) else {
+            return Ok(());
+        };
+        if t == d.list {
+            let p = self.cursor;
+            let picture = [p[0] + d.offset[0], p[1] + d.offset[1]];
+            let at = self.lists.lists[t].cell_of(picture);
+            return self.lists.place_at(t, d.item, at);
+        }
+        let partner = self.partner();
+        self.lists.try_move(sides, partner, d.list, t, d.item)?;
+        Ok(())
+    }
+
+    /// The rectangle of the cell item holding `id` in list `list`.
+    pub fn cell_rect(&self, list: usize, id: u16) -> Option<Rect> {
+        let l = &self.lists.lists[list];
+        l.find(id).map(|i| l.cell_rect(i))
+    }
+
+    /// The gamepad cursor's targets: every cell item shown (its part
+    /// inside its list) and the two buttons.
+    pub fn cursor_targets(&self) -> Vec<Rect> {
+        if !self.shown {
+            return Vec::new();
+        }
+        let mut t = Vec::new();
+        for l in &self.lists.lists {
+            let lr = l.desc.rect;
+            for i in 0..l.cells.len() {
+                let r = l.cell_rect(i);
+                let x0 = r.x.max(lr.x);
+                let y0 = r.y.max(lr.y);
+                let x1 = (r.x + r.width).min(lr.x + lr.width);
+                let y1 = (r.y + r.height).min(lr.y + lr.height);
+                if x1 > x0 && y1 > y0 {
+                    t.push(Rect::new(x0, y0, x1 - x0, y1 - y0));
+                }
+            }
+        }
+        t.extend([TRADE_BUTTON, LEAVE_BUTTON].map(|i| self.layout.buttons[i].rect));
+        t
     }
 
     /// Draws the shown window: its children in attachment order (2), each
-    /// picture with its panel, each bag with its money static, each offer
-    /// background, `desc_static`, then the buttons.
+    /// picture with its panel, each bag with its money static and its bag
+    /// list, each offer background with its caption and its offer,
+    /// `desc_static` with the item panel, then the buttons; the drag
+    /// picture over them.
     pub fn draw(&self, ctx: &mut Ctx, s: &mut Scene) -> io::Result<()> {
         if !self.shown {
             return Ok(());
@@ -184,7 +534,7 @@ impl TradeWindow {
             let layer = format!("trade {side} panel");
             draw_panel(ctx, s, &l.panels[i], &self.panels[i], &layer)?;
         }
-        // TODO(#256): the money statics' texts; TODO(#1481): the lists.
+        // TODO(#1464): the money statics' texts.
         for (i, side) in ["our", "others"].iter().enumerate() {
             draw_static(
                 ctx,
@@ -196,22 +546,122 @@ impl TradeWindow {
             )?;
             let layer = format!("trade {side} money_static");
             draw_static(ctx, s, &layer, &l.money[i], None, None)?;
+            self.draw_list(ctx, s, i)?;
         }
-        // TODO(#256): the offers' captions (the multi-text statics).
         for (i, offer) in l.offers.iter().enumerate() {
             draw_static(ctx, s, &format!("trade static {i}"), offer, None, None)?;
+            self.draw_caption(ctx, s, i)?;
+            self.draw_list(ctx, s, i + 2)?;
         }
-        // TODO(#1482): the item panel.
         draw_static(ctx, s, "trade desc_static", &l.description, None, None)?;
+        self.item_panel.draw(ctx, s, &self.panel_layout)?;
         for (i, b) in l.buttons.iter().enumerate() {
             let layer = format!("trade button {i}");
             crate::dialog::draw_button(ctx, s, &layer, &b.desc, b.rect, self.looks[i])?;
         }
+        self.draw_drag(ctx, s)
+    }
+
+    /// List `i` (trade-lists.md 1.2): its cells and cell items, the marked
+    /// ones tinted (3.2).
+    fn draw_list(&self, ctx: &mut Ctx, s: &mut Scene, i: usize) -> io::Result<()> {
+        let Some(inv) = self.lists.inventory(side(i)) else {
+            return Ok(());
+        };
+        let list = &self.lists.lists[i];
+        let name = format!("trade list {i}");
+        let tint = |c: &crate::inventory_screen::list::CellItem| {
+            if self.lists.marked.contains(&c.item()) {
+                lists::MARK
+            } else {
+                Color::WHITE
+            }
+        };
+        let scroll = &self.layout.scroll;
+        crate::inventory_screen::draw_cells(ctx, s, &name, list, inv, scroll, tint)
+    }
+
+    /// Offer `i`'s caption (trade-lists.md 8): its phrases, each a text at
+    /// the caption's top-left plus its own (`x`, `y`), placed left and top
+    /// (believed). The partner's first phrase is the set-up's.
+    fn draw_caption(&self, ctx: &mut Ctx, s: &mut Scene, i: usize) -> io::Result<()> {
+        let c = self.layout.captions[i];
+        for (k, p) in self.layout.phrases.iter().enumerate() {
+            let bytes = match (i, k) {
+                (1, 0) if self.partner_caption.is_some() => {
+                    encode(self.partner_caption.as_deref().unwrap_or_default())
+                }
+                // TODO(#1464): the third phrase, the offer's total (PS-9).
+                _ => match p.text.key.as_deref() {
+                    Some(key) => ctx.data.text(key),
+                    None => continue,
+                },
+            };
+            if bytes.is_empty() {
+                continue;
+            }
+            let b = TextBox {
+                rect: Rect::new(c.x + p.x, c.y + p.y, p.width, c.height),
+                offset: (0.0, 0.0),
+                align: HAlign::Left,
+                vert_align: VAlign::Top,
+                complex: false,
+                color: p.text.color,
+                line_gap: 0.0,
+            };
+            let font = p
+                .text
+                .font
+                .unwrap_or(volya_engine_formats::text::font::UiFont::DEFAULT);
+            ctx.text(
+                s,
+                &format!("trade caption {i} phrase {k}"),
+                &bytes,
+                &b,
+                font,
+            )?;
+        }
         Ok(())
+    }
+
+    /// The drag picture following the cursor (4.3, `inv` 5.3): the cell
+    /// item's icon at its size, as the inventory screen's.
+    fn draw_drag(&self, ctx: &mut Ctx, s: &mut Scene) -> io::Result<()> {
+        let Some(d) = &self.drag else {
+            return Ok(());
+        };
+        let list = &self.lists.lists[d.list];
+        let (Some(i), Some(item)) = (
+            list.find(d.item),
+            self.lists
+                .inventory(side(d.list))
+                .and_then(|v| v.item(d.item)),
+        ) else {
+            return Ok(());
+        };
+        let r = list.cell_rect(i);
+        let at = Rect::new(
+            self.cursor[0] + d.offset[0],
+            self.cursor[1] + d.offset[1],
+            r.width,
+            r.height,
+        );
+        let color = Color::rgba(255, 255, 255, DRAG_ALPHA);
+        crate::inventory_screen::draw_icon(ctx, s, "trade drag", item, at, color)
     }
 
     /// What tests observe.
     pub fn state(&self) -> TradeState {
+        let list = |i: usize| -> Vec<CellState> {
+            let l = &self.lists.lists[i];
+            (l.cells.iter())
+                .map(|c| CellState {
+                    items: c.items.clone(),
+                    cell: c.cell,
+                    marked: self.lists.marked.contains(&c.item()),
+                })
+                .collect()
+        };
         TradeState {
             shown: self.shown,
             trading: self.trading,
@@ -219,8 +669,21 @@ impl TradeWindow {
             partner_caption: self.partner_caption.clone(),
             panels: self.panels.iter().map(PanelState::of).collect(),
             looks: self.looks,
+            lists: (0..4).map(list).collect(),
+            selected: self.selected,
+            item_panel: self.item_panel.state(),
+            dragging: self.drag.map(|d| d.item),
         }
     }
+}
+
+/// A cell item as tests see it.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct CellState {
+    /// Its own item first, then the items grouped in it.
+    pub items: Vec<u16>,
+    pub cell: (usize, usize),
+    pub marked: bool,
 }
 
 /// The window as tests see it.
@@ -232,4 +695,9 @@ pub struct TradeState {
     pub partner_caption: Option<String>,
     pub panels: Vec<PanelState>,
     pub looks: [&'static str; 2],
+    /// The four lists (trade-lists.md 1.1 order).
+    pub lists: Vec<Vec<CellState>>,
+    pub selected: Option<u16>,
+    pub item_panel: Option<item_panel::PanelState>,
+    pub dragging: Option<u16>,
 }

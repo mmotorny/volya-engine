@@ -43,7 +43,7 @@ use crate::scene::Scene;
 use volya_engine_formats::ui::layout::Rect;
 
 use super::{Character, TalkState, TalkWindow};
-use crate::trade_window::{LEAVE_BUTTON, TRADE_BUTTON, TradeState, TradeWindow};
+use crate::trade_window::{LEAVE_BUTTON, Mouse, TRADE_BUTTON, TradeSides, TradeState, TradeWindow};
 
 /// The portion given when the talk window is shown (6).
 pub const TALK_SHOWN: &str = "ui_talk";
@@ -195,21 +195,28 @@ impl TalkScreen {
     /// hidden (`ui_talk_hide`), the trade window set up (7.2), shown
     /// (`ui_trade`, 7.3), trading started (8.2). Bringing it to the top
     /// changes nothing (step 5); the trader's sound (step 6) is the
-    /// caller's. Nothing without a talk start.
-    pub fn switch_to_trade(&mut self, data: &GameData, recorded: u16) {
+    /// caller's. Nothing without a talk start. `sides` gives the
+    /// characters' items (trade-lists.md 2).
+    pub fn switch_to_trade(
+        &mut self,
+        data: &GameData,
+        recorded: u16,
+        sides: &mut dyn TradeSides,
+    ) -> io::Result<()> {
         let Some((player, partner)) = &self.speakers else {
-            return;
+            return Ok(());
         };
         self.window.set_shown(false);
         self.portions.push(TALK_HIDDEN);
         let trades = [player.id, recorded];
-        self.trade.set_up(data, player, partner, trades);
+        self.trade.set_up(data, player, partner, trades, sides)?;
         self.portions.push(TRADE_SHOWN);
         self.trade.show();
         self.armed = None;
         self.grab = None;
         self.trade.set_trading();
         self.trading.push(Trading::Started(trades));
+        Ok(())
     }
 
     /// Message 52 (3.4; trade-window.md 9.1): the talk window shown again
@@ -307,13 +314,11 @@ impl TalkScreen {
     }
 
     /// The gamepad cursor's targets: the question captions shown and the
-    /// trade button; while trading, the trade window's two buttons.
+    /// trade button; while trading, the trade window's cell items and
+    /// buttons.
     pub fn cursor_targets(&self) -> Vec<Rect> {
         if self.trade.is_shown() {
-            return [TRADE_BUTTON, LEAVE_BUTTON]
-                .into_iter()
-                .filter_map(|i| self.trade.button_rect(i))
-                .collect();
+            return self.trade.cursor_targets();
         }
         let w = &self.window;
         (0..w.question_count())
@@ -324,7 +329,9 @@ impl TalkScreen {
 
     /// One frame's input while the screen is open (3): `paused` the game's
     /// pause, `use_pressed` a press of the key bound to `use`, `now` the
-    /// engine clock for the arrows' repeat.
+    /// engine clock for the arrows' repeat; `sides` the characters the
+    /// trade window's lists read (trade-lists.md 3, 4).
+    #[allow(clippy::too_many_arguments)]
     pub fn input(
         &mut self,
         data: &GameData,
@@ -333,10 +340,11 @@ impl TalkScreen {
         use_pressed: bool,
         paused: bool,
         now: u64,
-    ) -> Asked {
+        sides: &mut dyn TradeSides,
+    ) -> io::Result<Asked> {
         let mut asked = Asked::default();
         if !self.open {
-            return asked;
+            return Ok(asked);
         }
         let special = self.window.special_mode;
         // 3.1 item 1: `use` closes the screen, also while paused; with a
@@ -344,8 +352,9 @@ impl TalkScreen {
         if use_pressed && !special {
             self.close();
             asked.closed = true;
-            return asked;
+            return Ok(asked);
         }
+        let trading = self.trade.is_shown();
         for e in dialog::events(data, input) {
             match e {
                 // 3.2: not taken by the screen (always, but with a
@@ -355,20 +364,15 @@ impl TalkScreen {
                     if paused || !special {
                         self.close();
                         asked.closed = true;
-                        return asked;
+                        return Ok(asked);
                     }
                 }
                 Ev::Key { key, pressed: true } if keys.use_keys.contains(&key) => {}
                 // 3.1 item 2, 3.4: nothing else while paused or disabled.
                 _ if paused || !self.enabled => {}
                 // trade-window.md 10: while it shows, the mouse reaches
-                // its elements; the hidden talk window gets none.
-                // TODO(#1481): the lists' presses, drags and wheel.
-                Ev::Move(p) if self.trade.is_shown() => self.cursor = p,
-                Ev::Press { .. } if self.trade.is_shown() => {
-                    self.armed = self.target_at(self.cursor);
-                }
-                Ev::Wheel { .. } if self.trade.is_shown() => {}
+                // its elements (below); the hidden talk window gets none.
+                Ev::Move(_) | Ev::Press { .. } | Ev::Release | Ev::Wheel { .. } if trading => {}
                 Ev::Move(p) => self.moved(p),
                 Ev::Press { .. } => self.pressed(),
                 Ev::Release => self.released(&mut asked),
@@ -376,12 +380,62 @@ impl TalkScreen {
                 _ => {}
             }
         }
+        if trading && !paused && self.enabled {
+            self.trade_mouse(data, input, sides, &mut asked)?;
+        }
         let held = dialog::left_held(input);
         if !paused && held {
             self.held(now);
         }
         self.update_looks(held);
-        asked
+        Ok(asked)
+    }
+
+    /// The mouse while the trade window shows (trade-window.md 5, 10;
+    /// trade-lists.md 9), in order: its buttons armed and clicked as the
+    /// talk window's, everything passed to the window. A click on the
+    /// leave button hides it, and the rest of the frame's mouse goes to
+    /// the talk window's next frame.
+    fn trade_mouse(
+        &mut self,
+        data: &GameData,
+        input: &crate::core::input::Input,
+        sides: &mut dyn TradeSides,
+        asked: &mut Asked,
+    ) -> io::Result<()> {
+        use crate::core::input::{Action, Control, MouseButton, ui_from_normalized};
+        for a in input.actions() {
+            if !self.trade.is_shown() {
+                break;
+            }
+            let e = match *a {
+                Action::Cursor { to } => {
+                    self.cursor = ui_from_normalized(to);
+                    Mouse::Move(self.cursor)
+                }
+                Action::Press {
+                    control: Control::Mouse(b @ (MouseButton::Left | MouseButton::Right)),
+                    double,
+                } => {
+                    let right = b == MouseButton::Right;
+                    if !right {
+                        self.armed = self.target_at(self.cursor);
+                    }
+                    Mouse::Press { right, double }
+                }
+                Action::Release {
+                    control: Control::Mouse(MouseButton::Left),
+                } => {
+                    self.trade.mouse(data, sides, Mouse::Release)?;
+                    self.released(asked);
+                    continue;
+                }
+                Action::Wheel { up } => Mouse::Wheel { up },
+                _ => continue,
+            };
+            self.trade.mouse(data, sides, e)?;
+        }
+        Ok(())
     }
 
     /// What the cursor is over: a question caption or the trade button;

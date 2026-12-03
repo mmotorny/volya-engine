@@ -153,9 +153,9 @@ enum In {
 
 /// A bar's drawn value (4.7).
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
-struct Bar {
+pub(crate) struct Bar {
     /// `None` when it was not drawn in the previous frame.
-    drawn: Option<f32>,
+    pub(crate) drawn: Option<f32>,
 }
 
 impl Bar {
@@ -163,7 +163,7 @@ impl Bar {
     /// (1 − `inertion`) · range · `dt` when drawn the frame before, else
     /// jumps to it. A bar at 0 or below drew nothing (its length was not
     /// positive), so it jumps.
-    fn set(&mut self, d: &BarDesc, v: f32, dt: f32) {
+    pub(crate) fn set(&mut self, d: &BarDesc, v: f32, dt: f32) {
         let v = v.clamp(d.min.min(d.max), d.max.max(d.min));
         self.drawn = Some(match self.drawn {
             Some(old) if (d.max - d.min) * old > 0.0 => {
@@ -227,7 +227,7 @@ pub struct InventoryScreen {
 }
 
 /// Item `id`'s grid icon: its texture rectangle in pixels (4.2).
-fn icon_rect(item: &InventoryItem) -> Option<Rect> {
+pub(crate) fn icon_rect(item: &InventoryItem) -> Option<Rect> {
     let g = item.config.inv_grid?;
     Some(Rect::new(
         g.x as f32 * ICON_PIXELS,
@@ -272,7 +272,7 @@ fn weight_line(data: &GameData, c: &CharacterState) -> String {
 }
 
 /// A float key of a section; missing, it is fatal (ltx-config.md 11).
-fn section_float(data: &GameData, section: &str, key: &str) -> io::Result<f32> {
+pub(crate) fn section_float(data: &GameData, section: &str, key: &str) -> io::Result<f32> {
     data.system
         .read(section, key)
         .map(crate::core::config::value::float)
@@ -280,13 +280,13 @@ fn section_float(data: &GameData, section: &str, key: &str) -> io::Result<f32> {
 
 /// A text key of a section, unquoted; missing, it is fatal (ltx-config.md
 /// 11).
-fn read_text<'a>(data: &'a GameData, section: &str, key: &str) -> io::Result<&'a str> {
+pub(crate) fn read_text<'a>(data: &'a GameData, section: &str, key: &str) -> io::Result<&'a str> {
     data.system
         .read(section, key)
         .map(|v| crate::core::config::value::unquote(v).trim())
 }
 
-fn section_text<'a>(data: &'a GameData, section: &str, key: &str) -> Option<&'a str> {
+pub(crate) fn section_text<'a>(data: &'a GameData, section: &str, key: &str) -> Option<&'a str> {
     data.system
         .get(section, key)
         .flatten()
@@ -1195,7 +1195,6 @@ impl InventoryScreen {
     ) -> io::Result<()> {
         let list = self.list(k);
         let name = k.element();
-        let start = s.sprites.len();
         let rect = list.desc.rect;
         if k == ListKind::Outfit {
             // 4.4: the character picture, nothing else.
@@ -1209,92 +1208,15 @@ impl InventoryScreen {
             ctx.part_stretched(s, &format!("{name} picture"), &id, rect)?;
             return Ok(());
         }
-        // Cell backgrounds over the visible part of the grid block.
-        let grid = ctx.assets.texture(ctx.tree, ctx.data, GRID, ctx.clock_ms)?;
-        let (gw, gh) = grid.size();
-        let texture = grid.id(0, false);
-        let (ox, oy) = list.origin();
-        let (cw, ch) = list.desc.cell;
-        let (sx, sy) = ctx.scale();
-        for r in 0..list.rows {
-            let y = oy + r as f32 * ch;
-            if y + ch <= rect.y || y >= rect.y + rect.height {
-                continue;
-            }
-            for col in 0..list.desc.cols {
-                let x = ox + col as f32 * cw;
-                let q = Quad {
-                    min: ((x * sx).round() - 0.5, (y * sy).round() - 0.5),
-                    max: (((x + cw) * sx).round() - 0.5, ((y + ch) * sy).round() - 0.5),
-                    uv_min: (GRID_RECT.x / gw as f32, GRID_RECT.y / gh as f32),
-                    uv_max: (
-                        (GRID_RECT.x + GRID_RECT.width) / gw as f32,
-                        (GRID_RECT.y + GRID_RECT.height) / gh as f32,
-                    ),
-                    color: Color::WHITE,
-                };
-                s.sprites
-                    .push(Sprite::picture(format!("{name} cell"), texture.clone(), &q));
-            }
-        }
-        for (i, cell) in list.cells.iter().enumerate() {
-            let Some(item) = c.inventory.item(cell.item()) else {
-                continue;
-            };
-            let r = list.cell_rect(i);
-            draw_icon(ctx, s, &format!("{name} item"), item, r, Color::WHITE)?;
-            draw_addons(ctx, s, &format!("{name} addon"), item, r)?;
-            let count = if is_ammunition(item) {
-                // Each box's rounds start at its `box_size` (how they change
-                // is dependent).
-                let rounds: i64 = cell
-                    .items
-                    .iter()
-                    .filter_map(|&id| c.inventory.item(id))
-                    .map(|b| {
-                        ctx.data
-                            .system
-                            .get(&b.config.section, "box_size")
-                            .flatten()
-                            .map_or(0, crate::core::config::value::int)
-                    })
-                    .sum();
-                Some(rounds.to_string())
-            } else if cell.items.len() >= 2 {
-                Some(format!("x{}", cell.items.len()))
-            } else {
-                None
-            };
-            if let Some(text) = count {
-                let b = TextBox {
-                    rect: r,
-                    offset: (0.0, 0.0),
-                    align: HAlign::Left,
-                    vert_align: VAlign::Top,
-                    complex: false,
-                    color: Color::WHITE,
-                    line_gap: 0.0,
-                };
-                ctx.text(
-                    s,
-                    &format!("{name} count"),
-                    text.as_bytes(),
-                    &b,
-                    volya_engine_formats::text::font::UiFont::DEFAULT,
-                )?;
-            }
-        }
-        s.clip_from(start, pixels(rect, ctx.scale()));
-        // TODO(#111): the bar's arrows and box; the wheel scrolls (3.2).
-        if list.bar_shown() {
-            let p = &self.layout.scroll;
-            let mut bar =
-                crate::options::widgets::ScrollBar::new(list.block_height(), rect.height, p.width);
-            bar.set(list.scroll as i32);
-            let br = Rect::new(rect.x + rect.width - p.width, rect.y, p.width, rect.height);
-            ctx.scroll_bar(s, &format!("{name} bar"), p, &bar, br)?;
-        }
-        Ok(())
+        draw_cells(
+            ctx,
+            s,
+            name,
+            list,
+            &c.inventory,
+            &self.layout.scroll,
+            |_| Color::WHITE,
+        )
     }
 
     /// The context menu (5.6): a frame window, its rows, the hovered one
@@ -1401,6 +1323,109 @@ impl InventoryScreen {
     }
 }
 
+/// An item list's cells (3.2, 4.2): their backgrounds and cell items, each
+/// icon multiplied by `tint` of its cell item (trade-lists.md 3.2), clipped
+/// to the list, and its scroll bar of `scroll` while shown. `inv` holds the
+/// items.
+pub(crate) fn draw_cells(
+    ctx: &mut Ctx,
+    s: &mut Scene,
+    name: &str,
+    list: &ItemList,
+    inv: &Inventory,
+    scroll: &volya_engine_formats::ui::options::ScrollBarProfile,
+    tint: impl Fn(&list::CellItem) -> Color,
+) -> io::Result<()> {
+    let start = s.sprites.len();
+    let rect = list.desc.rect;
+    // Cell backgrounds over the visible part of the grid block.
+    let grid = ctx.assets.texture(ctx.tree, ctx.data, GRID, ctx.clock_ms)?;
+    let (gw, gh) = grid.size();
+    let texture = grid.id(0, false);
+    let (ox, oy) = list.origin();
+    let (cw, ch) = list.desc.cell;
+    let (sx, sy) = ctx.scale();
+    for r in 0..list.rows {
+        let y = oy + r as f32 * ch;
+        if y + ch <= rect.y || y >= rect.y + rect.height {
+            continue;
+        }
+        for col in 0..list.desc.cols {
+            let x = ox + col as f32 * cw;
+            let q = Quad {
+                min: ((x * sx).round() - 0.5, (y * sy).round() - 0.5),
+                max: (((x + cw) * sx).round() - 0.5, ((y + ch) * sy).round() - 0.5),
+                uv_min: (GRID_RECT.x / gw as f32, GRID_RECT.y / gh as f32),
+                uv_max: (
+                    (GRID_RECT.x + GRID_RECT.width) / gw as f32,
+                    (GRID_RECT.y + GRID_RECT.height) / gh as f32,
+                ),
+                color: Color::WHITE,
+            };
+            s.sprites
+                .push(Sprite::picture(format!("{name} cell"), texture.clone(), &q));
+        }
+    }
+    for (i, cell) in list.cells.iter().enumerate() {
+        let Some(item) = inv.item(cell.item()) else {
+            continue;
+        };
+        let r = list.cell_rect(i);
+        draw_icon(ctx, s, &format!("{name} item"), item, r, tint(cell))?;
+        draw_addons(ctx, s, &format!("{name} addon"), item, r)?;
+        let count = if is_ammunition(item) {
+            // Each box's rounds start at its `box_size` (how they change
+            // is dependent).
+            let rounds: i64 = cell
+                .items
+                .iter()
+                .filter_map(|&id| inv.item(id))
+                .map(|b| {
+                    ctx.data
+                        .system
+                        .get(&b.config.section, "box_size")
+                        .flatten()
+                        .map_or(0, crate::core::config::value::int)
+                })
+                .sum();
+            Some(rounds.to_string())
+        } else if cell.items.len() >= 2 {
+            Some(format!("x{}", cell.items.len()))
+        } else {
+            None
+        };
+        if let Some(text) = count {
+            let b = TextBox {
+                rect: r,
+                offset: (0.0, 0.0),
+                align: HAlign::Left,
+                vert_align: VAlign::Top,
+                complex: false,
+                color: Color::WHITE,
+                line_gap: 0.0,
+            };
+            ctx.text(
+                s,
+                &format!("{name} count"),
+                text.as_bytes(),
+                &b,
+                volya_engine_formats::text::font::UiFont::DEFAULT,
+            )?;
+        }
+    }
+    s.clip_from(start, pixels(rect, ctx.scale()));
+    // TODO(#111): the bar's arrows and box; the wheel scrolls (3.2).
+    if list.bar_shown() {
+        let p = scroll;
+        let mut bar =
+            crate::options::widgets::ScrollBar::new(list.block_height(), rect.height, p.width);
+        bar.set(list.scroll as i32);
+        let br = Rect::new(rect.x + rect.width - p.width, rect.y, p.width, rect.height);
+        ctx.scroll_bar(s, &format!("{name} bar"), p, &bar, br)?;
+    }
+    Ok(())
+}
+
 fn rect4(r: Rect) -> [f32; 4] {
     [r.x, r.y, r.width, r.height]
 }
@@ -1430,7 +1455,7 @@ fn draw_static(
 }
 
 /// A bar (4.7) at drawn value `v`.
-fn draw_bar(
+pub(crate) fn draw_bar(
     ctx: &mut Ctx,
     s: &mut Scene,
     layer: &str,
@@ -1476,7 +1501,7 @@ fn draw_bar(
 }
 
 /// Item `item`'s icon (4.2) stretched over `rect`.
-fn draw_icon(
+pub(crate) fn draw_icon(
     ctx: &mut Ctx,
     s: &mut Scene,
     layer: &str,
@@ -1496,7 +1521,7 @@ fn draw_icon(
 /// (4.2): silencer, scope, grenade launcher, each the icon of the section
 /// its `*_name` names (believed) at its `*_x`, `*_y` (icon pixels, scaled to
 /// the cell item).
-fn draw_addons(
+pub(crate) fn draw_addons(
     ctx: &mut Ctx,
     s: &mut Scene,
     layer: &str,

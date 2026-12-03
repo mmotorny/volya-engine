@@ -481,8 +481,58 @@ fn pda_keys(data: &GameData, controls: &crate::controls::Controls) -> pda_window
 }
 
 /// The scripts' dialog functions (docs/behavior/dialog-conditions.md 3,
-/// 4.2), `None` without scripts (unit tests), where calling one fails.
-struct ScriptFunctions<'a>(Option<&'a mut crate::script::loader::Scripts>);
+/// 4.2) and what the trade window reads of the characters
+/// ([`TradeSides`](crate::trade_window::TradeSides)), `None` without
+/// scripts (unit tests), where calling a dialog function fails and nobody
+/// has items.
+struct ScriptFunctions<'a>(Option<&'a mut GameScripts>);
+
+fn script_error(e: crate::script::Error) -> io::Error {
+    io::Error::other(e.message)
+}
+
+impl crate::trade_window::TradeSides for ScriptFunctions<'_> {
+    fn inventory(&self, id: u16) -> Option<crate::core::character::inventory::Inventory> {
+        let s = self.0.as_ref()?;
+        let inventories = s.objects().borrow().inventories();
+        let inventories = inventories.borrow();
+        inventories.owner(id).map(|o| o.inventory.clone())
+    }
+
+    fn offered(&mut self, id: u16) -> io::Result<Vec<u16>> {
+        match &mut self.0 {
+            Some(s) => s.scripts().trade_offered(id).map_err(script_error),
+            None => Ok(Vec::new()),
+        }
+    }
+
+    fn buy_listed(&mut self, id: u16, section: &str) -> io::Result<bool> {
+        match &mut self.0 {
+            Some(s) => s
+                .scripts()
+                .trade_buy_listed(id, section)
+                .map_err(script_error),
+            None => Ok(false),
+        }
+    }
+
+    fn max_weight(&mut self, id: u16) -> io::Result<f32> {
+        match &mut self.0 {
+            Some(s) => s.scripts().trade_max_weight(id).map_err(script_error),
+            None => Ok(0.0),
+        }
+    }
+
+    /// EP 2.5, the client game's type 1 (single player).
+    fn weapon_parameters(&mut self, section: &str) -> io::Result<[f32; 4]> {
+        match &mut self.0 {
+            Some(s) => (s.weapon_parameters(section, true))
+                .map(|v| v.map(|v| v as f32))
+                .map_err(script_error),
+            None => Ok([0.0; 4]),
+        }
+    }
+}
 
 impl DialogFunctions for ScriptFunctions<'_> {
     fn call_precondition(
@@ -495,8 +545,9 @@ impl DialogFunctions for ScriptFunctions<'_> {
         let Some(s) = &mut self.0 else {
             return Err(io::Error::other(format!("no scripts for {function}")));
         };
-        (s.call_precondition(function, first, second, texts))
-            .map_err(|e| io::Error::other(e.message))
+        (s.scripts()
+            .call_precondition(function, first, second, texts))
+        .map_err(|e| io::Error::other(e.message))
     }
 
     fn call_action(
@@ -510,8 +561,9 @@ impl DialogFunctions for ScriptFunctions<'_> {
         let Some(s) = &mut self.0 else {
             return Err(io::Error::other(format!("no scripts for {function}")));
         };
-        (s.call_action(function, speaker, listener, dialog, phrase))
-            .map_err(|e| io::Error::other(e.message))
+        (s.scripts()
+            .call_action(function, speaker, listener, dialog, phrase))
+        .map_err(|e| io::Error::other(e.message))
     }
 
     /// Run through the scripts' story (`Scripts::portion_events`); without
@@ -520,7 +572,8 @@ impl DialogFunctions for ScriptFunctions<'_> {
         let Some(s) = &mut self.0 else {
             return Ok(());
         };
-        s.portion_events(events)
+        s.scripts()
+            .portion_events(events)
             .map_err(|e| io::Error::other(e.message))
     }
 
@@ -528,7 +581,7 @@ impl DialogFunctions for ScriptFunctions<'_> {
         let Some(s) = &mut self.0 else {
             return Err(io::Error::other("no scripts for general_goodwill"));
         };
-        (s.general_goodwill(of, towards)).map_err(|e| io::Error::other(e.message))
+        (s.scripts().general_goodwill(of, towards)).map_err(|e| io::Error::other(e.message))
     }
 }
 
@@ -628,7 +681,7 @@ fn start_talk(
     level: &mut LevelScreen,
     w: Windows,
     sides: &mut ScriptSides,
-    functions: &mut dyn DialogFunctions,
+    functions: &mut ScriptFunctions,
     partner: u16,
     input: &Input,
     now: u64,
@@ -673,6 +726,7 @@ fn switch_to_trade(
     level: &mut LevelScreen,
     screen: &mut TalkScreen,
     sides: &ScriptSides,
+    trade: &mut dyn crate::trade_window::TradeSides,
     sounds: &mut dyn crate::core::scripted_motion_channels::ChannelSounds,
 ) -> io::Result<()> {
     // TODO(#1916): what a switch does while the trade window is shown is
@@ -690,7 +744,7 @@ fn switch_to_trade(
     let (recorded, _) = (own.partner)
         .ok_or_else(|| io::Error::other("the player character's trade records no partner"))?;
     trades.get(recorded).ok_or_else(not_made)?;
-    screen.switch_to_trade(data, recorded);
+    screen.switch_to_trade(data, recorded, trade)?;
     talk_events(level, screen);
     let stop = crate::core::scripted_motion_channels::ChannelCall::ExternalSoundStop;
     level.motion_channel_call(tree, data, partner, &stop, sounds);
@@ -741,7 +795,7 @@ fn talk_frame(
     level: &mut LevelScreen,
     screen: &mut TalkScreen,
     sides: &mut ScriptSides,
-    functions: &mut dyn DialogFunctions,
+    functions: &mut ScriptFunctions,
     sounds: &mut dyn crate::core::scripted_motion_channels::ChannelSounds,
     asked: talk_screen::Asked,
     now: u64,
@@ -756,9 +810,9 @@ fn talk_frame(
         screen.say(data, &said)?;
     }
     if asked.trade {
-        switch_to_trade(tree, data, level, screen, sides, sounds)?;
+        switch_to_trade(tree, data, level, screen, sides, functions, sounds)?;
     }
-    // TODO(#256): the trade window's trade button (`asked.deal`), the deal.
+    // TODO(#1464): the trade window's trade button (`asked.deal`), the deal.
     if !level.character().is_some_and(|c| c.conditions.alive()) {
         close_talk(level, screen, sides);
         return Ok(());
@@ -776,7 +830,7 @@ fn talk_update(
     level: &mut LevelScreen,
     screen: &mut TalkScreen,
     sides: &mut ScriptSides,
-    functions: &mut dyn DialogFunctions,
+    functions: &mut ScriptFunctions,
     now: u64,
     frame: u64,
 ) -> io::Result<()> {
@@ -821,7 +875,7 @@ fn talk_update(
     // turn.
     let dt = screen.frame_time(now);
     if screen.trade.is_shown() {
-        screen.trade.update(data, frame, &lookup);
+        screen.trade.update(data, frame, dt, &lookup, functions)?;
         if let Some([_, recorded]) = screen.trade.trades() {
             level.talk_turn_camera(recorded, dt);
         }
@@ -3005,15 +3059,15 @@ impl App {
                             tree,
                             aliases: &data.aliases,
                         };
+                        let trade = &mut ScriptFunctions(self.scripts.as_mut());
                         let switched =
-                            switch_to_trade(tree, data, level, screen, &sides, &mut sounds);
+                            switch_to_trade(tree, data, level, screen, &sides, trade, &mut sounds);
                         if let Err(e) = switched {
                             self.failed.get_or_insert(e.to_string());
                         }
                     }
                     if let DialogEvent::TalkWindowShown { partner } = event {
-                        let scripts = self.scripts.as_mut().map(GameScripts::scripts);
-                        let functions = &mut ScriptFunctions(scripts);
+                        let functions = &mut ScriptFunctions(self.scripts.as_mut());
                         let windows = Windows {
                             inventory: &mut *inventory,
                             pda: &mut *pda,
@@ -3041,9 +3095,17 @@ impl App {
                         pressed && matches!(c, Control::Key(k) if keys.use_keys.contains(&k))
                     });
                     let paused = self.services.paused();
-                    let asked = screen.input(data, input, &keys, use_pressed, paused, now);
-                    let scripts = self.scripts.as_mut().map(GameScripts::scripts);
-                    let functions = &mut ScriptFunctions(scripts);
+                    let functions = &mut ScriptFunctions(self.scripts.as_mut());
+                    let asked =
+                        match screen.input(data, input, &keys, use_pressed, paused, now, functions)
+                        {
+                            Ok(asked) => asked,
+                            Err(e) => {
+                                // An error is fatal, as in the original.
+                                self.failed.get_or_insert(e.to_string());
+                                talk_screen::Asked::default()
+                            }
+                        };
                     let frame = self.frames;
                     let mut sounds = crate::core::scripted_motion_channels::SystemSounds {
                         system: audio.sounds(),

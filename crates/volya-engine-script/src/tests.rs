@@ -1765,6 +1765,11 @@ mod inventory {
     }
 
     #[test]
+    fn trade_window() {
+        section(checks::trade_window);
+    }
+
+    #[test]
     fn activate_slot() {
         section(checks::activate_slot);
     }

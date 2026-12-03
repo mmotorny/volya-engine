@@ -8,7 +8,7 @@
 //!
 //! **What waits for other systems**: what reads a trade's trading mark and
 //! start time is unestablished (8.1); the further mark the deal's item
-//! transfer sets is PS-9's (#256); saving the trades is CH-27's (#977).
+//! transfer sets is PS-9's (#1464); saving the trades is CH-27's (#977).
 
 use std::collections::BTreeMap;
 

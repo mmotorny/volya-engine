@@ -117,7 +117,8 @@ impl ListKind {
 /// An item list's attributes (section 3.2) at its absolute rectangle.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ListDesc {
-    pub kind: ListKind,
+    /// The element's name, for errors.
+    pub element: &'static str,
     pub rect: Rect,
     pub cell: (f32, f32),
     pub cols: usize,
@@ -128,7 +129,7 @@ pub struct ListDesc {
 }
 
 impl ListDesc {
-    fn read(kind: ListKind, e: &Element, parent: (f32, f32)) -> Self {
+    pub(crate) fn read(element: &'static str, e: &Element, parent: (f32, f32)) -> Self {
         let r = Rect::new(
             float_attr(e, "x", 0.0),
             float_attr(e, "y", 0.0),
@@ -137,7 +138,7 @@ impl ListDesc {
         );
         let count = |name| int_attr(e, name, 0).max(0) as usize;
         Self {
-            kind,
+            element,
             rect: Rect::new(parent.0 + r.x, parent.1 + r.y, r.width, r.height),
             cell: (
                 float_attr(e, "cell_width", 0.0),
@@ -167,7 +168,7 @@ pub struct BarDesc {
 }
 
 impl BarDesc {
-    fn read(e: &Element, colors: &ColorDefs, parent: (f32, f32)) -> io::Result<Self> {
+    pub(crate) fn read(e: &Element, colors: &ColorDefs, parent: (f32, f32)) -> io::Result<Self> {
         let window = StaticDesc::read(e, colors)?.window;
         let rect = window.absolute(parent.0, parent.1);
         let mut progress = StaticDesc::read(
@@ -457,7 +458,7 @@ impl Layout {
                 top
             };
             Ok(ListDesc::read(
-                kind,
+                kind.element(),
                 require(doc, kind.element(), 0)?,
                 parent,
             ))

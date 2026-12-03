@@ -34,9 +34,7 @@ impl Run {
         let tree = fixture::tree();
         let mut data = fixture::data(&tree);
         data.quit_keys = vec![Key::Escape];
-        let trade = crate::trade_window::TradeWindow::new(crate::trade_window::tests::layout_of(
-            crate::trade_window::tests::TRADE,
-        ));
+        let trade = crate::trade_window::tests::window_of(crate::trade_window::tests::TRADE);
         let mut screen = TalkScreen::new(window_of(TALK), trade);
         let start = TalkStart {
             player: hero(),
@@ -76,9 +74,10 @@ impl Run {
             std::mem::take(&mut self.use_pressed),
             self.paused,
             self.now,
+            &mut crate::trade_window::NoSides,
         );
         self.input.end_frame();
-        asked
+        asked.unwrap()
     }
 
     fn key(&mut self, key: Key) {
@@ -250,7 +249,9 @@ impl Run {
     /// character's partner (trade-window.md 7.1).
     fn trading() -> Self {
         let mut r = Run::shown(false, &["first"]);
-        r.screen.switch_to_trade(&r.data, 7);
+        (r.screen)
+            .switch_to_trade(&r.data, 7, &mut crate::trade_window::NoSides)
+            .unwrap();
         r
     }
 

@@ -171,6 +171,7 @@ immunities_sect = outfit_immunities\r\n\
 wound_immunity = 1\r\nradiation_immunity = 1\r\ntelepatic_immunity = 1\r\n\
 chemical_burn_immunity = 1\r\nexplosion_immunity = 1\r\nfire_wound_immunity = 1\r\n\
 [inventory_box]\r\nclass = O_INVBOX\r\n\
+[trader]\r\nmax_item_mass = 20\r\n\
 [dog]\r\npanic_threshold = 0.1\r\nef_weapon_type = 2\r\n\
 [rank_0]\r\navailable_items = wpn_pm, wpn_bm16\r\n\
 [rank_1]\r\navailable_items = mp_wpn_ak74\r\n\
@@ -450,6 +451,45 @@ pub fn inventory_for_each() -> Result<(), String> {
          trader:inventory_for_each(function(item) table.insert(seen, item:section()) end)\n\
          eq(table.concat(seen, ' '), 'device_pda bread listed', 'every item')",
     )
+}
+
+/// What the trade window reads (docs/behavior/trade-lists.md 2.2, 3.1):
+/// the items an owner offers, as 3.4 gives them; whether a section is in a
+/// buy item list; the maximum weight (character-items.md 4).
+pub fn trade_window() -> Result<(), String> {
+    let mut t = state()?;
+    for item in [102, 101, 114] {
+        t.take(TRADER, item)?;
+    }
+    let offered = t.s.trade_offered(TRADER).map_err(message)?;
+    eq_len(&offered, 2, "not the PDA")?;
+    t.lua(
+        "lists",
+        "sell_condition(create_ini_file('[s]\\r\\nlisted\\r\\n'), 's')\n\
+         buy_condition(create_ini_file('[b]\\r\\nbread\\r\\n'), 'b')",
+    )?;
+    let offered = t.s.trade_offered(TRADER).map_err(message)?;
+    eq_len(&offered, 1, "the sell list's item left out")?;
+    let listed = |t: &mut State, section| t.s.trade_buy_listed(TRADER, section).map_err(message);
+    if !listed(&mut t, "bread")? || listed(&mut t, "listed")? {
+        return Err("the default buy list".into());
+    }
+    let weights = [
+        t.s.trade_max_weight(TRADER).map_err(message)?,
+        t.s.trade_max_weight(STALKER).map_err(message)?,
+    ];
+    if weights != [20_000.0, 50.0] {
+        return Err(format!("maximum weights {weights:?}"));
+    }
+    Ok(())
+}
+
+fn eq_len(v: &[u16], n: usize, what: &str) -> Result<(), String> {
+    if v.len() == n {
+        Ok(())
+    } else {
+        Err(format!("{what}: {v:?}"))
+    }
 }
 
 /// 4: the slot members and the outfit.

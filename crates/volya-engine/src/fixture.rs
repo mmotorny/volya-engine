@@ -440,6 +440,7 @@ pub fn tree() -> MemVfs {
         &format!("{c}ui/ui_common.xml"),
         br#"<ui_texture><file_name>ui\ui_common</file_name>
         <texture id="ui_frame_error" x="213" y="0" width="510" height="206"/>
+        <texture id="ui_buymenu_progBar" x="302" y="206" width="151" height="7"/>
         <texture id="ui_frame_error_sign_red" x="800" y="0" width="77" height="77"/>
         <texture id="ui_button_ordinary_e" x="0" y="115" width="117" height="29"/>
         <texture id="ui_button_ordinary_h" x="0" y="144" width="117" height="29"/>
@@ -525,6 +526,10 @@ pub fn tree() -> MemVfs {
         crate::trade_window::tests::TRADE.into(),
     );
     add(
+        &format!("{c}ui/trade_item.xml"),
+        crate::trade_window::tests::trade_item().into_bytes(),
+    );
+    add(
         &format!("{c}ui/ui_hud.xml"),
         br#"<ui_texture><file_name>ui\ui_hud</file_name>
         <texture id="ui_hud_frame_moneyNumber" x="905" y="746" width="119" height="46"/>
@@ -535,6 +540,21 @@ pub fn tree() -> MemVfs {
         <texture id="ui_hud_icon_eat" x="161" y="226" width="64" height="64"/>
         <texture id="ui_hud_icon_psycho" x="225" y="226" width="64" height="64"/>
         <texture id="ui_hud_icon_goodmode" x="161" y="290" width="64" height="64"/>
+        <texture id="ui_mg_progress_efficiency_full" x="161" y="381" width="120" height="17"/>
+        <texture id="ui_inv_icon_health_restore_speed" x="0" y="0" width="18" height="18"/>
+        <texture id="ui_inv_icon_radiation_restore_speed" x="18" y="0" width="18" height="18"/>
+        <texture id="ui_inv_icon_satiety_restore_speed" x="36" y="0" width="18" height="18"/>
+        <texture id="ui_inv_icon_power_restore_speed" x="54" y="0" width="18" height="18"/>
+        <texture id="ui_inv_icon_bleeding_restore_speed" x="72" y="0" width="18" height="18"/>
+        <texture id="ui_inv_icon_burn_immunity" x="90" y="0" width="18" height="18"/>
+        <texture id="ui_inv_icon_strike_immunity" x="108" y="0" width="18" height="18"/>
+        <texture id="ui_inv_icon_shock_immunity" x="126" y="0" width="18" height="18"/>
+        <texture id="ui_inv_icon_wound_immunity" x="144" y="0" width="18" height="18"/>
+        <texture id="ui_inv_icon_radiation_immunity" x="162" y="0" width="18" height="18"/>
+        <texture id="ui_inv_icon_telepatic_immunity" x="180" y="0" width="18" height="18"/>
+        <texture id="ui_inv_icon_chemical_burn_immunity" x="198" y="0" width="18" height="18"/>
+        <texture id="ui_inv_icon_explosion_immunity" x="216" y="0" width="18" height="18"/>
+        <texture id="ui_inv_icon_fire_wound_immunity" x="234" y="0" width="18" height="18"/>
         </ui_texture>"#
             .into(),
     );

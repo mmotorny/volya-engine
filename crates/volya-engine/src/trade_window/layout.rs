@@ -12,10 +12,12 @@ use std::io;
 use crate::core::ui::load_ui_file;
 use crate::core::vfs::Vfs;
 use crate::data::GameData;
+use crate::inventory_screen::layout::ListDesc;
 pub use crate::pda_window::layout::Placed;
 use crate::talk_window::layout::{PANEL_FILE, PanelLayout};
-use volya_engine_formats::ui::layout::{Rect, StaticDesc, WindowDesc, require};
-use volya_engine_formats::ui::{ColorDefs, Resolution};
+use volya_engine_formats::ui::layout::{Rect, StaticDesc, TextDesc, WindowDesc, require};
+use volya_engine_formats::ui::options::ScrollBarProfile;
+use volya_engine_formats::ui::{ColorDefs, Resolution, float_attr};
 use volya_engine_formats::xml::{Document, Element};
 
 /// The window's layout file (1).
@@ -41,13 +43,29 @@ pub struct Layout {
     /// The offers' captions, both read from the one `price_mt_static`,
     /// attached to the offer backgrounds.
     pub captions: [Rect; 2],
+    /// The captions' phrases (trade-lists.md 8), from the file's first
+    /// `price_mt_static`.
+    pub phrases: Vec<Phrase>,
     /// `dragdrop_list` 0 … 3: the player character's bag list, the
-    /// partner's, the player character's offer, the partner's.
-    pub lists: [Rect; 4],
+    /// partner's, the player character's offer, the partner's
+    /// (trade-lists.md 1).
+    pub lists: [ListDesc; 4],
+    /// The lists' scroll bars (`inv` 3.2), `scroll_bar.xml`'s profile.
+    pub scroll: ScrollBarProfile,
     /// `desc_static`, carrying the item panel (TR-3).
     pub description: Placed,
     /// `button` 0, the trade button, and 1, the leave button (5).
     pub buttons: [Placed; 2],
+}
+
+/// A caption's phrase (trade-lists.md 8): its text drawn with its top-left
+/// at the caption's plus (`x`, `y`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Phrase {
+    pub x: f32,
+    pub y: f32,
+    pub width: f32,
+    pub text: TextDesc,
 }
 
 /// A static attached at `parent`'s top-left.
@@ -101,11 +119,25 @@ impl Layout {
             rect("price_mt_static", 0, offers[0].rect)?,
             rect("price_mt_static", 0, offers[1].rect)?,
         ];
+        let phrases = (require(doc, "price_mt_static", 0)?.children_named("phrase"))
+            .map(|e| {
+                Ok(Phrase {
+                    x: float_attr(e, "x", 0.0),
+                    y: float_attr(e, "y", 0.0),
+                    width: float_attr(e, "width", 0.0),
+                    text: TextDesc::read(e, colors)?,
+                })
+            })
+            .collect::<io::Result<Vec<_>>>()?;
+        let list = |i: usize, parent: Rect| -> io::Result<ListDesc> {
+            let e = require(doc, "dragdrop_list", i)?;
+            Ok(ListDesc::read("dragdrop_list", e, (parent.x, parent.y)))
+        };
         let lists = [
-            rect("dragdrop_list", 0, bags[0].rect)?,
-            rect("dragdrop_list", 1, bags[1].rect)?,
-            rect("dragdrop_list", 2, offers[0].rect)?,
-            rect("dragdrop_list", 3, offers[1].rect)?,
+            list(0, bags[0].rect)?,
+            list(1, bags[1].rect)?,
+            list(2, offers[0].rect)?,
+            list(3, offers[1].rect)?,
         ];
         let description = at("desc_static", 0, window)?;
         let buttons = [at("button", 0, window)?, at("button", 1, window)?];
@@ -119,7 +151,9 @@ impl Layout {
             money,
             offers,
             captions,
+            phrases,
             lists,
+            scroll: ScrollBarProfile::read(scroll, "default")?,
             description,
             buttons,
         })
@@ -143,7 +177,9 @@ impl Layout {
         let mut textures: Vec<String> = (statics.iter())
             .flat_map(|p| p.desc.texture.iter().map(|t| t.name.clone()))
             .collect();
-        let mut strings = Vec::new();
+        let mut strings: Vec<String> = (self.phrases.iter())
+            .flat_map(|p| p.text.key.clone())
+            .collect();
         for b in &self.buttons {
             textures.extend(crate::dialog::button_textures(&b.desc));
             strings.extend(b.desc.text.iter().flat_map(|t| t.key.clone()));
