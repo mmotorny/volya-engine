@@ -1458,13 +1458,13 @@ fn story_frame(scripts: &mut GameScripts, level: &mut LevelScreen) -> Result<(),
     s.update_player_tasks()?;
     s.story_frame()?;
     // What else the story asks of the engine's other parts, which have no
-    // receiver yet: the talk window's lines (TODO(#993)); the PDA's changed
-    // mark (TODO(#179)); the PDA's diary flags of the news added
-    // (TODO(#1518)); the difficulty applied to the player (TODO(#652));
-    // `article_info`, whose group and name are the articles' (TODO(#1088)).
-    // The news added goes to the HUD's news lines (game-news.md 2.2 step
-    // 3); the sequences started to the app, which plays them
-    // (hud-tutorials.md).
+    // receiver yet: the PDA's changed mark (TODO(#179)); the PDA's diary
+    // flags of the news added (TODO(#1518)); the difficulty applied to the
+    // player (TODO(#652)); `article_info`, whose group and name are the
+    // articles' (TODO(#1088)). The news added goes to the HUD's news lines
+    // (game-news.md 2.2 step 3); the sequences started to the app, which
+    // plays them (hud-tutorials.md). The talk window's lines are the app's
+    // to take (`Story::take_talk_messages`).
     let events = s.raise_story_callbacks()?;
     level.talk_portion_events(events.iter().filter_map(|e| match e {
         StoryEvent::InfoPortion(e) => Some(e),

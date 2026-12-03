@@ -41,11 +41,11 @@ impl Run {
             partner: wolf(),
             special_mode: special,
             said: vec![
-                Said {
+                Said::Phrase {
                     speaker: "Wolf".into(),
                     text: String::new(),
                 },
-                Said {
+                Said::Phrase {
                     speaker: "Wolf".into(),
                     text: "Hello".into(),
                 },
@@ -121,6 +121,41 @@ fn showing_sets_up_the_talk() {
         .map(|e| (e.name.as_str(), e.text.as_str()))
         .collect();
     assert_eq!(answers, [("Wolf", "Hello")]);
+}
+
+/// talk-window.md 6.1, 6.2: the lines said join the log in order, the
+/// scripts' lines with their own templates.
+#[test]
+fn the_lines_said_join_the_log_in_order() {
+    let mut r = Run::shown(false, &[]);
+    let line = crate::talk_window::IconedLine {
+        text: "Got it".into(),
+        icon: crate::talk_window::Icon {
+            texture: "ui\\ui_iconstotal".into(),
+            rect: Some([0.0, 0.0, 83.0, 47.0]),
+        },
+        template: "iconed_trade_info".into(),
+    };
+    let said = [
+        Said::Iconed(line),
+        Said::Phrase {
+            speaker: "Hero".into(),
+            text: "Thanks".into(),
+        },
+    ];
+    r.screen.say(&r.data, &said).unwrap();
+    let s = r.screen.state();
+    let answers: Vec<_> = (s.window.answers.iter())
+        .map(|e| (e.template.as_str(), e.name.as_str(), e.text.as_str()))
+        .collect();
+    assert_eq!(
+        answers,
+        [
+            ("other_answer_item", "Wolf", "Hello"),
+            ("iconed_trade_info", "", "Got it"),
+            ("actor_answer_item", "Hero", "Thanks")
+        ]
+    );
 }
 
 /// 3.4: a click on a question takes its choice and marks the refill; a

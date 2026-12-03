@@ -19,7 +19,7 @@ use std::rc::Rc;
 use volya_engine_core::console::{self, DIFFICULTIES};
 
 use super::tasks::{self, CONSTANTS, List, Objective, ObjectiveRef, TASK_DUMMY, Task, TaskRef};
-use super::{Context, Event, NewsItem, Request, STORY_ENTRY, Story};
+use super::{Context, Event, NewsItem, Request, STORY_ENTRY, Story, TalkMessage};
 use crate::classes::{EngineClass, ObjectMaker};
 use crate::game_object::Kinds;
 use crate::game_object::members::Handle;
@@ -458,18 +458,16 @@ fn member(
                 Value::Nil => Vec::new(),
                 _ => text(args, 4, name)?,
             };
-            if story.talk_screen_shown {
-                story.events.push(Event::TalkMessage {
-                    text: text_,
-                    texture,
-                    rect,
-                    template: if template.is_empty() {
-                        b"iconed_answer_item".to_vec()
-                    } else {
-                        template
-                    },
-                });
-            }
+            story.give_talk_message(TalkMessage {
+                text: text_,
+                texture,
+                rect,
+                template: if template.is_empty() {
+                    b"iconed_answer_item".to_vec()
+                } else {
+                    template
+                },
+            });
             Ok(Vec::new())
         }
         // 8.

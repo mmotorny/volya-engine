@@ -35,8 +35,7 @@ use crate::draw::{Ctx, picture_desc, pixels};
 use crate::options::widgets::ScrollBar;
 use crate::scene::Scene;
 use layout::{
-    ACTOR_ANSWER, ICONED_ANSWER, Layout, List, OTHER_ANSWER, PanelLayout, Placed, QUESTION_ITEM,
-    Template,
+    ACTOR_ANSWER, Layout, List, OTHER_ANSWER, PanelLayout, Placed, QUESTION_ITEM, Template,
 };
 use volya_engine_core::text::Fonts;
 use volya_engine_formats::text::font::UiFont;
@@ -81,6 +80,15 @@ pub fn relation_color(kind: i32) -> Color {
 pub struct Icon {
     pub texture: String,
     pub rect: Option<[f32; 4]>,
+}
+
+/// A line a script gave (6.2): its text as given, its picture, the name
+/// of its template.
+#[derive(Clone, Debug, PartialEq)]
+pub struct IconedLine {
+    pub text: String,
+    pub icon: Icon,
+    pub template: String,
 }
 
 /// A character as a panel is filled with it (5); the values are the
@@ -404,20 +412,23 @@ impl TalkWindow {
         Ok(())
     }
 
-    /// An iconed line (6.2): from `template` (`iconed_answer_item` when
-    /// none), its name empty, `text` as given, `msg_icon` showing `icon`.
-    /// No news record. Added whether or not the window is shown: the
-    /// caller adds it while the talk screen is (also while trading, when
-    /// this window is hidden).
-    pub fn add_iconed_line(
-        &mut self,
-        data: &GameData,
-        text: &str,
-        icon: Icon,
-        template: Option<&str>,
-    ) -> io::Result<()> {
-        let name = template.unwrap_or(ICONED_ANSWER);
-        self.append(data, name, String::new(), text.to_owned(), Some(icon))
+    /// An iconed line (6.2), added whether or not the window is shown
+    /// (the scripts test the talk screen): from its template, its name
+    /// empty, its text as given, `msg_icon` showing its icon. No news
+    /// record.
+    pub fn add_iconed_line(&mut self, data: &GameData, line: &IconedLine) -> io::Result<()> {
+        let IconedLine {
+            text,
+            icon,
+            template,
+        } = line;
+        self.append(
+            data,
+            template,
+            String::new(),
+            text.clone(),
+            Some(icon.clone()),
+        )
     }
 
     /// The choices refilled (7): the list emptied and scrolled to its

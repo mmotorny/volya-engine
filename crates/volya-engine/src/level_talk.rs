@@ -40,9 +40,11 @@ use crate::core::trade::{TradeKind, Trades};
 use crate::core::vfs::Vfs;
 use crate::data::GameData;
 use crate::script::story::SharedInfoPortions;
+use crate::script::story::TalkMessage;
 use crate::talk_window::screen::{Said, TalkStart};
-use crate::talk_window::{self, Character, Icon};
+use crate::talk_window::{self, Character, Icon, IconedLine};
 use volya_engine_formats::character_descriptions::SpecificCharacter;
+use volya_engine_formats::cp1251;
 use volya_engine_formats::dialog_files::Dialog;
 use volya_engine_formats::object::TraderLike;
 
@@ -79,8 +81,38 @@ pub struct Story<'a> {
     /// borrowed only for each question or change.
     pub portions: &'a SharedInfoPortions,
     pub now: u64,
-    pub functions: &'a mut dyn DialogFunctions,
+    pub functions: &'a mut dyn TalkFunctions,
     pub random: &'a Shared,
+}
+
+/// The script functions a talk calls and the lines they give the talk
+/// window (talk-window.md 6.2).
+pub trait TalkFunctions: DialogFunctions {
+    /// The lines the scripts gave since the last call, oldest first.
+    fn take_iconed_lines(&mut self) -> Vec<IconedLine>;
+}
+
+/// A line `give_talk_message` gave (script API P 7.2), for the answer
+/// log: the text as given, untranslated; the picture's rectangle the
+/// `Frect`'s four numbers in order, read as x, y, width and height as a
+/// news item's (game-news.md 1; TODO(#2012): talk-window.md 6.2 to state
+/// it).
+pub fn iconed_line(message: TalkMessage) -> IconedLine {
+    IconedLine {
+        text: cp1251::decode(&message.text),
+        icon: Icon {
+            texture: cp1251::decode(&message.texture),
+            rect: Some(message.rect),
+        },
+        template: cp1251::decode(&message.template),
+    }
+}
+
+/// A line of the answer log as the talk makes it.
+enum Line {
+    /// A phrase's line, by its speaker.
+    Phrase(u16, String),
+    Iconed(IconedLine),
 }
 
 /// The talk world of one call: the story, the dialogs loaded from `tree`,
@@ -91,10 +123,17 @@ struct Talking<'a, 'b> {
     tree: &'a dyn Vfs,
     data: &'a GameData,
     actor_dialogs: &'a [String],
-    lines: Vec<(u16, String)>,
+    lines: Vec<Line>,
 }
 
 impl Talking<'_, '_> {
+    /// The lines the scripts gave, after the lines said before them
+    /// (talk-window.md 6.2: added at the call).
+    fn take_iconed_lines(&mut self) {
+        let given = self.story.functions.take_iconed_lines();
+        self.lines.extend(given.into_iter().map(Line::Iconed));
+    }
+
     /// A transfer on the player character (`IP` 3.1, 4.1), then its events
     /// handed to the functions before the next effect (DG-2 4.2 step 2.1).
     fn transfer(
@@ -110,7 +149,9 @@ impl Talking<'_, '_> {
         if events.is_empty() {
             return Ok(());
         }
-        self.story.functions.portion_events(events)
+        let run = self.story.functions.portion_events(events);
+        self.take_iconed_lines();
+        run
     }
 }
 
@@ -138,7 +179,9 @@ impl DialogWorld for Talking<'_, '_> {
         second: u16,
         texts: [&str; 3],
     ) -> io::Result<bool> {
-        (self.story.functions).call_precondition(function, first, second, texts)
+        let holds = (self.story.functions).call_precondition(function, first, second, texts);
+        self.take_iconed_lines();
+        holds
     }
 
     fn call_action(
@@ -149,7 +192,9 @@ impl DialogWorld for Talking<'_, '_> {
         dialog: &str,
         phrase: &str,
     ) -> io::Result<()> {
-        (self.story.functions).call_action(function, speaker, listener, dialog, phrase)
+        let run = (self.story.functions).call_action(function, speaker, listener, dialog, phrase);
+        self.take_iconed_lines();
+        run
     }
 }
 
@@ -199,11 +244,13 @@ impl TalkWorld for Talking<'_, '_> {
 
     /// Script API Q's (4.3, 4.4), as the scripts' `general_goodwill`.
     fn attitude(&mut self, of: u16, towards: u16) -> io::Result<i32> {
-        self.story.functions.general_goodwill(of, towards)
+        let attitude = self.story.functions.general_goodwill(of, towards);
+        self.take_iconed_lines();
+        attitude
     }
 
     fn add_line(&mut self, speaker: u16, text: &str) {
-        self.lines.push((speaker, text.to_owned()));
+        self.lines.push(Line::Phrase(speaker, text.to_owned()));
     }
 }
 
@@ -293,15 +340,20 @@ impl LevelTalk {
             actor_dialogs: &self.actor_dialogs,
             lines: Vec::new(),
         };
+        // Lines the scripts gave before this call come first.
+        world.take_iconed_lines();
         let r = f(&mut self.flow, &mut world)?;
         let names = &self.names;
         let said = (world.lines.into_iter())
-            .map(|(id, text)| Said {
-                speaker: (names.iter())
-                    .find(|(n, _)| *n == id)
-                    .map(|(_, name)| name.clone())
-                    .unwrap_or_default(),
-                text,
+            .map(|line| match line {
+                Line::Phrase(id, text) => Said::Phrase {
+                    speaker: (names.iter())
+                        .find(|(n, _)| *n == id)
+                        .map(|(_, name)| name.clone())
+                        .unwrap_or_default(),
+                    text,
+                },
+                Line::Iconed(line) => Said::Iconed(line),
             })
             .collect();
         Ok((r, said))
@@ -349,6 +401,9 @@ impl LevelTalk {
         };
         let start_dialog = sides.start_dialog(partner.id);
         let start_dialog = (!start_dialog.is_empty()).then_some(start_dialog.as_str());
+        // Lines given before belong to the log the talk start empties
+        // (talk-window.md 6).
+        story.functions.take_iconed_lines();
         let ((), said) = self.with_world(tree, data, story, |flow, world| {
             flow.set_shown(true);
             flow.talk_start(world, player.id, partner.id, start_dialog)
@@ -545,5 +600,115 @@ mod tests {
         t.hidden(&mut Talks::default(), 0);
         t.portion_events(&[PortionEvent::DialogsChanged]);
         assert!(!t.report().refill_marked, "the window hidden");
+    }
+
+    /// Functions whose every call gives the talk window a line named after
+    /// it (script API P 7.2).
+    #[derive(Default)]
+    struct Giving(Vec<IconedLine>);
+
+    impl Giving {
+        fn give(&mut self, text: &str) {
+            self.0.push(IconedLine {
+                text: text.into(),
+                icon: Icon {
+                    texture: "ui\\tex".into(),
+                    rect: Some([1.0, 2.0, 3.0, 4.0]),
+                },
+                template: "iconed_answer_item".into(),
+            });
+        }
+    }
+
+    impl DialogFunctions for Giving {
+        fn call_precondition(
+            &mut self,
+            function: &str,
+            _: u16,
+            _: u16,
+            _: [&str; 3],
+        ) -> io::Result<bool> {
+            self.give(function);
+            Ok(true)
+        }
+
+        fn call_action(
+            &mut self,
+            function: &str,
+            _: u16,
+            _: u16,
+            _: &str,
+            _: &str,
+        ) -> io::Result<()> {
+            self.give(function);
+            Ok(())
+        }
+
+        fn portion_events(&mut self, _: Vec<PortionEvent>) -> io::Result<()> {
+            Ok(())
+        }
+
+        fn general_goodwill(&mut self, _: u16, _: u16) -> io::Result<i32> {
+            self.give("goodwill");
+            Ok(0)
+        }
+    }
+
+    impl TalkFunctions for Giving {
+        fn take_iconed_lines(&mut self) -> Vec<IconedLine> {
+            std::mem::take(&mut self.0)
+        }
+    }
+
+    /// talk-window.md 6.2, dialog-flow.md 3: a line a script gives is in
+    /// the answer log at its call, after the lines said before it; lines
+    /// given before the talk's call come first.
+    #[test]
+    fn the_scripts_lines_keep_their_place_among_the_phrases() {
+        let tree = crate::fixture::tree();
+        let data = crate::fixture::data(&tree);
+        let declarations = Arc::new(crate::core::info_portions::Declarations::default());
+        let portions: SharedInfoPortions = std::rc::Rc::new(std::cell::RefCell::new(
+            InfoPortions::new(Arc::clone(&declarations), 0),
+        ));
+        let random = Shared::new(1);
+        let mut functions = Giving::default();
+        functions.give("pending");
+        let mut story = Story {
+            portions: &portions,
+            now: 0,
+            functions: &mut functions,
+            random: &random,
+        };
+        let mut t = LevelTalk {
+            dialogs: Some(Dialogs::new(declarations)),
+            names: vec![(0, "Hero".into()), (7, "Wolf".into())],
+            ..LevelTalk::default()
+        };
+        let ((), said) = t
+            .with_world(&tree, &data, &mut story, |_, world| {
+                world.add_line(7, "first");
+                world.call_action("action", 7, 0, "d", "0")?;
+                assert!(world.call_precondition("precondition", 0, 7, ["", "", ""])?);
+                world.add_line(0, "second");
+                Ok(())
+            })
+            .unwrap();
+        let lines: Vec<String> = (said.iter())
+            .map(|s| match s {
+                Said::Phrase { speaker, text } => format!("{speaker}: {text}"),
+                Said::Iconed(line) => line.text.clone(),
+            })
+            .collect();
+        assert_eq!(
+            lines,
+            [
+                "pending",
+                "Wolf: first",
+                "action",
+                "precondition",
+                "Hero: second"
+            ]
+        );
     }
 }

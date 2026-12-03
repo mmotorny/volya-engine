@@ -42,7 +42,7 @@ use crate::options::widgets::{ARROW, REPEAT_MS};
 use crate::scene::Scene;
 use volya_engine_formats::ui::layout::Rect;
 
-use super::{Character, TalkState, TalkWindow};
+use super::{Character, IconedLine, TalkState, TalkWindow};
 use crate::trade_window::{LEAVE_BUTTON, Mouse, TRADE_BUTTON, TradeSides, TradeState, TradeWindow};
 
 /// The portion given when the talk window is shown (6).
@@ -64,12 +64,14 @@ pub struct Keys {
     pub quit: Vec<Key>,
 }
 
-/// A phrase said, for the answer log (talk-window.md 6.1): the speaker's
-/// name and the phrase's text (a string id or a literal).
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Said {
-    pub speaker: String,
-    pub text: String,
+/// A line for the answer log, in the order the talk made it.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Said {
+    /// A phrase said (talk-window.md 6.1): the speaker's name and the
+    /// phrase's text (a string id or a literal).
+    Phrase { speaker: String, text: String },
+    /// A line a script gave (talk-window.md 6.2).
+    Iconed(IconedLine),
 }
 
 /// The talk start the level made (docs/behavior/talk.md 3 steps 1–2): the
@@ -167,6 +169,12 @@ impl TalkScreen {
 
     pub fn is_open(&self) -> bool {
         self.open
+    }
+
+    /// Whether the talk window shows: the screen open and the window not
+    /// hidden for trade (script API R 5.1's test).
+    pub fn talk_window_shown(&self) -> bool {
+        self.open && self.window.is_shown()
     }
 
     /// The partner of the talk the screen was set up for.
@@ -287,11 +295,18 @@ impl TalkScreen {
         self.hide_trade();
     }
 
-    /// The phrases said, added to the answer log (talk-window.md 6.1): an
-    /// empty text adds nothing (dialog-files.md 7).
+    /// The lines said, added to the answer log in order: the phrases
+    /// (talk-window.md 6.1), whose empty text adds nothing (dialog-files.md
+    /// 7), and the scripts' lines (6.2).
     pub fn say(&mut self, data: &GameData, said: &[Said]) -> io::Result<()> {
-        for s in said.iter().filter(|s| !s.text.is_empty()) {
-            self.window.add_phrase(data, &s.speaker, &s.text)?;
+        for s in said {
+            match s {
+                Said::Phrase { speaker, text } if !text.is_empty() => {
+                    self.window.add_phrase(data, speaker, text)?;
+                }
+                Said::Phrase { .. } => {}
+                Said::Iconed(line) => self.window.add_iconed_line(data, line)?,
+            }
         }
         Ok(())
     }

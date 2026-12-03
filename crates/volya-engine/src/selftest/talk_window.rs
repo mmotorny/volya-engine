@@ -14,7 +14,7 @@ use crate::data::{Assets, GameData};
 use crate::draw::Ctx;
 use crate::present::Presenter;
 use crate::scene::Scene;
-use crate::talk_window::{Character, Icon, Standing, TalkWindow};
+use crate::talk_window::{Character, Icon, IconedLine, Standing, TalkWindow};
 use volya_engine_formats::ui::Resolution;
 
 pub const CHECKS: &[(&str, Run)] = &[
@@ -79,12 +79,16 @@ async fn draws(cx: &Context<'_>, res: Resolution, frame: &str) -> Outcome {
     // 6.3: one line of the partner 45, two of the player character 68.
     let heights: Vec<f32> = s.answers.iter().map(|e| e.height).collect();
     ensure!(heights == [45.0, 68.0], "the phrases' heights: {heights:?}");
-    let icon = Icon {
-        texture: "ui\\ui_common".into(),
-        rect: Some([0.0, 470.0, 157.0, 48.0]),
+    let line = IconedLine {
+        text: "An iconed line.".into(),
+        icon: Icon {
+            texture: "ui\\ui_common".into(),
+            rect: Some([0.0, 470.0, 157.0, 48.0]),
+        },
+        template: "iconed_answer_item".into(),
     };
     window
-        .add_iconed_line(&data, "An iconed line.", icon, None)
+        .add_iconed_line(&data, &line)
         .map_err(|e| format!("iconed line: {e}"))?;
     for i in 0..7 {
         add(&mut window, "Partner", &format!("Phrase {i}."))?;

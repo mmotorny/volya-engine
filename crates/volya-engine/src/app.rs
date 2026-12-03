@@ -61,11 +61,12 @@ use crate::script::entry_points::{EngineCall, GameScripts};
 use crate::script::hud::{Hud, HudEvent};
 use crate::script::loader::Trees;
 use crate::script::simulation_objects::Creation;
+use crate::script::story::Story;
 use crate::scripts::Services;
 use crate::startup::{MoviePlayer, MovieSequenceState, Startup};
 use crate::statistics_overlay::{FrameTimes, StatisticsOverlay};
-use crate::talk_window::TalkWindow;
 use crate::talk_window::screen::{self as talk_screen, TalkScreen, TalkScreenState};
+use crate::talk_window::{IconedLine, TalkWindow};
 use crate::title_menu::{Opening, TitleMenu};
 use crate::trade_window::TradeWindow;
 use volya_engine_formats::pe::{self, Rgba};
@@ -665,14 +666,73 @@ impl DialogFunctions for ScriptFunctions<'_> {
     }
 }
 
+impl crate::level_talk::TalkFunctions for ScriptFunctions<'_> {
+    fn take_iconed_lines(&mut self) -> Vec<IconedLine> {
+        self.0
+            .as_ref()
+            .map_or_else(Vec::new, |s| iconed_lines(s.story()))
+    }
+}
+
+/// The lines `give_talk_message` gave since the last call (script API P
+/// 7.2), for the talk window.
+fn iconed_lines(story: &RefCell<Story>) -> Vec<IconedLine> {
+    let given = story.borrow_mut().take_talk_messages();
+    given
+        .into_iter()
+        .map(crate::level_talk::iconed_line)
+        .collect()
+}
+
+/// The talk screen's state as the scripts test it: the talk window shown
+/// (script API R 5.1, `switch_to_trade`) and the talk screen shown, trading
+/// or not (P 7.2, `give_talk_message`); neither without a screen.
+fn sync_talk_flags(story: &RefCell<Story>, screen: Option<&TalkScreen>) {
+    let mut story = story.borrow_mut();
+    story.talk_window_shown = screen.is_some_and(TalkScreen::talk_window_shown);
+    story.talk_screen_shown = screen.is_some_and(TalkScreen::is_open);
+}
+
+/// The lines the scripts gave added to the talk window's answer log
+/// (talk-window.md 6.2): the scripts gave them while the talk screen was
+/// shown, so they are added whatever it shows now. Without a talk screen
+/// they are dropped.
+fn add_iconed_lines(
+    data: &GameData,
+    story: &RefCell<Story>,
+    screen: Option<&mut TalkScreen>,
+) -> io::Result<()> {
+    let lines = iconed_lines(story);
+    if let Some(screen) = screen {
+        for line in &lines {
+            screen.window.add_iconed_line(data, line)?;
+        }
+    }
+    Ok(())
+}
+
 /// The characters' talk sides as script API R keeps them (CH-7), borrowed
-/// only for each question: the scripts' functions borrow them too. Without
+/// only for each question: the scripts' functions borrow them too; and
+/// the scripts' story, which tests the talk screen's state. Without
 /// scripts (unit tests) nobody talks.
-struct ScriptSides(Option<Rc<RefCell<crate::script::game_object::GameObjects>>>);
+struct ScriptSides(
+    Option<Rc<RefCell<crate::script::game_object::GameObjects>>>,
+    Option<Rc<RefCell<Story>>>,
+);
 
 impl ScriptSides {
     fn of(scripts: Option<&GameScripts>) -> Self {
-        Self(scripts.map(|s| Rc::clone(s.objects())))
+        Self(
+            scripts.map(|s| Rc::clone(s.objects())),
+            scripts.map(|s| Rc::clone(s.story())),
+        )
+    }
+
+    /// The talk screen's state given to the scripts ([`sync_talk_flags`]).
+    fn sync_talk(&self, screen: Option<&TalkScreen>) {
+        if let Some(story) = &self.1 {
+            sync_talk_flags(story, screen);
+        }
     }
 
     fn talk<R>(
@@ -778,20 +838,22 @@ fn start_talk(
         level.talk_ready_trades(partner);
     }
     screen.show(data, start, partner, input.cursor_ui())?;
-    talk_events(level, screen);
+    talk_events(level, screen, sides);
     talk_update(tree, data, level, screen, sides, functions, [now, world], 0)?;
-    talk_events(level, screen);
+    talk_events(level, screen, sides);
     Ok(true)
 }
 
 /// What the talk screen gave since the last call: its information
 /// portions given to the player character (talk-window-input.md 6), its
-/// trading started or stopped on the trades (trade-window.md 8.2, 8.3).
-fn talk_events(level: &mut LevelScreen, screen: &mut TalkScreen) {
+/// trading started or stopped on the trades (trade-window.md 8.2, 8.3);
+/// and its state given to the scripts for what they run next.
+fn talk_events(level: &mut LevelScreen, screen: &mut TalkScreen, sides: &ScriptSides) {
     level.give_player(&screen.take_portions());
     for t in screen.take_trading() {
         level.talk_trading(t);
     }
+    sides.sync_talk(Some(screen));
 }
 
 /// The switch to trade (trade-window.md 7.1) on message 45 or
@@ -825,7 +887,7 @@ fn switch_to_trade(
         .ok_or_else(|| io::Error::other("the player character's trade records no partner"))?;
     trades.get(recorded).ok_or_else(not_made)?;
     screen.switch_to_trade(data, recorded, trade)?;
-    talk_events(level, screen);
+    talk_events(level, screen, sides);
     let stop = crate::core::scripted_motion_channels::ChannelCall::ExternalSoundStop;
     level.motion_channel_call(tree, data, partner, &stop, sounds);
     Ok(())
@@ -850,7 +912,7 @@ fn close_topmost<'a>(
         level.controls_mut().keys_only = None;
     } else if let Some(screen) = w.talk.as_deref_mut().filter(|t| t.is_open()) {
         close_talk(level, screen, sides);
-        talk_events(level, screen);
+        talk_events(level, screen, sides);
     }
     w
 }
@@ -1926,6 +1988,12 @@ impl App {
         // APIs M, P); a script error ends the game.
         if matches!(self.phase, Some(Phase::Level { .. })) && self.scripts.is_some() {
             tracing::info_span!("engine.scripts").in_scope(|| {
+                // The talk screen's state as the scripts test it.
+                if let (Some(Phase::Level { talk, .. }), Some(scripts)) =
+                    (&self.phase, &self.scripts)
+                {
+                    sync_talk_flags(scripts.story(), talk.as_deref());
+                }
                 if let (Some(Phase::Level { level, .. }), Some(scripts)) =
                     (&mut self.phase, &mut self.scripts)
                     && let Err(e) = crate::scripts::level_frame(
@@ -1977,6 +2045,13 @@ impl App {
         }
         self.sequences_frame(tree, input, audio);
         self.hud_events(audio);
+        // The lines the scripts gave the talk window outside its talk's
+        // dialogs, which add theirs in order (talk-window.md 6.2).
+        if let (Some(Phase::Level { talk, .. }), Some(scripts)) = (&mut self.phase, &self.scripts)
+            && let Err(e) = add_iconed_lines(&self.data, scripts.story(), talk.as_deref_mut())
+        {
+            self.failed.get_or_insert(e.to_string());
+        }
         // The scripts' `show()` and `hide()` (script API B 2.4).
         self.services.apply_console_window(&mut self.window);
         // hud-game-log.md 3.1 step 3: the news delivered makes its line in
@@ -3144,6 +3219,7 @@ impl App {
                 // talk.md 5.1: the characters' scheduled updates; the talk
                 // sides as the report shows them.
                 let mut sides = ScriptSides::of(self.scripts.as_ref());
+                sides.sync_talk(talk.as_deref());
                 sides.scheduled_updates();
                 level.talk_sync(&sides);
                 // talk-window-input.md 1.1: a talk the use action or
@@ -3216,6 +3292,9 @@ impl App {
                                 talk_screen::Asked::default()
                             }
                         };
+                    // The input may have closed the screen or returned
+                    // from trade (message 52) before the talk's scripts run.
+                    sides.sync_talk(Some(screen));
                     let frame = self.frames;
                     let mut sounds = crate::core::scripted_motion_channels::SystemSounds {
                         system: audio.sounds(),
@@ -3238,7 +3317,7 @@ impl App {
                         // An error is fatal, as in the original.
                         self.failed.get_or_insert(e.to_string());
                     }
-                    talk_events(level, screen);
+                    talk_events(level, screen, &sides);
                     level.add_talk_records(screen.window.take_news());
                     level.update(now, &Input::new());
                     // The screen has the quit key (3.2), and the page holds
@@ -7555,5 +7634,112 @@ mod tests {
         assert!(dot(&n[9..12], &n[3..6]).abs() < 1e-5);
         assert!(dot(&n[9..12], &n[6..9]).abs() < 1e-5);
         assert!((dot(&n[9..12], &n[9..12]) - 1.0).abs() < 1e-5);
+    }
+
+    /// Script API R 5.1, P 7.2; talk-window.md 6.2; talk-trade-switch.md
+    /// 4.3, 5.2: the scripts see the talk window shown while talking and
+    /// hidden while trading, the talk screen shown throughout and neither
+    /// once it closes; a line given while trading is in the answer log on
+    /// the return to the talk (message 52), one given with the screen
+    /// closed is not.
+    #[test]
+    fn the_scripts_see_the_talk_screen_and_their_lines_reach_its_log() {
+        use crate::core::input::MouseButton;
+        use crate::script::story::TalkMessage;
+        use crate::talk_window::screen::{Keys, Said, TalkStart};
+        use crate::talk_window::tests as talk;
+        use crate::trade_window::tests as trade;
+        let tree = fixture::tree();
+        let data = fixture::data(&tree);
+        let mut level = LevelScreen::empty(data.controls.clone(), 0);
+        let mut screen =
+            TalkScreen::new(talk::window_of(talk::TALK), trade::window_of(trade::TRADE));
+        let story = Rc::new(RefCell::new(Story::new()));
+        let sides = ScriptSides(None, Some(Rc::clone(&story)));
+        let flags = || {
+            let s = story.borrow();
+            (s.talk_window_shown, s.talk_screen_shown)
+        };
+        let give = |text: &str, template: &str| {
+            story.borrow_mut().give_talk_message(TalkMessage {
+                text: text.as_bytes().to_vec(),
+                texture: b"ui\\ui_iconstotal".to_vec(),
+                rect: [0.0, 0.0, 83.0, 47.0],
+                template: template.as_bytes().to_vec(),
+            });
+        };
+        let log = |screen: &TalkScreen| -> Vec<(String, String)> {
+            (screen.state().window.answers.iter())
+                .map(|e| (e.template.clone(), e.text.clone()))
+                .collect()
+        };
+        let entry = |template: &str, text: &str| (template.to_owned(), text.to_owned());
+        sides.sync_talk(Some(&screen));
+        assert_eq!(flags(), (false, false), "not shown yet");
+        give("before", "iconed_answer_item");
+        let start = TalkStart {
+            player: talk::hero(),
+            partner: talk::wolf(),
+            special_mode: false,
+            said: vec![Said::Phrase {
+                speaker: "Wolf".into(),
+                text: "Hello".into(),
+            }],
+        };
+        screen.show(&data, Some(start), 7, [0.0, 0.0]).unwrap();
+        talk_events(&mut level, &mut screen, &sides);
+        assert_eq!(flags(), (true, true), "talking");
+        give("talking", "iconed_answer_item");
+        add_iconed_lines(&data, &story, Some(&mut screen)).unwrap();
+        assert_eq!(
+            log(&screen),
+            [
+                entry("other_answer_item", "Hello"),
+                entry("iconed_answer_item", "talking")
+            ],
+            "the line given before the screen showed is not given"
+        );
+        (screen.switch_to_trade(&data, 7, &mut crate::trade_window::NoSides)).unwrap();
+        talk_events(&mut level, &mut screen, &sides);
+        assert_eq!(flags(), (false, true), "trading");
+        give("trading", "iconed_trade_info");
+        add_iconed_lines(&data, &story, Some(&mut screen)).unwrap();
+        // The trade window's leave button: message 52.
+        let b = (screen.trade)
+            .button_rect(crate::trade_window::LEAVE_BUTTON)
+            .unwrap();
+        let at = [b.x + 10.0, b.y + 10.0];
+        let mut input = Input::new();
+        for (now, pressed) in [(16, true), (32, false)] {
+            input.handle(Event::PointerMoved { at });
+            input.handle(Event::PointerButton {
+                at: Some(at),
+                button: MouseButton::Left,
+                pressed,
+                time: now as f64,
+            });
+            let sides = &mut crate::trade_window::NoSides;
+            let keys = Keys::default();
+            (screen.input(&data, &input, &keys, false, false, now, sides)).unwrap();
+            input.end_frame();
+        }
+        sides.sync_talk(Some(&screen));
+        assert_eq!(flags(), (true, true), "back to the talk");
+        let s = screen.state();
+        assert!(s.window.shown && !s.trade.shown);
+        assert_eq!(
+            log(&screen),
+            [
+                entry("other_answer_item", "Hello"),
+                entry("iconed_answer_item", "talking"),
+                entry("iconed_trade_info", "trading")
+            ]
+        );
+        screen.close();
+        talk_events(&mut level, &mut screen, &sides);
+        assert_eq!(flags(), (false, false), "closed");
+        give("closed", "iconed_answer_item");
+        add_iconed_lines(&data, &story, Some(&mut screen)).unwrap();
+        assert_eq!(log(&screen).len(), 3, "not given while closed");
     }
 }

@@ -26,7 +26,7 @@ use crate::game_object::{GameObjects, ObjectClass, SpawnData};
 use crate::loader::{Prefix, Scripts};
 use crate::object_factory::class_id;
 use crate::services::EngineServices;
-use crate::story::{COMPLETED, Event, FAIL, IN_PROGRESS, NO_OBJECT, Story};
+use crate::story::{COMPLETED, Event, FAIL, IN_PROGRESS, NO_OBJECT, Story, TalkMessage};
 use crate::time::GameTimes;
 use crate::{ErrorKind, Value};
 
@@ -738,12 +738,26 @@ actor:give_talk_message("hidden", "ui\\tex", r, nil)
         ensure(news.queued() == 1, || "news queued".into())?;
     }
     // 7.2: while the talk screen is shown, whether or not its talk window
-    // is (trading hides it).
-    t.story.borrow_mut().talk_screen_shown = true;
+    // is (trading hides it): the window shown alone keeps nothing.
+    t.story.borrow_mut().talk_window_shown = true;
+    check_lua(
+        &mut t,
+        "7 talk window",
+        r#"actor:give_talk_message("window", "ui\\tex", Frect(), nil)"#,
+    )?;
+    {
+        let mut story = t.story.borrow_mut();
+        story.talk_window_shown = false;
+        story.talk_screen_shown = true;
+    }
     check_lua(
         &mut t,
         "7 talk",
-        r#"actor:give_talk_message("shown", "ui\\tex", Frect(), nil)"#,
+        r#"
+local r = Frect() r:set(5, 6, 7, 8)
+trader:give_talk_message("shown", "ui\\tex", r, nil)
+actor:give_talk_message("sold", "ui\\tex", r, "iconed_trade_info")
+"#,
     )?;
     t.services.borrow_mut().device.frame(100, 0.1, false);
     t.times.borrow_mut().client_game_clock = Some((6_000, 10.0));
@@ -765,13 +779,18 @@ actor:give_talk_message("hidden", "ui\\tex", r, nil)
         .filter(|e| matches!(e, Event::NewsAdded(_)))
         .count();
     ensure(added == 2, || format!("{added} news added events"))?;
-    let talk: Vec<&Event> = events
-        .iter()
-        .filter(|e| matches!(e, Event::TalkMessage { .. }))
-        .collect();
+    let talk = t.story.borrow_mut().take_talk_messages();
+    let line = |text: &[u8], template: &[u8]| TalkMessage {
+        text: text.to_vec(),
+        texture: b"ui\\tex".to_vec(),
+        rect: [5.0, 6.0, 7.0, 8.0],
+        template: template.to_vec(),
+    };
     ensure(
-        matches!(talk.as_slice(), [Event::TalkMessage { text, template, .. }]
-            if text == b"shown" && template == b"iconed_answer_item"),
+        talk == [
+            line(b"shown", b"iconed_answer_item"),
+            line(b"sold", b"iconed_trade_info"),
+        ],
         || format!("talk messages only while the talk screen is shown: {talk:?}"),
     )
 }

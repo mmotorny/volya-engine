@@ -48,7 +48,6 @@ use crate::core::collision::{CollisionWorld, geometry};
 use crate::core::config;
 use crate::core::config::Config;
 use crate::core::detector::DetectorSection;
-use crate::core::dialogs::conditions::DialogFunctions;
 use crate::core::file_cache::{self, CachedFile};
 use crate::core::first_person_model;
 use crate::core::info_portions::InfoPortions;
@@ -6317,7 +6316,7 @@ impl LevelScreen {
         data: &GameData,
         partner: u16,
         sides: &dyn TalkSides,
-        functions: &mut dyn DialogFunctions,
+        functions: &mut dyn level_talk::TalkFunctions,
     ) -> io::Result<Option<crate::talk_window::screen::TalkStart>> {
         let me = self.player_trader();
         let (Some(c), Some(shared), Some(me)) = (&self.character, &self.info_portions, &me) else {
@@ -6400,7 +6399,7 @@ impl LevelScreen {
         &mut self,
         tree: &dyn Vfs,
         data: &GameData,
-        functions: &mut dyn DialogFunctions,
+        functions: &mut dyn level_talk::TalkFunctions,
     ) -> io::Result<(Option<Vec<String>>, Vec<crate::talk_window::screen::Said>)> {
         let Some(shared) = &self.info_portions else {
             return Ok((None, Vec::new()));
@@ -6422,7 +6421,7 @@ impl LevelScreen {
         tree: &dyn Vfs,
         data: &GameData,
         index: usize,
-        functions: &mut dyn DialogFunctions,
+        functions: &mut dyn level_talk::TalkFunctions,
     ) -> io::Result<Vec<crate::talk_window::screen::Said>> {
         let Some(shared) = &self.info_portions else {
             return Ok(Vec::new());

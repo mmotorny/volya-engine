@@ -7,6 +7,7 @@
 //! per character: the rectangles, the worked bands and heights, the drawing
 //! order, the scrolling, the templates, the panels and the special mode.
 
+use super::layout::ICONED_ANSWER;
 use super::*;
 use crate::fixture;
 use volya_engine_formats::ui::ColorDefs;
@@ -242,12 +243,17 @@ fn entries_take_the_worked_heights() {
     ] {
         w.add_phrase(&data, speaker, text).unwrap();
     }
-    let icon = || Icon {
-        texture: "ui\\ui_iconstotal".into(),
-        rect: Some([0.0, 0.0, 83.0, 47.0]),
+    let line = |text: &str, template: &str| IconedLine {
+        text: text.into(),
+        icon: Icon {
+            texture: "ui\\ui_iconstotal".into(),
+            rect: Some([0.0, 0.0, 83.0, 47.0]),
+        },
+        template: template.into(),
     };
-    w.add_iconed_line(&data, "Got it", icon(), None).unwrap();
-    w.add_iconed_line(&data, "Sold", icon(), Some("iconed_trade_info"))
+    w.add_iconed_line(&data, &line("Got it", ICONED_ANSWER))
+        .unwrap();
+    w.add_iconed_line(&data, &line("Sold", "iconed_trade_info"))
         .unwrap();
     w.set_choices(&data, &["Bye", "Tell me\\nmore"]).unwrap();
     let s = w.state();
@@ -322,15 +328,22 @@ fn phrases_choose_their_template_by_name_and_make_news() {
     assert_eq!(news[0].icon, None, "the partner has no icon");
     assert_eq!(news[1].text, "Hero >> Hi");
     assert_eq!(news[1].icon, hero().icon);
-    let icon = Icon {
-        texture: "ui\\ui_iconstotal".into(),
-        rect: None,
+    let line = IconedLine {
+        text: "Got it".into(),
+        icon: Icon {
+            texture: "ui\\ui_iconstotal".into(),
+            rect: None,
+        },
+        template: ICONED_ANSWER.into(),
     };
-    w.add_iconed_line(&data, "Sold", icon.clone(), None)
-        .unwrap();
+    let sold = IconedLine {
+        text: "Sold".into(),
+        ..line.clone()
+    };
+    w.add_iconed_line(&data, &sold).unwrap();
     assert_eq!(w.state().answers.len(), 3, "not shown: added all the same");
     w.set_shown(true);
-    w.add_iconed_line(&data, "Got it", icon, None).unwrap();
+    w.add_iconed_line(&data, &line).unwrap();
     let s = w.state();
     assert_eq!(s.answers.len(), 4);
     assert_eq!(

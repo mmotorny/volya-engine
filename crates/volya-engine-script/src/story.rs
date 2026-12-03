@@ -121,13 +121,6 @@ pub enum Event {
     /// the HUD's news line (2.3, `hud-game-log`) and the PDA's diary flags
     /// and flashing icon (2.2 step 4) take it.
     NewsAdded(NewsItem),
-    /// An iconed line for the talk window (7.2, `talk-window` 6.2).
-    TalkMessage {
-        text: Vec<u8>,
-        texture: Vec<u8>,
-        rect: [f32; 4],
-        template: Vec<u8>,
-    },
     /// The difficulty applied to the player's object (10): its immunities
     /// from `actor_immunities_<name>` and its hit probability from
     /// `hit_probability_<name>`.
@@ -163,6 +156,18 @@ pub(crate) enum Request {
     Action { function: Vec<u8>, holder: u16 },
 }
 
+/// An iconed line for the talk window's answer log (7.2, `talk-window`
+/// 6.2) as the script gave it ([`Story::take_talk_messages`]).
+#[derive(Clone, Debug, PartialEq)]
+pub struct TalkMessage {
+    pub text: Vec<u8>,
+    pub texture: Vec<u8>,
+    /// The `Frect`'s four numbers in order.
+    pub rect: [f32; 4],
+    /// The template's name: `iconed_answer_item` when the call names none.
+    pub template: Vec<u8>,
+}
+
 /// The player's story state scripts read and change.
 #[derive(Default)]
 pub struct Story {
@@ -177,12 +182,11 @@ pub struct Story {
     /// The usable parts' hint texts (8), by object id; none for no text
     /// (hud-pickup-hint.md 1.4: an empty text is kept).
     pub tip_texts: BTreeMap<u16, Vec<u8>>,
-    /// Whether the single-player interface's talk window is shown
-    /// (`switch_to_trade`, script API R 5.1).
+    /// Whether the single-player interface's talk window is shown (script
+    /// API R 5.1: `switch_to_trade` acts only then); the app keeps it.
     pub talk_window_shown: bool,
-    /// Whether the single-player interface's talk screen, which holds the
-    /// talk window and the trade window, is shown (7.2): also while
-    /// trading, when the talk window is hidden.
+    /// Whether the talk screen, which holds the talk window and the trade
+    /// window, is shown, trading or not (7.2); the app keeps it.
     pub talk_screen_shown: bool,
     /// The simulation's story registry (story id → object id) while the
     /// simulation runs (3.4); else the level's objects are searched.
@@ -193,6 +197,7 @@ pub struct Story {
     pub textures: Option<TextureLookup>,
     pub sequences: Sequences,
     events: Vec<Event>,
+    talk_messages: Vec<TalkMessage>,
     requests: Vec<Request>,
     next_key: FunctionKey,
     /// Objectives waiting for their story id's answer, by key.
@@ -213,6 +218,20 @@ impl Story {
     /// The events since the last call, oldest first.
     pub fn take_events(&mut self) -> Vec<Event> {
         std::mem::take(&mut self.events)
+    }
+
+    /// `give_talk_message` (7.2): the line kept for the talk window only
+    /// while the talk screen is shown; the talk window's own state is not
+    /// tested.
+    pub fn give_talk_message(&mut self, message: TalkMessage) {
+        if self.talk_screen_shown {
+            self.talk_messages.push(message);
+        }
+    }
+
+    /// The talk window's lines given since the last call, oldest first.
+    pub fn take_talk_messages(&mut self) -> Vec<TalkMessage> {
+        std::mem::take(&mut self.talk_messages)
     }
 
     /// Adds news `item` to the player's list at game time `now`, the
