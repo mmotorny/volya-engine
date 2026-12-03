@@ -5,7 +5,9 @@
 //! (trade-item-panel.md, "TR-3" and its section) on synthetic characters
 //! of a synthetic configuration: filling and order, marks, the four moves
 //! by double click and drag and drop, selection, the refresh, the panel's
-//! values and the parameter blocks, the drawing.
+//! values and the parameter blocks, the drawing. The deal
+//! (trade-transfers.md, "PS-9" and its section): the totals, money texts
+//! and panel price, the money test and messages, the hand-over.
 
 use std::collections::BTreeMap;
 
@@ -52,6 +54,12 @@ struct Sides {
     max_weight: f32,
     weapon: [f32; 4],
     weapon_calls: Vec<String>,
+    /// Each item's price on the player character's side and the
+    /// partner's.
+    prices: BTreeMap<u16, [i32; 2]>,
+    money: BTreeMap<u16, (u32, bool)>,
+    /// The deal's hand-overs, money sendings and callbacks, in order.
+    calls: Vec<String>,
 }
 
 impl TradeSides for Sides {
@@ -76,6 +84,31 @@ impl TradeSides for Sides {
     fn weapon_parameters(&mut self, section: &str) -> io::Result<[f32; 4]> {
         self.weapon_calls.push(section.into());
         Ok(self.weapon)
+    }
+
+    fn price(&mut self, partner: u16, player: u16, item: u16, side: bool) -> io::Result<i32> {
+        assert_eq!((partner, player), (PARTNER_ID, PLAYER_ID), "PS-9 1.1");
+        Ok(self.prices.get(&item).map_or(0, |p| p[usize::from(side)]))
+    }
+
+    fn money(&self, id: u16) -> (u32, bool) {
+        self.money.get(&id).copied().unwrap_or_default()
+    }
+
+    fn hand_over(&mut self, seller: u16, buyer: u16, item: u16, price: i32) -> io::Result<()> {
+        self.calls
+            .push(format!("{seller} sells {item} to {buyer} for {price}"));
+        Ok(())
+    }
+
+    fn send_money(&mut self, id: u16) -> io::Result<()> {
+        self.calls.push(format!("money {id}"));
+        Ok(())
+    }
+
+    fn raise(&mut self, receiver: u16, event: &ObjectEvent) -> io::Result<()> {
+        self.calls.push(format!("{receiver}: {event:?}"));
+        Ok(())
     }
 }
 
@@ -119,6 +152,9 @@ impl Run {
             max_weight: 1000.0,
             weapon: [0.0; 4],
             weapon_calls: Vec::new(),
+            prices: BTreeMap::new(),
+            money: BTreeMap::new(),
+            calls: Vec::new(),
         };
         let w = window_of(TRADE);
         let mut r = Run { data, w, sides };
@@ -184,9 +220,13 @@ impl Run {
     }
 
     fn update(&mut self) {
+        self.update_at(0);
+    }
+
+    fn update_at(&mut self, now: u64) {
         let standing = |_| None;
         (self.w)
-            .update(&self.data, 1, 0.1, &standing, &mut self.sides)
+            .update(&self.data, 1, 0.1, now, &standing, &mut self.sides)
             .unwrap();
     }
 
@@ -353,7 +393,7 @@ fn presses_select_and_fill_the_panel() {
     assert_eq!(panel.item, 1);
     assert_eq!(panel.name, "wpn_test");
     assert_eq!(panel.weight, "3.00 kg");
-    assert_eq!(panel.cost, "", "#1464");
+    assert_eq!(panel.cost, "0 RU", "TR-3 3.3: the price");
     assert_eq!(panel.description, "wpn_test_descr");
     // TR-3 4: accuracy, damage, handling, rate of fire, clamped.
     assert_eq!(panel.weapon, Some([0.0, 50.0, 20.0, 100.0]));
@@ -470,4 +510,278 @@ fn the_lists_captions_and_panel_draw() {
     let caption = first("trade panel caption 0 text").unwrap();
     assert!(name < line && line < caption, "{layers:?}");
     assert!(first("trade panel condition_progress").is_some());
+}
+
+/// The worked example's prices (PS-9 9): on the player character's side,
+/// then the partner's.
+fn priced(r: &mut Run) {
+    r.sides.prices = BTreeMap::from([
+        (1, [56, 0]),
+        (2, [112, 0]),
+        (10, [0, 40]),
+        (11, [0, 40]),
+        (12, [0, 300]),
+    ]);
+}
+
+/// A run of the worked example: the player character's PM and medkit,
+/// the partner's two bread (bandages in PS-9 9) and a medkit; the partner
+/// with 100,000, `infinitive`.
+fn worked_example(money: u32) -> Run {
+    let mut r = Run::new(
+        &[("wpn_pm", 1), ("medkit", 2)],
+        &[("bread", 10), ("bread", 11), ("medkit", 12)],
+    );
+    priced(&mut r);
+    r.sides.money = BTreeMap::from([(PLAYER_ID, (money, false)), (PARTNER_ID, (100_000, true))]);
+    r.set_up();
+    r
+}
+
+/// Both bread moved to the partner's offer, one item of their cell item at
+/// a time.
+fn offer_bread(r: &mut Run) {
+    for _ in 0..2 {
+        let cell = (r.list(PARTNER_BAG).into_iter())
+            .find(|c| c.contains(&10) || c.contains(&11))
+            .unwrap();
+        r.double_click(PARTNER_BAG, cell[0]);
+    }
+}
+
+fn drawn(r: &Run) -> Scene {
+    let tree = fixture::tree();
+    let mut assets = fixture::assets();
+    let res = Resolution::new(1024, 768);
+    let mut ctx = Ctx {
+        tree: &tree,
+        data: &r.data,
+        assets: &mut assets,
+        resolution: res,
+        surface: crate::draw::Surface::screen(res),
+        clock_ms: 0,
+    };
+    let mut s = Scene::new(res);
+    r.w.draw(&mut ctx, &mut s).unwrap();
+    s
+}
+
+/// PS-9 2: the totals refresh at the set-up and after each move, every
+/// grouped item counted; the money texts as signed decimals, `---` for
+/// `infinitive` money; the captions' third phrases and the money statics
+/// draw them. TR-3 3.3: the panel's price on the side of the selected
+/// item's list.
+#[test]
+fn totals_money_texts_and_the_panel_price() {
+    let mut r = worked_example(500);
+    let s = r.w.state();
+    assert_eq!(s.totals, Some([0, 0]));
+    assert_eq!(s.money_texts, ["500 RU", "---"]);
+    r.double_click(PLAYER_BAG, 1);
+    r.double_click(PLAYER_BAG, 2);
+    assert_eq!(r.w.state().totals, Some([168, 0]));
+    let group = r.list(PARTNER_BAG).into_iter().find(|c| c.contains(&10));
+    assert_eq!(group.map(|c| c.len()), Some(2), "the bread grouped");
+    offer_bread(&mut r);
+    assert_eq!(r.w.state().totals, Some([168, 80]));
+    r.click(r.at(PARTNER_OFFER, 10), false);
+    assert_eq!(r.w.state().item_panel.unwrap().cost, "40 RU");
+    r.click(r.at(PLAYER_OFFER, 1), false);
+    assert_eq!(r.w.state().item_panel.unwrap().cost, "56 RU");
+    // A move back refreshes them too.
+    r.double_click(PLAYER_OFFER, 1);
+    assert_eq!(r.w.state().totals, Some([112, 80]));
+    r.sides.money.insert(PARTNER_ID, (u32::MAX, false));
+    r.double_click(PLAYER_BAG, 1);
+    assert_eq!(r.w.state().money_texts, ["500 RU", "-1 RU"]);
+    let s = drawn(&r);
+    for layer in [
+        "trade caption 0 phrase 2",
+        "trade caption 1 phrase 2",
+        "trade our money_static text",
+        "trade others money_static text",
+    ] {
+        assert!(s.sprites.iter().any(|sp| sp.layer == layer), "{layer}");
+    }
+}
+
+fn sold(item: u16, sold: bool, money: f64) -> String {
+    let e = ObjectEvent::TradeSellBuyItem {
+        item: Some(item),
+        sold,
+        money,
+    };
+    format!("0: {e:?}")
+}
+
+/// PS-9 3.4, 4.1, 5 and TL 7 on the worked example (PS-9 9): the trader's
+/// `trade_perform_operation` (Q, P) first; the player's offer handed over
+/// item by item, each at its price asked anew, with `trade_sell_buy_item`
+/// on the player character, then both monies sent; then the partner's
+/// offer; the cells end in the other side's bag list and draw before the
+/// inventories change; nothing selected; the totals not refreshed.
+#[test]
+fn a_deal_hands_the_offers_over() {
+    let mut r = worked_example(500);
+    r.double_click(PLAYER_BAG, 1);
+    r.double_click(PLAYER_BAG, 2);
+    offer_bread(&mut r);
+    let bread = r.list(PARTNER_OFFER).concat();
+    r.w.deal(&mut r.sides, 1000, true).unwrap();
+    let perform = ObjectEvent::TradePerformOperation(80.0, 168.0);
+    assert_eq!(
+        r.sides.calls,
+        [
+            format!("7: {perform:?}"),
+            "0 sells 1 to 7 for 56".into(),
+            sold(1, true, 56.0),
+            "0 sells 2 to 7 for 112".into(),
+            sold(2, true, 112.0),
+            "money 7".into(),
+            "money 0".into(),
+            format!("7 sells {} to 0 for 40", bread[0]),
+            sold(bread[0], false, 40.0),
+            format!("7 sells {} to 0 for 40", bread[1]),
+            sold(bread[1], false, 40.0),
+            "money 7".into(),
+            "money 0".into(),
+        ]
+    );
+    assert!(r.list(PLAYER_OFFER).is_empty() && r.list(PARTNER_OFFER).is_empty());
+    let partner: Vec<u16> = r.list(PARTNER_BAG).concat();
+    assert!(partner.contains(&1) && partner.contains(&2), "{partner:?}");
+    assert_eq!(r.list(PLAYER_BAG), [bread], "grouped");
+    let s = r.w.state();
+    assert_eq!((s.selected, s.item_panel), (None, None));
+    assert_eq!(s.totals, Some([168, 80]), "2: not refreshed by the deal");
+    assert_eq!(s.message, None);
+    let cells = r.list(PARTNER_BAG).len();
+    let s = drawn(&r);
+    let items = |l: &str| s.sprites.iter().filter(|sp| sp.layer == l).count();
+    assert_eq!(items("trade list 0 item"), 1, "the bread");
+    assert_eq!(items("trade list 1 item"), cells);
+}
+
+/// PS-9 5.2: a stalker partner gets no `trade_perform_operation`; 3.4: an
+/// empty offer still sends both monies; 1.4: an item of price 0 changes
+/// hands for nothing.
+#[test]
+fn a_stalker_deal() {
+    let mut r = worked_example(0);
+    r.sides.prices.insert(2, [0, 0]);
+    r.double_click(PLAYER_BAG, 2);
+    r.w.deal(&mut r.sides, 0, false).unwrap();
+    assert_eq!(
+        r.sides.calls,
+        [
+            "0 sells 2 to 7 for 0".into(),
+            sold(2, true, 0.0),
+            "money 7".into(),
+            "money 0".into(),
+            "money 7".into(),
+            "money 0".to_owned(),
+        ]
+    );
+}
+
+/// PS-9 3.1: with both offers empty the deal does nothing.
+#[test]
+fn an_empty_deal_does_nothing() {
+    let mut r = worked_example(0);
+    r.click(r.at(PLAYER_BAG, 1), false);
+    r.w.deal(&mut r.sides, 0, true).unwrap();
+    assert!(r.sides.calls.is_empty());
+    let s = r.w.state();
+    assert_eq!((s.selected, s.message), (Some(1), None));
+}
+
+/// The level's HUD with its game interface, given to the window with the
+/// money messages read.
+fn with_hud(r: &mut Run) -> Rc<RefCell<Hud>> {
+    let tree = fixture::tree();
+    let res = Resolution::new(1024, 768);
+    r.w.messages = Some(load_messages(&tree, &r.data, res).unwrap());
+    let mut hud = Hud::new();
+    hud.load();
+    let hud = Rc::new(RefCell::new(hud));
+    r.w.set_hud(Rc::clone(&hud));
+    hud
+}
+
+fn hud_messages(hud: &Rc<RefCell<Hud>>) -> Vec<(String, String, f32)> {
+    let mut hud = hud.borrow_mut();
+    let g = hud.game_interface().unwrap();
+    (g.custom_statics.iter())
+        .map(|c| (c.name.clone(), c.text.clone(), c.end))
+        .collect()
+}
+
+/// PS-9 3.2, 3.3 (worked example E4): with no money, taking a medkit of
+/// 300 is refused with the player character's message, pending for 2 s,
+/// drawn after the window's children and added to the HUD's messages with
+/// its text and no end; nothing moves; nothing is selected. A second
+/// refusal restarts the time; its end removes the messages.
+#[test]
+fn a_refused_deal_shows_its_money_message() {
+    let mut r = worked_example(0);
+    let hud = with_hud(&mut r);
+    r.double_click(PARTNER_BAG, 12);
+    r.w.deal(&mut r.sides, 1000, true).unwrap();
+    assert!(r.sides.calls.is_empty(), "nothing moves");
+    let s = r.w.state();
+    assert_eq!(s.message, Some("not_enough_money_mine"));
+    assert_eq!((s.selected, s.lists[PARTNER_OFFER].len()), (None, 1));
+    let text = r.data.strings.get("st_not_enough_money").to_owned();
+    assert_eq!(
+        hud_messages(&hud),
+        [("not_enough_money_mine".into(), text, -1.0)]
+    );
+    let s = drawn(&r);
+    let layers: Vec<&str> = s.sprites.iter().map(|sp| sp.layer.as_str()).collect();
+    let message = layers.iter().position(|l| *l == "trade money message text");
+    let button = layers.iter().rposition(|l| l.starts_with("trade button"));
+    assert!(message.is_some() && message > button, "{layers:?}");
+    r.update_at(2500);
+    r.w.deal(&mut r.sides, 2500, true).unwrap();
+    assert_eq!(hud_messages(&hud).len(), 1, "found, not added again");
+    r.update_at(4499);
+    assert_eq!(r.w.state().message, Some("not_enough_money_mine"));
+    r.update_at(4500);
+    assert_eq!(r.w.state().message, None);
+    assert!(hud_messages(&hud).is_empty());
+}
+
+/// PS-9 3.2: a partner with `infinitive` money still refuses to pay out
+/// more than it has (c3 E5); the sums are signed 32-bit; when both sides
+/// fail the partner's message shows. TW 7.3: showing forgets the pending
+/// message; 9.3 item 4: hiding removes both from the HUD's.
+#[test]
+fn the_partners_money_refuses_first() {
+    let mut r = worked_example(0);
+    let hud = with_hud(&mut r);
+    r.sides.money.insert(PARTNER_ID, (100, true));
+    r.double_click(PLAYER_BAG, 2);
+    r.w.deal(&mut r.sides, 0, true).unwrap();
+    assert_eq!(r.w.state().message, Some("not_enough_money_other"));
+    // P 100, Q 300: the player character's 0 − 200 and the partner's
+    // −501 + 200 both fail.
+    r.sides.prices.insert(2, [100, 0]);
+    r.double_click(PLAYER_OFFER, 2);
+    r.double_click(PLAYER_BAG, 2);
+    r.double_click(PARTNER_BAG, 12);
+    r.sides.money.insert(PARTNER_ID, (u32::MAX - 500, false));
+    r.w.deal(&mut r.sides, 0, true).unwrap();
+    assert_eq!(r.w.state().message, Some("not_enough_money_other"));
+    // As signed, the player character has −99: −99 − 200 fails alone.
+    r.sides.money.insert(PARTNER_ID, (1000, false));
+    r.sides.money.insert(PLAYER_ID, (u32::MAX - 98, false));
+    r.w.deal(&mut r.sides, 0, true).unwrap();
+    assert_eq!(r.w.state().message, Some("not_enough_money_mine"));
+    assert_eq!(hud_messages(&hud).len(), 2);
+    r.w.show();
+    assert_eq!(r.w.state().message, None, "7.3");
+    assert_eq!(hud_messages(&hud).len(), 2);
+    r.w.hide();
+    assert!(hud_messages(&hud).is_empty(), "9.3 item 4");
+    assert!(r.sides.calls.is_empty());
 }

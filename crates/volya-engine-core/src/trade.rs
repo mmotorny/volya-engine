@@ -7,8 +7,9 @@
 //! stop (8.2, 8.3).
 //!
 //! **What waits for other systems**: what reads a trade's trading mark and
-//! start time is unestablished (8.1); the further mark the deal's item
-//! transfer sets is PS-9's (#1464); saving the trades is CH-27's (#977).
+//! start time is unestablished (8.1), and so is what reads the further
+//! mark (trade-transfers.md 4.1: a deal never sets it); saving the trades
+//! is CH-27's (#977).
 
 use std::collections::BTreeMap;
 
@@ -30,8 +31,9 @@ pub struct Trade {
     pub trading: bool,
     /// The server time of the last readying.
     pub started: u64,
-    /// The mark the deal's item transfer sets (PS-9); the readying clears
-    /// it.
+    /// The further mark: the readying clears it; a deal's item transfer
+    /// would or the trader's answer about an artefact into it, which is
+    /// always no (trade-transfers.md 4.1 step 4).
     pub transferred: bool,
     /// A trader's own trading mark (8.2, 8.3).
     pub trader_trading: bool,

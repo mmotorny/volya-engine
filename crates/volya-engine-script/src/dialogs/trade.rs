@@ -7,8 +7,7 @@
 //! and `show_condition` set) and the game's default ones, which the global
 //! functions set ([`super::DialogsAndTrade::default_trade`]); reading a
 //! section into them, and what the trade asks of them: an item's factors,
-//! its price and whether it is shown. What the trade does with them is
-//! #284's.
+//! its price (docs/behavior/trade-transfers.md 1) and whether it is shown.
 
 use volya_engine_core::config::{Config, Section, value};
 
@@ -137,20 +136,30 @@ pub fn item_factors(own: &TradePart, defaults: &TradePart, item: &[u8]) -> Optio
 /// The weight of the first factor for the value `v` (5.3): 0.5 + v / 2000
 /// limited to 0 … 1, 0 when the value is missing.
 pub fn first_factor_weight(v: Option<f32>) -> f32 {
-    v.map_or(0.0, |v| (0.5 + v * 0.0005).clamp(0.0, 1.0))
+    v.map_or(0.0, |v| (0.5 + 0.0005 * v).clamp(0.0, 1.0))
 }
 
-/// The price of an item of cost `cost` and condition `c` (5.3) with the
-/// factors `factors` ([`item_factors`]; none gives 0) at the value `v`:
-/// the factor *f*₂ + (*f*₁ − *f*₂)·*t* times (0.9·*c* + 0.1)^0.75 times the
-/// cost. Which part serves which direction of a deal, and what *v* and *c*
-/// are, are #284's (believed the attitude and the item's condition).
-pub fn price(factors: Option<(f32, f32)>, v: Option<f32>, c: f32, cost: f32) -> f32 {
+/// The price of one item (docs/behavior/trade-transfers.md 1.3) of cost
+/// `cost` and condition `c`, with the factors `factors` ([`item_factors`];
+/// none is the price 0, 1.4) at the attitude `attitude` of the player
+/// character towards the partner, in single precision: the weight *t*, the
+/// factor *f* between *f*₁ and *f*₂, the condition term (0.9·*c* +
+/// 0.1)^0.75, and *f*·*p*·*k* rounded down.
+pub fn price(factors: Option<(f32, f32)>, attitude: i32, c: f32, cost: u32) -> i32 {
     let Some((f1, f2)) = factors else {
-        return 0.0;
+        return 0;
     };
-    let factor = f2 + (f1 - f2) * first_factor_weight(v);
-    factor * (0.9 * c + 0.1).powf(0.75) * cost
+    let t = first_factor_weight(Some(attitude as f32));
+    let f = if f2 >= f1 {
+        (f2 - f1) * (1.0 - t) + f1
+    } else {
+        (f1 - f2) * t + f2
+    };
+    let f = f.clamp(f1.min(f2), f1.max(f2));
+    // TODO(#1946): the precision of 0.9·c + 0.1 and its power before the
+    // term is stored in single precision is a review gap; single here.
+    let p = (0.9 * c + 0.1).powf(0.75);
+    ((f * p) * cost as f32).floor() as i32
 }
 
 /// Whether `item` is in neither show list (5.3), the character's `own`
@@ -159,4 +168,31 @@ pub fn price(factors: Option<(f32, f32)>, v: Option<f32>, c: f32, cost: f32) -> 
 /// of a character whose health is 0 or less.
 pub fn shown(own: &[Vec<u8>], defaults: &[Vec<u8>], item: &[u8]) -> bool {
     !own.iter().chain(defaults).any(|i| i == item)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// trade-transfers.md 9 (c3 E1, E2): the worked examples' prices.
+    #[test]
+    fn worked_examples() {
+        let pm = 280;
+        assert_eq!(price(Some((0.3, 0.1)), 0, 1.0, pm), 56);
+        assert_eq!(price(Some((0.3, 0.1)), 0, 0.5, pm), 35);
+        assert_eq!(price(Some((1.0, 0.5)), 0, 1.0, 150), 112);
+        assert_eq!(price(Some((1.0, 3.0)), 0, 1.0, 20), 40);
+        assert_eq!(price(Some((1.0, 3.0)), 0, 1.0, 150), 300);
+        assert_eq!(price(Some((0.3, 0.1)), 1000, 1.0, pm), 84);
+        assert_eq!(price(Some((1.0, 3.0)), 5000, 1.0, 20), 20);
+        assert_eq!(price(Some((0.3, 0.1)), -1000, 1.0, pm), 28);
+        assert_eq!(price(Some((1.0, 3.0)), i32::MIN + 1, 1.0, 20), 60);
+        assert_eq!(price(Some((1.0, 1.0)), 0, 0.0, 1000), 177);
+    }
+
+    /// 1.4: an item of an item list costs 0, whatever its cost.
+    #[test]
+    fn a_listed_item_costs_nothing() {
+        assert_eq!(price(None, 0, 1.0, 1000), 0);
+    }
 }

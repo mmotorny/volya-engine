@@ -532,6 +532,59 @@ impl crate::trade_window::TradeSides for ScriptFunctions<'_> {
             None => Ok([0.0; 4]),
         }
     }
+
+    fn price(
+        &mut self,
+        partner: u16,
+        player: u16,
+        item: u16,
+        partner_side: bool,
+    ) -> io::Result<i32> {
+        match &mut self.0 {
+            Some(s) => (s.scripts())
+                .trade_price(partner, player, item, partner_side)
+                .map_err(script_error),
+            None => Ok(0),
+        }
+    }
+
+    fn money(&self, id: u16) -> (u32, bool) {
+        let Some(s) = self.0.as_ref() else {
+            return (0, false);
+        };
+        let inventories = s.objects().borrow().inventories();
+        let inventories = inventories.borrow();
+        inventories
+            .owner(id)
+            .map_or((0, false), |o| (o.money, o.infinite_money))
+    }
+
+    fn hand_over(&mut self, seller: u16, buyer: u16, item: u16, price: i32) -> io::Result<()> {
+        match &mut self.0 {
+            Some(s) => (s.scripts())
+                .trade_hand_over(seller, buyer, item, price)
+                .map_err(script_error),
+            None => Ok(()),
+        }
+    }
+
+    fn send_money(&mut self, id: u16) -> io::Result<()> {
+        match &mut self.0 {
+            Some(s) => s.scripts().trade_send_money(id).map_err(script_error),
+            None => Ok(()),
+        }
+    }
+
+    fn raise(
+        &mut self,
+        receiver: u16,
+        event: &crate::script::game_object::callbacks::ObjectEvent,
+    ) -> io::Result<()> {
+        match &mut self.0 {
+            Some(s) => s.scripts().raise(receiver, event).map_err(script_error),
+            None => Ok(()),
+        }
+    }
 }
 
 impl DialogFunctions for ScriptFunctions<'_> {
@@ -684,7 +737,7 @@ fn start_talk(
     functions: &mut ScriptFunctions,
     partner: u16,
     input: &Input,
-    now: u64,
+    [now, world]: [u64; 2],
     audio: &mut dyn AudioOut,
 ) -> io::Result<bool> {
     if w.talk.is_none() {
@@ -699,7 +752,7 @@ fn start_talk(
     }
     screen.show(data, start, partner, input.cursor_ui())?;
     talk_events(level, screen);
-    talk_update(tree, data, level, screen, sides, functions, now, 0)?;
+    talk_update(tree, data, level, screen, sides, functions, [now, world], 0)?;
     talk_events(level, screen);
     Ok(true)
 }
@@ -784,7 +837,8 @@ fn close_talk(level: &mut LevelScreen, screen: &mut TalkScreen, sides: &mut Scri
 
 /// One frame of the open talk screen after its input `asked`
 /// (talk-window-input.md 3.4, 4): the choice taken, the switch to trade
-/// (trade-window.md 7.1), the death rule (inventory-screen.md 1.2 item 4),
+/// (trade-window.md 7.1), the trade button's deal (trade-transfers.md 3)
+/// at `world` ms of the world clock, the death rule (inventory-screen.md 1.2 item 4),
 /// then the screen's update. The information portions' mark
 /// (info-portions.md 3.4 step 4, 4.2) is the scripts' story frame's
 /// ([`crate::scripts::level_frame`]).
@@ -798,7 +852,7 @@ fn talk_frame(
     functions: &mut ScriptFunctions,
     sounds: &mut dyn crate::core::scripted_motion_channels::ChannelSounds,
     asked: talk_screen::Asked,
-    now: u64,
+    [now, world]: [u64; 2],
     frame: u64,
 ) -> io::Result<()> {
     if asked.closed {
@@ -812,12 +866,29 @@ fn talk_frame(
     if asked.trade {
         switch_to_trade(tree, data, level, screen, sides, functions, sounds)?;
     }
-    // TODO(#1464): the trade window's trade button (`asked.deal`), the deal.
+    if asked.deal {
+        // trade-transfers.md 5.2: a trader partner is one whose trade's own
+        // kind is 1.
+        let trades = &level.talk().trades;
+        let trader = (screen.trade.trades())
+            .and_then(|[_, partner]| trades.get(partner))
+            .is_some_and(|t| t.kind == crate::core::trade::TradeKind::Trader);
+        screen.trade.deal(functions, world, trader)?;
+    }
     if !level.character().is_some_and(|c| c.conditions.alive()) {
         close_talk(level, screen, sides);
         return Ok(());
     }
-    talk_update(tree, data, level, screen, sides, functions, now, frame)
+    talk_update(
+        tree,
+        data,
+        level,
+        screen,
+        sides,
+        functions,
+        [now, world],
+        frame,
+    )
 }
 
 /// The talk screen's update (talk-window-input.md 4): closing itself
@@ -831,7 +902,7 @@ fn talk_update(
     screen: &mut TalkScreen,
     sides: &mut ScriptSides,
     functions: &mut ScriptFunctions,
-    now: u64,
+    [now, world]: [u64; 2],
     frame: u64,
 ) -> io::Result<()> {
     let Some(partner) = screen.partner() else {
@@ -875,7 +946,9 @@ fn talk_update(
     // turn.
     let dt = screen.frame_time(now);
     if screen.trade.is_shown() {
-        screen.trade.update(data, frame, dt, &lookup, functions)?;
+        screen
+            .trade
+            .update(data, frame, dt, world, &lookup, functions)?;
         if let Some([_, recorded]) = screen.trade.trades() {
             level.talk_turn_camera(recorded, dt);
         }
@@ -2757,12 +2830,14 @@ impl App {
                         // 2.4): its lines survive loading a saved game, a
                         // level change and leaving for the title menu, and
                         // fade on the interface clock meanwhile.
+                        let hud = Rc::clone(&self.hud);
                         let interface = InventoryScreen::load(tree, data, video).and_then(|i| {
                             let fonts = self.assets.fonts(tree, data, video.height)?;
                             let pda = PdaWindow::load(tree, data, video, fonts)?;
                             let talk = TalkWindow::load(tree, data, video, fonts)?;
                             // trade-window.md 1: made with the talk screen.
-                            let trade = TradeWindow::load(tree, data, video)?;
+                            let mut trade = TradeWindow::load(tree, data, video)?;
+                            trade.set_hud(Rc::clone(&hud));
                             Ok((i, pda, TalkScreen::new(talk, trade)))
                         });
                         match interface {
@@ -3074,7 +3149,15 @@ impl App {
                             talk: &mut *talk,
                         };
                         let started = start_talk(
-                            tree, data, level, windows, &mut sides, functions, partner, input, now,
+                            tree,
+                            data,
+                            level,
+                            windows,
+                            &mut sides,
+                            functions,
+                            partner,
+                            input,
+                            [now, self.global_clock.now()],
                             audio,
                         );
                         if let Err(e) = started {
@@ -3121,7 +3204,7 @@ impl App {
                         functions,
                         &mut sounds,
                         asked,
-                        now,
+                        [now, self.global_clock.now()],
                         frame,
                     );
                     if let Err(e) = run {

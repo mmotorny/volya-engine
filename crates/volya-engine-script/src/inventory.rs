@@ -765,17 +765,23 @@ fn release(objects: &mut GameObjects, state: &mut Inventories, system: &Config, 
     }
 }
 
+/// The money owner `o` has once set to `new` (6): never lower with the
+/// `infinitive` attribute, compared as unsigned.
+fn settled_money(o: &OwnerInventory, new: u32) -> u32 {
+    if o.infinite_money {
+        o.money.max(new)
+    } else {
+        new
+    }
+}
+
 /// Sets owner `id`'s money to `new` (6): never lower with the
 /// `infinitive` attribute; event 32 sent.
 fn set_money(state: &mut Inventories, id: u16, new: u32) {
     let Some(o) = state.owners.get_mut(&id) else {
         return;
     };
-    o.money = if o.infinite_money {
-        o.money.max(new)
-    } else {
-        new
-    };
+    o.money = settled_money(o, new);
     let money = o.money;
     state.events.push(Event::Money { owner: id, money });
 }
@@ -2041,6 +2047,103 @@ impl Scripts {
         let defaults = defaults.map_err(|m| self.stop_with(m))?;
         let section = cp1251::encode(section).unwrap_or_else(|| section.as_bytes().to_vec());
         Ok(trade::item_factors(&own.buy, &defaults.buy, &section).is_none())
+    }
+
+    /// The price of item `item` (docs/behavior/trade-transfers.md 1), asked
+    /// of character `partner`'s trade with the player character `player`
+    /// as its partner: on the partner's side (`partner_side`, the items the
+    /// player character buys) by the sell part, else by the buy part, of
+    /// the partner's own parameters and the defaults (1.1); the item's
+    /// `cost` and condition and the attitude of `player` towards
+    /// `partner` (1.3). An item unknown to the inventories costs 0 (ours);
+    /// a section without `cost` is a failed check, as the item's loading
+    /// (`CI` 7).
+    pub fn trade_price(
+        &mut self,
+        partner: u16,
+        player: u16,
+        item: u16,
+        partner_side: bool,
+    ) -> Result<i32, Error> {
+        let attitude = self.general_goodwill(player, partner)?;
+        let ctx = self.inventory_context()?;
+        let system = ctx.system();
+        let mut objects = ctx.objects.borrow_mut();
+        let mut state = ctx.state.borrow_mut();
+        let Some((section, condition)) =
+            (state.item(item)).map(|i| (i.config.section.clone(), i.condition))
+        else {
+            return Ok(0);
+        };
+        let own = (objects.get(partner))
+            .and_then(|o| o.owner.as_ref())
+            .map(|o| o.trade.clone())
+            .unwrap_or_default();
+        let call = Call {
+            ctx: &ctx,
+            objects: &mut objects,
+            state: &mut state,
+            system: system.clone(),
+        };
+        let defaults = default_trade(&call);
+        drop(call);
+        let defaults = defaults.map_err(|m| self.stop_with(m))?;
+        let Some(cost) = system.get(&section, "cost").flatten().map(value::int) else {
+            let m = ctx.failed_check("CInventoryItem", &format!("{section}: cost"));
+            return Err(self.stop_with(m));
+        };
+        let bytes = cp1251::encode(&section).unwrap_or_else(|| section.as_bytes().to_vec());
+        let factors = if partner_side {
+            trade::item_factors(&own.sell, &defaults.sell, &bytes)
+        } else {
+            trade::item_factors(&own.buy, &defaults.buy, &bytes)
+        };
+        Ok(trade::price(factors, attitude, condition, cost as u32))
+    }
+
+    /// One item handed over in a deal (docs/behavior/trade-transfers.md
+    /// 4.1 steps 2 and 3) at the price `price`: `seller` sends event 16
+    /// (served as event 3, 4.3) for `item` and gets `price`, then `buyer`
+    /// sends event 17 (served as event 1) and pays it, each by the setting
+    /// rule of 6 without event 32; the sums wrap (4.2).
+    pub fn trade_hand_over(
+        &mut self,
+        seller: u16,
+        buyer: u16,
+        item: u16,
+        price: i32,
+    ) -> Result<(), Error> {
+        let ctx = self.inventory_context()?;
+        let system = ctx.system();
+        let objects = ctx.objects.borrow();
+        let mut state = ctx.state.borrow_mut();
+        let state = &mut *state;
+        let pay = |state: &mut Inventories, id: u16, n: u32| {
+            make_owner(&ctx, &objects, state, &system, id).map(|o| {
+                let new = o.money.wrapping_add(n);
+                o.money = settled_money(o, new);
+            })
+        };
+        state.events.push(Event::Drop {
+            holder: seller,
+            item,
+        });
+        let r = pay(state, seller, price as u32);
+        r.map_err(|m| self.stop_with(m))?;
+        state.events.push(Event::Take { taker: buyer, item });
+        let r = pay(state, buyer, (price as u32).wrapping_neg());
+        r.map_err(|m| self.stop_with(m))
+    }
+
+    /// Owner `id`'s money set to its current value with event 32
+    /// (docs/behavior/trade-transfers.md 3.4 steps 2 and 3).
+    pub fn trade_send_money(&mut self, id: u16) -> Result<(), Error> {
+        let ctx = self.inventory_context()?;
+        let mut state = ctx.state.borrow_mut();
+        if let Some(money) = state.owner(id).map(|o| o.money) {
+            set_money(&mut state, id, money);
+        }
+        Ok(())
     }
 
     /// The error of a failed engine call: fatal when it stopped the state.

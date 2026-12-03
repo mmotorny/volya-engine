@@ -90,14 +90,15 @@ pub enum ObjectEvent {
     TradeStart,
     /// 1.
     TradeStop,
-    /// 2, on the player's object: the item, sold or bought, the money
-    /// (believed).
+    /// 2, on the player's object: the item, whether the player character
+    /// sold it, its price (trade-transfers.md 5.1).
     TradeSellBuyItem {
         item: Option<u16>,
         sold: bool,
         money: f64,
     },
-    /// 3, on a trade partner that is a trader (meanings unestablished).
+    /// 3, on a trader partner: the partner's offer total, the player's
+    /// (trade-transfers.md 5.2).
     TradePerformOperation(f64, f64),
     /// 4, on a script zone: the zone's handle, then the object's.
     ZoneEnter { object: Option<u16> },

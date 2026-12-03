@@ -1805,6 +1805,11 @@ mod inventory {
     }
 
     #[test]
+    fn trade_hand_over() {
+        section(checks::trade_hand_over);
+    }
+
+    #[test]
     fn engine_inventory() {
         section(checks::engine_inventory);
     }

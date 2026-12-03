@@ -185,8 +185,41 @@ impl TradeLists {
             return Ok(false);
         }
         self.move_item(from, to, id)?;
-        // TODO(#1464): the totals refreshed (PS-9).
         Ok(true)
+    }
+
+    /// Item `id` of offer `from` handed over in a deal (7 items 1, 2): taken
+    /// out of its cell item and added to bag list `to` of the other side
+    /// without a position, keeping its mark. The inventories change later
+    /// (trade-transfers.md 4.3), so it is placed by [`Self::view`].
+    pub fn hand_over(&mut self, from: usize, to: usize, id: u16) -> io::Result<()> {
+        if !self.lists[from].remove_item(id) {
+            return Ok(());
+        }
+        match self.view(side(to)) {
+            Some(inv) => self.lists[to].place(&inv, id, None),
+            None => Ok(()),
+        }
+    }
+
+    /// Side `side`'s inventory as last read with the other side's items
+    /// added: what its lists' cells show while a deal's items have changed
+    /// lists and not yet owners (7, trade-transfers.md 4.3).
+    pub fn view(&self, side: usize) -> Option<Inventory> {
+        let mut inv = self.inventories[side].clone()?;
+        if let Some(o) = &self.inventories[1 - side] {
+            inv.items.extend(o.items.iter().cloned());
+        }
+        Some(inv)
+    }
+
+    /// Whether a cell of side `side`'s lists shows an item its inventory
+    /// as last read does not hold.
+    pub fn shows_other_items(&self, side: usize) -> bool {
+        let inv = self.inventory(side);
+        [side, side + 2]
+            .iter()
+            .any(|&l| (self.lists[l].items()).any(|id| inv.is_none_or(|i| i.item(id).is_none())))
     }
 
     /// The cell item showing `id` moved, with every item grouped in it, to

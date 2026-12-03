@@ -24,10 +24,15 @@
 //! touch controls' Right-click or the gamepad's west the right one). Keys
 //! act on no item (trade-lists.md 4.4).
 //!
-//! **What waits for other systems**: the deal (the trade button's
-//! action), the prices, totals, money texts and money messages, and what
-//! the lists do after a deal (trade-lists.md 7) are PS-9's (#1464); the
-//! panels' values the characters scope's (#279).
+//! **The deal** (docs/behavior/trade-transfers.md, PS-9): the prices
+//! ([`TradeSides::price`]), the offer totals in the captions' third
+//! phrases, the money statics' texts, the item panel's price, and the
+//! trade button's deal ([`TradeWindow::deal`]): the money test, the money
+//! messages (kept in the HUD's custom statics and drawn by the window),
+//! the items and money handed over and the callbacks.
+//!
+//! **What waits for other systems**: the panels' values are the
+//! characters scope's (#279).
 
 pub mod item_panel;
 pub mod layout;
@@ -37,7 +42,9 @@ mod lists_tests;
 #[cfg(test)]
 pub(crate) mod tests;
 
+use std::cell::RefCell;
 use std::io;
+use std::rc::Rc;
 
 use serde::Serialize;
 
@@ -46,10 +53,14 @@ use crate::core::vfs::Vfs;
 use crate::data::{GameData, encode};
 use crate::draw::Ctx;
 use crate::scene::Scene;
+use crate::script::game_object::callbacks::ObjectEvent;
+use crate::script::hud::Hud;
 use crate::talk_window::{Character, Panel, PanelState, Standing, draw_panel, draw_static};
 use item_panel::{ItemPanel, PanelLayout};
 use layout::Layout;
-use lists::{PARTNER, PLAYER, TradeLists, counterpart, side};
+use layout::Placed;
+use lists::{PARTNER, PARTNER_BAG, PARTNER_OFFER, PLAYER, PLAYER_BAG, PLAYER_OFFER, TradeLists};
+use lists::{counterpart, side};
 use volya_engine_formats::text::layout::TextBox;
 use volya_engine_formats::ui::layout::{HAlign, Rect, VAlign};
 use volya_engine_formats::ui::{Color, Resolution};
@@ -61,6 +72,15 @@ pub const TRADE_BUTTON: usize = 0;
 pub const LEAVE_BUTTON: usize = 1;
 /// Alpha of the drag picture (`inv` 5.3).
 const DRAG_ALPHA: u8 = 0xAA;
+/// The two money messages, statics of `ui_custom_msgs.xml`
+/// (trade-transfers.md 3.2): the player character's money, the partner's.
+pub const MONEY_MESSAGES: [&str; 2] = ["not_enough_money_mine", "not_enough_money_other"];
+const NOT_ENOUGH_MINE: usize = 0;
+const NOT_ENOUGH_OTHER: usize = 1;
+/// How long a money message is pending, ms of the world clock (3.3).
+const MESSAGE_MS: u64 = 2000;
+/// The partner's money text with `infinitive` money (2 item 3).
+const INFINITE_MONEY: &str = "---";
 
 /// What the trade window reads of the characters (trade-lists.md 2, 3;
 /// trade-item-panel.md 4).
@@ -80,6 +100,27 @@ pub trait TradeSides {
     /// The weapon parameter functions for weapon section `section`
     /// (script API EP 2.5): rate of fire, accuracy, damage, handling.
     fn weapon_parameters(&mut self, section: &str) -> io::Result<[f32; 4]>;
+    /// The price of item `item` asked of character `partner`'s trade,
+    /// whose partner is the player character `player`, on the partner's
+    /// side when `partner_side`, else the player character's
+    /// (trade-transfers.md 1).
+    fn price(
+        &mut self,
+        partner: u16,
+        player: u16,
+        item: u16,
+        partner_side: bool,
+    ) -> io::Result<i32>;
+    /// Character `id`'s money and whether it is `infinitive` (S 6).
+    fn money(&self, id: u16) -> (u32, bool);
+    /// Item `item` handed over from `seller` to `buyer` at `price`
+    /// (trade-transfers.md 4.1 steps 2 and 3).
+    fn hand_over(&mut self, seller: u16, buyer: u16, item: u16, price: i32) -> io::Result<()>;
+    /// Character `id`'s money set to its current value with event 32
+    /// (trade-transfers.md 3.4).
+    fn send_money(&mut self, id: u16) -> io::Result<()>;
+    /// `event` raised on object `receiver` (script API O 4).
+    fn raise(&mut self, receiver: u16, event: &ObjectEvent) -> io::Result<()>;
 }
 
 /// No characters: nothing offered, nothing made.
@@ -104,6 +145,26 @@ impl TradeSides for NoSides {
 
     fn weapon_parameters(&mut self, _: &str) -> io::Result<[f32; 4]> {
         Ok([0.0; 4])
+    }
+
+    fn price(&mut self, _: u16, _: u16, _: u16, _: bool) -> io::Result<i32> {
+        Ok(0)
+    }
+
+    fn money(&self, _: u16) -> (u32, bool) {
+        (0, false)
+    }
+
+    fn hand_over(&mut self, _: u16, _: u16, _: u16, _: i32) -> io::Result<()> {
+        Ok(())
+    }
+
+    fn send_money(&mut self, _: u16) -> io::Result<()> {
+        Ok(())
+    }
+
+    fn raise(&mut self, _: u16, _: &ObjectEvent) -> io::Result<()> {
+        Ok(())
     }
 }
 
@@ -162,6 +223,18 @@ pub struct TradeWindow {
     cursor: [f32; 2],
     left_held: bool,
     drag: Option<Drag>,
+    /// The offer totals *P* and *Q* as last refreshed (trade-transfers.md
+    /// 2), none before the first set-up.
+    totals: Option<[i32; 2]>,
+    /// The money statics' texts (2 item 3).
+    money_texts: [String; 2],
+    /// The money messages' statics and texts (3.3), when read.
+    messages: Option<[(Placed, String); 2]>,
+    /// The pending money message and its end time, ms of the world clock
+    /// (3.3).
+    pending: Option<(usize, u64)>,
+    /// The level's HUD, whose messages the money messages are.
+    hud: Option<Rc<RefCell<Hud>>>,
 }
 
 impl TradeWindow {
@@ -170,7 +243,15 @@ impl TradeWindow {
     pub fn load(tree: &dyn Vfs, data: &GameData, resolution: Resolution) -> io::Result<Self> {
         let layout = Layout::load(tree, data, resolution)?;
         let panel = PanelLayout::load(tree, data, resolution, layout.description.rect)?;
-        Ok(Self::new(layout, panel))
+        let mut w = Self::new(layout, panel);
+        w.messages = Some(load_messages(tree, data, resolution)?);
+        Ok(w)
+    }
+
+    /// The level's HUD, whose messages the money messages join
+    /// (trade-transfers.md 3.3).
+    pub fn set_hud(&mut self, hud: Rc<RefCell<Hud>>) {
+        self.hud = Some(hud);
     }
 
     /// The window of `layout` with the item panel of `panel_layout`,
@@ -193,6 +274,11 @@ impl TradeWindow {
             cursor: [512.0, 384.0],
             left_held: false,
             drag: None,
+            totals: None,
+            money_texts: Default::default(),
+            messages: None,
+            pending: None,
+            hud: None,
         }
     }
 
@@ -237,11 +323,11 @@ impl TradeWindow {
         let characters = [player.id, partner.id];
         self.characters = Some(characters);
         self.lists.clear();
-        // TODO(#1464): the totals and the money texts (PS-9).
         for s in [PLAYER, PARTNER] {
             self.lists.inventories[s] = sides.inventory(characters[s]);
             self.seen[s] = lists::item_ids(self.lists.inventory(s));
         }
+        self.refresh_totals(sides)?;
         for s in [PLAYER, PARTNER] {
             self.lists.fill(sides, s, characters[s], partner.id)?;
         }
@@ -251,12 +337,13 @@ impl TradeWindow {
     /// Showing (7.3): shown and enabled; no item selected; the buttons'
     /// looks reset.
     pub fn show(&mut self) {
-        // TODO(#1464): a pending money message forgotten.
         self.shown = true;
         self.looks = ["e"; 2];
         self.deselect();
         self.left_held = false;
         self.drag = None;
+        // A pending money message forgotten (trade-transfers.md 3.3).
+        self.pending = None;
     }
 
     /// Records that trading started (8.2).
@@ -265,15 +352,18 @@ impl TradeWindow {
     }
 
     /// Hiding (9.3 item 2): hidden and disabled; whether trading had
-    /// started, which the hide stops (item 3); the four lists emptied
-    /// (item 5).
+    /// started, which the hide stops (item 3); a pending money message
+    /// forgotten and both removed from the HUD's messages (item 4); the
+    /// four lists emptied (item 5).
     pub fn hide(&mut self) -> bool {
-        // TODO(#1464): the money messages removed (item 4).
         self.shown = false;
+        let trading = std::mem::take(&mut self.trading);
+        self.pending = None;
+        self.remove_messages();
         self.lists.clear();
         self.drag = None;
         self.left_held = false;
-        std::mem::take(&mut self.trading)
+        trading
     }
 
     /// Button `i`'s rectangle while the window is shown (5).
@@ -287,24 +377,157 @@ impl TradeWindow {
     }
 
     /// The window's update (10) on frame number `frame`, `dt` seconds after
-    /// the last: each side whose inventory changed refreshed
-    /// (trade-lists.md 6), then its elements', the panels' refresh among
-    /// them (`TW` 5) and the item panel's bars (trade-item-panel.md 3.4).
-    /// The camera turn is the caller's.
+    /// the last, at `now` ms of the world clock: each side whose inventory
+    /// changed refreshed (trade-lists.md 6), then its elements', the
+    /// panels' refresh among them (`TW` 5) and the item panel's bars
+    /// (trade-item-panel.md 3.4); then a pending money message whose end
+    /// time is not after `now` ends, both money messages removed from the
+    /// HUD's (trade-transfers.md 3.3). The camera turn is the caller's.
     pub fn update(
         &mut self,
         data: &GameData,
         frame: u64,
         dt: f32,
+        now: u64,
         lookup: &dyn Fn(u16) -> Option<Standing>,
         sides: &mut dyn TradeSides,
     ) -> io::Result<()> {
-        // TODO(#1464): an expired money message removed (PS-9).
         self.refresh(sides)?;
         let player = self.trades.map(|[p, _]| p);
         crate::talk_window::update_panels(&mut self.panels, data, player, frame, lookup);
         self.item_panel.update(&self.panel_layout, dt);
+        if self.pending.is_some_and(|(_, end)| end <= now) {
+            self.pending = None;
+            self.remove_messages();
+        }
         Ok(())
+    }
+
+    /// The offer totals and the money statics' texts refreshed
+    /// (trade-transfers.md 2): *P* over the player's offer on the player
+    /// character's side, *Q* over the partner's on the partner's side,
+    /// every grouped item counted; "*m* RU" of each one's money, `---` for
+    /// a partner with `infinitive` money.
+    fn refresh_totals(&mut self, sides: &mut dyn TradeSides) -> io::Result<()> {
+        let Some([player, partner]) = self.trades else {
+            return Ok(());
+        };
+        let mut totals = [0i32; 2];
+        for (s, list) in [(PLAYER, PLAYER_OFFER), (PARTNER, PARTNER_OFFER)] {
+            for id in self.lists.lists[list].items().collect::<Vec<_>>() {
+                let n = sides.price(partner, player, id, s == PARTNER)?;
+                totals[s] = totals[s].wrapping_add(n);
+            }
+        }
+        self.totals = Some(totals);
+        // 2: the numbers are written as signed decimals.
+        self.money_texts[PLAYER] = format!("{} RU", sides.money(player).0 as i32);
+        self.money_texts[PARTNER] = match sides.money(partner) {
+            (_, true) => INFINITE_MONEY.to_owned(),
+            (m, false) => format!("{} RU", m as i32),
+        };
+        Ok(())
+    }
+
+    /// The offer totals *P* and *Q* as last refreshed (trade-transfers.md
+    /// 2).
+    pub fn totals(&self) -> Option<[i32; 2]> {
+        self.totals
+    }
+
+    /// A click on the trade button: the deal (trade-transfers.md 3), at
+    /// `now` ms of the world clock; `partner_trader` whether the partner's
+    /// trade is a trader's (own kind 1). Nothing with both offers empty
+    /// (3.1); otherwise the money test on the totals as last refreshed
+    /// (3.2): refused, the money message pending (3.3); carried out, the
+    /// trader's `trade_perform_operation`, each offer handed over, the
+    /// player's first, its cells to the other side's bag list, then both
+    /// monies sent (3.4). Either way no item is selected after. The totals
+    /// and money texts are not refreshed.
+    pub fn deal(
+        &mut self,
+        sides: &mut dyn TradeSides,
+        now: u64,
+        partner_trader: bool,
+    ) -> io::Result<()> {
+        // 7.2 item 3: the prices, money and items are the recorded
+        // partner's, the talk partner with the shipped talks.
+        let (Some([player, partner]), Some([p, q])) = (self.trades, self.totals) else {
+            return Ok(());
+        };
+        let offers = [PLAYER_OFFER, PARTNER_OFFER];
+        if offers.iter().all(|&l| self.lists.lists[l].cells.is_empty()) {
+            return Ok(());
+        }
+        let d = p.wrapping_sub(q);
+        let mine = sides.money(player).0 as i32;
+        let other = sides.money(partner).0 as i32;
+        let refused = if other.wrapping_sub(d) < 0 {
+            Some(NOT_ENOUGH_OTHER)
+        } else if mine.wrapping_add(d) < 0 {
+            Some(NOT_ENOUGH_MINE)
+        } else {
+            None
+        };
+        if let Some(i) = refused {
+            self.show_message(i, now);
+            self.deselect();
+            return Ok(());
+        }
+        if partner_trader {
+            let e = ObjectEvent::TradePerformOperation(f64::from(q), f64::from(p));
+            sides.raise(partner, &e)?;
+        }
+        let ways = [
+            (PLAYER_OFFER, PARTNER_BAG, player, partner),
+            (PARTNER_OFFER, PLAYER_BAG, partner, player),
+        ];
+        for (from, to, seller, buyer) in ways {
+            while let Some(c) = self.lists.lists[from].cells.first() {
+                let id = c.item();
+                // 4.1: the price asked anew.
+                let n = sides.price(partner, player, id, from == PARTNER_OFFER)?;
+                sides.hand_over(seller, buyer, id, n)?;
+                // 4.1 step 4: the trader's answer about an artefact is
+                // always no, so the trade's further mark stays as it is.
+                let e = ObjectEvent::TradeSellBuyItem {
+                    item: Some(id),
+                    sold: from == PLAYER_OFFER,
+                    money: f64::from(n),
+                };
+                sides.raise(player, &e)?;
+                self.lists.hand_over(from, to, id)?;
+            }
+            sides.send_money(partner)?;
+            sides.send_money(player)?;
+        }
+        self.deselect();
+        Ok(())
+    }
+
+    /// Money message `i` made pending until 2 s from `now` (3.3), found
+    /// among the HUD's messages by name or added there with its text.
+    fn show_message(&mut self, i: usize, now: u64) {
+        if let (Some(hud), Some(m)) = (&self.hud, &self.messages)
+            && let Some(g) = hud.borrow_mut().game_interface()
+            && g.custom_static(MONEY_MESSAGES[i]).is_none()
+        {
+            let k = g.add_custom_static(MONEY_MESSAGES[i], true);
+            g.custom_statics[k].text = m[i].1.clone();
+        }
+        self.pending = Some((i, now + MESSAGE_MS));
+    }
+
+    /// Both money messages removed from the HUD's messages (3.3; `TW` 9.3
+    /// item 4).
+    fn remove_messages(&mut self) {
+        if let Some(hud) = &self.hud
+            && let Some(g) = hud.borrow_mut().game_interface()
+        {
+            for name in MONEY_MESSAGES {
+                g.remove_custom_static(name);
+            }
+        }
     }
 
     /// trade-lists.md 6: a side whose items differ from the last update's
@@ -335,7 +558,7 @@ impl TradeWindow {
                 }
             }
         }
-        // TODO(#1464): the totals refreshed (PS-9).
+        self.refresh_totals(sides)?;
         for s in [PLAYER, PARTNER] {
             if changed[s] {
                 self.lists
@@ -367,9 +590,12 @@ impl TradeWindow {
         };
         let mut weapon = |section: &str| sides.weapon_parameters(section);
         self.item_panel.fill(data, item, &mut weapon)?;
-        // TODO(#1464): "n RU" in `static_cost`, the price of the item from
-        // the partner's trade for side `side(list)` (trade-item-panel.md
-        // 3.3, trade-lists.md 5.2).
+        // trade-item-panel.md 3.3: the price of the item from the partner's
+        // trade on the side of its list.
+        if let Some([player, partner]) = self.trades {
+            let n = sides.price(partner, player, id, side(list) == PARTNER)?;
+            self.item_panel.set_cost(format!("{n} RU"));
+        }
         Ok(())
     }
 
@@ -426,7 +652,9 @@ impl TradeWindow {
                 // 4.2: a double click then makes the move from its list.
                 if !right && double {
                     let partner = self.partner();
-                    (self.lists).try_move(sides, partner, l, counterpart(l), id)?;
+                    if (self.lists).try_move(sides, partner, l, counterpart(l), id)? {
+                        self.refresh_totals(sides)?;
+                    }
                 }
             }
             Mouse::Release => {
@@ -468,7 +696,9 @@ impl TradeWindow {
             return self.lists.place_at(t, d.item, at);
         }
         let partner = self.partner();
-        self.lists.try_move(sides, partner, d.list, t, d.item)?;
+        if self.lists.try_move(sides, partner, d.list, t, d.item)? {
+            self.refresh_totals(sides)?;
+        }
         Ok(())
     }
 
@@ -534,7 +764,6 @@ impl TradeWindow {
             let layer = format!("trade {side} panel");
             draw_panel(ctx, s, &l.panels[i], &self.panels[i], &layer)?;
         }
-        // TODO(#1464): the money statics' texts.
         for (i, side) in ["our", "others"].iter().enumerate() {
             draw_static(
                 ctx,
@@ -545,7 +774,8 @@ impl TradeWindow {
                 None,
             )?;
             let layer = format!("trade {side} money_static");
-            draw_static(ctx, s, &layer, &l.money[i], None, None)?;
+            let text = Some(self.money_texts[i].as_str());
+            draw_static(ctx, s, &layer, &l.money[i], text, None)?;
             self.draw_list(ctx, s, i)?;
         }
         for (i, offer) in l.offers.iter().enumerate() {
@@ -559,15 +789,27 @@ impl TradeWindow {
             let layer = format!("trade button {i}");
             crate::dialog::draw_button(ctx, s, &layer, &b.desc, b.rect, self.looks[i])?;
         }
+        // trade-transfers.md 3.3: the pending money message after the
+        // children.
+        if let (Some((i, _)), Some(m)) = (self.pending, &self.messages) {
+            let (placed, text) = &m[i];
+            draw_static(ctx, s, "trade money message", placed, Some(text), None)?;
+        }
         self.draw_drag(ctx, s)
     }
 
     /// List `i` (trade-lists.md 1.2): its cells and cell items, the marked
     /// ones tinted (3.2).
     fn draw_list(&self, ctx: &mut Ctx, s: &mut Scene, i: usize) -> io::Result<()> {
-        let Some(inv) = self.lists.inventory(side(i)) else {
+        let Some(own) = self.lists.inventory(side(i)) else {
             return Ok(());
         };
+        // After a deal the cells show their items before the inventories
+        // change (trade-lists.md 7).
+        let view = (self.lists.shows_other_items(side(i)))
+            .then(|| self.lists.view(side(i)))
+            .flatten();
+        let inv = view.as_ref().unwrap_or(own);
         let list = &self.lists.lists[i];
         let name = format!("trade list {i}");
         let tint = |c: &crate::inventory_screen::list::CellItem| {
@@ -591,7 +833,8 @@ impl TradeWindow {
                 (1, 0) if self.partner_caption.is_some() => {
                     encode(self.partner_caption.as_deref().unwrap_or_default())
                 }
-                // TODO(#1464): the third phrase, the offer's total (PS-9).
+                // trade-transfers.md 2 item 2: the offer's total.
+                (_, 2) if let Some(t) = self.totals => encode(&format!("{} RU", t[i])),
                 _ => match p.text.key.as_deref() {
                     Some(key) => ctx.data.text(key),
                     None => continue,
@@ -673,6 +916,9 @@ impl TradeWindow {
             selected: self.selected,
             item_panel: self.item_panel.state(),
             dragging: self.drag.map(|d| d.item),
+            totals: self.totals,
+            money_texts: self.money_texts.clone(),
+            message: self.pending.map(|(i, _)| MONEY_MESSAGES[i]),
         }
     }
 }
@@ -700,4 +946,30 @@ pub struct TradeState {
     pub selected: Option<u16>,
     pub item_panel: Option<item_panel::PanelState>,
     pub dragging: Option<u16>,
+    /// *P* and *Q* (trade-transfers.md 2).
+    pub totals: Option<[i32; 2]>,
+    pub money_texts: [String; 2],
+    /// The pending money message's static (3.3).
+    pub message: Option<&'static str>,
+}
+
+/// The money messages' statics of `ui_custom_msgs.xml` (`hud-scope` 1.3)
+/// for `resolution`, each with its text's translation (trade-transfers.md
+/// 3.3); a missing one is an error, as the static builder's failed check.
+pub(crate) fn load_messages(
+    tree: &dyn Vfs,
+    data: &GameData,
+    resolution: Resolution,
+) -> io::Result<[(Placed, String); 2]> {
+    use volya_engine_formats::ui::layout::{StaticDesc, require};
+    let file = crate::custom_statics::FILE;
+    let doc = crate::core::ui::load_ui_file(tree, &data.aliases, file, resolution)?;
+    let read = |name: &str| -> io::Result<(Placed, String)> {
+        let desc = StaticDesc::read(require(&doc, name, 0)?, &data.colors)?;
+        let rect = desc.window.absolute(0.0, 0.0);
+        let text = (desc.text.as_ref().and_then(|t| t.key.as_deref()))
+            .map_or(String::new(), |k| data.strings.get(k).to_owned());
+        Ok((Placed { desc, rect }, text))
+    };
+    Ok([read(MONEY_MESSAGES[0])?, read(MONEY_MESSAGES[1])?])
 }

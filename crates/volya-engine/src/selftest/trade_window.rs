@@ -7,8 +7,10 @@
 //! carry items of the game's own sections (a weapon, an artefact and any
 //! other item, found by their keys): the lists draw them (trade-lists.md),
 //! one is moved to its offer, and the artefact is selected for the item
-//! panel (trade-item-panel.md). Frame `trade` at 1024 × 768, frame
-//! `trade-16` on a wide screen (`trade_16.xml`, 13).
+//! panel (trade-item-panel.md); the offer totals, money texts and the
+//! panel price show, and a deal the partner's money refuses draws its
+//! money message, whose text translates (trade-transfers.md). Frame
+//! `trade` at 1024 × 768, frame `trade-16` on a wide screen (`trade_16.xml`, 13).
 
 use super::{Context, Outcome, Run, capture, ensure};
 use crate::core::character::inventory::{Inventory, InventoryConfig, InventoryItem, ItemConfig};
@@ -69,6 +71,32 @@ impl TradeSides for Sides {
 
     fn weapon_parameters(&mut self, _: &str) -> std::io::Result<[f32; 4]> {
         Ok([60.0, 40.0, 50.0, 70.0])
+    }
+
+    /// Every item at 1500 on either side.
+    fn price(&mut self, _: u16, _: u16, _: u16, _: bool) -> std::io::Result<i32> {
+        Ok(1500)
+    }
+
+    /// The player character has 2000, the partner 1000, `infinitive`.
+    fn money(&self, id: u16) -> (u32, bool) {
+        (if id == 1 { 1000 } else { 2000 }, id == 1)
+    }
+
+    fn hand_over(&mut self, _: u16, _: u16, _: u16, _: i32) -> std::io::Result<()> {
+        Ok(())
+    }
+
+    fn send_money(&mut self, _: u16) -> std::io::Result<()> {
+        Ok(())
+    }
+
+    fn raise(
+        &mut self,
+        _: u16,
+        _: &crate::script::game_object::callbacks::ObjectEvent,
+    ) -> std::io::Result<()> {
+        Ok(())
     }
 }
 
@@ -169,8 +197,40 @@ async fn draws(cx: &Context<'_>, res: Resolution, frame: &str) -> Outcome {
         panel.weapon.is_some() && panel.artefact.is_some(),
         "panel blocks"
     );
+    // The totals, money texts and panel price (trade-transfers.md 2,
+    // trade-item-panel.md 3.3).
+    let state = window.state();
+    ensure!(
+        state.totals == Some([1500, 0]),
+        "totals: {:?}",
+        state.totals
+    );
+    ensure!(
+        state.money_texts == ["2000 RU", "---"],
+        "money: {:?}",
+        state.money_texts
+    );
+    let cost = state.item_panel.map(|p| p.cost);
+    ensure!(cost.as_deref() == Some("1500 RU"), "panel price: {cost:?}");
+    // The money messages' texts translate (trade-transfers.md 3.3, 8).
+    let messages = crate::trade_window::load_messages(tree, &data, res)
+        .map_err(|e| format!("money messages: {e}"))?;
+    for (_, text) in &messages {
+        ensure!(
+            !text.is_empty() && !text.starts_with("st_"),
+            "message text {text:?}"
+        );
+    }
+    // A deal the partner's money refuses: its message drawn (3.2, 3.3).
+    (window.deal(&mut sides, 0, true)).map_err(|e| e.to_string())?;
+    let state = window.state();
+    ensure!(
+        state.message == Some("not_enough_money_other") && state.lists[2].len() == 1,
+        "refused: {:?}",
+        state.message
+    );
     // An update draws the bars (trade-item-panel.md 3.4).
-    (window.update(&data, 1, 0.0, &|_| None, &mut sides)).map_err(|e| e.to_string())?;
+    (window.update(&data, 1, 0.0, 0, &|_| None, &mut sides)).map_err(|e| e.to_string())?;
     let mut ctx = Ctx {
         tree,
         data: &data,

@@ -448,7 +448,7 @@ fn set_up_show_and_hide() {
             health: 1.0,
         })
     };
-    w.update(&data, 1, 0.0, &standing, &mut NoSides).unwrap();
+    w.update(&data, 1, 0.0, 0, &standing, &mut NoSides).unwrap();
     let s = w.state();
     assert!(!s.panels[0].relation_shown && s.panels[1].relation_shown);
 }

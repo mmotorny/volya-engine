@@ -8,9 +8,10 @@
 //! the weapon block (4), the artefact block (5) and the description (3.5);
 //! drawn only while it holds an item (3.1).
 //!
-//! **What waits for other systems**: the price in `static_cost` (3.3) is
-//! PS-9's (#1464), so the cost line stays empty; scrolling `descr_list`
-//! (#1942).
+//! The price in `static_cost` (3.3) is the window's to write
+//! ([`ItemPanel::set_cost`]).
+//!
+//! **What waits for other systems**: scrolling `descr_list` (#1942).
 
 use std::io;
 
@@ -439,8 +440,8 @@ impl ItemPanel {
             .get(read_text(data, section, "inv_name")?)
             .to_owned();
         let weight = format!("{:3.2} kg", item.config.inv_weight);
-        // TODO(#1464): the item's price from the partner's trade (3.3); the
-        // panel's own `cost` text is replaced at once, so it never shows.
+        // 3.3: the panel's own `cost` text is replaced at once by the
+        // window's price ([`Self::set_cost`]), so it never shows.
         let cost = String::new();
         let condition = (item.condition * 100.0 + 1.0 - 0.000_01).clamp(0.0, 100.0);
         let weapon = if is_weapon(data, section) {
@@ -463,6 +464,13 @@ impl ItemPanel {
             description,
         });
         Ok(())
+    }
+
+    /// `static_cost`'s text (3.3): the window's "*n* RU".
+    pub fn set_cost(&mut self, text: String) {
+        if let Some(f) = &mut self.filled {
+            f.cost = text;
+        }
     }
 
     /// The bars after `dt` seconds (3.4, 4): toward their values while

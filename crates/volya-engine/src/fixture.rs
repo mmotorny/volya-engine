@@ -404,10 +404,11 @@ pub fn tree() -> MemVfs {
             .into(),
     );
     add(&format!("{c}ui/message_box.xml"), message_boxes().into());
-    // A manual save's HUD message static (save-load-screens.md 8.3).
+    // A manual save's HUD message static (save-load-screens.md 8.3) and
+    // the trade's money messages (trade-transfers.md 3.3).
     add(
         &format!("{c}ui/ui_custom_msgs.xml"),
-        br#"<w><game_saved x="100" y="730" width="800" height="30"><text font="graffiti22" r="240" g="217" b="182" a="255" align="c"/></game_saved></w>"#
+        br#"<w><game_saved x="100" y="730" width="800" height="30"><text font="graffiti22" r="240" g="217" b="182" a="255" align="c"/></game_saved><not_enough_money_mine x="100" y="100" width="800" height="60"><text font="graffiti32" r="240" g="217" b="182" a="255" align="c">st_not_enough_money</text></not_enough_money_mine><not_enough_money_other x="100" y="100" width="800" height="60"><text font="graffiti32" r="240" g="217" b="182" a="255" align="c">st_not_enough_money_npc</text></not_enough_money_other></w>"#
             .into(),
     );
     // The HUD's warning column (hud-warning-icons.md 1).

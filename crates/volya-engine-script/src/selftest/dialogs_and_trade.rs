@@ -699,23 +699,20 @@ pub fn factors_and_price() -> Result<(), String> {
         let got = first_factor_weight(v);
         ensure(got == want, || format!("weight at {v:?}: {got}"))?;
     }
-    // The first factor in full at 1000, the second at -1000, condition 1.
-    ensure(
-        price(Some((2.0, 1.0)), Some(1000.0), 1.0, 100.0) == 200.0,
-        || "the first factor".into(),
-    )?;
-    ensure(
-        price(Some((2.0, 1.0)), Some(-1000.0), 1.0, 100.0) == 100.0,
-        || "the second factor".into(),
-    )?;
-    let half = price(Some((1.0, 1.0)), None, 0.0, 100.0);
-    let want = 0.1f32.powf(0.75) * 100.0;
+    // The first factor in full at 1000, the second at -1000, condition 1
+    // (trade-transfers.md 1.3).
+    ensure(price(Some((2.0, 1.0)), 1000, 1.0, 100) == 200, || {
+        "the first factor".into()
+    })?;
+    ensure(price(Some((2.0, 1.0)), -1000, 1.0, 100) == 100, || {
+        "the second factor".into()
+    })?;
+    let half = price(Some((1.0, 1.0)), 0, 0.0, 100);
+    let want = (0.1f32.powf(0.75) * 100.0).floor() as i32;
     ensure(half == want, || {
         format!("condition 0: {half} against {want}")
     })?;
-    ensure(price(None, Some(0.0), 1.0, 100.0) == 0.0, || {
-        "a listed item".into()
-    })?;
+    ensure(price(None, 0, 1.0, 100) == 0, || "a listed item".into())?;
     let own_show = [b"a".to_vec()];
     let default_show = [b"b".to_vec()];
     ensure(

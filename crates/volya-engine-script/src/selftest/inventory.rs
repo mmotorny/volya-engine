@@ -41,6 +41,7 @@ pub const SECTIONS: &[(&str, Check)] = &[
     ("5.6 buy_supplies", buy_supplies),
     ("6 money", money),
     ("6.1 money coming online", money_coming_online),
+    ("trade-transfers 4: a deal's hand-over", trade_hand_over),
     ("2.2 the engine's inventory", engine_inventory),
     ("7 ammunition", ammunition),
     ("8 other item members", other_items),
@@ -893,6 +894,75 @@ pub fn money_coming_online() -> Result<(), String> {
     ensure(events.len() == 2, || {
         format!("only the members' event 32: {events:?}")
     })
+}
+
+/// docs/behavior/trade-transfers.md 4.1, 4.2, 3.4: each item handed over
+/// as the seller's drop and the buyer's take, the seller paid first, by
+/// the setting rule without event 32 (`infinitive` never falls, the sums
+/// wrap); the money then sent with event 32.
+pub fn trade_hand_over() -> Result<(), String> {
+    let mut t = state()?;
+    t.s.set_owner_money(PLAYER, 500).map_err(message)?;
+    t.s.set_owner_money(TRADER, 100_000).map_err(message)?;
+    t.s.set_owner_money(STALKER, 10).map_err(message)?;
+    (t.inventories().borrow_mut().owner_mut(TRADER))
+        .ok_or("no trader inventory")?
+        .infinite_money = true;
+    t.inventories().borrow_mut().take_events();
+    t.s.trade_hand_over(PLAYER, TRADER, 70, 56)
+        .map_err(message)?;
+    t.s.trade_hand_over(TRADER, PLAYER, 71, 40)
+        .map_err(message)?;
+    t.s.trade_hand_over(PLAYER, STALKER, 72, 30)
+        .map_err(message)?;
+    t.lua(
+        "paid",
+        "eq(actor:money(), 546, 'sold, bought, sold')
+         eq(trader:money(), 100040, 'infinitive: paid nothing, got 40')
+         eq(stalker:money(), 4294967276, 'wraps')",
+    )?;
+    let events = t.inventories().borrow_mut().take_events();
+    let want = [
+        Event::Drop {
+            holder: PLAYER,
+            item: 70,
+        },
+        Event::Take {
+            taker: TRADER,
+            item: 70,
+        },
+        Event::Drop {
+            holder: TRADER,
+            item: 71,
+        },
+        Event::Take {
+            taker: PLAYER,
+            item: 71,
+        },
+        Event::Drop {
+            holder: PLAYER,
+            item: 72,
+        },
+        Event::Take {
+            taker: STALKER,
+            item: 72,
+        },
+    ];
+    ensure(events == want, || format!("events 16, 17: {events:?}"))?;
+    t.s.trade_send_money(TRADER).map_err(message)?;
+    t.s.trade_send_money(PLAYER).map_err(message)?;
+    let events = t.inventories().borrow_mut().take_events();
+    let want = [
+        Event::Money {
+            owner: TRADER,
+            money: 100_040,
+        },
+        Event::Money {
+            owner: PLAYER,
+            money: 546,
+        },
+    ];
+    ensure(events == want, || format!("event 32: {events:?}"))
 }
 
 /// 2.2: an owner's inventory set to the engine's own (the player's
