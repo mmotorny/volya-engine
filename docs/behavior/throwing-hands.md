@@ -314,9 +314,8 @@ The bolt with `wpn_fire`: throw begin (`attack_0_begin`, 334 ms); at its end thr
 
 ## 11. Relation to approved specifications
 
-- `AS` 7 ("After a throw") says slot 3 becomes active and pending "without a request and without a take-out":
-  the placement of the next grenade itself requests slot 3 while slot 3 is still active, which takes it out
-  (6.2); and the take out repeats when the server returns event 34.
+- `AS` 7 ("After a throw"): the placement of the next grenade requests slot 3 while slot 3 is still active, which
+  takes it out (6.2), as `AS` 7 gives it; the take out repeats when the server returns event 34.
 - `AS` 3.1 gives the bolt's hiding duration as dependent: it is its `holster_0` motion, 367 ms (section 2).
 - `AS` 3.1 leaves a grenade put away mid-throw unestablished: section 7.
 - `WS` 3.1 says `anim_idle_sprint` is otherwise read only for grenades and the bolt: the two other readers are

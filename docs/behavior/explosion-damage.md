@@ -26,6 +26,7 @@ Builds on (not repeated):
 - `docs/behavior/physics-shells.md` (`SH`): a shell, active shells, its elements and their geometries;
   `docs/formats/bone-physics.md` (`bone`) 2.3: the shape volumes.
 - `docs/behavior/original-determinism.md` (`OD`) 2.2: the shared random generator.
+- `docs/behavior/rockets.md` 3: a rocket coming online.
 - `docs/behavior/artefact-idle-effects.md` (`AI`) 6.1: an object's client update; `docs/behavior/player-movement.md`
   (`movement`) 3.2: the display frame time `dt_f`.
 - `docs/formats/level-cform.md` (`LC`) 3: game materials, their chunk 0x1003 and the triangles' material index;
@@ -51,7 +52,7 @@ Conventions:
 - Statements are static (read from the shipped `bin\xrGame.dll`, `bin\XR_3DA.exe`, `bin\xrCDB.dll` and the game
   data); the game was not run. Inferred statements are marked **believed**; what could not be established is marked
   **unestablished**. Bracketed ids are checks in `checks/explosion-damage/checks.py` of the dirty workspace
-  (`python3 -I checks.py`).
+  (`python3 -I checks.py`; L1d and L1e in `fix1955.py`).
 
 ## 1. The data
 
@@ -72,7 +73,9 @@ is read as an integer, the two hit types by name (numbered as `PH` 2) [L1, L1b].
 | `wpn_fake_missile2` | 2 | 6 | 250 | 3 | 25 | 1.5 | 200 | 100 | `explosion` | `fire_wound` | 0.7 | 5 | 0.1 |
 
 `explode_duration` is in seconds; `wm_size` is used here only as the fragments' mark size (3). The explosion also
-has a **size**, 0.001 on each axis when the explosive is made [L1c] (changed only by 2.3).
+has a **size**, 0.001 on each axis when the explosive is made [L1c]. When a rocket (`rockets` 3) or a hand grenade
+(`G_F1`, `G_RGD5`) comes online, its size is set to 3 × the largest of the three extents of the object's model box,
+the same on all three axes [L1d]. Nothing else changes it but 2.3 [L1e]; so for an explosive object it stays 0.001.
 
 The car and the helicopter have the same explosion with their own source point (4.4), no centre placement (2.3) and
 their own end; they are outside this specification (`physics-scope` PH-21) [C1, C1b].
@@ -121,11 +124,11 @@ recorded initiator, the recorded initiator becomes none [U1e].
 
 ### 2.3 The centre's placement (grenades and rockets)
 
-A box of the explosion's size (0.001 on each axis) is placed at the centre as a body of the physics and moved free
+A box of the explosion's size (1: for a grenade or a rocket, as set when it came online) is placed at the centre as a body of the physics and moved free
 of what it overlaps by the physics' placement of an activation shape, while the explosive's own physics shell, if
 active, is taken out of collision; afterwards the centre becomes the box's final position and the size its final
 lengths [P2]. How the physics moves the box is **unestablished** here (believed: a free centre stays, the lengths
-stay 0.001). An explosive object's placement does nothing: its centre stays as stored [C1c].
+stay as they were). An explosive object's placement does nothing: its centre stays as stored [C1c].
 
 ## 3. The fragments
 
@@ -227,7 +230,8 @@ explosion is inside gets 1; a sample whose source point is inside the target cou
 ### 4.4 The source point
 
 - **Grenades and rockets** [P1]: **s** = *p* + (random offsets for the halves of the explosion's size), draws in
-  the order x, y, z; with the size 0.001 (2.3) **s** is within 0.0005 of *p* on each axis.
+  the order x, y, z; so **s** is within half the size (1, 2.3) of *p* on each axis: for a grenade or a rocket
+  1.5 × the largest extent of its model box (**derived**, with 2.3's believed lengths).
 - **Explosive objects** [P1b]: with the explosive's own transform *X*ₑ, model box half sizes **g** and box centre
   **m**ₑ: **s** = *X*ₑ(random offsets for **g**) + **m**ₑ (the box centre added in world axes, not rotated), draws in
   the order x, y, z: a point of the explosive's own box, shifted by its centre offset.
@@ -322,10 +326,11 @@ then scales the power.
 - Data examined: the `system.ltx` tree (the explosive sections), `gamemtl.xr` (the materials' chunk 0x1003).
 - Analysis: static analysis of `bin\xrGame.dll` (headless decompilation and instruction listings with Ghidra,
   disassembly with objdump; tables of virtual functions from run-time type information): the explosion's loader,
-  start, update, target processing, exposure, source points, centre placement, the transparency handler, the
+  start, update, target processing, exposure, source points, centre placement, every write of the explosion's
+  size (the rockets' and hand grenades' coming online), the transparency handler, the
   fragments' bullets and rounds, the hit record; of `bin\XR_3DA.exe` (decompilation): the spatial query, the ray
   query, the skeleton form's ray test, an object's centre and box; of `bin\xrCDB.dll` (decompilation): the ray
   query's options and its culling triangle test. Constants read from the binaries. No execution or debugging; the
   game was not run.
-- The checks in `checks/explosion-damage/` reproduce every fact (`checks.py`).
+- The checks in `checks/explosion-damage/` reproduce every fact (`checks.py`; L1d and L1e in `fix1955.py`).
 - No leaked source code, derived projects or third-party documentation of the engine were used.

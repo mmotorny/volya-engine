@@ -3,8 +3,7 @@
 Behaviour specification, for S.T.A.L.K.E.R.: Shadow of Chernobyl (Russian edition), of how the player's **active
 slot** changes in play and what the player holds: the slot keys `wpn_1` … `wpn_6`, the slot cycling of
 `next_slot`, `prev_slot` and the mouse wheel, the switch from one item in the hands to another, the slot blocking
-that puts the item away while the inventory screen is open, while dragging, climbing or driving and on scripts'
-request, the other inventory changes that move the active slot, how a save keeps it, and the quick-use actions
+that puts the item away while dragging, climbing or driving and on scripts' request, the other inventory changes that move the active slot, how a save keeps it, and the quick-use actions
 `use_medkit` and `use_bandage`, which use a medkit or a bandage without the inventory screen. It is PS-6 of
 `docs/behavior/narrowed-specs-scope.md` (section 4.3). The first-person view of the held item (models, motions)
 is other work: this specification covers the state, and says where that view decides timing.
@@ -44,7 +43,8 @@ Conventions:
 - An **update** is the inventory update of section 3.
 - Statements are static (read from the shipped binaries and data; the game was not run). Inferred statements are
   marked **believed**, with why; what could not be established is marked **unestablished**.
-- Bracketed ids are checks in `checks/active-slot/checks.py` (`python3 -I checks.py` runs all).
+- Bracketed ids are checks in `checks/active-slot/checks.py` (`python3 -I checks.py` runs all); AS-19, AS-19b and
+  AS-20 are in `checks/active-slot/fix1951.py` beside it (`python3 -I fix1951.py`).
 
 ## 1. Actions and keys
 
@@ -226,11 +226,11 @@ So blocking the slot in the hands puts the item away and remembers its slot; unb
 is still there. While a slot is blocked, requests for it are refused (`S` 4.1 step 2).
 
 Every sender but the controller's attack sends it through the player, which sends it only while alive and while it
-is the level's controlled object [AS-11]; the controller's attack sends it directly. Senders [AS-11b – AS-11g]:
+is the level's controlled object [AS-11]; the controller's attack sends it directly. Senders [AS-11b – AS-11g, AS-19]:
 
 | When | Mask | On / off |
 |---|---|---|
-| the inventory screen opens / closes (`IS` 1.1, 1.2) | all slots | on / off |
+| the inventory screen opens / closes (`IS` 1.1, 1.2), only outside single play and game type 0 | all slots | on / off (multiplayer) |
 | a drag starts / is released (`use` 7.1, 7.3) | all slots | on / off |
 | `hide_weapon()` / `restore_weapon()` (`X` 10.4) | all slots | on / off |
 | the movement state's climbing flag is set / cleared (`climbing` 3.6) | slot 2 | on / off |
@@ -241,12 +241,12 @@ is the level's controlled object [AS-11]; the controller's attack sends it direc
 
 The masks are fixed in the program [AS-11b].
 
-So the item in the hands is put away while the inventory screen is open and taken out again when it closes. A
-request made while the screen is open for a slot the screen blocks is refused: the inventory screen's request
-after "to slot" (`IS` 5.4, sent as event 33, section 7) and its re-activation after an addon change on closing
-(`IS` 1.3, 5.8), which it makes before it sends the unblocking event [AS-12b, AS-12c]. What the player holds after
-closing is therefore the item then in the slot that was active when the screen opened, if that slot holds one (**believed** for the order: the blocking event of opening has come back before the player acts in the
-screen).
+In single play (and game type 0) the inventory screen blocks no slot: opening and closing it send no event 40, so
+the item in the hands stays in the hands while the screen is open, as `IS` 1.3 says [AS-19, AS-19b]. The screen's
+own requests (the request after "to slot", `IS` 5.4, sent as event 33, section 7; the re-activation after an addon
+change on closing, `IS` 1.3, 5.8) are therefore not refused by a block of the screen [AS-12b, AS-12c]. In the other
+game types the screen blocks all slots while it is open, and its re-activation on closing is made before it sends
+the unblocking event [AS-11d, AS-12c] (section 10).
 
 ## 7. Other changes of the active slot
 
@@ -267,10 +267,14 @@ screen).
   grenade in the hands goes to the backpack (which requests "no slot", as above), the active and the pending slot
   become none at once, and the other grenade is put into slot 3, which requests slot 3; at the next update it is
   taken out [AS-14]. Without another grenade section, nothing (the press is taken either way).
-- **After a throw**: when a thrown grenade reaches its *hidden* hand state (its hand-state change runs the rule), it moves itself to the backpack, and the
-  inventory takes the first backpack grenade of the same section, else the first backpack item whose section's
-  slot is 3; if one is found and put into slot 3, slot 3 becomes the active and the pending slot at once, without a
-  request and without a take-out [AS-14b]. (When this side of the game runs the server: **believed** always in
+- **After a throw**: when a thrown grenade reaches its *hidden* hand state (its hand-state change runs the rule), it
+  moves itself to the backpack, and the inventory takes the first backpack grenade of the same section, else the
+  first backpack item whose section's slot is 3; if one is found, it is put into slot 3 and slot 3 becomes the
+  active and the pending slot [AS-14b]. Moving the thrown grenade to the backpack requests "no slot" but leaves the
+  active slot 3, so putting the next grenade into slot 3 requests slot 3 (the first item of this section) while slot
+  3 is still the active slot: that request takes the next grenade out (`S` 4.1 step 4: it requests *showing* and
+  becomes *idle* at once, 3.1) and is not accepted; then slot 3 becomes the active and the pending slot [AS-20].
+  (When this side of the game runs the server: **believed** always in
   single play.) The throw itself is combat (out of scope).
 - **The player going offline** (`sav` 8): the active and the pending slot become none [AS-13c].
 - Using up an eatable (`pstate` 5) never changes the active slot: no eatable is in an activatable slot.
@@ -337,7 +341,8 @@ All have `eat_portions_num = 1`. `st_item_used` is «Использовано»:
 
 The other game types' handling of a slot key on the slot in the hands (4.2 step 2), their automatic slot choice
 after a take or a drop [AS-18], the slot-10 artefact and `artefact` action, the player update's active-weapon byte
-(section 8) and the request kind 2, and the multiplayer trade window's blocking are not used in single play.
+(section 8) and the request kind 2, and the blocking by the inventory screen and by the multiplayer trade window
+(section 6) are not used in single play.
 
 ## 11. Verification facts
 
@@ -364,17 +369,14 @@ Invariants (static):
 - The hand-state names (3.1): believed.
 - Whether the game type's interface takes the wheel in single play (5.2): believed not. The physical wheel
   direction of a positive total (5.2): believed.
-- That the screen's blocking event has come back before the player acts in it (6): believed.
 - That the thrown-grenade rule runs in single play (7): believed.
 - Whether the player's items are taken in the marked frame after a load (8): unestablished.
 - That the player update's active-weapon byte is never applied in single play (8): believed.
 
 ## 13. Relation to approved specifications
 
-- `IS` 1.3 says opening and closing the inventory screen do not change the item in the hands except after an
-  addon change; section 6 establishes that opening puts it away (all slots blocked) and closing takes the slot
-  then in the hands out again, and that the screen's own requests (`IS` 1.3, 5.4, 5.8) are refused while it is
-  open.
+- `IS` 1.3 (opening and closing the inventory screen do not change the item in the hands, except after an addon
+  change) agrees with section 6: in single play the screen blocks no slot.
 - `S` 4.1 step 1 (the marked frame, believed) and `X` 10.4 (what the player does with the event, unestablished):
   established in sections 8 and 6. `use` 7.1 (the item put away while dragging, believed): established in section
   6. `climbing` 3.6's open question (what the message sent when the climbing flag changes causes): section 6.
@@ -393,11 +395,11 @@ Invariants (static):
   from run-time type information) of `bin\xrGame.dll`: the key-action table, the player's key press, release and
   wheel handling, the level's wheel dispatch, the inventory's action handling, activation requests and update, the
   item kinds' take-out, put-away, free and putting-away answers and their hand-state requests, the slot cycling,
-  the slot blocking event and every sender of it, the server's forwarding of events 33 and 40, the placement,
+  the slot blocking event and every sender of it and the inventory screen's game-type test for it, the server's forwarding of events 33 and 40, the placement,
   drop and backpack moves, the grenades' type switch and after-throw rule, the inventory-owner block's writing and
   reading and the take-time restore, the quick-use search, use and message; of `bin\XR_3DA.exe`: the mouse
   update's wheel total. Constants read from the binaries. No execution or debugging; the game was not run.
-- The checks in `checks/active-slot/` reproduce every fact (`checks.py`; `vt.py` lists the item kinds' answers,
+- The checks in `checks/active-slot/` reproduce every fact (`checks.py`; AS-19, AS-19b and AS-20 in `fix1951.py`; `vt.py` lists the item kinds' answers,
   `cfg.py` reads the configuration).
 - No leaked source code, derived projects or third-party documentation of the engine were used.
 

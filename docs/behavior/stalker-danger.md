@@ -90,7 +90,7 @@ Conventions:
 **Checks.** Every claim carries a tag [G-*n*]: an assertion of `checks/stalker-danger/run_all.py` in the dirty
 workspace (`python3 -I run_all.py`), reading the full read-only decompilation and instruction listing of the game
 library made for earlier specifications, its run-time type information and initial values, and the winning copies of
-`config\`, `scripts\` and `spawns\all.spawn`; [G-25b] is an assertion of `checks/stalker-danger/r1867.py` beside it.
+`config\`, `scripts\` and `spawns\all.spawn`; [G-25b] is an assertion of `checks/stalker-danger/r1867.py` beside it, [G-25c] of `checks/stalker-danger/fix1953.py`.
 All pass. Statements cited from an approved specification carry
 its checks.
 
@@ -429,7 +429,10 @@ A search around a centre point with a radius, for a stalker and its coordinator,
    order [G-25b], that lies within the radius of the centre, whose height differs from the centre's by at most 3 m,
    that is accessible to the stalker's restrictions (CH-9), and that passes the **reservation test**, is valued; the previous result is valued first when it lies within 3 × radius of the centre [G-25]. The
    accessibility test is **believed** (the evaluator's restriction test, CH-9).
-3. Before valuing a cover the weight *w* is computed (below); a cover with |*w*| < 10⁻⁷ is skipped [G-25].
+3. Before valuing a cover the weight *w* is computed (below) [G-25]. Only the danger-cover search gives *w* to its
+   evaluator, which skips a cover with |*w*| < 10⁻⁷ (and divides by *w*, 5.1); the far, safe and search-evaluator
+   searches compute *w* but neither skip a cover for it nor give it to their evaluators, which value such a cover
+   [G-25, G-25c].
 4. With the reserve flag, the stalker's cover becomes the result (none when nothing was found), and every other
    member whose cover lies within 5 m of the result loses its cover [G-25].
 
@@ -442,7 +445,8 @@ The **weight** *w* starts at 1. For each danger location *L* of the coordinator 
 *L*'s start + its interval) and whose member mask has the stalker's bit (CM 2.2), and whose position is close to the
 cover (the distance plus 1 is at most *L*'s radius), *w* ← *w* × (now − start) / interval, both taken as unsigned
 32-bit numbers converted to floating point [G-25]. So a cover near a fresh location (weight near 0) is skipped or
-valued very badly, and the penalty fades linearly over the interval (**derived**).
+valued very badly by the danger-cover search, and the penalty fades linearly over the interval; the other three
+searches are not affected by it (**derived**).
 
 ### 5.3 Danger locations
 
@@ -616,10 +620,10 @@ enemy; its memory chooses an `attack_sound` danger (CM 6.2), 40 m away, and no d
 - Analysis: static analysis of `bin\xrGame.dll` (the full headless read-only Ghidra decompilation and instruction
   listing made for earlier approved specifications, run-time type information, initial values and the import table
   read from the file): the danger planner and its inner planners, their evaluators and actions, the stalker's cover
-  evaluators and the common cover search (with the order it values cover points in and the danger-cover evaluator's
-  ties), the coordinator's planner, danger locations and alarms. No debugging or
+  evaluators and the common cover search (with the order it values cover points in, the danger-cover evaluator's
+  ties and which searches pass the weight to their evaluators), the coordinator's planner, danger locations and alarms. No debugging or
   execution; the game was not run.
-- Checks: `checks/stalker-danger/run_all.py` and `checks/stalker-danger/r1867.py` (with `x.py` beside them and the `stalker-planner`, `creature-hearing`,
+- Checks: `checks/stalker-danger/run_all.py`, `checks/stalker-danger/r1867.py` and `checks/stalker-danger/fix1953.py` (with `x.py` beside them and the `stalker-planner`, `creature-hearing`,
   `creature-vision`, `game-object-basics`, `characters-scope` and `pda-scope` helpers), run with `python3 -I`; all
   pass.
 - No leaked source code, derived projects or third-party documentation of the engine were used.

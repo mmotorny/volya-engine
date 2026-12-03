@@ -130,9 +130,11 @@ The nine keys `selector_approach`, `selector_attack`, `selector_cover`, `selecto
   What monsters do with theirs is CH-22's.
 - **The character's value.** When a stalker comes online, its specific character's `panic_threshold` (CH-1: the
   character description's element of that name, 0 when absent) replaces the panic threshold when its absolute value is
-  at least 10⁻⁷ [C-4]. In the shipped character descriptions the element appears 31 times: 30 times 0.0 and once 0.1
-  (`config\gameplay\character_desc_dolg.xml`); the misspelt element `panic_treshold` appears 7 times (value 0) and is
-  read by nothing [C-5]. So every shipped stalker has the threshold 0, except the characters with 0.1 (**derived**).
+  at least 10⁻⁷ [C-4]. In the character descriptions the game reads (the files listed in `system.ltx`, CH-1) the
+  element is given to 20 specific characters, all with 0.0 [C-87]; the misspelt element `panic_treshold` appears 7
+  times (value 0) and is read by nothing [C-5]. `config\gameplay\` also holds 11 occurrences in two files that are
+  not listed and so not read: 10 times 0.0 in `character_desc_aes2.xml` and once 0.1 in `character_desc_dolg.xml`
+  [C-87]. So every shipped stalker has the threshold 0 (**derived**).
 - **Scripts.** `set_custom_panic_threshold(v)` and `set_default_panic_threshold()` act only on monsters: on a
   stalker the object's monster view is none and the call does nothing [C-6]. The shipped `mob_panic` calls them for
   monsters (CH-22) [C-6].
@@ -372,9 +374,8 @@ member that scores above the threshold counts several enemies against the same e
 
 ### 4.2 Panic (17)
 
-`panic` is true when the group rating is not 0 [C-24]. With the shipped thresholds (1.2) a stalker panics only when
-its side's values of function 66 are all 0 against some enemy, or, for the characters with 0.1, when the comparison
-of 4.1 fails (**derived**). The same rating, read as "is 0", is what SP 1.2 and 2.3 call the group rating for the
+`panic` is true when the group rating is not 0 [C-24]. With the shipped thresholds (1.2: all 0) a stalker panics
+only when its side's values of function 66 are all 0 against some enemy (**derived**). The same rating, read as "is 0", is what SP 1.2 and 2.3 call the group rating for the
 anomaly evaluators (true with no enemy, otherwise when the rating is 0) [C-24]; its users outside the stalker
 planners are monster code (**believed** CH-22's).
 
@@ -461,8 +462,10 @@ or farther than the maximum, is still valued when it is no nearer (no farther) t
 (**derived**). The comparison with *m* uses the root before it is rounded to single precision [C-64].
 
 **The weight test.** SD 5.2 step 3's test (a cover with |*w*| < 10⁻⁷ is skipped) is made by the danger-cover
-evaluator only, not by the search: the far, safe and best evaluators value such a cover. This corrects SD 5.2 step 3
-for those three [C-73].
+evaluator only, not by the search: the far, safe and best evaluators value such a cover [C-73].
+**Disputed in review:** the opening sentence's "four" evaluators: SD 5.1 also uses a fifth, the search evaluator
+(SD 4.7), distinct from the best evaluator; it too neither receives nor tests *w* and values such a cover (SD 5.2
+step 3).
 
 **Danger-cover** [C-64]. A cover with |*w*| < 10⁻⁷ is skipped (the weight test). With **u** = *P* −
 *c*, the value is (N 3.4's `cover_in_direction` of *c*'s level vertex in direction **u**, plus 10 when LG 3.4's step
@@ -1055,7 +1058,7 @@ away becomes its chosen enemy and sees it (**derived** from the stated rules unl
   investigations. No debugging or execution; the game was not run.
 - Checks: `checks/stalker-combat/run_all.py` (with the `stalker-danger`, `stalker-planner`, `creature-hearing`,
   `creature-vision`, `game-object-basics`, `characters-scope` and `pda-scope` helpers; checks C-60 – C-71 in
-  `fix1849.py`, C-72 – C-79 in `fix1879.py` and C-80 – C-86 in `fix1897.py`, run by it), run with `python3 -I`; all
+  `fix1849.py`, C-72 – C-79 in `fix1879.py` and C-80 – C-86 in `fix1897.py`, run by it; C-87 in `fix1956.py`, run by it as a separate process), run with `python3 -I`; all
   pass.
 - No leaked source code, derived projects or third-party documentation of the engine were used.
 
