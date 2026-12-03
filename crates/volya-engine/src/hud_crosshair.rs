@@ -268,14 +268,15 @@ impl HudCrosshair {
     /// conditions hold; else the colour, then the picture section 2
     /// chooses, the cross's radius stepping after it. `goodwill(of,
     /// towards)` is the attitude of one character towards another
-    /// (script API Q 4.4).
+    /// (script API Q 4.4), none without the game's scripts to ask: white,
+    /// as with no character picked.
     pub fn frame(
         &mut self,
         ctx: &mut Ctx,
         scene: &mut Scene,
         level: &LevelScreen,
         switches: Switches,
-        goodwill: impl FnOnce(u16, u16) -> io::Result<i32>,
+        goodwill: impl FnOnce(u16, u16) -> io::Result<Option<i32>>,
     ) -> io::Result<()> {
         // 3 item 5: a current entity, the player (single play).
         let Some(character) = level.character() else {
@@ -290,7 +291,7 @@ impl HudCrosshair {
         }
         // 4: single play, the player an inventory owner.
         let attitude = match level.crosshair_character().filter(|_| switches.hud_info) {
-            Some(id) => Some(goodwill(id, character.owner.id)?),
+            Some(id) => goodwill(id, character.owner.id)?,
             None => None,
         };
         let color = match attitude {

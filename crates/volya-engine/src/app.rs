@@ -4207,12 +4207,13 @@ impl App {
                     if self.hud_crosshair.is_none() {
                         self.hud_crosshair = Some(HudCrosshair::new(&ctx.data.system)?);
                     }
+                    // No calls into scripts before they start
+                    // (`App::start_scripts`): no attitude.
                     let scripts = &mut self.scripts;
                     let goodwill = |of: u16, towards: u16| {
-                        let Some(s) = scripts.as_mut() else {
-                            return Err(io::Error::other("no scripts for general_goodwill"));
-                        };
-                        (s.scripts().general_goodwill(of, towards))
+                        (scripts.as_mut())
+                            .map(|s| s.scripts().general_goodwill(of, towards))
+                            .transpose()
                             .map_err(|e| io::Error::other(e.message))
                     };
                     if let Some(c) = &mut self.hud_crosshair {
