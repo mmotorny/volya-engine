@@ -68,6 +68,9 @@ local requests = {
   story_id = function(key, text)
     raw("story_id", key, story_id(text))
   end,
+  portion_task = function(key)
+    raw("portion_task", key)
+  end,
   call = function(key, task, index)
     local f = functions[key]
     if f ~= nil then call(f, task, index) end
@@ -85,12 +88,16 @@ local requests = {
   end,
 }
 
--- Runs what the engine parts asked, in order.
+-- Runs what the engine parts asked, in order, and what that asked (a
+-- portion's task given after its story ids goes on with the transfer).
 local function drain()
   local batch = raw("take")
-  for i = 1, #batch do
-    local r = batch[i]
-    requests[r[1]](r[2], r[3], r[4])
+  while #batch > 0 do
+    for i = 1, #batch do
+      local r = batch[i]
+      requests[r[1]](r[2], r[3], r[4])
+    end
+    batch = raw("take")
   end
 end
 

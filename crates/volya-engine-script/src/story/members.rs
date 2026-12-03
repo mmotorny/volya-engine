@@ -305,6 +305,11 @@ fn raw(ctx: &Context, maker: &ObjectMaker, args: &[Value]) -> Results {
             ctx.answer_story_id(story, key, id);
             Ok(Vec::new())
         }
+        "portion_task" => {
+            let key = number(args, 0, "portion_task")? as u32;
+            ctx.give_portion_task(story, key)?;
+            Ok(Vec::new())
+        }
         _ => member(ctx, story, maker, &op, args),
     }
 }

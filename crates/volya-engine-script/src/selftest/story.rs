@@ -379,24 +379,43 @@ actor:give_info_portion("gives_task")
         task.id.as_deref() == Some(b"flash_task") && task.received == NOW,
         || format!("the portion's task: {:?} at {}", task.id, task.received),
     )?;
+    // Received now, with the limit equal to it (no time limit) and no
+    // finished time.
+    ensure(task.time_limit == NOW && task.finished == 0, || {
+        format!(
+            "the portion's task's times: limit {}, finished {}",
+            task.time_limit, task.finished
+        )
+    })?;
     drop(task);
     ensure(matches!(&story.tasks.active, Some((_, 1))), || {
         "the portion's task is active with objective 1".into()
     })?;
-    drop(story);
-    let events = t.story.borrow_mut().take_events();
-    // The portion's task has no time limit (TODO(#2033)): the update
-    // keeps it in progress, also later.
-    t.objects.borrow_mut().game_time = NOW + 1;
-    t.s.update_player_tasks().map_err(|e| e.message)?;
-    let story = t.story.borrow();
-    let states: Vec<i32> = (story.tasks.list[0].borrow().objectives.iter())
-        .map(|o| o.borrow().state)
-        .collect();
-    ensure(states.iter().all(|&s| s == IN_PROGRESS), || {
-        format!("the portion's task after an update: {states:?}")
+    // The other steps of `give_task`: objective 1's spot and objective
+    // 0's article.
+    let spot = story.map_spots.get(TRADER, b"blue_location");
+    ensure(spot.is_some_and(|s| s.saved), || {
+        format!("the portion's task's spot: {spot:?}")
+    })?;
+    let articles = (story.info_portions.as_ref()).map(|p| p.borrow().articles().len());
+    ensure(articles == Some(1), || {
+        format!("the portion's task's article: {articles:?}")
     })?;
     drop(story);
+    let events = t.story.borrow_mut().take_events();
+    // No time limit: the next update keeps the task in progress, and so
+    // does one much later.
+    for later in [NOW + 1, NOW + 1_000_000_000] {
+        t.objects.borrow_mut().game_time = later;
+        t.s.update_player_tasks().map_err(|e| e.message)?;
+        let story = t.story.borrow();
+        let states: Vec<i32> = (story.tasks.list[0].borrow().objectives.iter())
+            .map(|o| o.borrow().state)
+            .collect();
+        ensure(states.iter().all(|&s| s == IN_PROGRESS), || {
+            format!("the portion's task after an update at {later}: {states:?}")
+        })?;
+    }
     ensure(
         events
             .iter()
@@ -404,9 +423,37 @@ actor:give_info_portion("gives_task")
         || format!("the portion's task_state: {events:?}"),
     )?;
     ensure(
+        events.iter().any(|e| matches!(e, Event::PdaChanged)),
+        || format!("the portion's task tells the PDA: {events:?}"),
+    )?;
+    ensure(
+        events
+            .iter()
+            .any(|e| matches!(e, Event::MapLocationAdded { object, .. } if *object == TRADER)),
+        || format!("the portion's task's map_location_added: {events:?}"),
+    )?;
+    ensure(
         events.iter().any(|e| matches!(e, Event::InfoPortion(info_portions::Event::InventoryInfo { portion }) if portion == "gives_task")),
         || "inventory_info".into(),
     )?;
+    // A task the player already has is not given again (`check` true): the
+    // script's task keeps its limit.
+    let mut t = state()?;
+    check_lua(
+        &mut t,
+        "2 held",
+        r#"
+local flash = CGameTask() flash:load("flash_task")
+actor:give_task(flash, 500, false)
+actor:give_info_portion("gives_task")
+"#,
+    )?;
+    let story = t.story.borrow();
+    ensure(
+        story.tasks.list.len() == 1 && story.tasks.list[0].borrow().time_limit == NOW + 500,
+        || format!("a held task: {} tasks", story.tasks.list.len()),
+    )?;
+    drop(story);
     fatal(
         "actor:give_info_portion('undeclared')",
         "item not found, id undeclared",

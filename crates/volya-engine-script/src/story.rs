@@ -151,6 +151,9 @@ pub(crate) enum Request {
     },
     /// Call the function of `key` with no arguments (11.2).
     CallBare { key: FunctionKey },
+    /// Give the portion's task of `key`, its story ids answered, and go on
+    /// with the transfer's events after it (`IP` 3.4 step 2).
+    GivePortionTask { key: FunctionKey },
     /// A portion's `action` (`IP` 3.3): resolve `function` and call it
     /// with the holder's handle and nil.
     Action { function: Vec<u8>, holder: u16 },
@@ -200,6 +203,9 @@ pub struct Story {
     next_key: FunctionKey,
     /// Objectives waiting for their story id's answer, by key.
     story_ids: HashMap<FunctionKey, Weak<RefCell<Objective>>>,
+    /// A portion's task loaded and waiting for its story ids' answers
+    /// before it is given, with the transfer's events after it, by key.
+    portion_tasks: HashMap<FunctionKey, (TaskRef, Vec<info_portions::Event>)>,
     /// The tasks scripts constructed, by engine part (an objective's
     /// constructor names its task by its object).
     task_parts: HashMap<EnginePart, Weak<RefCell<Task>>>,
@@ -444,13 +450,16 @@ impl Context {
     }
 
     /// What receiving and disabling ask (`IP` 3.3, 3.4): the portions'
-    /// functions as requests, a task's data path, the rest as events.
+    /// functions as requests, a task's data path, the rest as events. A
+    /// task is loaded now and given by a request after its story ids'
+    /// (3.4), which goes on with the events after it.
     fn portion_events(
         &self,
         story: &mut Story,
         events: Vec<info_portions::Event>,
     ) -> Result<(), String> {
-        for event in events {
+        let mut events = events.into_iter();
+        while let Some(event) = events.next() {
             match event {
                 info_portions::Event::Action { holder, function } => {
                     story.requests.push(Request::Action {
@@ -459,12 +468,34 @@ impl Context {
                     });
                 }
                 info_portions::Event::TaskState { task } => {
-                    self.give_task_by_portion(story, &crate::game_object::game_bytes(&task))?;
+                    let task_ref = Rc::new(RefCell::new(Task::default()));
+                    self.load_task(story, &task_ref, &crate::game_object::game_bytes(&task))?;
+                    let key = story.new_key();
+                    story
+                        .portion_tasks
+                        .insert(key, (task_ref, events.collect()));
+                    story.requests.push(Request::GivePortionTask { key });
+                    return Ok(());
                 }
                 other => story.events.push(Event::InfoPortion(other)),
             }
         }
         Ok(())
+    }
+
+    /// The data path (`IP` 3.4 step 2, 4.1) of the portion's task of
+    /// `key`: given as `give_task` gives one with `check` true, but with
+    /// no time limit; then the transfer's events after it.
+    pub(crate) fn give_portion_task(
+        &self,
+        story: &mut Story,
+        key: FunctionKey,
+    ) -> Result<(), String> {
+        let Some((task, rest)) = story.portion_tasks.remove(&key) else {
+            return Ok(());
+        };
+        self.add_task(story, &task, None, true)?;
+        self.portion_events(story, rest)
     }
 
     /// The task file, opened on first use (3.4).
@@ -589,6 +620,19 @@ impl Context {
         check: bool,
     ) -> Result<(), String> {
         self.player_or_crash("give_task")?;
+        self.add_task(story, task, Some(time), check)
+    }
+
+    /// Steps 1 to 7 of 4.1. `time` `None` is the data path's step 2
+    /// (`IP` 3.4 step 2): the time limit is the received time, so the task
+    /// has no time limit (5.1).
+    fn add_task(
+        &self,
+        story: &mut Story,
+        task: &TaskRef,
+        time: Option<u32>,
+        check: bool,
+    ) -> Result<(), String> {
         let id = task.borrow().id.clone();
         if check && id.as_deref().and_then(|id| story.tasks.find(id)).is_some() {
             return Ok(());
@@ -599,7 +643,7 @@ impl Context {
         {
             let mut t = task.borrow_mut();
             t.received = now;
-            t.time_limit = now.wrapping_add(u64::from(time));
+            t.time_limit = time.map_or(now, |time| now.wrapping_add(u64::from(time)));
         }
         story.tasks.sort();
         let objectives = task.borrow().objectives.clone();
@@ -626,25 +670,6 @@ impl Context {
         story.tasks.offer_active(task);
         story.events.push(Event::PdaChanged);
         self.task_given(story, task)
-    }
-
-    /// The data path (`IP` 3.4 step 2, 4.1): the task loaded by its id,
-    /// received now, added, the active-task rule and the callback.
-    /// TODO(#910): PD-6's other steps.
-    fn give_task_by_portion(&self, story: &mut Story, id: &[u8]) -> Result<(), String> {
-        let task = Rc::new(RefCell::new(Task::default()));
-        self.load_task(story, &task, id)?;
-        {
-            let mut t = task.borrow_mut();
-            t.received = self.now();
-            // TODO(#2033): no spec gives this path's time limit; a fake
-            // of no limit (the limit equal to the received time, 5.1).
-            t.time_limit = t.received;
-        }
-        story.tasks.changed = true;
-        story.tasks.list.push(Rc::clone(&task));
-        story.tasks.offer_active(&task);
-        self.task_given(story, &task)
     }
 
     /// Changes objective `n` of `task` to `state` (5.2). Its portions are
@@ -829,6 +854,7 @@ impl Request {
                 Value::Number(f64::from(*index)),
             ],
             Request::CallBare { key } => vec!["call_bare".into(), n(*key)],
+            Request::GivePortionTask { key } => vec!["portion_task".into(), n(*key)],
             Request::Action { function, holder } => vec![
                 "action".into(),
                 Value::String(function.clone()),
