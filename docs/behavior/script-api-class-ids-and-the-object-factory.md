@@ -37,6 +37,7 @@ Conventions:
   static).
 - Checks are Python scripts in the dirty workspace directory `checks/class-ids/`, named in brackets after
   each claim. `run_all.py` runs them all in order and writes `run_all.out`; every number below is in it.
+  [next_kind] is a check of `checks/conflicts-1979/run_all.py` in the dirty workspace (`python3 -I run_all.py`).
 
 ## 1. Class ids (static, [static.py] facts 1)
 
@@ -132,8 +133,11 @@ dedicated server creates no script state (static, [static.py]); it is not covere
   matches: creating an object of an unregistered id uses the entry of the next larger id, or reads past the
   end of the table (behaviour undefined). Of the 128 distinct `class` values of the `.ltx` files of
   `config\`, 6 are not registered (`AI_RAT`, `AI_RAT_G`, `AI_SPGRP`, `EVENT`, `II_BTTCH`, `NW_ATTCH`)
-  [config_ids.py]; sav.md 7.4.3 lists them as never created, and creating an object of one of their sections
-  would not be stopped by the factory. 66 registered ids are named by no `class` key of `config\`.
+  [config_ids.py]; creating an object of one of their sections is not stopped by the factory and creates an
+  object of the next larger registered id's kind (`AI_SNORK` for `AI_RAT` and `AI_RAT_G`, `AI_STL` for
+  `AI_SPGRP`, `E_STLK` for `EVENT`, `II_DOC` for `II_BTTCH`, `ON_OFF_G` for `NW_ATTCH`); the creation's callers
+  stop the game only when no object is made [next_kind]. sav.md 7.4.3 lists them; no shipped spawn record or script
+  creates one [next_kind]. 66 registered ids are named by no `class` key of `config\`.
 
 ## 3. Registration from scripts: `object_factory:register`
 
@@ -569,6 +573,9 @@ All reproduced by `run_all.py` (58 PASS lines, no FAIL):
   operations and the script-state rebuild in `xrGame.dll`, the id conversion in `xrCore.dll`, and the
   class-constant lookup of the binding library in `xrLUA.dll`; a throwaway scanner of the shipped scripts and
   configuration files. No binary was executed.
+- Revision of 2.4 (2026-12-02): static analysis (the existing headless Ghidra decompilation of the whole of
+  `xrGame.dll`) of the creation by section and its callers; the next larger ids computed from the sorted table of
+  5.3; the shipped scripts searched for the sections of the unregistered ids [next_kind].
 - No leaked source code, derived engines, third-party engine documentation or recollection was used.
 
 ## Gaps found in review

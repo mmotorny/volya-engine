@@ -43,7 +43,8 @@ Conventions:
 - Each fact is **static** (from static analysis of `xrGame.dll`, not observed at run time), **measured** (from the
   scripts or file bytes), **believed** (inferred, with the reason) or **unestablished**. No binary was run.
 - Checks are Python scripts in the dirty workspace directory `checks/script-api-simulation-objects/`, cited as
-  [J-*n*]; `run_all.py` runs them all (27 PASS lines, no failure).
+  [J-*n*]; `run_all.py` runs them all (27 PASS lines, no failure). [J-28] is a check of
+  `checks/conflicts-1979/run_all.py` in the dirty workspace (`python3 -I run_all.py`).
 
 ## 1. Scope (measured, [J-2], [J-4], [J-5])
 
@@ -320,8 +321,10 @@ does nothing except [J-27]:
 
 - anomalies (`cse_anomalous_zone`, `cse_zone_visual`): `spawn_artefacts` (3.9);
 - creatures (`cse_alife_creature_abstract`, `_crow`, `_phantom`, `_actor`, `cse_alife_monster_abstract`,
-  `cse_alife_monster_zombie`): for kinds without the Trader-like block, the team from the section's `species`; for a
-  creature with health ≤ 0, the death time 0 (believed from the decompilation: details **unestablished**);
+  `cse_alife_monster_zombie`, `cse_alife_human_abstract`, `cse_alife_human_stalker`): the team from the section's
+  `species`, for the kinds with the Trader-like block (the player, the stalker) as for the others (the step is
+  state-at-creation.md 7 step 3) [J-28]; for a creature with health ≤ 0, the death time 0 (believed from the
+  decompilation: details **unestablished**);
 - `cse_alife_monster_base`, `cse_alife_psydog_phantom`: the creature step, then, if the section has
   `Spawn_Inventory_Item_Section`, possibly one item of that section created as the monster's child (with the
   probability `Spawn_Inventory_Item_Probability`; the draw is **unestablished**).
@@ -449,6 +452,8 @@ All reproduced by `run_all.py` (27 PASS lines):
   registration, New Game, load, release, scheduling, smart-terrain choice and death handling; the whole-program
   decompilation and disassembly made in earlier dirty investigations, searched for callers; a throwaway scanner of
   the shipped scripts. No binary was executed.
+- Revision of 5.4 (2026-12-02): the server classes' virtual tables read from the run-time type information of
+  `bin\xrGame.dll` and the creatures' creation step in the whole-program decompilation [J-28].
 - No leaked source code, derived engines, third-party engine documentation or recollection was used.
 
 ## Gaps found in review

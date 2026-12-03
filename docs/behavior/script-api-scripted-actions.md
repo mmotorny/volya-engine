@@ -21,7 +21,9 @@ Builds on (not repeated here):
   and its engine object, 2.1; the **kinds** of object, 2.2; what a member does on an object of the wrong kind and
   the diagnostics routine that returns at once, 2.3); spec O, `docs/behavior/script-api-object-event-callbacks.md`
   (the callback ids 18 – 23, its 3.2 and 4); spec T, `docs/behavior/script-api-sound.md` (`sound_object`, the AI
-  sound types of `snd_type`, the conversion "made an integer" of its conventions).
+  sound types of `snd_type`, the conversion "made an integer" of its conventions); spec X,
+  `docs/behavior/script-api-movement-sight-and-memory.md` (its 3: the stalker's body state, movement type, path type
+  and detail path type).
 - `docs/formats/sound-ogg-params.md` (how a sound name finds its file, 2).
 
 Conventions:
@@ -41,7 +43,8 @@ Conventions:
 **Checks.** Every claim carries a tag [V-*n*]. The checks are one script in the dirty workspace,
 `checks/script-api-scripted-actions/run_all.py` (`python3 -I run_all.py`): it reads the binary's bytes and run-time
 type information, the evidence of read-only headless static analysis (produced by `gh.py` beside it), the
-listing, the scoping spec's scan and the shipped scripts. All checks pass (`ALL PASS 23`).
+listing, the scoping spec's scan and the shipped scripts. All checks pass (`ALL PASS 23`). [V-24] is a check of
+`checks/conflicts-1979/run_all.py` in the dirty workspace (`python3 -I run_all.py`).
 
 ## 1. What this spec owns
 
@@ -75,7 +78,7 @@ constants have exactly the listing's names and values [V-3]:
 
 | Class | Constants |
 |---|---|
-| `move` | body states `crouch` 0, `standing` 1; movement types `walk` 0, `run` 1, `stand` 2; path types `line` 0, `dodge` 1, `criteria` 2, `curve` 0, `curve_criteria` 2; input keys `none` 1, `fwd` 2, `back` 4, `left` 8, `right` 16, `up` 32, `down` 64, `handbrake` 128, `on` 256, `off` 512; monster moves `walk_fwd` 0, `walk_bkwd` 1, `run_fwd` 2, `drag` 3, `jump` 4, `steal` 5; monster speed `default` 0, `force` 1 |
+| `move` | body states `crouch` 0, `standing` 1; movement types `walk` 0, `run` 1, `stand` 2; detail path types `line` 0, `dodge` 1, `criteria` 2, `curve` 0, `curve_criteria` 2 (spec X 3) [V-24]; input keys `none` 1, `fwd` 2, `back` 4, `left` 8, `right` 16, `up` 32, `down` 64, `handbrake` 128, `on` 256, `off` 512; monster moves `walk_fwd` 0, `walk_bkwd` 1, `run_fwd` 2, `drag` 3, `jump` 4, `steal` 5; monster speed `default` 0, `force` 1 |
 | `look` | `cur_dir` 0, `path_dir` 1, `direction` 2, `point` 3, `danger` 5, `search` 6, `fire_point` 10 |
 | `anim` | mental states `danger` 0, `free` 1, `panic` 2; monster animations `stand_idle` 0, `sit_idle` 1, `lie_idle` 2, `eat` 3, `sleep` 4, `rest` 5, `attack` 6, `look_around` 7, `turn` 8 |
 | `sound` | monster sounds `idle` 1, `eat` 2, `attack` 3, `attack_hit` 4, `take_damage` 5, `die` 7, `threaten` 9, `steal` 10, `panic` 11 |
@@ -93,7 +96,9 @@ constant names are the engine's [V-3].
 The members of 2.2 and 2.3 apply to objects of one further kind, called **scripted** here, not in M 2.2's table:
 the 19 creature classes of M 2.2's entity row (`CAI_Stalker`, `CAI_Trader` and the 17 monster classes), `CCar`, and
 the objects of class ids `O_SEARCH` (section `projector`) and `SCRPTOBJ` (section `script_object`) of C's table, whose
-classes scripts cannot name [V-4]. The player, the helicopter, items, physics objects and the others are not
+classes scripts cannot name [V-4]. **Disputed in review:** `projector` and `script_object` are the class ids' names
+in C 5.3, not sections: the configuration sections of class `O_SEARCH` and `SCRPTOBJ` are `search_light` and
+`script_object` (`config\system.ltx`). The player, the helicopter, items, physics objects and the others are not
 scripted [V-4]. On an object that is not scripted, each member of 2.2 and 2.3 does nothing, passes a diagnostic to
 M 2.3's routine and returns: `get_script` and `can_script_capture` `false`, `get_script_name` the empty text,
 `action` nil, `action_count` 0, `action_by_index` nil [V-5].
@@ -209,7 +214,7 @@ script calling `completed()` on an action that was never queued gets "not comple
 
 ### 4.1 What it holds
 
-A body state, a movement type, a path type (defaults `standing`, `stand`, `line`), a **target**, which is one of: an
+A body state, a movement type, a detail path type (defaults `standing`, `stand`, `line`) [V-24], a **target**, which is one of: an
 object, a patrol path, a position, a position with a level vertex, a direct position, input keys, or none; a
 number (below, "the number"); and the monster's move and speed and a monster distance [V-11]. The default part has
 target none and is done [V-11].
@@ -217,7 +222,7 @@ target none and is done [V-11].
 ### 4.2 Construction
 
 Every constructor with arguments makes a part that is not done [V-11]. With `b` a body state, `m` a movement type,
-`p` a path type, `obj` a handle, `pt` a `patrol` object (spec N), `v` a `vector`, `n` a number, `ma` a monster move,
+`p` a detail path type, `obj` a handle, `pt` a `patrol` object (spec N), `v` a `vector`, `n` a number, `ma` a monster move,
 `sp` a monster speed:
 
 | Form | Sets |
@@ -275,8 +280,12 @@ A done movement part is not applied [V-17]. Otherwise, by the object's class:
   is handed to the stalker's movement (**believed**: it moves to the object, follows the path from the part's point
   index, or moves to the level vertex at the position); target direct position: it moves straight toward it and the part is done
   when it is within 0.2 of it along each axis; input keys or none: movement stops and the part is done. Otherwise
-  the part is done when the stalker's movement reports its path's end. The stalker also takes the part's body state,
-  movement type and path type, and the mental state of the action's animation part (6.3) [V-19].
+  the part is done when the stalker's movement reports its path's end. The stalker also takes the part's body state
+  and movement type, the part's detail path type as its detail path type (what that changes is spec X 3's), and the
+  mental state of the action's animation part (6.3) [V-19]; its path type is set to the one it has, so the part
+  leaves it unchanged [V-24]. **Disputed in review:** the part sets the stalker's target path type (X 3's
+  `set_path_type`) to its current path type (`path_type()`); the path type is left unchanged only when the two are
+  equal, and a target path type set earlier and not yet taken is replaced.
 - **The car** (`CCar`): each run sets the car's controls from the input keys: `fwd`, `back`, `left`, `right`, `up`,
   `down` and `handbrake` held while their bit is set and released while clear; `on` starts the engine; `off` stops it
   if it runs [V-20]. The part is never made done: actions of the car end by their time condition (the shipped
@@ -475,6 +484,9 @@ it walks along the path); when the movement part becomes done, callback 18 is ca
   registration of this spec's classes and members, of their constructors and members, of the routines that run an
   object's action queue and of each scripted class's handling of the parts; run-time type information for the
   scripted kind); a parser of the listing; the scoping spec's scan of the 439 scripts. No binary was executed.
+- The meaning of `move`'s path value (1.2, 4.1, 4.4) revised 2026-12-02: static analysis (the existing headless
+  Ghidra decompilation of the whole of `xrGame.dll`) of the stalker's application of the part and of the stalker's
+  path-type and detail-path-type members [V-24].
 - No leaked source code, derived engines, third-party engine documentation or recollection was used.
 
 ## Gaps found in review

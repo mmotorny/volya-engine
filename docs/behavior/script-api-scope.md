@@ -35,7 +35,8 @@ Conventions:
   brackets after each claim. `run_all.py` is the one entry point: it runs them all in order, is
   deterministic, and every number below is in its output (`run_all.out`). **Disputed in review:** the
   output is not fully deterministic: the order of one printed list (the 6 members inherited through two
-  bases, 2.1) differs between runs; every number is the same.
+  bases, 2.1) differs between runs; every number is the same. [binding_message] is a check of
+  `checks/conflicts-1979/run_all.py` in the dirty workspace (`python3 -I run_all.py`).
 
 ## 1. Counting rules
 
@@ -442,8 +443,9 @@ attributed by name (section 1), so a closure can name a spec the run does not ne
    `bind_physic_object.init` 206, `bind_restrictor.bind` 75, `bind_smart_terrain.bind` 41,
    `bind_stalker.init` 32, `bind_respawn.bind` 9, `bind_monster.bind` 2, `bind_stalker.actor_init` 1,
    `bind_heli.bind` 1. When an object's section has the key, the engine looks the function up and calls
-   it for the object; if it is not found it logs `function %s is not loaded!` and continues (static,
-   [static_newgame.py]). The binding functions attach a script binder with `bind_object` (measured, 4.4).
+   it for the object; if it is not found, the message `function %s is not loaded!` goes to a routine that does
+   nothing, so nothing is logged, and spawning continues without a binder (object-binders 3.1) (static,
+   [static_newgame.py], [binding_message]). The binding functions attach a script binder with `bind_object` (measured, 4.4).
    The order of the binder overrides (`reinit`, `reload`, `net_spawn`, `update`, …) is **unestablished**;
    it is the subject of spec L. The actor's binder (`bind_stalker.actor_init`) is the level's start-up
    script: `config\script.ltx [single] script` is empty, its comment saying the weather moved to the
@@ -592,6 +594,9 @@ All measured unless marked; `run_all.py` reproduces every number in this documen
   registration calls of the code that calls the binding library's registration entry points, and reading
   the code that references the strings `start_game_callback`, `game_type_clsid_factory`, `script_binding`
   and `MAIN_MNU`). No binary was executed.
+- Step 6's missing-function message revised 2026-12-02: static analysis (the existing headless Ghidra
+  decompilation of the whole of `xrGame.dll`) of the binding step and the routine its message goes to
+  [binding_message].
 - No leaked source code, derived engines, third-party engine documentation or recollection was used.
 
 ## Gaps found in review

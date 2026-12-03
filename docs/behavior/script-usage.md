@@ -35,7 +35,7 @@ Conventions:
   **believed**. Nothing was run.
 - Bracketed ids are the checks reproducing a statement: `[C1]` … `[C9]` are `check_1_chunks.py` …
   `check_9_computed.py` in the dirty workspace's `script-usage/` (`python3 -I run_all.py` runs them all; each
-  asserts its numbers and ends with `OK`).
+  asserts its numbers and ends with `OK`). `[C10]` is a check of `checks/conflicts-1979/run_all.py` in the dirty workspace (`python3 -I run_all.py`).
 
 ## 1. Material
 
@@ -534,9 +534,11 @@ Static analysis of the shipped binaries [C5, C7, C8]:
   `main`; no entry of that form is made anywhere in the shipped binaries: every entry is made with that option
   off, and with a second option, whose effect is not examined here, off too (static).
 - **Where the names come from.** Entries are made only from comma-separated lists (an empty or missing list
-  has no item), at two points (static): when the game state is created, from the `script` value of the section
-  of `config\script.ltx` named after the game type; and when a level is loaded, from the `script` value of the
-  section `[level_scripts]` of the level's configuration (believed to be its `level.ltx`), or an empty list
+  has no item), at two points (static): when the server's game is created at the server connect of a level
+  start (`docs/behavior/script-api-engine-entry-points.md` 3.3 step 9.3; not when a script state is created),
+  from the `script` value of the section of `config\script.ltx` named after the game type, after the previous
+  such list is removed [C10]; and when a level is loaded, from the `script` value of the section
+  `[level_scripts]` of the level's configuration (believed to be its `level.ltx`), or an empty list
   without that section. In the shipped data every such list is empty: in `script.ltx` the `script` value of
   each game-type section (`single`, `deathmatch`, `teamdeathmatch`, `artefacthunt`, `lastingame`) is empty
   after its comment is removed (`[common]`'s `script = _G` is not a game-type section), and none of the 30
@@ -637,6 +639,8 @@ script yields.
   functions. For 5.5, static analysis of `xrGame.dll`, `xrLUA.dll` and `xrCore.dll` with Ghidra (headless,
   read-only: disassembly, decompilation, cross-references), and the PE headers; Microsoft's public
   documentation of `CreateFiber` for a stack size of 0. No binary of the game was run for this specification.
+- The point at which the game-type list of 5.5 is made revised 2026-12-02: static analysis (the existing headless
+  Ghidra decompilation of the whole of `xrGame.dll`) of the server game's creation and its callers [C10].
 - No leaked source code, derived engines, third-party engine documentation or recollection was used.
 
 ## Gaps found in review

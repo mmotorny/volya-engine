@@ -415,5 +415,3 @@ the scripts use (scoping spec section 6, row D).
 - Section 2.3 does not say whether `alife()` already returns the simulation while the start callback runs.
 - Section 3 gives no call order for a game started from the command line (`-start`) without the main menu,
   beyond step 1 of 3.1.
-- Section 3.3 step 9.3 makes the game-type script list in the server game's base creation, while usage 5.5 says
-  it is made when the game state is created; the difference is not reconciled.

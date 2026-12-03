@@ -38,7 +38,7 @@ Conventions:
   not run. Inferred statements are marked **believed**; what could not be established is marked
   **unestablished**.
 - Bracketed labels are the assertions of `checks/state-at-creation/checks.py` in the dirty workspace
-  (`python3 -I checks.py`).
+  (`python3 -I checks.py`), except [OS3] and [SC4], which are checks of `checks/conflicts-1979/run_all.py` in the dirty workspace (`python3 -I run_all.py`).
 
 ## 1. Scope
 
@@ -317,8 +317,9 @@ The script classes' constructors set the fields their state writers append (`sav
 | `RE_SPAWN` | no spawned objects (byte 00) |
 | `ZS_MBALD`, `ZS_GALAN`, `ZS_MINCE`, `ZS_BFUZZ` | no last artefact spawn (byte 00; single-player games only, `sav` 7.5) |
 
-A smart terrain's registration of a character sets its "was in a smart terrain" to true, and a job's assignment its
-job-online mode (`scripts\smart_terrain.script`, `scripts\xr_gulag.script`) [SC3]; when that happens during a
+A smart terrain's registration of a character sets its "was in a smart terrain" to true (`scripts\smart_terrain.script`)
+[SC3]. Its job-online mode is set when it begins a job, not when the job is given to it, and cleared (none) when
+its job is freed (smart-terrain-jobs.md 4.4–4.6; `scripts\xr_gulag.script`) [SC4]; when these happen during a
 creation is section 7.
 
 ## 6. Worked examples
@@ -371,10 +372,12 @@ In K 7.1's order:
      the list lacks: **unestablished**;
    - if health is ≤ 0, the death time becomes 0 (not the case at creation: health 1.0).
 
-   The section's `species` is read without a test. This step runs for stalkers too [OS1] (J 5.4 states it only
-   for kinds without the Trader-like block); with the shipped data every stalker section's species is `human`,
-   number 255 (believed for all of them; checked for the worked example [OS2]). Monsters then may create their
-   item (J 5.4).
+   The section's `species` is read without a test. This step runs for stalkers and the player too [OS1] (J 5.4).
+   With the shipped data, of the 95 stalker sections (94 of class `AI_STL_S`, 1 `AI_STL`) 86 have species
+   `human`, number 255 (team unchanged), and 9 have `zombie`, number 48 (`stalker_zombied`,
+   `stalker_fresh_zombied`, `stalker_monolith`, `rad_zombied_respawn_1` … `_3`, `yan_zombied_respawn_1` … `_3`),
+   whose team becomes 48; at a New Game this gives team 48 to 349 stalker records of `spawns\all.spawn` (263
+   `stalker_monolith`, 86 `stalker_zombied`) [OS3]. Monsters then may create their item (J 5.4).
 
 ## 8. Verification facts
 
@@ -383,7 +386,7 @@ In K 7.1's order:
 - Trader flags in `spawns\all.spawn`: stalker records 1,071 × 1 and 2 × 0; the trader record 0 [T3].
 - The records of `spawns\all.spawn` were not all made by this construction: 25 of the 1,073 stalker records end
   their custom data with `\r\n[game_info]\r\n`, 1,048 do not, nor does the trader record [T4].
-- `[monster_communities] communities` has 20 entries; `human` 255, `dog` 43 [OS2].
+- `[monster_communities] communities` has 20 entries; `human` 255, `dog` 43 [OS2], `zombie` 48 [OS3].
 - The respawners' sections and the worked-example keys: [W1], [W2].
 
 ## 9. Unestablished

@@ -807,7 +807,7 @@ game!", section 7.1). The remaining class ids of the configuration therefore nev
 | `AI_GRAPH` (`graph_point`) | a registered kind, but not a simulation object; none occurs in all.spawn |
 | `G_RPG7`, `G_FAKE` (rockets) | registered with a temporary server object that is not a simulation object |
 | `O_SWITCH` (`trigger`) | registered by `scripts\class_registrator.script` to `se_switcher.cse_switcher`, whose base class (named in `scripts\se_switcher.script`) is a plain visual server object, not a simulation object |
-| `AI_RAT` (`m_rat_e`), `AI_RAT_G` (`rat_group`), `AI_SPGRP` (`spawn_group`, `spawn_group_zone`), `EVENT` (`??tg_event`), `II_BTTCH` (`new_attachable_item`), `NW_ATTCH` (`custom_script_object`) | no object kind is registered for the id, neither by the program nor by `scripts\class_registrator.script`, so no object of such a section can be created (at a New Game, by scripts or on load); none occurs in all.spawn |
+| `AI_RAT` (`m_rat_e`), `AI_RAT_G` (`rat_group`), `AI_SPGRP` (`spawn_group`, `spawn_group_zone`), `EVENT` (`??tg_event`), `II_BTTCH` (`new_attachable_item`), `NW_ATTCH` (`custom_script_object`) | no object kind is registered for the id, neither by the program nor by `scripts\class_registrator.script`. The object factory does not detect this: creating an object of such a section (at a New Game, by scripts or on load) creates an object of the kind of the next larger registered id (script-api-class-ids-and-the-object-factory.md 2.4): `AI_SNORK` for `AI_RAT` and `AI_RAT_G`, `AI_STL` for `AI_SPGRP`, `E_STLK` for `EVENT`, `II_DOC` for `II_BTTCH`, `ON_OFF_G` for `NW_ATTCH`, with the section's own name; only a missing creation stops the game. So no object of a kind of its own exists for these ids; none occurs in all.spawn and no shipped script creates one, so none occurs in a save of the shipped game [UC1] |
 
 (`MAIN_MNU` in `class_registrator.script` is the main menu, a client-only kind; the `WP_MAGAZ`
 registration there is commented out.)
@@ -1538,6 +1538,9 @@ a bolt.
   (36 assertions). No debugging or execution.
 - No leaked source code, derived projects or third-party documentation of the engine were used.
   LZO1X and DDS are public formats.
+- Section 7.4.3's row of unregistered ids was revised on 2026-12-02: static analysis (the existing headless Ghidra
+  decompilation of the whole of `bin\xrGame.dll`) of the creation by section, the factory lookup and their callers;
+  data: the `class` keys of `config\` and the shipped scripts. Check: `checks/conflicts-1979/run_all.py` [UC1].
 
 ## Gaps found in review
 

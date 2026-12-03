@@ -57,7 +57,7 @@ Conventions:
 `checks/script-api-movement-sight-and-memory/run_all.py` (`python3 -I run_all.py`): it reads the game library's
 bytes and run-time type information, the evidence of read-only headless static analysis (produced by `gh.py`
 beside it), the listing, the scoping spec's scan and the shipped scripts and configuration. All checks pass
-(`ALL PASS 24`).
+(`ALL PASS 24`). [X-25] is a check of `checks/conflicts-1979/run_all.py` in the dirty workspace (`python3 -I run_all.py`).
 
 ## 1. What this spec owns
 
@@ -110,7 +110,7 @@ The members need these kinds of object (M 2.2, T 6.1, and two more answered by t
 | **fighter** (M 2.2) | the 18 creature classes other than `CAI_Trader` |
 | **stalker** (M 2.2) | `CAI_Stalker` |
 | **monster** (T 6.1) | the 17 creature classes other than `CAI_Stalker` and `CAI_Trader` |
-| **scripted** | the 19 creature classes and `CCar` (not the player, not `CHelicopter`) |
+| **scripted** | the 19 creature classes, `CCar`, and the classes of the objects of class ids `O_SEARCH` (section `projector`, the searchlight) and `SCRPTOBJ` (section `script_object`), which scripts cannot name (not the player, not `CHelicopter`) [X-7, X-25]. **Disputed in review:** `projector` and `script_object` are the class ids' names in C 5.3 (`clsid.projector`, `clsid.script_object`), not sections: the configuration sections of class `O_SEARCH` and `SCRPTOBJ` are `search_light` and `script_object` (`config\system.ltx`) |
 | **living**, **inventory owner** (M 2.2) | the 19 creature classes and the player |
 | **player** (M 2.2) | the player's object |
 | **item** (M 2.2) | the 36 item classes |
@@ -118,7 +118,9 @@ The members need these kinds of object (M 2.2, T 6.1, and two more answered by t
 
 Four members test for one class instead of a kind: `set_alien_control` (`CAI_Bloodsucker`), `fake_death_fall_down`
 and `fake_death_stand_up` (`CZombie`), `get_current_direction` (the **searchlight** class: **believed** the client class of objects of the class id
-`clsid.projector`, 84, spec C; the scripts cannot name it) [X-7].
+`clsid.projector`, 84, spec C; the scripts cannot name it) [X-7]. **Disputed in review:** `clsid.projector` is 86 in the
+shipped game (C 5.3); 84 is its value in the listing `scripts\lua_help.script`, which C 5.2 says is not the shipped
+numbering. With X-25 the searchlight class is the client class of objects of class id `O_SEARCH`.
 
 On an object of the wrong kind a member does nothing and returns the fallback its section gives, its diagnostic
 going to the routine that returns at once (M 2.3) [X-8]. The monster members `berserk`, `set_home`, `remove_home`,
@@ -523,7 +525,8 @@ Loadable scripts (all scripts) calling, by the scoping spec's method-name rule: 
 - Items: 160 listed (88 `game_object` functions; 12 classes and their members); 85 names used by the loadable
   scripts in 59 (121) loadable scripts [X-2].
 - Forms: `set_sight` 8, `set_item` 4, `add_animation` 1 with three arguments [X-3, X-4].
-- Kinds: fighter 18, stalker 1, monster 17, scripted 20 classes [X-7].
+- Kinds: fighter 18, stalker 1, monster 17, scripted 22 classes (19 creature classes, `CCar`, and the classes of
+  `O_SEARCH` and `SCRPTOBJ`) [X-7, X-25].
 - Constants: sight types −1 … 10; danger types 0 … 7 and perceive types 0 … 2; `MonsterSpace` 0 … 3 and 128 [X-5,
   X-6].
 - Worked example (6.1): `npc:set_sight(look.fire_point, pos, 0)` makes a request of type 3 with flag *A* 1 and vector
@@ -552,6 +555,8 @@ Loadable scripts (all scripts) calling, by the scoping spec's method-name rule: 
   registration of the classes of this spec and of `game_object`'s members of this spec, and of the routines they
   call; run-time type information for the kinds of section 2); a parser of the listing; the scoping spec's scan of
   the 439 scripts; a scan of `config\creatures\`. No binary was executed.
+- Revision of the scripted kind (section 2; 2026-12-02): run-time type information of `xrGame.dll` for the classes of
+  `O_SEARCH` and `SCRPTOBJ` and their scripted part's table [X-25].
 - No leaked source code, derived engines, third-party engine documentation or recollection was used.
 
 ## Gaps found in review

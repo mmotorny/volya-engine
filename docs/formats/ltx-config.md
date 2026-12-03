@@ -221,10 +221,17 @@ commas.
 - **Boolean**: true if the value, lowercased, is exactly `on`, `yes`, `true` or `1`; anything else
   (including `off`, `false`, `no`, `0`) is false. In `system.ltx` the values seen are `on` (827),
   `true` (538), `false` (471), `off` (413) and `TRUE` (1, true).
-- **Vector of 2, 3 or 4 floats** (positions, sizes, 4-component float colours): components
-  separated by commas, each parsed like a float; components that are missing or fail to parse,
-  and all after them, are 0. Example: `0.0,  0.9,  0.0` → (0, 0.9, 0).
-- **Vector of 2, 3 or 4 integers**: the same with integer components.
+- **Vector of 2, 3 or 4 floats** (positions, sizes, 4-component float colours): read as by the C
+  library's `sscanf` with the format `%f,%f` (`%f,%f,%f`, `%f,%f,%f,%f`) into components that start
+  at 0: each component is the longest prefix forming a float, as above, and the next component is
+  read only when a comma follows that prefix directly. Reading stops at the first component that
+  does not parse or is followed by anything but a comma; components not read stay 0. Unlike a
+  single float, trailing characters after a component other than the last end the reading:
+  `1f,2,3` → (1, 0, 0), while `1,2,3f` → (1, 2, 3). Example: `0.0,  0.9,  0.0` → (0, 0.9, 0).
+  In the data, no list of 2 to 4 numbers has such characters after any but its last component.
+  [vector-read]
+- **Vector of 2, 3 or 4 integers**: the same with integer components, read as by `%d,%d`
+  (`%d,%d,%d`, `%d,%d,%d,%d`). [vector-read]
 - **Packed colour**: up to four integers `r,g,b,a` (missing `r`,`g`,`b` = 0, missing `a` = 255)
   packed into a 32-bit value as `a·2²⁴ + r·2¹⁶ + g·2⁸ + b`, each component taken modulo 256.
 - **Token**: compared case-insensitively against a list of names defined by the consumer; the value
@@ -415,4 +422,9 @@ Test vectors (configuration `system.ltx` unless stated; "none" = no value):
   program only" (multi-parent conflicts, behaviour of unbalanced or unusual syntax not present in
   the data, error conditions, the `fsgame.ltx` flag meanings and the location of `$fs_root$`) were
   not exercised by the data.
+- Revision of the vector forms of section 7 (2026-12-02): static analysis (the existing headless
+  Ghidra decompilation of `xrCore.dll`) of the configuration reader's vector readers; a scan of the
+  `.ltx` files of `config\` and the 30 `level.ltx` files for lists of 2 to 4 numbers. The check
+  `[vector-read]` is `checks/conflicts-1979/run_all.py` in the dirty workspace
+  (`python3 -I run_all.py`).
 - No X-Ray source code, derivative engine, or third-party documentation of these formats was used.
