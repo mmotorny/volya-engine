@@ -78,6 +78,7 @@ pub mod title_menu;
 pub mod torch;
 pub mod touch_art;
 pub mod touch_controls;
+pub mod trade_window;
 pub mod ui_image;
 pub mod weapon_wheel;
 

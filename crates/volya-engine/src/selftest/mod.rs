@@ -49,6 +49,7 @@ mod textures;
 mod title_menu;
 mod torch;
 mod touch_controls;
+mod trade_window;
 mod visibility;
 mod zones;
 
@@ -250,6 +251,7 @@ const SUITES: &[(&str, &[Checks])] = &[
             inventory_screen::CHECKS,
             pda_window::CHECKS,
             talk_window::CHECKS,
+            trade_window::CHECKS,
             options::CHECKS,
             touch_controls::CHECKS,
             hud_crosshair::CHECKS,

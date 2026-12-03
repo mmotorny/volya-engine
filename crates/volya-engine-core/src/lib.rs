@@ -63,6 +63,7 @@ pub mod talk;
 pub mod text;
 pub mod texture_quality;
 pub mod torch;
+pub mod trade;
 pub mod ui;
 pub mod vfs;
 pub mod visibility;

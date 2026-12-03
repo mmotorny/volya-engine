@@ -120,7 +120,7 @@ pub struct NewsRecord {
 
 /// A character panel's state (5).
 #[derive(Clone, Debug, Default, PartialEq)]
-struct Panel {
+pub(crate) struct Panel {
     character: Option<u16>,
     /// Filled and not yet refreshed: the next update refreshes it.
     fresh: bool,
@@ -141,7 +141,7 @@ impl Panel {
     /// A fill (5): the name, the translated rank, community and reputation
     /// names, the icon. The picture's colour is kept (whether it returns to
     /// white is unestablished).
-    fn fill(&mut self, data: &GameData, c: &Character) {
+    pub(crate) fn fill(&mut self, data: &GameData, c: &Character) {
         let text = |key: &str| Some(data.strings.get(key).to_owned());
         self.character = Some(c.id);
         self.fresh = true;
@@ -457,12 +457,7 @@ impl TalkWindow {
         frame: u64,
         lookup: &dyn Fn(u16) -> Option<Standing>,
     ) {
-        for p in &mut self.panels {
-            if p.character.is_some() && (p.fresh || frame.is_multiple_of(REFRESH_FRAMES)) {
-                p.fresh = false;
-                p.refresh(data, self.player, lookup);
-            }
-        }
+        update_panels(&mut self.panels, data, self.player, frame, lookup);
     }
 
     /// The news records made since the last call (6.1 item 4).
@@ -580,66 +575,9 @@ impl TalkWindow {
         Ok(())
     }
 
-    /// Panel `i` (5): its elements in reading order, the relation line
-    /// while shown.
+    /// Panel `i` (5).
     fn draw_panel(&self, ctx: &mut Ctx, s: &mut Scene, i: usize, layer: &str) -> io::Result<()> {
-        let (l, p) = (self.layout_panel(i), &self.panels[i]);
-        if let Some(icon) = &l.icon {
-            let start = s.sprites.len();
-            match &p.icon {
-                Some(c) => {
-                    let rect = c.rect.map(|[x, y, w, h]| Rect::new(x, y, w, h));
-                    let color = p.icon_color.unwrap_or(Color::WHITE);
-                    let mut desc = picture_desc(&c.texture, icon.rect, rect, color);
-                    desc.stretch = true;
-                    ctx.picture(
-                        s,
-                        &format!("{layer} icon"),
-                        &desc,
-                        icon.rect,
-                        0.0,
-                        0,
-                        false,
-                        None,
-                    )?;
-                }
-                None => {
-                    let c = p.icon_color;
-                    ctx.picture(
-                        s,
-                        &format!("{layer} icon"),
-                        &icon.desc,
-                        icon.rect,
-                        0.0,
-                        0,
-                        false,
-                        c,
-                    )?;
-                }
-            }
-            // `icon_static` clips its picture (ui-layout.md 4.3).
-            s.clip_from(start, pixels(icon.rect, ctx.scale()));
-        }
-        let fields = [
-            ("name", &l.name, &p.name, None),
-            ("rank", &l.rank, &p.rank, None),
-            ("rank_caption", &l.rank_caption, &None, None),
-            ("community", &l.community, &p.community, None),
-            ("community_caption", &l.community_caption, &None, None),
-            ("reputation", &l.reputation, &p.reputation, None),
-            ("reputation_caption", &l.reputation_caption, &None, None),
-            ("relation", &l.relation, &p.relation, p.relation_color),
-            ("relation_caption", &l.relation_caption, &None, None),
-        ];
-        for (name, placed, text, color) in fields {
-            let Some(placed) = placed else { continue };
-            if name.starts_with("relation") && p.relation_hidden {
-                continue;
-            }
-            let layer = format!("{layer} {name}");
-            draw_static(ctx, s, &layer, placed, text.as_deref(), color)?;
-        }
-        Ok(())
+        draw_panel(ctx, s, self.layout_panel(i), &self.panels[i], layer)
     }
 
     /// What tests observe.
@@ -679,6 +617,92 @@ impl TalkWindow {
     }
 }
 
+/// The panels' per-frame update (5) for `player`, the player character:
+/// a panel showing a character is refreshed at its first update after a
+/// fill, then on every frame whose number `frame` is a multiple of
+/// [`REFRESH_FRAMES`].
+pub(crate) fn update_panels(
+    panels: &mut [Panel],
+    data: &GameData,
+    player: Option<u16>,
+    frame: u64,
+    lookup: &dyn Fn(u16) -> Option<Standing>,
+) {
+    for p in panels {
+        if p.character.is_some() && (p.fresh || frame.is_multiple_of(REFRESH_FRAMES)) {
+            p.fresh = false;
+            p.refresh(data, player, lookup);
+        }
+    }
+}
+
+/// Panel `p` of layout `l` (5): its elements in reading order, the
+/// relation line while shown.
+pub(crate) fn draw_panel(
+    ctx: &mut Ctx,
+    s: &mut Scene,
+    l: &PanelLayout,
+    p: &Panel,
+    layer: &str,
+) -> io::Result<()> {
+    if let Some(icon) = &l.icon {
+        let start = s.sprites.len();
+        match &p.icon {
+            Some(c) => {
+                let rect = c.rect.map(|[x, y, w, h]| Rect::new(x, y, w, h));
+                let color = p.icon_color.unwrap_or(Color::WHITE);
+                let mut desc = picture_desc(&c.texture, icon.rect, rect, color);
+                desc.stretch = true;
+                ctx.picture(
+                    s,
+                    &format!("{layer} icon"),
+                    &desc,
+                    icon.rect,
+                    0.0,
+                    0,
+                    false,
+                    None,
+                )?;
+            }
+            None => {
+                let c = p.icon_color;
+                ctx.picture(
+                    s,
+                    &format!("{layer} icon"),
+                    &icon.desc,
+                    icon.rect,
+                    0.0,
+                    0,
+                    false,
+                    c,
+                )?;
+            }
+        }
+        // `icon_static` clips its picture (ui-layout.md 4.3).
+        s.clip_from(start, pixels(icon.rect, ctx.scale()));
+    }
+    let fields = [
+        ("name", &l.name, &p.name, None),
+        ("rank", &l.rank, &p.rank, None),
+        ("rank_caption", &l.rank_caption, &None, None),
+        ("community", &l.community, &p.community, None),
+        ("community_caption", &l.community_caption, &None, None),
+        ("reputation", &l.reputation, &p.reputation, None),
+        ("reputation_caption", &l.reputation_caption, &None, None),
+        ("relation", &l.relation, &p.relation, p.relation_color),
+        ("relation_caption", &l.relation_caption, &None, None),
+    ];
+    for (name, placed, text, color) in fields {
+        let Some(placed) = placed else { continue };
+        if name.starts_with("relation") && p.relation_hidden {
+            continue;
+        }
+        let layer = format!("{layer} {name}");
+        draw_static(ctx, s, &layer, placed, text.as_deref(), color)?;
+    }
+    Ok(())
+}
+
 fn font_of(text: &Option<volya_engine_formats::ui::layout::TextDesc>) -> UiFont {
     text.as_ref()
         .and_then(|t| t.font)
@@ -687,7 +711,7 @@ fn font_of(text: &Option<volya_engine_formats::ui::layout::TextDesc>) -> UiFont 
 
 /// A static's picture and its text: `text` (raw) in place of its key's
 /// translation when given, in `color` when given.
-fn draw_static(
+pub(crate) fn draw_static(
     ctx: &mut Ctx,
     s: &mut Scene,
     layer: &str,
@@ -873,7 +897,7 @@ pub struct PanelState {
 }
 
 impl PanelState {
-    fn of(p: &Panel) -> Self {
+    pub(crate) fn of(p: &Panel) -> Self {
         let rgba = |c: Color| [c.r, c.g, c.b, c.a];
         Self {
             character: p.character,

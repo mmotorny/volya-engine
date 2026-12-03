@@ -6208,6 +6208,40 @@ impl LevelScreen {
         (self.talk).set_up(tree, data, &player, &partner, sides, &mut story)
     }
 
+    /// The speakers' trades readied at a talk start with `partner`
+    /// (trade-window.md 8.1), at the clock's time: its kind is its
+    /// record's (a trader or a stalker).
+    pub fn talk_ready_trades(&mut self, partner: u16) {
+        use crate::core::trade::TradeKind;
+        let kind = {
+            let sim = self.simulation.borrow();
+            match sim.simulation.as_ref().and_then(|s| s.object(partner)) {
+                Some(o) => match &o.record.object {
+                    record::Object::Trader(_) => Some(TradeKind::Trader),
+                    record::Object::Stalker(_) => Some(TradeKind::Stalker),
+                    _ => None,
+                },
+                None => None,
+            }
+        };
+        let (player, now) = (self.player_id(), self.clock.time());
+        self.talk.ready_trades(player, partner, kind, now);
+    }
+
+    /// Trading's start or stop (trade-window.md 8.2, 8.3) applied to the
+    /// trades: each trader's mark set or cleared, `trade_start` or
+    /// `trade_stop` raised on it (script API O 4).
+    pub fn talk_trading(&mut self, trading: crate::talk_window::screen::Trading) {
+        use crate::talk_window::screen::Trading;
+        let (traders, event) = match trading {
+            Trading::Started(ids) => (self.talk.trades.start(ids), ObjectEvent::TradeStart),
+            Trading::Stopped(ids) => (self.talk.trades.stop(ids), ObjectEvent::TradeStop),
+        };
+        for trader in traders {
+            self.object_events.push((trader, event.clone()));
+        }
+    }
+
     /// The talk window's update of its dialog flow (talk.md 3.3,
     /// dialog-flow.md 5.1): when marked, the questions' text keys refilled,
     /// and the lines said on the way.
@@ -9400,6 +9434,39 @@ mod tests {
     /// Script API O 4: the player's items used up (15), taken (27) and
     /// dropped (28), and its death (8), on the player's object; none at
     /// the first call.
+    #[test]
+    fn trading_raises_trade_start_and_stop_on_a_trader_partner() {
+        use crate::controls::Bindings;
+        use crate::core::movement::Settings;
+        use crate::core::trade::TradeKind;
+        use crate::talk_window::screen::Trading;
+        let controls = Controls::new(Bindings::default(), Settings::default());
+        let mut level = LevelScreen::empty(controls, 0);
+        level
+            .talk_mut()
+            .ready_trades(0, 5, Some(TradeKind::Trader), 10);
+        level
+            .talk_mut()
+            .ready_trades(0, 6, Some(TradeKind::Stalker), 11);
+        let partner = level.talk().trades.get(0).unwrap().partner;
+        assert_eq!(
+            partner,
+            Some((6, TradeKind::Stalker)),
+            "trade-window.md 8.1"
+        );
+        assert_eq!(
+            level.talk().trades.get(5).unwrap().partner,
+            Some((0, TradeKind::Player))
+        );
+        level.talk_trading(Trading::Started([0, 5]));
+        level.talk_trading(Trading::Stopped([0, 5]));
+        level.talk_trading(Trading::Started([0, 6]));
+        assert_eq!(
+            level.take_object_events(),
+            [(5, ObjectEvent::TradeStart), (5, ObjectEvent::TradeStop)]
+        );
+    }
+
     #[test]
     fn the_players_object_events_follow_its_character() {
         use crate::controls::Bindings;

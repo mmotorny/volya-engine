@@ -9,6 +9,7 @@ use super::tests::{TALK, hero, window_of, wolf};
 use crate::core::input::{Event, Input, Key, MouseButton};
 use crate::data::GameData;
 use crate::fixture;
+use crate::trade_window::{LEAVE_BUTTON, TRADE_BUTTON};
 
 struct Run {
     data: GameData,
@@ -33,7 +34,10 @@ impl Run {
         let tree = fixture::tree();
         let mut data = fixture::data(&tree);
         data.quit_keys = vec![Key::Escape];
-        let mut screen = TalkScreen::new(window_of(TALK));
+        let trade = crate::trade_window::TradeWindow::new(crate::trade_window::tests::layout_of(
+            crate::trade_window::tests::TRADE,
+        ));
+        let mut screen = TalkScreen::new(window_of(TALK), trade);
         let start = TalkStart {
             player: hero(),
             partner: wolf(),
@@ -239,4 +243,105 @@ fn the_lists_scroll() {
     assert_eq!(r.screen.state().window.questions_scroll, step);
     r.click([x, rect.y + 4.0]);
     assert_eq!(r.screen.state().window.questions_scroll, 0);
+}
+
+impl Run {
+    /// Switched to trade with Wolf, its trade recorded as the player
+    /// character's partner (trade-window.md 7.1).
+    fn trading() -> Self {
+        let mut r = Run::shown(false, &["first"]);
+        r.screen.switch_to_trade(&r.data, 7);
+        r
+    }
+
+    fn trade_button(&self, i: usize) -> [f32; 2] {
+        let b = self.screen.trade.button_rect(i).unwrap();
+        [b.x + 10.0, b.y + 10.0]
+    }
+}
+
+/// trade-window.md 7.1–7.3, 8.2: the talk window hidden (`ui_talk_hide`),
+/// the trade window set up and shown (`ui_trade`), trading started for
+/// the two trades; the screen stays open.
+#[test]
+fn the_switch_to_trade() {
+    let mut r = Run::trading();
+    assert_eq!(r.screen.take_portions(), [TALK_HIDDEN, TRADE_SHOWN]);
+    assert_eq!(r.screen.take_trading(), [Trading::Started([0, 7])]);
+    let s = r.screen.state();
+    assert!(s.open && !s.window.shown && s.trade.shown && s.trade.trading);
+    assert_eq!(s.trade.panels[0].name.as_deref(), Some("Hero"));
+    assert_eq!(s.trade.panels[1].name.as_deref(), Some("Wolf"));
+    assert_eq!(r.screen.cursor_targets().len(), 2, "the two buttons");
+}
+
+/// trade-window.md 9.1, 9.3: the leave button (message 52) shows the
+/// talk window again (`ui_talk`) and hides the trade window
+/// (`ui_trade_hide`), stopping trading; the talk goes on.
+#[test]
+fn the_leave_button_returns_to_the_talk() {
+    let mut r = Run::trading();
+    r.screen.take_portions();
+    r.screen.take_trading();
+    let asked = r.click(r.trade_button(LEAVE_BUTTON));
+    assert_eq!(asked, Asked::default());
+    assert_eq!(r.screen.take_portions(), [TALK_SHOWN, TRADE_HIDDEN]);
+    assert_eq!(r.screen.take_trading(), [Trading::Stopped([0, 7])]);
+    let s = r.screen.state();
+    assert!(s.open && s.window.shown && !s.trade.shown);
+    assert_eq!(s.window.questions.len(), 1, "the questions as they were");
+    let talk_button = r.screen.window.button_rect().unwrap();
+    assert!(
+        r.screen.cursor_targets().contains(&talk_button),
+        "the talk window's targets again"
+    );
+}
+
+/// trade-window.md 5, 10: the trade button reports the deal; while the
+/// trade window shows, the hidden talk window's questions take no click;
+/// the buttons' looks under the cursor; nothing while paused.
+#[test]
+fn the_trade_windows_buttons() {
+    let mut r = Run::trading();
+    let at = r.trade_button(TRADE_BUTTON);
+    let asked = r.click(at);
+    assert!(asked.deal && !asked.trade && !asked.closed);
+    assert_eq!(r.screen.state().trade.looks, ["h", "e"]);
+    r.button(at, true);
+    r.frame();
+    assert_eq!(r.screen.state().trade.looks, ["t", "e"]);
+    r.button(at, false);
+    r.frame();
+    // A question's place is no target while trading.
+    let q = r.screen.window.question_rect(0).unwrap();
+    assert_eq!(r.click([q.x + 5.0, q.y + 5.0]), Asked::default());
+    r.paused = true;
+    assert_eq!(r.click(r.trade_button(LEAVE_BUTTON)), Asked::default());
+    assert!(r.screen.state().trade.shown);
+}
+
+/// trade-window.md 9.2, 9.3: `use` and `quit` close the whole screen,
+/// hiding the trade window and stopping trading; the talk window is not
+/// shown again. A closing without trading stops nothing.
+#[test]
+fn closing_the_screen_hides_the_trade_window() {
+    for close in [Key::F, Key::Escape] {
+        let mut r = Run::trading();
+        r.screen.take_portions();
+        r.screen.take_trading();
+        if close == Key::F {
+            r.use_pressed = true;
+        } else {
+            r.key(close);
+        }
+        assert!(r.frame().closed, "{close:?}");
+        assert_eq!(r.screen.take_portions(), [TRADE_HIDDEN]);
+        assert_eq!(r.screen.take_trading(), [Trading::Stopped([0, 7])]);
+        let s = r.screen.state();
+        assert!(!s.open && !s.trade.shown && !s.window.shown);
+    }
+    let mut r = Run::shown(false, &[]);
+    r.screen.close();
+    assert_eq!(r.screen.take_portions(), [TRADE_HIDDEN]);
+    assert!(r.screen.take_trading().is_empty());
 }

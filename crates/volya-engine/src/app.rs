@@ -66,6 +66,7 @@ use crate::statistics_overlay::{FrameTimes, StatisticsOverlay};
 use crate::talk_window::TalkWindow;
 use crate::talk_window::screen::{self as talk_screen, TalkScreen, TalkScreenState};
 use crate::title_menu::{Opening, TitleMenu};
+use crate::trade_window::TradeWindow;
 use volya_engine_formats::pe::{self, Rgba};
 use volya_engine_formats::ui::Resolution;
 use volya_engine_formats::ui::picture::Quad;
@@ -591,6 +592,13 @@ impl crate::core::talk::TalkSides for ScriptSides {
     }
 }
 
+impl ScriptSides {
+    /// Character `id`'s trade-enabled flag (script API R 5.1).
+    fn trade_enabled(&self, id: u16) -> bool {
+        self.talk(id, |t| t.trade_enabled).unwrap_or(false)
+    }
+}
+
 /// The keys the talk screen reads, from the effective bindings
 /// (talk-window-input.md 3.1, 3.2).
 fn talk_keys(data: &GameData, controls: &crate::controls::Controls) -> talk_screen::Keys {
@@ -630,11 +638,61 @@ fn start_talk(
     let w = close_topmost(data, level, w, sides, audio);
     let screen = w.talk.as_deref_mut().expect("tested above");
     let start = level.talk_set_up(tree, data, partner, sides, functions)?;
+    // trade-window.md 8.1: both sides started, each readies its trade.
+    if start.is_some() {
+        level.talk_ready_trades(partner);
+    }
     screen.show(data, start, partner, input.cursor_ui())?;
-    level.give_player(&screen.take_portions());
+    talk_events(level, screen);
     talk_update(tree, data, level, screen, sides, functions, now, 0)?;
-    level.give_player(&screen.take_portions());
+    talk_events(level, screen);
     Ok(true)
+}
+
+/// What the talk screen gave since the last call: its information
+/// portions given to the player character (talk-window-input.md 6), its
+/// trading started or stopped on the trades (trade-window.md 8.2, 8.3).
+fn talk_events(level: &mut LevelScreen, screen: &mut TalkScreen) {
+    level.give_player(&screen.take_portions());
+    for t in screen.take_trading() {
+        level.talk_trading(t);
+    }
+}
+
+/// The switch to trade (trade-window.md 7.1) on message 45 or
+/// `switch_to_trade`: nothing unless both speakers have trade enabled
+/// (script API R 5.1); the player character's trade, its recorded partner
+/// and that partner's trade must exist (7.2 item 3, fatal); then the
+/// screen's switch and, for a trader partner, its trader sound stopped
+/// (step 6).
+fn switch_to_trade(
+    tree: &dyn Vfs,
+    data: &GameData,
+    level: &mut LevelScreen,
+    screen: &mut TalkScreen,
+    sides: &ScriptSides,
+    sounds: &mut dyn crate::core::scripted_motion_channels::ChannelSounds,
+) -> io::Result<()> {
+    // TODO(#1916): what a switch does while the trade window is shown is
+    // unestablished (8.3, disputed).
+    let Some(partner) = screen.partner().filter(|_| !screen.trade.is_shown()) else {
+        return Ok(());
+    };
+    let player = level.player_id();
+    if !(sides.trade_enabled(player) && sides.trade_enabled(partner)) {
+        return Ok(());
+    }
+    let trades = &level.talk().trades;
+    let not_made = || io::Error::other("trade for object does not init yet");
+    let own = trades.get(player).ok_or_else(not_made)?;
+    let (recorded, _) = (own.partner)
+        .ok_or_else(|| io::Error::other("the player character's trade records no partner"))?;
+    trades.get(recorded).ok_or_else(not_made)?;
+    screen.switch_to_trade(data, recorded);
+    talk_events(level, screen);
+    let stop = crate::core::scripted_motion_channels::ChannelCall::ExternalSoundStop;
+    level.motion_channel_call(tree, data, partner, &stop, sounds);
+    Ok(())
 }
 
 /// The topmost in-game window, if one is open, toggled off with its own
@@ -656,7 +714,7 @@ fn close_topmost<'a>(
         level.controls_mut().keys_only = None;
     } else if let Some(screen) = w.talk.as_deref_mut().filter(|t| t.is_open()) {
         close_talk(level, screen, sides);
-        level.give_player(&screen.take_portions());
+        talk_events(level, screen);
     }
     w
 }
@@ -669,10 +727,11 @@ fn close_talk(level: &mut LevelScreen, screen: &mut TalkScreen, sides: &mut Scri
 }
 
 /// One frame of the open talk screen after its input `asked`
-/// (talk-window-input.md 3.4, 4): the choice taken, the death rule
-/// (inventory-screen.md 1.2 item 4), then the screen's update. The
-/// information portions' mark (info-portions.md 3.4 step 4, 4.2) is the
-/// scripts' story frame's ([`crate::scripts::level_frame`]).
+/// (talk-window-input.md 3.4, 4): the choice taken, the switch to trade
+/// (trade-window.md 7.1), the death rule (inventory-screen.md 1.2 item 4),
+/// then the screen's update. The information portions' mark
+/// (info-portions.md 3.4 step 4, 4.2) is the scripts' story frame's
+/// ([`crate::scripts::level_frame`]).
 #[allow(clippy::too_many_arguments)]
 fn talk_frame(
     tree: &dyn Vfs,
@@ -681,6 +740,7 @@ fn talk_frame(
     screen: &mut TalkScreen,
     sides: &mut ScriptSides,
     functions: &mut dyn DialogFunctions,
+    sounds: &mut dyn crate::core::scripted_motion_channels::ChannelSounds,
     asked: talk_screen::Asked,
     now: u64,
     frame: u64,
@@ -693,8 +753,10 @@ fn talk_frame(
         let said = level.talk_click(tree, data, i, functions)?;
         screen.say(data, &said)?;
     }
-    // TODO(#908): message 45 (`asked.trade`), the switch to trade when both
-    // speakers have trade enabled, is DG-10's.
+    if asked.trade {
+        switch_to_trade(tree, data, level, screen, sides, sounds)?;
+    }
+    // TODO(#256): the trade window's trade button (`asked.deal`), the deal.
     if !level.character().is_some_and(|c| c.conditions.alive()) {
         close_talk(level, screen, sides);
         return Ok(());
@@ -734,13 +796,17 @@ fn talk_update(
         screen.window.set_choices(data, &texts)?;
     }
     let player = level.character().map(|c| (c.owner.id, c.conditions.health));
-    let partner_health = level.talk_health(partner);
+    // The talk partner and, while trading, the partner the trade window
+    // was set up with (trade-window.md 7.2).
+    let others: Vec<(u16, Option<f32>)> = std::iter::once(partner)
+        .chain(screen.trade.trades().map(|[_, r]| r))
+        .map(|id| (id, level.talk_health(id)))
+        .collect();
     // TODO(#279): the relation's kind and name.
     let lookup = |id: u16| {
         let health = match player {
             Some((p, h)) if p == id => Some(h),
-            _ if id == partner => partner_health,
-            _ => None,
+            _ => others.iter().find(|&&(o, _)| o == id).and_then(|&(_, h)| h),
         }?;
         Some(crate::talk_window::Standing {
             relation: 1,
@@ -748,8 +814,18 @@ fn talk_update(
             health,
         })
     };
-    screen.window.update(data, frame, &lookup);
+    // trade-window.md 10: the shown children updated; while trading the
+    // trade window's update turns the camera too, before the screen's own
+    // turn.
     let dt = screen.frame_time(now);
+    if screen.trade.is_shown() {
+        screen.trade.update(data, frame, &lookup);
+        if let Some([_, recorded]) = screen.trade.trades() {
+            level.talk_turn_camera(recorded, dt);
+        }
+    } else {
+        screen.window.update(data, frame, &lookup);
+    }
     level.talk_turn_camera(partner, dt);
     Ok(())
 }
@@ -2552,7 +2628,9 @@ impl App {
                             let fonts = self.assets.fonts(tree, data, video.height)?;
                             let pda = PdaWindow::load(tree, data, video, fonts)?;
                             let talk = TalkWindow::load(tree, data, video, fonts)?;
-                            Ok((i, pda, talk))
+                            // trade-window.md 1: made with the talk screen.
+                            let trade = TradeWindow::load(tree, data, video)?;
+                            Ok((i, pda, TalkScreen::new(talk, trade)))
                         });
                         match interface {
                             Ok((inventory, pda, talk)) => {
@@ -2572,7 +2650,7 @@ impl App {
                                     menu: None,
                                     inventory: Some(Box::new(inventory)),
                                     pda: Some(Box::new(pda)),
-                                    talk: Some(Box::new(TalkScreen::new(talk))),
+                                    talk: Some(Box::new(talk)),
                                     dropped: Vec::new(),
                                 };
                             }
@@ -2796,9 +2874,24 @@ impl App {
                 // talk-window-input.md 1.1: a talk the use action or
                 // `run_talk_dialog` started (script API R 4.2), from the
                 // previous frame's scripts.
-                // TODO(#908): the switch to trade (DG-10); the other events
-                // are the motion channels' and sound's.
+                // trade-window.md 7.1: `switch_to_trade` (script API R 5.1)
+                // while the talk screen is shown. The other events are the
+                // motion channels' and sound's.
                 for event in level.take_dialog_events() {
+                    if let DialogEvent::SwitchedToTrade = event
+                        && let Some(screen) = talk.as_deref_mut().filter(|s| s.is_open())
+                    {
+                        let mut sounds = crate::core::scripted_motion_channels::SystemSounds {
+                            system: audio.sounds(),
+                            tree,
+                            aliases: &data.aliases,
+                        };
+                        let switched =
+                            switch_to_trade(tree, data, level, screen, &sides, &mut sounds);
+                        if let Err(e) = switched {
+                            self.failed.get_or_insert(e.to_string());
+                        }
+                    }
                     if let DialogEvent::TalkWindowShown { partner } = event {
                         let scripts = self.scripts.as_mut().map(GameScripts::scripts);
                         let functions = &mut ScriptFunctions(scripts);
@@ -2833,14 +2926,28 @@ impl App {
                     let scripts = self.scripts.as_mut().map(GameScripts::scripts);
                     let functions = &mut ScriptFunctions(scripts);
                     let frame = self.frames;
+                    let mut sounds = crate::core::scripted_motion_channels::SystemSounds {
+                        system: audio.sounds(),
+                        tree,
+                        aliases: &data.aliases,
+                    };
                     let run = talk_frame(
-                        tree, data, level, screen, &mut sides, functions, asked, now, frame,
+                        tree,
+                        data,
+                        level,
+                        screen,
+                        &mut sides,
+                        functions,
+                        &mut sounds,
+                        asked,
+                        now,
+                        frame,
                     );
                     if let Err(e) = run {
                         // An error is fatal, as in the original.
                         self.failed.get_or_insert(e.to_string());
                     }
-                    level.give_player(&screen.take_portions());
+                    talk_events(level, screen);
                     level.add_talk_records(screen.window.take_news());
                     level.update(now, &Input::new());
                     // The screen has the quit key (3.2), and the page holds
@@ -4597,6 +4704,7 @@ mod tests {
         let fonts = app.assets.fonts(&tree, &app.data, xga.height).unwrap();
         let pda = PdaWindow::load(&tree, &app.data, xga, fonts).unwrap();
         let talk = TalkWindow::load(&tree, &app.data, xga, fonts).unwrap();
+        let trade = TradeWindow::load(&tree, &app.data, xga).unwrap();
         app.phase = Some(Phase::Level {
             level: Box::new(LevelScreen::empty(controls, 0).with_character(character)),
             overlay: None,
@@ -4604,7 +4712,7 @@ mod tests {
             menu: None,
             inventory: Some(Box::new(inventory)),
             pda: Some(Box::new(pda)),
-            talk: Some(Box::new(TalkScreen::new(talk))),
+            talk: Some(Box::new(TalkScreen::new(talk, trade))),
             dropped: Vec::new(),
         });
         // The level's HUD, as a load's end loads it.

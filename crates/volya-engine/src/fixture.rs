@@ -303,7 +303,7 @@ const MOVIES: &str = r#"<intro_logo>
   <video_wnd x="0" y="0" width="1024" height="768" stretch="1"><texture x="0" y="0" width="512" height="288">intro\intro_stalker</texture></video_wnd></item>
 </intro_game>"#;
 
-const STRINGS: [(&str, &str); 29] = [
+const STRINGS: [(&str, &str); 30] = [
     // The PDA's tab captions (pda-window.md 3.1).
     ("pda_btn_quests", "Задачи"),
     ("pda_btn_map", "План"),
@@ -336,6 +336,8 @@ const STRINGS: [(&str, &str); 29] = [
     ("ui_mm_veteran", "Ветеран"),
     ("ui_mm_master", "Мастер"),
     ("ui_mm_back", "Назад"),
+    // The trade window's partner offer caption (trade-window.md 7.2).
+    ("ui_st_opponent_items", "Рюкзак"),
 ];
 
 /// Width of every printable glyph of the fixture's font.
@@ -355,7 +357,7 @@ pub fn tree() -> MemVfs {
         // and the autosave schedule (autosave-timing.md 2.1), the HUD's
         // crosshair (hud-crosshair.md 1.1).
         format!(
-            "[texture_desc]\nfiles = ui_mainmenu, ui_asus_intro, ui_common, ui_inventory, ui_pda, ui_old_textures, ui_numpad, ui_inventory2\n\
+            "[texture_desc]\nfiles = ui_mainmenu, ui_asus_intro, ui_common, ui_inventory, ui_pda, ui_old_textures, ui_numpad, ui_inventory2, ui_hud\n\
              [evaluation]\nline1 = \"\"\nline2 = \"\"\nline3 = \"\"\n\
              [alife]\nautosave_interval = 01:05:00\ndelay_autosave_interval = 00:00:30\n\
              [hud_cursor]\ncross_length = 0.015\nmin_radius = 0.0\nmax_radius = 1.0\nradius_lerp_speed = 0.08\n{}{}",
@@ -510,6 +512,19 @@ pub fn tree() -> MemVfs {
         </ui_texture>"#
             .into(),
     );
+    // The trade window (trade-window.md 1).
+    add(
+        &format!("{c}ui/trade.xml"),
+        crate::trade_window::tests::TRADE.into(),
+    );
+    add(
+        &format!("{c}ui/ui_hud.xml"),
+        br#"<ui_texture><file_name>ui\ui_hud</file_name>
+        <texture id="ui_hud_frame_moneyNumber" x="905" y="746" width="119" height="46"/>
+        <texture id="ui_hud_frame_buyM" x="450" y="792" width="574" height="232"/>
+        </ui_texture>"#
+            .into(),
+    );
     add(
         &format!("{c}ui/ui_inventory2.xml"),
         br#"<ui_texture><file_name>ui\ui_inventory2</file_name>
@@ -584,6 +599,13 @@ pub fn tree() -> MemVfs {
     add(&format!("{t}ui/ui_bottom_background.dds"), dds(1024, 32));
     add(&format!("{t}ui/ui_numpad.dds"), dds(1024, 1024));
     add(&format!("{t}ui/ui_inventory2.dds"), dds(1024, 1024));
+    // The trade window (trade-window.md 1).
+    add(&format!("{t}ui/ui_hud.dds"), dds(1024, 1024));
+    add(
+        &format!("{t}ui/ui_dg_inventory_exchange_trade.dds"),
+        dds(512, 512),
+    );
+    add(&format!("{t}ui/ui_trade_list_back.dds"), dds(512, 256));
     add(&format!("{t}ui/ui_magnifier.dds"), dds(256, 32));
     add(&format!("{t}ui/ui_static_mm_back_04.dds"), dds(1024, 1024));
     add(

@@ -36,6 +36,7 @@ use crate::core::particles::random::Shared;
 use crate::core::talk::{Speakers, TalkSides};
 #[cfg(test)]
 use crate::core::talk::{Talks, scheduled_update};
+use crate::core::trade::{TradeKind, Trades};
 use crate::core::vfs::Vfs;
 use crate::data::GameData;
 use crate::script::story::SharedInfoPortions;
@@ -223,6 +224,8 @@ pub struct LevelTalk {
     actor_dialogs: Vec<String>,
     /// The speakers and their names in the answer log (talk-window.md 6.1).
     names: Vec<(u16, String)>,
+    /// The characters' trades (trade-window.md 8.1).
+    pub trades: Trades,
 }
 
 /// A panel's character (talk-window.md 5): its name and its specific
@@ -356,6 +359,21 @@ impl LevelTalk {
             special_mode: talk_window::has_special_mode(data, partner.section),
             said,
         }))
+    }
+
+    /// A talk start between `player` and `partner`, of `kind` (`None`:
+    /// neither a stalker nor a trader), at server time `now`: the
+    /// partner's side, then the player character's, readies its trade
+    /// with the other (trade-window.md 8.1). Each makes its trade first if
+    /// it has none (`character-identity` 5 makes it when the character
+    /// comes online; nothing reads it before).
+    pub fn ready_trades(&mut self, player: u16, partner: u16, kind: Option<TradeKind>, now: u64) {
+        self.trades.make(player, TradeKind::Player);
+        if let Some(kind) = kind {
+            self.trades.make(partner, kind);
+        }
+        (self.trades).ready(partner, player, Some(TradeKind::Player), now);
+        self.trades.ready(player, partner, kind, now);
     }
 
     /// Marks the question list for a refill (3.3; DG-4 5.1).

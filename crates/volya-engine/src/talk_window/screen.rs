@@ -20,9 +20,17 @@
 //! controls' Menu and the gamepad's east and Menu are the key bound to
 //! `quit` (#1287). So each choice of section 9 has both paths.
 //!
-//! **What waits for other systems**: the trade window and what a switch to
-//! trade does (DG-10, #908): the trade button's message is reported and
-//! nothing more happens; the trader's sounds (`set_trader_sound`, R 6).
+//! **The trade window** ([`TradeWindow`], docs/behavior/trade-window.md,
+//! TR-1): the switch to trade (7.1) hides the talk window and shows it; its
+//! leave button (message 52) shows the talk window again and hides it
+//! (9.1); every talk start and closing hides it (9.2). While it shows, the
+//! mouse reaches its buttons and the hidden talk window gets nothing (10).
+//! Its trading starts and stops ([`Trading`]) are the caller's to apply to
+//! the characters' trades.
+//!
+//! **What waits for other systems**: what the talk does after message 52
+//! beyond this (DG-10, #908); the stop of a trader's sound on closing
+//! (5 item 1).
 
 use std::io;
 
@@ -35,9 +43,15 @@ use crate::scene::Scene;
 use volya_engine_formats::ui::layout::Rect;
 
 use super::{Character, TalkState, TalkWindow};
+use crate::trade_window::{LEAVE_BUTTON, TRADE_BUTTON, TradeState, TradeWindow};
 
 /// The portion given when the talk window is shown (6).
 pub const TALK_SHOWN: &str = "ui_talk";
+/// The portion given when the talk window is hidden for trade (6).
+pub const TALK_HIDDEN: &str = "ui_talk_hide";
+/// The portion given when the trade window is shown (trade-window.md
+/// 7.3).
+pub const TRADE_SHOWN: &str = "ui_trade";
 /// The portion given when the trade window is hidden (6).
 pub const TRADE_HIDDEN: &str = "ui_trade_hide";
 /// A frame counts at most this, seconds (as the inventory screen's).
@@ -74,8 +88,19 @@ pub struct TalkStart {
 pub struct Asked {
     pub choice: Option<usize>,
     pub trade: bool,
+    /// The trade window's trade button was clicked (trade-window.md 5:
+    /// the deal, PS-9's).
+    pub deal: bool,
     /// The screen closed (3.1, 3.2).
     pub closed: bool,
+}
+
+/// Trading's start or stop (trade-window.md 8.2, 8.3) for the trades of
+/// the player character and its recorded partner, in that order.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Trading {
+    Started([u16; 2]),
+    Stopped([u16; 2]),
 }
 
 /// An element a left press armed (3.4).
@@ -83,6 +108,8 @@ pub struct Asked {
 enum Armed {
     Question(usize),
     Trade,
+    /// A trade window's button (trade-window.md 5).
+    TradeWindow(usize),
 }
 
 /// What the held left button does to a list (options-screens.md 4.7, 4.8).
@@ -99,10 +126,16 @@ enum Grab {
 /// The talk screen.
 pub struct TalkScreen {
     pub window: TalkWindow,
+    /// Attached after the talk window, so drawn after it (trade-window.md
+    /// 1).
+    pub trade: TradeWindow,
     open: bool,
     enabled: bool,
     /// The partner of the last talk start.
     partner: Option<u16>,
+    /// The speakers of the last talk start, for the trade window's panels
+    /// (trade-window.md 4).
+    speakers: Option<(Character, Character)>,
     /// The question list is marked for a refill (4.3).
     refill: bool,
     cursor: [f32; 2],
@@ -110,21 +143,25 @@ pub struct TalkScreen {
     grab: Option<Grab>,
     last_update: Option<u64>,
     portions: Vec<&'static str>,
+    trading: Vec<Trading>,
 }
 
 impl TalkScreen {
-    pub fn new(window: TalkWindow) -> Self {
+    pub fn new(window: TalkWindow, trade: TradeWindow) -> Self {
         Self {
             window,
+            trade,
             open: false,
             enabled: false,
             partner: None,
+            speakers: None,
             refill: false,
             cursor: [512.0, 384.0],
             armed: None,
             grab: None,
             last_update: None,
             portions: Vec::new(),
+            trading: Vec::new(),
         }
     }
 
@@ -147,6 +184,54 @@ impl TalkScreen {
         std::mem::take(&mut self.portions)
     }
 
+    /// Trading's starts and stops since the last call, oldest first.
+    pub fn take_trading(&mut self) -> Vec<Trading> {
+        std::mem::take(&mut self.trading)
+    }
+
+    /// The switch to trade (trade-window.md 7.1) after its tests (both
+    /// trade-enabled flags, the trades of 7.2 item 3), with `recorded`, the
+    /// partner the player character's trade records: the talk window
+    /// hidden (`ui_talk_hide`), the trade window set up (7.2), shown
+    /// (`ui_trade`, 7.3), trading started (8.2). Bringing it to the top
+    /// changes nothing (step 5); the trader's sound (step 6) is the
+    /// caller's. Nothing without a talk start.
+    pub fn switch_to_trade(&mut self, data: &GameData, recorded: u16) {
+        let Some((player, partner)) = &self.speakers else {
+            return;
+        };
+        self.window.set_shown(false);
+        self.portions.push(TALK_HIDDEN);
+        let trades = [player.id, recorded];
+        self.trade.set_up(data, player, partner, trades);
+        self.portions.push(TRADE_SHOWN);
+        self.trade.show();
+        self.armed = None;
+        self.grab = None;
+        self.trade.set_trading();
+        self.trading.push(Trading::Started(trades));
+    }
+
+    /// Message 52 (3.4; trade-window.md 9.1): the talk window shown again
+    /// (`ui_talk`), the trade window hidden.
+    // TODO(#908): what the talk does after message 52 beyond this (DG-10).
+    fn trade_closed(&mut self) {
+        self.window.set_shown(true);
+        self.portions.push(TALK_SHOWN);
+        self.hide_trade();
+    }
+
+    /// Hiding the trade window (trade-window.md 9.3): `ui_trade_hide`, the
+    /// window hidden, trading stopped if it had started.
+    fn hide_trade(&mut self) {
+        self.portions.push(TRADE_HIDDEN);
+        if self.trade.hide()
+            && let Some(trades) = self.trade.trades()
+        {
+            self.trading.push(Trading::Stopped(trades));
+        }
+    }
+
     /// Showing the screen (1.3) with the cursor at `cursor`: with the
     /// level's talk start (the player character talking), the talk window's
     /// start, the phrases said, the refill mark, the talk window shown
@@ -163,10 +248,12 @@ impl TalkScreen {
             self.partner = Some(partner);
             self.window
                 .start(data, &t.player, &t.partner, t.special_mode);
+            self.speakers = Some((t.player.clone(), t.partner.clone()));
             self.say(data, &t.said)?;
             self.refill = true;
             self.window.set_shown(true);
-            self.portions.extend([TALK_SHOWN, TRADE_HIDDEN]);
+            self.portions.push(TALK_SHOWN);
+            self.hide_trade();
         }
         self.open = true;
         self.enabled = true;
@@ -179,9 +266,9 @@ impl TalkScreen {
     }
 
     /// Closing (5 items 2, 4): the screen disabled and hidden, the trade
-    /// window hidden (`ui_trade_hide`). The talk window stays shown (no
-    /// `ui_talk_hide`). The caller forgets the dialog and stops the player
-    /// character's side (item 3).
+    /// window hidden (`ui_trade_hide`, trade-window.md 9.3). The talk
+    /// window is neither shown nor hidden (no `ui_talk_hide`). The caller
+    /// forgets the dialog and stops the player character's side (item 3).
     pub fn close(&mut self) {
         if !self.open {
             return;
@@ -190,7 +277,7 @@ impl TalkScreen {
         self.enabled = false;
         self.armed = None;
         self.grab = None;
-        self.portions.push(TRADE_HIDDEN);
+        self.hide_trade();
     }
 
     /// The phrases said, added to the answer log (talk-window.md 6.1): an
@@ -220,8 +307,14 @@ impl TalkScreen {
     }
 
     /// The gamepad cursor's targets: the question captions shown and the
-    /// trade button.
+    /// trade button; while trading, the trade window's two buttons.
     pub fn cursor_targets(&self) -> Vec<Rect> {
+        if self.trade.is_shown() {
+            return [TRADE_BUTTON, LEAVE_BUTTON]
+                .into_iter()
+                .filter_map(|i| self.trade.button_rect(i))
+                .collect();
+        }
         let w = &self.window;
         (0..w.question_count())
             .filter_map(|i| w.question_rect(i))
@@ -268,6 +361,14 @@ impl TalkScreen {
                 Ev::Key { key, pressed: true } if keys.use_keys.contains(&key) => {}
                 // 3.1 item 2, 3.4: nothing else while paused or disabled.
                 _ if paused || !self.enabled => {}
+                // trade-window.md 10: while it shows, the mouse reaches
+                // its elements; the hidden talk window gets none.
+                // TODO(#1481): the lists' presses, drags and wheel.
+                Ev::Move(p) if self.trade.is_shown() => self.cursor = p,
+                Ev::Press { .. } if self.trade.is_shown() => {
+                    self.armed = self.target_at(self.cursor);
+                }
+                Ev::Wheel { .. } if self.trade.is_shown() => {}
                 Ev::Move(p) => self.moved(p),
                 Ev::Press { .. } => self.pressed(),
                 Ev::Release => self.released(&mut asked),
@@ -283,8 +384,15 @@ impl TalkScreen {
         asked
     }
 
-    /// What the cursor is over: a question caption or the trade button.
+    /// What the cursor is over: a question caption or the trade button;
+    /// while trading, a trade window's button.
     fn target_at(&self, p: [f32; 2]) -> Option<Armed> {
+        if self.trade.is_shown() {
+            return [TRADE_BUTTON, LEAVE_BUTTON]
+                .into_iter()
+                .find(|&i| (self.trade.button_rect(i)).is_some_and(|r| dialog::contains(r, p)))
+                .map(Armed::TradeWindow);
+        }
         let w = &self.window;
         if let Some(r) = w.button_rect()
             && dialog::contains(r, p)
@@ -372,8 +480,11 @@ impl TalkScreen {
                     self.refill = true;
                 }
             }
-            // Message 45 (DG-10's what follows).
+            // Message 45: the switch to trade (trade-window.md 7.1).
             Armed::Trade => asked.trade = true,
+            // trade-window.md 5: the deal (PS-9), message 52 (9.1).
+            Armed::TradeWindow(TRADE_BUTTON) => asked.deal = true,
+            Armed::TradeWindow(_) => self.trade_closed(),
         }
     }
 
@@ -417,18 +528,26 @@ impl TalkScreen {
                 _ => None,
             }
         };
+        if self.trade.is_shown() {
+            let looks =
+                [TRADE_BUTTON, LEAVE_BUTTON].map(|i| look(Armed::TradeWindow(i)).unwrap_or("e"));
+            self.trade.set_looks(looks);
+            return;
+        }
         let question = (0..self.window.question_count())
             .find_map(|i| look(Armed::Question(i)).map(|l| (i, l)));
         let button = look(Armed::Trade).unwrap_or("e");
         self.window.set_looks(question, button);
     }
 
-    /// The open screen over the level (talk-window.md 2), then the cursor.
+    /// The open screen over the level (talk-window.md 2): the talk window,
+    /// the trade window (trade-window.md 1), then the cursor.
     pub fn draw(&self, ctx: &mut Ctx, s: &mut Scene) -> io::Result<()> {
         if !self.open {
             return Ok(());
         }
         self.window.draw(ctx, s)?;
+        self.trade.draw(ctx, s)?;
         crate::draw::cursor(ctx, s, self.cursor)
     }
 
@@ -440,6 +559,7 @@ impl TalkScreen {
             refill: self.refill,
             cursor: self.cursor,
             window: self.window.state(),
+            trade: self.trade.state(),
         }
     }
 }
@@ -452,4 +572,5 @@ pub struct TalkScreenState {
     pub refill: bool,
     pub cursor: [f32; 2],
     pub window: TalkState,
+    pub trade: TradeState,
 }
