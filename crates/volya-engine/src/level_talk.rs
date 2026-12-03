@@ -27,6 +27,7 @@ use std::sync::Arc;
 use serde::Serialize;
 
 use crate::characters::Characters;
+use crate::core::camera::Mat4;
 use crate::core::collision::geometry::Vec3;
 use crate::core::dialogs::Dialogs;
 use crate::core::dialogs::conditions::{DialogFunctions, DialogWorld, dialog_test};
@@ -495,6 +496,14 @@ impl LevelTalk {
         }
     }
 
+    /// Where a speaker is for the window's distance test (5.2 rule 3,
+    /// believed: the position of its object): a character its engine
+    /// object moves, where that object is (`placed`, its placement); any
+    /// other at its record's position `record`.
+    pub fn speaker_position(record: Vec3, placed: Option<&Mat4>) -> Vec3 {
+        placed.map_or(record, |m| [m[3][0], m[3][1], m[3][2]])
+    }
+
     /// What the window's update tests (5.2) for `player` and `partner`,
     /// their positions where they exist.
     pub fn speakers(
@@ -574,6 +583,28 @@ mod tests {
         scheduled_update(&mut sides, 84, 1.0);
         t.sync(&sides, &[0, 84], 0);
         assert!(t.report().talking.is_empty(), "until its scheduled update");
+    }
+
+    /// talk.md 5.2 rule 3: a partner that walked from where its record
+    /// put it is measured where its object is, so a talk started beside it
+    /// stays open; one that walked off closes it. A partner its engine
+    /// object doesn't move is at its record's position.
+    #[test]
+    fn the_partner_is_measured_where_its_object_is() {
+        let record = [20.0, 0.0, 0.0];
+        let at = |x: f32| {
+            let mut m = [[0.0; 4]; 4];
+            m[3] = [x, 0.0, 0.0, 1.0];
+            m
+        };
+        let player = Some([0.0; 3]);
+        let near = LevelTalk::speaker_position(record, Some(&at(1.2)));
+        assert_eq!(near, [1.2, 0.0, 0.0]);
+        assert!(!LevelTalk::speakers(true, [player, Some(near)], false).window_closes());
+        let away = LevelTalk::speaker_position([1.0, 0.0, 0.0], Some(&at(3.5)));
+        assert!(LevelTalk::speakers(true, [player, Some(away)], false).window_closes());
+        let still = LevelTalk::speaker_position([1.0, 0.0, 0.0], None);
+        assert!(!LevelTalk::speakers(true, [player, Some(still)], false).window_closes());
     }
 
     /// talk.md 3.3; info-portions.md 3.4 step 4, 4.2: a portion given to

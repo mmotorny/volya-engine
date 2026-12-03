@@ -6472,10 +6472,14 @@ impl LevelScreen {
         partner: u16,
         special_mode: bool,
     ) -> bool {
+        // An online stalker or monster is where its engine object is
+        // ([`Self::place_characters`]); its record keeps where it came
+        // online.
         let at = |id: u16| {
             let sim = self.simulation.borrow();
             let o = sim.simulation.as_ref()?.object(id).filter(|o| o.online)?;
-            Some(o.record.header.position)
+            let (record, placed) = (o.record.header.position, self.character_placements.get(&id));
+            Some(LevelTalk::speaker_position(record, placed))
         };
         let player = self
             .character
