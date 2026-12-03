@@ -443,8 +443,10 @@ variables only change what the next video restart will use.
   console variable at all (`docs/behavior/display-mode.md` A.8), so no control or command sets it.
 - The restart step (on Apply and on Cancel): if a video restart is marked, the console command
   `vid_restart` is executed (the graphics device is reset with the current resolution, full-screen,
-  refresh and vertical-sync settings; textures are reloaded) **Disputed in review:** the reset does not
-  use a vertical-sync setting: `rs_v_sync` has no effect and every reset presents with interval 1
+  refresh and vertical-sync settings; no level, object or interface texture is reloaded, only the
+  post-process noise texture, `docs/behavior/texture-quality-filtering.md` section 2) **Disputed in
+  review:** the reset does not use a vertical-sync setting: `rs_v_sync` has no effect and every reset
+  presents with interval 1
   (display-mode A.8, A.9); then, if a sound restart is marked,
   `snd_restart` (the sound device is restarted); then both marks are cleared. Cancel therefore also
   restarts video if, for example, a resolution was chosen and then undone.
@@ -508,7 +510,7 @@ control (664, 252 + 30*j*).
 | 0 | `cap_vis_dist` `ui_mm_vis_distance` "Дальность видимости" | `track_vis_dist`, real, step 0.1 | `rs_vis_distance` [`mm_opt_video_adv`] | 0.4–1.5 | 1.0 / 1. | at once |
 | 1 | `cap_geometry_lod` `ui_mm_geometry_lod` "Детализация объектов" | `track_geometry_lod`, real, step 0.1 | `r__geometry_lod` [`mm_opt_video_adv`] | 0.1–1.2 | 1.0 / 1. | at once |
 | 2 | `cap_detail_density` `ui_mm_detail_density` "Плотность травы" | `track_detail_density`, real, step 0.02, inverted | `r__detail_density` [`mm_opt_video_adv`] | 0.2–0.6 (0.6 at the left) | 0.3 / 0.2 | at once |
-| 3 | `cap_texture_lod` `ui_mm_texture_quality` "Качество текстур" | `track_texture_lod`, integer, step 1, inverted | `texture_lod` [`mm_opt_video_adv`] | 0–4 (4 at the left) | 0 / 0 | marks a video restart at once; textures reload at the restart |
+| 3 | `cap_texture_lod` `ui_mm_texture_quality` "Качество текстур" | `track_texture_lod`, integer, step 1, inverted | `texture_lod` [`mm_opt_video_adv`] | 0–4 (4 at the left) | 0 / 0 | marks a video restart at once; the restart reloads no level, object or interface texture (`docs/behavior/texture-quality-filtering.md` section 2) |
 | 4 | `cap_aniso` `ui_mm_anisotropic` "Фильтрация текстур" | `track_aniso`, integer, step 1 | `r__tf_aniso` [`mm_opt_video_adv`] | 1–16 | 4 / 16 | at once |
 | 5 | `cap_ssample` `ui_mm_supersample` "Сглаживание" | `track_ssample`, integer, step 1 | `r__supersample` [`mm_opt_video_adv`] | 1–4 | 1 / 2 | marks a video restart at once |
 | 6 | `cap_r2_sun` `ui_mm_r2_sun` "Тень от солнца" | `check_r2_sun`, check box | `r2_sun` [`mm_opt_video`] | on/off | on / on | on Apply; enabled only with renderer entry 2 |
@@ -857,8 +859,15 @@ loads the default bindings) and then executes the user configuration file as a s
 - Content: the file is replaced by the lines each console command writes, command by command in
   ascending byte order of the command names (the order of the console's command table; it matches the
   shipped file):
-  - every command except the three below writes `<name> <status>` + CR LF if its status (the text it
-    reports as its current value) is not empty; in the shipped file only console variables do;
+  - every command except those named in the items below writes `<name> <status>` + CR LF if its status
+    (the text it reports as its current value) is not empty; in the shipped file only console variables
+    do [SV-1];
+  - eight commands never write a line, whatever their status: `cdkey`, `mm_net_player_name`, `name`,
+    `ra`, `sv_no_auth_check`, `demo_record_use_points`, `demo_record_4step` and `demo_record_step`;
+    no other command is left out this way [SV-2, SV-4];
+  - `load_last_save`, whose status is empty, writes `load_last_save <name>` + CR LF when a last-save
+    name is remembered (`load_last_save <name>` remembers one; the save-load screens specification
+    says when else one is) and nothing otherwise [SV-3];
   - at the position of `bind`: one line `unbindall` + CR LF, then one line `bind <action> <key>` + CR LF
     per action with a primary key, in action order (section 11.1);
   - at the position of `bind_sec`: one line `bind_sec <action> <key>` + CR LF per action with a
@@ -902,8 +911,8 @@ The screen, its controls and its behaviour are the same; the menu that opens it 
 
 - Choosing a difficulty applies it at once to the running single-player game; in a multiplayer game
   only the variable changes (the console prints "For this game type difficulty level is disabled.").
-- A video restart on Apply or Cancel resets the graphics device while the level is loaded (all
-  textures reload).
+- A video restart on Apply or Cancel resets the graphics device while the level is loaded (the level's
+  textures are not reloaded, `docs/behavior/texture-quality-filtering.md` section 2).
 - A renderer change still takes effect only at the next game start.
 
 ## 15. Data present but not used
@@ -1029,3 +1038,12 @@ The screen, its controls and its behaviour are the same; the menu that opens it 
   tools): the vertical-sync check box (section 6.2 row 11) has no effect; the resolution list (section 9)
   is built once for the format chosen at device creation, always a 32-bit format in full screen, and kept
   across every device reset. Checks FX-2 and FX-3 of the dirty workspace's `checks/spec-fix-532/run.py`.
+- **Revision 6, 2026-12-02** (targeted fix after `docs/behavior/texture-quality-filtering.md` section 2;
+  same edition and tools): a video restart reloads no level, object or interface texture (sections 5.4,
+  6.2 row 3, 14); only the post-process noise texture is released and created again. Check SC-4 of the
+  dirty workspace's `checks/spec-conflicts-1957/run.py`.
+- **Revision 7, 2026-12-02** (targeted fix; same edition and tools): section 12.3 — the commands that never
+  write a line and `load_last_save`'s own line, from static analysis with Ghidra (headless) of the save steps
+  of the console commands in `XR_3DA.exe` and `xrGame.dll` (each command's save routine read from its kind's
+  table) and the saved files of earlier headless runs of the unmodified game. Checks SV-1 to SV-4 of the dirty
+  workspace's `checks/conflicts-1950-1980/checks.py`.

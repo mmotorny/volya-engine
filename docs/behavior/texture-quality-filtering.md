@@ -309,7 +309,9 @@ TQ-15]. A status read through a generic listing of all variables other than `cfg
 ## 9. Correction of `docs/behavior/static-shading.md` 4.4
 
 SS 4.4 states the values as "On every sampler the maximum anisotropy is clamp(`r__tf_aniso`, 1, 16)
-(default 16) and the mip LOD bias is `r1_tf_mipbias` (default 0)" [TQ-16]. Corrected statement:
+(default 16) and the mip LOD bias is `r1_tf_mipbias` (default 0)" [TQ-16]. **Disputed in review:** static-shading.md 4.4 has
+been revised and now states the values in force on the device stage, as below; the quoted text is no longer in
+it. Corrected statement:
 
 > On every sampler the maximum anisotropy and the mip LOD bias are the values in force on the sampler's
 > device stage (texture-quality-filtering 5–7): clamp(`r__tf_aniso`, 1, 16) and `r1_tf_mipbias` after the
@@ -325,14 +327,8 @@ values on the samplers are those above.
 
 For the orchestrator; not changes this document makes:
 
-- **OS 5.4** ("`vid_restart` … textures are reloaded") and **OS 6.2 row 3** (`texture_lod`: "textures
-  reload at the restart"): a video restart reloads no level, object or interface texture, only the
-  post-process noise texture (section 2) [TQ-7, SC-4].
-- **RS section 1**, row `texture_lod` ("video restart reloads (OS 5.4)") and RS 2.5 ("the options screen
-  marks a video restart for it (OS 5.4), which reloads the textures"): same [TQ-7, TQ-16]. **Disputed in review:** r1-settings-scope.md
-  section 1 and 2.5 have been revised to state that a video restart loads no level, object or interface
-  texture again; they no longer contradict section 2.
-- **SS 4.4**: section 9 [TQ-16].
+- **SS 4.4**: section 9 [TQ-16]. **Disputed in review:** static-shading.md 4.4 has been revised to the
+  statement of section 9; it no longer contradicts this document.
 - RS 2.6 states the restart override for a video restart only; it applies to every device reset, including
   the start of every level (8.1).
 
@@ -348,7 +344,8 @@ For the orchestrator; not changes this document makes:
 
 - Date: 2026-11-25; revised 2026-12-02: the textures a device reset releases and creates again (section 2,
   section 10), from static analysis of the device reset and the renderer's post-process resources in
-  `XR_3DA.exe` and `xrRender_R1.dll` and of the shader scripts [SC-4]. Game: S.T.A.L.K.E.R.: Shadow of Chernobyl, Russian edition (GOG build) owned by the
+  `XR_3DA.exe` and `xrRender_R1.dll` and of the shader scripts [SC-4]; revised again 2026-12-02 (section 10: OS 5.4, OS 6.2 row 3, RS section 1 and RS 2.5 now
+  state the same as section 2, so they are no longer listed) [SC-4]. Game: S.T.A.L.K.E.R.: Shadow of Chernobyl, Russian edition (GOG build) owned by the
   user; archives `gamedata.db0` … `gamedata.dbd` with archive precedence; the shipped
   `__support\userdocs\user.ltx`.
 - Data analysis: the DDS headers (size, level count, cube and volume flags) of all 5,306 `.dds` entries of
