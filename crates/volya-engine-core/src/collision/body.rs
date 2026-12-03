@@ -258,6 +258,18 @@ pub enum Shape {
     Head,
 }
 
+/// A restrictor cylinder's radius when the body is made
+/// (docs/behavior/player-body-contacts.md 1.1).
+pub const RESTRICTOR_RADIUS: f32 = 0.1;
+
+/// The keys of the player's section that set the radii of its restrictor
+/// cylinders of kinds 0, 1, 2 (docs/behavior/player-body-contacts.md 1.1).
+const RESTRICTOR_KEYS: [&str; 3] = [
+    "stalker_restrictor_radius",
+    "stalker_small_restrictor_radius",
+    "medium_monster_restrictor_radius",
+];
+
 /// The actor's collision configuration (section 5.2): `ph_box0_size` …
 /// `ph_box2_size` and `ph_mass`.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -265,6 +277,10 @@ pub struct BodyConfig {
     /// Box 0 standing, 1 crouching, 2 low crouch.
     pub boxes: [Vec3; 3],
     pub mass: f32,
+    /// The player's restrictor cylinders' radii, kinds 0, 1, 2
+    /// (docs/behavior/player-body-contacts.md 1.1): each key of the
+    /// section that exists, else [`RESTRICTOR_RADIUS`].
+    pub restrictor_radii: [f32; 3],
 }
 
 impl BodyConfig {
@@ -286,6 +302,12 @@ impl BodyConfig {
                 value::floats(get("ph_box2_size")?),
             ],
             mass: value::float(get("ph_mass")?),
+            restrictor_radii: RESTRICTOR_KEYS.map(|key| {
+                section
+                    .get(key)
+                    .flatten()
+                    .map_or(RESTRICTOR_RADIUS, value::float)
+            }),
         })
     }
 }
@@ -1487,6 +1509,7 @@ mod tests {
         BodyConfig {
             boxes: [[0.35, 0.9, 0.35], [0.35, 0.75, 0.35], [0.35, 0.6, 0.35]],
             mass: 80.0,
+            restrictor_radii: [RESTRICTOR_RADIUS; 3],
         }
     }
 
@@ -1519,6 +1542,20 @@ mod tests {
             }
         }
         last
+    }
+
+    /// player-body-contacts.md 1.1: each restrictor radius from its key
+    /// when it exists (the text after `;` a comment), else 0.1.
+    #[test]
+    fn restrictor_radii_from_the_section_or_made() {
+        let config = volya_engine_formats::ltx::parse(
+            b"[a]\nph_box0_size = 1, 2, 3\nph_box1_size = 1, 2, 3\nph_box2_size = 1, 2, 3\n\
+              ph_mass = 70\nstalker_restrictor_radius = .4;0.5;0.6\n\
+              medium_monster_restrictor_radius = 0.2\n",
+        )
+        .unwrap();
+        let c = BodyConfig::from_section(config.section("a").unwrap()).unwrap();
+        assert_eq!(c.restrictor_radii, [0.4, RESTRICTOR_RADIUS, 0.2]);
     }
 
     #[test]

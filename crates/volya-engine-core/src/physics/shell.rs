@@ -632,7 +632,8 @@ pub struct PhysicsRecord<'a> {
     pub bone_state: BoneState,
 }
 
-/// The type-0 shell and the items' box shell (4.2, 6): one unrotated box at
+/// The type-0 shell, also section 6's box shell, which no item makes (items
+/// build from the bone data, [`item`]) (4.2, 6): one unrotated box at
 /// the centre of the model's bounding box, half sizes 0.5 × its extent,
 /// with `mass` (a total about the box's centre, or a density).
 pub fn simple_box(model: &ShellModel, material: u32, mass: Mass) -> Shell {

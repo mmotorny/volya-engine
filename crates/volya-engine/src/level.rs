@@ -3712,7 +3712,7 @@ impl NewGameLoad {
         {
             let mut physics = physics.borrow_mut();
             physics.set_level(collision.clone());
-            physics.add_player(player.config.body.mass, character.owner.id)?;
+            physics.add_player(&player.config.body, character.owner.id)?;
             doors.sync(&physics);
         }
         let eye = player.view().eye;
@@ -9461,6 +9461,7 @@ impl LevelScreen {
             body: BodyConfig {
                 boxes: [[0.35, 0.9, 0.35], [0.35, 0.75, 0.35], [0.35, 0.6, 0.35]],
                 mass: 80.0,
+                restrictor_radii: [0.1; 3],
             },
             lim_pitch: [-1.5, 1.5],
             rot_speed: [3.0, 3.0, 0.0],

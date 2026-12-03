@@ -192,7 +192,10 @@ impl JointKind {
 /// The frame an anchor or axis direction is given in (5.5).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Frame {
-    World,
+    /// The "global" setters': the shell's transform, the one the shell the
+    /// joint was added to hands its elements at activation, not the world
+    /// (physics-joints.md 2.2).
+    Shell,
     FirstElement,
     SecondElement,
 }
@@ -1067,7 +1070,7 @@ fn joint_class(ctx: &Context) -> EngineClass {
             Ok(Vec::new())
         }
     };
-    let class = on(class, ctx, "set_anchor_global", anchor(Frame::World));
+    let class = on(class, ctx, "set_anchor_global", anchor(Frame::Shell));
     let class = on(
         class,
         ctx,
@@ -1091,7 +1094,7 @@ fn joint_class(ctx: &Context) -> EngineClass {
             Ok(Vec::new())
         }
     };
-    let class = on(class, ctx, "set_axis_dir_global", direction(Frame::World));
+    let class = on(class, ctx, "set_axis_dir_global", direction(Frame::Shell));
     let class = on(
         class,
         ctx,

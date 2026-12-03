@@ -469,6 +469,9 @@ impl CreatureBody {
             BodyConfig {
                 boxes: [size; 3],
                 mass: config.mass,
+                // Other creatures' bodies have no restrictor cylinders
+                // (player-body-contacts.md 1.1); unread.
+                restrictor_radii: [crate::collision::body::RESTRICTOR_RADIUS; 3],
             },
             position,
         );

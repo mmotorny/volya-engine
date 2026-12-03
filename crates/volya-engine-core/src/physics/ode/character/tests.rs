@@ -365,3 +365,44 @@ fn pair_normals_point_to_the_first() {
     s.pair_contacts(&cyl, &cyl, 809, &mut out);
     assert!(out.is_empty());
 }
+
+/// physics-contacts.md 5, player-body-contacts.md 1.2: the player's object
+/// box is its collision space's, the four shapes' and, in single play, the
+/// three restrictor cylinders': standing (box 0, `E.y` 1.8) from the feet
+/// to 2.15 m above them, out to the outer sphere's 0.7 m.
+#[test]
+fn the_object_box_reaches_the_restrictor_cylinders() {
+    let mut solver = OdeSolver::new();
+    let mut c = solver.add_character(80.0);
+    // The feet at 0: the body centre 0.35 above them.
+    let feet = |b: Bounds| (b.0[1], b.1[1]);
+    c.set_step(&mut solver, step(0.0, 0.0));
+    let (low, high) = feet(c.bounds().unwrap());
+    // The outer sphere's top: 0.35 + 2.5 · 0.35 + 2 · 0.35.
+    assert!((high - 1.925).abs() < 1e-5 && low.abs() < 1e-5, "{high}");
+    c.after_solve(&solver);
+    c.set_restrictors(Restrictors {
+        length: 1.8,
+        radii: [0.55, 0.55, 0.1],
+    });
+    c.set_step(&mut solver, step(0.0, 0.0));
+    let b = c.bounds().unwrap();
+    let (low, high) = feet(b);
+    assert!((high - 2.15).abs() < 1e-5 && low.abs() < 1e-5, "{high}");
+    assert!(
+        (b.1[0] - 0.7).abs() < 1e-5 && (b.0[2] + 0.7).abs() < 1e-5,
+        "{b:?}"
+    );
+    // Wider cylinders than the outer sphere widen it.
+    c.after_solve(&solver);
+    c.set_restrictors(Restrictors {
+        length: 1.8,
+        radii: [0.9, 0.55, 0.1],
+    });
+    c.set_step(&mut solver, step(0.0, 0.0));
+    let b = c.bounds().unwrap();
+    assert!(
+        (b.1[0] - 0.9).abs() < 1e-5 && (b.0[2] + 0.9).abs() < 1e-5,
+        "{b:?}"
+    );
+}

@@ -30,6 +30,7 @@ fn config() -> MovementConfig {
         body: BodyConfig {
             boxes: [[0.35, 0.9, 0.35], [0.35, 0.75, 0.35], [0.35, 0.6, 0.35]],
             mass: 80.0,
+            restrictor_radii: [0.1; 3],
         },
         lim_pitch: [-1.5, 1.5],
         rot_speed: [3.14, 3.14, 0.0],

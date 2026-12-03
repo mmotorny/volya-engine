@@ -10,7 +10,9 @@
 //! and the movable one; every contact with a movable body reaching the rules
 //! sets the touch flag (step-assistance-movable-bodies.md 2.1); the torso
 //! cylinder's by the game's cylinder–box and cylinder–sphere colliders
-//! (physics-contacts.md 4.3).
+//! (physics-contacts.md 4.3). Its object box also reaches its three
+//! restrictor cylinders (player-body-contacts.md 1.2), whose contacts are
+//! not made here (TODO(#1716)).
 //!
 //! The player's body is the movement's own solver
 //! (docs/architecture/simulation.md), so in the library it is a stand-in
@@ -28,7 +30,7 @@ use crate::collision::body::{
     self, OUTER_HEIGHT, OUTER_RADIUS, Reaction, Shape as Part, WorldStep,
 };
 use crate::collision::geometry::{Vec3, add, scale, sub};
-use crate::physics::contacts::{Bounds, Class};
+use crate::physics::contacts::{self, Bounds, Class};
 use crate::physics::shell::Shape;
 use crate::physics::{Kind, Object, Params};
 
@@ -49,6 +51,28 @@ const STIFF_INERTIA: f32 = 1e8;
 const OUTER: usize = 3;
 const PARTS: [Part; 3] = [Part::Bottom, Part::Torso, Part::Head];
 
+/// The player's three restrictor cylinders (player-body-contacts.md 1.1):
+/// vertical, of the `length` `E.y` of the box the body was made with,
+/// centred `E.y / 2` above the body centre, of the kinds' `radii`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Restrictors {
+    pub length: f32,
+    pub radii: [f32; 3],
+}
+
+impl Restrictors {
+    /// Their shapes for a body centred at `c`.
+    fn shapes(&self, c: Vec3) -> impl Iterator<Item = Shape> + '_ {
+        let centre = add(c, [0.0, 0.5 * self.length, 0.0]);
+        self.radii.iter().map(move |&radius| Shape::Cylinder {
+            centre,
+            direction: [0.0, 1.0, 0.0],
+            height: self.length,
+            radius,
+        })
+    }
+}
+
 /// The player's body in the world.
 #[derive(Debug)]
 pub struct OdeCharacter {
@@ -59,6 +83,8 @@ pub struct OdeCharacter {
     step: Option<WorldStep>,
     geoms: Vec<Geom>,
     bounds: Option<Bounds>,
+    /// Its restrictor cylinders, in single play.
+    restrictors: Option<Restrictors>,
     /// The solving's change to the stand-in's velocity, whether a contact
     /// set "blocked", the touch flag and the contacts the rules handled as
     /// made, since last taken.
@@ -98,6 +124,7 @@ impl OdeSolver {
             step: None,
             geoms: Vec::new(),
             bounds: None,
+            restrictors: None,
             reaction: Reaction::default(),
             kept: 0,
             bonce: None,
@@ -114,6 +141,12 @@ impl OdeCharacter {
 
     pub fn body(&self) -> BodyId {
         self.body
+    }
+
+    /// Its restrictor cylinders (player-body-contacts.md 1.1), which its
+    /// object box reaches from the next step (1.2).
+    pub fn set_restrictors(&mut self, restrictors: Restrictors) {
+        self.restrictors = Some(restrictors);
     }
 
     /// item-physics.md 5.3.1 item 4.6: the linear limit `l` after a search
@@ -190,7 +223,14 @@ impl OdeCharacter {
                 radius: OUTER_RADIUS * s.r,
             }),
         ];
-        self.bounds = bounds_of(&self.geoms);
+        // player-body-contacts.md 1.2: the box of its collision space, the
+        // four shapes' and the restrictor cylinders'.
+        let cylinders = self.restrictors.iter().flat_map(|r| r.shapes(c));
+        self.bounds = cylinders
+            .map(|shape| contacts::bounds(&shape))
+            .fold(bounds_of(&self.geoms), |b, a| {
+                Some(b.map_or(a, |b| contacts::union(&a, &b)))
+            });
         self.step = Some(step);
     }
 

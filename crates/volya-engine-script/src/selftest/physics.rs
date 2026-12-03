@@ -797,7 +797,7 @@ j:set_max_force_and_velocity(2100, -3, 0)
     })?;
     let stored = t.physics.borrow().shells[&DOOR].joints[0].clone();
     ensure(
-        stored.anchor == Some((crate::game_object::physics::Frame::World, [1.0, 2.0, 3.0]))
+        stored.anchor == Some((crate::game_object::physics::Frame::Shell, [1.0, 2.0, 3.0]))
             && stored.axes[0].direction
                 == Some((
                     crate::game_object::physics::Frame::FirstElement,

@@ -22,8 +22,8 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use crate::core::collision::CollisionWorld;
-use crate::core::collision::body::BodyBox;
 use crate::core::collision::body::PlayerBody;
+use crate::core::collision::body::{BodyBox, BodyConfig};
 use crate::core::collision::geometry::{Vec3, dot, normalize, sub};
 use crate::core::config::{self, Config};
 use crate::core::console::{Console, Value};
@@ -38,7 +38,7 @@ use crate::core::physics::contact_events::{
 };
 use crate::core::physics::contacts::level::LevelState;
 use crate::core::physics::contacts::{Bounds, Class, bounds, overlap, union};
-use crate::core::physics::ode::character::OdeCharacter;
+use crate::core::physics::ode::character::{OdeCharacter, Restrictors};
 use crate::core::physics::ode::collide::{Draft, Geom};
 use crate::core::physics::ode::probe::{KeptBody, OdeProbe, Recording};
 use crate::core::physics::ode::shell::OdeShell;
@@ -534,10 +534,16 @@ impl LevelPhysics {
         self.world.solver_mut().set_level(level);
     }
 
-    /// The player's body of mass `mass` enters the world, active
-    /// (physics-contacts.md 5); `object` the player's object.
-    pub fn add_player(&mut self, mass: f32, object: u16) -> io::Result<()> {
-        let mut c = self.world.solver_mut().add_character(mass);
+    /// The player's body of `config`'s mass enters the world, active
+    /// (physics-contacts.md 5), made with box 0 and so its restrictor
+    /// cylinders of box 0's height (player-body-contacts.md 1.1: the game
+    /// is single play); `object` the player's object.
+    pub fn add_player(&mut self, config: &BodyConfig, object: u16) -> io::Result<()> {
+        let mut c = self.world.solver_mut().add_character(config.mass);
+        c.set_restrictors(Restrictors {
+            length: 2.0 * config.boxes[0][1],
+            radii: config.restrictor_radii,
+        });
         c.set_bonce_damage_factor(self.collisions.as_ref().and_then(|c| c.player_bonce));
         self.player_object = Some(object);
         let id = self.world.add(LevelBody::Character(c));
@@ -2050,7 +2056,12 @@ pub(crate) mod tests {
             flags: volya_engine_formats::gamemtl::DYNAMIC,
             ..GameMaterial::default()
         }];
-        p.add_player(80.0, 1).unwrap();
+        let config = BodyConfig {
+            boxes: [[0.35, 0.9, 0.35]; 3],
+            mass: 80.0,
+            restrictor_radii: [0.55, 0.55, 0.1],
+        };
+        p.add_player(&config, 1).unwrap();
         let x = launch_transform([0.0, 50.0, 0.0], [0.0, 0.0, 1.0]);
         let mut t = Thrown {
             transform: x,

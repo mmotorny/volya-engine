@@ -451,6 +451,9 @@ mod tests {
         // SAFETY: the probe's body lives.
         unsafe { dBodyGetMass(p.body, &mut m) };
         assert_eq!(m.mass, 1.0);
+        // item-physics.md 5.3.1: the item search's probe keeps its gravity
+        // (physics-world.md 1.4: only an explosive's search switches it).
+        assert!(super::super::body_gravity(p.body));
         solver.delete_probe(p);
     }
 
