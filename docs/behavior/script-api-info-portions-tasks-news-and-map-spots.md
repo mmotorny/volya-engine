@@ -51,7 +51,8 @@ read-only headless static analysis produced by `gh.py` beside it, the listing an
 [D-*n*] in `data.py` beside it (the game data and the shipped scripts), which `run_all.py` also runs. All checks
 pass (`ALL PASS 31`). [T*n*] and [M*n*] are assertions of `c_tasks.py` and `c_talk_message.py` in
 `checks/spec-conflicts-1973-1978/` (the same static evidence and data; `python3 -I run_all.py` there runs them); all
-pass.
+pass. [F*n*] are assertions of `checks/fix-1916-2012/run_all.py` (the same static evidence and data; `python3 -I
+run_all.py`); all 27 pass.
 
 ## 1. What this spec owns
 
@@ -427,7 +428,10 @@ shipped `news_manager.script` passes a delay in seconds × 1,000 with its own sh
 whatever object it is called on, only while the single-player interface's talk screen is shown (the screen that
 holds the talk window and the trade window, `talk-window-input`); otherwise nothing happens [P-17, M1, M1b, M2]. The
 talk window's own state is not tested: while trading, when the talk window is hidden and the talk screen stays
-shown (`talk-trade-switch` 4.3), the line is added to the hidden talk window's answer log [M3, M4, M5]. With no template
+shown (`talk-trade-switch` 4.3), the line is added to the hidden talk window's answer log [M3, M4, M5]. `rect` is read as x, y, width, height (as
+`give_game_news`'s, `game-news` 1): the icon shows the part of `texture` from (`x1`, `y1`) to (`x1` + `x2`,
+`y1` + `y2`) (`talk-window` 6.2) [F8]; the shipped calls make it with `_g.script`'s `get_texture_info`, which sets
+`x2` and `y2` to the width and the height [F9]. With no template
 text, `iconed_answer_item` is used [P-17]. The shipped scripts name `iconed_answer_item` and `iconed_trade_info`
 [D-7].
 
@@ -569,6 +573,9 @@ All reproduced by `run_all.py` (`ALL PASS 31`, no failure):
 - Revised 2026-12-02 (3.4: the story-id lookup, `map_location_hidden`, objective 0's icon; 7.2: the window tested):
   the same static evidence re-read (the task loader, the talk-message path and the single-player interface's
   windows), and `config\game_story_ids.ltx` and the task file read as text.
+- Revised 2026-12-02 (7.2: how `rect` is read): the same static evidence re-read (the talk-message path, the
+  icon's texture rectangle and its drawing) and `scripts\_g.script` read as text; checks [F8], [F9] in
+  `checks/fix-1916-2012/run_all.py` (`python3 -I run_all.py`), all 27 pass.
 - No leaked source code, derived engines, third-party engine documentation or recollection was used.
 
 ## Gaps found in review

@@ -21,7 +21,8 @@ Conventions:
   `c1_data.py` (game data), `c2` = `c2_binary.py` (static analysis of `bin\xrGame.dll`), followed by the
   label of the assertion (e.g. c2 B7). `run_all.py` runs both. `c3` =
   `checks/spec-conflicts-1973-1978/c_talk_message.py` (static analysis of `bin\xrGame.dll`; `python3 -I run_all.py`
-  there runs it). File paths are archive paths of the winning copies; layout files are in `config\ui\`.
+  there runs it). `c4` = `checks/fix-1916-2012/run_all.py` (static analysis and game data; `python3 -I
+  run_all.py`). File paths are archive paths of the winning copies; layout files are in `config\ui\`.
 - "Element", "window", "static", the absolute rectangle and the drawing order are those of `ui-layout` 4
   and 5; a picture without `stretch` is drawn at its pixel size (`ui-layout` 5.3). Positions and sizes are in
   units of the 1024 × 768 space. "Absolute" gives a rectangle in that space.
@@ -215,7 +216,12 @@ and is in the log when the window is shown again (c3 M1 to M5; `talk-trade-switc
 `iconed_answer_item` when it names none (the shipped data has that and `iconed_trade_info`) (c2 B13). Such an
 entry is a phrase entry with one more static, `msg_icon`; its name is empty, its `content_text` is the given text,
 and `msg_icon` shows the given rectangle (in texture pixels) of the given texture, shader `hud\default`, stretched
-to `msg_icon`'s size (c2 B13). It is appended and the log scrolls to its end; it makes no news record (c2 B13).
+to `msg_icon`'s size (c2 B13). The call's `Frect` (`script-api-value-types-and-math` 5.1) is read as x, y, width,
+height: the part of the texture shown runs from `x1` to `x1` + `x2` across and from `y1` to `y1` + `y2` down, so its
+width is `x2` and its height `y2` (the same reading as a news item's rectangle, `game-news` 1) (c4 F8). Every shipped
+call passes a rectangle made that way, by `_g.script`'s `get_texture_info` from a texture description (c4 F9).
+Worked example: `ui_iconsTotal_found_thing` (x 0, y 94, width 83, height 47 of `ui\ui_iconsTotal`) gives the
+`Frect` (0, 94, 83, 47), and `msg_icon` shows the texture's pixels from (0, 94) to (83, 141) (c4 F9). It is appended and the log scrolls to its end; it makes no news record (c2 B13).
 
 ### 6.3 Entries
 
@@ -360,5 +366,7 @@ The names `dialogue-scope` section 7 gives DG-5: `<left_character_icon>@talk`, `
 - Checks: `checks/talk-window/c1_data.py`, `c2_binary.py` (with `lib.py` and the `pda-scope` helpers
   `tree.py`, `ltx.py`), run with `python3 -I` from that directory (`run_all.py` runs them); all pass. 6.2's window
   test: `checks/spec-conflicts-1973-1978/c_talk_message.py` (revised 2026-12-02, the same static evidence); all
-  pass.
+  pass. 6.2's rectangle (revised 2026-12-02, the same static evidence: the script call, the talk window's iconed
+  entry, the static's texture rectangle and its drawing; `scripts\_g.script` and `config\ui\ui_iconstotal.xml`
+  read as text): `c4` = `checks/fix-1916-2012/run_all.py` (`python3 -I run_all.py`), all 27 pass.
 - No leaked source code, derived projects or third-party documentation of the engine were used.

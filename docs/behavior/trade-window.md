@@ -13,7 +13,7 @@ sounds, and what `trade_btn` is.
 It builds on, without repeating, the approved specifications `ui-layout`, `text-and-fonts` (`docs/formats/`),
 `talk-window` (cited as `TW`), `talk-window-input` (`TWI`), `talk` (DG-3), `pda-controls`, `save-load-screens`,
 `inventory-screen` (`inv`), `info-portions`, `console-key-bindings`, `console-log`, `character-identity`,
-`script-api-dialogs-and-trade` (`R`), `script-api-object-event-callbacks` (`O`), `hud-scope` and
+`script-api-dialogs-and-trade` (`R`), `script-api-object-event-callbacks` (`O`), `talk-trade-switch`, `hud-scope` and
 `trader-and-crows-scope` (`docs/behavior/`), cited by name and section.
 
 What the window holds is left to the other specs of `trade-scope`: the four item lists, their captions, moving
@@ -28,7 +28,8 @@ Conventions:
 - Every fact carries its check, a script in `checks/trade-window/` of the dirty workspace: `c1` = `c1_data.py`
   (game data), `c2` = `c2_binary.py` (static analysis of `bin\xrGame.dll`), followed by the label of the
   assertion (e.g. c2 B5). `run_all.py` runs both (`python3 -I run_all.py`); all 76 pass. File paths are archive
-  paths of the winning copies; layout files are in `config\ui\`.
+  paths of the winning copies; layout files are in `config\ui\`. The revision's facts carry `c3` =
+  `checks/fix-1916-2012/run_all.py` (`python3 -I run_all.py`; all 27 pass), e.g. c3 F2.
 - "Element", "window", "static", the absolute rectangle, a picture's size with and without `stretch`, and the
   drawing order are those of `ui-layout` 4 and 5. Positions and sizes are in units of the 1024 × 768 space;
   "absolute" gives a rectangle in that space.
@@ -176,11 +177,13 @@ c2 B4).
 
 The trade window is shown only by the **switch to trade**, which runs when the talk screen receives message 45
 from its trade button (`TWI` 3.4) and when a script calls `switch_to_trade` on the player character while the
-talk screen is shown (`R` 5.1) (c2 B6). Nothing else shows, sets up or starts the trade window (c2 B6: no other
+talk screen is shown (`R` 5.1), whether or not the talk window is shown, so also while trading (7.4)
+(c2 B6, c3 F1). Nothing else shows, sets up or starts the trade window (c2 B6: no other
 call of its show, set-up or start was found; only the talk screen makes a trade window). So a trade is reached
 only from a talk (the binary's actions include none for trade, `trade-scope` 1.8). The switch does nothing
 unless both the player character's and the partner's trade-enabled flags are set (`R` 5.1, `TWI` 3.4;
-c2 B6). Then, in order (c2 B6):
+c2 B6); it tests nothing else, in particular not whether the talk window or the trade window is shown (c3 F1).
+Then, in order (c2 B6):
 
 1. the talk window is hidden, giving `ui_talk_hide` (`TWI` 6);
 2. the trade window is set up for the player character and the partner (7.2);
@@ -209,10 +212,9 @@ In order (c2 B7):
    "trade for object does not init yet" when the player character or that recorded character has no trade; a
    further failed check when the player character's trade records no partner (c2 B7). Every character makes its
    trade when it comes online, if it has none (`character-identity` 5; c2 B9), so neither occurs for a partner
-   that can talk (believed: no talk partner lacks one). **Disputed in review:** the partner's items listed in
-   the partner's bag list are also those of the character the player character's trade records as its partner,
-   not of the talk partner; only the right panel (item 2) is filled with the talk partner. With the shipped talks
-   the two are the same character.
+   that can talk (believed: no talk partner lacks one). The partner's items (item 4) are likewise the
+   inventory of that recorded character, not looked up from the talk; only the right panel (item 2) is filled
+   with the talk partner the talk screen holds (c3 F4). With the shipped talks the two are the same character.
 4. Both bags and both offer backgrounds are enabled; the four lists are emptied; the totals and the money texts
    are set (PS-9); the player character's items are listed in its bag list, then the partner's in the partner's
    bag list (TR-2) (c2 B7).
@@ -223,6 +225,24 @@ In order (c2 B8): `ui_trade` is given to the player character (as `info-portions
 controlled object is the player character; c2 B8); the window is shown and enabled; no item is selected (the
 item panel shows nothing, TR-3); each child is reset (two of its fields cleared; **believed** its captured mouse
 and keyboard state) (c2 B15); a pending money message of the deal (PS-9) is forgotten.
+
+### 7.4 A switch while trading
+
+The switch also runs while the trade window is shown: the talk window's trade button cannot be clicked then
+(the talk window is hidden), but a script's `switch_to_trade` acts whenever the talk screen is shown (7.1, `R` 5.1) (c3 F1). None of
+its steps tests whether trading is going on, so they all run again, in the order of 7.1 (c3 F2):
+
+1. the talk window is hidden again, giving `ui_talk_hide` again (`TWI` 6; the player character already holds
+   it, so nothing new is received, `talk-trade-switch` 4.5);
+2. the trade window is set up again (7.2): the readied trades and the panels are taken again, the four lists are
+   emptied and both sides' items listed again in the bag lists (c3 F2);
+3. it is shown again (7.3): `ui_trade` is given again (already held), no item is selected, the children are
+   reset, a pending money message is forgotten;
+4. trading starts again (8.2): a trader partner receives a further `trade_start` without a `trade_stop`
+   between; the window keeps its record that trading has started;
+5. it is brought to the top again and a trader partner's trader sound is stopped (7.1 steps 5, 6).
+
+No shipped script calls `switch_to_trade` (c3 F3), so with the shipped data this never happens.
 
 ## 8. Trading: start and stop
 
@@ -250,13 +270,11 @@ receives it; a stalker partner receives nothing. The window then records that tr
 
 When the window is hidden (section 9) and trading has started: for the player character's trade and then the
 partner's, when its own kind is 1, the trader's trading mark is cleared and the trader receives `trade_stop`
-(number 1, no arguments; `O` 4); the window records that trading has stopped (c2 B8, B9). So each `trade_start`
-is followed by exactly one `trade_stop`, and a hide without a start gives none. **Disputed in review:** the
-switch also runs while trading, when a script calls `switch_to_trade` (it requires only that the talk screen is
-shown, 7.1); it then hides the talk window again, sets the window up again (7.2: lists emptied and refilled),
-shows it again (giving `ui_trade`) and starts trading again, so a trader partner receives a further
-`trade_start` without a `trade_stop` between; the next hide gives one `trade_stop`. No shipped script calls
-`switch_to_trade`, so with the shipped data each `trade_start` is followed by exactly one `trade_stop`.
+(number 1, no arguments; `O` 4); the window records that trading has stopped (c2 B8, B9). Nothing else stops
+trading (c3 F2). So a hide without a start gives no `trade_stop`, and a hide after one or more starts gives
+exactly one: each switch while trading (7.4) gives a further `trade_start`, and the next hide gives one
+`trade_stop` for all of them (c3 F2). No shipped script calls `switch_to_trade` (c3 F3), so with the shipped
+data each `trade_start` is followed by exactly one `trade_stop`.
 
 No trader routine, and no routine that treats an object as a trader, refers to the trader's trading mark except
 the start and the stop, which write it (c2 B16); what it is for is **unestablished** (believed none; the
@@ -279,9 +297,8 @@ closes (c2 B6), so it closes with the talk screen (`TWI` 5), on:
 
 - a press of the key bound to `use` (default F) or to `quit` (default Esc), as `TWI` 3.1 and 3.2 say: they close
   the whole talk screen, not only the trade window, and `quit` opens no menu (the rule `narrowed-specs-scope`
-  SL-3 leaves to the talk screen); with a partner of the special mode (`TW` 9) neither acts while the game is not
-  paused; **Disputed in review:** with a special-mode partner `use` never acts, paused or not (`TWI` 3.1 item 1);
-  only `quit` closes the screen while the game is paused (`TWI` 3.2);
+  SL-3 leaves to the talk screen); with a partner of the special mode (`TW` 9) `use` never acts, paused or not
+  (`TWI` 3.1 item 1), and `quit` acts only while the game is paused (`TWI` 3.2) (c3 F5);
 - the talk screen's update (`TWI` 4.1): the player character no longer talking, either speaker gone, or the two
   more than 3 m apart (not with a special-mode partner). So the **partner's death** ends the trade when the
   talk ends by DG-3 5.3 (the partner's side stops at its scheduled update, then the player character's, then
@@ -302,6 +319,10 @@ In order (c2 B8):
 3. if trading has started, it stops (8.3: `trade_stop`);
 4. a pending money message of the deal is forgotten, and both money messages (`not_enough_money_mine`,
    `not_enough_money_other`) are removed from the HUD's messages (`hud-scope` spec 8), whether shown or not;
+   this removal is made only when the level's HUD has its game interface (c2 B8, c3 F7). At the hides made at
+   the window's creation (section 1) it has none: the single-player interface, and with it the talk screen and
+   the trade window, is made before the HUD records it as its game interface (a reload of the interface first
+   drops the old one), so those hides remove no message (c3 F7);
 5. the four lists are emptied.
 
 Hiding happens at every talk start and every closing of the talk screen, trading or not, so `ui_trade_hide` is
@@ -321,8 +342,10 @@ given then too (`TWI` 6); it does not touch the player character's talk (`TWI` 5
   and 3.5 say; the hidden talk window gets none. The buttons react as section 5; the lists are TR-2's.
 - **Update** (c2 B11): every update of the talk screen updates its shown children, so the trade window is
   updated once per update of the talk screen while it is shown. The trade window's update, in order: the
-  prices are refreshed when a list changed this frame (PS-9) (**Disputed in review:** the refresh runs when the
-  player character's or the partner's inventory changed in the current frame, not on a change of a list); its elements are updated (the panels' refresh of
+  prices are refreshed (PS-9) when the player character's inventory or the partner's (the inventory listed in
+  the partner's bag, 7.2 item 3) changed in the current frame: each inventory records the number of the frame
+  of its last change (an item taken in, dropped or moved within it), and the refresh runs when either record
+  equals the current frame's number; nothing about the lists is tested (c3 F6); its elements are updated (the panels' refresh of
   `TW` 5 among them); the player character's camera is turned toward the partner by the turn of `TWI` 4.2 (the
   same law and constants); an expired money message is removed (PS-9).
 - **Two turns per update.** The talk screen updates its children before its own camera turn (`TWI` 4.2), so
@@ -397,14 +420,6 @@ The names `trade-scope` section 6 gives TR-1: `trade.xml`, `file:trade_16.xml` (
 configuration file names either, c1 D7); `file:trade_new.xml` (believed unused, `trade-scope` 1.1: the trade window
 loads only `trade.xml`, c2 B1).
 
-## Gaps found in review
-
-- 9.3 item 4: the two money messages are removed only when the level's HUD has its game interface; whether it has
-  one at the hide made at the window's creation (section 1) is not stated.
-- 7.1: what the switch does when it runs while the trade window is already shown (a script's `switch_to_trade`
-  during trading: `ui_talk_hide` and `ui_trade` given again, the four lists emptied and refilled, a trader
-  partner's further `trade_start`) is not stated in the switch's own section.
-
 ## Provenance
 
 - Date: 2026-12-02. Edition: S.T.A.L.K.E.R.: Shadow of Chernobyl, Russian edition (GOG), archives
@@ -422,4 +437,9 @@ loads only `trade.xml`, c2 B1).
   kinds; byte searches of `xrGame.dll` for strings. No debugging or execution; the game was not run.
 - Checks: `checks/trade-window/c1_data.py`, `c2_binary.py` (with the `talk-window` and `talk-window-input`
   helpers), run with `python3 -I run_all.py`; all 76 pass.
+- Revised 2026-12-02 (the switch while trading, 7.1, 7.4, 8.3; the partner's items, 7.2; `use` with a
+  special-mode partner, 9.2; the money messages at creation, 9.3; the price refresh, section 10): the same
+  static evidence re-read (the script method's test, the switch and its steps, the trade window's update, the
+  inventory's change record, the HUD's game interface and its making, the talk screen's key handling) and
+  `scripts\` read as text; checks `checks/fix-1916-2012/run_all.py`, all 27 pass.
 - No leaked source code, derived projects or third-party documentation of the engine were used.

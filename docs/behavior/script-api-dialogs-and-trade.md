@@ -54,7 +54,8 @@ Conventions:
 `checks/script-api-dialogs-and-trade/run_all.py` (`python3 -I run_all.py`): it reads the game library's bytes and
 run-time type information, the evidence of read-only headless static analysis (produced by `gh.py` beside it,
 and the evidence of the checks of specs D, P and `IP` that it cites), the listing, the scoping spec's scan and the
-shipped scripts and data. All checks pass (`ALL PASS 29`).
+shipped scripts and data. All checks pass (`ALL PASS 29`). [F*n*] are assertions of
+`checks/fix-1916-2012/run_all.py` (the same static evidence; `python3 -I run_all.py`); all 27 pass.
 
 ## 1. What this spec owns
 
@@ -283,7 +284,7 @@ its saving is `sav` 7.4.2's.
 |---|---|
 | `obj:enable_trade()`, `obj:disable_trade()` | set and clear the character's trade-enabled flag; on other objects nothing [R-22] |
 | `obj:is_trade_enabled()` | the flag; `false` on other objects [R-22] |
-| `actor:switch_to_trade()` | applies only to the player, and only while the talk window is shown: when both speakers of the talk have trade enabled, the talk window switches to trade (its trade button's action, DG-10); otherwise, and on any other object, nothing [R-22] |
+| `actor:switch_to_trade()` | applies only to the player, and only while the talk screen is shown (the screen that holds the talk window and the trade window, `talk-window-input`), whether or not the talk window itself is shown: when both speakers of the talk have trade enabled, the talk switches to trade (its trade button's action, DG-10); otherwise, and on any other object, nothing [R-22, F1]. So it acts also while trading, when the talk window is hidden and the talk screen stays shown: the switch then runs again (`talk-trade-switch` 4.5, `trade-window` 7.4) [F1, F2] |
 
 What the trade does (the trade window, its callbacks of spec O, the price) is #284's; the parts of the price that
 the trade-condition members set are 5.3.
@@ -433,5 +434,8 @@ All reproduced by `run_all.py` (29 PASS lines, no failure):
 - Revision (2026-11-28): the calls into scripts compared with spec D's entry points (the lookups and the error
   callback they share); the information portions' receiving and its call into their condition-and-effect part;
   the difficulty functions against spec P.
+- Revised 2026-12-02 (5.1: the window `switch_to_trade` tests): the same static evidence re-read (the member's
+  test, the single-player interface's windows, the switch to trade and its steps); checks [F1], [F2] in
+  `checks/fix-1916-2012/run_all.py` (`python3 -I run_all.py`), all 27 pass.
 - No leaked source code, derived engines, third-party engine documentation or recollection was used.
 
