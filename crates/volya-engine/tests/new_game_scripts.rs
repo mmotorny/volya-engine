@@ -593,6 +593,26 @@ end
         app.level().unwrap().state().talk.talking.is_empty(),
         "both sides end"
     );
+    // A sequence the dialog's actions started (script API P 11.1) takes
+    // the presses first (hud-tutorials.md 5.2): while its item grabs
+    // input, Use reaches no character; the quit key ends the sequence
+    // (2.4), and the presses reach the level again.
+    let sequence = |app: &App| match app.state() {
+        AppState::Level { sequence, .. } => sequence,
+        _ => None,
+    };
+    if sequence(&app).is_some_and(|s| s.grabs) {
+        press(&mut input, Key::F);
+        for _ in 0..5 {
+            step(&mut app, &mut input);
+        }
+        assert!(!app.talk_open(), "a grabbing sequence keeps Use");
+        press(&mut input, Key::Escape);
+        for _ in 0..5 {
+            step(&mut app, &mut input);
+        }
+        assert!(sequence(&app).is_none(), "the quit key ends the sequence");
+    }
     press(&mut input, Key::F);
     for _ in 0..5 {
         step(&mut app, &mut input);
