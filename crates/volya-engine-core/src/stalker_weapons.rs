@@ -12,8 +12,8 @@
 //! supplies them from the stalker's state. The stalker's own shot effect
 //! is the recoil's kind (`RC` 2, [`crate::weapons::recoil::ShotEffect`]:
 //! its set-up, shot and relaxation, 4.5); here are its offsets' uses (4.2,
-//! 4.5). Running it per stalker is #1132's, with the stalker's shot seed
-//! (TODO(#1907)). The scripts' part (9) is the shipped scripts' own.
+//! 4.5). Running it per stalker comes with the stalkers' shots
+//! (TODO(#1901)), with the stalker's shot seed (TODO(#1907)). The scripts' part (9) is the shipped scripts' own.
 
 pub mod item_handler;
 
@@ -253,6 +253,8 @@ pub fn fire_origin(item: InHands, s: &Aiming) -> (Vec3, Vec3) {
 /// One hit of the object-space ray query, in order (4.3 step 3).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct RayHit {
+    /// Its distance from the origin.
+    pub distance: f32,
     /// The hit's pass-through factor (believed the transparency of what
     /// the ray passes).
     pub pass_through: f32,
@@ -261,11 +263,15 @@ pub struct RayHit {
     pub entity_enemy: Option<bool>,
 }
 
-/// The two marks of the test (4.3).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+/// The two marks of the test (4.3) and its **reach**
+/// (stalker-combat.md 6.4): the largest distance its rays got
+/// (**believed**: the distance of the hit that stopped a ray, the range
+/// for a ray nothing stopped).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct LineOfFire {
     pub enemy: bool,
     pub non_enemy: bool,
+    pub reach: f32,
 }
 
 /// The line-of-fire test (4.3) from origin `p` along `d`: `range` is 50
@@ -284,21 +290,19 @@ pub fn line_of_fire(
     let mut marks = LineOfFire::default();
     let mut ray = |direction: Vec3, marks: &mut LineOfFire| {
         let mut k = 1.0_f32;
+        let mut got = range;
         for hit in cast(p, direction, range) {
             k *= hit.pass_through;
             match hit.entity_enemy {
-                Some(true) => {
-                    marks.enemy = true;
-                    break;
-                }
-                Some(false) => {
-                    marks.non_enemy = true;
-                    break;
-                }
-                None if k > threshold => {}
-                None => break,
+                Some(true) => marks.enemy = true,
+                Some(false) => marks.non_enemy = true,
+                None if k > threshold => continue,
+                None => {}
             }
+            got = hit.distance;
+            break;
         }
+        marks.reach = marks.reach.max(got);
     };
     ray(d, &mut marks);
     let (h, e) = heading_elevation(d);

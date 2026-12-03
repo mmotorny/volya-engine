@@ -12,8 +12,6 @@
 //!
 //! What the combat asks of parts Volya Engine doesn't have yet raises a
 //! script error naming the issue:
-//! - the weapon's jam and hand state, and the line-of-fire test
-//!   (TODO(#1132));
 //! - the coordinator's wounded list and enemy list (TODO(#1856)).
 //!
 //! The sound kinds the actions play are the engine's own requests to the
@@ -34,9 +32,8 @@ use super::{Builder, Pairs, Stalker, engine, engine_action, planner_step};
 use crate::action_planner::{EngineStep, Phase, Planner, PropertyStorage};
 use crate::classes::EnginePart;
 use crate::game_object::covers::{Search, Tests};
-use crate::game_object::movement::{
-    Look, MovementRequest, ObjectTarget, SightRequest, StalkerParts,
-};
+use crate::game_object::item_handler;
+use crate::game_object::movement::{Look, MovementRequest, SightRequest, StalkerParts};
 use crate::game_object::{GameObject, GameObjects, Kinds};
 use crate::inventory::{self, WeaponChoice};
 use crate::level::CoverPoint;
@@ -643,16 +640,7 @@ impl Combat {
         object: Option<u16>,
         (queue, intervals): Queue,
     ) -> Result<(), String> {
-        // TODO(#1132): the item handler follows nothing yet; the goal is
-        // kept.
-        self.parts(|p| {
-            p.object_target = Some(ObjectTarget {
-                action,
-                object,
-                queue,
-                intervals,
-            });
-        })
+        self.st.item_goal(action, object, queue, intervals)
     }
 
     /// The best-weapon update's record (3.3), renewed; nothing without the
@@ -779,28 +767,16 @@ impl Combat {
         self.st.active_item()
     }
 
-    /// Ready to kill (SW 8), the second form with `more_than_half`: the
-    /// best weapon as last chosen in the active slot, with rounds in its
-    /// magazine (more than half of it); the weapon's jam and hand state are
-    /// CH-20's item handler's (TODO(#1132)), so when the rest holds the
-    /// test raises.
+    /// Ready to kill (SW 8), the second form with `more_than_half`.
     fn ready(&self, more_than_half: bool) -> Result<bool, String> {
         let Some(ctx) = &self.st.inventory else {
             return Ok(false);
         };
-        let Some(weapon) = inventory::weapon_choice(ctx, self.id()).best else {
-            return Ok(false);
-        };
-        if self.active_item() != Some(weapon) {
-            return Ok(false);
-        }
-        let Some((_, rounds, size)) = inventory::weapon_parts(ctx, weapon) else {
-            return Ok(false);
-        };
-        if rounds == 0 || (more_than_half && rounds <= u32::from(size) / 2) {
-            return Ok(false);
-        }
-        Err(unavailable("the weapon's jam and hand state", "#1132"))
+        let best = inventory::weapon_choice(ctx, self.id()).best;
+        let inventories = self.st.inventories.borrow();
+        Ok(inventories
+            .owner(self.id())
+            .is_some_and(|o| item_handler::ready_to_kill(best, &o.inventory, more_than_half)))
     }
 
     /// Can fire (6.4).
@@ -811,12 +787,17 @@ impl Combat {
         let Some(at) = self.position_of(enemy) else {
             return Ok(false);
         };
-        if self.active_item().is_some() {
-            return Err(unavailable("the line-of-fire test", "#1132"));
-        }
         // With no item in the active slot the reach is max(50, d + 1), so
-        // its tests hold.
-        if (at[1] - self.my_position()?[1]).abs() > 2.0 {
+        // its tests hold; with one, the line-of-fire test's reach.
+        let mine = self.my_position()?;
+        if self.active_item().is_some() {
+            let d = distance(mine, at);
+            let reach = self.st.line_of_fire()?.reach;
+            if reach < d - 2.5 || reach < 2.5 {
+                return Ok(false);
+            }
+        }
+        if (at[1] - mine[1]).abs() > 2.0 {
             return Ok(false);
         }
         let seen = self.objects(|o| {

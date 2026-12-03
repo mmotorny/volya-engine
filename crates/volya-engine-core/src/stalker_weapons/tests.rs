@@ -153,14 +153,17 @@ fn the_line_of_fire_test() {
     assert_eq!(line_of_fire_range(Some(70.0)), 71.0);
     assert_eq!(line_of_fire_range(Some(10.0)), 50.0);
     let wall = RayHit {
+        distance: 5.0,
         pass_through: 0.5,
         entity_enemy: None,
     };
     let enemy = RayHit {
+        distance: 20.0,
         pass_through: 1.0,
         entity_enemy: Some(true),
     };
     let friend = RayHit {
+        distance: 10.0,
         pass_through: 1.0,
         entity_enemy: Some(false),
     };
@@ -180,7 +183,8 @@ fn the_line_of_fire_test() {
         marks,
         LineOfFire {
             enemy: true,
-            non_enemy: true
+            non_enemy: true,
+            reach: 20.0,
         }
     );
     // A wall below the threshold stops each ray: five rays, no mark.
@@ -189,7 +193,14 @@ fn the_line_of_fire_test() {
         rays += 1;
         vec![wall, enemy]
     });
-    assert_eq!((rays, marks), (5, LineOfFire::default()));
+    let wall_only = LineOfFire {
+        reach: 5.0,
+        ..LineOfFire::default()
+    };
+    assert_eq!((rays, marks), (5, wall_only));
+    // Nothing on the rays: they reach the range.
+    let marks = line_of_fire([0.0; 3], [0.0, 0.0, 1.0], 50.0, 0.6, &mut |_, _, _| vec![]);
+    assert_eq!(marks.reach, 50.0);
 }
 
 /// Section 5.

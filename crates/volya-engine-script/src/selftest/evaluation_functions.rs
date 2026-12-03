@@ -58,7 +58,7 @@ pub(super) fn files() -> Vec<(String, Vec<u8>)> {
 }
 
 const SYSTEM: &str = concat!(
-    "[stalker]\r\nef_creature_type = 17\r\npanic_threshold = 0\r\nmovement_speeds = stalker_movement_speeds\r\n",
+    "[ranks_properties]\r\ndispersion_novice_k = 1.0\r\ndispersion_experienced_k = 0.1\r\n[stalker]\r\nef_creature_type = 17\r\npanic_threshold = 0\r\nmovement_speeds = stalker_movement_speeds\r\ndisp_walk_stand = 8\r\ndisp_walk_crouch = 4\r\ndisp_run_stand = 14\r\ndisp_run_crouch = 6\r\ndisp_stand_stand = 4\r\ndisp_stand_crouch = 2\r\ndisp_stand_stand_zoom = 1.5\r\ndisp_stand_crouch_zoom = 1.25\r\nweapon_min_queue_size_far = 1\r\nweapon_max_queue_size_far = 6\r\nweapon_min_queue_interval_far = 500\r\nweapon_max_queue_interval_far = 1000\r\nweapon_min_queue_size_medium = 4\r\nweapon_max_queue_size_medium = 6\r\nweapon_min_queue_interval_medium = 500\r\nweapon_max_queue_interval_medium = 750\r\nweapon_min_queue_size_close = 4\r\nweapon_max_queue_size_close = 10\r\nweapon_min_queue_interval_close = 300\r\nweapon_max_queue_interval_close = 500\r\n",
     movement_speeds!(),
     "[wpn_ak74]\r\nef_main_weapon_type = 2\r\nef_weapon_type = 6\r\n\
     [dog]\r\nclass = AI_DOG_R\r\npanic_threshold = 0.1\r\nef_creature_type = 6\r\nef_weapon_type = 2\r\n\

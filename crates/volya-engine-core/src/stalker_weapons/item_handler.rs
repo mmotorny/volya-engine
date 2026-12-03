@@ -313,7 +313,7 @@ impl ItemKind {
 }
 
 /// An action as the handler holds it.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 struct Action {
     id: u32,
     object: u16,
@@ -357,7 +357,7 @@ pub enum GoalError {
 }
 
 /// The stalker's item handler (2).
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct ItemHandler {
     /// The items with entries (2.6), by id.
     items: BTreeMap<u16, ItemKind>,
@@ -474,7 +474,7 @@ impl ItemHandler {
     /// missile's properties and actions are added; other items add
     /// nothing. The stalker's shot effect is set up from a weapon (4.5:
     /// [`crate::weapons::recoil::ShotEffect::set_up`]) by what runs the
-    /// stalker (TODO(#1132)). TODO(#1776): a torch is switched on.
+    /// stalker, once its weapons shoot (TODO(#1901)). TODO(#1776): a torch is switched on.
     pub fn taken(&mut self, item: &InventoryItem) {
         let Some(kind) = ItemKind::of(item) else {
             return;

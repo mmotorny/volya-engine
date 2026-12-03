@@ -342,6 +342,18 @@ impl GameObjects {
         now: u32,
         bodies: &mut dyn StalkerBodies,
     ) -> Result<(), String> {
+        for id in self.client_update_order(bodies)? {
+            self.client_update(id, now, bodies)?;
+        }
+        Ok(())
+    }
+
+    /// The walk's start ([`GameObjects::client_updates`]): the stalkers'
+    /// bodies kept, then the objects that asked, in their order.
+    pub(crate) fn client_update_order(
+        &mut self,
+        bodies: &mut dyn StalkerBodies,
+    ) -> Result<Vec<u16>, String> {
         self.keep_bodies(bodies)?;
         let asked = std::mem::take(&mut self.asks);
         let mut order: Vec<u16> = Vec::new();
@@ -356,23 +368,33 @@ impl GameObjects {
             }
             order.extend(chain.into_iter().rev());
         }
-        for id in order {
-            // An earlier object's update may have destroyed it.
-            if self.get(id).is_none() {
-                continue;
-            }
-            self.place_update(id, FRAME_TOLERANCE);
-            if self.asks_itself(id) {
-                self.ask(id);
-            }
-            let Some(o) = self.get_mut(id) else {
-                continue;
-            };
-            let previous = o.client_updated_at.replace(now);
-            if let Some(previous) = previous {
-                let dt = now.wrapping_sub(previous) as f32 * 0.001;
-                self.stalker_step(id, dt, bodies)?;
-            }
+        Ok(order)
+    }
+
+    /// Object `id`'s client update in the walk
+    /// ([`GameObjects::client_updates`]), after its item handler's when
+    /// it is a stalker (the caller's, stalker-weapons.md 2.1).
+    pub(crate) fn client_update(
+        &mut self,
+        id: u16,
+        now: u32,
+        bodies: &mut dyn StalkerBodies,
+    ) -> Result<(), String> {
+        // An earlier object's update may have destroyed it.
+        if self.get(id).is_none() {
+            return Ok(());
+        }
+        self.place_update(id, FRAME_TOLERANCE);
+        if self.asks_itself(id) {
+            self.ask(id);
+        }
+        let Some(o) = self.get_mut(id) else {
+            return Ok(());
+        };
+        let previous = o.client_updated_at.replace(now);
+        if let Some(previous) = previous {
+            let dt = now.wrapping_sub(previous) as f32 * 0.001;
+            self.stalker_step(id, dt, bodies)?;
         }
         Ok(())
     }

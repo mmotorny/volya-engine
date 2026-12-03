@@ -228,7 +228,7 @@ impl Inventories {
             .or_else(|| self.loose.get(&id))
     }
 
-    fn item_mut(&mut self, id: u16) -> Option<&mut InventoryItem> {
+    pub(crate) fn item_mut(&mut self, id: u16) -> Option<&mut InventoryItem> {
         for o in self.owners.values_mut() {
             if let Some(i) = o.inventory.items.iter_mut().find(|i| i.id == id) {
                 return Some(i);
@@ -256,6 +256,78 @@ impl Inventories {
                 b.weapon = None;
             }
         }
+    }
+
+    /// Owner `id`'s inventory made on first need (2.2), reading
+    /// `[inventory]` from `system`; `player` whether it is the player's.
+    pub(crate) fn make_owner(
+        &mut self,
+        id: u16,
+        player: bool,
+        system: &Config,
+    ) -> Result<&mut OwnerInventory, String> {
+        match self.owners.entry(id) {
+            Entry::Occupied(o) => Ok(o.into_mut()),
+            Entry::Vacant(v) => {
+                let config = InventoryConfig::read(system).map_err(|e| e.to_string())?;
+                let infinite_money = self.infinitive.remove(&id).unwrap_or(false);
+                Ok(v.insert(OwnerInventory {
+                    inventory: Inventory::new(config),
+                    money: 0,
+                    infinite_money,
+                    belt_counts: player,
+                    slots_count: true,
+                    restock: Vec::new(),
+                    changed: 0,
+                }))
+            }
+        }
+    }
+
+    /// Event 3 (5.1): `holder` drops `item`, as `drop_item` sends it.
+    pub(crate) fn drop_event(&mut self, holder: u16, item: u16) {
+        self.events.push(Event::Drop { holder, item });
+    }
+
+    /// Ammunition item `item`'s rounds now (7.5): those its spawn data
+    /// set, or those the engine's reloading left, else its box size; a
+    /// missing `box_size` is the reading's error.
+    fn rounds_of(&self, system: &Config, item: &InventoryItem) -> Result<u16, String> {
+        match self.rounds.get(&item.id) {
+            Some(&n) => Ok(n),
+            None => {
+                let section = &item.config.section;
+                let s =
+                    (system.section(section)).ok_or_else(|| format!("no section [{section}]"))?;
+                let v = s.read("box_size").map_err(|e| e.to_string())?;
+                Ok(value::int(v) as u16)
+            }
+        }
+    }
+
+    /// Weapon `item`'s `get_ammo_total()` (7.2) without the further count:
+    /// its magazine plus the rounds of its holder's ammunition items of
+    /// its ammunition types in the belt and backpack; 0 for an item that
+    /// is not a weapon or not held here.
+    pub(crate) fn ammo_total(&self, system: &Config, item: u16) -> Result<u32, String> {
+        let Some(holder) = self.holder(item) else {
+            return Ok(0);
+        };
+        let inventory = &self.owners[&holder].inventory;
+        let Some(weapon) = inventory.item(item).filter(|i| is_weapon(i)) else {
+            return Ok(0);
+        };
+        let mut total = magazine(weapon);
+        let types = ammunition_types(system, &weapon.config.section);
+        for i in &inventory.items {
+            if matches!(i.place, Place::Backpack | Place::Belt)
+                && i.config.class_id.kind() == Kind::Ammunition
+                && types.contains(&i.config.section)
+            {
+                total = total.wrapping_add(u32::from(self.rounds_of(system, i)?));
+            }
+        }
+        Ok(total)
     }
 }
 
@@ -523,24 +595,8 @@ fn make_owner<'a>(
     system: &Config,
     id: u16,
 ) -> Result<&'a mut OwnerInventory, String> {
-    match state.owners.entry(id) {
-        Entry::Occupied(o) => Ok(o.into_mut()),
-        Entry::Vacant(v) => {
-            let config = InventoryConfig::read(system)
-                .map_err(|e| ctx.failed_check("CInventory", &e.to_string()))?;
-            let player = objects.get(id).is_some_and(|o| o.kinds.has(Kinds::PLAYER));
-            let infinite_money = state.infinitive.remove(&id).unwrap_or(false);
-            Ok(v.insert(OwnerInventory {
-                inventory: Inventory::new(config),
-                money: 0,
-                infinite_money,
-                belt_counts: player,
-                slots_count: true,
-                restock: Vec::new(),
-                changed: 0,
-            }))
-        }
-    }
+    let player = objects.get(id).is_some_and(|o| o.kinds.has(Kinds::PLAYER));
+    (state.make_owner(id, player, system)).map_err(|e| ctx.failed_check("CInventory", &e))
 }
 
 fn make_item(
@@ -590,16 +646,32 @@ fn take(
             if holder == owner {
                 return Ok(());
             }
-            state
+            let removed = state
                 .owners
                 .get_mut(&holder)
                 .and_then(|o| o.inventory.remove(item))
-                .expect("held")
+                .expect("held");
+            if let Some(s) = objects
+                .get_mut(holder)
+                .and_then(|o| o.movement.stalker.as_mut())
+            {
+                s.handler.lost(item);
+            }
+            removed
         }
     };
     let inventory = make_owner(ctx, objects, state, system, owner)?;
     inventory.inventory.take(taken);
     inventory.changed = inventory.changed.wrapping_add(1);
+    // A stalker's item handler, after the inventory's own step
+    // (stalker-weapons.md 2.6).
+    if let Some(i) = inventory.inventory.item(item)
+        && let Some(s) = objects
+            .get_mut(owner)
+            .and_then(|o| o.movement.stalker.as_mut())
+    {
+        s.handler.taken(i);
+    }
     state.marks.entry(item).or_default().dropped = false;
     // Attached to a parent: out of the spatial index (object-visibility.md
     // 2.1) and disabled (script-api-script-and-smart-zones.md 5.2.1).
@@ -661,6 +733,14 @@ fn release(objects: &mut GameObjects, state: &mut Inventories, system: &Config, 
         let mut i = i;
         i.place = Place::None;
         state.loose.insert(item, i);
+        // A stalker's item handler, after the inventory's own step
+        // (stalker-weapons.md 2.6).
+        if let Some(s) = objects
+            .get_mut(holder)
+            .and_then(|o| o.movement.stalker.as_mut())
+        {
+            s.handler.lost(item);
+        }
     }
     // Back in the spatial index, its sphere taken anew (object-visibility.md
     // 2.1).
@@ -2114,7 +2194,15 @@ impl Scripts {
     /// Forgets destroyed object `id`'s inventory part.
     pub(crate) fn forget_inventory_object(&mut self, id: u16) {
         if let Ok(ctx) = self.inventory_context() {
+            let holder = ctx.state.borrow().holder(id);
             ctx.state.borrow_mut().forget(id);
+            // A destroyed item leaves its stalker's item handler
+            // (stalker-weapons.md 2.6).
+            let mut objects = ctx.objects.borrow_mut();
+            let parts = holder.and_then(|h| objects.get_mut(h)?.movement.stalker.as_mut());
+            if let Some(s) = parts {
+                s.handler.lost(id);
+            }
         }
     }
 }

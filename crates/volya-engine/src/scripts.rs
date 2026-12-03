@@ -433,6 +433,9 @@ pub struct ClientSpawning<'a> {
     pub info_portions: Option<SharedInfoPortions>,
     /// The player's news (game-news.md), shared with the story.
     pub news: SharedNews,
+    /// The characters' skeleton forms the level keeps for the scripts'
+    /// level queries.
+    pub object_forms: crate::crosshair::SharedForms,
 }
 
 /// `st_creating_new_game` (3.3 step 9.4), after the caption's own work,
@@ -611,6 +614,7 @@ pub fn client_spawning(
         p.level = Some(Box::new(ScriptLevel {
             collision: Arc::clone(&spawning.collision),
             paths: Rc::clone(&paths),
+            forms: Rc::clone(&spawning.object_forms),
         }));
         p.current_holder = None;
     }
@@ -721,6 +725,9 @@ pub fn level_frame(
     // chunk's factor.
     scripts.simulation().borrow_mut().normal_time_factor = clock.game_time().normal_time_factor;
     let gone = sync_player(scripts, level, tree, data)?;
+    // The characters' forms the stalkers' line-of-fire tests meet this
+    // frame (stalker-weapons.md 4.3).
+    level.update_object_forms();
     simulation_scheduled_updates(scripts)?;
     // Object-visibility.md 2.3: the scheduled updates come before the
     // object list's walk.
@@ -1152,11 +1159,14 @@ fn inventory_frame(
             } => {
                 // item-physics.md 5.1: the hand flag of a stalker holder's
                 // first queued script animation.
-                let hand = (scripts.objects().borrow().get(holder))
+                // Weapon-attachment.md 3: its object handler's fact 2.
+                let (hand, fact_2) = (scripts.objects().borrow().get(holder))
                     .and_then(|o| o.movement.stalker.as_ref())
-                    .and_then(|s| s.motions.queue().first().map(|a| a.a))
-                    .unwrap_or(false);
-                level.item_left(item, holder, unusable, hand, system);
+                    .map_or((false, false), |s| {
+                        let front = s.motions.queue().first().is_some_and(|a| a.a);
+                        (front, s.handler.strapped())
+                    });
+                level.item_left(item, holder, unusable, (hand, fact_2), system);
             }
             InventoryEvent::Taken { taker, item } => level.item_taken(item, taker),
             InventoryEvent::PutAt { item, position } => level.put_item_at(item, position),
@@ -1195,6 +1205,12 @@ fn place_held_weapons(
             .and_then(|s| s.motions.queue().first().map(|a| a.a))
             .unwrap_or(false)
     };
+    // Weapon-attachment.md 3: the stalker's object handler's fact 2.
+    let fact_2 = |holder: u16| {
+        (objects.get(holder))
+            .and_then(|o| o.movement.stalker.as_ref())
+            .is_some_and(|s| s.handler.strapped())
+    };
     let mut held: Vec<HeldWeapon> = (inventories.borrow().owners())
         .filter(|&(id, _)| id != player)
         .filter_map(|(holder, o)| {
@@ -1209,6 +1225,7 @@ fn place_held_weapons(
                 mount: w.mount,
                 reloading: w.state == crate::core::weapons::hand::RELOAD,
                 front_a: front_a(holder),
+                fact_2: fact_2(holder),
             })
         })
         .collect();
@@ -1336,6 +1353,8 @@ fn scheduled_updates(scripts: &mut GameScripts, now: u32) -> Result<(), Error> {
         updated.map_err(|f| override_fatal(scripts, f))?;
         if stalker {
             scripts.scripts().think_step(id)?;
+            // Stalker-weapons.md 2.1: its item handler, until it has run.
+            scripts.scripts().item_handler_scheduled_update(id)?;
         }
         // Its sound player's update, right after the object's own
         // (creature-sounds.md 2.1).
@@ -2030,6 +2049,8 @@ pub fn apply_physics_events(
 struct ScriptLevel {
     collision: Arc<CollisionWorld>,
     paths: Rc<PatrolPaths>,
+    /// The characters' skeleton forms as the level last gave them.
+    forms: crate::crosshair::SharedForms,
 }
 
 /// The explosive's ray down (2.1, believed below it): its length is
@@ -2062,6 +2083,15 @@ impl LevelQueries for ScriptLevel {
         } else {
             n
         })
+    }
+
+    /// The characters' skeleton forms (glows.md 5.1). TODO(#1902): the
+    /// other objects' forms (physics shells), whose pass-through factor
+    /// the line-of-fire test lacks.
+    fn object_hits(&self, from: Vec3, dir: Vec3, length: f32) -> Vec<(u16, f32)> {
+        (self.forms.borrow().iter())
+            .filter_map(|f| f.ray(from, dir, length).map(|d| (f.id, d)))
+            .collect()
     }
 
     fn ray_blocked(&self, from: Vec3, to: Vec3) -> bool {
@@ -2484,6 +2514,7 @@ mod tests {
         let level = ScriptLevel {
             collision: Arc::new(collision),
             paths: Rc::new(paths),
+            forms: Default::default(),
         };
         let near = |a: Option<f32>, b: f32| a.is_some_and(|a| (a - b).abs() < 1e-4);
         assert!(near(level.distance_below([-5.0, 3.0, 5.0], 10.0), 3.0));

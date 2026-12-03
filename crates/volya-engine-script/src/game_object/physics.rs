@@ -122,6 +122,14 @@ pub trait LevelQueries {
     fn sight_hits(&self, _from: Vec3, _dir: Vec3, _length: f32) -> Vec<SightHit> {
         Vec::new()
     }
+    /// The objects of the engine's object ray query (glows.md 5.1: the
+    /// skeleton collision forms of the collidable objects in the spatial
+    /// index, in their current pose) the segment from `from` along the unit
+    /// `dir` meets within `length`: each object's id with the distance of
+    /// its nearest hit, in no particular order.
+    fn object_hits(&self, _from: Vec3, _dir: Vec3, _length: f32) -> Vec<(u16, f32)> {
+        Vec::new()
+    }
     /// The engine's ray query with mask 2 (particle-collision.md 3.1,
     /// 3.2): the distance of the nearest triangle of the level's static
     /// collision mesh, whatever its material, that the ray from `from`
@@ -458,7 +466,7 @@ pub struct PhysicsState {
     pub exploding: BTreeSet<u16>,
     events: Vec<PhysicsEvent>,
     /// `config\system.ltx`, the helicopters' sections (8).
-    pub(super) system: Option<Rc<Config>>,
+    pub(crate) system: Option<Rc<Config>>,
 }
 
 impl PhysicsState {

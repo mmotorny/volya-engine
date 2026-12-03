@@ -9,9 +9,9 @@
 //! keeps the rest.
 //!
 //! Left to other issues:
-//! - TODO(#1132): a stalker's "allowed" (4.2) also needs its active
-//!   weapon's animation slot (the combat set is kept, stalker-combat.md
-//!   2.3), so no stalker becomes critically wounded; the start's
+//! - TODO(#1249): a stalker's "allowed" (4.2) and its start, with the
+//!   function on its global motion slot, so no stalker becomes critically
+//!   wounded; the start's
 //!   global-slot function and property 29 in the root's stored set then
 //!   (4.2) and the hitter's `sound_enemy_critically_wounded` (3.5 item 5,
 //!   TODO(#1850)).

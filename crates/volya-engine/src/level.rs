@@ -605,6 +605,9 @@ pub struct LevelScreen {
     info_portions: Option<SharedInfoPortions>,
     /// The player's news (game-news.md), shared with the scripts' story.
     news: SharedNews,
+    /// The characters' skeleton forms, shared with the scripts' level
+    /// queries ([`LevelScreen::update_object_forms`]).
+    object_forms: crosshair::SharedForms,
     /// The news items added since the last call of
     /// [`LevelScreen::take_news_lines`], for the HUD's news lines
     /// (game-news.md 2.2 step 3).
@@ -2203,6 +2206,8 @@ pub struct NewGameLoad {
     /// The player's news: a New Game's empty, a load's the saved list
     /// (game-news.md 4).
     news: SharedNews,
+    /// The characters' skeleton forms, shared with the scripts.
+    object_forms: crosshair::SharedForms,
     /// The objects whose visuals the level loads.
     level_objects: Vec<objects::LevelObject>,
     /// The items the stalkers of `level_objects` may show
@@ -2648,6 +2653,7 @@ impl NewGameLoad {
             paths: sim.paths.clone(),
             info_portions: self.info_portions.clone(),
             news: Rc::clone(&self.news),
+            object_forms: Rc::clone(&self.object_forms),
         })
     }
 
@@ -3787,6 +3793,7 @@ impl NewGameLoad {
             simulation,
             info_portions: Some(info_portions),
             news: self.news,
+            object_forms: self.object_forms,
             news_lines: Vec::new(),
             motions: crate::level_motions::LevelMotions::new(placements.len()),
             motion_channels,
@@ -4974,6 +4981,61 @@ impl LevelScreen {
         self.hint().is_some() || self.crosshair.object.is_some_and(|o| o.character)
     }
 
+    /// The characters' skeleton forms (glows.md 5.1: stalkers, traders and
+    /// monsters online, by their models' bone shapes as last posed; the
+    /// player's by its model at rest where its transform places it, as the
+    /// bullets meet it) given to the scripts' level queries for the frame.
+    pub fn update_object_forms(&mut self) {
+        let player_transform = self.player_transform();
+        let shared = self.simulation.borrow();
+        let sim = shared.simulation.as_ref();
+        let online = |id: u16| {
+            id != crate::core::simulation::ACTOR_ID
+                && sim.and_then(|s| s.object(id)).is_none_or(|o| o.online)
+        };
+        let world = &self.world.objects;
+        let mut forms = self.object_forms.borrow_mut();
+        forms.clear();
+        for (k, i) in world.instances.iter().enumerate() {
+            if !is_character(i.kind) || !online(i.id) {
+                continue;
+            }
+            let Some(placement) = self.placements[k] else {
+                continue;
+            };
+            let model = &world.models[i.model];
+            let h = &model.header;
+            let poses = self.motions.bone_poses(k);
+            let shapes = (0..model.bone_count())
+                .filter_map(|b| {
+                    let shape = model.bone_shape(b)?;
+                    let bone = poses.and_then(|p| p.get(b).copied());
+                    let bone = bone.unwrap_or_else(|| model.bind(b));
+                    Some(PickShape::of_bone(shape, &bone, &placement))
+                })
+                .collect();
+            forms.push(crosshair::ObjectForm {
+                id: i.id,
+                centre: model_math::transform_point(&placement, h.sphere_centre),
+                radius: h.sphere_radius,
+                shapes,
+            });
+        }
+        if let (Some(c), Some((model, _))) = (&self.character, self.player_model.as_deref()) {
+            let x = &player_transform;
+            let shapes = (0..model.bone_count())
+                .filter_map(|b| Some(PickShape::of_bone(model.bone_shape(b)?, &model.bind(b), x)))
+                .collect();
+            let h = &model.header;
+            forms.push(crosshair::ObjectForm {
+                id: c.owner.id,
+                centre: model_math::transform_point(x, h.sphere_centre),
+                radius: h.sphere_radius,
+                shapes,
+            });
+        }
+    }
+
     /// The crosshair's pick (use-action.md 2.1) from the player's view
     /// against the level mesh and the online objects other than the
     /// player, and the crosshair record from it (2.2) at engine clock
@@ -5269,6 +5331,7 @@ impl LevelScreen {
                         .unwrap_or_default(),
                     reloading: w.state == crate::core::weapons::hand::RELOAD,
                     front_a: false,
+                    fact_2: false,
                 })
             })
             .collect();
@@ -5777,7 +5840,8 @@ impl LevelScreen {
     /// unless it is `unusable` (an eatable no longer usable, 4.2:
     /// invisible, no shell), its transform updated (5.1, 5.2;
     /// [`Self::left_transform`], `hand` the hand flag of a stalker holder's
-    /// first queued script animation), its shell made and activated (5.3)
+    /// first queued script animation, `fact_2` its object handler's fact 2,
+    /// weapon-attachment.md 3), its shell made and activated (5.3)
     /// and its visual drawn where the shell holds it. `system` gives the
     /// owners' weapon bones and the items' offsets. An item the simulation
     /// doesn't hold (the player's own, TODO(#111)) or without a loaded
@@ -5788,7 +5852,7 @@ impl LevelScreen {
         item: u16,
         holder: u16,
         unusable: bool,
-        hand: bool,
+        (hand, fact_2): (bool, bool),
         system: &Config,
     ) {
         let (record, holder_record) = {
@@ -5813,7 +5877,7 @@ impl LevelScreen {
             &record,
             holder,
             holder_record.as_ref(),
-            hand,
+            (hand, fact_2),
             system,
         );
         let x = match x {
@@ -5864,7 +5928,7 @@ impl LevelScreen {
         record: &ObjectRecord,
         holder: u16,
         holder_record: Option<&ObjectRecord>,
-        hand: bool,
+        (hand, fact_2): (bool, bool),
         system: &Config,
     ) -> Result<Mat4, String> {
         use crate::dropped_items::{self as dropped, Held, Owner};
@@ -5901,6 +5965,7 @@ impl LevelScreen {
                 mount,
                 reloading,
                 front_a: hand,
+                fact_2,
             };
             let health = self.holder_health(holder, holder_record);
             let at =
@@ -5961,7 +6026,6 @@ impl LevelScreen {
     /// drawn nowhere), its transform where it is drawn; a holder that is
     /// not a living being gives its own. The mount is kept for the
     /// weapon's leaving (5.4).
-    // TODO(#1132): the stalker's object handler's fact 2 (CH-20): clear.
     // TODO(#1238): a stalker's corpse-model flag, taken as clear.
     fn weapon_transform(
         &mut self,
@@ -5975,7 +6039,7 @@ impl LevelScreen {
         let holder = match kind {
             Some(record::Kind::Player) => Holder::Player,
             Some(record::Kind::Stalker) => Holder::Stalker {
-                fact_2: false,
+                fact_2: w.fact_2,
                 front_a: w.front_a,
                 corpse_model: false,
                 strap_bones: [&keys.strap_bones[0], &keys.strap_bones[1]],
@@ -9417,6 +9481,7 @@ impl LevelScreen {
             simulation: SharedSimulation::default(),
             info_portions: None,
             news: SharedNews::default(),
+            object_forms: crosshair::SharedForms::default(),
             news_lines: Vec::new(),
             placements: Arc::new(Vec::new()),
             character_placements: HashMap::new(),

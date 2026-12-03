@@ -402,3 +402,15 @@ fn a_model_given_later_resolves_the_queue() {
     assert_eq!(s.queue()[0].motion, Some(id(&motions, "sit_1_idle_0")));
     assert_eq!(s.mask(), [0, 1]);
 }
+
+/// 3.5: the torso slot's end notifications are kept for the functions
+/// registered on it (the item handler's), each taken once.
+#[test]
+fn the_torso_ends_are_handed_on() {
+    let mut m = StalkerMotions::new();
+    m.slot_ended(Slot::Torso, 0);
+    m.slot_ended(Slot::Legs, 0);
+    m.slot_ended(Slot::Torso, 10);
+    assert_eq!(m.take_torso_ends(), 2);
+    assert_eq!(m.take_torso_ends(), 0);
+}

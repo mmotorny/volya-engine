@@ -132,7 +132,7 @@ impl Mount {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Holder<'a> {
     Player,
-    /// A stalker: its object handler's fact 2 (TODO(#1132): CH-20's), the
+    /// A stalker: its object handler's fact 2 (stalker-weapons.md 3), the
     /// flag *a* of the front entry of its queue of script animations
     /// (false with the queue empty) and its corpse-model flag (CI 8.3).
     Stalker {

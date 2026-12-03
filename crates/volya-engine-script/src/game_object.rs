@@ -26,6 +26,7 @@ pub mod covers;
 pub mod creature_hits;
 mod engine_classes;
 pub mod evaluation_functions;
+pub mod item_handler;
 pub mod members;
 pub mod monsters;
 pub mod movement;
@@ -1534,6 +1535,26 @@ impl Scripts {
         // Script API Q 2.1: what it copies from its simulation object and
         // reads from its section as it comes online.
         self.relations_come_online(id)?;
+        if let Some(system) = system.as_deref() {
+            let set = (objects.borrow_mut().get_mut(id))
+                .map_or(Ok(()), |o| movement::set_dispersion_factor(o, system));
+            if let Err(description) = set {
+                let services = Rc::clone(&self.registered()?.services);
+                let message = report_fatal(
+                    &services,
+                    &self.fatal_flag(),
+                    Fatal {
+                        function: "CInifile::r_float",
+                        file: file!(),
+                        line: line!(),
+                        expression: "fatal error",
+                        description: &description,
+                        arguments: &[],
+                    },
+                );
+                return Err(fatal_error(message));
+            }
+        }
         // CH-13, CH-15: its senses, after its team (script API Q).
         self.senses_come_online(id)?;
         let ini = if custom.is_empty() {

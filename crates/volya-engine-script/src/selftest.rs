@@ -36,18 +36,21 @@ panic_stand_run_forward = 7.0\r\n"
 
 /// A system configuration's `[stalker]` section with its
 /// `panic_threshold`, its `movement_speeds` and the section it names, and
-/// its queue keys (stalker-weapons.md 1.2).
+/// its dispersion and queue keys (stalker-weapons.md 1.1, 1.2), with
+/// `[ranks_properties]`' dispersion keys.
 macro_rules! stalker_section {
     () => {
         concat!(
             "[stalker]\r\npanic_threshold = 0\r\nmovement_speeds = stalker_movement_speeds\r\n",
+            "disp_walk_stand = 8\r\ndisp_walk_crouch = 4\r\ndisp_run_stand = 14\r\ndisp_run_crouch = 6\r\ndisp_stand_stand = 4\r\ndisp_stand_crouch = 2\r\ndisp_stand_stand_zoom = 1.5\r\ndisp_stand_crouch_zoom = 1.25\r\n",
             "weapon_min_queue_size_far = 1\r\nweapon_max_queue_size_far = 6\r\n",
             "weapon_min_queue_interval_far = 500\r\nweapon_max_queue_interval_far = 1000\r\n",
             "weapon_min_queue_size_medium = 4\r\nweapon_max_queue_size_medium = 6\r\n",
             "weapon_min_queue_interval_medium = 500\r\nweapon_max_queue_interval_medium = 750\r\n",
             "weapon_min_queue_size_close = 4\r\nweapon_max_queue_size_close = 10\r\n",
             "weapon_min_queue_interval_close = 300\r\nweapon_max_queue_interval_close = 500\r\n",
-            movement_speeds!()
+            movement_speeds!(),
+            "[ranks_properties]\r\ndispersion_novice_k = 1.0\r\ndispersion_experienced_k = 0.1\r\n",
         )
     };
 }

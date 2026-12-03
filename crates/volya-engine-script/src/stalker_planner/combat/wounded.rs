@@ -3,8 +3,7 @@
 
 //! Killing wounded enemies (docs/behavior/stalker-combat.md 7): the inner
 //! planner `kill_wounded_enemy` (33) of the combat planner. What it reads
-//! of the coordinator's wounded list (8.5) is TODO(#1856): a script error;
-//! the kill action's test of the line of fire is TODO(#1132).
+//! of the coordinator's wounded list (8.5) is TODO(#1856): a script error.
 
 use std::cell::Cell;
 use std::rc::Rc;
@@ -126,7 +125,15 @@ fn kill(w: &Wounded, phase: Phase) -> Result<(), String> {
             w.c.look_at_object(SIGHT_OBJECT, enemy)?;
             w.finishing(FIRE1)?;
             if w.c.sees(enemy) {
-                return Err(unavailable("the line-of-fire test", "#1132"));
+                return Ok(());
+            }
+            let lof = w.c.st.line_of_fire()?;
+            let scripted = w.c.objects(|o| {
+                (o.get(w.c.id()).and_then(|x| x.movement.stalker.as_ref()))
+                    .is_some_and(|s| !s.motions.queue().is_empty())
+            });
+            if !(lof.enemy && (scripted || !lof.non_enemy)) {
+                return Ok(());
             }
             // The kill hit (EH 2), handed to the level as the scripts' hits
             // are; the bone the enemy's root bone (believed), the first.

@@ -77,8 +77,8 @@ const BLOODSUCKER: u16 = 50;
 const ZOMBIE: u16 = 60;
 
 const SYSTEM: &str = concat!(
-    "[stalker]\r\npanic_threshold = 0\r\nignore_monster_threshold = 0.25\r\nmax_ignore_distance = 7\r\n\
-movement_speeds = stalker_movement_speeds\r\neye_fov = 110\r\neye_range = 80\r\n\
+    "[ranks_properties]\r\ndispersion_novice_k = 1.0\r\ndispersion_experienced_k = 0.1\r\n[stalker]\r\npanic_threshold = 0\r\nignore_monster_threshold = 0.25\r\nmax_ignore_distance = 7\r\n\
+movement_speeds = stalker_movement_speeds\r\ndisp_walk_stand = 8\r\ndisp_walk_crouch = 4\r\ndisp_run_stand = 14\r\ndisp_run_crouch = 6\r\ndisp_stand_stand = 4\r\ndisp_stand_crouch = 2\r\ndisp_stand_stand_zoom = 1.5\r\ndisp_stand_crouch_zoom = 1.25\r\nweapon_min_queue_size_far = 1\r\nweapon_max_queue_size_far = 6\r\nweapon_min_queue_interval_far = 500\r\nweapon_max_queue_interval_far = 1000\r\nweapon_min_queue_size_medium = 4\r\nweapon_max_queue_size_medium = 6\r\nweapon_min_queue_interval_medium = 500\r\nweapon_max_queue_interval_medium = 750\r\nweapon_min_queue_size_close = 4\r\nweapon_max_queue_size_close = 10\r\nweapon_min_queue_interval_close = 300\r\nweapon_max_queue_interval_close = 500\r\neye_fov = 110\r\neye_range = 80\r\n\
 vision_free_section = vision_free\r\nvision_danger_section = vision_danger\r\n\
 DynamicObjectsCount = 32\r\n\
 [vision_free]\r\nmin_view_distance = 0.4\r\nmax_view_distance = 0.8\r\n\
@@ -431,7 +431,7 @@ eq(r:weapon_strapped(), false, "weapon_strapped")
 eq(r:weapon_unstrapped(), false, "weapon_unstrapped")
 eq(r:location_on_path(1, vector()), -1, "location_on_path")
 eq(r:accuracy(), -1, "accuracy")
-raises(function() return obj({TRADER}):accuracy() end, "TODO(#1132)", "the trader's accuracy")
+raises(function() return obj({TRADER}):accuracy() end, "TODO(#1912)", "the trader's accuracy")
 "#
         ),
     )?;

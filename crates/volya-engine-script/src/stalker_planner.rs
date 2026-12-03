@@ -30,6 +30,7 @@ use crate::action_planner::{
     WorldProperty, WorldState,
 };
 use crate::classes::EnginePart;
+use crate::game_object::item_handler::{self, HandlerContext};
 use crate::game_object::movement::{
     DEFAULT_INTERVAL, DEFAULT_QUEUE_SIZE, MovementRequest, ObjectTarget, SightRequest, StalkerParts,
 };
@@ -283,6 +284,11 @@ impl Stalker {
         }
     }
 
+    /// Its best weapon as last chosen (CH-20; `SI` 8.4), not renewed.
+    fn best_weapon(&self) -> Option<u16> {
+        (self.inventory.as_ref()).and_then(|ctx| inventory::weapon_choice(ctx, self.id).best)
+    }
+
     /// The item in its active slot.
     fn active_item(&self) -> Option<u16> {
         let inventories = self.inventories.borrow();
@@ -384,24 +390,73 @@ impl Stalker {
         self.parts(|s| s.motions.clear_animations())
     }
 
-    /// The item handler's target as `set_item(action, object)` sets it (X
-    /// 10.1). TODO(#1132): the handler follows nothing yet; the target is
-    /// kept.
-    fn set_item(&self, action: i32, object: Option<u16>) -> Result<(), String> {
-        self.parts(|s| {
-            s.object_target = Some(ObjectTarget {
-                action,
-                object,
-                queue: (DEFAULT_QUEUE_SIZE, DEFAULT_QUEUE_SIZE),
-                intervals: (DEFAULT_INTERVAL, DEFAULT_INTERVAL),
-            });
+    /// The handlers' context, when the physics state is registered.
+    fn handlers(&self) -> Option<HandlerContext> {
+        Some(HandlerContext {
+            objects: Rc::clone(&self.objects),
+            services: Rc::clone(&self.services),
+            physics: Rc::clone(self.physics.as_ref()?),
+            relations: self.relations.clone(),
         })
     }
 
+    /// Its line-of-fire test (CH-20 4.3), at most once per frame.
+    fn line_of_fire(&self) -> Result<volya_engine_core::stalker_weapons::LineOfFire, String> {
+        let h = (self.handlers()).ok_or("the line-of-fire test: no physics state")?;
+        Ok(h.line_of_fire(self.id, None))
+    }
+
+    /// Its item handler's goal (CH-20 2.2) with `queue` and `intervals`;
+    /// without the physics state only the target is kept.
+    fn item_goal(
+        &self,
+        action: i32,
+        object: Option<u16>,
+        queue: (i32, i32),
+        intervals: (u32, u32),
+    ) -> Result<(), String> {
+        let target = ObjectTarget {
+            action,
+            object,
+            queue,
+            intervals,
+        };
+        match self.handlers() {
+            Some(h) => h.set_goal(self.id, target),
+            None => self.parts(|s| s.object_target = Some(target)),
+        }
+    }
+
+    /// Its item handler's goal as `set_item(action, object)` sets it (X
+    /// 10.1).
+    fn set_item(&self, action: i32, object: Option<u16>) -> Result<(), String> {
+        self.item_goal(
+            action,
+            object,
+            (DEFAULT_QUEUE_SIZE, DEFAULT_QUEUE_SIZE),
+            (DEFAULT_INTERVAL, DEFAULT_INTERVAL),
+        )
+    }
+
     /// Whether its weapon is strapped, as `weapon_strapped()` answers (X
-    /// 10.2): never yet (TODO(#1132), as the member).
+    /// 10.2, [`item_handler::strapped`]).
     fn weapon_strapped(&self) -> bool {
-        false
+        let system = (self.physics.as_ref()).and_then(|p| p.borrow().system.clone());
+        let Some(system) = system else {
+            return false;
+        };
+        let objects = self.objects.borrow();
+        let Some(s) = objects
+            .get(self.id)
+            .and_then(|o| o.movement.stalker.as_ref())
+        else {
+            return false;
+        };
+        let mut inventories = self.inventories.borrow_mut();
+        let Some(owner) = inventories.owner_mut(self.id) else {
+            return false;
+        };
+        item_handler::strapped(&system, &s.handler, &mut owner.inventory).0
     }
 
     /// The brains' Lua side's operation `op` on it ([`BRAIN_ENTRY`]).
@@ -1124,8 +1179,8 @@ fn smart_terrain_task(st: &Stalker, start: &Cell<u32>, phase: Phase) -> Result<(
 /// recorded in `strap_time`. Each run: `action_no_alife` plays the humming
 /// sound kind (as `action_smart_terrain_task`); both ask the
 /// item handler for `idle` with the best weapon, renewed while alive,
-/// before the strap time, and for `strap` or `idle` from it on
-/// (TODO(#1132): no item handler yet).
+/// before the strap time, and from it on for `strap` with the best weapon
+/// when alive with one, else `idle` with no object.
 fn zone_puzzle(
     st: &Stalker,
     strap_time: &Cell<u32>,
@@ -1156,10 +1211,19 @@ fn zone_puzzle(
             if no_alife {
                 st.play_sound(stalker_sounds::HUMMING, HUMMING)?;
             }
-            if st.now() < strap_time.get() && st.alive()? {
-                st.renew_best_weapon()?;
+            let alive = st.alive()?;
+            if st.now() < strap_time.get() {
+                let best = if alive {
+                    st.renew_best_weapon()?
+                } else {
+                    st.best_weapon()
+                };
+                return st.set_item(OBJECT_IDLE, best);
             }
-            Ok(())
+            match st.best_weapon().filter(|_| alive) {
+                Some(best) => st.set_item(OBJECT_STRAP, Some(best)),
+                None => st.set_item(OBJECT_IDLE, None),
+            }
         }
         Phase::Finalize => Ok(()),
     }
@@ -1167,13 +1231,18 @@ fn zone_puzzle(
 
 /// 3.3, `action_gather_items`. Starting: no desired direction, level
 /// path, detail line, standing, walking, mental state danger; the sounds
-/// stopped (TODO(#1910)) and the item handler's request (TODO(#1132)).
+/// stopped (TODO(#1910)) and the item handler asked to hold the best
+/// weapon idle (believed, CH-20's request).
 /// Each run: with a chosen item, its level vertex and position as the
 /// targets; the sight updated (TODO(#1129)). Finishing: the desired
 /// position dropped; the sounds reset if alive (TODO(#1910)).
 fn gather_items(st: &Stalker, phase: Phase) -> Result<(), String> {
     match phase {
-        Phase::Initialize => st.start_targets(Some(LEVEL_PATH), MENTAL_DANGER),
+        Phase::Initialize => {
+            st.start_targets(Some(LEVEL_PATH), MENTAL_DANGER)?;
+            let best = st.best_weapon();
+            st.set_item(OBJECT_IDLE, best)
+        }
         Phase::Execute => {
             let Some(item) = st.choices()?.item else {
                 return Ok(());
@@ -1251,10 +1320,10 @@ fn build_anomaly_planner(
 
 /// 3.6, `detect_anomaly`. Starting: the sounds stopped (TODO(#1910)); its
 /// duration's end recorded in `until`; the throw target set 10 m ahead
-/// (CH-20's throw; TODO(#1132): no item handler yet). Each run: while the
-/// duration has not passed and no enemy is chosen, the item handler's idle
-/// request (TODO(#1132)); otherwise anomaly = false stored in the anomaly
-/// planner's set.
+/// (CH-20's throw, which no throw reads yet: TODO(#1901)). Each run: while
+/// the duration has not passed and no enemy is chosen, the item handler's
+/// idle request, whose object is not stated (TODO(#1903)); otherwise
+/// anomaly = false stored in the anomaly planner's set.
 fn detect_anomaly(
     st: &Stalker,
     own: &PropertyStorage,
@@ -1280,7 +1349,7 @@ fn detect_anomaly(
 /// 3.5, `get_out_of_anomaly`. Starting: the sounds stopped
 /// (TODO(#1910)); the sight update of 3.3 (TODO(#1129)); level path,
 /// detail line, standing, walking, mental state danger; the item handler's
-/// request (TODO(#1132)); anomaly = true stored in the anomaly planner's
+/// request, which is not stated (TODO(#1903)); anomaly = true stored in the anomaly planner's
 /// set. Each run: the same targets; every zone object it touches (1.2),
 /// radiation zones included, added to its in-restrictions by object id,
 /// then its destination requested from its own position and level vertex

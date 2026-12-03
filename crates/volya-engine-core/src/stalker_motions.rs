@@ -437,6 +437,9 @@ pub struct StalkerState {
     pub item: ActiveItem,
     /// The object handler's state number (X 10.2's numbers).
     pub object_handler_state: u32,
+    /// Functions are registered on its torso slot (3.3 step 2, 3.5: the
+    /// item handler's, stalker-weapons.md 3).
+    pub torso_registered: bool,
     pub critical_wound: Option<CriticalWound>,
     /// At least one of its sounds plays and none of
     /// `sound_running_in_danger` plays or is due (5).
@@ -460,6 +463,7 @@ impl Default for StalkerState {
             sight_turning: false,
             item: ActiveItem::None,
             object_handler_state: 0,
+            torso_registered: false,
             critical_wound: None,
             talking: false,
             speeds: [0.0; SPEEDS],
@@ -523,6 +527,9 @@ pub struct StalkerMotions {
     queue: Vec<ScriptAnimation>,
     /// A script animation ended since the last update (8.3).
     script_ended: bool,
+    /// The torso slot's end notifications since last taken (3.5), for the
+    /// functions registered on it.
+    torso_ends: u32,
     /// The look-back side kept (6.6: 0 `ls`, 1 `rs`) and time.
     look_back: Option<usize>,
     look_back_time: u32,
@@ -646,6 +653,9 @@ impl StalkerMotions {
     pub fn slot_ended(&mut self, slot: Slot, now: u32) {
         let s = &mut self.slots[slot as usize];
         s.current = false;
+        if slot == Slot::Torso {
+            self.torso_ends += 1;
+        }
         match slot {
             Slot::Torso if self.look_back.is_some() => {
                 self.look_back = None;
@@ -661,6 +671,12 @@ impl StalkerMotions {
             }
             _ => {}
         }
+    }
+
+    /// The torso slot's end notifications since the last call (3.5), each
+    /// to call the functions registered on it, in order.
+    pub fn take_torso_ends(&mut self) -> u32 {
+        std::mem::take(&mut self.torso_ends)
     }
 
     /// Hands the ends `model` reached to their slots (3.5).
@@ -689,9 +705,10 @@ impl StalkerMotions {
 
     /// 3.3 steps 2 – 4 of a stalker whose health is above 0 (3.2): the
     /// tracks update when the queue is not empty and `callback_set`
-    /// (callback 29 has a function; no functions are registered on the
-    /// slots, 3.5), then the script mode or the normal selection. `draw`
-    /// is the global generator (0 … 32,767).
+    /// (callback 29 has a function), or when functions are registered on
+    /// the torso slot (the state's mark; none are on the other slots,
+    /// 3.5), then the script mode or the normal selection. `draw` is the
+    /// global generator (0 … 32,767).
     pub fn update(
         &mut self,
         model: &mut AnimatedModel,
@@ -702,7 +719,7 @@ impl StalkerMotions {
     ) -> Result<Outcome, Fatal> {
         let mut out = Outcome::default();
         let now = clock.time_global;
-        if !self.queue.is_empty() && callback_set {
+        if (!self.queue.is_empty() && callback_set) || state.torso_registered {
             model.update_tracks(clock);
             self.take_notifications(model, now);
         }

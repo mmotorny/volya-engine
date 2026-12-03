@@ -46,6 +46,33 @@ pub enum PickShape {
     },
 }
 
+/// An object's skeleton collision form in its current pose (glows.md 5.1):
+/// its bounding sphere and its bones' shapes, in world space.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ObjectForm {
+    pub id: u16,
+    pub centre: Vec3,
+    pub radius: f32,
+    pub shapes: Vec<PickShape>,
+}
+
+impl ObjectForm {
+    /// The distance along the unit `dir` from `origin` of the ray's
+    /// nearest hit on the form within `length` (glows.md 5.1: through its
+    /// bounding sphere, then one of its shapes).
+    pub fn ray(&self, origin: Vec3, dir: Vec3, length: f32) -> Option<f32> {
+        ray_sphere(origin, dir, self.centre, self.radius)?;
+        (self.shapes.iter())
+            .filter_map(|s| s.ray(origin, dir))
+            .filter(|&d| d <= length)
+            .min_by(f32::total_cmp)
+    }
+}
+
+/// The skeleton forms of the level's characters, as last posed, shared
+/// with the scripts' level queries.
+pub type SharedForms = std::rc::Rc<std::cell::RefCell<Vec<ObjectForm>>>;
+
 impl PickShape {
     /// The shape's centre.
     pub fn centre(&self) -> Vec3 {

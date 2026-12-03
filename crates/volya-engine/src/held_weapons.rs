@@ -33,6 +33,9 @@ pub struct HeldWeapon {
     pub reloading: bool,
     /// A stalker holder's front script animation's flag *a* (4.1).
     pub front_a: bool,
+    /// A stalker holder's object handler's fact 2 (3; stalker-weapons.md
+    /// 3: its strapped mark).
+    pub fact_2: bool,
 }
 
 /// What the level keeps of the held weapons.

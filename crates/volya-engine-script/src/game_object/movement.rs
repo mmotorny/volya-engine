@@ -40,6 +40,9 @@ use volya_engine_core::stalker_movement::{
     Aim, DEFAULT_EXTRAPOLATE_LENGTH, GameVertex, Ground, Movement, MovementConfig, MovementSpeeds,
     PathPoint, Paths, PatrolState, Pending, Request, Sight, Situation, Walk, detail_path,
 };
+use volya_engine_core::stalker_weapons::item_handler::ItemHandler;
+use volya_engine_core::stalker_weapons::{LineOfFire, RankDispersion, StalkerWeaponKeys};
+use volya_engine_core::weapons::WeaponKind;
 use volya_engine_formats::game_graph::TerrainMask;
 use volya_engine_formats::patrol_path::{PatrolPath, PatrolPaths};
 
@@ -219,7 +222,21 @@ pub struct StalkerParts {
     pub motions: StalkerMotions,
     pub ignore_monster_threshold: f32,
     pub max_ignore_monster_distance: f32,
+    /// The last target `set_item` or the engine's actions gave its item
+    /// handler (10.1).
     pub object_target: Option<ObjectTarget>,
+    /// Its item handler (CH-20 2).
+    pub handler: ItemHandler,
+    /// Its section's dispersion and queue keys (CH-20 1.1, 1.2), read as
+    /// it loads; `None` without a system configuration.
+    pub weapon_keys: Option<StalkerWeaponKeys>,
+    /// Its dispersion factor *f* (CH-20 4.4), set from its character's
+    /// rank as it spawns; `None` without a system configuration or a
+    /// character.
+    pub dispersion_factor: Option<f32>,
+    /// Its line-of-fire test (CH-20 4.3) with the frame it ran in: at most
+    /// once per frame.
+    pub line_of_fire: Option<(u32, LineOfFire)>,
 }
 
 /// A fighter's parts (4, 5, 7.4).
@@ -372,11 +389,38 @@ pub(crate) fn load(o: &mut GameObject, system: Option<&Config>) -> Result<(), St
             );
             s.config = Some(std::rc::Rc::new(config));
             s.terrain = Some(online_terrain(system, &name, &o.custom_data));
+            // CH-20 1.1, 1.2: read at its reload.
+            s.weapon_keys =
+                Some(StalkerWeaponKeys::read(system, &name).map_err(|e| e.to_string())?);
         }
+        // CH-20 2.1: its item handler set up at its reinitialisation (our
+        // placement: as it loads).
+        s.handler.setup();
+        s.line_of_fire = None;
         let k = o.placement[2];
         s.movement.spawn(-k[0].atan2(k[2]));
     }
     sync_headings(o);
+    Ok(())
+}
+
+/// A stalker's dispersion factor (CH-20 4.4), set as it spawns from its
+/// character's rank, after its values come online (script API Q 2.1):
+/// none without a character; `[ranks_properties]`' keys read without a
+/// presence test.
+pub(crate) fn set_dispersion_factor(o: &mut GameObject, system: &Config) -> Result<(), String> {
+    let rank = o.relations.character.map(|c| c.rank);
+    let Some(s) = o.movement.stalker.as_mut() else {
+        return Ok(());
+    };
+    s.dispersion_factor = match rank {
+        Some(r) => Some(
+            RankDispersion::read(system)
+                .map_err(|e| e.to_string())?
+                .factor(r),
+        ),
+        None => None,
+    };
     Ok(())
 }
 
@@ -861,6 +905,27 @@ fn restrictions(class: EngineClass, ctx: &Context) -> EngineClass {
     })
 }
 
+/// A stalker's `weapon_strapped()` and `weapon_unstrapped()` (10.2,
+/// [`super::item_handler::strapped`]); `None` for another object, which
+/// answers false to both.
+fn strapped_answers(c: &mut Call) -> Result<Option<(bool, bool)>, String> {
+    let system = c.ctx.physics.borrow().system.clone();
+    let inventories = c.objects.inventories();
+    let id = c.id;
+    let Some(s) = stalker(c)? else {
+        return Ok(None);
+    };
+    let mut inventories = inventories.borrow_mut();
+    let Some(owner) = inventories.owner_mut(id) else {
+        return Ok(Some((false, true)));
+    };
+    Ok(Some(match &system {
+        Some(system) => super::item_handler::strapped(system, &s.handler, &mut owner.inventory),
+        // Without a system configuration no weapon can be strapped.
+        None => (false, true),
+    }))
+}
+
 /// The player, alive and the level's controlled object (10.4; TODO(#1057):
 /// no vehicles, so the player is always the controlled object).
 fn controlled_player(c: &Call) -> Option<u16> {
@@ -894,34 +959,54 @@ fn items(class: EngineClass, ctx: &Context) -> EngineClass {
             0..=3 => DEFAULT_INTERVAL,
             _ => to_bits32(c.number(3)?) as u32,
         };
-        // TODO(#1132): the handler's states, the strapping replacement and
-        // the weapon's fire queue are CH-20's: the target is kept.
-        if let Some(s) = stalker(c)? {
-            s.object_target = Some(ObjectTarget {
-                action,
-                object,
-                queue: (queue_size, queue_size),
-                intervals: (interval, interval),
-            });
+        if stalker(c)?.is_none() {
+            return none();
+        }
+        let system = c.ctx.physics.borrow().system.clone();
+        let now = c.ctx.services.borrow().device.time_global();
+        let target = ObjectTarget {
+            action,
+            object,
+            queue: (queue_size, queue_size),
+            intervals: (interval, interval),
+        };
+        let id = c.id;
+        super::item_handler::set_goal_in(c.objects, system.as_deref(), now, id, target)?;
+        none()
+    });
+    // A weapon with a magazine (a weapon but the knife) takes it as its
+    // fire queue size (CH-20 2.2, WF 5).
+    let class = member(class, ctx, "set_queue_size", |c| {
+        let n = to_bits32(c.number(0)?);
+        let inventories = c.objects.inventories();
+        let mut inventories = inventories.borrow_mut();
+        let weapon = (inventories.item_mut(c.id)).and_then(|i| i.weapon.as_mut());
+        if let Some(w) = weapon.filter(|w| w.kind != WeaponKind::Knife) {
+            w.trigger.queue = n;
         }
         none()
     });
-    // TODO(#1132): which weapons have a magazine is CH-20's: none here.
-    let class = member(class, ctx, "set_queue_size", |c| {
-        c.number(0)?;
-        none()
+    let class = member(class, ctx, "weapon_strapped", |c| {
+        Ok(boolean(strapped_answers(c)?.is_some_and(|(s, _)| s)))
     });
-    // TODO(#1132): the active item is script API S's: none, so neither
-    // answers for a strappable weapon.
-    let class = member(class, ctx, "weapon_strapped", |_| Ok(boolean(false)));
     let class = member(class, ctx, "weapon_unstrapped", |c| {
-        Ok(boolean(c.object()?.movement.stalker.is_some()))
+        Ok(boolean(strapped_answers(c)?.is_some_and(|(_, u)| u)))
     });
     let class = member(class, ctx, "accuracy", |c| {
         if !c.object()?.kinds.has(Kinds::INVENTORY_OWNER) {
             return Ok(number(-1));
         }
-        Err(unavailable(c, 1132))
+        let inventories = c.objects.inventories();
+        let inventories = inventories.borrow();
+        let inventory = inventories.owner(c.id).map(|o| &o.inventory);
+        // Another inventory owner's accuracy is not CH-20's; a stalker's
+        // needs its keys (a system configuration) and its character.
+        let answer = (c.object()?.movement.stalker.as_ref())
+            .and_then(|s| super::item_handler::accuracy(s, inventory));
+        match answer {
+            Some(a) => Ok(number(a)),
+            None => Err(unavailable(c, 1912)),
+        }
     });
     let class = member(class, ctx, "add_animation", |c| {
         let name = c.text(0)?;
@@ -1597,22 +1682,42 @@ impl Scripts {
         paused: bool,
         bodies: &mut dyn StalkerBodies,
     ) -> Result<(), String> {
-        if let Some(basics) = self.game_object_state.as_ref() {
-            let mut objects = basics.objects.borrow_mut();
-            let last = objects.movement_frame_at.replace(now);
-            if !paused && last != Some(now) {
-                return objects.client_updates(now, bodies);
+        let Some(basics) = self.game_object_state.as_ref() else {
+            return Ok(());
+        };
+        let objects = std::rc::Rc::clone(&basics.objects);
+        let last = objects.borrow_mut().movement_frame_at.replace(now);
+        if paused || last == Some(now) {
+            return Ok(());
+        }
+        let order = objects.borrow_mut().client_update_order(bodies)?;
+        let handlers = self.handler_context();
+        for id in order {
+            // A stalker's item handler, first thing in its client update
+            // (stalker-weapons.md 2.1).
+            if let Some(h) = &handlers {
+                h.update(id, false)?;
             }
+            objects.borrow_mut().client_update(id, now, bodies)?;
         }
         Ok(())
     }
 }
 
+/// The torso slot's end notifications (stalker-motions.md 3.5) handed to
+/// the functions stalker `s`'s item handler registered on it
+/// (stalker-weapons.md 3).
+fn torso_ends(s: &mut StalkerParts) {
+    for _ in 0..s.motions.take_torso_ends() {
+        s.handler.torso_ended();
+    }
+}
+
 /// What the stalker motion update reads of stalker `o` (stalker-motions.md
 /// 1): its current states and its body's and head's headings as the
-/// engine keeps them.
-// TODO(#1524): the speed table's entries. TODO(#1132):
-// the item in hand and the object handler are CH-20's: none. TODO(#1249):
+/// engine keeps them; the item in hand and the item handler are the
+/// caller's (CH-20).
+// TODO(#1524): the speed table's entries. TODO(#1249):
 // no critical wound (CH-21). TODO(#1248): silent for the head (CH-25).
 fn stalker_state(o: &GameObject) -> StalkerState {
     let states = o.movement.stalker.as_ref().map(|s| s.current);
@@ -1688,27 +1793,43 @@ impl Scripts {
                 return Ok(None);
             };
             s.motions.notified(notified, clock.time_global);
-            s.motions
-                .take_script_animation_end(model, clock.time_global)
+            let ended = s
+                .motions
+                .take_script_animation_end(model, clock.time_global);
+            torso_ends(s);
+            ended
         };
         if ended {
             self.raise(id, &super::callbacks::ObjectEvent::ScriptAnimation)?;
         }
         let callback_set = self.has_callback(id, 29)?;
+        let system = self.physics_state()?.borrow().system.clone();
         let mut objects = objects.borrow_mut();
+        let inventories = objects.inventories();
         let Some(o) = objects.get_mut(id).filter(|o| alive(o)) else {
             return Ok(None);
         };
-        let state = stalker_state(o);
+        let mut state = stalker_state(o);
         let Some(s) = o.movement.stalker.as_mut() else {
             return Ok(None);
         };
+        // CH-20: the item in its active slot and its item handler.
+        let fatal = |message: String| crate::Error {
+            kind: crate::ErrorKind::Fatal,
+            message,
+        };
+        if let Some(system) = &system
+            && let Some(owner) = inventories.borrow_mut().owner_mut(id)
+        {
+            state.item = super::item_handler::active_item(system, &s.handler, &mut owner.inventory)
+                .map_err(fatal)?;
+        }
+        state.object_handler_state = s.handler.state().unwrap_or(0);
+        state.torso_registered = s.handler.torso_registered();
         let out = (s.motions)
             .update(model, &state, callback_set, clock, draw)
-            .map_err(|e| crate::Error {
-                kind: crate::ErrorKind::Fatal,
-                message: e.to_string(),
-            })?;
+            .map_err(|e| fatal(e.to_string()))?;
+        torso_ends(s);
         if let Some(yaw) = out.body_target_yaw {
             s.movement.body.target_heading = yaw;
             if let Some(f) = o.fighter.as_mut() {
