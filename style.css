@@ -1,0 +1,1368 @@
+/* SPDX-FileCopyrightText: 2026 Maksym Motorny */
+/* SPDX-License-Identifier: BSD-3-Clause */
+
+/* The app's own screens follow the logo: a blueprint. Navy paper with a
+   two-level grid, white line work, light-blue annotations. */
+
+:root {
+  --navy-1: #163f7e;
+  --navy-2: #0f2f63;
+  --navy-3: #0a2147;
+  --line: #9fcbfa;
+  --ink: #f2f8ff;
+  --ink-2: #b9d3ef;
+  --ink-3: #7fa3cc;
+  --panel: rgba(8, 26, 58, 0.62);
+  --panel-edge: rgba(159, 203, 250, 0.22);
+  --danger: #ff9b8f;
+  --radius: 16px;
+  --mono: ui-monospace, "SF Mono", Menlo, Consolas, monospace;
+  color-scheme: dark;
+}
+
+[hidden] {
+  display: none !important;
+}
+
+html {
+  min-height: 100%;
+  /* The page's colour at its top edge: iOS 26 tints the status bar from the
+     background colour (it ignores theme-color and draws no page content
+     there), so this keeps the bar continuous with the blueprint below. */
+  background-color: #103266;
+  /* Grid lines: fine every 24 px, main every 96 px; then the paper. */
+  background-image:
+    linear-gradient(rgba(159, 203, 250, 0.11) 1px, transparent 1px),
+    linear-gradient(90deg, rgba(159, 203, 250, 0.11) 1px, transparent 1px),
+    linear-gradient(rgba(159, 203, 250, 0.045) 1px, transparent 1px),
+    linear-gradient(90deg, rgba(159, 203, 250, 0.045) 1px, transparent 1px),
+    radial-gradient(ellipse at 50% 30%, var(--navy-1), var(--navy-2) 55%, var(--navy-3));
+  background-size: 96px 96px, 96px 96px, 24px 24px, 24px 24px, 100% 100%;
+  background-position: center top;
+  background-attachment: fixed;
+}
+
+body {
+  margin: 0;
+  color: var(--ink);
+  font: 16px/1.5 system-ui, -apple-system, "Segoe UI", sans-serif;
+  -webkit-font-smoothing: antialiased;
+  -webkit-text-size-adjust: 100%;
+}
+
+/* No browser zoom anywhere (zoom.js): every element pans but never zooms
+   (WebKit resets touch-action at scroll containers, so not only the root).
+   A page zoomed anyway pans and zooms until back at scale 1. */
+* {
+  touch-action: pan-x pan-y;
+}
+
+html[data-zoomed],
+html[data-zoomed] * {
+  touch-action: manipulation !important;
+}
+
+/* The engine owns the screen and its input (input.js): no page gestures,
+   on every element (each sets its own, as above), and no scroll container or
+   iOS rubber-band overscroll. */
+html[data-engine-input],
+html[data-engine-input] * {
+  touch-action: none;
+}
+
+html[data-engine-input],
+html[data-engine-input] body {
+  overflow: hidden;
+  overscroll-behavior: none;
+}
+
+html[data-engine-input] {
+  /* The engine draws its own cursor. */
+  cursor: none;
+  user-select: none;
+  -webkit-user-select: none;
+  -webkit-touch-callout: none;
+}
+
+/* What holds the game's picture, padded by the physical safe-area insets so
+   input.js can read resolved CSS pixel insets on resize without layout reads
+   on pointermove. */
+#screen {
+  position: fixed;
+  inset: 0;
+  box-sizing: border-box;
+  padding: env(safe-area-inset-top) env(safe-area-inset-right) env(safe-area-inset-bottom) env(safe-area-inset-left);
+  pointer-events: none;
+}
+
+canvas#view {
+  position: fixed;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  display: block;
+  pointer-events: none;
+  /* Shown only while the engine owns the screen; the page's own interface
+     shows the blueprint background. Hidden, it keeps its size and the
+     engine keeps rendering. */
+  visibility: hidden;
+}
+
+html[data-engine-input] canvas#view {
+  visibility: visible;
+}
+
+/* The game is drawn in landscape: on an upright phone (iOS lets web apps
+   neither lock nor request an orientation) the canvas is laid out
+   landscape and turned 90° clockwise, so the engine sees a landscape size.
+   input.js turns positions back. */
+@media (orientation: portrait) and (pointer: coarse) {
+  canvas#view {
+    inset: auto;
+    top: 50%;
+    left: 50%;
+    width: 100vh;
+    height: 100vw;
+    width: 100dvh;
+    height: 100dvw;
+    transform: translate(-50%, -50%) rotate(90deg);
+  }
+}
+
+/* The text entry for the save screen's name field on touch screens
+   (text-entry.js, #94): laid out as the canvas, an unseen input over the
+   field the engine draws, never taking taps itself (the cursor clicks the
+   field, #108). 16 px text: iOS zooms into smaller fields on focus
+   (believed). */
+#text-entry {
+  position: fixed;
+  inset: 0;
+  z-index: 1;
+  pointer-events: none;
+}
+
+@media (orientation: portrait) and (pointer: coarse) {
+  #text-entry {
+    inset: auto;
+    top: 50%;
+    left: 50%;
+    width: 100vh;
+    height: 100vw;
+    width: 100dvh;
+    height: 100dvw;
+    transform: translate(-50%, -50%) rotate(90deg);
+  }
+}
+
+#text-entry input {
+  position: absolute;
+  box-sizing: border-box;
+  margin: 0;
+  padding: 0;
+  border: none;
+  outline: none;
+  background: transparent;
+  color: transparent;
+  caret-color: transparent;
+  font-size: 16px;
+  pointer-events: none;
+}
+
+/* The console's unseen input (console-entry.js), centred in the upper half so
+   mobile browsers never scroll the viewport to clear the status bar or
+   keyboard on focus; 16 px text, as the save field's. */
+#console-entry {
+  position: fixed;
+  left: 50%;
+  top: 35%;
+  width: 1px;
+  height: 1px;
+  box-sizing: border-box;
+  margin: 0;
+  padding: 0;
+  border: none;
+  outline: none;
+  background: transparent;
+  color: transparent;
+  caret-color: transparent;
+  font-size: 16px;
+  opacity: 0;
+  pointer-events: none;
+  /* WebKit edits no text where selection is off (believed). */
+  -webkit-user-select: text;
+  user-select: text;
+}
+
+/* The offer of full screen with Keyboard Lock in the level (fullscreen.js,
+   #85): small, in the top right corner over the game, with the system
+   pointer showing while it does (the engine draws none in the level). */
+html[data-engine-input][data-offer] {
+  cursor: auto;
+}
+
+.fullscreen-offer {
+  position: fixed;
+  padding-right: 2.5rem;
+  top: 16px;
+  right: 16px;
+  z-index: 2;
+  box-sizing: border-box;
+  max-width: 17rem;
+  padding: 0.75rem 0.9rem;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 0.5rem;
+  border: 1px solid var(--panel-edge);
+  border-radius: 12px;
+  background: var(--panel);
+  -webkit-backdrop-filter: blur(8px);
+  backdrop-filter: blur(8px);
+  font-size: 0.875rem;
+  line-height: 1.4;
+  user-select: none;
+}
+
+.fullscreen-offer p {
+  margin: 0;
+  color: var(--ink-2);
+}
+
+.fullscreen-offer button {
+  min-height: 36px;
+}
+
+/* Its close control, in the corner. */
+.fullscreen-offer button.close {
+  position: absolute;
+  top: 4px;
+  right: 4px;
+  min-height: 0;
+  width: 32px;
+  height: 32px;
+  padding: 0;
+  border: none;
+  border-radius: 8px;
+  background: transparent;
+  color: var(--ink-2);
+  font-size: 1.25rem;
+  line-height: 1;
+}
+
+.fullscreen-offer p {
+  padding-right: 0.5rem;
+}
+
+main {
+  position: relative;
+  box-sizing: border-box;
+  min-height: 100vh;
+  min-height: 100dvh;
+  max-width: 34rem;
+  margin: 0 auto;
+  display: flex;
+  flex-direction: column;
+  gap: 1.25rem;
+  padding: calc(env(safe-area-inset-top) + 2rem) calc(env(safe-area-inset-right) + 1.25rem)
+    calc(env(safe-area-inset-bottom) + 1.25rem) calc(env(safe-area-inset-left) + 1.25rem);
+}
+
+/* Brand: the project's logo (docs/logo.svg's drawing and wordmark, without
+   its tile) straight on the page's blueprint. */
+.brand {
+  display: flex;
+  justify-content: center;
+  margin-bottom: 0.25rem;
+}
+
+.brand h1 {
+  margin: 0;
+  line-height: 0;
+}
+
+.brand .logo {
+  display: block;
+  width: min(46vw, 200px);
+  height: auto;
+}
+
+/* The compact lockup, for short screens: the drawing beside the wordmark. */
+.brand .lockup {
+  display: none;
+  align-items: center;
+  gap: 0.9rem;
+}
+
+.brand .lockup img:first-child {
+  height: 56px;
+}
+
+.brand .lockup img:last-child {
+  height: 18px;
+}
+
+/* Deeper screens (Settings, Licences): the logo is Home's; the compact
+   lockup on top is the way Home (game-ui.js), on every device. */
+html[data-screen] .brand {
+  justify-content: flex-start;
+  margin-bottom: 0.25rem;
+  border-radius: 8px;
+  cursor: pointer;
+}
+
+html[data-screen] .brand:focus-visible {
+  outline: 2px solid var(--line);
+  outline-offset: 4px;
+}
+
+html[data-screen] .brand .logo {
+  display: none;
+}
+
+html[data-screen] .brand .lockup {
+  display: flex;
+}
+
+/* Moving between screens: a short slide, forward into deeper screens and
+   back out of them (navigate() in game-ui.js). */
+::view-transition-old(root),
+::view-transition-new(root) {
+  animation-duration: 0.24s;
+  animation-timing-function: cubic-bezier(0.2, 0, 0, 1);
+}
+
+html[data-nav="forward"]::view-transition-old(root) {
+  animation-name: slide-out-left;
+}
+
+html[data-nav="forward"]::view-transition-new(root) {
+  animation-name: slide-in-right;
+}
+
+html[data-nav="back"]::view-transition-old(root) {
+  animation-name: slide-out-right;
+}
+
+html[data-nav="back"]::view-transition-new(root) {
+  animation-name: slide-in-left;
+}
+
+@keyframes slide-in-right {
+  from {
+    transform: translateX(30%);
+    opacity: 0;
+  }
+}
+
+@keyframes slide-out-left {
+  to {
+    transform: translateX(-30%);
+    opacity: 0;
+  }
+}
+
+@keyframes slide-in-left {
+  from {
+    transform: translateX(-30%);
+    opacity: 0;
+  }
+}
+
+@keyframes slide-out-right {
+  to {
+    transform: translateX(30%);
+    opacity: 0;
+  }
+}
+
+/* Footer: the version line, a drawing's title-block note, and the links. */
+footer {
+  margin-top: auto;
+  padding-top: 1rem;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 0.5rem;
+}
+
+/* The links' line: the source and Licences, a dot between them. */
+footer .links {
+  margin: 0;
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  align-items: center;
+  gap: 0.25rem;
+  font-size: 0.8125rem;
+  color: var(--ink-3);
+}
+
+footer .licences-part {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.25rem;
+}
+
+footer .licences-part[hidden] {
+  display: none;
+}
+
+footer .links a {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.45rem;
+  min-height: 32px;
+  padding: 0 0.75rem;
+  border-radius: 999px;
+  color: var(--ink-2);
+  text-decoration: none;
+  transition: color 0.15s, background-color 0.15s;
+}
+
+footer .links svg {
+  width: 16px;
+  height: 16px;
+}
+
+footer .links a:hover {
+  color: var(--ink);
+  background: rgba(159, 203, 250, 0.1);
+}
+
+footer .links a:focus-visible {
+  outline: 2px solid var(--line);
+  outline-offset: 2px;
+}
+
+#status {
+  margin: 0;
+  text-align: center;
+  font: 12px/1.4 var(--mono);
+  letter-spacing: 0.04em;
+  color: var(--ink-3);
+}
+
+#status[data-state="error"] {
+  color: var(--danger);
+}
+
+#game {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  gap: 1rem;
+}
+
+/* Secondary actions: at the bottom, away from Play, as wide as its panel's
+   content (Play's width). */
+#game .bottom {
+  margin-top: auto;
+  padding: 0 1.25rem;
+  display: flex;
+  flex-direction: column;
+  gap: 0.75rem;
+}
+
+.screen-head {
+  display: flex;
+  align-items: center;
+  gap: 0.75rem;
+}
+
+.screen-head h2 {
+  margin: 0;
+  font-size: 1.25rem;
+  font-weight: 650;
+}
+
+button.back {
+  padding: 0 0.9rem;
+}
+
+/* Licences' text: the notices as written, wrapped to the column (no
+   sideways scrolling on a phone), selectable, scrolled with the page. */
+.panel.notices pre {
+  margin: 0;
+  font: 0.75rem/1.55 var(--mono);
+  color: var(--ink-2);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  -webkit-user-select: text;
+  user-select: text;
+}
+
+.panel.notices .note {
+  margin-top: 0 !important;
+}
+
+.panel.notices button {
+  margin-top: 0.75rem;
+}
+
+.panel .value {
+  margin: 0 0 0.25rem;
+  color: var(--ink);
+  font-weight: 600;
+}
+
+/* A setting with its explanation; the whole row toggles. */
+.switch {
+  display: flex;
+  align-items: flex-start;
+  gap: 0.75rem;
+  margin: 1rem 0 0.5rem;
+  cursor: pointer;
+}
+
+.switch input {
+  flex: none;
+  width: 1.25rem;
+  height: 1.25rem;
+  margin: 0.15rem 0 0;
+  accent-color: var(--ink);
+}
+
+.switch span {
+  display: flex;
+  flex-direction: column;
+  gap: 0.15rem;
+}
+
+.switch small {
+  font-size: 0.875rem;
+  color: var(--ink-3);
+}
+
+.panel .wide:not([hidden]) {
+  margin-top: 0.75rem;
+}
+
+/* VR settings sliders in Settings (#1308, #1310). */
+.vr-setting + .vr-setting {
+  margin-top: 0.9rem;
+  padding-top: 0.85rem;
+  border-top: 1px solid rgba(159, 203, 250, 0.16);
+}
+
+.vr-setting-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 0.75rem;
+  margin: 0.25rem 0 0.15rem;
+}
+
+.vr-setting-head strong {
+  color: var(--ink);
+  font-weight: 600;
+}
+
+.vr-setting-value {
+  font: 500 0.875rem/1.4 var(--mono);
+  font-variant-numeric: tabular-nums;
+  color: #f5c26b;
+}
+
+.vr-setting-slider {
+  --vr-pct: 25%;
+  -webkit-appearance: none;
+  appearance: none;
+  box-sizing: border-box;
+  display: block;
+  width: 100%;
+  height: 44px;
+  margin: 0;
+  padding: 0;
+  border: none;
+  background: transparent;
+  accent-color: #f5c26b;
+  cursor: pointer;
+  -webkit-tap-highlight-color: transparent;
+}
+
+.vr-setting-slider:focus {
+  outline: none;
+}
+
+.vr-setting-slider::-webkit-slider-runnable-track {
+  height: 6px;
+  border-radius: 999px;
+  background: linear-gradient(
+    90deg,
+    #f5c26b 0 var(--vr-pct),
+    rgba(4, 14, 34, 0.65) var(--vr-pct) 100%
+  );
+  box-shadow: inset 0 0 0 1px rgba(159, 203, 250, 0.24);
+}
+
+.vr-setting-slider::-webkit-slider-thumb {
+  -webkit-appearance: none;
+  appearance: none;
+  box-sizing: border-box;
+  width: 20px;
+  height: 20px;
+  margin-top: -7px;
+  border: 2px solid var(--navy-3);
+  border-radius: 50%;
+  background: #f5c26b;
+  box-shadow: 0 2px 6px rgba(4, 14, 34, 0.55);
+  transition: transform 0.1s, background-color 0.15s, box-shadow 0.15s;
+}
+
+.vr-setting-slider:hover::-webkit-slider-thumb {
+  background: #ffd285;
+}
+
+.vr-setting-slider:active::-webkit-slider-thumb {
+  transform: scale(1.08);
+}
+
+.vr-setting-slider:focus-visible::-webkit-slider-thumb {
+  box-shadow: 0 0 0 2px var(--navy-3), 0 0 0 4px var(--line);
+}
+
+.vr-setting-slider::-moz-range-track {
+  height: 6px;
+  border-radius: 999px;
+  background: linear-gradient(
+    90deg,
+    #f5c26b 0 var(--vr-pct),
+    rgba(4, 14, 34, 0.65) var(--vr-pct) 100%
+  );
+  box-shadow: inset 0 0 0 1px rgba(159, 203, 250, 0.24);
+}
+
+.vr-setting-slider::-moz-range-thumb {
+  box-sizing: border-box;
+  width: 20px;
+  height: 20px;
+  border: 2px solid var(--navy-3);
+  border-radius: 50%;
+  background: #f5c26b;
+  box-shadow: 0 2px 6px rgba(4, 14, 34, 0.55);
+  transition: transform 0.1s, background-color 0.15s, box-shadow 0.15s;
+}
+
+.vr-setting-slider:focus-visible::-moz-range-thumb {
+  box-shadow: 0 0 0 2px var(--navy-3), 0 0 0 4px var(--line);
+}
+
+.panel .vr-setting-slider + .note,
+.panel .vr-setting-options + .note {
+  margin-top: 0.35rem !important;
+}
+
+.vr-setting-options {
+  display: grid;
+  grid-auto-flow: column;
+  grid-auto-columns: minmax(0, 1fr);
+  gap: 4px;
+  margin: 0.45rem 0 0.1rem;
+  padding: 3px;
+  border-radius: 12px;
+  background: rgba(4, 14, 34, 0.55);
+  box-shadow: inset 0 0 0 1px rgba(159, 203, 250, 0.22);
+}
+
+.vr-setting-option {
+  position: relative;
+  box-sizing: border-box;
+  display: grid;
+  place-items: center;
+  min-height: 44px;
+  padding: 0 0.4rem;
+  border: 1px solid transparent;
+  border-radius: 9px;
+  color: var(--ink-2);
+  font-size: 0.875rem;
+  font-weight: 600;
+  white-space: nowrap;
+  cursor: pointer;
+  user-select: none;
+  -webkit-user-select: none;
+  -webkit-tap-highlight-color: transparent;
+  transition: background-color 0.15s, border-color 0.15s, color 0.15s;
+}
+
+.vr-setting-option:hover:not(:has(> input:checked)) {
+  color: var(--ink);
+  background: rgba(159, 203, 250, 0.12);
+}
+
+.vr-setting-option:has(> input:checked) {
+  color: var(--ink);
+  background: rgba(245, 194, 107, 0.14);
+  border-color: #f5c26b;
+}
+
+.vr-setting-option:has(> input:focus-visible) {
+  outline: 2px solid var(--line);
+  outline-offset: 1px;
+}
+
+.vr-setting-option > input[type="radio"] {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  margin: 0;
+  opacity: 0;
+  cursor: pointer;
+}
+
+/* Irreversible actions, set apart as on GitHub. */
+.panel.danger-zone {
+  border-color: rgba(255, 155, 143, 0.55);
+}
+
+.panel.danger-zone .label {
+  color: var(--danger);
+}
+
+.panel.danger-zone .danger-item + .danger-item {
+  margin-top: 1.25rem;
+  padding-top: 1.25rem;
+  border-top: 1px solid rgba(255, 155, 143, 0.25);
+}
+
+/* An action's outcome, focused for screen readers and the keyboard only. */
+.danger-item [role="status"]:focus {
+  outline: none;
+}
+
+/* A confirmation in place of the control that asked for it. */
+.callout.confirm {
+  margin-bottom: 0;
+}
+
+.confirm-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.75rem;
+  margin-top: 0.5rem;
+}
+
+.panel .confirm-actions button.danger.filled {
+  margin-top: 0;
+}
+
+/* Settings' actions sit at their content's width, one below the other. */
+.panel button.panel-action {
+  margin-top: 0.75rem;
+}
+
+.panel button.panel-action:not([hidden]) {
+  display: block;
+}
+
+button.danger.filled {
+  margin-top: 0.75rem;
+  background: #c4382c;
+  border-color: #c4382c;
+  color: #fff;
+  font-weight: 650;
+}
+
+button.danger.filled:hover:not(:disabled) {
+  background: #d8483b;
+  border-color: #d8483b;
+}
+
+.panel {
+  background: var(--panel);
+  border: 1px solid var(--panel-edge);
+  border-radius: var(--radius);
+  padding: 1.25rem;
+  -webkit-backdrop-filter: blur(12px);
+  backdrop-filter: blur(12px);
+}
+
+/* Small uppercase captions, like a drawing's annotations. */
+.label {
+  margin: 0 0 0.75rem;
+  font-size: 0.75rem;
+  font-weight: 600;
+  letter-spacing: 0.14em;
+  text-transform: uppercase;
+  color: var(--ink-3);
+}
+
+.panel h2 {
+  margin: 0 0 0.5rem;
+  font-size: 1.25rem;
+  font-weight: 650;
+}
+
+.panel p {
+  margin: 0 0 0.75rem;
+  color: var(--ink-2);
+}
+
+.panel p:last-child,
+.panel p:has(+ .log-status-line) {
+  margin-bottom: 0;
+}
+
+.panel .log-status-line {
+  margin: 0.65rem 0 0;
+  font-size: 0.875rem;
+  line-height: 1.4;
+  color: var(--ink);
+}
+
+.panel .log-status-line[data-state="idle"] {
+  color: var(--ink-3);
+}
+
+.panel .log-status-line:is([data-state="sending"], [data-state="sent"], [data-state="waiting"]) {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+  font-weight: 500;
+}
+
+.panel .log-status-line:is([data-state="sending"], [data-state="sent"], [data-state="waiting"])::before {
+  content: "";
+  flex: none;
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+}
+
+.panel .log-status-line[data-state="sending"]::before {
+  background: #f5c26b;
+  box-shadow: 0 0 0 3px rgba(245, 194, 107, 0.2);
+  animation: log-status-pulse 1.2s ease-in-out infinite;
+}
+
+.panel .log-status-line[data-state="sent"]::before {
+  background: #5bd694;
+  box-shadow: 0 0 0 3px rgba(91, 214, 148, 0.18);
+}
+
+.panel .log-status-line[data-state="waiting"] {
+  color: #f5c26b;
+}
+
+.panel .log-status-line[data-state="waiting"]::before {
+  background: #f5c26b;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .panel .log-status-line[data-state="sending"]::before {
+    animation: none;
+  }
+}
+
+@keyframes log-status-pulse {
+  0%,
+  100% {
+    opacity: 1;
+  }
+  50% {
+    opacity: 0.38;
+  }
+}
+
+/* The player's own game's splash picture across the top of the Ready panel,
+   whole, fading into it. Relative without clipping so Play's launch-mode menu
+   opens cleanly over the panel's bottom edge (#1295, #1305). */
+.panel.ready {
+  position: relative;
+  z-index: 1;
+}
+
+.panel.ready .cover {
+  display: block;
+  width: calc(100% + 2.5rem);
+  height: auto;
+  margin: -1.25rem -1.25rem 1rem;
+  border-radius: calc(var(--radius) - 1px) calc(var(--radius) - 1px) 0 0;
+  -webkit-mask-image: linear-gradient(#000 55%, transparent);
+  mask-image: linear-gradient(#000 55%, transparent);
+}
+
+/* A warning inside a panel: what happened and what to do. */
+.callout {
+  display: flex;
+  flex-direction: column;
+  gap: 0.25rem;
+  margin: 0.75rem 0;
+  padding: 0.75rem 0.9rem;
+  border-left: 3px solid #f5c26b;
+  border-radius: 8px;
+  background: rgba(245, 194, 107, 0.1);
+  font-size: 0.9rem;
+  color: var(--ink-2);
+}
+
+.callout > strong {
+  color: #f5c26b;
+  font-weight: 650;
+}
+
+.callout.problem {
+  border-left-color: var(--danger);
+  background: rgba(255, 155, 143, 0.1);
+}
+
+.callout.problem > strong {
+  color: var(--danger);
+}
+
+.game-title {
+  margin: 0 0 1rem;
+  font-size: 1.125rem;
+  font-weight: 600;
+  color: var(--ink);
+}
+
+button {
+  font: inherit;
+  color: var(--ink);
+  background: rgba(159, 203, 250, 0.08);
+  border: 1px solid var(--panel-edge);
+  border-radius: 12px;
+  min-height: 44px;
+  padding: 0 1.1rem;
+  cursor: pointer;
+  -webkit-tap-highlight-color: transparent;
+  transition: background-color 0.15s, border-color 0.15s, transform 0.1s;
+}
+
+button:hover:not(:disabled) {
+  background: rgba(159, 203, 250, 0.16);
+  border-color: rgba(159, 203, 250, 0.45);
+}
+
+button:active:not(:disabled) {
+  transform: scale(0.98);
+}
+
+button:focus-visible {
+  outline: 2px solid var(--line);
+  outline-offset: 2px;
+}
+
+button:disabled {
+  opacity: 0.45;
+  cursor: default;
+}
+
+/* White on navy, like the logo's V. */
+button.primary {
+  background: var(--ink);
+  color: var(--navy-3);
+  border-color: var(--ink);
+  font-weight: 650;
+}
+
+button.primary:hover:not(:disabled) {
+  background: #fff;
+  border-color: #fff;
+}
+
+button.play {
+  display: block;
+  width: 100%;
+  min-height: 64px;
+  font-size: 1.375rem;
+  font-weight: 750;
+  letter-spacing: 0.22em;
+  text-transform: uppercase;
+  text-indent: 0.22em;
+  border-radius: 14px;
+  box-shadow: 0 8px 28px rgba(159, 203, 250, 0.25);
+}
+
+button.wide {
+  width: 100%;
+}
+
+/* Split hero Play control and launch-mode radio menu (#1295, #1305). */
+.play-split {
+  position: relative;
+  display: flex;
+  border-radius: 14px;
+  box-shadow: 0 8px 28px rgba(159, 203, 250, 0.25);
+  transition: transform 0.1s, opacity 0.15s;
+}
+
+.play-split > button.play {
+  flex: 1 1 auto;
+  width: auto;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 0.55rem;
+  text-indent: 0;
+  border-right: none;
+  border-radius: 14px 0 0 14px;
+  box-shadow: none;
+}
+
+.play-split > button.play:not(:has(.play-mode-icon)) {
+  text-indent: 0.22em;
+}
+
+.play-mode-icon {
+  flex: none;
+  width: 16px;
+  height: 16px;
+  display: inline-flex;
+  opacity: 0.72;
+}
+
+.play-split > button.play-more {
+  flex: none;
+  width: 52px;
+  min-height: 64px;
+  padding: 0;
+  display: grid;
+  place-items: center;
+  border-left: 1px solid rgba(10, 33, 71, 0.22);
+  border-radius: 0 14px 14px 0;
+}
+
+.play-split > button.play-more:hover:not(:disabled) {
+  border-left-color: rgba(10, 33, 71, 0.22);
+}
+
+.play-split > button.play-more[aria-expanded="true"] {
+  background: #dcebfa;
+  border-color: #dcebfa;
+  border-left-color: rgba(10, 33, 71, 0.22);
+}
+
+.play-split > button.play-more svg {
+  transition: transform 0.15s;
+}
+
+.play-split > button.play-more[aria-expanded="true"] svg {
+  transform: rotate(180deg);
+}
+
+.play-split > button:focus-visible {
+  position: relative;
+  z-index: 1;
+}
+
+.play-split > button:active:not(:disabled) {
+  transform: none;
+}
+
+.play-split:has(> button.play:active:not(:disabled)) {
+  transform: scale(0.98);
+}
+
+.play-split:has(> button:disabled) {
+  opacity: 0.45;
+}
+
+.play-split > button:disabled {
+  opacity: 1;
+}
+
+.play-menu {
+  position: absolute;
+  top: calc(100% + 6px);
+  right: 0;
+  z-index: 3;
+  min-width: 13rem;
+  padding: 4px;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  border: 1px solid rgba(159, 203, 250, 0.35);
+  border-radius: 12px;
+  background: rgba(10, 33, 71, 0.96);
+  -webkit-backdrop-filter: blur(12px);
+  backdrop-filter: blur(12px);
+  box-shadow: 0 12px 32px rgba(4, 14, 34, 0.55);
+}
+
+.play-mode-option {
+  box-sizing: border-box;
+  display: flex;
+  align-items: center;
+  gap: 0.65rem;
+  width: 100%;
+  min-height: 44px;
+  padding: 0 0.85rem;
+  border-radius: 8px;
+  color: var(--ink-2);
+  font-weight: 600;
+  white-space: nowrap;
+  cursor: pointer;
+  user-select: none;
+  -webkit-user-select: none;
+  -webkit-tap-highlight-color: transparent;
+  transition: background-color 0.15s, color 0.15s;
+}
+
+.play-mode-option:hover:not(:has(> input:disabled)) {
+  background: rgba(159, 203, 250, 0.14);
+  color: var(--ink);
+}
+
+.play-mode-option:has(> input:checked) {
+  color: var(--ink);
+  background: rgba(245, 194, 107, 0.08);
+}
+
+.play-mode-option:has(> input:checked):hover:not(:has(> input:disabled)) {
+  background: rgba(245, 194, 107, 0.14);
+}
+
+.play-mode-option:has(> input:focus-visible) {
+  outline: 2px solid var(--line);
+  outline-offset: -2px;
+}
+
+.play-mode-option:has(> input:disabled) {
+  opacity: 0.45;
+  cursor: default;
+}
+
+.play-mode-option > input[type="radio"] {
+  -webkit-appearance: none;
+  appearance: none;
+  flex: none;
+  box-sizing: border-box;
+  width: 18px;
+  height: 18px;
+  margin: 0;
+  display: grid;
+  place-items: center;
+  border: 1.5px solid rgba(159, 203, 250, 0.5);
+  border-radius: 50%;
+  background: rgba(4, 14, 34, 0.45);
+  cursor: inherit;
+  transition: border-color 0.15s, background-color 0.15s;
+}
+
+.play-mode-option > input[type="radio"]::before {
+  content: "";
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: #f5c26b;
+  transform: scale(0);
+  transition: transform 0.12s;
+}
+
+.play-mode-option > input[type="radio"]:checked {
+  border-color: #f5c26b;
+  background: rgba(245, 194, 107, 0.14);
+}
+
+.play-mode-option > input[type="radio"]:checked::before {
+  transform: scale(1);
+}
+
+.play-mode-option > input[type="radio"]:focus {
+  outline: none;
+}
+
+.play-mode-option-icon {
+  flex: none;
+  width: 16px;
+  height: 16px;
+  display: inline-flex;
+  opacity: 0.72;
+}
+
+.play-mode-option:has(> input:checked) .play-mode-option-icon {
+  color: #f5c26b;
+  opacity: 0.92;
+}
+
+.panel.ready .callout:last-child {
+  margin-bottom: 0;
+}
+
+.panel.warning {
+  border-color: rgba(255, 155, 143, 0.45);
+}
+
+button.danger {
+  color: var(--danger);
+  background: transparent;
+  border-color: rgba(255, 155, 143, 0.35);
+}
+
+button.danger:hover:not(:disabled) {
+  background: rgba(255, 155, 143, 0.1);
+  border-color: rgba(255, 155, 143, 0.6);
+}
+
+.note {
+  margin-top: 0.75rem !important;
+  font-size: 0.875rem;
+  color: var(--ink-3);
+}
+
+.note.error {
+  color: var(--danger);
+}
+
+progress {
+  -webkit-appearance: none;
+  appearance: none;
+  display: block;
+  width: 100%;
+  height: 6px;
+  margin: 1rem 0 0.5rem;
+  border: 0;
+  border-radius: 3px;
+  background: rgba(159, 203, 250, 0.15);
+  overflow: hidden;
+}
+
+progress::-webkit-progress-bar {
+  background: rgba(159, 203, 250, 0.15);
+}
+
+progress::-webkit-progress-value {
+  background: var(--ink);
+  border-radius: 3px;
+}
+
+progress::-moz-progress-bar {
+  background: var(--ink);
+}
+
+/* A stopped import's bar takes its notice's colour. */
+progress.warning::-webkit-progress-value {
+  background: #f5c26b;
+}
+
+progress.problem::-webkit-progress-value {
+  background: var(--danger);
+}
+
+progress.warning::-moz-progress-bar {
+  background: #f5c26b;
+}
+
+progress.problem::-moz-progress-bar {
+  background: var(--danger);
+}
+
+.message {
+  font-size: 0.875rem;
+  color: var(--ink-2);
+  overflow-wrap: anywhere;
+}
+
+.steps {
+  margin: 0 0 1.25rem;
+  padding-left: 1.25rem;
+  color: var(--ink-2);
+}
+
+.steps li + li {
+  margin-top: 0.4rem;
+}
+
+.panel a {
+  color: var(--line);
+  text-underline-offset: 0.15em;
+}
+
+.panel a:hover {
+  color: var(--ink);
+}
+
+/* A system symbol inline in text (e.g. iOS's Share). */
+.inline-icon svg {
+  width: 0.95em;
+  height: 1.15em;
+  vertical-align: -0.2em;
+  color: var(--ink);
+}
+
+code {
+  font: 0.875em var(--mono);
+  color: var(--ink);
+}
+
+/* Wide windows: the logo takes a left column, centred and kept in view, and
+   the content a right one, so controls stay above the fold without
+   shrinking the logo. */
+@media (min-width: 900px) and (min-height: 501px) and (orientation: landscape) {
+  main {
+    max-width: 66rem;
+    display: grid;
+    grid-template-columns: minmax(16rem, 1fr) minmax(0, 34rem);
+    grid-template-rows: 1fr auto;
+    column-gap: 4rem;
+    align-items: center;
+  }
+
+  .brand {
+    grid-column: 1;
+    grid-row: 1 / span 2;
+    position: sticky;
+    top: 0;
+    align-self: center;
+    margin: 0;
+  }
+
+  /* As large as the column allows, and never taller than the window. */
+  .brand .logo {
+    width: min(100%, 360px);
+    max-height: 70vh;
+  }
+
+  /* Deeper screens (Settings, Licences): one column under the lockup. */
+  html[data-screen] main {
+    max-width: 34rem;
+    display: flex;
+    /* Full width, however little content: the lockup and the panels share
+       one left edge. */
+    align-items: stretch;
+  }
+
+  html[data-screen] .brand {
+    position: static;
+    align-self: flex-start;
+  }
+
+  html[data-screen] #game {
+    align-self: stretch;
+  }
+
+  #game {
+    grid-column: 2;
+    grid-row: 1;
+    align-self: center;
+  }
+
+  #game .bottom {
+    margin-top: 1rem;
+  }
+
+  footer {
+    grid-column: 2;
+    grid-row: 2;
+  }
+}
+
+/* Landscape phones: the same layout as portrait, with the compact lockup
+   to save height. */
+@media (orientation: landscape) and (max-height: 500px) {
+  main {
+    max-width: 40rem;
+    padding-top: calc(env(safe-area-inset-top) + 1rem);
+  }
+
+  .brand .logo {
+    display: none;
+  }
+
+  .brand .lockup {
+    display: flex;
+  }
+}
