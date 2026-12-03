@@ -39,7 +39,8 @@ Conventions:
 - Statements are static (read from the data and the shipped `bin\xrGame.dll`); the game was not run.
   Inferred statements are marked **believed**; what could not be established is marked **unestablished**.
 - Bracketed labels are the checks reproducing a statement: assertions of `checks.py` in the dirty
-  workspace's `checks/character-identity/` (`python3 -I checks.py`; `export.py` re-creates their evidence).
+  workspace's `checks/character-identity/` (`python3 -I checks.py`; `export.py` re-creates their evidence),
+  except [CT1], which is `checks/conflicts-1979/identity_team.py` there (`python3 -I identity_team.py`).
 
 ## 1. The values involved
 
@@ -169,7 +170,9 @@ Setting the specific character *D* on an object does, in this order [S1–S9]:
    `objects` 2; the game was not run). The one such specific character of this edition is in section 9.
 3. **Community and team**: if the community is unset (−1), it becomes *D*'s community position; then, for a
    stalker, the Creature block's team becomes that community's number. A community that is already set is
-   kept, and the team is then not touched [S3, S10].
+   kept, and the team is then not touched [S3, S10]. When a new object is created (4.2, 4.4), the creatures'
+   `on_spawn` that follows its supplies step may replace this team by its section's species number
+   (`docs/behavior/state-at-creation.md` 7 step 3) [CT1].
 4. **Terrain masks**: for a stalker, if *D*'s `terrain_sect` is not empty, every line of that section of the
    configuration whose key is four comma-separated numbers is appended to the object's terrain masks (each
    number as a byte; the masks from `terrain` are kept); if the masks are still empty afterwards, the mask
@@ -232,7 +235,9 @@ With `offline` 8.1:
    name, money and (for a stalker) the record's model name and team (4.1); reading its state makes no new
    choice. Its supplies step (4.1) then makes the **supplies choice**: a random choice now excludes every id
    taken so far (by all spawn-file choices and the earlier supplies choices), including the object's own
-   spawn-file choice.
+   spawn-file choice. Then its `on_spawn` runs: a stalker whose section's `species` number is not 255 takes that
+   number as its team, replacing the one the supplies choice set (`docs/behavior/state-at-creation.md` 7
+   step 3) [CT1].
 4. The post-registration step (no change), then the save (`offline` 8.1 steps 4, 5), whose chunk 9 part 6
    lists every id chosen in steps 2 and 3.
 
@@ -241,7 +246,8 @@ After a New Game a character therefore has [W1–W8, S1–S8]:
 | Value | From |
 |---|---|
 | specific character, the PDA's specific character | the supplies choice |
-| community; a stalker's team | the supplies choice |
+| community | the supplies choice |
+| a stalker's team | the number of its section's `species` when that is not 255, else the supplies choice's community number [CT1]: in this edition 349 of the 1,073 stalker records (263 `stalker_monolith`, 86 `stalker_zombied`, species `zombie`) get 48, the others their community's |
 | name | the supplies choice (a generated name drawn anew) |
 | money | the supplies choice if its specific character has a money range, else the spawn-file choice's if its has one, else the record's |
 | rank, reputation | the spawn-file choice (never unset again) |
@@ -288,7 +294,8 @@ masks never changed a path [D18].
 - **From a section** (the scripts' creation by section name, e.g. `scripts\se_respawn.script`): no state is
   read [W9]; the object has the section's profile (`character_profile`, else `default`) and the initial values
   of 1.1, and its supplies step makes the choice: a stalker twice (steps 1 and 3 of the supplies step, the
-  second excluding the first's id), a trader once. Rank and reputation come from the first choice.
+  second excluding the first's id), a trader once. Rank and reputation come from the first choice. A stalker's
+  `on_spawn` then sets its team as in 4.2 step 3 [CT1].
 
 ## 5. The online character
 
@@ -419,4 +426,8 @@ His identity is thus the same in every game and needs no random choice (`scope` 
   execution; the game was not run.
 - Checks: `checks/character-identity/checks.py` (68 assertions), with `export.py` (the binary evidence in
   `ev/`) and `vtx.py`; all pass.
+- A stalker's team at creation (3 step 3, 4.2, 4.4) revised 2026-12-02: static analysis (the existing headless
+  Ghidra decompilation of the whole of `xrGame.dll` and its run-time type information) of the creation from a
+  record and from a section and of the creatures' `on_spawn`; the stalker records of `spawns\all.spawn` and their
+  sections' `species` [CT1].
 - No leaked source code, derived projects or third-party documentation of the engine were used.
