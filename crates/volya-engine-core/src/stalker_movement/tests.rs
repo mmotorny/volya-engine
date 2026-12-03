@@ -583,6 +583,67 @@ fn told_to_stand_it_stops_at_once() {
     assert_eq!(m.frame(0.1, at.position, true, true), Walk::Stand);
 }
 
+/// 3.1 gates its steps on movement being enabled; 6.2 runs at each
+/// update: a disabled walker keeps its speed and states but follows its
+/// sight.
+#[test]
+fn with_movement_disabled_the_sight_still_runs() {
+    let mut level = Level::new();
+    let config = config();
+    let mut m = Movement::default();
+    let mut request = Request {
+        movement_type: WALK,
+        mental_state: FREE,
+        path_type: LEVEL_PATH,
+        dest_level_vertex: Some(vertex(5, 25)),
+        ..Request::default()
+    };
+    let mut at = Situation {
+        position: position(5, 5),
+        level_vertex: vertex(5, 5),
+        enabled: true,
+        outdated: false,
+        extrapolate_length: DEFAULT_EXTRAPOLATE_LENGTH,
+    };
+    for _ in 0..2 {
+        let mut patrol = PatrolState::default();
+        m.update(&config, &mut request, None, at, &mut level, &mut patrol);
+    }
+    let (speed, current) = (m.speed, m.current);
+    assert!(speed > 0.0);
+    at.enabled = false;
+    request.movement_type = STAND;
+    let sight = Some(Sight {
+        sight_type: SIGHT_DIRECTION,
+        vector: Some([-1.0, 0.0, 0.0]),
+        a: true,
+    });
+    let pending = m.update(
+        &config,
+        &mut request,
+        sight,
+        at,
+        &mut level,
+        &mut PatrolState::default(),
+    );
+    assert_eq!(pending, None);
+    assert!(
+        (m.head.target_heading + FRAC_PI_2).abs() < 1e-6,
+        "toward −x"
+    );
+    assert_eq!(
+        (m.speed, m.current),
+        (speed, current),
+        "steps 1 – 5 skipped"
+    );
+    m.frame(0.1, at.position, false, true);
+    assert!(
+        normalised(m.head.heading - m.head.target_heading).abs()
+            < normalised(m.body.heading - m.head.target_heading).abs(),
+        "the head turns toward it"
+    );
+}
+
 #[test]
 fn without_a_path_it_takes_the_working_states() {
     let mut level = Level::new();

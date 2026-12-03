@@ -843,7 +843,10 @@ impl Movement {
     /// CH-24's, is the caller's), then the sight's targets (6.2) and the
     /// standing torso rule (6.3); `patrol` the stalker's patrol path (X
     /// 4.1). It stops at a callback or a fatal error its pipeline meets
-    /// ([`Pending`]), and goes on with [`Self::resume`].
+    /// ([`Pending`]), and goes on with [`Self::resume`]. With movement
+    /// disabled only the sight's targets and the torso rule run: 3.1 gates
+    /// its steps 1 – 5 on movement being enabled, 6.2 and 6.3 run at each
+    /// update (TODO(#2010): the speed and current states meanwhile).
     pub fn update(
         &mut self,
         config: &MovementConfig,
@@ -855,6 +858,7 @@ impl Movement {
     ) -> Option<Pending> {
         self.suspended = false;
         if !at.enabled {
+            self.sight_targets(config, sight);
             return None;
         }
         self.outdated |= at.outdated;
