@@ -616,6 +616,8 @@ pub struct LevelScreen {
     /// Where the scripts' engine objects of the online stalkers and
     /// monsters are, as last given ([`Self::place_characters`]).
     character_placements: HashMap<u16, Mat4>,
+    /// The level's network step's bandwidth test (weapon-state.md 3.3).
+    network: crate::core::simulation::network::BandwidthTest,
     /// The motions the instances play (motion-playback.md).
     motions: crate::level_motions::LevelMotions,
     /// The traders' motion channels (scripted-motion-channels.md).
@@ -3825,6 +3827,7 @@ impl NewGameLoad {
             stalker_motions,
             placements: Arc::new(placements),
             character_placements: HashMap::new(),
+            network: Default::default(),
             instances,
             item_instances,
             attached_items,
@@ -8865,6 +8868,12 @@ impl LevelScreen {
         }
     }
 
+    /// Whether the level's network step acts at engine time `now`, ms: its
+    /// bandwidth test passes (weapon-state.md 3.3 step 1).
+    pub fn network_step_due(&mut self, now: u32) -> bool {
+        self.network.pass(now)
+    }
+
     /// An id for an item created in the level: from the simulation's pool;
     /// without a simulation (unit tests), one above every id the player
     /// character holds.
@@ -9749,6 +9758,7 @@ impl LevelScreen {
             sequences: Vec::new(),
             placements: Arc::new(Vec::new()),
             character_placements: HashMap::new(),
+            network: Default::default(),
             motions: Default::default(),
             motion_channels: Default::default(),
             stalker_motions: Default::default(),

@@ -321,7 +321,8 @@ impl App {
     }
 
     /// The save of the running game as `save` builds it (sav.md 11.3), or
-    /// `None` without a level: the scripts' server objects first write
+    /// `None` without a level: the level's network step first
+    /// ([`crate::scripts::network_step`]), then the scripts' server objects write
     /// their spawn packets ([`crate::scripts::writing_save`]), then the
     /// level's save is built ([`crate::level::LevelScreen::save`]). A
     /// script error ends the game and builds none (an error); a state no
@@ -331,6 +332,14 @@ impl App {
     pub fn running_save(&mut self) -> Option<io::Result<sav::Save>> {
         if !matches!(self.phase, Some(Phase::Level { .. })) {
             return None;
+        }
+        // Weapon-state.md 3.3: the save request runs the network step
+        // first, under its bandwidth test.
+        if let (Some(Phase::Level { level, .. }), Some(scripts)) = (&mut self.phase, &self.scripts)
+            && let Err(e) = crate::scripts::network_step(scripts, level, self.clock as u32)
+        {
+            self.failed.get_or_insert(e.message.clone());
+            return Some(Err(io::Error::other(e.message)));
         }
         if let Some(scripts) = self.scripts.as_mut()
             && let Err(e) = crate::scripts::writing_save(scripts)

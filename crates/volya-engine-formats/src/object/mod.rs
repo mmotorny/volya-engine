@@ -578,11 +578,15 @@ impl ObjectRecord {
 
     /// Reads update data (section 7.3, after the message type) from the
     /// start of `data` into the record, its object state kept; bytes after
-    /// the last field are not read. Gives how many bytes it read. The
-    /// record is unchanged on failure.
+    /// the last field are not read. A Creature update's position is the
+    /// spawn packet's position too (section 7.4.1: the same value). Gives
+    /// how many bytes it read. The record is unchanged on failure.
     pub fn read_update_data(&mut self, data: &[u8]) -> io::Result<usize> {
         let p = self.write_spawn_packet()?;
-        let (object, _, u) = self.reread(&p.bytes[p.object_state..], data)?;
+        let (mut object, _, u) = self.reread(&p.bytes[p.object_state..], data)?;
+        if let Some(c) = object.creature_update_mut() {
+            self.header.position = c.position;
+        }
         self.object = object;
         Ok(u)
     }

@@ -822,6 +822,7 @@ pub fn level_frame(
     apply_physics_events(scripts, level)?;
     apply_simulation_events(scripts, level, tree, data)?;
     place_characters(scripts, level);
+    network_step(scripts, level, now as u32)?;
     if !paused {
         binocular_frames_frame(scripts, level);
     }
@@ -869,6 +870,50 @@ fn stalker_weapons_frame(
     };
     let bullets = scripts.scripts().stalker_weapons_update(&mut loading)?;
     level.fire_bullets(bullets);
+    Ok(())
+}
+
+/// The level's network step (weapon-state.md 3.3; believed once per
+/// frame, here after the objects' updates and placing, our placement):
+/// when its bandwidth test passes at engine time `now` (ms), every online
+/// creature but the player, unless being destroyed, hands the simulation
+/// its update (sav.md 7.3, 7.4.1: its engine object's position, its health
+/// and a stalker's start dialog,
+/// [`crate::core::simulation::network::creature_update`]), which the
+/// simulation reads into its record (`Simulation::read_update`). Every
+/// online object is exported in single play (3.3 step 3, believed), so
+/// the spawn data's local bit is not tested. The player's record is
+/// collected by a save ([`LevelScreen::save`]). An update the record
+/// can't read is fatal.
+pub fn network_step(scripts: &GameScripts, level: &mut LevelScreen, now: u32) -> Result<(), Error> {
+    use crate::core::simulation::network::{OnlineCreature, creature_update};
+    if !level.network_step_due(now) {
+        return Ok(());
+    }
+    let objects = scripts.objects().borrow();
+    let mut shared = scripts.simulation().borrow_mut();
+    let Some(sim) = shared.simulation.as_mut() else {
+        return Ok(());
+    };
+    let fatal = |e: io::Error| Error {
+        kind: ErrorKind::Fatal,
+        message: e.to_string(),
+    };
+    for o in objects.iter().filter(|o| !o.destroying) {
+        let (Some(entity), Some(record)) = (&o.entity, sim.object(o.id).filter(|s| s.online))
+        else {
+            continue;
+        };
+        let p = o.placement[3];
+        let online = OnlineCreature {
+            position: [p[0], p[1], p[2]],
+            health: entity.health,
+            start_dialog: (o.owner.as_ref()).map(|w| w.talk.start_dialog.clone()),
+        };
+        if let Some(data) = creature_update(&record.record, &online).map_err(fatal)? {
+            sim.read_update(o.id, &data).map_err(fatal)?;
+        }
+    }
     Ok(())
 }
 

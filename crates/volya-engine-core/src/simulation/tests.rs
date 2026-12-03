@@ -18,7 +18,8 @@ use volya_engine_formats::patrol_path::{PathPoint, PatrolPath};
 const SYSTEM: &str = "\
     [flesh]\nclass = AI_FLESH\ngoing_speed = 2\ncurrent_level_going_speed = 1\n\
     smart_terrain_choose_interval = 00:15:00\nterrain = 255,255,255,255\n\
-    [box]\nclass = O_INVBOX\n[smart]\nclass = SMRTTRRN\n[bread]\nclass = II_FOOD\n";
+    [box]\nclass = O_INVBOX\n[stalker]\nclass = AI_STL\ngoing_speed = 2\ncurrent_level_going_speed = 1\n\
+    smart_terrain_choose_interval = 00:15:00\nterrain = 255,255,255,255\n[smart]\nclass = SMRTTRRN\n[bread]\nclass = II_FOOD\n";
 
 const START: u64 = 63_471_533_400_000;
 const SECOND: u64 = 1000;
@@ -1162,4 +1163,101 @@ fn the_player_updates_movement_state() {
         ..none
     };
     assert_eq!(movement_state(&running), 0x1021);
+}
+
+/// weapon-state.md 3.3 step 1: the bandwidth test passes at its first
+/// test, then only once more than the update interval has passed since it
+/// last passed (the engine clock wrapping around).
+#[test]
+fn the_network_step_waits_for_the_update_interval() {
+    use network::{BandwidthTest, UPDATE_INTERVAL_MS};
+    let mut test = BandwidthTest::default();
+    assert!(test.pass(500));
+    assert!(!test.pass(501));
+    assert!(!test.pass(500 + UPDATE_INTERVAL_MS));
+    assert!(test.pass(501 + UPDATE_INTERVAL_MS));
+    let mut wrapping = BandwidthTest::default();
+    assert!(wrapping.pass(u32::MAX - 10));
+    assert!(!wrapping.pass(5));
+    assert!(wrapping.pass(UPDATE_INTERVAL_MS));
+}
+
+/// A stalker (`AI_STL`) at `position`, the flesh's Monster-like block,
+/// with start dialog `dialog`.
+fn stalker_record(id: u16, position: [f32; 3], dialog: &str) -> ObjectRecord {
+    use volya_engine_formats::object::{Stalker, TraderLike};
+    let Object::Monster(m) = flesh(id, 0, 0, position).object else {
+        unreachable!()
+    };
+    let Monster { state, update, .. } = *m;
+    ObjectRecord {
+        header: header(id, "stalker", position),
+        class_id: ClassId::new("AI_STL").unwrap(),
+        single_player: true,
+        object: Object::Stalker(Box::new(Stalker {
+            trader: TraderLike {
+                money: 0,
+                specific_character: String::new().into(),
+                trader_flags: 1,
+                character_profile: "default".into(),
+                community: -1,
+                rank: 0,
+                reputation: 0,
+                character_name: String::new().into(),
+            },
+            monster: state.monster,
+            equipment_preferences: Vec::new(),
+            main_weapon_preferences: Vec::new(),
+            skeleton: skeleton(),
+            script: None,
+            update,
+            start_dialog: dialog.into(),
+        })),
+    }
+}
+
+/// sav.md 7.3, 7.4.1, 7.4.2; talk.md 6: an online stalker's update carries
+/// its position, health and start dialog; the simulation reads it into the
+/// record, whose spawn packet's position follows (the same value), the
+/// fields whose online values the specs don't give as the record held
+/// them. A player's record and a record without a Creature update give
+/// none.
+#[test]
+fn an_online_creatures_update_reaches_its_record() {
+    use network::{OnlineCreature, creature_update};
+    let mut record = stalker_record(5, [1.0, 2.0, 3.0], "old_dialog");
+    if let Some(u) = record.object.creature_update_mut() {
+        u.yaw = 0.75;
+    }
+    let online = OnlineCreature {
+        position: [10.0, 2.5, -4.0],
+        health: 0.5,
+        start_dialog: Some(b"new_dialog".to_vec()),
+    };
+    let data = creature_update(&record, &online).unwrap().unwrap();
+    let mut sim = simulation(vec![actor([0.0; 3], 0, 0), record], config(135.0, 165.0));
+    sim.read_update(5, &data).unwrap();
+    let r = &sim.object(5).unwrap().record;
+    assert_eq!(r.header.position, [10.0, 2.5, -4.0]);
+    let Object::Stalker(s) = &r.object else {
+        panic!("not a stalker")
+    };
+    assert_eq!(s.update.creature.position, [10.0, 2.5, -4.0]);
+    assert_eq!(s.update.creature.health, 0.5);
+    assert_eq!(s.update.creature.yaw, 0.75);
+    assert_eq!(s.start_dialog.as_str(), "new_dialog");
+    // The Creature block's health is the state's, not the update's.
+    assert_eq!(s.monster.creature.health, 1.0);
+    assert!(sim.read_update(6, &data).is_err());
+
+    let flesh = flesh(7, 0, 0, [0.0; 3]);
+    let data = creature_update(&flesh, &online).unwrap().unwrap();
+    let mut read = flesh.clone();
+    read.read_update_data(&data).unwrap();
+    assert_eq!(read.header.position, [10.0, 2.5, -4.0]);
+    assert_eq!(read.object.creature().unwrap().health, 1.0);
+
+    let player = actor([0.0; 3], 0, 0);
+    assert_eq!(creature_update(&player, &online).unwrap(), None);
+    assert_eq!(creature_update(&bread(8, NO_ID), &online).unwrap(), None);
 }

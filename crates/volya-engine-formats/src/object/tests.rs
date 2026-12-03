@@ -649,6 +649,12 @@ fn object_state_and_update_data_read_in_place() {
         .unwrap();
     assert_eq!(read, data.len());
     assert_eq!(r.write_update_data().unwrap(), changed);
+    // Section 7.4.1: the update's position is the spawn packet's.
+    let mut moved = data.clone();
+    moved[9..21].copy_from_slice(&bytes(|w| w.float3([7.0, 8.0, 9.0])));
+    r.read_update_data(&moved).unwrap();
+    assert_eq!(r.header.position, [7.0, 8.0, 9.0]);
+    r.read_update_data(&changed).unwrap();
     assert_eq!(r.write_engine_state().unwrap(), monster);
     assert!(r.read_update_data(&changed[..2]).is_err());
     // Extra state bytes are refused.

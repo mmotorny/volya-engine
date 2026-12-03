@@ -26,6 +26,7 @@ pub mod cover_points;
 pub mod graph;
 pub mod level_graph;
 pub mod navigation;
+pub mod network;
 pub mod patrol_points;
 pub mod restrictions;
 pub mod saving;
