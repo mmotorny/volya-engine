@@ -362,6 +362,7 @@ slot_persistent_4 = true\r\nslot_persistent_5 = true\r\nslot_persistent_6 = true
 slot_persistent_7 = false\r\nslot_persistent_8 = true\r\nslot_persistent_9 = true\r\n\
 slot_persistent_10 = true\r\n\
 [weapon]\r\ninv_weight = 3\r\nscope_status = 0\r\ngrenade_launcher_status = 0\r\n\
+cam_max_angle = 10\r\ncam_relax_speed = 5\r\ncam_max_angle_horz = 20\r\ncam_step_angle_horz = 1\r\ncam_dispersion = 0.15\r\n\
 silencer_status = 0\r\n\
 [wpn_ak74]:weapon\r\nclass = WP_AK74\r\nslot = 2\r\nammo_mag_size = 30\r\nef_weapon_type = 6\r\n\
 [wpn_pm]:weapon\r\nclass = WP_PM\r\nslot = 1\r\nammo_mag_size = 8\r\nef_weapon_type = 5\r\n\

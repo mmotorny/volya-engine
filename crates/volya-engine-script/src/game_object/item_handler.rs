@@ -15,9 +15,13 @@
 //! (`SM` 6.2, [`active_item`]) and the ready-to-kill tests (8,
 //! [`ready_to_kill`]).
 //!
-//! The presses and releases reach the weapon in the stalker's hands, which
-//! has no fire configuration and no client update yet (TODO(#1901)): its
-//! hand states don't advance and it makes no shots.
+//! The presses and releases reach the item in the stalker's hands. The
+//! stalkers' weapons run their client updates with the stalker as holder
+//! ([`Scripts::stalker_weapons_update`]): their keys and motions loaded by
+//! the engine as the player's are ([`WeaponLoading`]), their shots from
+//! the stalker's origin and direction (4.2) with its dispersion term
+//! (4.4), each shot kicking its shot effect (4.5), whose relaxation ends
+//! each of its client updates; the bullets go to the engine's flight.
 
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -31,9 +35,9 @@ use volya_engine_core::stalker_weapons::item_handler::{GoalError, Hands, ItemHan
 use volya_engine_core::stalker_weapons::{
     self as sw, Aiming, Gait, InHands, LineOfFire, Posture, Queue, RayHit, ReadyWeapon,
 };
-use volya_engine_core::weapons::WeaponAction;
 use volya_engine_core::weapons::attachment::MountKeys;
 use volya_engine_core::weapons::firing::FireFrame;
+use volya_engine_core::weapons::{Bullet, FireEffect, WeaponAction};
 use volya_engine_formats::model::transform_point;
 
 use super::movement::{ObjectTarget, StalkerParts};
@@ -79,6 +83,8 @@ pub(crate) struct StalkerHands<'a> {
     inventories: &'a mut Inventories,
     system: &'a Config,
     random: Option<Shared>,
+    /// The C runtime's `rand` (original-determinism.md 4).
+    crt: Option<Shared>,
     script_animations_empty: bool,
     line_of_fire: &'a mut dyn FnMut(&Inventory) -> LineOfFire,
     /// The inventory of a stalker that has none made.
@@ -145,9 +151,9 @@ impl Hands for StalkerHands<'_> {
 
     /// To the item in the hands as the player's presses go (`WF` 2, `WR` 3,
     /// `TH` 5): a weapon first, else a throwable; a release of `wpn_reload`
-    /// does nothing. TODO(#1901): the C runtime's draws and the frame are
-    /// the level's, which a stalker's weapons don't reach yet (they have no
-    /// fire configuration, so draw nothing).
+    /// does nothing. The weapon's holder is the stalker; no action of the
+    /// trigger reads the shot's origin and direction, which its update's
+    /// shots take (4.2).
     fn key(&mut self, key: Key, pressed: bool) {
         let action = match (key, pressed) {
             (Key::Fire, true) => WeaponAction::FirePress,
@@ -155,18 +161,22 @@ impl Hands for StalkerHands<'_> {
             (Key::Reload, true) => WeaponAction::Reload,
             (Key::Reload, false) => return,
         };
-        let now = self.now;
-        let random = self.random.clone();
+        let (now, id) = (self.now, self.id);
+        let (random, crt) = (self.random.clone(), self.crt.clone());
         let mut draw = || random.as_ref().map_or(0, Shared::next_k);
+        let mut rand = || crt.as_ref().map_or(0, Shared::next_k);
+        let frame = FireFrame {
+            holder: id,
+            player: false,
+            ..FireFrame::default()
+        };
+        let (system, inventories) = (self.system, &mut *self.inventories);
+        let taken = inventories.with_ammunition(system, id, |inventory| {
+            inventory.weapon_action(action, now, false, frame, &mut draw, &mut rand)
+        });
+        // An inventory not made yet holds nothing to take it.
+        let taken = matches!(taken, Ok(Some(true)));
         let inventory = self.inventory_mut();
-        let taken = inventory.weapon_action(
-            action,
-            now,
-            false,
-            FireFrame::default(),
-            &mut draw,
-            &mut || 0,
-        );
         if !taken {
             inventory.throwable_action(action);
         }
@@ -196,12 +206,13 @@ fn with_hands<R>(
     let mut taken = None;
     borrow(&mut |objects| {
         let random = objects.random.clone();
+        let crt = objects.crt.clone();
         if let Some(s) = (objects.get_mut(id)).and_then(|o| o.movement.stalker.as_mut()) {
             let empty = s.motions.queue().is_empty();
-            taken = Some((std::mem::take(&mut s.handler), empty, random));
+            taken = Some((std::mem::take(&mut s.handler), empty, random, crt));
         }
     });
-    let Some((mut handler, script_animations_empty, random)) = taken else {
+    let Some((mut handler, script_animations_empty, random, crt)) = taken else {
         return Ok(None);
     };
     let result = {
@@ -212,6 +223,7 @@ fn with_hands<R>(
             inventories: &mut inventories,
             system,
             random,
+            crt,
             script_animations_empty,
             line_of_fire,
             empty: empty_inventory(),
@@ -348,9 +360,8 @@ impl HandlerContext {
 
     /// Stalker `id`'s line-of-fire test (4.3), at most once per frame: the
     /// frame's result when it ran already. `inventory` its inventory when
-    /// borrowed by the caller. A weapon whose fire point 4.2 reads (case 4)
-    /// is not drawn for the scripts yet (TODO(#1901)): the test then finds
-    /// no mark and no reach.
+    /// borrowed by the caller. Without the origin and direction of 4.2
+    /// ([`GameObjects::shot_aim`]) the test finds no mark.
     pub fn line_of_fire(&self, id: u16, inventory: Option<&Inventory>) -> LineOfFire {
         let frame = self.services.borrow().device.frame_count();
         let cached = (self.objects.borrow().get(id))
@@ -459,8 +470,8 @@ struct LineOfFireSetup {
 impl GameObjects {
     /// Stalker `id`'s line-of-fire origin and direction (4.2), range (4.3
     /// step 2: by its chosen enemy) and threshold (its vision set's
-    /// `transparency_threshold`, `CV`); `None` without its senses.
-    /// Its shot effect is never active: it shoots no shots (TODO(#1901)).
+    /// `transparency_threshold`, `CV`); `None` without its senses or
+    /// without the origin and direction ([`GameObjects::shot_aim`]).
     fn line_of_fire_setup(&self, id: u16, inventory: &Inventory) -> Option<LineOfFireSetup> {
         let o = self.get(id)?;
         let s = o.movement.stalker.as_ref()?;
@@ -468,41 +479,8 @@ impl GameObjects {
         let params = senses.params.as_ref().ok()?;
         let danger = s.current.mental_state == super::movement::DANGER;
         let threshold = params.in_force(danger).transparency;
+        let (origin, direction) = self.shot_aim(id, inventory)?;
         let p = o.placement[3];
-        let position = [p[0], p[1], p[2]];
-        let centre = transform_point(
-            &o.placement,
-            o.visual.as_ref().map_or([0.0; 3], |v| v.centre),
-        );
-        let eye = self.sight_eye(id)?;
-        let item = match inventory.in_hands().and_then(|i| inventory.item(i)) {
-            None => InHands::None,
-            // Section 5's throw is the throwing actions' (TODO(#1901)).
-            Some(i) if i.throwable.is_some() => return None,
-            Some(i) if i.weapon.is_some() => InHands::Weapon {
-                fire_point: position,
-                fire_direction: [0.0, 0.0, 1.0],
-            },
-            Some(_) => InHands::Other,
-        };
-        let aiming = Aiming {
-            position,
-            centre,
-            eye,
-            head: (s.movement.head.heading, s.movement.head.pitch),
-            alive: o.entity.as_ref().is_some_and(|e| e.health > 0.0),
-            script_animations_empty: s.motions.queue().is_empty(),
-            crouched: s.current.body_state == 0,
-            standing_still: s.current.movement_type == STAND,
-            effect: None,
-        };
-        // Case 4 reads the weapon's fire point (TODO(#1901)).
-        if matches!(item, InHands::Weapon { .. })
-            && (!aiming.alive || !aiming.script_animations_empty)
-        {
-            return None;
-        }
-        let (origin, direction) = sw::fire_origin(item, &aiming);
         let enemy = o.stalker.as_ref().and_then(|x| x.choices.enemy);
         let distance = enemy.and_then(|e| self.get(e)).map(|e| {
             let q = e.placement[3];
@@ -515,6 +493,69 @@ impl GameObjects {
             range: sw::line_of_fire_range(distance),
             threshold,
         })
+    }
+
+    /// Stalker `id`'s origin and direction of a shot and of the
+    /// line-of-fire test (4.2), with `inventory`, the turns by its shot
+    /// effect included. `None` in the cases that read its sight eye (3,
+    /// 5; `CV` 3.1) without one; with a missile in its hands, whose throw
+    /// is section 5's (TODO(#2020)); and for a weapon in case 4 whose
+    /// transform was never placed ([`GameObjects::weapon_fire_points`]).
+    pub(crate) fn shot_aim(&self, id: u16, inventory: &Inventory) -> Option<([f32; 3], [f32; 3])> {
+        let o = self.get(id)?;
+        let s = o.movement.stalker.as_ref()?;
+        let p = o.placement[3];
+        let position = [p[0], p[1], p[2]];
+        let centre = transform_point(
+            &o.placement,
+            o.visual.as_ref().map_or([0.0; 3], |v| v.centre),
+        );
+        let alive = o.entity.as_ref().is_some_and(|e| e.health > 0.0);
+        let script_animations_empty = s.motions.queue().is_empty();
+        let crouched = s.current.body_state == 0;
+        let standing_still = s.current.movement_type == STAND;
+        let item = match inventory.in_hands().and_then(|i| inventory.item(i)) {
+            None => InHands::None,
+            Some(i) if i.throwable.is_some() => return None,
+            Some(i) if i.weapon.is_some() => {
+                let placed = self.weapon_fire_points.get(&i.id).copied();
+                // Case 4 reads them; the others don't.
+                if (!alive || !script_animations_empty) && placed.is_none() {
+                    return None;
+                }
+                let (fire_point, fire_direction) = placed.unwrap_or((position, [0.0, 0.0, 1.0]));
+                InHands::Weapon {
+                    fire_point,
+                    fire_direction,
+                }
+            }
+            Some(_) => InHands::Other,
+        };
+        // Cases 3 and 5 read the sight eye; the others don't.
+        let by_eye = match item {
+            InHands::Other => true,
+            InHands::Weapon { .. } => {
+                alive && script_animations_empty && (crouched || standing_still)
+            }
+            _ => false,
+        };
+        let eye = match self.sight_eye(id) {
+            Some(eye) => eye,
+            None if by_eye => return None,
+            None => (position, [0.0, 0.0, 1.0]),
+        };
+        let aiming = Aiming {
+            position,
+            centre,
+            eye,
+            head: (s.movement.head.heading, s.movement.head.pitch),
+            alive,
+            script_animations_empty,
+            crouched,
+            standing_still,
+            effect: s.shot_effect.offsets(),
+        };
+        Some(sw::fire_origin(item, &aiming))
     }
 }
 
@@ -639,6 +680,126 @@ pub(crate) fn ready_to_kill(
     sw::ready_to_kill(weapon, more_than_half)
 }
 
+/// The seed a stalker's shot effect takes (4.5: a value no code of the
+/// stalker writes, unestablished). TODO(#1907): 0 stands in, which leaves
+/// the seed mark 0, so each shot takes it again.
+const SHOT_SEED: u32 = 0;
+
+/// What the engine does for the stalkers' weapons.
+pub trait WeaponLoading {
+    /// Weapon `item` a stalker holds, whose keys and motions are not loaded
+    /// yet (its motion lists absent): loaded as the player's are as the
+    /// weapon is loaded (weapon-states.md 3.1, weapon-firing.md 2.1, 6.3,
+    /// weapon-recoil.md 1.1, weapon-dispersion.md 1, shot-effects.md 2),
+    /// its queue left as its holder set it (weapon-firing.md 5.2); it
+    /// comes online with its magazine (weapon-dispersion.md 1.3). An error
+    /// is fatal.
+    fn load(&mut self, item: &mut InventoryItem) -> Result<(), String>;
+}
+
+impl HandlerContext {
+    /// The client updates (weapon-states.md 3.2) of the weapons of every
+    /// stalker with an inventory, the stalker their holder, at
+    /// `time_global()` and `f_time_delta`; the bullets made, in order.
+    ///
+    /// Each stalker's weapons, loaded first where not yet, are updated
+    /// with its shots' origin and direction (4.2) and dispersion term
+    /// (4.4; 0 without its keys, as a holder without a term,
+    /// weapon-dispersion.md 1.4), drawing from the shared generator and
+    /// the C runtime's `rand` and reloading from its ammunition
+    /// ([`Inventories::with_ammunition`]). Each shot told to the holder
+    /// kicks its shot effect (4.5); the rest a stalker is told does
+    /// nothing (weapon-states.md 4.5: other holders do nothing). A stalker
+    /// without its origin and direction this frame
+    /// ([`GameObjects::shot_aim`]) has its weapons wait for them.
+    fn weapons_update(&self, loading: &mut dyn WeaponLoading) -> Result<Vec<Bullet>, String> {
+        let Some(system) = self.system() else {
+            return Ok(Vec::new());
+        };
+        let (now, dt) = {
+            let services = self.services.borrow();
+            (
+                services.device.time_global(),
+                services.device.f_time_delta(),
+            )
+        };
+        let inventories = self.objects.borrow().inventories();
+        let (stalkers, random, crt) = {
+            let o = self.objects.borrow();
+            let stalker = |id: &u16| o.get(*id).is_some_and(|x| x.movement.stalker.is_some());
+            let owners = inventories.borrow();
+            let ids: Vec<u16> = owners.owners().map(|(id, _)| id).filter(stalker).collect();
+            (ids, o.random.clone(), o.crt.clone())
+        };
+        let mut draw = || random.as_ref().map_or(0, Shared::next_k);
+        let mut rand = || crt.as_ref().map_or(0, Shared::next_k);
+        let mut bullets = Vec::new();
+        for id in stalkers {
+            let mut inventories = inventories.borrow_mut();
+            let Some(owner) = inventories.owner_mut(id) else {
+                continue;
+            };
+            for item in &mut owner.inventory.items {
+                if item.weapon.as_ref().is_some_and(|w| w.motions.is_none()) {
+                    loading.load(item)?;
+                }
+            }
+            let frame = {
+                let objects = self.objects.borrow();
+                let Some((origin, direction)) = objects.shot_aim(id, &owner.inventory) else {
+                    continue;
+                };
+                let parts = (objects.get(id)).and_then(|o| o.movement.stalker.as_ref());
+                let dispersion = parts.and_then(|p| accuracy(p, Some(&owner.inventory)));
+                FireFrame {
+                    dt,
+                    origin,
+                    direction,
+                    difficulty: None,
+                    holder: id,
+                    dispersion: dispersion.unwrap_or(0.0),
+                    player: false,
+                }
+            };
+            let effects = inventories.with_ammunition(&system, id, |inventory| {
+                inventory.update_weapons(now, false, frame, &mut draw, &mut rand);
+                // A stalker's weapons never zoom.
+                drop(inventory.take_zoom_events());
+                // TODO(#2022): the boxes returned rounds make.
+                drop(inventory.take_boxes_made());
+                // TODO(#2021): the steps of their shot effects.
+                for item in &mut inventory.items {
+                    if let Some(w) = &mut item.weapon {
+                        w.shot_effects.clear_steps();
+                    }
+                }
+                inventory.released_effects.clear();
+                inventory.take_fire_effects()
+            })?;
+            drop(inventories);
+            let mut objects = self.objects.borrow_mut();
+            let parts = (objects.get_mut(id)).and_then(|o| o.movement.stalker.as_mut());
+            let Some(parts) = parts else {
+                continue;
+            };
+            for effect in effects.into_iter().flatten() {
+                match effect {
+                    FireEffect::Bullet(b) => bullets.push(b),
+                    FireEffect::Shot(Some(kick)) => {
+                        parts.shot_effect.stalker_shot(kick.angle, SHOT_SEED);
+                    }
+                    // TODO(#142): the weapons' sounds (S19).
+                    FireEffect::Sound(_)
+                    | FireEffect::SoundStopped(_)
+                    | FireEffect::StrikeSound { .. } => {}
+                    FireEffect::Shot(None) | FireEffect::FiringStopped | FireEffect::Hidden => {}
+                }
+            }
+        }
+        Ok(bullets)
+    }
+}
+
 impl crate::loader::Scripts {
     /// The handlers' context, once the game object basics are registered.
     pub(crate) fn handler_context(&self) -> Option<HandlerContext> {
@@ -648,6 +809,22 @@ impl crate::loader::Scripts {
             services: Rc::clone(&basics.services),
             physics: self.physics_state().ok()?,
             relations: self.relations_context(),
+        })
+    }
+
+    /// The client updates of the stalkers' weapons
+    /// ([`HandlerContext::weapons_update`]): the bullets made, for the
+    /// engine's flight. An error is fatal.
+    pub fn stalker_weapons_update(
+        &mut self,
+        loading: &mut dyn WeaponLoading,
+    ) -> Result<Vec<Bullet>, crate::Error> {
+        let Some(ctx) = self.handler_context() else {
+            return Ok(Vec::new());
+        };
+        ctx.weapons_update(loading).map_err(|message| crate::Error {
+            kind: crate::ErrorKind::Fatal,
+            message,
         })
     }
 

@@ -1565,12 +1565,14 @@ impl Movement {
     }
 
     /// The turns of the bones named by `bone_head`, `bone_shoulder` and
-    /// `bone_spin` (6.5; the extra aiming heading and pitch, unestablished,
-    /// zero): heading and pitch of the head bone, then of the shoulder and
-    /// spine bones (each). TODO(#1526): applied to the model.
-    pub fn bone_turns(&self) -> [(f32, f32); 2] {
-        let delta = normalised(self.head.heading - self.body.heading);
-        let pitch = self.head.pitch;
+    /// `bone_spin` (6.5) with the extra heading and pitch `extra` from the
+    /// stalker's aiming (its shot effect's, stalker-weapons.md 4.5,
+    /// [`crate::stalker_weapons::bone_turning`]): heading and pitch of the
+    /// head bone, then of the shoulder and spine bones (each).
+    /// TODO(#1526): applied to the model.
+    pub fn bone_turns(&self, extra: (f32, f32)) -> [(f32, f32); 2] {
+        let delta = normalised(self.head.heading + extra.0 - self.body.heading);
+        let pitch = normalised(self.head.pitch + extra.1);
         if self.sight_a == Some(false) {
             [(0.5 * delta, pitch), (0.25 * delta, 0.0)]
         } else {

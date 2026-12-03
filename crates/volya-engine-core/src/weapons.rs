@@ -12,11 +12,13 @@
 //! (WP-2), reloading [`reloading`]'s (WP-3), zooming [`zoom`]'s (WP-11),
 //! the knife's attacks [`knife`]'s (WP-20).
 //!
-//! The holder here is always the player, the level's current view object:
-//! a weapon it takes has its first-person model active (3.2 step 2), and
-//! the motions played are started on it through its hud state
-//! ([`HudState`], hud-first-person-model.md), which the level's
-//! first-person model takes.
+//! The holder is the player, the level's current view object, or a
+//! stalker (stalker-weapons.md): a weapon the player takes has its
+//! first-person model active (3.2 step 2), and the motions played are
+//! started on it through its hud state ([`HudState`],
+//! hud-first-person-model.md), which the level's first-person model
+//! takes; a stalker's weapon's model is not active, so its motions only
+//! time their end reports.
 //! Event 19 comes back at the weapon's next client update, in the order
 //! sent (our choice: the spec believes within the next frames, section 10).
 

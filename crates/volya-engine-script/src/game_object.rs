@@ -915,6 +915,15 @@ pub struct GameObjects {
     /// patrol point choice's (character-paths.md 6.5); `None` in runs
     /// without the engine.
     pub random: Option<volya_engine_core::particles::random::Shared>,
+    /// The main thread's C runtime `rand` (original-determinism.md 4), the
+    /// level's, which the stalkers' weapons draw from as the player's do;
+    /// `None` in runs without the engine.
+    pub crt: Option<volya_engine_core::particles::random::Shared>,
+    /// The fire point and fire direction of each weapon a stalker holds,
+    /// by weapon id, as its transform was last placed (shot-effects.md
+    /// 3.2, world; weapon-attachment.md 5): what stalker-weapons.md 4.2
+    /// case 4 reads. The engine's.
+    pub weapon_fire_points: std::collections::HashMap<u16, ([f32; 3], [f32; 3])>,
 }
 
 /// What the engine gives an object as it spawns beyond its spawn data

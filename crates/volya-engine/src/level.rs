@@ -61,7 +61,7 @@ use crate::core::object_light::{self, SkyVisibility};
 use crate::core::occlusion::object_box;
 use crate::core::occlusion::{OcclusionMesh, View};
 use crate::core::particles::placed::{Origin, PlacedEffect, PlacedEffects, particle_capacity};
-use crate::core::particles::random::{Generator, Shared};
+use crate::core::particles::random::Shared;
 use crate::core::physics::Timers;
 use crate::core::physics::collision_damage::CollisionConstants;
 use crate::core::physics::contact_events::{
@@ -90,12 +90,12 @@ use crate::core::weapons::flight::{
 };
 use crate::core::weapons::impacts::{self, ImpactSettings, Response};
 use crate::core::weapons::recoil::{self, RecoilKeys, ShotEffect};
-use crate::core::weapons::shot_effects::{EffectKeys, Mount, Scene as ShotScene};
+use crate::core::weapons::shot_effects::{self, EffectKeys, Mount, Scene as ShotScene};
 use crate::core::weapons::throwing::{ThrowConfig, ThrowEvent, ThrowHolder};
 use crate::core::weapons::tracers::{self, Tracer, TracerBullet, TracerCamera, Tracers};
 use crate::core::weapons::zoom::{self, ZoomConfig, ZoomEvent, ZoomInertia};
 use crate::core::weapons::{
-    self, DispersionConfig, FireConfig, FireEffect, FireFrame, KnifeConfig, PlayerAim,
+    self, Bullet, DispersionConfig, FireConfig, FireEffect, FireFrame, KnifeConfig, PlayerAim,
     PlayerDispersion, WeaponAction, WeaponKind, WeaponMotions,
 };
 use crate::core::weather::weathers::Weathers;
@@ -1575,7 +1575,7 @@ struct LevelDispersion {
     camera_speed: CameraSpeed,
     /// The main thread's C runtime `rand` (original-determinism.md 4): 1
     /// as the thread first uses it.
-    crt: Generator,
+    crt: Shared,
     /// `cl_dynamiccrosshair`, on by default (3).
     dynamic_crosshair: bool,
     /// The crosshair's value *x*, radians (3).
@@ -1591,7 +1591,7 @@ impl Default for LevelDispersion {
             weapons: HashMap::new(),
             player: None,
             camera_speed: CameraSpeed::default(),
-            crt: Generator::new(1),
+            crt: Shared::new(1),
             dynamic_crosshair: true,
             crosshair: 0.0,
             theta: 0.0,
@@ -4370,7 +4370,7 @@ impl LevelScreen {
         // change of its sprint flag is told to the item in the active slot.
         let sprint = self.player.state().flags.sprint;
         let (time_global, random) = (self.global_ms as u32, &self.random);
-        let crt = &mut self.dispersion.crt;
+        let crt = &self.dispersion.crt;
         if sprint != sprinted
             && let Some(c) = &mut self.character
         {
@@ -4408,7 +4408,7 @@ impl LevelScreen {
             // is always the current view object, on its first-person
             // camera. TODO(#1762): not while in a holder.
             c.inventory.set_first_person(true);
-            let (random, crt) = (&self.random, &mut self.dispersion.crt);
+            let (random, crt) = (&self.random, &self.dispersion.crt);
             (c.inventory).update_weapons(
                 time_global,
                 sprint,
@@ -5459,9 +5459,10 @@ impl LevelScreen {
             characters,
             player,
             factors: &self.bullets.factors,
+            weapon_probabilities: &self.bullets.weapon_probabilities,
             impacts: self.bullets.impacts.as_ref().map(|i| &i.settings),
             random: &self.random,
-            crt: &mut self.dispersion.crt,
+            crt: &self.dispersion.crt,
         };
         flight.update(advanced, self.frame, &mut world, &self.random);
         // TODO(#143): the whines' sounds (S20).
@@ -8014,7 +8015,7 @@ impl LevelScreen {
             };
             let sprint = self.player.state().flags.sprint;
             let (now, random) = (self.global_ms as u32, &self.random);
-            let crt = &mut self.dispersion.crt;
+            let crt = &self.dispersion.crt;
             let draw = &mut || random.next_k();
             let taken =
                 (c.inventory).weapon_action(action, now, sprint, fire, draw, &mut || crt.next_k());
@@ -8044,6 +8045,7 @@ impl LevelScreen {
             difficulty,
             holder: self.character.as_ref().map_or(0, |c| c.owner.id),
             dispersion: (self.dispersion.player).map_or(0.0, |p| p.term(&self.player_aim())),
+            player: true,
         }
     }
 
@@ -8174,7 +8176,7 @@ impl LevelScreen {
     fn weapon_frame(&mut self, actions: &[WeaponAction], fire: FireFrame) {
         let sprint = self.player.state().flags.sprint;
         let (now, random) = (self.global_ms as u32, &self.random);
-        let crt = &mut self.dispersion.crt;
+        let crt = &self.dispersion.crt;
         let Some(c) = self.character.as_mut().filter(|c| c.conditions.alive()) else {
             return;
         };
@@ -8247,98 +8249,27 @@ impl LevelScreen {
     }
 
     /// Loads the motion lists of the player's weapons that have none yet
-    /// (weapon-states.md 3.1: built when the weapon is loaded), each weapon
-    /// section's once: its hud section's first-person model's cycles read
-    /// from `tree`; and their firing keys (weapon-firing.md 2.1, 5.1, 6.3,
-    /// read when the weapon is loaded); and the grenades' and the bolt's
+    /// ([`LevelScreen::load_weapon`]) and the grenades' and the bolt's
     /// keys and motions (throwing-hands.md 1). A missing key or model, or
     /// an empty list, is an error, fatal as in the original.
     pub fn load_weapon_motions(&mut self, tree: &dyn Vfs, data: &GameData) -> io::Result<()> {
+        let Some(mut c) = self.character.take() else {
+            return Ok(());
+        };
+        let mut loaded = Ok(());
+        for item in &mut c.inventory.items {
+            if item.weapon.as_ref().is_some_and(|w| w.motions.is_none()) {
+                loaded = self.load_weapon(item, tree, data, true);
+                if loaded.is_err() {
+                    break;
+                }
+            }
+        }
+        self.character = Some(c);
+        loaded?;
         let Some(c) = &mut self.character else {
             return Ok(());
         };
-        for item in &mut c.inventory.items {
-            let Some(w) = item.weapon.as_mut().filter(|w| w.motions.is_none()) else {
-                continue;
-            };
-            // weapon-dispersion.md 1.5: the player's keys, read here with
-            // its first weapon's.
-            if self.dispersion.player.is_none() {
-                let actor = spawn::ACTOR_SECTION;
-                self.dispersion.player = Some(PlayerDispersion::read(&data.system, actor)?);
-            }
-            let section = &item.config.section;
-            // bullet-flight.md 4.4: its hit probabilities.
-            w.hit_probability = flight::weapon_hit_probabilities(&data.system, section)?;
-            // weapon-dispersion.md 1: every weapon's dispersion keys.
-            if !self.dispersion.weapons.contains_key(section) {
-                let config = Arc::new(DispersionConfig::read(&data.system, section)?);
-                self.dispersion.weapons.insert(section.clone(), config);
-            }
-            w.dispersion = self.dispersion.weapons.get(section).cloned();
-            // shot-effects.md 2: the effect keys and the hud section's
-            // points, whose fire bone the first-person model must have
-            // (2.4).
-            if !self.weapon_effects.contains_key(section) {
-                let keys = EffectKeys::read(&data.system, section, w.kind)?;
-                let visual = weapons::hud_visual(&data.system, section)?;
-                let path = crate::objects::locate_model(tree, data, &self.world.dir, &visual)?;
-                let bone = fire_bone(tree, &path, &keys.hud.fire_bone, section)?;
-                (self.weapon_effects).insert(section.clone(), (Arc::new(keys), bone));
-            }
-            w.effect_keys = self.weapon_effects.get(section).map(|(k, _)| k.clone());
-            // weapon-attachment.md 1.1, 1.2: its keys, and the player's
-            // weapon bones (4.1), for its transform update.
-            self.held_weapons.keys(&data.system, section)?;
-            self.held_weapons.bones(&data.system, spawn::ACTOR_SECTION);
-            if !self.weapon_motions.contains_key(section) {
-                let visual = weapons::hud_visual(&data.system, section)?;
-                let path = crate::objects::locate_model(tree, data, &self.world.dir, &visual)?;
-                let cycles =
-                    crate::level_motions::model_cycles(tree, data, &self.world.dir, &path)?;
-                let motions = WeaponMotions::read(&data.system, section, w.kind, &cycles)?;
-                self.weapon_motions
-                    .insert(section.clone(), Arc::new(motions));
-            }
-            w.motions = self.weapon_motions.get(section).cloned();
-            // weapon-recoil.md 1.1: every weapon's recoil keys.
-            if !self.recoil.keys.contains_key(section) {
-                let keys = RecoilKeys::read(&data.system, section)?;
-                self.recoil.keys.insert(section.clone(), Arc::new(keys));
-            }
-            w.recoil = self.recoil.keys.get(section).cloned();
-            // weapon-zoom.md 1, 3.1, 6, 7: every weapon's zoom keys.
-            if !self.zoom.configs.contains_key(section) {
-                let config = ZoomConfig::read(&data.system, &item.config, w.kind)?;
-                self.zoom.configs.insert(section.clone(), Arc::new(config));
-            }
-            if let Some(z) = self.zoom.configs.get(section) {
-                w.set_zoom(Arc::clone(z), weapons::addons_of(&item.state));
-            }
-            // The binoculars' `wpn_fire` is their zoom (weapon-states.md 7,
-            // weapon-zoom.md 2): they never fire.
-            if w.kind == WeaponKind::Binoculars {
-                continue;
-            }
-            // knife.md 1: the knife's own keys.
-            if w.kind == WeaponKind::Knife {
-                if !self.weapon_knife.contains_key(section) {
-                    let config = Arc::new(KnifeConfig::read(&data.system, section)?);
-                    self.weapon_knife.insert(section.clone(), config);
-                }
-                if let Some(knife) = self.weapon_knife.get(section) {
-                    w.set_knife(Arc::clone(knife));
-                }
-            }
-            if !self.weapon_fire.contains_key(section) {
-                let fire = FireConfig::read(&data.system, section)?.map(Arc::new);
-                self.weapon_fire.insert(section.clone(), fire);
-            }
-            if let Some(Some(fire)) = self.weapon_fire.get(section) {
-                w.set_fire(Arc::clone(fire));
-            }
-            weapons::came_online(item);
-        }
         // throwing-hands.md 1: the throwables' keys and motions, each
         // section's once.
         for item in &mut c.inventory.items {
@@ -8380,6 +8311,151 @@ impl LevelScreen {
             hud.record = Some(record);
         }
         Ok(())
+    }
+
+    /// Loads weapon `item`'s motion lists (weapon-states.md 3.1: built
+    /// when the weapon is loaded), each weapon section's once: its hud
+    /// section's first-person model's cycles read from `tree`; and its
+    /// keys read when the weapon is loaded: hit probabilities, dispersion,
+    /// shot effects, attachment, recoil, zoom, the knife's and the firing
+    /// keys (weapon-firing.md 2.1, 5.1, 6.3); then it comes online with its
+    /// magazine (weapon-dispersion.md 1.3). Its holder is the player when
+    /// `player` (whose dispersion keys and weapon bones are read with its
+    /// first weapon's, and whose queue the current fire mode becomes,
+    /// weapon-firing.md 5.2), else a stalker (whose queue stays as set,
+    /// and whose weapon's hit probability the bullets' flight reads by its
+    /// id, bullet-flight.md 4.4 step 2). A missing key or model, or an
+    /// empty list, is an error, fatal as in the original.
+    pub fn load_weapon(
+        &mut self,
+        item: &mut InventoryItem,
+        tree: &dyn Vfs,
+        data: &GameData,
+        player: bool,
+    ) -> io::Result<()> {
+        let Some(w) = item.weapon.as_mut() else {
+            return Ok(());
+        };
+        // weapon-dispersion.md 1.5: the player's keys, read here with
+        // its first weapon's.
+        if player && self.dispersion.player.is_none() {
+            let actor = spawn::ACTOR_SECTION;
+            self.dispersion.player = Some(PlayerDispersion::read(&data.system, actor)?);
+        }
+        let section = &item.config.section;
+        // bullet-flight.md 4.4: its hit probabilities.
+        w.hit_probability = flight::weapon_hit_probabilities(&data.system, section)?;
+        if !player {
+            (self.bullets.weapon_probabilities).insert(item.id, w.hit_probability[0]);
+        }
+        // weapon-dispersion.md 1: every weapon's dispersion keys.
+        if !self.dispersion.weapons.contains_key(section) {
+            let config = Arc::new(DispersionConfig::read(&data.system, section)?);
+            self.dispersion.weapons.insert(section.clone(), config);
+        }
+        w.dispersion = self.dispersion.weapons.get(section).cloned();
+        // shot-effects.md 2: the effect keys and the hud section's
+        // points, whose fire bone the first-person model must have
+        // (2.4).
+        if !self.weapon_effects.contains_key(section) {
+            let keys = EffectKeys::read(&data.system, section, w.kind)?;
+            let visual = weapons::hud_visual(&data.system, section)?;
+            let path = crate::objects::locate_model(tree, data, &self.world.dir, &visual)?;
+            let bone = fire_bone(tree, &path, &keys.hud.fire_bone, section)?;
+            (self.weapon_effects).insert(section.clone(), (Arc::new(keys), bone));
+        }
+        w.effect_keys = self.weapon_effects.get(section).map(|(k, _)| k.clone());
+        // weapon-attachment.md 1.1, 1.2: its keys, and the player's
+        // weapon bones (4.1), for its transform update.
+        self.held_weapons.keys(&data.system, section)?;
+        if player {
+            self.held_weapons.bones(&data.system, spawn::ACTOR_SECTION);
+        }
+        if !self.weapon_motions.contains_key(section) {
+            let visual = weapons::hud_visual(&data.system, section)?;
+            let path = crate::objects::locate_model(tree, data, &self.world.dir, &visual)?;
+            let cycles = crate::level_motions::model_cycles(tree, data, &self.world.dir, &path)?;
+            let motions = WeaponMotions::read(&data.system, section, w.kind, &cycles)?;
+            self.weapon_motions
+                .insert(section.clone(), Arc::new(motions));
+        }
+        w.motions = self.weapon_motions.get(section).cloned();
+        // weapon-recoil.md 1.1: every weapon's recoil keys.
+        if !self.recoil.keys.contains_key(section) {
+            let keys = RecoilKeys::read(&data.system, section)?;
+            self.recoil.keys.insert(section.clone(), Arc::new(keys));
+        }
+        w.recoil = self.recoil.keys.get(section).cloned();
+        // weapon-zoom.md 1, 3.1, 6, 7: every weapon's zoom keys.
+        if !self.zoom.configs.contains_key(section) {
+            let config = ZoomConfig::read(&data.system, &item.config, w.kind)?;
+            self.zoom.configs.insert(section.clone(), Arc::new(config));
+        }
+        if let Some(z) = self.zoom.configs.get(section) {
+            w.set_zoom(Arc::clone(z), weapons::addons_of(&item.state));
+        }
+        // The binoculars' `wpn_fire` is their zoom (weapon-states.md 7,
+        // weapon-zoom.md 2): they never fire.
+        if w.kind == WeaponKind::Binoculars {
+            return Ok(());
+        }
+        // knife.md 1: the knife's own keys.
+        if w.kind == WeaponKind::Knife {
+            if !self.weapon_knife.contains_key(section) {
+                let config = Arc::new(KnifeConfig::read(&data.system, section)?);
+                self.weapon_knife.insert(section.clone(), config);
+            }
+            if let Some(knife) = self.weapon_knife.get(section) {
+                w.set_knife(Arc::clone(knife));
+            }
+        }
+        if !self.weapon_fire.contains_key(section) {
+            let fire = FireConfig::read(&data.system, section)?.map(Arc::new);
+            self.weapon_fire.insert(section.clone(), fire);
+        }
+        if let Some(Some(fire)) = self.weapon_fire.get(section) {
+            if player {
+                w.set_fire(Arc::clone(fire));
+            } else {
+                w.set_fire_keys(Arc::clone(fire));
+            }
+        }
+        weapons::came_online(item);
+        Ok(())
+    }
+
+    /// The main thread's C runtime `rand` (original-determinism.md 4): a
+    /// handle drawing from the same state, for the scripts' stalkers.
+    pub fn crt(&self) -> Shared {
+        self.dispersion.crt.clone()
+    }
+
+    /// The fire point and fire direction of weapon `item` of section
+    /// `section` held by a character, on the transform its holder last
+    /// placed it with (shot-effects.md 3.2, world; weapon-attachment.md 5);
+    /// `None` for a weapon never placed or whose effect keys are not
+    /// loaded.
+    pub fn held_fire_point(&self, item: u16, section: &str) -> Option<([f32; 3], [f32; 3])> {
+        let k = *self.item_instances.get(&item)?;
+        let x = (*self.placements.get(k)?)?;
+        let (keys, _) = self.weapon_effects.get(section)?;
+        let mount = shot_effects::Mount {
+            hud: None,
+            transform: Some(x),
+            held: true,
+        };
+        let points = shot_effects::points(keys, &mount, false)?;
+        Some((points.fire, points.direction))
+    }
+
+    /// Bullets `bullets` made by the stalkers' weapons this frame
+    /// (bullet-flight.md 1.2).
+    pub fn fire_bullets(&mut self, bullets: Vec<Bullet>) {
+        if let Some(flight) = &mut self.bullets.flight {
+            for b in bullets {
+                flight.fire(b, self.frame);
+            }
+        }
     }
 
     /// `hud_weapon` (hud-first-person-model.md 5.1).
@@ -9153,6 +9229,9 @@ struct LevelBullets {
     /// Each stalker's `hit_probability_factor` (character-descriptions.md),
     /// read as it came online (bullet-flight.md 4.4 step 1).
     factors: HashMap<u16, f32>,
+    /// The `hit_probability_gd_novice` of each weapon a stalker holds, by
+    /// weapon id, read as it was loaded (bullet-flight.md 4.4 step 2).
+    weapon_probabilities: HashMap<u16, f32>,
 }
 
 /// What the bullets' impacts read (bullet-impacts.md).
@@ -9229,11 +9308,13 @@ struct BulletTargets<'a> {
     player: Option<PlayerTarget<'a>>,
     /// The stalkers' `hit_probability_factor`, by id.
     factors: &'a HashMap<u16, f32>,
+    /// The stalkers' weapons' `hit_probability_gd_novice`, by id.
+    weapon_probabilities: &'a HashMap<u16, f32>,
     impacts: Option<&'a ImpactSettings>,
     /// The shared generator and the C runtime `rand` the impact response
     /// draws from (bullet-impacts.md 2.9).
     random: &'a Shared,
-    crt: &'a mut Generator,
+    crt: &'a Shared,
 }
 
 impl BulletTargets<'_> {
@@ -9363,11 +9444,18 @@ impl FlightWorld for BulletTargets<'_> {
     }
 
     /// 4.4 step 2: the weapon objects are the player's weapons, the knife
-    /// among them. TODO(#1132): the stalkers' weapons, once they fire.
+    /// among them, and the stalkers' weapons.
     fn weapon_hit_probability(&self, weapon: u16) -> Option<f32> {
-        let c = self.player.as_ref()?.character;
-        let item = c.inventory.items.iter().find(|i| i.id == weapon)?;
-        item.weapon.as_ref().map(|w| w.hit_probability[0])
+        let player = self.player.as_ref().and_then(|p| {
+            let item = p
+                .character
+                .inventory
+                .items
+                .iter()
+                .find(|i| i.id == weapon)?;
+            item.weapon.as_ref().map(|w| w.hit_probability[0])
+        });
+        player.or_else(|| self.weapon_probabilities.get(&weapon).copied())
     }
 
     /// 4.4, values: `[actor]`'s `hit_probability_<d>` for the difficulty
@@ -9395,7 +9483,7 @@ impl FlightWorld for BulletTargets<'_> {
         let factor = materials
             .get(contact.material as usize)
             .map_or(1.0, |m| m.factors[0]);
-        let (random, crt) = (self.random, &mut *self.crt);
+        let (random, crt) = (self.random, self.crt);
         // TODO(#1727): the C runtime state of the cone's sign draw; the
         // main thread's stands in.
         impacts::respond(

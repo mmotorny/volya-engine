@@ -274,7 +274,8 @@ impl Default for Trigger {
 pub struct FireFrame {
     /// The frame time *dt*, `f_time_delta`, seconds.
     pub dt: f32,
-    /// The shot's origin and direction: the player's camera's.
+    /// The shot's origin and direction: the player's camera's (6.1), a
+    /// stalker's own (stalker-weapons.md 4.2).
     pub origin: [f32; 3],
     pub direction: [f32; 3],
     /// `g_game_difficulty`, `None` for a value outside 0 … 3.
@@ -284,6 +285,9 @@ pub struct FireFrame {
     /// The holder's dispersion term, radians (weapon-dispersion.md 1.4,
     /// 1.5).
     pub dispersion: f32,
+    /// The holder is the player (6.2: its power by difficulty and aimed
+    /// bullets); a stalker is not (stalker-weapons.md 4.2).
+    pub player: bool,
 }
 
 impl Default for FireFrame {
@@ -295,6 +299,7 @@ impl Default for FireFrame {
             difficulty: Some(3),
             holder: 0,
             dispersion: 0.0,
+            player: true,
         }
     }
 }
@@ -360,13 +365,23 @@ pub enum FireEffect {
 /// `hit_type` 8, `fire_wound` (player-hits.md).
 pub const FIRE_WOUND: u8 = 8;
 
-/// The power for the holder's difficulty `difficulty` of `powers`, by
-/// `g_game_difficulty` 0 … 3 (6.2: the holder is always the player, in
-/// single play).
+/// The power of `powers` for the player at difficulty `difficulty`, by
+/// `g_game_difficulty` 0 … 3 (6.2, single play); any other holder's is the
+/// first value, *v1* ([`holder_power`]).
 pub(super) fn power_for(powers: &[f32; 4], difficulty: Option<u8>) -> f32 {
     // TODO(#1830): a `g_game_difficulty` outside 0 … 3 selects none of the
     // four values (disputed in review); the first stands in.
     difficulty.map_or(powers[3], |g| powers[usize::from(g.min(3))])
+}
+
+/// The power of `powers` for the holder of `frame` (6.2): the player's by
+/// its difficulty, any other holder's *v1* (the `gd_master` value).
+pub(super) fn holder_power(powers: &[f32; 4], frame: &FireFrame) -> f32 {
+    if frame.player {
+        power_for(powers, frame.difficulty)
+    } else {
+        powers[3]
+    }
 }
 
 pub(super) fn normalized(d: [f32; 3]) -> [f32; 3] {
@@ -381,11 +396,31 @@ impl Weapon {
     /// section (weapon-reloading.md 1).
     pub fn set_fire(&mut self, config: std::sync::Arc<FireConfig>) {
         if let Some(&mode) = config.fire_modes.last() {
-            self.trigger.mode_index = config.fire_modes.len() - 1;
             self.trigger.queue = mode;
+        }
+        self.set_fire_keys(config);
+    }
+
+    /// Its firing keys, once loaded, for a holder that is not the player:
+    /// the current fire mode the last of the list, the queue left as its
+    /// holder set it (5.2: −1 as the weapon is taken,
+    /// [`Weapon::taken_by_other`]; then its item handler's,
+    /// stalker-weapons.md 2.2).
+    pub fn set_fire_keys(&mut self, config: std::sync::Arc<FireConfig>) {
+        if !config.fire_modes.is_empty() {
+            self.trigger.mode_index = config.fire_modes.len() - 1;
         }
         self.read_shown_ammo(&config);
         self.fire = Some(config);
+    }
+
+    /// Taken by a holder that is not the player (5.2): a weapon with fire
+    /// modes gets the queue −1. One whose keys are not loaded yet keeps
+    /// the queue it was made with, −1.
+    pub fn taken_by_other(&mut self) {
+        if self.has_fire_modes() {
+            self.trigger.queue = -1;
+        }
     }
 
     /// The current fire mode (5.1): the automatic-capable kind's entry at
@@ -750,7 +785,7 @@ impl Weapon {
             } else {
                 config.tracers_color
             };
-            let power = power_for(&config.hit_power, holder.frame.difficulty);
+            let power = holder_power(&config.hit_power, &holder.frame);
             let now = holder.now as f32 / 1000.0;
             // Step 4 (weapon-dispersion.md 1.3, 2.1): θ once for the
             // trace, with the fired round's `k_disp` (the magazine's last
@@ -761,6 +796,7 @@ impl Weapon {
             for _ in 0..round.buck_shot {
                 let t = &mut self.trigger;
                 let aimed = config.use_aim_bullet
+                    && holder.frame.player
                     && t.last_bullet
                         .is_none_or(|last| now - last >= config.time_to_aim);
                 t.last_bullet = Some(now);

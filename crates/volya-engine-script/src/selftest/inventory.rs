@@ -149,6 +149,7 @@ eat_radiation = 0\r\nwounds_heal_perc = 0\r\neat_portions_num = 1\r\n\
 [notrade]\r\nclass = II_DOC\r\ninv_weight = 0.1\r\ncan_trade = false\r\n\
 [listed]\r\nclass = II_DOC\r\ninv_weight = 0.1\r\n\
 [weapon]\r\ninv_weight = 3\r\nscope_status = 0\r\ngrenade_launcher_status = 0\r\n\
+cam_max_angle = 10\r\ncam_relax_speed = 5\r\ncam_max_angle_horz = 20\r\ncam_step_angle_horz = 1\r\ncam_dispersion = 0.15\r\n\
 silencer_status = 0\r\n\
 [wpn_ak74]:weapon\r\nclass = WP_PM\r\nslot = 2\r\nammo_mag_size = 30\r\nammo_class = ammo_545, ammo_545_ap\r\n\
 ef_weapon_type = 6\r\n\

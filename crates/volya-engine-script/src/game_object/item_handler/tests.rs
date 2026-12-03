@@ -67,6 +67,7 @@ fn with<R>(
         inventories,
         system,
         random: None,
+        crt: None,
         script_animations_empty: true,
         line_of_fire: &mut no_test,
         empty: empty_inventory(),
@@ -186,4 +187,38 @@ fn ready_to_kill_reads_the_best_weapon_in_the_hands() {
 fn rifle_state(i: &mut Inventory, state: u8) {
     let rifle = i.items.iter_mut().find(|x| x.id == RIFLE).unwrap();
     rifle.weapon.as_mut().unwrap().state = state;
+}
+
+/// A stalker's weapons reach its ammunition with its rounds now (script
+/// API S 7.5), and what they leave comes back; a box they emptied gets the
+/// dropped mark, which the inventories' update serves (5.4).
+#[test]
+fn the_weapons_reach_the_ammunition_as_it_is() {
+    let text = "[ammo]\nclass = AMMO\ninv_weight = 0.2\nbox_size = 20\n\
+        [inventory]\nmax_weight = 50\nmax_belt = 5\n";
+    let system = ltx::parse(text.as_bytes()).unwrap();
+    let mut inv = Inventories::new();
+    let owner = inv.make_owner(STALKER, false, &system).unwrap();
+    let config = ItemConfig::read(&system, "ammo").unwrap();
+    owner
+        .inventory
+        .take(InventoryItem::create(config, 30, None, 0, ""));
+    let seen = inv.with_ammunition(&system, STALKER, |i| {
+        let b = i.items.iter_mut().find(|x| x.id == 30).unwrap();
+        let seen = b.state.clone();
+        b.state = ItemState::Ammunition { rounds_left: 0 };
+        b.drop_marked = true;
+        seen
+    });
+    assert_eq!(seen, Ok(Some(ItemState::Ammunition { rounds_left: 20 })));
+    assert!(inv.marks(30).dropped);
+    let after = inv.with_ammunition(&system, STALKER, |i| {
+        let b = i.item(30).unwrap();
+        (b.state.clone(), b.drop_marked)
+    });
+    assert_eq!(
+        after,
+        Ok(Some((ItemState::Ammunition { rounds_left: 0 }, false)))
+    );
+    assert_eq!(inv.with_ammunition(&system, 99, |_| ()), Ok(None));
 }

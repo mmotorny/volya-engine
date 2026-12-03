@@ -714,6 +714,8 @@ pub fn level_frame(
         o.server_time = now as u32;
         o.game_time = level.clock().time();
         o.camera = level.camera().view.eye;
+        // The stalkers' weapons draw from the level's C runtime `rand`.
+        o.crt = Some(level.crt());
         if let Some(player) = o.get_mut(ACTOR_ID) {
             let p = level.player();
             player.placement = model::transform(p.state().position, [0.0, -p.heading(), 0.0]);
@@ -821,6 +823,9 @@ pub fn level_frame(
         binocular_frames_frame(scripts, level);
     }
     inventory_frame(scripts, level, &data.system)?;
+    if !paused {
+        stalker_weapons_frame(scripts, level, tree, data)?;
+    }
     let gone = sync_player(scripts, level, tree, data)?;
     if !gone.is_empty() {
         let destroyed = scripts.scripts().release_destroyed(&gone);
@@ -831,6 +836,37 @@ pub fn level_frame(
     }
     apply_level_events(scripts);
     effects_frame(scripts, level)
+}
+
+/// The client updates of the stalkers' weapons, after the inventories'
+/// frame (weapon-states.md 3.2; our order): their keys and motions loaded
+/// by the level as the player's are, the bullets they make flying from
+/// this frame (bullet-flight.md 1.2).
+fn stalker_weapons_frame(
+    scripts: &mut GameScripts,
+    level: &mut LevelScreen,
+    tree: &dyn Vfs,
+    data: &GameData,
+) -> Result<(), Error> {
+    struct Loading<'a> {
+        level: &'a mut LevelScreen,
+        tree: &'a dyn Vfs,
+        data: &'a GameData,
+    }
+    impl crate::script::game_object::item_handler::WeaponLoading for Loading<'_> {
+        fn load(&mut self, item: &mut InventoryItem) -> Result<(), String> {
+            let loaded = self.level.load_weapon(item, self.tree, self.data, false);
+            loaded.map_err(|e| e.to_string())
+        }
+    }
+    let mut loading = Loading {
+        level: &mut *level,
+        tree,
+        data,
+    };
+    let bullets = scripts.scripts().stalker_weapons_update(&mut loading)?;
+    level.fire_bullets(bullets);
+    Ok(())
 }
 
 /// The online stalkers' and monsters' instances drawn where their engine
@@ -1300,6 +1336,11 @@ fn place_held_weapons(
         .collect();
     drop(objects);
     level.place_held_weapons(&mut held, system);
+    // Stalker-weapons.md 4.2 case 4: the weapons' fire points as placed.
+    let points = (held.iter())
+        .filter_map(|w| Some((w.item, level.held_fire_point(w.item, &w.section)?)))
+        .collect();
+    scripts.objects().borrow_mut().weapon_fire_points = points;
     let mut inventories = inventories.borrow_mut();
     for w in held {
         let owner = inventories.owner_mut(w.holder);

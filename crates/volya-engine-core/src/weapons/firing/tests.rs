@@ -637,3 +637,38 @@ fn the_binoculars_do_not_fire_here() {
     run.act(&mut bare, WeaponAction::FirePress);
     assert_eq!(bare.requested().count(), 0);
 }
+
+/// 6.2: a holder that is not the player (a stalker) gets the first power
+/// value whatever the difficulty, and no bullet of its is aimed.
+#[test]
+fn another_holders_bullets_take_the_first_power_and_are_not_aimed() {
+    let mut w = weapon(WeaponKind::DoubleBarrel, "WP_BM16", 500, "");
+    let mut run = Run::new(2);
+    run.ammo_type = 1;
+    run.frame.difficulty = Some(0);
+    run.frame.player = false;
+    run.frame.holder = 30;
+    run.act(&mut w, WeaponAction::FirePress);
+    run.frame(&mut w);
+    let effects = w.take_fire_effects();
+    let b = bullets(&effects);
+    assert_eq!(b.len(), 3);
+    // k_hit 2 × 0.30, `hit_power`'s first value.
+    assert_eq!(b[0].power, 0.6);
+    assert!(b.iter().all(|b| !b.aimed && b.holder == 30));
+}
+
+/// 5.2: a holder that is not the player sets the queue −1 as it takes a
+/// weapon with fire modes, and loading its keys later keeps the queue its
+/// holder set.
+#[test]
+fn another_holder_takes_a_weapon_with_queue_minus_one() {
+    let mut w = ak74();
+    w.trigger.queue = 1;
+    w.taken_by_other();
+    assert_eq!(w.trigger.queue, -1);
+    let mut fresh = Weapon::new(WeaponKind::LauncherCapableRifle, IDLE);
+    fresh.trigger.queue = 3;
+    fresh.set_fire_keys(Arc::new(config("WP_AK74", 600, "fire_modes = 1, -1")));
+    assert_eq!((fresh.trigger.queue, fresh.trigger.mode_index), (3, 1));
+}

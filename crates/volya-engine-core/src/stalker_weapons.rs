@@ -12,8 +12,8 @@
 //! supplies them from the stalker's state. The stalker's own shot effect
 //! is the recoil's kind (`RC` 2, [`crate::weapons::recoil::ShotEffect`]:
 //! its set-up, shot and relaxation, 4.5); here are its offsets' uses (4.2,
-//! 4.5). Running it per stalker comes with the stalkers' shots
-//! (TODO(#1901)), with the stalker's shot seed (TODO(#1907)). The scripts' part (9) is the shipped scripts' own.
+//! 4.5). The engine keeps one per stalker. The scripts' part (9) is the
+//! shipped scripts' own.
 
 pub mod item_handler;
 

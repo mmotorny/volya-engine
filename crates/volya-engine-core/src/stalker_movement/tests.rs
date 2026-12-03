@@ -874,11 +874,22 @@ fn bone_shares() {
     m.head.heading = 0.4;
     m.head.pitch = 0.2;
     m.sight_a = Some(false);
-    assert_eq!(m.bone_turns(), [(0.2, 0.2), (0.1, 0.0)]);
+    assert_eq!(m.bone_turns((0.0, 0.0)), [(0.2, 0.2), (0.1, 0.0)]);
     m.sight_a = Some(true);
-    assert_eq!(m.bone_turns(), [(0.0, 0.0), (0.2, 0.1)]);
+    assert_eq!(m.bone_turns((0.0, 0.0)), [(0.0, 0.0), (0.2, 0.1)]);
     m.sight_a = None;
-    assert_eq!(m.bone_turns(), [(0.0, 0.0), (0.2, 0.1)]);
+    assert_eq!(m.bone_turns((0.0, 0.0)), [(0.0, 0.0), (0.2, 0.1)]);
+}
+
+/// 6.5: the extra heading and pitch from the stalker's aiming add to the
+/// head's before the shares are taken.
+#[test]
+fn bone_turns_add_the_aiming_extra() {
+    let mut m = Movement::default();
+    m.head.heading = 0.5;
+    m.head.pitch = 0.25;
+    m.sight_a = Some(false);
+    assert_eq!(m.bone_turns((0.25, 0.125)), [(0.375, 0.375), (0.1875, 0.0)]);
 }
 
 /// A free walker on a path whose first point is a stand point (a newly

@@ -1903,6 +1903,21 @@ mod action_planner {
     }
 }
 
+/// The stalkers' weapons' checks (docs/behavior/stalker-weapons.md 2.5,
+/// 4.2, 4.5; all of them run in [`selftest`] too, on every target).
+mod stalker_weapons {
+    use crate::selftest::stalker_weapons::SECTIONS;
+
+    #[test]
+    fn every_section() {
+        let failures: Vec<String> = SECTIONS
+            .iter()
+            .filter_map(|(what, f)| f().err().map(|e| format!("{what}: {e}")))
+            .collect();
+        assert!(failures.is_empty(), "{}", failures.join("\n"));
+    }
+}
+
 /// The stalker planner's checks, one test per section of
 /// docs/behavior/stalker-planner.md (all of them run in [`selftest`] too,
 /// on every target).

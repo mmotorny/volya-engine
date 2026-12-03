@@ -88,6 +88,7 @@ pub mod smart_terrains;
 pub mod sound;
 pub mod stalker_combat;
 pub mod stalker_planner;
+pub mod stalker_weapons;
 pub mod story;
 pub mod time;
 pub mod values;
@@ -200,6 +201,9 @@ pub fn check() -> Result<(), String> {
         fail(e);
     }
     if let Err(e) = stalker_planner::check() {
+        fail(e);
+    }
+    if let Err(e) = stalker_weapons::check() {
         fail(e);
     }
     if let Err(e) = stalker_combat::check() {

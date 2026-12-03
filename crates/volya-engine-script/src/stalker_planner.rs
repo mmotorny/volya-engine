@@ -1320,7 +1320,7 @@ fn build_anomaly_planner(
 
 /// 3.6, `detect_anomaly`. Starting: the sounds stopped (TODO(#1910)); its
 /// duration's end recorded in `until`; the throw target set 10 m ahead
-/// (CH-20's throw, which no throw reads yet: TODO(#1901)). Each run: while
+/// (CH-20's throw, which no throw reads yet: TODO(#2020)). Each run: while
 /// the duration has not passed and no enemy is chosen, the item handler's
 /// idle request, whose object is not stated (TODO(#1903)); otherwise
 /// anomaly = false stored in the anomaly planner's set.

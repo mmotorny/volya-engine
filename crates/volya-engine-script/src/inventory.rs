@@ -31,6 +31,7 @@ use volya_engine_core::character::inventory::{
 };
 use volya_engine_core::config::{Config, value};
 use volya_engine_core::evaluation_functions::Store;
+use volya_engine_core::weapons::RecoilKeys;
 use volya_engine_formats::cp1251;
 use volya_engine_formats::object::Kind;
 
@@ -170,6 +171,47 @@ impl Inventories {
     /// rest; `None` before it is made ([`Scripts::take_item`] makes it).
     pub fn owner_mut(&mut self, id: u16) -> Option<&mut OwnerInventory> {
         self.owners.get_mut(&id)
+    }
+
+    /// Runs `f` on owner `id`'s inventory as its weapons reach it
+    /// (weapon-reloading.md 2, 4): its ammunition items holding their
+    /// rounds now (7.5) while `f` runs, and holding what `f` left them
+    /// after; an item `f` marked to be dropped (an emptied box) gets the
+    /// dropped mark instead, which the inventories' update serves as
+    /// event 3 (5.4). `None` before its inventory is made.
+    pub(crate) fn with_ammunition<R>(
+        &mut self,
+        system: &Config,
+        id: u16,
+        f: impl FnOnce(&mut Inventory) -> R,
+    ) -> Result<Option<R>, String> {
+        let Some(owner) = self.owners.get(&id) else {
+            return Ok(None);
+        };
+        let mut now = Vec::new();
+        for i in &owner.inventory.items {
+            if matches!(i.state, ItemState::Ammunition { .. }) {
+                now.push((i.id, self.rounds_of(system, i)?));
+            }
+        }
+        let owner = self.owners.get_mut(&id).expect("got above");
+        for (item, rounds) in now {
+            if let Some(i) = owner.inventory.items.iter_mut().find(|i| i.id == item) {
+                i.state = ItemState::Ammunition {
+                    rounds_left: rounds,
+                };
+            }
+        }
+        let r = f(&mut owner.inventory);
+        for i in &mut owner.inventory.items {
+            if let ItemState::Ammunition { rounds_left } = i.state {
+                self.rounds.insert(i.id, rounds_left);
+            }
+            if std::mem::take(&mut i.drop_marked) {
+                self.marks.entry(i.id).or_default().dropped = true;
+            }
+        }
+        Ok(Some(r))
     }
 
     /// The owners' inventories, by id.
@@ -660,17 +702,28 @@ fn take(
             removed
         }
     };
+    let player = objects
+        .get(owner)
+        .is_some_and(|o| o.kinds.has(Kinds::PLAYER));
     let inventory = make_owner(ctx, objects, state, system, owner)?;
     inventory.inventory.take(taken);
     inventory.changed = inventory.changed.wrapping_add(1);
+    if !player && let Some(i) = (inventory.inventory.items.iter_mut()).find(|i| i.id == item) {
+        taken_by_other(i);
+    }
     // A stalker's item handler, after the inventory's own step
-    // (stalker-weapons.md 2.6).
+    // (stalker-weapons.md 2.6); then its shot effect set up from a
+    // weapon (4.5).
     if let Some(i) = inventory.inventory.item(item)
         && let Some(s) = objects
             .get_mut(owner)
             .and_then(|o| o.movement.stalker.as_mut())
     {
         s.handler.taken(i);
+        if i.weapon.is_some() {
+            let keys = RecoilKeys::read(system, &i.config.section).map_err(|e| e.to_string())?;
+            s.shot_effect.set_up(keys.stalker_values());
+        }
     }
     state.marks.entry(item).or_default().dropped = false;
     // Attached to a parent: out of the spatial index (object-visibility.md
@@ -680,6 +733,18 @@ fn take(
         o.set_enabled(false);
     }
     Ok(())
+}
+
+/// Item `i` taken by a holder that is not the player: its first-person
+/// model is not active (hud-first-person-model.md 2), and a weapon with
+/// fire modes gets the queue −1 (weapon-firing.md 5.2).
+fn taken_by_other(i: &mut InventoryItem) {
+    if let Some(hud) = i.hud_mut() {
+        hud.taken(false);
+    }
+    if let Some(w) = &mut i.weapon {
+        w.taken_by_other();
+    }
 }
 
 /// The class ids of the eatable items (script-api-script-and-smart-zones.md

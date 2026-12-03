@@ -237,6 +237,14 @@ pub struct ShotEffect {
     seed_mark: u32,
 }
 
+impl Default for ShotEffect {
+    /// A stalker's, made with it (stalker-weapons.md 4.5): its values set
+    /// up from each weapon it takes, all 0 before.
+    fn default() -> Self {
+        Self::new(EffectValues::default())
+    }
+}
+
 impl ShotEffect {
     /// A new effect with `values` (2): *v* = f32(−10⁻⁷), *h* = 0, the
     /// deltas 0, the flags clear, the generator state 1, the seed mark 0.

@@ -42,7 +42,7 @@ use volya_engine_core::stalker_movement::{
 };
 use volya_engine_core::stalker_weapons::item_handler::ItemHandler;
 use volya_engine_core::stalker_weapons::{LineOfFire, RankDispersion, StalkerWeaponKeys};
-use volya_engine_core::weapons::WeaponKind;
+use volya_engine_core::weapons::{ShotEffect, WeaponKind};
 use volya_engine_formats::game_graph::TerrainMask;
 use volya_engine_formats::patrol_path::{PatrolPath, PatrolPaths};
 
@@ -237,6 +237,20 @@ pub struct StalkerParts {
     /// Its line-of-fire test (CH-20 4.3) with the frame it ran in: at most
     /// once per frame.
     pub line_of_fire: Option<(u32, LineOfFire)>,
+    /// Its own shot effect (CH-20 4.5): set up from each weapon it takes,
+    /// kicked by its weapons' shots, relaxed at the end of each of its
+    /// client updates while it lives.
+    pub shot_effect: ShotEffect,
+}
+
+impl StalkerParts {
+    /// The turns of its head, shoulder and spine bones
+    /// (stalker-movement.md 6.5), with its shot effect's extra heading and
+    /// pitch while active (CH-20 4.5).
+    pub fn bone_turns(&self) -> [(f32, f32); 2] {
+        let extra = volya_engine_core::stalker_weapons::bone_turning(self.shot_effect.offsets());
+        self.movement.bone_turns(extra)
+    }
 }
 
 /// A fighter's parts (4, 5, 7.4).
@@ -1692,13 +1706,23 @@ impl Scripts {
         }
         let order = objects.borrow_mut().client_update_order(bodies)?;
         let handlers = self.handler_context();
+        let dt = basics.services.borrow().device.f_time_delta();
         for id in order {
             // A stalker's item handler, first thing in its client update
             // (stalker-weapons.md 2.1).
             if let Some(h) = &handlers {
                 h.update(id, false)?;
             }
-            objects.borrow_mut().client_update(id, now, bodies)?;
+            let mut o = objects.borrow_mut();
+            o.client_update(id, now, bodies)?;
+            // Its shot effect's relaxation, at the end of a living
+            // stalker's client update (stalker-weapons.md 4.5).
+            if let Some(x) = o.get_mut(id)
+                && x.entity.as_ref().is_some_and(|e| e.health > 0.0)
+                && let Some(s) = x.movement.stalker.as_mut()
+            {
+                s.shot_effect.relax(dt);
+            }
         }
         Ok(())
     }
