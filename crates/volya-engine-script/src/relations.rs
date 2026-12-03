@@ -633,6 +633,27 @@ impl Call<'_> {
         self.attitude(id, other)
     }
 
+    /// The relation of character `a` to character `b` by the attitude of
+    /// `a` towards `b` (4.4) and `[game_relations]`'s thresholds (4.1).
+    fn attitude_relation(&self, a: u16, b: u16) -> Result<i32, String> {
+        let attitude = self.attitude(a, b)?;
+        let neutral = self
+            .ctx
+            .number("game_relations", "attitude_neutal_threshold")?;
+        let friend = self
+            .ctx
+            .number("game_relations", "attitude_friend_threshold")?;
+        Ok(if attitude == NEUTRAL_ATTITUDE {
+            NEUTRAL
+        } else if attitude < neutral {
+            ENEMY
+        } else if attitude < friend {
+            NEUTRAL
+        } else {
+            FRIEND
+        })
+    }
+
     /// `obj:relation(other)` (4.1).
     fn relation(&self, a: u16, b: u16) -> Result<i32, String> {
         let (oa, ob) = (self.object(a)?, self.object(b)?);
@@ -640,22 +661,7 @@ impl Call<'_> {
             return Ok(DUMMY);
         }
         if (oa.kinds.has(Kinds::STALKER) || is_trader(oa)) && is_character(ob) {
-            let attitude = self.attitude(a, b)?;
-            let neutral = self
-                .ctx
-                .number("game_relations", "attitude_neutal_threshold")?;
-            let friend = self
-                .ctx
-                .number("game_relations", "attitude_friend_threshold")?;
-            return Ok(if attitude == NEUTRAL_ATTITUDE {
-                NEUTRAL
-            } else if attitude < neutral {
-                ENEMY
-            } else if attitude < friend {
-                NEUTRAL
-            } else {
-                FRIEND
-            });
+            return self.attitude_relation(a, b);
         }
         let communities = self.ctx.list(MONSTER_COMMUNITIES)?;
         let position = |o: &GameObject| match &o.relations.monster_community {
@@ -1191,6 +1197,40 @@ impl Scripts {
                 alife: &mut alife,
             };
             call.general_goodwill(of, towards)
+        });
+        result.map_err(|message| {
+            let kind = if self.fatal_flag().borrow().is_some() {
+                ErrorKind::Fatal
+            } else {
+                ErrorKind::Api
+            };
+            Error { kind, message }
+        })
+    }
+
+    /// The relation ([`FRIEND`], [`NEUTRAL`], [`ENEMY`]) of character `of`
+    /// to character `towards` by the attitude of `of` towards `towards`
+    /// (4.4) and `[game_relations]`'s thresholds (4.1), for the engine's
+    /// own calls (hud-binocular-frames.md 4.4). Fails when the relations
+    /// aren't registered.
+    pub fn attitude_relation(&mut self, of: u16, towards: u16) -> Result<i32, Error> {
+        let Some(r) = &self.relations_state else {
+            return Err(Error {
+                kind: ErrorKind::Api,
+                message: "the relations aren't registered".into(),
+            });
+        };
+        let ctx = r.ctx.clone();
+        let result = ctx.stopped().and_then(|()| {
+            let mut objects =
+                (ctx.objects.try_borrow_mut()).map_err(|_| "the game objects are in use")?;
+            let mut alife = (ctx.alife.try_borrow_mut()).map_err(|_| "the simulation is in use")?;
+            let call = Call {
+                ctx: &ctx,
+                objects: &mut objects,
+                alife: &mut alife,
+            };
+            call.attitude_relation(of, towards)
         });
         result.map_err(|message| {
             let kind = if self.fatal_flag().borrow().is_some() {

@@ -75,6 +75,9 @@ const CHECKS: &[(&str, Run)] = &[
     ("draws in order with tint and alpha", |m| {
         Box::pin(ui::draws_in_order_with_tint_and_alpha(m))
     }),
+    ("the zoom picture covers the target frames", |m| {
+        Box::pin(ui::the_zoom_picture_covers_the_target_frames(m))
+    }),
     ("BC textures by every path", |m| {
         Box::pin(ui::bc_textures_by_every_path(m))
     }),

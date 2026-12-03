@@ -23,7 +23,7 @@ const HUD: &str = "[w_hud]\nzoom_offset = -0.1, 0.02, -0.1\nzoom_rotate_x = 0.00
 fn system(class: &str, extra: &str) -> crate::config::Config {
     let text = format!(
         "[w]\nclass = {class}\ninv_weight = 1\nhud = w_hud\nsilencer_status = 0\n{extra}\n\
-         [scope]\nscope_zoom_factor = 30\n{HUD}{INERTIA}"
+         [scope]\nscope_zoom_factor = 30\nscope_texture = wpn\\scope_a\n{HUD}{INERTIA}"
     );
     ltx::parse(text.as_bytes()).unwrap()
 }
@@ -53,7 +53,8 @@ fn the_zoom_factor_with_and_without_a_scope() {
     assert_eq!(z.sight_factor(ADDON_SCOPE), SIGHT_FACTOR);
     let z = read(
         "WP_SVD",
-        "zoom_enabled = true\nscope_status = 1\nscope_zoom_factor = 15\ngrenade_launcher_status = 0",
+        "zoom_enabled = true\nscope_status = 1\nscope_zoom_factor = 15\nscope_texture = s\n\
+         grenade_launcher_status = 0",
     )
     .unwrap();
     assert_eq!(z.zoom_factor(0), 15.0);
@@ -108,7 +109,7 @@ fn the_aim_offsets_follow_the_launcher() {
     let system = ltx::parse(
         format!(
             "[w]\nclass = WP_LR300\ninv_weight = 1\nhud = h\nsilencer_status = 0\n{RIFLE}\n\
-             [scope]\nscope_zoom_factor = 30\n[h]\nzoom_offset = 0, 0, 0\nzoom_rotate_x = 0\n\
+             [scope]\nscope_zoom_factor = 30\nscope_texture = s\n[h]\nzoom_offset = 0, 0, 0\nzoom_rotate_x = 0\n\
              zoom_rotate_time = 0.5\n{INERTIA}"
         )
         .as_bytes(),
@@ -221,13 +222,13 @@ fn wpn_zoom_zooms_in_while_held() {
     let mut w = rifle();
     assert!(run.act(&mut w, WeaponAction::ZoomPress));
     assert!(w.zoomed && !w.hud.inertia);
-    assert_eq!((w.zoom_factor, w.fov()), (50.0, 37.5));
+    assert_eq!((w.zoom_factor, w.fov(0)), (50.0, 37.5));
     assert_eq!(played(&w), "idle_aim");
     let (base, own) = w.zoom.as_ref().unwrap().inertia.unwrap();
     assert_eq!(w.take_zoom_events(), [ZoomEvent::InertiaAdded(base, own)]);
     assert!(run.act(&mut w, WeaponAction::ZoomRelease));
     assert!(!w.zoomed && w.hud.inertia);
-    assert_eq!((w.zoom_factor, w.fov()), (UNZOOMED, UNZOOMED));
+    assert_eq!((w.zoom_factor, w.fov(0)), (UNZOOMED, UNZOOMED));
     assert_eq!(played(&w), "idle");
     assert_eq!(w.take_zoom_events(), [ZoomEvent::InertiaRemoved]);
     // Released again: not zoomed, nothing happens, still taken.
@@ -239,7 +240,11 @@ fn wpn_zoom_zooms_in_while_held() {
         addons: ADDON_SCOPE,
     };
     run.act(&mut w, WeaponAction::ZoomPress);
-    assert_eq!(w.fov(), 22.5);
+    // view-projection.md 3.1: 67.5 while the zoom picture is in use and
+    // the progress is below 1.
+    assert_eq!(w.fov(ADDON_SCOPE), UNZOOMED);
+    w.zoom_progress = 1.0;
+    assert_eq!(w.fov(ADDON_SCOPE), 22.5);
 }
 
 /// 2: a press while busy zooms out instead of being ignored.
@@ -277,15 +282,19 @@ fn the_zoom_steps_are_taken_while_zoomed() {
     assert!(!knife.zoomed);
 }
 
-fn binoculars() -> Weapon {
+const BINOCULARS: &str = "zoom_enabled = true\nscope_status = 1\nscope_zoom_factor = 7.5\n\
+    scope_texture = wpn\\bino\ngrenade_launcher_status = 0";
+
+fn binoculars_with(extra: &str) -> Weapon {
     let mut w = Weapon::new(WeaponKind::Binoculars, IDLE);
     w.motions = Some(motions());
-    let z = read(
-        "WP_BINOC",
-        "zoom_enabled = true\nscope_status = 1\nscope_zoom_factor = 7.5\ngrenade_launcher_status = 0",
-    );
+    let z = read("WP_BINOC", &format!("{BINOCULARS}\n{extra}"));
     w.set_zoom(Arc::new(z.unwrap()), 0);
     w
+}
+
+fn binoculars() -> Weapon {
+    binoculars_with("vision_present = false")
 }
 
 fn sounds(w: &mut Weapon) -> Vec<FireEffect> {
@@ -443,4 +452,105 @@ fn zoom_inertia_sways_only_with_a_radius() {
     assert!((out[0] - 0.5 * x).abs() < 1e-6 && (out[1] - 0.5 * y).abs() < 1e-6);
     // Moved by more than ε: no offset.
     assert_eq!(z.process([0.1, 0.0, 1.0], 10), [0.1, 0.0, 1.0]);
+}
+
+/// hud-zoom.md 1: the picture of `scope_status` 1, of 2 with the scope
+/// attached, none otherwise; `scope_texture` is required where read.
+#[test]
+fn the_zoom_picture_follows_the_scope() {
+    let z = read("WP_AK74", RIFLE).unwrap();
+    assert_eq!(
+        (z.picture(0), z.picture(ADDON_SCOPE)),
+        (None, Some("wpn\\scope_a"))
+    );
+    let z = read("WP_BINOC", &format!("{BINOCULARS}\nvision_present = false")).unwrap();
+    assert_eq!(z.picture(0), Some("wpn\\bino"));
+    let z = read(
+        "WP_LR300",
+        "zoom_enabled = true\nscope_status = 0\nscope_zoom_factor = 55\nscope_texture = t\n\
+         grenade_launcher_status = 0",
+    )
+    .unwrap();
+    assert_eq!(z.picture(ADDON_SCOPE), None);
+    let e = read(
+        "WP_SVD",
+        "zoom_enabled = true\nscope_status = 1\nscope_zoom_factor = 15\ngrenade_launcher_status = 0",
+    )
+    .unwrap_err();
+    assert!(e.to_string().contains("scope_texture"), "{e}");
+    // The binoculars' `vision_present` is required.
+    let e = read("WP_BINOC", BINOCULARS).unwrap_err();
+    assert!(e.to_string().contains("vision_present"), "{e}");
+}
+
+/// hud-zoom.md 2: drawn zoomed with the progress at 1, gone at once on
+/// zooming out; weapon-zoom.md 5: the first-person model not drawn then.
+#[test]
+fn the_zoom_picture_is_drawn_at_full_progress() {
+    let run = Run { now: 0, addons: 0 };
+    let mut w = binoculars();
+    run.act(&mut w, WeaponAction::FirePress);
+    assert_eq!(w.picture_drawn(0), None);
+    assert!(w.draw_flag(w.scope_picture(0).is_some()));
+    w.zoom_progress = 1.0;
+    assert_eq!(w.picture_drawn(0), Some("wpn\\bino"));
+    assert!(!w.draw_flag(w.scope_picture(0).is_some()));
+    // The zoom steps change the factor, not the picture.
+    run.act(&mut w, WeaponAction::ZoomDec);
+    assert_eq!(w.picture_drawn(0), Some("wpn\\bino"));
+    run.act(&mut w, WeaponAction::FireRelease);
+    assert_eq!(w.picture_drawn(0), None);
+}
+
+struct NoTargets;
+
+impl super::super::binocular_frames::Targets for NoTargets {
+    fn seen(&mut self) -> Vec<u16> {
+        vec![3]
+    }
+    fn body(&mut self, _: u16) -> Option<super::super::binocular_frames::Body> {
+        None
+    }
+    fn relation(
+        &mut self,
+        _: u16,
+    ) -> Result<Option<super::super::binocular_frames::Relation>, String> {
+        Ok(None)
+    }
+}
+
+/// hud-binocular-frames.md 2, 4.1: the set made at the zoom in with
+/// `vision_present` true, updated only at full progress, kept by a zoom
+/// out below it and removed by one at it.
+#[test]
+fn the_frame_set_lives_with_the_zoom() {
+    const ID: [[f32; 4]; 4] = [
+        [1.0, 0.0, 0.0, 0.0],
+        [0.0, 1.0, 0.0, 0.0],
+        [0.0, 0.0, 1.0, 0.0],
+        [0.0, 0.0, 0.0, 1.0],
+    ];
+    let run = Run { now: 0, addons: 0 };
+    let mut w = binoculars();
+    run.act(&mut w, WeaponAction::FirePress);
+    assert_eq!(w.frames, None);
+    let mut w = binoculars_with(
+        "vision_present = true\nvis_frame_speed = 4\nvis_frame_color = 0.7, 0.7, 0.7, 1\n\
+         found_snd = beep",
+    );
+    run.act(&mut w, WeaponAction::FirePress);
+    assert!(w.frames.as_ref().is_some_and(|f| f.frames.is_empty()));
+    assert!(!w.update_frames(&mut NoTargets, &ID, 0.1).unwrap());
+    w.zoom_progress = 1.0;
+    assert!(w.update_frames(&mut NoTargets, &ID, 0.1).unwrap());
+    assert_eq!(w.frames_drawn().map(|f| f.frames.len()), Some(1));
+    // Out below full progress: kept, with its frame.
+    w.zoom_progress = 0.5;
+    run.act(&mut w, WeaponAction::FireRelease);
+    assert_eq!(w.frames.as_ref().map(|f| f.frames.len()), Some(1));
+    assert!(w.frames_drawn().is_none());
+    run.act(&mut w, WeaponAction::FirePress);
+    w.zoom_progress = 1.0;
+    run.act(&mut w, WeaponAction::FireRelease);
+    assert_eq!(w.frames, None);
 }

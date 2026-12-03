@@ -695,7 +695,8 @@ fn hit_probability_factor(
 /// ([`story_frame`]); then what the members asked of the engine
 /// ([`apply_events`]; `level.set_time_factor`'s factors set on the game
 /// clock, H 4.2; the online stalkers and monsters drawn where their engine
-/// objects are, [`place_characters`]; the inventories' update and events,
+/// objects are, [`place_characters`]; unless `paused`, the binoculars'
+/// frame sets' updates, [`binocular_frames_frame`]; the inventories' update and events,
 /// [`inventory_frame`]; the player's inventory and money between the
 /// scripts and the character state again, [`sync_player`]);
 /// last, the effects and weather's part ([`effects_frame`]). No system of
@@ -817,6 +818,9 @@ pub fn level_frame(
     apply_physics_events(scripts, level)?;
     apply_simulation_events(scripts, level, tree, data)?;
     place_characters(scripts, level);
+    if !paused {
+        binocular_frames_frame(scripts, level);
+    }
     inventory_frame(scripts, level, &data.system)?;
     let gone = sync_player(scripts, level, tree, data)?;
     if !gone.is_empty() {
@@ -840,6 +844,72 @@ fn place_characters(scripts: &GameScripts, level: &mut LevelScreen) {
         .filter(|o| o.kinds.has(Kinds::STALKER) || o.kinds.has(Kinds::MONSTER))
         .map(|o| (o.id, o.placement));
     level.place_characters(characters);
+}
+
+/// The player's sight watcher and the creatures, as the scripts' objects
+/// hold them, for the binoculars' frame sets (hud-binocular-frames.md 4).
+struct FrameView<'a> {
+    scripts: &'a mut GameScripts,
+}
+
+impl crate::level::FrameTargets for FrameView<'_> {
+    /// 4.2 step 2: the watcher's seen records in order, those it sees now
+    /// of a living kind and alive (health above 0).
+    fn seen(&mut self) -> Vec<u16> {
+        let o = self.scripts.objects().borrow();
+        let Some(watcher) = o.senses.watchers.get(&ACTOR_ID) else {
+            return Vec::new();
+        };
+        let living = |id: u16| {
+            o.get(id).is_some_and(|x| {
+                x.kinds.has(Kinds::LIVING) && x.entity.as_ref().is_some_and(|e| e.health > 0.0)
+            })
+        };
+        (watcher.seen.seen.iter())
+            .filter_map(|r| r.record.object)
+            .filter(|&id| o.senses.watcher_sees(ACTOR_ID, id) && living(id))
+            .collect()
+    }
+
+    /// 4.3 step 2: its transform and model box.
+    fn body(&mut self, id: u16) -> Option<crate::core::weapons::binocular_frames::Body> {
+        let o = self.scripts.objects().borrow();
+        let x = o.get(id)?;
+        let (min, max) = x.model_box?;
+        Some(crate::core::weapons::binocular_frames::Body {
+            transform: x.placement,
+            min,
+            max,
+        })
+    }
+
+    /// 4.4: a character's (a living kind that is not a monster) relation
+    /// to the player by its attitude towards the player.
+    fn relation(
+        &mut self,
+        id: u16,
+    ) -> Result<Option<crate::core::weapons::binocular_frames::Relation>, String> {
+        use crate::core::weapons::binocular_frames::Relation;
+        use crate::script::relations::{ENEMY, FRIEND};
+        let character = (self.scripts.objects().borrow().get(id))
+            .is_some_and(|x| x.kinds.has(Kinds::LIVING) && !x.kinds.has(Kinds::MONSTER));
+        if !character {
+            return Ok(None);
+        }
+        let r = (self.scripts.scripts().attitude_relation(id, ACTOR_ID)).map_err(|e| e.message)?;
+        Ok(Some(match r {
+            FRIEND => Relation::Friend,
+            ENEMY => Relation::Enemy,
+            _ => Relation::Neutral,
+        }))
+    }
+}
+
+/// The binoculars' frame sets' updates (hud-binocular-frames.md 4.1),
+/// after the creatures are placed: in the client updates, which the pause
+/// stops (our order within the frame: unestablished, 7).
+fn binocular_frames_frame(scripts: &mut GameScripts, level: &mut LevelScreen) {
+    level.binocular_frames_frame(&mut FrameView { scripts });
 }
 
 /// Script API U's part of a level frame: the environment's values as the

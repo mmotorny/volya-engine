@@ -85,6 +85,7 @@ use crate::core::talk::TalkSides;
 use crate::core::vfs::{self, Vfs};
 use crate::core::visibility::{Frustum, Sectors};
 use crate::core::weapons::attachment::{Mount as WeaponMount, MountKeys, WeaponBones};
+pub use crate::core::weapons::binocular_frames::{Corner, Targets as FrameTargets};
 use crate::core::weapons::dispersion::{self, CameraSpeed};
 use crate::core::weapons::flight::{
     self, BulletFlight, Contact, ElementHit, FlightSettings, FlightWorld, FlyingBullet, Living,
@@ -657,6 +658,9 @@ pub struct LevelScreen {
     /// camera pass's view and size thresholds and the effects' view test
     /// take it.
     view_size: std::cell::Cell<(u32, u32)>,
+    /// The binoculars whose frame set found a new creature since last
+    /// taken (hud-binocular-frames.md 4.2: the found sound).
+    frames_found: Vec<u16>,
     /// Active WebXR stereo head pose and per-eye asymmetric inputs
     /// (`docs/architecture/vr.md` §Stereo rendering); `None` in flat 2D.
     stereo_view: std::cell::Cell<
@@ -761,6 +765,24 @@ pub struct LevelScreen {
     /// The smart terrain whose stalkers' binders run
     /// ([`crate::scripts::bound_terrain`], TODO(#1077)).
     bound_terrain: Option<u16>,
+}
+
+/// What the interface of the item in the active slot draws of the zoom
+/// ([`LevelScreen::zoom_hud`]): the binoculars' corner pictures in order,
+/// then the zoom picture's texture (a path under `textures\`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct ZoomHud {
+    pub corners: Vec<Corner>,
+    pub picture: Option<String>,
+}
+
+/// The binoculars' found sounds ([`LevelScreen::take_found_sounds`]).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct FoundSounds {
+    /// Each frame set's binoculars and found sound name.
+    pub sets: Vec<(u16, String)>,
+    /// The binoculars whose set found a new creature.
+    pub found: Vec<u16>,
 }
 
 /// What the engine interface reports.
@@ -3810,6 +3832,7 @@ impl NewGameLoad {
             held_weapons: Default::default(),
             effects,
             view_size: std::cell::Cell::new((1024, 768)),
+            frames_found: Vec::new(),
             stereo_view: std::cell::Cell::new(None),
             xr_stage: std::cell::Cell::new(None),
             xr_eye_height: None,
@@ -5459,6 +5482,23 @@ impl LevelScreen {
     /// (sound-detector.md 2.1).
     pub fn add_detector_section(&mut self, section: DetectorSection) {
         self.detectors.add_section(section);
+    }
+
+    /// The binoculars' frame sets' found sounds (hud-binocular-frames.md
+    /// 2, 4.2): each set's binoculars and sound name, and the binoculars
+    /// whose set found a new creature since last taken (played by the app,
+    /// unless playing).
+    pub fn take_found_sounds(&mut self) -> FoundSounds {
+        let sets = self.character.as_ref().map_or_else(Vec::new, |c| {
+            (c.inventory.items.iter())
+                .filter_map(|i| Some((i.id, i.weapon.as_ref()?.frames.as_ref()?)))
+                .map(|(id, set)| (id, set.keys.found_sound.clone()))
+                .collect()
+        });
+        FoundSounds {
+            sets,
+            found: std::mem::take(&mut self.frames_found),
+        }
     }
 
     /// The detectors' sound commands of this frame, taken (played by the app
@@ -8040,8 +8080,8 @@ impl LevelScreen {
             }
         }
         self.zoom.aiming = false;
-        let zoomed = c.inventory.weapon_in_hands().filter(|w| w.zoomed);
-        let fov = zoomed.map_or(zoom::UNZOOMED, |w| w.fov());
+        let zoomed = (c.inventory.weapon_in_hands_with_addons()).filter(|(w, _)| w.zoomed);
+        let fov = zoomed.map_or(zoom::UNZOOMED, |(w, addons)| w.fov(addons));
         self.player.set_fov(fov, self.frame_time);
         // view-projection.md 1 step 3, script-api-effects-and-weather.md
         // 6.2: the effects from the last added to the first, each given
@@ -8374,14 +8414,15 @@ impl LevelScreen {
             &mut self.first_person.inertia,
             dt_f,
         );
-        // 5.2: the weapon sets its draw flag as it is drawn. TODO(#182):
-        // the scope picture (HUD 15).
+        // 5.2: the weapon sets its draw flag as it is drawn, clear while
+        // its zoom picture is (weapon-zoom.md 5).
         if let Some(id) = c.inventory.in_hands()
-            && let Some(w) = (c.inventory.items.iter_mut())
-                .find(|i| i.id == id)
-                .and_then(|i| i.weapon.as_mut())
+            && let Some(item) = (c.inventory.items.iter_mut()).find(|i| i.id == id)
         {
-            w.hud.draw = w.draw_flag(false);
+            let addons = weapons::addons_of(&item.state);
+            if let Some(w) = item.weapon.as_mut() {
+                w.hud.draw = w.draw_flag(w.scope_picture(addons).is_some());
+            }
         }
         let clock = crate::core::motion_playback::Clock {
             time_global: self.global_ms as u32,
@@ -8418,6 +8459,56 @@ impl LevelScreen {
         for k in self.first_person.instances() {
             self.motions.set_advancing(k, active.contains(&k));
         }
+    }
+
+    /// The binoculars' frame sets' updates in their client updates
+    /// (hud-binocular-frames.md 4.1), with `targets` from the scripts'
+    /// objects, the view-projection of the frames drawn now (believed the
+    /// device's, 7: the current or the previous frame's is unestablished)
+    /// and the display frame time. An error of the relations is fatal.
+    pub fn binocular_frames_frame(&mut self, targets: &mut dyn FrameTargets) {
+        let (w, h) = self.view_size.get();
+        let (view, projection) = self.view_projection(w, h);
+        let vp = crate::render::world::multiply(&view, &projection);
+        let dt_f = self.player.frame_time();
+        let Some(c) = &mut self.character else { return };
+        for item in &mut c.inventory.items {
+            let Some(w) = item.weapon.as_mut() else {
+                continue;
+            };
+            match w.update_frames(targets, &vp, dt_f) {
+                Ok(true) => self.frames_found.push(item.id),
+                Ok(false) => {}
+                Err(e) => {
+                    self.fatal.get_or_insert(e);
+                }
+            }
+        }
+    }
+
+    /// What the interface of the item in the active slot draws of the zoom
+    /// (hud-zoom.md 2; hud-binocular-frames.md 5): with an item in the
+    /// active slot that has a hud part, the player in first-person view
+    /// (always, here: no holder, TODO(#1057)), the binoculars' corner
+    /// pictures, then the zoom picture over them; none when neither is
+    /// drawn.
+    // TODO(#169): whether the HUD switches or open screens hide them.
+    pub fn zoom_hud(&self) -> Option<ZoomHud> {
+        let inv = &self.character.as_ref()?.inventory;
+        let item = inv.item(inv.in_hands()?)?;
+        item.hud()?;
+        let w = item.weapon.as_ref()?;
+        let corners: Vec<_> = w
+            .frames_drawn()
+            .map_or_else(Vec::new, |f| f.corners().collect());
+        let picture = w.picture_drawn(weapons::addons_of(&item.state));
+        if corners.is_empty() && picture.is_none() {
+            return None;
+        }
+        Some(ZoomHud {
+            corners,
+            picture: picture.map(str::to_owned),
+        })
     }
 
     /// The hud state of the item whose first-person model is drawn
@@ -9510,6 +9601,7 @@ impl LevelScreen {
             held_weapons: Default::default(),
             effects: None,
             view_size: std::cell::Cell::new((1024, 768)),
+            frames_found: Vec::new(),
             stereo_view: std::cell::Cell::new(None),
             xr_stage: std::cell::Cell::new(None),
             xr_eye_height: None,
@@ -10034,6 +10126,9 @@ mod tests {
             scope_status: 0,
             attached_scope: None,
             launcher_status: 0,
+            own_picture: None,
+            attached_picture: None,
+            frames: None,
             aim: None,
             aim_launcher: None,
             rotate_time: zoom::ROTATE_TIME,
@@ -10092,6 +10187,95 @@ mod tests {
         assert!(!level.aiming());
         assert!((level.player().fov() - 67.5).abs() < 0.01);
         assert_eq!(weapon(&level).unwrap().zoom_progress, 0.0);
+    }
+
+    /// hud-zoom.md 2, 5; weapon-zoom.md 5; view-projection.md 3.1: with a
+    /// permanent scope the field of view stays 67.5 while the zoom
+    /// progress grows; at 1 it becomes the factor's, the zoom picture is
+    /// drawn and the first-person model is not; zoomed out, the picture
+    /// is gone in the same frame.
+    #[test]
+    fn a_scope_picture_shows_once_aimed() {
+        use crate::controls::Bindings;
+        use crate::core::input::{Event, GamepadAxis};
+        use crate::core::movement::Settings;
+        use crate::core::weapons::{Cycle, WeaponMotions};
+        let level = LevelScreen::empty(Controls::new(Bindings::default(), Settings::default()), 0);
+        let mut character = crate::inventory_screen::tests::character(&[("wpn_ak74", 2, 0)]);
+        let cycle = |name: &str, stop_at_end, keys| Cycle {
+            name: name.to_owned(),
+            stop_at_end,
+            speed: 655,
+            keys,
+        };
+        let lists = [
+            (("anim_idle", false), vec![cycle("idle", false, 30)]),
+            (("anim_idle_aim", false), vec![cycle("idle_aim", false, 30)]),
+            (("anim_draw", false), vec![cycle("draw", true, 3)]),
+        ];
+        let zoom = ZoomConfig {
+            enabled: true,
+            ironsight: zoom::SIGHT_FACTOR,
+            own_scope: Some(20.0),
+            scope_status: 1,
+            attached_scope: None,
+            launcher_status: 0,
+            own_picture: Some("wpn\\scope".into()),
+            attached_picture: None,
+            frames: None,
+            aim: None,
+            aim_launcher: None,
+            rotate_time: zoom::ROTATE_TIME,
+            inertia: None,
+        };
+        let w = character.inventory.items[0].weapon.as_mut().unwrap();
+        w.motions = Some(Arc::new(WeaponMotions::new(lists.into_iter().collect())));
+        w.set_zoom(Arc::new(zoom), 0);
+        let mut level = level.with_character(character);
+        level.set_frame_time(1.0 / 60.0);
+        let mut input = Input::new();
+        let mut t = 0;
+        let mut frames = |level: &mut LevelScreen, input: &mut Input, n: usize| {
+            for _ in 0..n {
+                t += 16;
+                level.set_global_clock(t);
+                level.update(t, input);
+                input.end_frame();
+            }
+        };
+        let drawn = |level: &LevelScreen| {
+            let inv = &level.character().unwrap().inventory;
+            inv.weapon_in_hands().unwrap().hud.draw
+        };
+        frames(&mut level, &mut input, 12);
+        assert_eq!(level.zoom_hud(), None);
+        input.handle(Event::GamepadAxis {
+            axis: GamepadAxis::LeftTrigger,
+            value: 1.0,
+        });
+        frames(&mut level, &mut input, 5);
+        let w = level
+            .character()
+            .unwrap()
+            .inventory
+            .weapon_in_hands()
+            .unwrap();
+        assert!(w.zoomed && w.zoom_progress > 0.0 && w.zoom_progress < 1.0);
+        assert_eq!(level.player().fov(), 67.5);
+        assert_eq!(level.zoom_hud(), None);
+        assert!(drawn(&level));
+        frames(&mut level, &mut input, 60);
+        assert!((level.player().fov() - 15.0).abs() < 0.01);
+        let hud = level.zoom_hud().unwrap();
+        assert_eq!(hud.picture.as_deref(), Some("wpn\\scope"));
+        assert!(hud.corners.is_empty());
+        assert!(!drawn(&level));
+        input.handle(Event::GamepadAxis {
+            axis: GamepadAxis::LeftTrigger,
+            value: 0.0,
+        });
+        frames(&mut level, &mut input, 1);
+        assert_eq!(level.zoom_hud(), None);
     }
 
     /// bullet-tracers.md 3: the frames draw the tracers of the copy taken

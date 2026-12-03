@@ -247,6 +247,66 @@ pub async fn draws_in_order_with_tint_and_alpha(make: Make<'_>) -> Outcome {
     Ok(String::new())
 }
 
+/// The zoom's part of the HUD as the engine hands it over
+/// (hud-binocular-frames.md 3, 5; hud-zoom.md 3): the target frames' corner
+/// pictures, each a quarter of a 32 × 32 texture at 16 × 16 units in
+/// half-transparent grey, then the zoom picture stretched over the whole
+/// target, which covers them where opaque and shows them where clear.
+pub async fn the_zoom_picture_covers_the_target_frames(make: Make<'_>) -> Outcome {
+    const RING: [u8; 4] = [0, 0, 64, 255];
+    let mut renderer = make();
+    let frame = renderer.create_rgba_texture(32, 32, &quadrants(32, [RED, GREEN, BLUE, WHITE]));
+    // 4 × 4: an opaque ring around a clear 2 × 2 centre.
+    let mut scope = Vec::new();
+    for y in 0..4 {
+        for x in 0..4 {
+            let ring = x == 0 || x == 3 || y == 0 || y == 3;
+            scope.extend_from_slice(if ring { &RING } else { &[0; 4] });
+        }
+    }
+    let scope = renderer.create_rgba_texture(4, 4, &scope);
+    let grey = [0xB2, 0xB2, 0xB2, 0x80];
+    let mut list = DrawList::default();
+    // The four corners of a frame (384, 288)–(640, 480), and one at the
+    // screen's top-left, under the ring.
+    let corners = [
+        ((386.0, 290.0), (0.0, 0.0)),
+        ((386.0, 466.0), (0.0, 16.0)),
+        ((626.0, 290.0), (16.0, 0.0)),
+        ((626.0, 466.0), (16.0, 16.0)),
+        ((0.0, 0.0), (0.0, 0.0)),
+    ];
+    for ((x, y), (u, v)) in corners {
+        let mut q = Quad::new(Rect::new(x, y, 16.0, 16.0), &frame);
+        q.source = Rect::new(u, v, 16.0, 16.0);
+        q.color = grey;
+        list.quads.push(q);
+    }
+    list.quads.push(Quad::new(Rect::SCREEN, &scope));
+    // 128 × 96: 8 UI units a pixel, each corner 2 × 2 pixels.
+    let image = capture(&mut renderer, &list, 128, 96).await?;
+    // Each quadrant × 0.698 at half alpha over black.
+    let half = |c: [u8; 4]| c.map(|v| ((u32::from(v) * 0xB2 / 255) * 0x80 / 255) as u8);
+    for ((x, y), expected) in [
+        ((49, 37), RED),
+        ((49, 59), BLUE),
+        ((79, 37), GREEN),
+        ((79, 59), WHITE),
+    ] {
+        let mut expected = half(expected);
+        expected[3] = 255;
+        ensure_near!(
+            pixel(&image, 128, x, y),
+            expected,
+            2,
+            "corner at ({x}, {y})"
+        );
+    }
+    ensure_eq!(pixel(&image, 128, 64, 48), OPAQUE_BLACK, "the clear centre");
+    ensure_eq!(pixel(&image, 128, 1, 1), RING, "the ring over a corner");
+    Ok(String::new())
+}
+
 /// A 4 × 4 BC1 block of one colour (RGB565 `color0`, every index 0).
 fn bc1_block(color: u16) -> [u8; 8] {
     let [a, b] = color.to_le_bytes();

@@ -32,6 +32,7 @@ use crate::first_person_model::HudState;
 use crate::motion_playback::{KEY_TIME, STOP_AT_END, speed_value};
 
 pub mod attachment;
+pub mod binocular_frames;
 pub mod dispersion;
 pub mod firing;
 pub mod flight;
@@ -471,6 +472,8 @@ pub struct Weapon {
     /// The zoom progress *r*, 0 … 1 (weapon-dispersion.md 1.6), advanced by
     /// the aim step (weapon-zoom.md 5).
     pub zoom_progress: f32,
+    /// The binoculars' frame set (hud-binocular-frames.md 2).
+    pub frames: Option<binocular_frames::FrameSet>,
     /// What firing and reloading handed on and was not yet taken.
     effects: Vec<FireEffect>,
     /// The magazine's rounds, the first loaded first, each its ammunition
@@ -538,6 +541,7 @@ impl Weapon {
             dispersion: None,
             k_disp: 1.0,
             zoom_progress: 0.0,
+            frames: None,
             effects: Vec::new(),
             magazine: Vec::new(),
             pending_type: None,
@@ -1173,6 +1177,12 @@ impl Inventory {
     /// The weapon in the hands, if the item in the active slot is one.
     pub fn weapon_in_hands(&self) -> Option<&Weapon> {
         self.item(self.in_hands()?)?.weapon.as_ref()
+    }
+
+    /// [`Inventory::weapon_in_hands`] with its installed addons.
+    pub fn weapon_in_hands_with_addons(&self) -> Option<(&Weapon, u8)> {
+        let item = self.item(self.in_hands()?)?;
+        Some((item.weapon.as_ref()?, addons_of(&item.state)))
     }
 
     /// The player's scheduled update (shot-effects.md 3.1;

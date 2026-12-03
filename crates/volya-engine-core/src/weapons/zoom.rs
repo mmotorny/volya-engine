@@ -17,11 +17,14 @@
 //! its `scope_zoom_factor` (3.1). `holder_fov_modifier` and
 //! `holder_range_modifier` (9) are a character's sight factors
 //! (creature-vision.md 3.3); no step of the player's zoom uses them.
+//!
+//! The zoom picture (docs/behavior/hud-zoom.md, HUD 15) is the texture of
+//! `scope_texture` (1), remade at every setup of the factors, so it is
+//! taken here from the addons as they stand, as the factors are; the
+//! binoculars' target frames are [`super::binocular_frames`]' (HUD 16).
 // TODO(#1755): grenade mode: the sight factor with a launcher fitted
-// (3.1) and the `grenade_` aim offset (6).
-// TODO(#182): the scope picture: the field of view stays 67.5 while it is
-// in use and the zoom progress is below 1 (5; view-projection.md 3.1), and
-// the first-person model is not drawn then.
+// (3.1), the `grenade_` aim offset (6) and the zoom picture not in use
+// (hud-zoom.md 1; grenade mode and the addons are #252's and #253's).
 
 use std::io;
 use std::sync::Arc;
@@ -29,8 +32,10 @@ use std::sync::Arc;
 use crate::character::inventory::{ADDON_LAUNCHER, ADDON_SCOPE, ItemConfig};
 use crate::config::{Config, Section, value};
 
+use super::binocular_frames::{FrameKeys, FrameSet, Targets};
 use super::hand::IDLE;
 use super::{FireEffect, Holder, Weapon, WeaponAction, WeaponKind, invalid};
+use crate::camera::Mat4;
 
 /// The current zoom factor while not zoomed (1, 4).
 pub const UNZOOMED: f32 = 67.5;
@@ -153,6 +158,15 @@ pub struct ZoomConfig {
     pub attached_scope: Option<f32>,
     /// `grenade_launcher_status` (PS-15).
     pub launcher_status: i64,
+    /// The weapon's own `scope_texture`, with `scope_status` 1
+    /// (hud-zoom.md 1).
+    pub own_picture: Option<String>,
+    /// `scope_texture` of the attachable scope's section, with
+    /// `scope_status` 2 (hud-zoom.md 1).
+    pub attached_picture: Option<String>,
+    /// The binoculars' target frame keys, with `vision_present` true
+    /// (hud-binocular-frames.md 1).
+    pub frames: Option<FrameKeys>,
     /// The aim offset without a prefix, with `zoom_enabled` true (6).
     pub aim: Option<AimOffset>,
     /// The `grenade_normal_` aim offset of a launcher-capable rifle with
@@ -173,6 +187,11 @@ impl ZoomConfig {
     /// (with `zoom_enabled` true or a permanent scope; every such shipped
     /// section has one); the aim offsets are read once, here, rather than
     /// at each setup (every shipped section has the keys it needs, 6).
+    /// `scope_texture` is read where a picture uses it (hud-zoom.md 1:
+    /// required); the original reads the attachable scope's as the scope
+    /// is attached, here it is read with the section (our choice, a
+    /// reading error either way). The binoculars read `vision_present`
+    /// and their frame keys (hud-binocular-frames.md 1).
     // TODO(#1684): whether `zoom_rotate_time` is read with the aim
     // offset's prefix; read here without one (no section has it).
     pub fn read(system: &Config, item: &ItemConfig, kind: WeaponKind) -> io::Result<Self> {
@@ -185,9 +204,23 @@ impl ZoomConfig {
         } else {
             None
         };
-        let attached_scope = if item.scope_status == 2 {
+        let texture = |v: &str| value::unquote(v.trim()).to_owned();
+        let own_picture = if item.scope_status == 1 {
+            Some(texture(s.read("scope_texture")?))
+        } else {
+            None
+        };
+        let (attached_scope, attached_picture) = if item.scope_status == 2 {
             let scope = value::unquote(s.read("scope_name")?.trim());
-            Some(value::float(system.read(scope, "scope_zoom_factor")?))
+            (
+                Some(value::float(system.read(scope, "scope_zoom_factor")?)),
+                Some(texture(system.read(scope, "scope_texture")?)),
+            )
+        } else {
+            (None, None)
+        };
+        let frames = if kind == WeaponKind::Binoculars {
+            FrameKeys::read(s)?
         } else {
             None
         };
@@ -216,6 +249,9 @@ impl ZoomConfig {
             scope_status: item.scope_status,
             attached_scope,
             launcher_status: item.grenade_launcher_status,
+            own_picture,
+            attached_picture,
+            frames,
             aim,
             aim_launcher,
             rotate_time,
@@ -244,6 +280,18 @@ impl ZoomConfig {
         match self.scope_status {
             1 => self.own_scope,
             2 if addons & ADDON_SCOPE != 0 => self.attached_scope,
+            _ => None,
+        }
+    }
+
+    /// The texture of the zoom picture with installed addons `addons`
+    /// (hud-zoom.md 1): the weapon's own `scope_texture` with
+    /// `scope_status` 1, the attached scope's with 2 and a scope attached;
+    /// no picture otherwise.
+    pub fn picture(&self, addons: u8) -> Option<&str> {
+        match self.scope_status {
+            1 => self.own_picture.as_deref(),
+            2 if addons & ADDON_SCOPE != 0 => self.attached_picture.as_deref(),
             _ => None,
         }
     }
@@ -428,14 +476,61 @@ impl Weapon {
     }
 
     /// The field of view the weapon gives the player while it is the
-    /// active item (view-projection.md 3.1): its current zoom factor ×
-    /// 0.75 while zoomed, else 67.5.
-    pub fn fov(&self) -> f32 {
-        if self.zoomed {
-            self.zoom_factor * FOV_PER_FACTOR
-        } else {
+    /// active item with installed addons `addons` (view-projection.md
+    /// 3.1): its current zoom factor × 0.75 while zoomed, but 67.5 while
+    /// its zoom picture is in use and the zoom progress is below 1 (5);
+    /// else 67.5.
+    pub fn fov(&self, addons: u8) -> f32 {
+        if !self.zoomed || (self.zoom_progress < 1.0 && self.scope_picture(addons).is_some()) {
             UNZOOMED
+        } else {
+            self.zoom_factor * FOV_PER_FACTOR
         }
+    }
+
+    /// The texture of its zoom picture with installed addons `addons`
+    /// when it exists and is in use in the current mode (hud-zoom.md 1):
+    /// in every mode of every kind here, grenade mode being TODO(#1755).
+    pub fn scope_picture(&self, addons: u8) -> Option<&str> {
+        self.zoom.as_ref()?.picture(addons)
+    }
+
+    /// The zoom picture drawn with the item's interface (hud-zoom.md 2
+    /// items 2 – 4): zoomed, the picture there and in use, and the zoom
+    /// progress at least 1.
+    pub fn picture_drawn(&self, addons: u8) -> Option<&str> {
+        if !self.zoomed || self.zoom_progress < 1.0 {
+            return None;
+        }
+        self.scope_picture(addons)
+    }
+
+    /// The binoculars' frame set's update in their client update
+    /// (hud-binocular-frames.md 4.1, 4.2), when zoomed with zoom progress
+    /// at least 1 and the set there, with view-projection `vp` and display
+    /// frame time `dt_f`: whether a new frame was made (the found sound,
+    /// 4.2). An error of the relations is fatal.
+    pub fn update_frames(
+        &mut self,
+        targets: &mut dyn Targets,
+        vp: &Mat4,
+        dt_f: f32,
+    ) -> Result<bool, String> {
+        if self.kind != WeaponKind::Binoculars || !self.zoomed || self.zoom_progress < 1.0 {
+            return Ok(false);
+        }
+        match &mut self.frames {
+            Some(set) => set.update(targets, vp, dt_f),
+            None => Ok(false),
+        }
+    }
+
+    /// The frame set whose corner pictures the binoculars' interface draws
+    /// (hud-binocular-frames.md 5): zoomed, zoom progress at least 1 and
+    /// the set there.
+    pub fn frames_drawn(&self) -> Option<&FrameSet> {
+        let shown = self.kind == WeaponKind::Binoculars && self.zoomed && self.zoom_progress >= 1.0;
+        self.frames.as_ref().filter(|_| shown)
     }
 
     /// The aim offset with installed addons `addons` (6), for the
@@ -511,9 +606,9 @@ impl Weapon {
 
     /// **Zoom in** (4) by kind, with installed addons `addons`; without
     /// `holder` (a loaded game) idle is played again at the next client
-    /// update.
-    // TODO(#185): the binoculars' target frames, made when
-    // `vision_present` is true (HUD 16).
+    /// update. The binoculars, not yet zoomed, make their frame set when
+    /// `vision_present` is true and they have none
+    /// (hud-binocular-frames.md 2).
     pub(super) fn zoom_in(&mut self, addons: u8, holder: Option<&mut Holder<'_>>) {
         match self.kind {
             WeaponKind::Knife => self.common_zoom_in(addons),
@@ -521,6 +616,10 @@ impl Weapon {
                 if !self.zoomed {
                     self.effects.push(FireEffect::SoundStopped("snd_zoomout"));
                     self.effects.push(FireEffect::Sound("snd_zoomin"));
+                    let keys = self.zoom.as_ref().and_then(|z| z.frames.clone());
+                    if let Some(keys) = keys.filter(|_| self.frames.is_none()) {
+                        self.frames = Some(FrameSet::new(keys));
+                    }
                 }
                 self.gun_zoom_in(addons, holder);
                 self.zoom_factor = self.remembered_factor;
@@ -541,8 +640,8 @@ impl Weapon {
     }
 
     /// **Zoom out** (4) by kind; without `holder` idle is played again at
-    /// the next client update.
-    // TODO(#185): the binoculars' target frames removed (HUD 16).
+    /// the next client update. The binoculars' zoom out with zoom progress
+    /// at least 1 removes their frame set (hud-binocular-frames.md 2).
     pub(super) fn zoom_out(&mut self, holder: Option<&mut Holder<'_>>) {
         match self.kind {
             WeaponKind::Knife => self.common_zoom_out(),
@@ -551,6 +650,7 @@ impl Weapon {
                     self.effects.push(FireEffect::SoundStopped("snd_zoomin"));
                     self.effects.push(FireEffect::Sound("snd_zoomout"));
                     self.remembered_factor = self.zoom_factor;
+                    self.frames = None;
                 }
                 self.gun_zoom_out(holder);
             }

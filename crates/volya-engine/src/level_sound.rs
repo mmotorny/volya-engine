@@ -186,6 +186,9 @@ pub struct LevelSounds {
     pub torches: HashMap<u16, TorchSounds>,
     /// The detectors' sound lists, by item id (sound-detector.md 2.2).
     pub detectors: HashMap<u16, DetectorSounds>,
+    /// The binoculars' found sounds, by item id
+    /// (hud-binocular-frames.md 2).
+    pub found: HashMap<u16, SoundId>,
     /// The level directory, for the sounds of torches that come later.
     dir: String,
     /// Each zone's sounds (S15 2.1), by zone.
@@ -296,6 +299,7 @@ impl LevelSounds {
             pairs,
             torches,
             detectors,
+            found: HashMap::new(),
             dir: data.dir.clone(),
             zones,
             body,
@@ -366,6 +370,51 @@ impl LevelSounds {
         Ok(())
     }
 
+    /// The binoculars' found sounds as their frame sets stand
+    /// (hud-binocular-frames.md 2, 4.2): a set's sound is made from its
+    /// name with the set (here as the app first sees the set) and
+    /// discarded with it; a set that found a new creature plays its sound
+    /// at (0, 0, 0), 2D, without delay, unless the sound has an emitter.
+    /// Fatal when a file cannot be opened (S1 section 5).
+    pub fn found_sounds(
+        &mut self,
+        system: &mut SoundSystem,
+        tree: &dyn Vfs,
+        aliases: &PathAliases,
+        sounds: &crate::level::FoundSounds,
+    ) -> Result<(), Fatal> {
+        let gone: Vec<u16> = (self.found.keys())
+            .filter(|id| !sounds.sets.iter().any(|(s, _)| s == *id))
+            .copied()
+            .collect();
+        for id in gone {
+            if let Some(sound) = self.found.remove(&id) {
+                system.discard(sound);
+            }
+        }
+        for (id, name) in &sounds.sets {
+            if !self.found.contains_key(id) {
+                let mut aliases = aliases.clone();
+                aliases.set_dir(LEVEL, &self.dir);
+                let category = crate::core::audio::Category::Effects;
+                let sound = system.create(tree, &aliases, name, category)?;
+                self.found.insert(*id, sound);
+            }
+        }
+        for id in &sounds.found {
+            if let Some(&sound) = self.found.get(id)
+                && !system.has_emitter(sound)
+            {
+                let two_d = PlayFlags {
+                    two_d: true,
+                    ..PlayFlags::default()
+                };
+                system.play_at(sound, [0.0; 3], two_d);
+            }
+        }
+        Ok(())
+    }
+
     /// Creates the sounds of zones that came online after the level's
     /// sounds were made (`names` from the first zone on), each zone's as
     /// its object is loaded (S15 2.1); fatal as creating any is.
@@ -432,6 +481,9 @@ impl LevelSounds {
         }
         for d in self.detectors.values() {
             d.discard(system);
+        }
+        for &id in self.found.values() {
+            system.discard(id);
         }
         for &id in self.zones.iter().flatten().flatten() {
             system.discard(id);

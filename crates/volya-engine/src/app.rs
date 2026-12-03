@@ -2214,6 +2214,15 @@ impl App {
                         fatal = Some(e);
                     }
                 }
+                // The binoculars' found sounds (hud-binocular-frames.md 2,
+                // 4.2): made and discarded with their frame sets.
+                let found = level.take_found_sounds();
+                if let Some(level_sounds) = &mut self.level_sounds
+                    && let Err(e) =
+                        level_sounds.found_sounds(sounds, tree, &self.data.aliases, &found)
+                {
+                    fatal = Some(e);
+                }
                 // What the scripts' sounds asked this frame (script API T),
                 // `$level$` at the level's directory; their emitters that
                 // ended are forgotten.
@@ -3743,6 +3752,12 @@ impl App {
                 // waits: the level as drawn without it, the menu drawing
                 // nothing (save-picture.md 3).
                 let mut scene = level.scene(resolution);
+                // hud-zoom.md 2: the item's interface first, under the
+                // HUD's other parts (TODO(#169): their full order and
+                // whether its switches or open screens hide it).
+                if let Some(hud) = level.zoom_hud() {
+                    crate::hud_zoom::draw(&mut ctx, &mut scene, &hud)?;
+                }
                 // hud-pickup-hint.md 2: the HUD's hint line, under the
                 // intro and the loading image. Not while the inventory or
                 // the PDA shows (our choice: whether the HUD hides it then
