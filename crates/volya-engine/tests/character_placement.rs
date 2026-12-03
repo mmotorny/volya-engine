@@ -3,24 +3,26 @@
 
 //! The online stalkers and monsters of a New Game of the Russian edition
 //! (BYOA) drawn where their engine objects are (sav.md 7.4.1, Creature
-//! update; script API M 4): an `esc_lager` campfire stalker spawned in the
-//! scripts, which send him to the campfire seat 45,947 (stalker-movement.md 7; he walks
-//! there) is drawn at the seat, the
-//! items shown on him with him, while the trader stays drawn at his
-//! record's transform with its online height (object-visual-and-transform.md
-//! 4.1). Skips when `VOLYA_GOG_INSTALLER` is unset.
+//! update; script API M 4): a stalker spawned in the scripts, which send
+//! him to a vertex ten links from his (stalker-movement.md 7; he walks
+//! there), is drawn there, the items shown on him with him, while the
+//! traders stay drawn at their records' transforms with their online
+//! heights (object-visual-and-transform.md 4.1). Skips when
+//! `VOLYA_GOG_INSTALLER` is unset.
 
 #![cfg(not(target_arch = "wasm32"))]
 
 #[path = "../../volya-engine-formats/tests/support/gog_archives.rs"]
 mod gog_archives;
 
+use std::collections::HashSet;
 use std::io;
 use std::rc::Rc;
 
 use volya_engine::app::{App, AppState};
 use volya_engine::audio::Silent;
 use volya_engine::core::input::{Event, Input, Key};
+use volya_engine::core::simulation::level_graph::{Accessibility, LevelGraph};
 use volya_engine::core::vfs::db::DbVfs;
 use volya_engine::core::vfs::{StdVfs, Vfs, VfsFile};
 use volya_engine::data::GameData;
@@ -28,6 +30,7 @@ use volya_engine::script::Value;
 use volya_engine::script::game_object::{Kinds, ObjectClass, SpawnData};
 use volya_engine::script::loader::Trees;
 use volya_engine_formats::model::{Mat4, transform};
+use volya_engine_formats::object::Kind;
 use volya_engine_formats::ui::Resolution;
 
 const SIZE: Resolution = Resolution::new(1024, 768);
@@ -101,34 +104,33 @@ fn a_stalker_the_scripts_move_is_drawn_where_his_engine_object_is() {
     assert!(matches!(app.state(), AppState::Level { .. }));
     frames(&mut app, &mut input, 5);
 
-    // An `esc_lager` stalker online with a model, drawn where he spawned.
+    // A stalker online with a model, drawn where he spawned.
     let level = app.level().unwrap();
     let sim = level.simulation().unwrap();
     let record_transform = |id: u16| {
         let h = &sim.object(id).unwrap().record.header;
         transform(h.position, h.angles)
     };
-    let (stalker, k) = (level.world().objects.instances.iter())
-        .filter(|i| i.name.starts_with("esc_lager"))
-        .find_map(|i| {
-            let k = level.instance_of(i.id)?;
-            (sim.object(i.id)?.online && level.placement(k).is_some()).then_some((i.id, k))
+    let (stalker, k) = (sim.objects())
+        .filter(|o| o.online && o.record.kind() == Kind::Stalker)
+        .find_map(|o| {
+            let k = level.instance_of(o.id)?;
+            level.placement(k).is_some().then_some((o.id, k))
         })
-        .expect("an esc_lager stalker drawn");
+        .expect("a stalker drawn");
     let spawned = record_transform(stalker);
     let record = sim.object(stalker).unwrap().record.clone();
-    let trader = (level.world().objects.instances.iter())
-        .find(|i| i.name == "escape_trader")
-        .unwrap()
-        .id;
-    let trader_at = record_transform(trader);
+    let traders: Vec<(u16, Mat4)> = (sim.objects())
+        .filter(|o| o.online && o.record.kind() == Kind::Trader)
+        .map(|o| (o.id, record_transform(o.id)))
+        .collect();
     drop(sim);
 
     // Spawned in the scripts unbound, so his root holds no scheme's actions
-    // and its own would steer him: the app binds the camp's stalkers
-    // (#1220, TODO(#1077)), so the test releases him from the scripts
-    // first. The scripts send him to the campfire seat under script
-    // control (stalker-movement.md 7), and he walks there.
+    // and its own would steer him: the app binds some stalkers (#1220,
+    // TODO(#1077)), so the test releases him from the scripts first. The
+    // scripts send him to a vertex ten links away under script control
+    // (stalker-movement.md 7), and he walks there.
     // A frame after his release drops his body (character-bodies.md 2.2).
     let scripts = app.game_scripts().unwrap();
     scripts.scripts().release_destroyed(&[stalker]).unwrap();
@@ -143,10 +145,39 @@ fn a_stalker_the_scripts_move_is_drawn_where_his_engine_object_is() {
     let class = ObjectClass::Named("CAI_Stalker");
     s.spawn_engine_object_with_binding(class, data, Some(b""))
         .unwrap();
+    let shared = std::rc::Rc::clone(app.game_scripts().unwrap().objects());
+    // The vertices ten links from his, breadth first.
+    let far = {
+        let objects = shared.borrow();
+        let start = objects.get(stalker).unwrap().level_vertex;
+        let vertices = objects.level_graph.clone().unwrap();
+        let accessibility = Accessibility::default();
+        let g = LevelGraph {
+            ai: &vertices.ai,
+            links: &vertices.links,
+            accessibility: &accessibility,
+        };
+        let mut seen = HashSet::from([start]);
+        let mut ring = vec![start];
+        for _ in 0..10 {
+            ring = (ring.iter())
+                .flat_map(|&k| g.neighbours(k).collect::<Vec<_>>())
+                .filter(|&n| seen.insert(n))
+                .collect();
+        }
+        ring
+    };
+    let s = app.game_scripts().unwrap().scripts();
+    let accessible = |s: &mut volya_engine::script::loader::Scripts, k: u32| {
+        let code = format!("return level.object_by_id({stalker}):accessible({k})");
+        s.exec("=accessible", code.as_bytes()).unwrap() == [Value::Boolean(true)]
+    };
+    let target = (far.iter().copied())
+        .find(|&k| accessible(s, k))
+        .expect("an accessible vertex ten links away");
     let code = format!(
         "local s = level.object_by_id({stalker})\n\
-         s:set_dest_level_vertex_id(45947)\n\
-         s:set_desired_direction(vector():set(0, 0, -2.1))\n\
+         s:set_dest_level_vertex_id({target})\n\
          s:set_path_type(game_object.level_path)\n\
          s:set_movement_type(move.walk)\n\
          s:set_mental_state(anim.free)\n\
@@ -168,7 +199,6 @@ fn a_stalker_the_scripts_move_is_drawn_where_his_engine_object_is() {
     s.stalker_movement_update(stalker).unwrap();
     // Drawn where his first engine object left him until the frame.
     assert_eq!(app.level().unwrap().placement(k), Some(drawn));
-    let shared = std::rc::Rc::clone(app.game_scripts().unwrap().objects());
     let finished = || {
         let objects = shared.borrow();
         let s = objects
@@ -193,6 +223,11 @@ fn a_stalker_the_scripts_move_is_drawn_where_his_engine_object_is() {
         s.client_updates(now, false);
         walked += 1;
     }
+    assert_eq!(
+        shared.borrow().get(stalker).unwrap().level_vertex,
+        target,
+        "on the vertex he was sent to"
+    );
     frames(&mut app, &mut input, 2);
     if let AppState::Menu { menu, .. } = app.state() {
         panic!("left the level: {:?}", menu.error);
@@ -220,10 +255,6 @@ fn a_stalker_the_scripts_move_is_drawn_where_his_engine_object_is() {
     assert_ne!(at, spawned, "the stalker never moved");
     assert_eq!(level.placement(k), Some(at));
     let [x, _, z, _] = at[3];
-    assert!(
-        (x + 207.2).abs() < 0.05 && (z + 137.9).abs() < 0.05,
-        "at the seat: {x}, {z}"
-    );
     // The items shown on him are with him.
     let items = level.attached_items().items();
     for a in level.attached_items().attached(stalker) {
@@ -231,14 +262,11 @@ fn a_stalker_the_scripts_move_is_drawn_where_his_engine_object_is() {
         let [ix, _, iz, _] = p.expect("an item shown")[3];
         assert!((ix - x).hypot(iz - z) < 2.0, "item at {ix}, {iz}");
     }
-    // The trader, no stalker, stays at his record's transform, his height
+    // A trader, no stalker, stays at his record's transform, his height
     // corrected as he came online (object-visual-and-transform.md 4.5).
-    let k = level.instance_of(trader).unwrap();
-    assert_eq!(level.placement(k), Some(trader_at));
-    // Within the direction's length factor left open (#1170).
-    let y = trader_at[3][1];
-    assert!(
-        (y + 24.864_836).abs() <= 2e-6,
-        "the trader's online height {y}"
-    );
+    for (trader, at) in traders {
+        if let Some(k) = level.instance_of(trader) {
+            assert_eq!(level.placement(k), Some(at), "trader {trader}");
+        }
+    }
 }

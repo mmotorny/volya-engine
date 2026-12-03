@@ -106,7 +106,7 @@ const EXTREME_FILTERING: Filtering = Filtering {
     mip_bias: 0.0,
 };
 
-/// `esc_lager1`'s spawn beside the Rookie Village campfire (`level_graph.rs`).
+/// A point beside the Rookie Village campfire (`esc_lager1`'s record's position).
 const VILLAGE_ANCHOR_XZ: [f32; 2] = [-209.067, -132.083];
 const EYE_HEIGHT_M: f32 = 1.53;
 const CLOSE_DIST_M: f32 = 1.6;

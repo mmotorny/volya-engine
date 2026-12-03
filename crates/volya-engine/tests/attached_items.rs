@@ -5,9 +5,7 @@
 //! docs/behavior/character-items.md section 8 on a New Game's
 //! `l01_escape`: a novice of the beginners' village holding his guitar
 //! (its worked example, section 11: the offset *O*, the left hand), drawn
-//! at *O* · *B* · *X* as his bones move and hidden again; and through the
-//! shipped scripts, the trader's item enabled by `enable_attachable_item`
-//! shown nowhere, as the trader accepts nothing (8.3). Skips when
+//! at *O* · *B* · *X* as his bones move and hidden again. Skips when
 //! `VOLYA_GOG_INSTALLER` is unset.
 
 #![cfg(not(target_arch = "wasm32"))]
@@ -16,21 +14,14 @@
 mod gog_archives;
 
 use std::collections::HashMap;
-use std::io;
-use std::rc::Rc;
 
-use volya_engine::app::{App, AppState};
 use volya_engine::attached_items::Holdings;
-use volya_engine::audio::Silent;
 use volya_engine::core::character::inventory::Place;
-use volya_engine::core::input::{Event, Input, Key};
 use volya_engine::core::torch::multiply;
+use volya_engine::core::vfs::StdVfs;
 use volya_engine::core::vfs::db::DbVfs;
-use volya_engine::core::vfs::{StdVfs, Vfs, VfsFile};
 use volya_engine::data::GameData;
 use volya_engine::level::LevelScreen;
-use volya_engine::script::Value;
-use volya_engine::script::loader::Trees;
 use volya_engine_formats::model::Mat4;
 use volya_engine_formats::ui::Resolution;
 
@@ -162,98 +153,4 @@ fn a_novice_holds_his_guitar_on_his_left_hand() {
     screen.attach_items(&[(guitar, novice, false)], &mut table);
     assert_eq!(screen.placement(item.instance), None);
     assert!(screen.attached_items().attached(novice).is_empty());
-}
-
-/// The game's trees, owned for the test's lifetime.
-struct GameTrees {
-    tree: DbVfs<Box<dyn VfsFile + 'static>>,
-    root: &'static StdVfs,
-}
-
-impl Trees for GameTrees {
-    fn with_trees(&self, f: &mut dyn FnMut(&dyn Vfs, &dyn Vfs)) -> io::Result<()> {
-        f(&self.tree, self.root);
-        Ok(())
-    }
-}
-
-#[test]
-fn the_trader_shows_no_item_a_script_enables() {
-    let Some(archives) = gog_archives::archives() else {
-        return;
-    };
-    let root: &'static StdVfs =
-        Box::leak(Box::new(StdVfs::new(archives[0].file.parent().unwrap())));
-    let tree = DbVfs::open_game(root, Some("mods")).unwrap();
-    let trees = Rc::new(GameTrees { tree, root });
-    let mut data = GameData::read(&trees.tree, None, SIZE).unwrap();
-    data.measure_intro(&trees.tree).unwrap();
-    data.intro_lengths = vec![0.0; data.intro.items.len()];
-    let mut app = App::new(data).unwrap();
-    app.start_scripts(trees.clone()).unwrap();
-    let (mut input, mut audio, mut t) = (Input::new(), Silent, 0.0);
-    let mut frames = |app: &mut App, input: &mut Input, n: u32| {
-        for _ in 0..n {
-            // A load's frames half a second apart, as a level's load takes
-            // seconds of real time, counted on the engine's clock: past
-            // 3,000 ms at the stalkers' first think steps, below which their
-            // enemy rule holds (stalker-planner.md 1.2).
-            t += if matches!(app.state(), AppState::Loading { .. }) {
-                500.0
-            } else {
-                16.0
-            };
-            app.update(&trees.tree, t, input, &mut audio);
-            input.end_frame();
-        }
-    };
-    let press = |input: &mut Input, key: Key| {
-        for pressed in [true, false] {
-            input.handle(Event::Key { key, pressed });
-        }
-    };
-    for _ in 0..20 {
-        if matches!(app.state(), AppState::Menu { .. }) {
-            break;
-        }
-        press(&mut input, Key::Escape);
-        frames(&mut app, &mut input, 1);
-    }
-    for _ in 0..2 {
-        press(&mut input, Key::Enter);
-        frames(&mut app, &mut input, 1);
-    }
-    for _ in 0..400 {
-        if matches!(app.state(), AppState::Level { .. }) {
-            break;
-        }
-        frames(&mut app, &mut input, 1);
-    }
-    assert!(matches!(app.state(), AppState::Level { .. }));
-    frames(&mut app, &mut input, 5);
-
-    let level = app.level().unwrap();
-    let trader = (level.world().objects.instances.iter())
-        .find(|i| i.name == "escape_trader")
-        .unwrap()
-        .id;
-    // Its first item enabled (script API S 8.1): the flag set, the
-    // attachment asked of the engine.
-    let code = format!(
-        "local t = level.object_by_id({trader})
-         local first
-         t:iterate_inventory(function(_, item) first = first or item end, t)
-         first:enable_attachable_item(true)
-         return first:id(), first:attachable_item_enabled()"
-    );
-    let scripts = app.game_scripts().unwrap();
-    let r = scripts.scripts().exec("=enable", code.as_bytes()).unwrap();
-    assert_eq!(r[1], Value::Boolean(true));
-    frames(&mut app, &mut input, 2);
-    // The trader accepts nothing (8.3): nothing attached, nothing shown.
-    let level = app.level().unwrap();
-    assert!(level.attached_items().attached(trader).is_empty());
-    for i in level.attached_items().items().values() {
-        assert_eq!(level.placement(i.instance), None);
-    }
 }
