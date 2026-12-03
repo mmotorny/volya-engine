@@ -63,8 +63,8 @@ pub enum Event {
     /// `run_talk_dialog`'s partner accepted (4.2): the topmost open in-game
     /// window, if any, is toggled off and the talk window is shown.
     TalkWindowShown { partner: u16 },
-    /// `switch_to_trade` (5.1): the talk window switches to trade, as its
-    /// trade button does (DG-10).
+    /// `switch_to_trade` (5.1), while the talk screen is shown, trading or
+    /// not: the talk switches to trade, as its trade button does (DG-10).
     SwitchedToTrade,
     /// A trader plays its model's motion `name` (6): when it ends it is
     /// forgotten.
@@ -411,7 +411,7 @@ fn raw(ctx: &Context, maker: &ObjectMaker, args: &[Value]) -> Results {
                     .is_some_and(|o| o.talk.trade_enabled)
             };
             if player
-                && ctx.story.borrow().talk_window_shown
+                && ctx.story.borrow().talk_screen_shown
                 && let Some(partner) = partner
                 && trade_enabled(&objects, id)
                 && trade_enabled(&objects, partner)

@@ -711,12 +711,11 @@ fn iconed_lines(story: &RefCell<Story>) -> Vec<IconedLine> {
         .collect()
 }
 
-/// The talk screen's state as the scripts test it: the talk window shown
-/// (script API R 5.1, `switch_to_trade`) and the talk screen shown, trading
-/// or not (P 7.2, `give_talk_message`); neither without a screen.
+/// The talk screen's state as the scripts test it: shown, trading or not
+/// (script API R 5.1, `switch_to_trade`; P 7.2, `give_talk_message`); not
+/// without a screen.
 fn sync_talk_flags(story: &RefCell<Story>, screen: Option<&TalkScreen>) {
     let mut story = story.borrow_mut();
-    story.talk_window_shown = screen.is_some_and(TalkScreen::talk_window_shown);
     story.talk_screen_shown = screen.is_some_and(TalkScreen::is_open);
 }
 
@@ -888,7 +887,8 @@ fn talk_events(level: &mut LevelScreen, screen: &mut TalkScreen, sides: &ScriptS
 /// (script API R 5.1); the player character's trade, its recorded partner
 /// and that partner's trade must exist (7.2 item 3, fatal); then the
 /// screen's switch and, for a trader partner, its trader sound stopped
-/// (step 6).
+/// (step 6). Nothing tests whether the talk window or the trade window is
+/// shown: while trading every step runs again (7.4).
 fn switch_to_trade(
     tree: &dyn Vfs,
     data: &GameData,
@@ -898,9 +898,7 @@ fn switch_to_trade(
     trade: &mut dyn crate::trade_window::TradeSides,
     sounds: &mut dyn crate::core::scripted_motion_channels::ChannelSounds,
 ) -> io::Result<()> {
-    // TODO(#1916): what a switch does while the trade window is shown is
-    // unestablished (8.3, disputed).
-    let Some(partner) = screen.partner().filter(|_| !screen.trade.is_shown()) else {
+    let Some(partner) = screen.partner() else {
         return Ok(());
     };
     let player = level.player_id();
@@ -7692,9 +7690,9 @@ mod tests {
     }
 
     /// Script API R 5.1, P 7.2; talk-window.md 6.2; talk-trade-switch.md
-    /// 4.3, 5.2: the scripts see the talk window shown while talking and
-    /// hidden while trading, the talk screen shown throughout and neither
-    /// once it closes; a line given while trading is in the answer log on
+    /// 4.3, 5.2: the scripts see the talk screen shown while talking and
+    /// while trading, and not once it closes; a line given while trading is
+    /// in the answer log on
     /// the return to the talk (message 52), one given with the screen
     /// closed is not.
     #[test]
@@ -7711,10 +7709,7 @@ mod tests {
             TalkScreen::new(talk::window_of(talk::TALK), trade::window_of(trade::TRADE));
         let story = Rc::new(RefCell::new(Story::new()));
         let sides = ScriptSides(None, Some(Rc::clone(&story)));
-        let flags = || {
-            let s = story.borrow();
-            (s.talk_window_shown, s.talk_screen_shown)
-        };
+        let flags = || story.borrow().talk_screen_shown;
         let give = |text: &str, template: &str| {
             story.borrow_mut().give_talk_message(TalkMessage {
                 text: text.as_bytes().to_vec(),
@@ -7730,7 +7725,7 @@ mod tests {
         };
         let entry = |template: &str, text: &str| (template.to_owned(), text.to_owned());
         sides.sync_talk(Some(&screen));
-        assert_eq!(flags(), (false, false), "not shown yet");
+        assert!(!flags(), "not shown yet");
         give("before", "iconed_answer_item");
         let start = TalkStart {
             player: talk::hero(),
@@ -7743,7 +7738,7 @@ mod tests {
         };
         screen.show(&data, Some(start), 7, [0.0, 0.0]).unwrap();
         talk_events(&mut level, &mut screen, &sides);
-        assert_eq!(flags(), (true, true), "talking");
+        assert!(flags(), "talking");
         give("talking", "iconed_answer_item");
         add_iconed_lines(&data, &story, Some(&mut screen)).unwrap();
         assert_eq!(
@@ -7756,7 +7751,7 @@ mod tests {
         );
         (screen.switch_to_trade(&data, 7, &mut crate::trade_window::NoSides)).unwrap();
         talk_events(&mut level, &mut screen, &sides);
-        assert_eq!(flags(), (false, true), "trading");
+        assert!(flags(), "trading");
         give("trading", "iconed_trade_info");
         add_iconed_lines(&data, &story, Some(&mut screen)).unwrap();
         // The trade window's leave button: message 52.
@@ -7779,7 +7774,7 @@ mod tests {
             input.end_frame();
         }
         sides.sync_talk(Some(&screen));
-        assert_eq!(flags(), (true, true), "back to the talk");
+        assert!(flags(), "back to the talk");
         let s = screen.state();
         assert!(s.window.shown && !s.trade.shown);
         assert_eq!(
@@ -7792,7 +7787,7 @@ mod tests {
         );
         screen.close();
         talk_events(&mut level, &mut screen, &sides);
-        assert_eq!(flags(), (false, false), "closed");
+        assert!(!flags(), "closed");
         give("closed", "iconed_answer_item");
         add_iconed_lines(&data, &story, Some(&mut screen)).unwrap();
         assert_eq!(log(&screen).len(), 3, "not given while closed");

@@ -171,12 +171,6 @@ impl TalkScreen {
         self.open
     }
 
-    /// Whether the talk window shows: the screen open and the window not
-    /// hidden for trade (script API R 5.1's test).
-    pub fn talk_window_shown(&self) -> bool {
-        self.open && self.window.is_shown()
-    }
-
     /// The partner of the talk the screen was set up for.
     pub fn partner(&self) -> Option<u16> {
         self.partner
@@ -204,7 +198,9 @@ impl TalkScreen {
     /// (`ui_trade`, 7.3), trading started (8.2). Bringing it to the top
     /// changes nothing (step 5); the trader's sound (step 6) is the
     /// caller's. Nothing without a talk start. `sides` gives the
-    /// characters' items (trade-lists.md 2).
+    /// characters' items (trade-lists.md 2). While trading every step runs
+    /// again (7.4): a further start, which keeps the window's record that
+    /// trading has started, so the next hide stops it once (8.3).
     pub fn switch_to_trade(
         &mut self,
         data: &GameData,

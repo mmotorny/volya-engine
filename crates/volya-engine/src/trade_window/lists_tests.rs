@@ -60,6 +60,9 @@ struct Sides {
     money: BTreeMap<u16, (u32, bool)>,
     /// The deal's hand-overs, money sendings and callbacks, in order.
     calls: Vec<String>,
+    /// The character the player character's trade records as its partner
+    /// (`TW` 7.2 item 3): the talk partner unless a test says otherwise.
+    recorded: u16,
 }
 
 impl TradeSides for Sides {
@@ -77,7 +80,7 @@ impl TradeSides for Sides {
     }
 
     fn max_weight(&mut self, id: u16) -> io::Result<f32> {
-        assert_eq!(id, PARTNER_ID);
+        assert_eq!(id, self.recorded, "3.1: the listed partner's M");
         Ok(self.max_weight)
     }
 
@@ -87,7 +90,7 @@ impl TradeSides for Sides {
     }
 
     fn price(&mut self, partner: u16, player: u16, item: u16, side: bool) -> io::Result<i32> {
-        assert_eq!((partner, player), (PARTNER_ID, PLAYER_ID), "PS-9 1.1");
+        assert_eq!((partner, player), (self.recorded, PLAYER_ID), "PS-9 1.1");
         Ok(self.prices.get(&item).map_or(0, |p| p[usize::from(side)]))
     }
 
@@ -155,6 +158,7 @@ impl Run {
             prices: BTreeMap::new(),
             money: BTreeMap::new(),
             calls: Vec::new(),
+            recorded: PARTNER_ID,
         };
         let w = window_of(TRADE);
         let mut r = Run { data, w, sides };
@@ -165,8 +169,9 @@ impl Run {
     fn set_up(&mut self) {
         let (player, partner) = (hero(), wolf());
         assert_eq!((player.id, partner.id), (PLAYER_ID, PARTNER_ID));
+        let trades = [PLAYER_ID, self.sides.recorded];
         (self.w)
-            .set_up(&self.data, &player, &partner, [0, 7], &mut self.sides)
+            .set_up(&self.data, &player, &partner, trades, &mut self.sides)
             .unwrap();
         self.w.show();
     }
@@ -285,6 +290,39 @@ fn the_bag_lists_hold_the_offered_items_in_order() {
     assert_eq!(s.lists[0][0].cell, (0, 0));
     assert_eq!(s.lists[0][1].cell, (0, 2), "the first free room");
     assert_eq!(s.lists[0][2].cell, (5, 0));
+}
+
+/// `TW` 7.2 items 2 to 4, 3.1, 10: with a recorded partner other than the
+/// talk partner, the right panel is the talk partner's, the partner's bag
+/// lists the recorded character's items, the acceptance asks the talk
+/// partner's buy lists and the recorded character's *W* and *M*, and a
+/// change of the recorded character's inventory refreshes its side.
+#[test]
+fn the_partners_side_is_the_recorded_characters() {
+    const RECORDED: u16 = 8;
+    let mut r = Run::new(&[("bread", 1), ("wpn_ak74", 2)], &[("wpn_pm", 10)]);
+    (r.sides.inventories).insert(RECORDED, inventory(&r.data.system, &[("medkit", 20)]));
+    r.sides.offered.insert(RECORDED, vec![20]);
+    r.sides.recorded = RECORDED;
+    r.sides.buy_listed = vec!["bread"];
+    r.set_up();
+    assert_eq!(r.list(PARTNER_BAG), [vec![20]]);
+    assert_eq!(r.w.state().panels[1].name.as_deref(), Some("Wolf"));
+    let marked: Vec<(u16, bool)> = (r.w.state().lists[0].iter())
+        .map(|c| (c.items[0], c.marked))
+        .collect();
+    assert_eq!(marked, [(2, false), (1, true)]);
+    // The talk partner's inventory changing refreshes nothing; the
+    // recorded character's does.
+    let pm = inventory(&r.data.system, &[("wpn_pm", 10), ("bread", 11)]);
+    r.sides.inventories.insert(PARTNER_ID, pm);
+    r.update();
+    assert_eq!(r.list(PARTNER_BAG), [vec![20]]);
+    let more = inventory(&r.data.system, &[("medkit", 20), ("bread", 21)]);
+    r.sides.inventories.insert(RECORDED, more);
+    r.sides.offered.insert(RECORDED, vec![20, 21]);
+    r.update();
+    assert_eq!(r.list(PARTNER_BAG), [vec![20], vec![21]]);
 }
 
 /// 3: an item in the partner's buy lists, or one whose weight the partner

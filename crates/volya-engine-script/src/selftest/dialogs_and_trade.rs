@@ -585,9 +585,10 @@ actor:switch_to_trade()
     let events = t.dialogs.borrow_mut().take_events();
     ensure(
         events == [Event::TalkWindowShown { partner: TRADER }],
-        || format!("no switch while the window is hidden: {events:?}"),
+        || format!("no switch while the talk screen is hidden: {events:?}"),
     )?;
-    t.story.borrow_mut().talk_window_shown = true;
+    // While the talk screen is shown, trading or not.
+    t.story.borrow_mut().talk_screen_shown = true;
     check_lua(
         &mut t,
         "5.1",

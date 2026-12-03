@@ -60,7 +60,7 @@ use item_panel::{ItemPanel, PanelLayout};
 use layout::Layout;
 use layout::Placed;
 use lists::{PARTNER, PARTNER_BAG, PARTNER_OFFER, PLAYER, PLAYER_BAG, PLAYER_OFFER, TradeLists};
-use lists::{counterpart, side};
+use lists::{Partner, counterpart, side};
 use volya_engine_formats::text::layout::TextBox;
 use volya_engine_formats::ui::layout::{HAlign, Rect, VAlign};
 use volya_engine_formats::ui::{Color, Resolution};
@@ -201,11 +201,12 @@ pub struct TradeWindow {
     panel_layout: PanelLayout,
     shown: bool,
     /// The trades set up (7.2): the player character's and the one its
-    /// trade records as its partner.
+    /// trade records as its partner; the characters whose items are
+    /// listed (items 3, 4).
     trades: Option<[u16; 2]>,
-    /// The characters whose items are listed: the player character and
-    /// the talk partner (7.2; trade-lists.md 3.1).
-    characters: Option<[u16; 2]>,
+    /// The talk partner given to the set-up, the right panel's (7.2 item
+    /// 2), whose buy item lists the acceptance asks (trade-lists.md 3.1).
+    talk_partner: Option<u16>,
     /// The left panel (the player character) and the right (the partner).
     panels: [Panel; 2],
     /// The partner's offer caption's first phrase (7.2).
@@ -263,7 +264,7 @@ impl TradeWindow {
             panel_layout,
             shown: false,
             trades: None,
-            characters: None,
+            talk_partner: None,
             panels: Default::default(),
             partner_caption: None,
             trading: false,
@@ -316,20 +317,20 @@ impl TradeWindow {
         self.partner_caption = Some(data.strings.get(PARTNER_ITEMS).to_owned());
         self.panels[0].fill(data, player);
         self.panels[1].fill(data, partner);
+        // 7.2 items 3, 4: the bag lists list the inventories of the trades'
+        // characters, the partner's that of the character the player
+        // character's trade records, not looked up from the talk.
         self.trades = Some(trades);
-        // 7.2 item 3: which character's items the partner's bag lists when
-        // the recorded partner is not the talk partner is disputed; the
-        // talk partner's here, the same with the shipped talks.
-        let characters = [player.id, partner.id];
-        self.characters = Some(characters);
+        self.talk_partner = Some(partner.id);
         self.lists.clear();
         for s in [PLAYER, PARTNER] {
-            self.lists.inventories[s] = sides.inventory(characters[s]);
+            self.lists.inventories[s] = sides.inventory(trades[s]);
             self.seen[s] = lists::item_ids(self.lists.inventory(s));
         }
         self.refresh_totals(sides)?;
+        let acceptor = self.partner();
         for s in [PLAYER, PARTNER] {
-            self.lists.fill(sides, s, characters[s], partner.id)?;
+            self.lists.fill(sides, s, trades[s], acceptor)?;
         }
         Ok(())
     }
@@ -532,13 +533,16 @@ impl TradeWindow {
 
     /// trade-lists.md 6: a side whose items differ from the last update's
     /// has its bag list and offer emptied, then the totals refreshed, then
-    /// its bag list filled again, the player character's side first.
-    // TODO(#1943): the inventories' frame change stamps (S 2.2) in place of
-    // the comparison of their items.
+    /// its bag list filled again, the player character's side first. The
+    /// sides are the inventories listed (7.2 item 3), so the prices'
+    /// refresh tests them, not the lists (10).
+    // TODO(#1943): the inventories' frame change stamps (S 2.2; 10) in
+    // place of the comparison of their items.
     fn refresh(&mut self, sides: &mut dyn TradeSides) -> io::Result<()> {
-        let Some(characters) = self.characters else {
+        let Some(characters) = self.trades else {
             return Ok(());
         };
+        let acceptor = self.partner();
         let mut changed = [false; 2];
         for s in [PLAYER, PARTNER] {
             let inv = sides.inventory(characters[s]);
@@ -561,8 +565,7 @@ impl TradeWindow {
         self.refresh_totals(sides)?;
         for s in [PLAYER, PARTNER] {
             if changed[s] {
-                self.lists
-                    .fill(sides, s, characters[s], characters[PARTNER])?;
+                self.lists.fill(sides, s, characters[s], acceptor)?;
             }
         }
         Ok(())
@@ -607,8 +610,11 @@ impl TradeWindow {
 
     /// The partner whose acceptance the player character's moves ask
     /// (trade-lists.md 3.1).
-    fn partner(&self) -> u16 {
-        self.characters.map_or(0, |c| c[PARTNER])
+    fn partner(&self) -> Partner {
+        Partner {
+            talk: self.talk_partner.unwrap_or(0),
+            listed: self.trades.map_or(0, |t| t[PARTNER]),
+        }
     }
 
     /// One mouse event on the shown window (trade-lists.md 4, 5, 9).

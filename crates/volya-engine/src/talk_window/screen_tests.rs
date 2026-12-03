@@ -311,6 +311,26 @@ fn the_switch_to_trade() {
     assert_eq!(r.screen.cursor_targets().len(), 2, "the two buttons");
 }
 
+/// trade-window.md 7.4, 8.3: a switch while trading runs every step again
+/// (`ui_talk_hide`, `ui_trade`, a further start); the next hide stops
+/// trading once.
+#[test]
+fn a_switch_while_trading_runs_again() {
+    let mut r = Run::trading();
+    r.screen.take_portions();
+    r.screen.take_trading();
+    (r.screen)
+        .switch_to_trade(&r.data, 7, &mut crate::trade_window::NoSides)
+        .unwrap();
+    assert_eq!(r.screen.take_portions(), [TALK_HIDDEN, TRADE_SHOWN]);
+    assert_eq!(r.screen.take_trading(), [Trading::Started([0, 7])]);
+    let s = r.screen.state();
+    assert!(s.open && !s.window.shown && s.trade.shown && s.trade.trading);
+    r.screen.close();
+    assert_eq!(r.screen.take_portions(), [TRADE_HIDDEN]);
+    assert_eq!(r.screen.take_trading(), [Trading::Stopped([0, 7])]);
+}
+
 /// trade-window.md 9.1, 9.3: the leave button (message 52) shows the
 /// talk window again (`ui_talk`) and hides the trade window
 /// (`ui_trade_hide`), stopping trading; the talk goes on.

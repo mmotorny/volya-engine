@@ -46,6 +46,17 @@ pub fn counterpart(list: usize) -> usize {
     (list + 2) % 4
 }
 
+/// The partner as the acceptance test reads it (3.1): `talk`, the talk
+/// partner given to the set-up, whose buy item lists are asked; `listed`,
+/// the character whose inventory the partner's bag lists (`TW` 7.2 item
+/// 3), whose maximum weight is *M*. The same character with the shipped
+/// talks.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Partner {
+    pub talk: u16,
+    pub listed: u16,
+}
+
 /// The four lists with the sides' inventories.
 #[derive(Clone, Debug, PartialEq)]
 pub struct TradeLists {
@@ -109,19 +120,25 @@ impl TradeLists {
     }
 
     /// Whether the partner `partner` accepts the player character's item
-    /// `id` (3.1): its section in neither of the partner's buy item lists,
-    /// and *W* − *P* + *w* + *O* ≤ *M*.
-    pub fn accepted(&self, sides: &mut dyn TradeSides, partner: u16, id: u16) -> io::Result<bool> {
+    /// `id` (3.1): its section in neither of the talk partner's buy item
+    /// lists, and *W* − *P* + *w* + *O* ≤ *M*, *W* and *M* of the listed
+    /// partner's inventory.
+    pub fn accepted(
+        &self,
+        sides: &mut dyn TradeSides,
+        partner: Partner,
+        id: u16,
+    ) -> io::Result<bool> {
         let Some(item) = self.inventory(PLAYER).and_then(|i| i.item(id)) else {
             return Ok(false);
         };
-        if sides.buy_listed(partner, &item.config.section)? {
+        if sides.buy_listed(partner.talk, &item.config.section)? {
             return Ok(false);
         }
         let w = self.inventory(PARTNER).map_or(0.0, Inventory::weight);
         let p = self.list_weight(PARTNER_OFFER);
         let o = self.list_weight(PLAYER_OFFER);
-        let m = sides.max_weight(partner)?;
+        let m = sides.max_weight(partner.listed)?;
         Ok(w - p + item.config.inv_weight + o <= m)
     }
 
@@ -134,7 +151,7 @@ impl TradeLists {
         sides: &mut dyn TradeSides,
         side: usize,
         id: u16,
-        partner: u16,
+        partner: Partner,
     ) -> io::Result<()> {
         let offered = sides.offered(id)?;
         let Some(inv) = self.inventories[side].clone() else {
@@ -173,7 +190,7 @@ impl TradeLists {
     pub fn try_move(
         &mut self,
         sides: &mut dyn TradeSides,
-        partner: u16,
+        partner: Partner,
         from: usize,
         to: usize,
         id: u16,

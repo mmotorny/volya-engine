@@ -95,9 +95,8 @@ pub trait TalkFunctions: DialogFunctions {
 
 /// A line `give_talk_message` gave (script API P 7.2), for the answer
 /// log: the text as given, untranslated; the picture's rectangle the
-/// `Frect`'s four numbers in order, read as x, y, width and height as a
-/// news item's (game-news.md 1; TODO(#2012): talk-window.md 6.2 to state
-/// it).
+/// `Frect`'s four numbers in order, read as x, y, width and height
+/// (talk-window.md 6.2), as a news item's (game-news.md 1).
 pub fn iconed_line(message: TalkMessage) -> IconedLine {
     IconedLine {
         text: cp1251::decode(&message.text),
@@ -564,6 +563,25 @@ pub struct TalkReport {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// talk-window.md 6.2: `give_talk_message`'s `Frect` (0, 94, 83, 47) is
+    /// x, y, width and height, the picture's rectangle as it is; the text
+    /// and template decoded as given.
+    #[test]
+    fn a_talk_messages_frect_is_x_y_width_height() {
+        let line = iconed_line(TalkMessage {
+            text: b"Found".to_vec(),
+            texture: b"ui\\ui_iconstotal".to_vec(),
+            rect: [0.0, 94.0, 83.0, 47.0],
+            template: b"iconed_answer_item".to_vec(),
+        });
+        assert_eq!(line.icon.rect, Some([0.0, 94.0, 83.0, 47.0]));
+        assert_eq!(line.icon.texture, "ui\\ui_iconstotal");
+        assert_eq!(
+            (line.text.as_str(), line.template.as_str()),
+            ("Found", "iconed_answer_item")
+        );
+    }
 
     /// talk.md 5.1, 5.2: hiding stops the player character's side, the
     /// partner's at its scheduled update; beyond 3 m the window closes.

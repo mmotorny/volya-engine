@@ -750,18 +750,8 @@ actor:give_talk_message("hidden", "ui\\tex", r, nil)
         ensure(news.queued() == 1, || "news queued".into())?;
     }
     // 7.2: while the talk screen is shown, whether or not its talk window
-    // is (trading hides it): the window shown alone keeps nothing.
-    t.story.borrow_mut().talk_window_shown = true;
-    check_lua(
-        &mut t,
-        "7 talk window",
-        r#"actor:give_talk_message("window", "ui\\tex", Frect(), nil)"#,
-    )?;
-    {
-        let mut story = t.story.borrow_mut();
-        story.talk_window_shown = false;
-        story.talk_screen_shown = true;
-    }
+    // is (trading hides it).
+    t.story.borrow_mut().talk_screen_shown = true;
     check_lua(
         &mut t,
         "7 talk",

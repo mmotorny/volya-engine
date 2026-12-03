@@ -182,11 +182,9 @@ pub struct Story {
     /// The usable parts' hint texts (8), by object id; none for no text
     /// (hud-pickup-hint.md 1.4: an empty text is kept).
     pub tip_texts: BTreeMap<u16, Vec<u8>>,
-    /// Whether the single-player interface's talk window is shown (script
-    /// API R 5.1: `switch_to_trade` acts only then); the app keeps it.
-    pub talk_window_shown: bool,
     /// Whether the talk screen, which holds the talk window and the trade
-    /// window, is shown, trading or not (7.2); the app keeps it.
+    /// window, is shown, trading or not (7.2; script API R 5.1:
+    /// `switch_to_trade` acts only then); the app keeps it.
     pub talk_screen_shown: bool,
     /// The simulation's story registry (story id → object id) while the
     /// simulation runs (3.4); else the level's objects are searched.
