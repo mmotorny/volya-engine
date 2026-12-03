@@ -40,7 +40,8 @@ Conventions:
   Inferred statements are marked **believed**; what could not be established is marked **unestablished**.
 - Bracketed labels are the checks reproducing a statement: assertions of `checks.py` in the dirty
   workspace's `checks/character-identity/` (`python3 -I checks.py`; `export.py` re-creates their evidence),
-  except [CT1], which is `checks/conflicts-1979/identity_team.py` there (`python3 -I identity_team.py`).
+  except [CT1], which is `checks/conflicts-1979/identity_team.py` there (`python3 -I identity_team.py`), and [N1 – N5],
+  which are `checks/name-shown/run_all.py` there (`python3 -I run_all.py`).
 
 ## 1. The values involved
 
@@ -312,10 +313,13 @@ A specific character's `start_dialog` and `actor_dialog` ids are stored as text 
 up (CH-1) [B13]; an id that no dialog file defines (`scope`, "Gaps found in review") is therefore accepted by
 the identity, and what it does when a talk uses it is the dialogue's (believed; `dialogue-scope`).
 
-So the name the talk window and the crosshair show is the Trader-like block's character name, and the
-picture the specific character's `icon` (believed: as `scope` 3, B-chars 3, and the panels' specifications use them).
-**Disputed in review:** only that the online character's name is the object's character name is checked here;
-that the talk window and the crosshair show that name is not, so it is believed as well, like the picture.
+The name is looked up in the string table once, when the specific character is set (section 3 step 6), and stored
+as that text [N1, N2]; the character panels and the talk window's titles show it without a second lookup. The online character's name accessor returns the
+stored text as it is, for the trader, a stalker and the player alike [N4]. So the talk window shows the Trader-like
+block's character name as it is: its two character panels are filled from the records (`character-ratings.md` 3.2,
+which shows the name as stored) and its frame titles take the two online characters' names [N3, N5]. That the
+crosshair shows the same name, and that the picture is the specific character's `icon`, are believed (as `scope` 3,
+B-chars 3, and the panels' specifications use them).
 
 ## 6. Monsters and the section keys
 
@@ -430,4 +434,7 @@ His identity is thus the same in every game and needs no random choice (`scope` 
   Ghidra decompilation of the whole of `xrGame.dll` and its run-time type information) of the creation from a
   record and from a section and of the creatures' `on_spawn`; the stalker records of `spawns\all.spawn` and their
   sections' `species` [CT1].
+- Where the name is looked up and where it is shown as stored (5) revised 2026-12-02: static analysis (headless
+  Ghidra, read-only) of the set, the character panel's filling, the online character's name accessor of the trader,
+  stalker and player, and the talk window's start [N1 – N5].
 - No leaked source code, derived projects or third-party documentation of the engine were used.

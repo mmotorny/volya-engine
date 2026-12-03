@@ -40,8 +40,8 @@ Conventions:
 
 **Checks.** Every claim carries a tag [R-*n*]. The checks are one script in the dirty workspace,
 `checks/character-ratings/run_all.py` (`python3 -I run_all.py`), with `extract.py` (the data files, winning copies of
-the 14 archives) and `gh.py` (read-only headless static analysis evidence) beside it. All checks pass (52 PASS
-lines, 0 failures).
+the 14 archives) and `gh.py` (read-only headless static analysis evidence) beside it; the name facts [N1 – N5] are
+`checks/name-shown/run_all.py` (`python3 -I run_all.py`). All checks pass (52 and 5 PASS lines, 0 failures).
 
 ## 1. Names covered
 
@@ -163,11 +163,16 @@ reaches through no object, an access fault) [R-8k]. Then, for each field the lay
 
 | Field | Shows |
 |---|---|
-| name | the record's character name as it is, not looked up in the string table [R-8h] |
+| name | the record's character name as it is, not looked up in the string table again [R-8h, N3] |
 | rank | the text of the `rating_names` category of the record's rank [R-8e] |
 | community | the text of the name at the record's community position (2.4); a position outside the list is fatal [R-8g] |
 | reputation | the text of the `reputation_names` category of the record's reputation [R-8f] |
 | icon | the picture named by the specific character's `icon` (CH-1); a record with an empty specific character fails a check [R-8i] |
+
+The record's character name is already a string-table text: setting a specific character makes it the text of the
+specific character's `name` (`identity` 3 step 6) [N1, N2]. So the name is looked up once, when it is set, and
+shown as stored; the online character's name and the talk window's frame titles are the same stored text (`identity` 5)
+[N4, N5].
 
 The three values come from the same record fields the attitude (4) reads as community, reputation and rank [R-8c].
 An unset rank shows `novice`, an unset reputation `terrible` (2.3); an unset community is fatal. After filling, the
@@ -268,7 +273,7 @@ The ranking tab's rows (PD-15) show the rank as a decimal number, not a category
 
 ## 7. Verification facts
 
-All reproduced by `run_all.py` (52 PASS lines, no failure):
+All reproduced by `run_all.py` (52 PASS lines, no failure) and, for [N1 – N5], `checks/name-shown/run_all.py`:
 
 - The binary [R-1]; the 24 names and their owners [R-2 – R-2d].
 - The name tables: lazy loading, the odd-count check, `%i`, the last name's number plus 1, unique numbers [R-3 –
@@ -278,6 +283,8 @@ All reproduced by `run_all.py` (52 PASS lines, no failure):
   colours [R-9 – R-9d]; the relation and attitude of records [R-10, R-10b]; the dead character's picture [R-11];
   the panels' users and shipped layouts [R-12 – R-12d].
 - The statistics conversions [R-13 – R-13d]; the ranking rows [R-14].
+- The name: the string-table lookup [N1]; the set stores the looked-up text [N2]; the panel, the online character and
+  the talk window's titles show it as stored [N3 – N5] (`checks/name-shown/run_all.py`, 5 PASS lines).
 
 ## Provenance
 
@@ -290,6 +297,8 @@ All reproduced by `run_all.py` (52 PASS lines, no failure):
   the ranking rows, and the users of the panel layouts); string constants read from the file bytes; a reader of
   `game_relations.ltx` emulating the program's table loading; the string tables read as `text` 1 describes. No
   binary was executed.
+- The name's single lookup (3.2) revised 2026-12-02: static analysis (headless Ghidra, read-only) of the set, the
+  panel's filling, the online character's name accessor and the talk window's start [N1 – N5].
 - No leaked source code, derived engines, third-party engine documentation or recollection was used.
 
 ## Gaps found in review
