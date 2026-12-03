@@ -3081,9 +3081,9 @@ impl App {
                     }
                     return;
                 }
-                // docs/behavior/active-slot.md 6: the inventory screen's
-                // opening and closing block and unblock the player's slots.
-                level.set_inventory_screen_open(inventory.as_deref().is_some_and(|i| i.is_open()));
+                // docs/behavior/active-slot.md 6: in single play the
+                // inventory screen blocks no slot; the item in the hands
+                // stays there while it is open.
                 // The console opens over the level whose controls are live
                 // (our choice: not under the loading image), the inventory
                 // screen included (console-window.md section 1).

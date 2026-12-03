@@ -270,7 +270,7 @@ fn cycling_skips_empty_slots_and_the_bolt_without_wrapping() {
 #[test]
 fn blocking_puts_the_item_away_and_unblocking_takes_it_out() {
     let (_, mut inv) = inventory(&["wpn_pm", "wpn_ak74"]);
-    // The inventory screen opens: all slots blocked.
+    // `hide_weapon()` (X 10.4): all slots blocked.
     inv.block_slots(ALL_SLOTS, true);
     assert_eq!(state(&inv), (Some(1), None));
     assert_eq!(inv.slot_state.restore, Some(1));

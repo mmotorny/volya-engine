@@ -36,9 +36,7 @@ use crate::core::artefacts::{
 use crate::core::autosave::Schedule;
 use crate::core::camera::{self, Angles, Mat4, Vec3};
 use crate::core::camera_effects::CameraEffects;
-use crate::core::character::active_slot::{
-    ALL_SLOTS, BANDAGE_CLASS, MEDKIT_CLASS, RIFLE_SLOT_MASK,
-};
+use crate::core::character::active_slot::{BANDAGE_CLASS, MEDKIT_CLASS, RIFLE_SLOT_MASK};
 use crate::core::character::condition::Activity;
 use crate::core::character::hits::{Hit, HitType, TYPE_COUNT};
 use crate::core::character::inventory::{Inventory, InventoryItem, Place};
@@ -468,9 +466,6 @@ pub struct LevelScreen {
     /// The object the player's use action targeted since last taken
     /// ([`LevelScreen::take_used`]).
     used: Option<u16>,
-    /// Whether the inventory screen was open at the last
-    /// [`LevelScreen::set_inventory_screen_open`] (active-slot.md 6).
-    inventory_screen_open: bool,
     /// The movement state's climbing flag as last seen (active-slot.md 6).
     climbing: bool,
     /// The items quick use used since last taken
@@ -3759,7 +3754,6 @@ impl NewGameLoad {
             startup_animations: HashMap::new(),
             destroyed_shells: Vec::new(),
             used: None,
-            inventory_screen_open: false,
             climbing: false,
             quick_used: Vec::new(),
             boxes_made: Vec::new(),
@@ -8573,16 +8567,6 @@ impl LevelScreen {
         }
     }
 
-    /// The inventory screen is open (`open`) or not: its opening and
-    /// closing block and unblock every slot (docs/behavior/active-slot.md
-    /// 6), so the item in the hands is put away while it is open.
-    pub fn set_inventory_screen_open(&mut self, open: bool) {
-        if open != self.inventory_screen_open {
-            self.inventory_screen_open = open;
-            self.block_player_slots(ALL_SLOTS, open);
-        }
-    }
-
     /// The items quick use used since the last call, oldest first
     /// (docs/behavior/active-slot.md 9: the app shows their message).
     pub fn take_quick_used(&mut self) -> Vec<InventoryItem> {
@@ -9541,7 +9525,6 @@ impl LevelScreen {
             startup_animations: HashMap::new(),
             destroyed_shells: Vec::new(),
             used: None,
-            inventory_screen_open: false,
             climbing: false,
             quick_used: Vec::new(),
             boxes_made: Vec::new(),
@@ -9662,6 +9645,7 @@ mod thrown;
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::core::character::active_slot::ALL_SLOTS;
     use volya_engine_formats::shaders_xr::Definition;
 
     /// game-news.md 3: the talk window's records join the player's news,
@@ -10967,14 +10951,7 @@ mod tests {
         key(&mut input, "k2");
         assert_eq!(frame(&mut level, &mut input), None);
         level.controls_mut().keys_only = None;
-        // The inventory screen open puts the pistol away; closed, it comes
-        // back.
         key(&mut input, "k2");
-        assert_eq!(frame(&mut level, &mut input), Some(1));
-        level.set_inventory_screen_open(true);
-        assert_eq!(frame(&mut level, &mut input), None);
-        level.set_inventory_screen_open(true);
-        level.set_inventory_screen_open(false);
         assert_eq!(frame(&mut level, &mut input), Some(1));
         // Dead: nothing reaches the player, nor is any slot blocked.
         level.character_mut().unwrap().conditions.health = 0.0;

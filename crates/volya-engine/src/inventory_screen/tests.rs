@@ -455,8 +455,8 @@ fn dragging_moves_items_between_places() {
         .unwrap();
     assert_eq!(rifles.items, [3, 2]);
     // Case 6: a rifle onto the automatic list: to its slot, requested for
-    // the hands (with its slots unblocked; the level blocks them while the
-    // screen is open, active-slot.md 6), taken out at the player's update;
+    // the hands (the screen blocks no slot in single play, active-slot.md
+    // 6), taken out at the player's update;
     // the other stays in the cell.
     let from = centre(&s, 2);
     let s = r.drag(from, [300.0, 150.0]);
@@ -615,6 +615,25 @@ fn the_context_menu_offers_and_acts() {
     assert!(s.menu.is_none());
     assert!(r.character.inventory.item(7).is_none());
     assert_eq!(r.dropped.last().map(|i| i.id), Some(7));
+}
+
+/// active-slot.md 6: in single play the screen blocks no slot, so the item
+/// in the hands stays there while it is open and after it closes
+/// (inventory-screen.md 1.3).
+#[test]
+fn the_item_in_the_hands_stays_while_it_is_open() {
+    let mut r = Run::open(&[("wpn_pm", 1, 1)]);
+    r.character.inventory.slot_key(2);
+    r.character.inventory.update();
+    r.frame();
+    r.character.inventory.update();
+    assert_eq!(r.character.inventory.in_hands(), Some(1));
+    assert!(!r.character.inventory.is_blocked(1));
+    r.key(Key::I);
+    assert!(r.closed);
+    r.character.inventory.update();
+    assert_eq!(r.character.inventory.in_hands(), Some(1));
+    assert_eq!(r.character.inventory.pending_slot(), Some(1));
 }
 
 #[test]
