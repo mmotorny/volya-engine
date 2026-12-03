@@ -636,7 +636,13 @@ impl Context {
     fn give_task_by_portion(&self, story: &mut Story, id: &[u8]) -> Result<(), String> {
         let task = Rc::new(RefCell::new(Task::default()));
         self.load_task(story, &task, id)?;
-        task.borrow_mut().received = self.now();
+        {
+            let mut t = task.borrow_mut();
+            t.received = self.now();
+            // TODO(#2033): no spec gives this path's time limit; a fake
+            // of no limit (the limit equal to the received time, 5.1).
+            t.time_limit = t.received;
+        }
         story.tasks.changed = true;
         story.tasks.list.push(Rc::clone(&task));
         story.tasks.offer_active(&task);

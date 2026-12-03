@@ -385,6 +385,18 @@ actor:give_info_portion("gives_task")
     })?;
     drop(story);
     let events = t.story.borrow_mut().take_events();
+    // The portion's task has no time limit (TODO(#2033)): the update
+    // keeps it in progress, also later.
+    t.objects.borrow_mut().game_time = NOW + 1;
+    t.s.update_player_tasks().map_err(|e| e.message)?;
+    let story = t.story.borrow();
+    let states: Vec<i32> = (story.tasks.list[0].borrow().objectives.iter())
+        .map(|o| o.borrow().state)
+        .collect();
+    ensure(states.iter().all(|&s| s == IN_PROGRESS), || {
+        format!("the portion's task after an update: {states:?}")
+    })?;
+    drop(story);
     ensure(
         events
             .iter()
