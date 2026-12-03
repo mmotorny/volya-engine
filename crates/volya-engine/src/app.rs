@@ -522,6 +522,19 @@ fn pda_keys(data: &GameData, controls: &crate::controls::Controls) -> pda_window
     }
 }
 
+/// Hands the PDA window's work to the level after a part of the frame that
+/// can switch its tabs or press in them: the information portions given
+/// (pda-window.md 8), the statistics tab served (pda-statistics.md 3.1, 5).
+fn pda_handoff(
+    tree: &dyn crate::core::vfs::Vfs,
+    data: &GameData,
+    level: &mut LevelScreen,
+    pda: &mut PdaWindow,
+) -> io::Result<()> {
+    level.give_player(&pda.take_portions());
+    level.serve_pda_statistics(tree, data, pda)
+}
+
 /// The scripts' dialog functions (docs/behavior/dialog-conditions.md 3,
 /// 4.2) and what the trade window reads of the characters
 /// ([`TradeSides`](crate::trade_window::TradeSides)), `None` without
@@ -2137,8 +2150,10 @@ impl App {
         }
         let (cursor, pauses) = (host.cursor, std::mem::take(&mut host.sound_pauses));
         drop(host);
-        if let Some(pda) = pda.as_deref_mut() {
-            level.give_player(&pda.take_portions());
+        if let Some(pda) = pda.as_deref_mut()
+            && let Err(e) = pda_handoff(tree, &self.data, level, pda)
+        {
+            self.failed.get_or_insert(e.to_string());
         }
         sequences::apply(cursor, &pauses, input, audio);
         if let Err(e) = result {
@@ -3215,8 +3230,10 @@ impl App {
                     }
                     let (cursor, pauses) = (host.cursor, std::mem::take(&mut host.sound_pauses));
                     drop(host);
-                    if let Some(pda) = pda.as_deref_mut() {
-                        level.give_player(&pda.take_portions());
+                    if let Some(pda) = pda.as_deref_mut()
+                        && let Err(e) = pda_handoff(tree, data, level, pda)
+                    {
+                        self.failed.get_or_insert(e.to_string());
                     }
                     sequences::apply(cursor, &pauses, input, audio);
                     if self.sequences.grabs() {
@@ -3442,7 +3459,9 @@ impl App {
                         self.services.console_mut().log_mut().message(&line);
                     }
                     level.controls_mut().keys_only = Some(window.kept(&keys));
-                    level.give_player(&window.take_portions());
+                    if let Err(e) = pda_handoff(tree, data, level, window) {
+                        self.failed.get_or_insert(e.to_string());
+                    }
                     level.update(now, input);
                     // The window has the quit key (5), and the page holds
                     // no pointer lock while it shows: a back request or an
@@ -3532,7 +3551,9 @@ impl App {
                     pda.act(tab, input.cursor_ui());
                     let keys = pda_keys(data, level.controls());
                     level.controls_mut().keys_only = Some(pda.kept(&keys));
-                    level.give_player(&pda.take_portions());
+                    if let Err(e) = pda_handoff(tree, data, level, pda) {
+                        self.failed.get_or_insert(e.to_string());
+                    }
                 }
             }
         }

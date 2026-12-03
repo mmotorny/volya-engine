@@ -9074,6 +9074,43 @@ impl LevelScreen {
         }
     }
 
+    /// Serves the PDA's statistics tab ([`PdaWindow::serve_statistics`])
+    /// with the player (pda-statistics.md 3.2, 7): its panel filled from
+    /// its simulation object's record (character-ratings.md 3.2), its
+    /// statistics sections the simulation's. Nothing without the player.
+    ///
+    /// [`PdaWindow::serve_statistics`]: crate::pda_window::PdaWindow::serve_statistics
+    pub fn serve_pda_statistics(
+        &mut self,
+        tree: &dyn Vfs,
+        data: &GameData,
+        pda: &mut crate::pda_window::PdaWindow,
+    ) -> io::Result<()> {
+        if !pda.statistics_pending() {
+            return Ok(());
+        }
+        let (Some(c), Some(record)) = (&self.character, self.player_trader()) else {
+            return Ok(());
+        };
+        let id = c.owner.id;
+        let icon = match record.specific_character.as_str() {
+            "" => String::new(),
+            s => Characters::new(tree, data)
+                .specific_character(s)?
+                .icon
+                .clone(),
+        };
+        let ratings = crate::character_ratings::Ratings::load(tree, &data.aliases, &data.system)?;
+        let character = ratings.character(id, &record, &icon)?;
+        let mut sim = self.simulation.borrow_mut();
+        let sections = sim.relations.statistics.entry(id).or_default();
+        let mut player = crate::pda_window::statistics::StatisticsPlayer {
+            character,
+            sections,
+        };
+        pda.serve_statistics(data, &mut player)
+    }
+
     /// The player's controls.
     pub fn controls(&self) -> &Controls {
         &self.controls

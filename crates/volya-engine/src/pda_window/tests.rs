@@ -164,7 +164,7 @@ impl Run {
         }
     }
 
-    fn click(&mut self, at: [f32; 2], time: f64) {
+    pub(crate) fn click(&mut self, at: [f32; 2], time: f64) {
         self.input.handle(Event::PointerMoved { at });
         for pressed in [true, false] {
             self.input.handle(Event::PointerButton {

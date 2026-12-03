@@ -589,6 +589,15 @@ pub fn tree() -> MemVfs {
         &format!("{c}ui/pda_character.xml"),
         crate::pda_window::contacts_tests::CHARACTER.into(),
     );
+    // The PDA's statistics tab (pda-statistics.md 2, 3.2).
+    add(
+        &format!("{c}ui/actor_statistic.xml"),
+        crate::pda_window::statistics_tests::shipped().into(),
+    );
+    add(
+        &format!("{c}ui/pda_dialog_character.xml"),
+        crate::pda_window::statistics_tests::PANEL.into(),
+    );
     add(
         &format!("{c}ui/game_tutorials.xml"),
         b"<window>\r\n#include \"ui\\ui_movies.xml\"\r\n</window>".into(),

@@ -8,7 +8,8 @@
 //! (4, 5), its input while open (6), the information portions it gives
 //! (8), and the buttons' hint window (docs/behavior/pda-controls.md 6,
 //! [`hint`]). The tabs' contents are their own specs' (pda-scope.md PD-4 …
-//! PD-17): the map tab's is [`map`]'s, the contacts tab's [`contacts`]'s.
+//! PD-17): the map tab's is [`map`]'s, the contacts tab's [`contacts`]'s,
+//! the statistics tab's [`statistics`]'s.
 //!
 //! **Input.** A mouse window drawing the game's cursor, as the inventory
 //! screen: keys it does not take reach the character. The keys bound to
@@ -42,6 +43,9 @@ pub mod map;
 #[cfg(test)]
 pub(crate) mod map_tests;
 pub mod scroll;
+pub mod statistics;
+#[cfg(test)]
+pub(crate) mod statistics_tests;
 #[cfg(test)]
 pub(crate) mod tests;
 
@@ -59,6 +63,7 @@ use contacts::{ContactsFrame, ContactsState, ContactsWindow};
 use hint::{Hint, HintDesc};
 use layout::{Layout, Placed, SEPARATOR, SEPARATOR_COLOR, TABS};
 use map::{MapFrame, MapPlayer, MapState, MapWindow};
+use statistics::{StatisticsPlayer, StatisticsState, StatisticsWindow};
 use volya_engine_core::text::Fonts;
 use volya_engine_formats::text::font::UiFont;
 use volya_engine_formats::text::layout::TextBox;
@@ -85,6 +90,8 @@ pub const TAB_PORTIONS: [Option<&str>; TABS] = [
 pub const MAP_TAB: usize = 1;
 /// The contacts tab (3.1).
 pub const CONTACTS_TAB: usize = 3;
+/// The statistics tab (3.1).
+pub const STATISTICS_TAB: usize = 5;
 
 /// The tabs the actions select (4.1): `active_jobs`, `map`, `contacts`.
 pub const ACTION_TABS: [usize; 3] = [0, MAP_TAB, CONTACTS_TAB];
@@ -186,6 +193,8 @@ pub struct PdaWindow {
     map: Option<MapWindow>,
     /// The contacts tab's window (pda-contacts.md).
     contacts: Option<ContactsWindow>,
+    /// The statistics tab's window (pda-statistics.md).
+    statistics: Option<StatisticsWindow>,
     /// The game was paused at the last update (6).
     paused: bool,
 }
@@ -205,10 +214,13 @@ impl PdaWindow {
         let hint = HintDesc::load(tree, data, resolution)?;
         let map = MapWindow::load(tree, data, resolution, fonts)?;
         let contacts = ContactsWindow::load(tree, data, resolution, layout.background.rect)?;
+        let statistics =
+            StatisticsWindow::load(tree, data, resolution, fonts, layout.background.rect)?;
         let text = |k: &str| data.strings.get(k).to_owned();
         Ok(Self::new(layout, hint, &text, &width)
             .with_map(map, &text, &width)
-            .with_contacts(contacts))
+            .with_contacts(contacts)
+            .with_statistics(statistics))
     }
 
     /// The window of `layout` with the hint window `hint_desc`, the hints'
@@ -249,7 +261,46 @@ impl PdaWindow {
             portions: Vec::new(),
             map: None,
             contacts: None,
+            statistics: None,
             paused: false,
+        }
+    }
+
+    /// The window with the statistics tab's window `statistics`.
+    pub fn with_statistics(mut self, statistics: StatisticsWindow) -> Self {
+        self.statistics = Some(statistics);
+        self
+    }
+
+    pub fn statistics(&self) -> Option<&StatisticsWindow> {
+        self.statistics.as_ref()
+    }
+
+    /// The statistics tab's window while it shows.
+    fn shown_statistics(&mut self) -> Option<&mut StatisticsWindow> {
+        if self.open && self.active == Some(STATISTICS_TAB) {
+            self.statistics.as_mut()
+        } else {
+            None
+        }
+    }
+
+    /// Whether the statistics tab waits to be served
+    /// ([`PdaWindow::serve_statistics`]).
+    pub fn statistics_pending(&self) -> bool {
+        (self.statistics.as_ref()).is_some_and(StatisticsWindow::pending)
+    }
+
+    /// Serves the statistics tab's queued filling and selections with the
+    /// player (pda-statistics.md 3.1, 5).
+    pub fn serve_statistics(
+        &mut self,
+        data: &GameData,
+        player: &mut StatisticsPlayer,
+    ) -> io::Result<()> {
+        match &mut self.statistics {
+            Some(w) => w.serve(data, player),
+            None => Ok(()),
         }
     }
 
@@ -333,6 +384,12 @@ impl PdaWindow {
             && let Some(c) = &self.contacts
         {
             targets.extend(c.cursor_targets());
+        }
+        if self.open
+            && self.active == Some(STATISTICS_TAB)
+            && let Some(w) = &self.statistics
+        {
+            targets.extend(w.cursor_targets());
         }
         targets
     }
@@ -420,6 +477,12 @@ impl PdaWindow {
             && let Some(c) = &mut self.contacts
         {
             c.show();
+        }
+        // pda-statistics.md 3.1: filled each time its window is shown.
+        if tab == STATISTICS_TAB
+            && let Some(w) = &mut self.statistics
+        {
+            w.show();
         }
         self.active = Some(tab);
         self.selected = tab;
@@ -532,6 +595,10 @@ impl PdaWindow {
         {
             c.held(dialog::left_held(f.input), f.global_ms);
         }
+        let (held, at) = (!f.paused && dialog::left_held(f.input), self.cursor);
+        if let Some(w) = self.shown_statistics() {
+            w.update(f.now, held, at, f.global_ms);
+        }
         let (player, cursor) = (f.player, self.cursor);
         if !f.paused
             && let Some(map) = self.shown_map()
@@ -609,6 +676,15 @@ impl PdaWindow {
             && !matches!(e, Ev::Quit { .. } | Ev::Key { .. })
             && let Some(c) = self.shown_contacts()
             && c.event(e, cursor)
+        {
+            return false;
+        }
+        // pda-statistics.md 5: the mouse over the tab, never a key.
+        let before = self.cursor;
+        if !on_tab
+            && !matches!(e, Ev::Quit { .. } | Ev::Key { .. })
+            && let Some(w) = self.shown_statistics()
+            && w.event(e, before, cursor)
         {
             return false;
         }
@@ -737,6 +813,11 @@ impl PdaWindow {
         {
             c.draw(ctx, s)?;
         }
+        if self.active == Some(STATISTICS_TAB)
+            && let Some(w) = &self.statistics
+        {
+            w.draw(ctx, s, self.cursor)?;
+        }
         for (i, b) in l.buttons.iter().enumerate() {
             let mark = if self.new_content[i] {
                 &l.updated_mark
@@ -787,6 +868,7 @@ impl PdaWindow {
                 .collect(),
             map: self.map.as_ref().map(MapWindow::state),
             contacts: self.contacts.as_ref().map(ContactsWindow::state),
+            statistics: self.statistics.as_ref().map(StatisticsWindow::state),
             hint: self.hint.as_ref().map(|h| HintState {
                 tab: h.owner,
                 text: h.text.clone(),
@@ -870,6 +952,7 @@ pub struct PdaState {
     pub tabs: Vec<TabState>,
     pub map: Option<MapState>,
     pub contacts: Option<ContactsState>,
+    pub statistics: Option<StatisticsState>,
     pub hint: Option<HintState>,
 }
 

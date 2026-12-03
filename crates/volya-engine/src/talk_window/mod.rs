@@ -58,6 +58,24 @@ pub const NEWS_SEPARATOR: &str = " >> ";
 /// otherwise.
 pub type Measure = Box<dyn Fn(UiFont, &[u8], f32, bool) -> f32>;
 
+/// A [`Measure`] in `fonts`, the fonts of `resolution`.
+pub fn measure(data: &GameData, resolution: Resolution, fonts: &Fonts) -> Measure {
+    let (sx, sy) = resolution.scale();
+    let (fonts, colors) = (fonts.clone(), data.colors.clone());
+    Box::new(move |font, text, width, complex| {
+        let f = fonts.get(font);
+        let t = f.line_height() / sy;
+        if !complex {
+            return t;
+        }
+        // A colour code in error fails the text's drawing
+        // (text-and-fonts.md 4.3); measured, it counts one line.
+        let lines = split_complex(text, Color::WHITE, &colors)
+            .map_or(1, |segments| wrap(f, &segments, width, sx).len());
+        lines as f32 * t
+    })
+}
+
 /// Whether the object section `section` gives the special mode (9): the
 /// boolean key [`SPECIAL_MODE_KEY`], absent off.
 pub fn has_special_mode(data: &GameData, section: &str) -> bool {
@@ -133,9 +151,9 @@ pub(crate) struct Panel {
     /// Filled and not yet refreshed: the next update refreshes it.
     fresh: bool,
     name: Option<String>,
-    rank: Option<String>,
-    community: Option<String>,
-    reputation: Option<String>,
+    pub(crate) rank: Option<String>,
+    pub(crate) community: Option<String>,
+    pub(crate) reputation: Option<String>,
     icon: Option<Icon>,
     /// The picture's texture colour once tinted.
     icon_color: Option<Color>,
@@ -264,21 +282,7 @@ impl TalkWindow {
         fonts: &Fonts,
     ) -> io::Result<Self> {
         let layout = Layout::load(tree, data, resolution)?;
-        let (sx, sy) = resolution.scale();
-        let (fonts, colors) = (fonts.clone(), data.colors.clone());
-        let measure: Measure = Box::new(move |font, text, width, complex| {
-            let f = fonts.get(font);
-            let t = f.line_height() / sy;
-            if !complex {
-                return t;
-            }
-            // A colour code in error fails the text's drawing
-            // (text-and-fonts.md 4.3); measured, it counts one line.
-            let lines = split_complex(text, Color::WHITE, &colors)
-                .map_or(1, |segments| wrap(f, &segments, width, sx).len());
-            lines as f32 * t
-        });
-        Ok(Self::new(layout, measure))
+        Ok(Self::new(layout, measure(data, resolution, fonts)))
     }
 
     /// The window of `layout`, texts measured by `measure`.
@@ -767,7 +771,7 @@ fn clip_rect(r: Rect, clip: Rect) -> Option<Rect> {
     (x1 > x0 && y1 > y0).then(|| Rect::new(x0, y0, x1 - x0, y1 - y0))
 }
 
-fn intersects(a: Rect, b: Rect) -> bool {
+pub(crate) fn intersects(a: Rect, b: Rect) -> bool {
     a.x < b.x + b.width && b.x < a.x + a.width && a.y < b.y + b.height && b.y < a.y + a.height
 }
 

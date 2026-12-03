@@ -40,6 +40,7 @@ mod lights;
 mod new_game;
 mod objects;
 mod options;
+mod pda_statistics;
 mod pda_window;
 mod presentation;
 mod save_load;
@@ -252,6 +253,7 @@ const SUITES: &[(&str, &[Checks])] = &[
             save_load::CHECKS,
             inventory_screen::CHECKS,
             pda_window::CHECKS,
+            pda_statistics::CHECKS,
             talk_window::CHECKS,
             trade_window::CHECKS,
             sequences::CHECKS,
