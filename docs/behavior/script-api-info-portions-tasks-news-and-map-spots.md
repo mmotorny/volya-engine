@@ -49,7 +49,8 @@ Conventions:
 (`python3 -I run_all.py`; it reads the binaries' bytes and run-time type information, the cached evidence of
 read-only headless static analysis produced by `gh.py` beside it, the listing and the scoping spec's scan), and
 [D-*n*] in `data.py` beside it (the game data and the shipped scripts), which `run_all.py` also runs. All checks
-pass (`ALL PASS 31`). [T*n*] and [M*n*] are assertions of `c_tasks.py` and `c_talk_message.py` in
+pass (`ALL PASS 31`). [G*n*] are assertions of `checks/fix-2033/run_all.py` (`python3 -I run_all.py`; read-only
+headless static analysis of the same game library, cached beside it); all 7 pass. [T*n*] and [M*n*] are assertions of `c_tasks.py` and `c_talk_message.py` in
 `checks/spec-conflicts-1973-1978/` (the same static evidence and data; `python3 -I run_all.py` there runs them); all
 pass. [F*n*] are assertions of `checks/fix-1916-2012/run_all.py` (the same static evidence and data; `python3 -I
 run_all.py`); all 27 pass.
@@ -269,8 +270,11 @@ only once the player exists).
 7. The callback `task_state` (O, id 13) is raised on the player's object with `t`, objective 0 and objective 0's
    state (normally in progress) [P-10]. This is the only callback this member raises [P-10].
 
-The data path that gives a task (a portion's `task` child, `IP` 3.4 step 2) loads the task by its id, uses the same
-rule for the active task and raises the same callback (static, `IP` B10) [P-10]; its other steps are PD-6's.
+The data path that gives a task (a portion's `task` child, `IP` 3.4 step 2) makes the task by `load` (3.4) from its
+id, so its priority is the file's, and then does steps 1 to 7 with `check` true and one difference in step 2: the
+task's received time **and its time limit** both become the current game time, so it has no time limit (5.1), and
+its finished time stays 0 (until 5.2 step 5) (static, `IP` B10) [P-10, G1, G2, G5]. Nothing else on that path writes
+the task's times, and no member of `CGameTask` reads or sets them (3.2) [G4, G6].
 
 ### 4.2 `get_task_state(id, n)`
 
@@ -301,7 +305,8 @@ the engine walks a copy of the player's tasks in order [P-14]. For each task it 
 **Evaluation** of an objective in progress, in this order; the first that applies gives the result [P-13]:
 
 1. Only an objective whose stored index is 0: when the task's time limit differs from its received time (a limit was
-   given) and the current game time is later than the limit: failed.
+   given; never for a task given by an information portion, 4.1) and the current game time is later than the limit:
+   failed [G7].
 2. The fail portions: the list is not empty and the player's object holds every portion of it: failed.
 3. The fail functions (section 6.2) are all true: failed.
 4. The complete portions: not empty and all held: completed.
@@ -576,6 +581,9 @@ All reproduced by `run_all.py` (`ALL PASS 31`, no failure):
 - Revised 2026-12-02 (7.2: how `rect` is read): the same static evidence re-read (the talk-message path, the
   icon's texture rectangle and its drawing) and `scripts\_g.script` read as text; checks [F8], [F9] in
   `checks/fix-1916-2012/run_all.py` (`python3 -I run_all.py`), all 27 pass.
+- Revised 2026-12-02 (4.1: the times of a task given by an information portion): static analysis with Ghidra
+  (headless, read-only) of the game library's path that gives a portion's tasks and the routines it calls; checks
+  [G1] to [G7] in `checks/fix-2033/run_all.py`, all pass.
 - No leaked source code, derived engines, third-party engine documentation or recollection was used.
 
 ## Gaps found in review

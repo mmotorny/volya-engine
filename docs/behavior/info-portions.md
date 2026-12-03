@@ -36,7 +36,8 @@ Conventions:
   **unestablished**.
 - Bracketed ids are the checks reproducing a statement: `D…` in `c1_data.py`, `B…` in `c2_binary.py`, in the
   dirty workspace's `checks/info-portions/` (`python3 -I run_all.py` runs them all; the data comes from
-  `checks/pda-scope/extract.py`); `TD-…` by `checks/trader-door-retire/run_all.py` (`python3 run_all.py`).
+  `checks/pda-scope/extract.py`); `TD-…` by `checks/trader-door-retire/run_all.py` (`python3 run_all.py`);
+  `G…` by `checks/fix-2033/run_all.py` (`python3 -I run_all.py`; read-only headless static analysis).
 
 ## 1. Declaration
 
@@ -186,8 +187,12 @@ B8b, B8e]:
    for a new article (marks, news, the diary) is `pda-scope` PD-9's.
 2. **Tasks** [B10]: each `task` child, in order, that the player character does not have yet is created from
    the `game_task` element of `config\gameplay\game_tasks.xml` (with its `#include` lines) whose `id` is the
-   child's text, given the current game time as its received time, and added, and the script callback
-   `task_state` (number 13) is called. What giving a task does beyond this is `pda-scope` PD-6 and PD-7's. A
+   child's text, given the current game time as its received time and as its time limit (so it has no time
+   limit: objective 0's time test, `script-api-info-portions-tasks-news-and-map-spots.md` 5.1, never fails it,
+   and `pda-tasks.md` 3.3 step 6 shows it no remaining time) and finished time 0 (until a state change sets it,
+   `script-api-info-portions-tasks-news-and-map-spots.md` 5.2 step 5), and added, and the script callback `task_state` (number 13) is called [B10, G1, G2, G7]. Nothing else on
+   this path sets the task's times, and no script member reads or sets them [G4, G6]; its other steps are those of the
+   script member `give_task` (`script-api-info-portions-tasks-news-and-map-spots.md` 4.1) [G5]. A
    task id with no `game_task` element stops the game with "NavigateToNode failed in XML file " and the
    file name [B10b, B10c, B10d, B10e].
 3. **The callback** `inventory_info` (number 11 in the shipped listing) is called with the player
@@ -382,7 +387,8 @@ its locked section, whose `on_info` is its only switch (`script-api-configuratio
 
 ## Provenance
 
-- Date: 2026-11-27, revised 2026-12-02 (received time of 2, the pairs of 4.2, two portions of 9).
+- Date: 2026-11-27, revised 2026-12-02 (received time of 2, the pairs of 4.2, two portions of 9; the times
+  of a task given in 3.4 step 2).
   Edition: S.T.A.L.K.E.R.: Shadow of Chernobyl, Russian edition (GOG installer), data
   as extracted by the dirty workspace's `checks/pda-scope/extract.py` (winning copies of `config\`,
   `scripts\` and `spawns\all.spawn`).
