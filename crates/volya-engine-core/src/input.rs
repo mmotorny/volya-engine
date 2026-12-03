@@ -1208,6 +1208,24 @@ impl Input {
         }
     }
 
+    /// Uses up a gamepad's first press of `button` this frame, as
+    /// [`Input::use_up_press`] does a key's: whoever reads the frame after
+    /// sees neither the button's press nor the press of the control it
+    /// holds; the button stays held.
+    pub fn use_up_pad_press(&mut self, button: GamepadButton) {
+        if let Some(at) = self.pad_changes.iter().position(|&c| c == (button, true)) {
+            self.pad_changes.remove(at);
+            let control = button.control();
+            if let Some(at) = self
+                .actions
+                .iter()
+                .position(|a| matches!(a, Action::Press { control: c, .. } if *c == control))
+            {
+                self.actions.remove(at);
+            }
+        }
+    }
+
     /// The keyboard's key presses (`true`) and releases this frame by key
     /// code, in order: the key events of docs/behavior/console-input.md
     /// section 1.

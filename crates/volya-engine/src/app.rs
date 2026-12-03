@@ -73,6 +73,7 @@ use volya_engine_formats::ui::picture::Quad;
 
 mod console_actions;
 mod picture;
+mod sequences;
 
 use picture::PictureRequest;
 
@@ -1077,6 +1078,9 @@ pub struct App {
     custom_statics: CustomStatics,
     /// The HUD's game log (hud-game-log.md), made empty with each level.
     game_log: GameLog,
+    /// The sequences scripts start (hud-tutorials.md), played over the
+    /// level.
+    sequences: crate::sequences::Sequences,
     /// The game's scripts, once the platform started them
     /// ([`App::start_scripts`]).
     scripts: Option<GameScripts>,
@@ -1257,6 +1261,9 @@ pub enum AppState {
         /// The talk screen while it is open.
         #[serde(skip_serializing_if = "Option::is_none")]
         talk: Option<Box<TalkScreenState>>,
+        /// The active sequence (hud-tutorials.md).
+        #[serde(skip_serializing_if = "Option::is_none")]
+        sequence: Option<Box<crate::sequences::SequenceState>>,
         /// The HUD's hint line's text while it is shown
         /// (hud-pickup-hint.md 2.2).
         #[serde(skip_serializing_if = "Option::is_none")]
@@ -1321,6 +1328,7 @@ impl App {
             hud_crosshair: None,
             custom_statics: CustomStatics::default(),
             game_log: GameLog::default(),
+            sequences: crate::sequences::Sequences::new(),
             scripts: None,
             stereo_view: None,
             xr_eye_height: None,
@@ -1808,6 +1816,7 @@ impl App {
                 }
             });
         }
+        self.sequences_frame(tree, input, audio);
         self.hud_events(audio);
         // The scripts' `show()` and `hide()` (script API B 2.4).
         self.services.apply_console_window(&mut self.window);
@@ -1839,6 +1848,54 @@ impl App {
         // image over the level's first frames.
         self.services.borrow_mut().device.end_frame();
         input.set_pad_cursor(self.cursor_shown() && !self.screens.typing());
+    }
+
+    /// The sequences' part of a frame (hud-tutorials.md 2.1, 2.2), after
+    /// the level's and the scripts': those the scripts started since
+    /// start, then the frame step. Leaving the level ends them (2.6, the
+    /// in-game interface reset). An error is fatal.
+    fn sequences_frame(&mut self, tree: &dyn Vfs, input: &mut Input, audio: &mut dyn AudioOut) {
+        let now = self.clock;
+        let Some(Phase::Level {
+            level,
+            inventory,
+            pda,
+            talk,
+            ..
+        }) = &mut self.phase
+        else {
+            self.sequences.reset(audio);
+            return;
+        };
+        let starts = level.take_sequences();
+        let mut host =
+            sequences::AppHost::new(&self.services, self.scripts.as_mut(), input.cursor_ui());
+        host.level = true;
+        host.others_open = inventory.as_deref().is_some_and(|i| i.is_open())
+            || talk.as_deref().is_some_and(|t| t.is_open());
+        host.pda = pda.as_deref_mut();
+        let mut result = Ok(());
+        for name in starts {
+            let started = self
+                .sequences
+                .start(&name, tree, &self.data, now, audio, &mut host);
+            if let Err(e) = started {
+                result = Err(e.to_string());
+                break;
+            }
+        }
+        if result.is_ok() {
+            result = self.sequences.frame(&self.data, now, audio, &mut host);
+        }
+        let (cursor, pauses) = (host.cursor, std::mem::take(&mut host.sound_pauses));
+        drop(host);
+        if let Some(pda) = pda.as_deref_mut() {
+            level.give_player(&pda.take_portions());
+        }
+        sequences::apply(cursor, &pauses, input, audio);
+        if let Err(e) = result {
+            self.failed.get_or_insert(e);
+        }
     }
 
     /// The clickable elements of the screen showing the game's cursor, UI
@@ -2866,6 +2923,45 @@ impl App {
                     Some(below) => below,
                     None => input,
                 };
+                // hud-tutorials.md 5: an active sequence takes the frame's
+                // presses before the windows and the level; while its item
+                // grabs input, nothing else reaches them.
+                let mut kept = None;
+                if self.sequences.active() {
+                    let presses = sequences::presses(input, &self.services.console());
+                    let scripts = self.scripts.as_mut();
+                    let mut host =
+                        sequences::AppHost::new(&self.services, scripts, input.cursor_ui());
+                    host.level = true;
+                    host.others_open = inventory.as_deref().is_some_and(|i| i.is_open())
+                        || talk.as_deref().is_some_and(|t| t.is_open());
+                    host.pda = pda.as_deref_mut();
+                    for (press, source) in presses {
+                        match self.sequences.press(press, data, now, audio, &mut host) {
+                            Ok(crate::sequences::Taken::Kept) => sequences::use_up(input, source),
+                            Ok(crate::sequences::Taken::Passed) => {}
+                            Err(e) => {
+                                self.failed.get_or_insert(e);
+                            }
+                        }
+                    }
+                    let (cursor, pauses) = (host.cursor, std::mem::take(&mut host.sound_pauses));
+                    drop(host);
+                    if let Some(pda) = pda.as_deref_mut() {
+                        level.give_player(&pda.take_portions());
+                    }
+                    sequences::apply(cursor, &pauses, input, audio);
+                    if self.sequences.grabs() {
+                        let mut empty = Input::new();
+                        empty.set_screen(input.screen());
+                        empty.place_cursor(input.cursor());
+                        kept = Some(empty);
+                    }
+                }
+                let input: &mut Input = match kept.as_mut() {
+                    Some(kept) => kept,
+                    None => input,
+                };
                 // talk.md 5.1: the characters' scheduled updates; the talk
                 // sides as the report shows them.
                 let mut sides = ScriptSides::of(self.scripts.as_ref());
@@ -3621,6 +3717,16 @@ impl App {
                     lens
                 });
                 scene.sprites.extend(menu.sprites);
+                // hud-tutorials.md 2.2: a sequence is drawn over the main
+                // menu, under its cursor.
+                ctx.surface = crate::draw::Surface::screen(resolution);
+                let animations = level.level_lights().animations();
+                self.sequences.draw(&mut ctx, &mut scene, animations)?;
+                let (cursor, other): (Vec<_>, Vec<_>) = std::mem::take(&mut scene.sprites)
+                    .into_iter()
+                    .partition(|s| s.layer == "cursor");
+                scene.sprites = other;
+                scene.sprites.extend(cursor);
                 Ok(scene)
             }
             Some(Phase::Level {
@@ -3723,6 +3829,10 @@ impl App {
                 if let Some(talk) = talk {
                     talk.draw(&mut ctx, &mut scene)?;
                 }
+                // hud-tutorials.md 2.2: the sequence over the level, the
+                // HUD and the windows, under the cursor.
+                let animations = level.level_lights().animations();
+                self.sequences.draw(&mut ctx, &mut scene, animations)?;
                 // Save-picture.md 3: the menu's cursor is drawn by its own
                 // step, after the level, and stays.
                 if let Some(menu) = menu {
@@ -4099,6 +4209,7 @@ impl App {
                     .filter(|t| t.is_open())
                     .map(|t| Box::new(t.state())),
                 hint_line: (self.hint_line.shown).then(|| self.hint_line.text.clone()),
+                sequence: self.sequences.state(clock).map(Box::new),
                 indicators: {
                     let hud = self.hud.borrow();
                     hud.indicators()
@@ -5779,6 +5890,144 @@ mod tests {
             ),
             1
         );
+    }
+
+    /// A synthetic `game_tutorials.xml` for the app's sequences, and the
+    /// scripts' start of `name` (script API P 11.1).
+    fn start_sequence(app: &mut App, file: &str, name: &str) {
+        let doc = volya_engine_formats::xml::parse(file.as_bytes()).unwrap();
+        app.data.tutorials = Arc::new(doc);
+        let Some(Phase::Level { level, .. }) = &mut app.phase else {
+            panic!("no level");
+        };
+        level.start_sequence(name.as_bytes().to_vec());
+    }
+
+    fn sequence(app: &App) -> Option<Box<crate::sequences::SequenceState>> {
+        match app.state() {
+            AppState::Level { sequence, .. } => sequence,
+            _ => None,
+        }
+    }
+
+    const SEQUENCES: &str = r#"<w>
+<hint><item><length_sec>10</length_sec><grab_input>0</grab_input><disabled_key>inventory</disabled_key>
+  <main_wnd><auto_static start_time="0" length_sec="10" x="0" y="0" width="100" height="100"><texture>ui_asus_01</texture></auto_static></main_wnd></item></hint>
+<grab><item><length_sec>10</length_sec></item></grab>
+<pda><item><length_sec>1</length_sec><pda_section>PDA_MAP</pda_section></item></pda>
+</w>"#;
+
+    /// hud-tutorials.md 5.2, keyboard: a started sequence's item without
+    /// `grab_input` drops its disabled actions' keys and passes the rest
+    /// on; the quit key ends the sequence instead of opening the menu; it
+    /// is drawn over the level (2.2).
+    #[test]
+    fn a_sequence_takes_the_quit_key_and_its_disabled_keys() {
+        let (tree, mut app, mut input, mut audio) = in_level_with_inventory();
+        app.exec("bind inventory kI");
+        app.exec("bind quit kESCAPE");
+        start_sequence(&mut app, SEQUENCES, "hint");
+        app.update(&tree, 32.0, &mut input, &mut audio);
+        let s = sequence(&app).expect("the sequence plays");
+        assert_eq!((s.name.as_str(), s.grabs), ("hint", false));
+        press(&mut input, Key::I);
+        app.update(&tree, 48.0, &mut input, &mut audio);
+        input.end_frame();
+        assert!(!app.inventory_open(), "inventory is disabled");
+        let scene = app.scene(&tree, Resolution::new(1024, 768)).unwrap();
+        assert!(scene.first("sequence picture 0").is_some(), "drawn");
+        press(&mut input, Key::Escape);
+        app.update(&tree, 64.0, &mut input, &mut audio);
+        input.end_frame();
+        assert!(sequence(&app).is_none(), "the quit key ends it");
+        assert!(
+            matches!(app.state(), AppState::Level { menu: None, .. }),
+            "no menu"
+        );
+        press(&mut input, Key::I);
+        app.update(&tree, 80.0, &mut input, &mut audio);
+        input.end_frame();
+        assert!(app.inventory_open(), "keys reach the game again");
+    }
+
+    /// hud-tutorials.md 5: an item that grabs input keeps every press from
+    /// the game, the gamepad's and the touch controls' too; the gamepad's
+    /// and the touch controls' Menu end the sequence as the quit key does.
+    #[test]
+    fn a_grabbing_sequence_keeps_gamepad_and_touch_presses() {
+        use crate::core::input::{GamepadButton, TouchButton};
+        let (tree, mut app, mut input, mut audio) = in_level_with_inventory();
+        for (i, menu) in [
+            Event::GamepadButton {
+                button: GamepadButton::Menu,
+                pressed: true,
+            },
+            Event::TouchButton {
+                button: TouchButton::Menu,
+                pressed: true,
+            },
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let t = 100.0 * i as f64;
+            start_sequence(&mut app, SEQUENCES, "grab");
+            app.update(&tree, t + 32.0, &mut input, &mut audio);
+            assert!(sequence(&app).is_some_and(|s| s.grabs));
+            for pressed in [true, false] {
+                input.handle(Event::GamepadButton {
+                    button: GamepadButton::North,
+                    pressed,
+                });
+                input.handle(Event::TouchButton {
+                    button: TouchButton::Pda,
+                    pressed,
+                });
+            }
+            app.update(&tree, t + 48.0, &mut input, &mut audio);
+            input.end_frame();
+            assert!(!app.inventory_open() && !app.pda_open(), "kept");
+            input.handle(menu);
+            app.update(&tree, t + 64.0, &mut input, &mut audio);
+            input.end_frame();
+            assert!(sequence(&app).is_none(), "{menu:?} ends it");
+            assert!(
+                matches!(app.state(), AppState::Level { menu: None, .. }),
+                "no menu"
+            );
+            let release = match menu {
+                Event::GamepadButton { button, .. } => Event::GamepadButton {
+                    button,
+                    pressed: false,
+                },
+                Event::TouchButton { button, .. } => Event::TouchButton {
+                    button,
+                    pressed: false,
+                },
+                other => other,
+            };
+            input.handle(release);
+            app.update(&tree, t + 80.0, &mut input, &mut audio);
+            input.end_frame();
+        }
+    }
+
+    /// pda-window.md 7, hud-tutorials.md 3.2, 3.5: an item's `pda_section`
+    /// switches the PDA to its tab and opens it; its stop closes it.
+    #[test]
+    fn a_sequence_item_opens_its_pda_section() {
+        let (tree, mut app, mut input, mut audio) = in_level_with_inventory();
+        start_sequence(&mut app, SEQUENCES, "pda");
+        app.update(&tree, 32.0, &mut input, &mut audio);
+        assert!(app.pda_open());
+        let tab = match app.state() {
+            AppState::Level { pda: Some(p), .. } => p.tab,
+            _ => None,
+        };
+        assert_eq!(tab, Some(crate::pda_window::MAP_TAB));
+        app.update(&tree, 1032.0, &mut input, &mut audio);
+        assert!(!app.pda_open(), "closed at its stop");
+        assert!(sequence(&app).is_none());
     }
 
     #[test]

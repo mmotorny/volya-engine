@@ -833,8 +833,8 @@ eq(game.has_active_tutorial(), true, "started")
 eq(tasks.calls[1], "start 0", "the first item's start function, no arguments")
 "#,
     )?;
-    t.s.sequence_item_stopped().map_err(|e| e.message)?;
-    t.s.sequence_item_stopped().map_err(|e| e.message)?;
+    t.s.sequence_item_stopped(true).map_err(|e| e.message)?;
+    t.s.sequence_item_stopped(true).map_err(|e| e.message)?;
     check_lua(
         &mut t,
         "11 stopped",
@@ -849,6 +849,32 @@ eq(game.has_active_tutorial(), true, "until the next frame")
         &mut t,
         "11 discarded",
         r#"eq(game.has_active_tutorial(), false, "discarded")"#,
+    )?;
+    // A stop with force (hud-tutorials.md 2.4): the item's stop function,
+    // then the sequence ends, the second item never started.
+    check_lua(
+        &mut t,
+        "11 again",
+        r#"
+tasks.calls = {}
+game.start_tutorial("intro")
+"#,
+    )?;
+    t.s.sequence_item_stopped(false).map_err(|e| e.message)?;
+    t.s.sequence_item_stopped(true).map_err(|e| e.message)?;
+    check_lua(
+        &mut t,
+        "11 forced",
+        r#"
+eq(#tasks.calls, 2, "start, then stop only")
+eq(tasks.calls[2], "stop", "the stop function")
+"#,
+    )?;
+    t.s.story_frame().map_err(|e| e.message)?;
+    check_lua(
+        &mut t,
+        "11 forced, discarded",
+        r#"eq(game.has_active_tutorial(), false, "ended")"#,
     )?;
     fatal("game.start_tutorial('empty')", "has no item")
 }

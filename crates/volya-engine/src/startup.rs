@@ -24,7 +24,7 @@ use crate::core::audio::{Category, MUSIC_PLAYBACK, Playback};
 use crate::data::GameData;
 use crate::draw::Ctx;
 use crate::scene::{Scene, Sprite};
-use volya_engine_formats::ui::layout::Rect;
+use volya_engine_formats::ui::layout::{Rect, TextureRef};
 use volya_engine_formats::ui::movies::{MovieItemKind, MovieSequence};
 use volya_engine_formats::ui::picture::{Picture, PicturePlacement};
 use volya_engine_formats::ui::{Color, UI_HEIGHT, UI_WIDTH};
@@ -88,7 +88,7 @@ impl ColorAnimation {
 /// How the two files of a logo sound play: like the music pair (startup.md
 /// section 6.3 places them at x = −0.5 and +0.5, as the menu music), once.
 /// Which volume applies was not established; they use the effects volume.
-fn sound_playback(side: usize) -> Playback {
+pub(crate) fn sound_playback(side: usize) -> Playback {
     Playback {
         category: Category::Effects,
         ..MUSIC_PLAYBACK[side]
@@ -129,7 +129,7 @@ pub struct MoviePlayer {
 
 /// The delay of a video item in milliseconds (absent, zero or negative:
 /// none).
-fn delay_ms(kind: &MovieItemKind) -> u64 {
+pub(crate) fn delay_ms(kind: &MovieItemKind) -> u64 {
     match kind {
         MovieItemKind::Video { delay, .. } if *delay > 0.0 => (f64::from(*delay) * 1000.0) as u64,
         _ => 0,
@@ -277,7 +277,6 @@ impl MoviePlayer {
     /// Adds the frame at `ctx.clock_ms` to `scene`: the background, then
     /// the current item.
     pub(crate) fn draw(&self, seq: Sequence, ctx: &mut Ctx, scene: &mut Scene) -> io::Result<()> {
-        let data = ctx.data;
         if let Some(global) = &seq.movies.global_wnd {
             let wnd = global.window.absolute(0.0, 0.0);
             for s in &global.window.auto_statics {
@@ -296,30 +295,7 @@ impl MoviePlayer {
                 if t < delay {
                     return Ok(());
                 }
-                let picture = Picture::resolve(texture, &data.descriptions);
-                let resolved = ctx.assets.texture(ctx.tree, data, &picture.texture, now)?;
-                let size = resolved.size();
-                let rect =
-                    picture
-                        .rect
-                        .unwrap_or(Rect::new(0.0, 0.0, size.0 as f32, size.1 as f32));
-                // Section 6.3: centred on (512, 384), 1024 wide, as tall as
-                // the rectangle's proportions give, taller on wide screens.
-                let mut height = UI_WIDTH * rect.height / rect.width;
-                if ctx.resolution.is_wide() {
-                    height *= WIDE_VIDEO_STRETCH;
-                }
-                let placement = PicturePlacement {
-                    position: (0.0, UI_HEIGHT / 2.0 - height / 2.0),
-                    size: (UI_WIDTH, height),
-                    texture_rect: rect,
-                    texture_size: (size.0 as f32, size.1 as f32),
-                    color: Color::WHITE,
-                };
-                let id = resolved.id(self.item_start + delay, false);
-                scene
-                    .sprites
-                    .push(Sprite::picture("video", id, &placement.quad(ctx.scale())));
+                video_picture(ctx, scene, "video", texture, self.item_start + delay)?;
             }
             MovieItemKind::Image { pictures, .. } => {
                 let seconds = t as f32 / 1000.0;
@@ -366,6 +342,38 @@ impl MoviePlayer {
             skipped: self.skipped,
         }
     }
+}
+
+/// Adds the picture of a video item's `texture` as layer `layer`, the
+/// video playing from `start_ms` (section 6.3): centred on (512, 384), 1024
+/// wide, as tall as the rectangle's proportions give, taller on wide
+/// screens.
+pub(crate) fn video_picture(
+    ctx: &mut Ctx,
+    scene: &mut Scene,
+    layer: &str,
+    texture: &TextureRef,
+    start_ms: u64,
+) -> io::Result<()> {
+    let picture = Picture::resolve(texture, &ctx.data.descriptions);
+    let resolved = (ctx.assets).texture(ctx.tree, ctx.data, &picture.texture, ctx.clock_ms)?;
+    let size = resolved.size();
+    let rect = (picture.rect).unwrap_or(Rect::new(0.0, 0.0, size.0 as f32, size.1 as f32));
+    let mut height = UI_WIDTH * rect.height / rect.width;
+    if ctx.resolution.is_wide() {
+        height *= WIDE_VIDEO_STRETCH;
+    }
+    let placement = PicturePlacement {
+        position: (0.0, UI_HEIGHT / 2.0 - height / 2.0),
+        size: (UI_WIDTH, height),
+        texture_rect: rect,
+        texture_size: (size.0 as f32, size.1 as f32),
+        color: Color::WHITE,
+    };
+    let id = resolved.id(start_ms, false);
+    let quad = placement.quad(ctx.scale());
+    scene.sprites.push(Sprite::picture(layer, id, &quad));
+    Ok(())
 }
 
 /// The logo sequence `intro_logo` (section 6).

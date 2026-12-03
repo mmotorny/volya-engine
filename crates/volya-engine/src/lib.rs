@@ -69,6 +69,7 @@ pub mod scene;
 pub mod scripts;
 #[cfg(feature = "render-selftest")]
 pub mod selftest;
+pub mod sequences;
 pub mod shading;
 pub mod sky;
 pub mod startup;

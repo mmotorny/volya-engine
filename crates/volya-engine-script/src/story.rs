@@ -65,7 +65,7 @@ pub struct SequenceItem {
 }
 
 /// A tutorial or movie sequence (11.1). What its items show and when they
-/// stop is `hud-scope` 18's (TODO(#1062)).
+/// stop is the app's (docs/behavior/hud-tutorials.md).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Sequence {
     /// The root child of the sequence file it was started from.
@@ -1110,10 +1110,12 @@ impl Scripts {
         })
     }
 
-    /// The current sequence's item stopped (11.2, `hud-scope` 18): its stop
-    /// functions are called last, then the next item starts with its start
-    /// functions, or the sequence has ended.
-    pub fn sequence_item_stopped(&mut self) -> Result<(), Error> {
+    /// The current sequence's item stopped (11.2, hud-tutorials.md 2.3,
+    /// 2.4): its stop functions are called last, then, with `next`, the
+    /// next item starts with its start functions, or the sequence has
+    /// ended; without `next` (a stop with force) the sequence ends, the
+    /// items after it never started.
+    pub fn sequence_item_stopped(&mut self, next: bool) -> Result<(), Error> {
         self.with_story(|_, story| {
             let Some(sequence) = story.sequences.current.as_mut() else {
                 return Ok(());
@@ -1124,8 +1126,8 @@ impl Scripts {
             let stop = sequence.items[sequence.item].stop.clone();
             sequence.item += 1;
             let start = match sequence.items.get(sequence.item) {
-                Some(item) => item.start.clone(),
-                None => {
+                Some(item) if next => item.start.clone(),
+                _ => {
                     sequence.ended = true;
                     Vec::new()
                 }

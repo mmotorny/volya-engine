@@ -155,6 +155,10 @@ pub struct GameData {
     pub intro_game: Option<MovieSequence>,
     /// Per `intro_game` item, as [`GameData::intro_lengths`].
     pub intro_game_lengths: Vec<f64>,
+    /// `game_tutorials.xml` with its includes: the sequences scripts start
+    /// (docs/behavior/hud-tutorials.md 1.1), read by name when started
+    /// ([`crate::sequences`]).
+    pub tutorials: Arc<volya_engine_formats::xml::Document>,
     pub quit_keys: Vec<Key>,
     /// The player's bindings and the console settings movement reads.
     pub controls: Controls,
@@ -286,6 +290,7 @@ impl GameData {
             intro_lengths: Vec::new(),
             intro_game,
             intro_game_lengths: Vec::new(),
+            tutorials: Arc::new(tutorials),
             quit_keys,
             controls,
             console_files,
@@ -358,7 +363,7 @@ impl GameData {
     }
 
     /// The length of each item of `sequence` in seconds after its delay.
-    fn lengths(&self, tree: &dyn Vfs, sequence: &MovieSequence) -> io::Result<Vec<f64>> {
+    pub(crate) fn lengths(&self, tree: &dyn Vfs, sequence: &MovieSequence) -> io::Result<Vec<f64>> {
         let data = self;
         sequence
             .items

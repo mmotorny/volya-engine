@@ -26,8 +26,11 @@
 //! The information portions are collected ([`PdaWindow::take_portions`])
 //! for the level to give the character (info-portions.md 7.3).
 //!
-//! **What waits for other systems**: the tutorials' `pda_section` (#739);
-//! the HUD's flashing icon and the HUD hidden while open (#740).
+//! A tutorial item's `pda_section` (7) switches tabs and opens or closes
+//! the window through [`PdaWindow::tutorial_section`].
+//!
+//! **What waits for other systems**: the HUD's flashing icon and the HUD
+//! hidden while open (#740).
 
 pub mod hint;
 pub mod layout;
@@ -77,6 +80,18 @@ pub const MAP_TAB: usize = 1;
 
 /// The tabs the actions select (4.1): `active_jobs`, `map`, `contacts`.
 pub const ACTION_TABS: [usize; 3] = [0, MAP_TAB, 3];
+
+/// A tutorial item's `pda_section` values that name a tab (7), in tab
+/// order.
+pub const TUTORIAL_SECTIONS: [&str; 7] = [
+    "pda_quests",
+    "pda_map",
+    "pda_diary",
+    "pda_contacts",
+    "pda_ranking",
+    "pda_statistics",
+    "pda_encyclopedia",
+];
 
 /// The keys the window reads (4.1, 5), from the effective bindings.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -367,6 +382,20 @@ impl PdaWindow {
         self.open = false;
         self.hint = None;
         self.portions.push(CLOSED);
+    }
+
+    /// A tutorial item with `pda_section` `section` starts (7): a value
+    /// naming a tab (ignoring letter case) switches to it and opens the
+    /// window if it is closed; any other closes it if it is open. The
+    /// conditions of 4.1 are not tested.
+    pub fn tutorial_section(&mut self, section: &str, cursor: [f32; 2]) {
+        match (TUTORIAL_SECTIONS.iter()).position(|s| s.eq_ignore_ascii_case(section)) {
+            Some(tab) => {
+                self.switch_to(tab);
+                self.open(cursor);
+            }
+            None => self.close(),
+        }
     }
 
     /// An action of 4.1 while the window is the topmost one, or none is

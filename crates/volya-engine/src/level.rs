@@ -612,6 +612,9 @@ pub struct LevelScreen {
     /// [`LevelScreen::take_news_lines`], for the HUD's news lines
     /// (game-news.md 2.2 step 3).
     news_lines: Vec<crate::core::news::NewsItem>,
+    /// The sequences the scripts started since the last call of
+    /// [`LevelScreen::take_sequences`] (script API P 11.1), by name.
+    sequences: Vec<Vec<u8>>,
     /// Where each of the objects' instances is drawn; `None` while it is
     /// not online. Shared with the scenes, replaced when it changes.
     placements: Arc<Vec<Option<Mat4>>>,
@@ -3795,6 +3798,7 @@ impl NewGameLoad {
             news: self.news,
             object_forms: self.object_forms,
             news_lines: Vec::new(),
+            sequences: Vec::new(),
             motions: crate::level_motions::LevelMotions::new(placements.len()),
             motion_channels,
             stalker_motions,
@@ -5738,6 +5742,17 @@ impl LevelScreen {
     /// The news items added since the last call, in order.
     pub fn take_news_lines(&mut self) -> Vec<crate::core::news::NewsItem> {
         std::mem::take(&mut self.news_lines)
+    }
+
+    /// The scripts started sequence `name` (script API P 11.1): the app
+    /// plays it (docs/behavior/hud-tutorials.md).
+    pub fn start_sequence(&mut self, name: Vec<u8>) {
+        self.sequences.push(name);
+    }
+
+    /// The sequences started since the last call, in order.
+    pub fn take_sequences(&mut self) -> Vec<Vec<u8>> {
+        std::mem::take(&mut self.sequences)
     }
 
     /// The talk window's records (game-news.md 3), appended to the
@@ -9483,6 +9498,7 @@ impl LevelScreen {
             news: SharedNews::default(),
             object_forms: crosshair::SharedForms::default(),
             news_lines: Vec::new(),
+            sequences: Vec::new(),
             placements: Arc::new(Vec::new()),
             character_placements: HashMap::new(),
             motions: Default::default(),

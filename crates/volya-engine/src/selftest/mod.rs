@@ -42,6 +42,7 @@ mod options;
 mod pda_window;
 mod presentation;
 mod save_load;
+mod sequences;
 mod statistics;
 mod talk_window;
 mod texture_settings;
@@ -252,6 +253,7 @@ const SUITES: &[(&str, &[Checks])] = &[
             pda_window::CHECKS,
             talk_window::CHECKS,
             trade_window::CHECKS,
+            sequences::CHECKS,
             options::CHECKS,
             touch_controls::CHECKS,
             hud_crosshair::CHECKS,
