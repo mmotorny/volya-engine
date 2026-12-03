@@ -34,7 +34,9 @@ Conventions:
   `checks/character-descriptions/c_data.py` (the game data), `B`*n* and `X`*n* of
   `checks/character-descriptions/c_bin.py` (static analysis of `xrGame.dll`, and of `xrXMLParser.dll` and
   `xrCore.dll`, read from the disassembly and decompilation that `checks/character-descriptions/ghidra.py`
-  re-creates). `run_all.py` runs both; all pass. **Believed** marks a reading not checked directly, with why;
+  re-creates). `run_all.py` runs both; all pass. `S`*n* are assertions of
+  `checks/spec-conflicts-1973-1978/c_start_dialog.py` (the game data, read as `c_data.py` reads it; `python3 -I
+  run_all.py` there runs it); all pass. **Believed** marks a reading not checked directly, with why;
   **unestablished** what could not be settled statically.
 
 ## 1. Which files are read, and when
@@ -328,7 +330,10 @@ has children; attributes occur only on `money` (`min`, `max`, `infinitive`), `ma
 - Start dialogs in this edition (first `start_dialog`) [D12]: none in 143 characters (empty), `hello_dialog`
   295, `dm_hello_dialog` 257, 48 distinct ids. 113 characters have two `start_dialog` elements: 86
   `hello_dialog` before the `dm_hello_dialog` of the fragment `character_dialogs.xml` (so `hello_dialog` is
-  theirs), 10 the reverse, 17 their own before `dm_hello_dialog` (so their own is theirs).
+  theirs), 10 the reverse, 17 their own before `dm_hello_dialog` (so their own is theirs): 5 of these 17 have
+  that `dm_hello_dialog` from the fragment, 12 write it themselves [S2, S3]. So of the 348 characters that include
+  the fragment (section 7), 257 have `dm_hello_dialog` as start dialog (all 257 that have it), 86 `hello_dialog`
+  and 5 their own [S1, S2, S3].
 - Actor dialogs [D12b, D12d]: 82 distinct ids, the most used `dm_help_wounded_medkit_dialog` (364) and
   `dm_cool_info_dialog` (359); no character's list repeats an id; the longest list has 14; no
   `start_dialog` or `actor_dialog` element is empty.
@@ -438,7 +443,9 @@ So every element and attribute this example uses is covered by sections 4 to 6.
   `xrGame.dll`; reading the XML files with a reader written from `ui-layout` 1.2–1.4 and the facts of
   section 2. No program was executed; the game was not run.
 - Checks: `checks/character-descriptions/c_data.py` and `c_bin.py`, run with `python3 -I` (`run_all.py` runs
-  both), with the `pda-scope` and `dialog-files` helpers; all pass.
+  both), with the `pda-scope` and `dialog-files` helpers; all pass. Revised 2026-12-02 (section 6, the start
+  dialogs of the characters that include `character_dialogs.xml`): `checks/spec-conflicts-1973-1978/c_start_dialog.py`;
+  all pass.
 - No leaked source code, derived projects or third-party documentation of the engine were used.
 
 ## Gaps found in review

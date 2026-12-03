@@ -49,7 +49,9 @@ Conventions:
 (`python3 -I run_all.py`; it reads the binaries' bytes and run-time type information, the cached evidence of
 read-only headless static analysis produced by `gh.py` beside it, the listing and the scoping spec's scan), and
 [D-*n*] in `data.py` beside it (the game data and the shipped scripts), which `run_all.py` also runs. All checks
-pass (`ALL PASS 31`).
+pass (`ALL PASS 31`). [T*n*] and [M*n*] are assertions of `c_tasks.py` and `c_talk_message.py` in
+`checks/spec-conflicts-1973-1978/` (the same static evidence and data; `python3 -I run_all.py` there runs them); all
+pass.
 
 ## 1. What this spec owns
 
@@ -204,11 +206,13 @@ same lookup) [P-7]. From the element:
    index *i* (3.3's defaults) is appended and filled [P-7]:
    - description: `text`; article: `article` (when present); article key: the attribute `key` of the objective;
    - only for objective 0, the icon: the `icon` text; when it is not empty and is not `ui\ui_icons_task` (compared
-     ignoring case), it is a texture id resolved as by `set_icon_name`; otherwise the rectangle is the attributes
-     `x`, `y`, `width`, `height` of `icon` (0 when absent) [P-7]. Icons of other objectives are never read (the data
-     has 104) [D-8];
-   - map spot type: `map_location_type`; hint: its attribute `hint`; shown by default is cleared when a
-     `map_location_hidden` child exists; target object: when `object_story_id` exists, its text is looked up in
+     ignoring case), it is a texture id resolved as by `set_icon_name`; when it is `ui\ui_icons_task` (any case), the
+     rectangle is the attributes `x`, `y`, `width`, `height` of `icon` (0 when absent); when it is empty or there is
+     no `icon`, the icon stays empty and its rectangle is not set [P-7, T1]. Icons of other objectives are never read
+     (the data has 104) [D-8];
+   - map spot type: `map_location_type`; hint: its attribute `hint`; shown by default is cleared when the first
+     `map_location_hidden` child has a value (any value, also `0`); an empty `map_location_hidden` (no text) has no
+     value and changes nothing [T2, T2b]; target object: when `object_story_id` exists, its text is looked up in
      the global table `story_ids` (an engine class whose constants are the story ids, spec K) and the story id
      converted to an object id: through the simulation's story registry when the simulation runs, else by searching
      the level's objects; none (65,535) when no object has that story id [P-7];
@@ -220,11 +224,16 @@ same lookup) [P-7]. From the element:
 3. Nothing else of the task changes (its times, for example) [P-7].
 
 A story-id text that `story_ids` lacks reads as 0 (believed: Lua's conversion of `nil` to a number gives 0), so the
-target is the object with story id 0. The data has two such texts, `agr_doctor_spot` (`tasks_escape.xml`) and
-`escape_provodnik` (`tasks_yantar.xml`), and story id 0 is the listing's `Escape_blockpost_case` [D-9].
+target is the object with story id 0 [T3]. The lookup is made in the engine class `story_ids` at run time, not in
+the listing, which no shipped binary reads [T3, T3b]. The data has no such text: every `object_story_id` text is a
+name of `story_ids` (spec K 4.1). The listing lacks two of them, `agr_doctor_spot` (`tasks_escape.xml`, objective 1
+of `doctor_meet`) and `escape_provodnik` (`tasks_yantar.xml`, objective 1 of `yan_provodnik_task`) [D-9, T3d], but
+the class has them, with the story ids 350 and 92 from `config\game_story_ids.ltx` [T3c], so they find their objects
+like the others.
 
 The task file has 164 tasks, 340 objectives, 61 tasks with a `prio`; 162 objectives with a map spot type (141 with a
-hint), 25 with `map_location_hidden`, 162 with `object_story_id` [D-8].
+hint), 25 with `map_location_hidden`, 162 with `object_story_id` [D-8]. Every `map_location_hidden` element has the
+value `1` [T2c].
 
 ## 4. The player's tasks: `give_task`, `get_task_state`, `set_task_state` (static)
 
@@ -415,8 +424,10 @@ shipped `news_manager.script` passes a delay in seconds × 1,000 with its own sh
 ### 7.2 `give_talk_message(text, texture, rect, template)`
 
 `obj:give_talk_message(text, texture, rect, template)` adds an iconed line to the talk window (`talk-window` 6.2),
-whatever object it is called on, only while the single-player interface's talk window is shown (believed the talk
-window: the window tested is the one the line is added to); otherwise nothing happens [P-17]. With no template
+whatever object it is called on, only while the single-player interface's talk screen is shown (the screen that
+holds the talk window and the trade window, `talk-window-input`); otherwise nothing happens [P-17, M1, M1b, M2]. The
+talk window's own state is not tested: while trading, when the talk window is hidden and the talk screen stays
+shown (`talk-trade-switch` 4.3), the line is added to the hidden talk window's answer log [M3, M4, M5]. With no template
 text, `iconed_answer_item` is used [P-17]. The shipped scripts name `iconed_answer_item` and `iconed_trade_info`
 [D-7].
 
@@ -555,6 +566,9 @@ All reproduced by `run_all.py` (`ALL PASS 31`, no failure):
   difficulty setting and the tutorial sequencer; import tables, strings and run-time type information read from the
   file bytes by a throwaway reader; the scoping spec's script scan reused; the listing, the scripts and the
   configuration files read as text. No binary was executed.
+- Revised 2026-12-02 (3.4: the story-id lookup, `map_location_hidden`, objective 0's icon; 7.2: the window tested):
+  the same static evidence re-read (the task loader, the talk-message path and the single-player interface's
+  windows), and `config\game_story_ids.ltx` and the task file read as text.
 - No leaked source code, derived engines, third-party engine documentation or recollection was used.
 
 ## Gaps found in review

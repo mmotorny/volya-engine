@@ -53,7 +53,9 @@ Conventions:
   **unestablished**.
 - **Checks**: every claim carries a label in brackets, an assertion of `checks/talk/checks.py` in the dirty
   workspace (`python3 -I checks.py`; `B` from the static analysis, `D` from the data). All 43 pass. [T*n*] are the
-  assertions of `checks/tutorial-sequence-stop/check.py` (`python3 -I check.py`); all 7 pass.
+  assertions of `checks/tutorial-sequence-stop/check.py` (`python3 -I check.py`); all 7 pass. [S*n*] are the
+  assertions of `checks/spec-conflicts-1973-1978/c_start_dialog.py` (the data and the description reader's static
+  analysis; `python3 -I run_all.py` there runs it); all pass.
 
 ## 1. The talk state of a character
 
@@ -338,8 +340,11 @@ The names `dialogue-scope` section 7 gives DG-3: `run_talk_dialog`, `api:run_tal
 `disable_talk`, `is_talk_enabled` and their `api:` names (1, 5.3); `start_dialog`, `dlg:start_dialog`,
 `set_start_dialog`, `restore_default_start_dialog` and their `api:` names, `api:get_start_dialog` (3.1, 6);
 `actor_dialog`, `dlg:actor_dialog` (3.3); `hello_dialog` (3.1); `file:character_dialogs.xml` (the fragment that
-gives 348 characters the start dialog `dm_hello_dialog` and two actor dialogs, `CH-1` 7: they reach a talk as 3.1
-and 3.3). The disputed `dlg:info_portion/dialog` (scope 7, DG-4's row): its use in a talk is 3.3, through `IP` 6.
+348 characters include, with a `start_dialog` `dm_hello_dialog` and two actor dialogs, `CH-1` 7 [S1]). Every
+`actor_dialog` is read, so all 348 have the two actor dialogs, which reach a talk as 3.3 [S4, S5]. Only the first
+`start_dialog` is read (`CH-1` 5.2), so the fragment's is the start dialog (6), reaching a talk as 3.1, of 257 of
+them; 86 have `hello_dialog` and 5 their own start dialog written before the fragment, which is theirs instead
+[S2, S3, S5]. The disputed `dlg:info_portion/dialog` (scope 7, DG-4's row): its use in a talk is 3.3, through `IP` 6.
 
 ## 10. Unestablished and believed
 
@@ -378,4 +383,6 @@ and 3.3). The disputed `dlg:info_portion/dialog` (scope 7, DG-4's row): its use 
   not run.
 - Checks: `checks/talk/checks.py` (with the `talk-window` and `game-object-basics` helpers), run with `python3 -I`;
   43 pass. `checks/tutorial-sequence-stop/check.py` (with the `hud-tutorials` helpers): 7 pass.
+  `checks/spec-conflicts-1973-1978/c_start_dialog.py` (with the `character-descriptions` helpers; revised
+  2026-12-02, section 9's start dialogs of the fragment's characters): all pass.
 - No leaked source code, derived projects or third-party documentation of the engine were used.

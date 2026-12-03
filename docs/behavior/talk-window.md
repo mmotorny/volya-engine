@@ -19,8 +19,9 @@ Conventions:
 
 - Every fact carries its check, a script in `checks/talk-window/` of the dirty workspace: `c1` =
   `c1_data.py` (game data), `c2` = `c2_binary.py` (static analysis of `bin\xrGame.dll`), followed by the
-  label of the assertion (e.g. c2 B7). `run_all.py` runs both. File paths are archive paths of the winning
-  copies; layout files are in `config\ui\`.
+  label of the assertion (e.g. c2 B7). `run_all.py` runs both. `c3` =
+  `checks/spec-conflicts-1973-1978/c_talk_message.py` (static analysis of `bin\xrGame.dll`; `python3 -I run_all.py`
+  there runs it). File paths are archive paths of the winning copies; layout files are in `config\ui\`.
 - "Element", "window", "static", the absolute rectangle and the drawing order are those of `ui-layout` 4
   and 5; a picture without `stretch` is drawn at its pixel size (`ui-layout` 5.3). Positions and sizes are in
   units of the 1024 × 768 space. "Absolute" gives a rectangle in that space.
@@ -207,12 +208,14 @@ Each phrase said in the talk (which, and by whom, is DG-4's) adds one entry (c2 
 
 ### 6.2 Iconed lines
 
-Lines added by the script call of DG-7 are added only while the talk window is shown, from the template
-that the call names, `iconed_answer_item` when it names none (the shipped data has that and `iconed_trade_info`)
-(c2 B13). Such an entry is a phrase entry with one more static, `msg_icon`; its name is empty, its
-`content_text` is the given text, and `msg_icon` shows the given rectangle (in texture pixels) of the given
-texture, shader `hud\default`, stretched to `msg_icon`'s size (c2 B13). It is appended and the log scrolls to
-its end; it makes no news record (c2 B13).
+Lines added by the script call of DG-7 are added only while the talk screen (the screen that holds this window
+and the trade window, `talk-window-input`) is shown, whether or not this window itself is shown: while trading,
+when this window is hidden and the talk screen stays shown (`talk-trade-switch` 4.3), a line is added all the same
+and is in the log when the window is shown again (c3 M1 to M5; `talk-trade-switch` 5.2). It is made from the template that the call names,
+`iconed_answer_item` when it names none (the shipped data has that and `iconed_trade_info`) (c2 B13). Such an
+entry is a phrase entry with one more static, `msg_icon`; its name is empty, its `content_text` is the given text,
+and `msg_icon` shows the given rectangle (in texture pixels) of the given texture, shader `hud\default`, stretched
+to `msg_icon`'s size (c2 B13). It is appended and the log scrolls to its end; it makes no news record (c2 B13).
 
 ### 6.3 Entries
 
@@ -355,5 +358,7 @@ The names `dialogue-scope` section 7 gives DG-5: `<left_character_icon>@talk`, `
   refresh the panels, show and hide the elements at talk start, and read the special-mode key; reading of
   constants and strings from the binary. No debugging or execution; the game was not run.
 - Checks: `checks/talk-window/c1_data.py`, `c2_binary.py` (with `lib.py` and the `pda-scope` helpers
-  `tree.py`, `ltx.py`), run with `python3 -I` from that directory (`run_all.py` runs them); all pass.
+  `tree.py`, `ltx.py`), run with `python3 -I` from that directory (`run_all.py` runs them); all pass. 6.2's window
+  test: `checks/spec-conflicts-1973-1978/c_talk_message.py` (revised 2026-12-02, the same static evidence); all
+  pass.
 - No leaked source code, derived projects or third-party documentation of the engine were used.

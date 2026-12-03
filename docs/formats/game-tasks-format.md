@@ -30,7 +30,8 @@ Conventions:
 - Every fact carries its check, cited by label in brackets: `D`*n* are assertions of
   `checks/game-tasks-format/c_data.py` (the game data), `B`*n* of `checks/game-tasks-format/c_bin.py` (static
   analysis of the shipped binaries, read from the decompilation that `checks/autosave-timing/ghidra.py` and
-  `checks/dialog-files/ghidra.py` re-create). `run_all.py` runs both; all pass. **Believed** marks a reading not
+  `checks/dialog-files/ghidra.py` re-create). `run_all.py` runs both; all pass. [T*n*] are assertions of
+  `checks/spec-conflicts-1973-1978/c_tasks.py` (the same evidence; `python3 -I run_all.py` there runs it); all pass. **Believed** marks a reading not
   checked directly, with why; **unestablished** what could not be settled statically.
 
 ## 1. The file, and when it is read
@@ -221,8 +222,9 @@ In this edition [D10, D10c, D10e, D10f, D11, D12, D12b, D13]:
 - Story ids: 162 `object_story_id` elements with 102 distinct texts, all names of the `[story_ids]` section of
   `config\game_story_ids.ltx` (638 lines), so all are `story_ids` constants by spec K 4.1. The listing
   `scripts\lua_help.script` lacks two of them, `agr_doctor_spot` (350) and `escape_provodnik` (92), used by
-  objective 1 of `doctor_meet` and of `yan_provodnik_task`. API P 3.4 states that these two read as 0; by spec K
-  4.1 they are constants (350 and 92), so they find their objects like the others.
+  objective 1 of `doctor_meet` and of `yan_provodnik_task` [T3c, T3d]. The lookup is made in the class `story_ids`
+  at run time, not in the listing, which no shipped binary reads [T3, T3b]; by spec K 4.1 they are constants (350
+  and 92), so they find their objects like the others (API P 3.4).
 - Articles: 51 `article` elements, all on objective 0, all naming declared articles.
 - Information portions: one id no `[info_portions]` file declares, `sar_monolith_destory` (`infoportion_complete`
   of objective 1 of `sar_monolith_destroy`); all others are declared.
@@ -336,7 +338,8 @@ covered by sections 4 and 5.
   and of the XML reader's lookups; printable-string scans and constants read from the binaries; parsing and counting
   of the data. No program was executed; the game was not run.
 - Checks: `checks/game-tasks-format/c_data.py` and `c_bin.py`, run with `python3 -I` (`run_all.py` runs both), with
-  the `dialogue-scope`, `dialog-files` and `pda-scope` helpers; all pass.
+  the `dialogue-scope`, `dialog-files` and `pda-scope` helpers; all pass. Section 6's story-id lookup:
+  `checks/spec-conflicts-1973-1978/c_tasks.py` (revised 2026-12-02); all pass.
 - No leaked source code, derived projects or third-party documentation of the engine were used.
 
 ## Gaps found in review

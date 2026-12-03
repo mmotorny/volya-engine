@@ -13,8 +13,8 @@ It builds on (not repeated here):
 - `docs/behavior/script-loading.md`: the loadable scripts; only they are considered below.
 - `docs/behavior/script-api-info-portions-tasks-news-and-map-spots.md` (cited as `P`): 7.1
   `give_game_news`, 7.2 `give_talk_message`.
-- `docs/behavior/script-api-time.md` (cited as `time`): 2.2 splitting a time value, 3.1 the simulation clock
-  (the game time).
+- `docs/behavior/script-api-time.md` (cited as `time`): 2.2 splitting a time value, 3.1 the simulation clock, 3.2
+  the client game clock.
 - `docs/behavior/script-api-engine-services.md`: `time_global()`, the frame clock in milliseconds.
 - `docs/behavior/talk-window.md` (cited as `talk`): 6.1 the phrase entry, whose step 4 makes the talk record
   of section 3, and 6.2 the iconed lines.
@@ -28,7 +28,9 @@ Conventions:
 - The **player** is the player character's object. The **list** is the player's news list.
 - Bracketed ids name the checks backing the statement next to them, in the dirty workspace's
   `checks/game-news/run_all.py`: `B` ids are static analysis of `bin\xrGame.dll`, `D` ids read the game data
-  (the winning copies of `config\ui\news.xml` and the `scripts\*.script` files).
+  (the winning copies of `config\ui\news.xml` and the `scripts\*.script` files). `N` ids are assertions of
+  `checks/spec-conflicts-1973-1978/c_news_time.py` (static analysis of `bin\xrGame.dll`; `python3 -I run_all.py`
+  there runs it).
 - "Static" marks behaviour read from the program without running it; **believed** marks an inference the
   program does not show directly; **unestablished** marks what this investigation could not establish.
 
@@ -38,7 +40,7 @@ Conventions:
 |---|---|---|
 | type | 0: news (section 2); 1: talk record (section 3). No other value is made [B2, B7, B8] | yes, `u32` |
 | text | a string; may hold the text-colour codes of the text renderer (`%c[...]`) and line breaks, as the scripts write them | yes |
-| time | game time (`sav` 12) when the item was added to the list (2.2, 3) | yes, `u64` |
+| time | the client game clock's reading (`time` 3.2; a game time in the form of `sav` 12) when the item was added to the list (2.2, 3) | yes, `u64` |
 | texture | the picture's texture name (may be empty) | yes |
 | rectangle | four floats: x, y, width, height of the picture inside the texture, in texture pixels | yes |
 | show time | milliseconds the HUD line stays (2.3); 5,000 unless the call gives another | **no** |
@@ -63,7 +65,9 @@ testing that one exists).
 
 Adding an item, in this order (static) [B3]:
 
-1. Its time is set to the current game time (`time` 3.1).
+1. Its time is set to the client game clock's reading (`time` 3.2), not the simulation clock's (`time` 3.1),
+   whether or not the simulation exists [N1, N2, N3, N5]. The client game clock is set from the server game's
+   reading only when the server sends the state of the game (`time` 3.2).
 2. It is appended at the **end** of the list. There is no length limit: the list grows by one with every
    add, and nothing in the program shortens it (section 4) [B3, B8].
 3. If the in-game interface exists: the HUD is handed a news line (2.3).
@@ -102,7 +106,7 @@ Each phrase said in the talk window makes a record (`talk` 6.1, step 4) [B7]:
 - text: the speaker's name, then ` >> ` (space, two `>`, space), then the phrase's text, as `talk` 6.1 states;
 - texture and rectangle: the texture of the speaker's panel's `icon_static` and that static's texture
   rectangle, given as x, y, width, height (width = right − left, height = bottom − top);
-- time: the current game time;
+- time: the client game clock's reading (`time` 3.2), as in 2.2 step 1 [N1, N3];
 - show time 5,000 (unused).
 
 It is appended at the end of the list directly: **no** HUD line, **no** new-content flags and **no** flashing
@@ -212,6 +216,8 @@ All of these texts start with `%c[255,160,160,160]` and put `%c[default]` after 
   update that drains it, the talk window's news record, the HUD news line's text and the diary's reading of
   the list; reading of the scripts. The original was not run. Every bracketed claim is reproduced by the
   checks named in the conventions.
+- Revised 2026-12-02 (the clock that stamps an item, 1, 2.2 and 3): the level's game object and the classes of
+  its client and server games read from the same static evidence.
 
 ## Gaps found in review
 
