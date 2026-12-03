@@ -133,8 +133,12 @@ The pick-up target is set to none when the HUD starts [MS-4q].
 ### 5.4 Mode 0
 
 With `cl_cod_pickup_mode 0` the steps of 5.1 do not run: the pick-up target keeps the value it had (none,
-unless it was set before the mode changed), the icon of 5.3 is not shown, and `use` takes items only
-through the step of 5.2 [MS-4b, MS-4o].
+unless it was set before the mode changed), and `use` takes items only through the step of 5.2 [MS-4b,
+MS-4o]. Nothing else writes the target during play (its only other writers are the HUD's start and its
+creation), and the icon of 5.3 does not read the mode: so a target set before the switch stays on screen
+as the icon, by the rules of 5.3, until the mode is 1 again (5.1 then sets the target each frame) or
+the HUD starts; with no such target the icon is not shown [PK-1,
+PK-2, PK-3].
 
 ## 6. `cam_slide_inert`
 
@@ -264,3 +268,6 @@ Both renderer libraries handle `r2em` the same way [MS-8a, MS-8b, MS-8c]:
   renderer libraries (`r2em`); data values and strings read directly from the files. No execution or
   debugging.
 - No leaked source code, derived projects or third-party documentation of the engine were used.
+- Revised 2026-12-02 (section 5.4: the icon in mode 0): static analysis with Ghidra (headless) of `xrGame.dll`
+  (the pick-up target step, the readers of the mode, the writers of the target, the HUD icon). Checks PK-1 to
+  PK-3 of the dirty workspace's `checks/conflicts-1950-1980/checks.py`.

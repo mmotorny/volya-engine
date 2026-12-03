@@ -218,7 +218,8 @@ For every line [CS-5]:
    written to the log as `~ <line>` (lines executed by the programs and by scripts are not).
 3. The **name** is the text up to the first space, the **argument** the rest, with one trailing space
    removed. The name is looked up exactly (byte comparison, case-sensitive).
-4. Unknown name: the log line `! Unknown command: <name>`. A command marked disabled: `! Command
+4. Unknown name: the log line `! Unknown command:  <name>`, with **two spaces** before the name: the message
+   text ends in a space and the name is added to it as an extra word (7.1) [UC-1, UC-2, UC-3]. A command marked disabled: `! Command
    disabled.` (no shipped command is disabled [CS-1]).
 5. Unless the command keeps case, the argument is converted to lower case. Only `cdkey`,
    `mm_net_player_name` and `mm_net_srv_name` keep case [CS-1].
@@ -622,7 +623,8 @@ mentions the command [CS-3]) or the proposed specification of section 11. All ro
   messages are cut to 1023 characters before splitting; a formatted message of length 0 writes nothing
   [CS-15].
 - A message with an extra word is written as `<text> <word>` (this is how `~ <line>` and
-  `! Unknown command: <name>` are made) [CS-15].
+  `! Unknown command:  <name>` are made; the latter's text ends in a space, so two spaces precede the name)
+  [CS-15, UC-1, UC-2].
 - Lines are never dropped while the program runs: there is no line limit (**believed**: the store is a
   growing list and only `clear_log` empties it) [CS-15].
 - The first character is a convention, not a type: lines beginning `!` (errors), `~` (entered lines and
@@ -681,7 +683,7 @@ the newest lines that fit (3) and scrolls back with Page Up (4.5) [CS-11, CS-13]
 - Scripts execute `check_for_updates`, `disconnect`, `flush`, `g_game_difficulty`, `load`,
   `load_last_save`, `main_menu`, `quit`, `save`, `start` and `unbindall`, all registered, and
   `jump_to_level` (in `level_tasks.script`), which no program registers: executing it only logs
-  `! Unknown command: jump_to_level` [CS-16]. Whether that script line runs is **unestablished**.
+  `! Unknown command:  jump_to_level` (two spaces) [CS-16, UC-1]. Whether that script line runs is **unestablished**.
 - The menu layout files bind 75 controls to commands by name (`entry`); two of the names, `snd_freq` and
   `mm_net_battleye_auto_update`, are registered by no program [CS-16]. (OS covers `snd_freq`.)
 - No code refers directly to the variables of the `mm_net_` commands [CS-20]; they are read and set by
@@ -733,6 +735,10 @@ Effects already specified by approved specifications (column *Spec* of section 6
   No execution or debugging.
 - Approved specifications of the repository read for coverage (CS-3).
 - No leaked source code, derived projects or third-party documentation of the engine were used.
+- Revised 2026-12-02 (5.1 step 4, 7.1, 10: the unknown-command line): static analysis with Ghidra (headless) of
+  `XR_3DA.exe` (console line execution, the message text) and `xrCore.dll` (the two-part log message); the log
+  files of earlier headless runs of the unmodified game. Checks UC-1 to UC-3 of the dirty workspace's
+  `checks/conflicts-1950-1980/checks.py`.
 
 ## Gaps found in review
 

@@ -25,7 +25,8 @@ Builds on (not repeated):
   `docs/formats/text-and-fonts.md` (`TF`): string-table lookup (a missing key gives the key itself, 1.4), complex
   mode (4.3); `docs/formats/colour-animations.md` (`CA`) 4: interface animations, the **interface clock** (4.2).
 - `docs/behavior/autosave-timing.md` (`AT`) 4: the engine's **pause** and its clock part (the **world clock**
-  stands still; turning it on takes effect only in a single-player game); `docs/behavior/sound-positional.md`
+  stands still; turning it on takes effect only while the game type is none, as on the title screen, or
+  single-player); `docs/behavior/sound-positional.md`
   (`SP`): sounds, emitters, the effects and music categories (3.1, 5.4), 2D emitters (7.3), the nested **sound
   pause** (4.5).
 - `docs/behavior/options-screens.md` (`OS`) 11.1, 11.2: actions, their primary and secondary key slots, key codes
@@ -321,10 +322,11 @@ With *paused* = whether the clock was paused when the item started (3.2) [B9, B9
 | `pause_state` `off` | if *paused*: resume the clock | if *paused*: pause the clock |
 | `pause_sound` `on` | pause sounds (`SP` 4.5: sounds playing now are paused; the item's own sound starts later, step 6 of 3.2, and plays) | resume sounds |
 
-Pausing the clock takes effect only in a single-player game (`AT` 4). Any pause request made while the clock is
+Pausing the clock takes effect only while the game type is none, as on the title screen, or single-player, not in
+a multiplayer game (`AT` 4) [PZ-1, PZ-2]. Any pause request made while the clock is
 running switches the "game paused" text on, including a request for sounds only; only the `pause_state` `on` step
 switches it off again [B11]. In `credits_seq`, which has both, the text therefore ends up on only if the clock could
-not be paused (no single-player game); whether it is then drawn is `hud-visibility`'s.
+not be paused (a multiplayer game); whether it is then drawn is `hud-visibility`'s.
 
 ## 4. Video items
 
@@ -430,7 +432,7 @@ followed an ending [D6d].
 - What an empty `disabled_key` element does (3.1); none is shipped.
 - What playing an absent sound file does (the sounds of `agroprom_tutorial`, `bar_tutorial`, `yantar_tutorial`, 1.4);
   no script starts these sequences.
-- Whether the "game paused" text switched on by `credits_seq` without a single-player game is drawn (3.6).
+- Whether the "game paused" text switched on by `credits_seq` in a multiplayer game is drawn (3.6).
 
 ## Provenance
 
@@ -453,6 +455,9 @@ followed an ending [D6d].
 - Checks: `checks/hud-tutorials/` (`extract.py`, `run.py` → `data.py`, `bin.py`; helpers `tl.py`, `media.py`); all
   pass.
 - No leaked source code, derived projects or third-party documentation of the engine were used.
+- Revised 2026-12-02 (the game types in which pausing the clock takes effect, 3.6 and its gap): static analysis
+  with Ghidra (headless) of `xrGame.dll` (the game type and its test) and `XR_3DA.exe` (the device pause).
+  Checks PZ-1 and PZ-2 of the dirty workspace's `checks/conflicts-1950-1980/checks.py`.
 
 ## Gaps found in review
 

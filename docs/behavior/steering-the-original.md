@@ -122,7 +122,7 @@ yet` [ST-3]; to start from a save use `-start` with `alife/load` (3.2).
 
 A console line is: command name, a space, the argument text. Tabs and line feeds become spaces, repeated
 spaces collapse; for most commands the argument is lower-cased. With no argument, a setting prints its value
-(`- <name> <value>`); an unknown name logs `! Unknown command: <name>` [CF-2]. There is no separator for
+(`- <name> <value>`); an unknown name logs `! Unknown command:  <name>`, with two spaces before the name [CF-2, UC-1, UC-2, UC-3]. There is no separator for
 several commands on one line [CF-2]. `help` writes every command with its value and help text to the log
 [CF-6]. The log is `$logs$\xray_<user>.log`; it is written when `flush` runs and at exit (**believed** from
 the measured run: the file stayed empty while the game ran).
@@ -576,6 +576,9 @@ the expected sequence does not happen. The line needs a game started as well, e.
   `motion_icon.xml` and `maingame.xml`. Checks `[HD-n]` are in `hud4/checks/run.py` of the dirty
   workspace. Nothing of 5.1 was executed.
 - No leaked source code, derived engines, third-party documentation or recollection was used.
+- Revised 2026-12-02 (2.3: the unknown-command line): static analysis with Ghidra (headless) of `XR_3DA.exe`
+  (console line execution) and `xrCore.dll` (the two-part log message); the log files of earlier headless runs
+  of the unmodified game. Checks UC-1 to UC-3 of the dirty workspace's `checks/conflicts-1950-1980/checks.py`.
 
 ## Gaps found in review
 

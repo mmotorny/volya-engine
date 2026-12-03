@@ -44,8 +44,10 @@ archive holding it is noted in section 12. Text files are Windows-1251.
 - **What opening does (observable).**
   - Every sound that is already playing is paused (game sounds); the menu's own sounds, created after
     this, play normally.
-  - If a level is running and the game was not already paused, the game time is paused as well, and the
-    usual "pause" caption is suppressed while the menu is up (restored afterwards).
+  - While the game type (`docs/behavior/sound-weather-ambient.md` 3.1) is none, as on the title screen,
+    or single-player (that is, unless a multiplayer game runs), the usual "pause" caption is suppressed
+    while the menu is up (restored afterwards), and, if the game was not already paused, the game time is
+    paused as well: the engine's pause of that section is turned on [PZ-1, PZ-2, PZ-3].
   - The console is hidden; whether it was visible is remembered and restored on close.
   - The mouse cursor becomes visible (section 7); its previous visibility is restored on close.
   - The menu screen (sections 3–5) is built anew each time the menu opens, so the item list
@@ -468,9 +470,11 @@ The `menu_sound` element of `ui_mm_main.xml` configures the menu's audio:
 - **Continuation.** Every frame while the menu window is open and the game is **not paused**, if
   either of the two sounds has stopped, a track is picked again and both channels restart. The pick
   is pseudo-random among the `menu_music` entries regardless of the `random` attribute (with one
-  track, the same track simply repeats). On the title screen the menu does not pause the game, so the
-  music normally repeats indefinitely. When the menu is opened during a game the game is paused (section 2), so the
-  track plays once and is not restarted.
+  track, the same track simply repeats). The menu pauses the game on the title screen and during a
+  single-player game (section 2), so there the track plays once and is not restarted while the menu
+  stays open; it starts again only when the menu is opened again [PZ-1, PZ-2, PZ-3, PZ-4]. Only when the
+  menu is opened during a multiplayer game, which it does not pause, does the track repeat (while nothing
+  else pauses the game).
 - **Stop.** The music stops when the menu screen is discarded (after the menu closes).
 - **Bar sounds (optional).** `menu_sound` may name a `whell_sound` (played when a bar move starts,
   unless it is still playing, and stopped when the move ends) and a `whell_click` (played once per
@@ -645,7 +649,12 @@ and extracting its alpha shows the transparent sky region and the bar's transluc
 - Not established: cursor draw scaling,
   the screen direction of positive rotation, configurability of cursor sensitivity, whether the
   unmodified install loads `mods\`.
+- Revised 2026-12-02 (sections 2 and 6: the pause the menu turns on, and the music's continuation): static
+  analysis with Ghidra (headless) of `xrGame.dll` (the main menu's opening and closing, the game type and its
+  test, the menu music's per-frame step, the focus handling) and `XR_3DA.exe` (the device pause); `xrCore.dll`'s
+  pause state. Checks PZ-1 to PZ-4 of the dirty workspace's `checks/conflicts-1950-1980/checks.py`.
 
 ## Gaps found in review
 
 - Whether mouse motion during the startup sequence (after its image items have set the cursor to the bottom-right corner) moves the cursor, and so changes where it is when the menu opens, is not established.
+- `docs/behavior/save-load-screens.md` (Sound) says the menu music plays once without restarting "during a game"; by section 6 it also plays once on the title screen, and repeats only during a multiplayer game.

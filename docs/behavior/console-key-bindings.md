@@ -122,8 +122,16 @@ that applies ending it [KB-10, KB-10b, KB-11, KB-11b, KB-13]:
    game type's own handling takes the action (AT 5.2: the single-player game takes no key) [KB-10, KB-13].
    The in-game interface is offered the press as follows [KB-14, KB-15, KB-16, KB-17]:
    - If an in-game window is open, the topmost one is offered the press first; whatever it and the game
-     type's interface (next item) do with it, the in-game interface takes the press while any in-game
+     type's interface (below) do with it, the in-game interface takes the press while any in-game
      window is open (AT 5.2, item 3).
+   - Next, unless the topmost window took the press, the in-game interface's own key handling is offered
+     it; it acts by key code, whatever the key is bound to. With neither Shift key (`kLSHIFT` 42, `kRSHIFT`
+     54) held, numpad minus (`kSUBTRACT`, 74) turns the HUD indicators switch off and numpad plus (`kADD`,
+     78) turns it on (`docs/behavior/hud-visibility.md` 3.1); with a Shift key held, both are taken and do
+     nothing. Either way a press of either key is taken: it reaches neither the game type's interface nor
+     rules 4 to 6, so a console line bound to numpad minus or plus is never executed. Every other key goes
+     on. An adjustment mode that would act in this handling before these keys is never switched on in the
+     shipped game [KB-15, NP-1, NP-2, NP-3].
    - The game type's interface is then offered the press. **Disputed in review:** it is offered the press
      only when the topmost window (if any) did not take it; a press the topmost window takes ends there
      (taken), without reaching the game type's interface. This changes nothing for console lines, as any
@@ -138,8 +146,7 @@ that applies ending it [KB-10, KB-10b, KB-11, KB-11b, KB-13]:
 
      Every other action, and these ones when the conditions do not hold (e.g. with the character dead),
      is not taken. What the multiplayer game types' interfaces take is **unestablished** (section 8).
-   - No other part of the in-game interface takes a press in the shipped game: the one further part that
-     could, an adjustment mode, is never switched on [KB-15].
+   - No other part of the in-game interface takes a press [KB-14, NP-1].
 
    So a press of a key bound to `inventory` that also has a console-line binding opens (or closes) the
    inventory screen and its line is **not** executed; only when the interface does not act on it (no
@@ -157,8 +164,9 @@ that applies ending it [KB-10, KB-10b, KB-11, KB-11b, KB-13]:
 
 So a console-line binding acts only in a running game, while the level gets the key: never in the main
 menu, never while the console or the menu is open, never while paused, never while an in-game window is
-open, and in single player never on a press the interface takes for `inventory`, `active_jobs`, `map` or
-`contacts` [KB-9, KB-10, KB-17]. A press it does not act on is not kept for later [KM-6]. Measured: section 7.
+open, never on numpad minus or plus (rule 3), and in single player never on a press the interface takes
+for `inventory`, `active_jobs`, `map` or `contacts` [KB-9, KB-10, KB-17, NP-2]. A press it does not act on
+is not kept for later [KM-6]. Measured: section 7.
 
 ## 6. `list_actions` and `bind_list`
 
@@ -232,3 +240,6 @@ No executed line was echoed to the log as `~ <line>` [KM-4g].
   to the container's virtual display from outside the game (`xdotool`). Evidence: the log file (`flush`),
   the configuration files the game wrote (`cfg_save`), the saved games.
 - No leaked source code, derived projects or third-party documentation of the engine were used.
+- Revised 2026-12-02 (section 5, rule 3: the in-game interface's own key handling): static analysis with Ghidra
+  (headless) of `xrGame.dll` (the in-game interface's key press, its own key step and its adjustment-mode
+  value). Checks NP-1 to NP-3 of the dirty workspace's `checks/conflicts-1950-1980/checks.py`.

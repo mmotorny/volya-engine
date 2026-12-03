@@ -239,8 +239,7 @@ While the HUD has no player the icon is left as it was [H9e]. Examples [H11]: `m
 
 - `cl_cod_pickup_mode`: with 1 the pick-up target follows `MS` 5.1 each frame. With 0 the target is no longer
   written by anything during play (its only writers are the step of `MS` 5.1, the HUD's start and the HUD's
-  creation) [H9f], so the icon keeps showing the target set before the switch, if any. This corrects `MS` 5.4,
-  which says the icon is not shown in mode 0: that holds only when no target was set before the switch.
+  creation) [H9f], so the icon keeps showing the target set before the switch, if any (`MS` 5.4) [PK-1, PK-2].
 - `g_autopickup` has no effect in single play (`MS` 2), here included.
 
 ## 4. Worked examples
@@ -299,6 +298,8 @@ it as the pick-up target, its icon is drawn 100 × 50 at (462, 425) (3.2).
 - The checks in `checks/hud-pickup-hint/` (`checks.py`) reproduce every fact; `out/dock.c` is the headless
   decompilation of the xrCore string container's entry (`DecompAt.java` on the `xrcore` Ghidra project).
 - No leaked source code, derived projects or third-party documentation of the engine were used.
+- Revised 2026-12-02 (3.3: `MS` 5.4 now states the same). Checks PK-1 and PK-2 of the dirty workspace's
+  `checks/conflicts-1950-1980/checks.py`.
 
 ## Gaps found in review
 

@@ -69,7 +69,8 @@ The forms with a value are built in a 1024-byte buffer, so they hold at most 102
 what happens when one would be longer is **unestablished** (**believed** a fatal error of the C runtime
 rather than a cut; no shipped caller was found that reaches it). The texts each command and subsystem
 writes are those of CC and of the specifications of their subsystems; CC 2 gives `~ <line>` for entered
-lines and `! Unknown command: <name>`.
+lines and `! Unknown command:  <name>` (two spaces before the name: the message text ends in a space and the
+name is its extra word) [UC-1, UC-2, UC-3].
 
 ### 1.4 How lines are kept
 
@@ -311,6 +312,9 @@ held a single `stack trace:` line, the last but one [CL-22]. How the process the
   `console-commands.md`); a fatal error at startup caused by a game configuration file (in the run's own
   copy of the game folder) with a duplicated section, once with the log file writable and once with a
   folder in its place. Evidence of the runs is game output and stays local.
+- Revised 2026-12-02 (1.3: the unknown-command line): static analysis with Ghidra (headless) of `XR_3DA.exe`
+  (console line execution) and `xrCore.dll` (the two-part log message); the log files of earlier headless runs
+  of the unmodified game. Checks UC-1 to UC-3 of the dirty workspace's `checks/conflicts-1950-1980/checks.py`.
 
 ## Gaps found in review
 

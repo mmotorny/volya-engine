@@ -286,18 +286,19 @@ teardown, by the rules above.
 
 The engine's pause has a clock part and a sound part, which each event below switches separately; this
 section concerns the clock part, called "the pause" here. While it is on, the world clock stands still
-(section 1.2) and F6 and F7 do nothing (`screens` 9.2). Turning it on takes effect only in a
-single-player game; turning it off always takes effect [P1].
+(section 1.2) and F6 and F7 do nothing (`screens` 9.2). Turning it on takes effect only while the game
+type (`docs/behavior/sound-weather-ambient.md` 3.1) is none, as on the title screen, or single-player, not
+in a multiplayer game; turning it off always takes effect [P1, PZ-1, PZ-2].
 
 The pause is turned on and off by [P2, P3, P4, I4, P5]:
 
 | Event | Effect |
 |---|---|
-| The menu opens over a single-player game (`screens` 2) | on, unless it is already on |
+| The menu opens on the title screen or over a single-player game (`screens` 2) | on, unless it is already on [PZ-3] |
 | The menu closes | off, if it was off when the menu opened |
 | Action `pause` pressed (key press of section 5) in a single-player game, while the level-change window is not shown | toggles |
 | The level-change window is shown / hidden | on / off |
-| The application loses focus in a single-player game | on (remembering whether it already was) |
+| The application loses focus in a single-player game | on (remembering whether it already was) **Disputed in review:** also when no level is loaded, as on the title screen, where turning it on takes effect (game type none); only in a multiplayer game does losing focus leave the clock part alone |
 | The application regains focus | off, unless it was on before the focus was lost |
 | Console command `load` in a running game | off, before loading |
 | One further loading event of the game (when it occurs: **unestablished**) | off |
@@ -429,6 +430,10 @@ is valid, as in `screens` 9.2. The single-player game itself takes no key before
   loading steps in the engine's main loop; the reading of the `[alife]` values, the configuration reader and
   the shipped C runtime's `sscanf` and decimal-integer conversion; reading of the scripts. The
   original was not run. Every bracketed claim is reproduced by the checks named in the conventions.
+- Revised 2026-12-02 (section 4: the game types in which the pause takes effect; the menu's opening on the title
+  screen): static analysis with Ghidra (headless) of `xrGame.dll` (the game type and its test, the main menu's
+  opening) and `XR_3DA.exe` (the device pause). Checks PZ-1 to PZ-3 of the dirty workspace's
+  `checks/conflicts-1950-1980/checks.py`.
 
 ## Gaps found in review
 
