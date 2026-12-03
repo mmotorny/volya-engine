@@ -9,8 +9,9 @@
 //! data is [`crate::level_maps`]'s.
 //!
 //! **What waits**: the other map locations, their marks, borders and
-//! pointers (6.1–6.6) wait for the map locations (#178); the tasks tab's
-//! map pane for that tab (pda-scope.md PD-7). The level pictures are drawn
+//! pointers (6.1–6.6) wait for the map locations (#178). The tasks tab's
+//! map pane is a second window ([`MapWindow::load_from`],
+//! [`super::tasks`]). The level pictures are drawn
 //! in the list's order: the spec leaves the order unestablished (8).
 //!
 //! **Touch and gamepad** are our design (proposed on #743): touch through
@@ -156,9 +157,24 @@ impl MapLayout {
         scroll: &Document,
         colors: &ColorDefs,
     ) -> io::Result<Self> {
+        Self::read_at(map, root, (0.0, 0.0), spots, hint, scroll, colors)
+    }
+
+    /// [`MapLayout::read`] with `main_wnd` relative to `origin`, its
+    /// parent's absolute top-left: the tasks tab's pane is in its
+    /// `right_frame` (1.1, pda-tasks.md 2).
+    pub fn read_at(
+        map: &Document,
+        root: &str,
+        origin: (f32, f32),
+        spots: &Document,
+        hint: &Document,
+        scroll: &Document,
+        colors: &ColorDefs,
+    ) -> io::Result<Self> {
         let path = |p: &str| format!("{root}:main_wnd{p}");
         let read = |p: &str| StaticDesc::read(require(map, &path(p), 0)?, colors);
-        let main = read("")?.window.absolute(0.0, 0.0);
+        let main = read("")?.window.absolute(origin.0, origin.1);
         let frame_window = read(":main_map_frame")?;
         let fw = frame_window.window.absolute(main.x, main.y);
         let frame = read(":main_map_frame:level_frame")?
@@ -397,10 +413,27 @@ impl MapWindow {
         resolution: Resolution,
         fonts: &crate::core::text::Fonts,
     ) -> io::Result<Self> {
+        // TODO(#2029): pda-window.md 2.1 puts the tab windows under the
+        // background, at (113, 110); pda-map.md 1.1 at (110, 90).
+        Self::load_from(tree, data, resolution, fonts, FILE, ELEMENT, (0.0, 0.0))
+    }
+
+    /// The map window of element `root` of layout file `file`, `main_wnd`
+    /// relative to `origin` (1.1: the tasks tab's pane).
+    pub fn load_from(
+        tree: &dyn Vfs,
+        data: &GameData,
+        resolution: Resolution,
+        fonts: &crate::core::text::Fonts,
+        file: &str,
+        root: &str,
+        origin: (f32, f32),
+    ) -> io::Result<Self> {
         let ui = |name| load_ui_file(tree, &data.aliases, name, resolution);
-        let layout = MapLayout::read(
-            &ui(FILE)?,
-            ELEMENT,
+        let layout = MapLayout::read_at(
+            &ui(file)?,
+            root,
+            origin,
             &ui(SPOTS_FILE)?,
             &ui(HINT_FILE)?,
             &ui("scroll_bar.xml")?,
@@ -672,6 +705,19 @@ impl MapWindow {
                     .push(format!("~ Level Map '{level}' not registered"));
                 self.show_global(now);
             }
+        }
+    }
+
+    /// The tasks tab shows a place (pda-tasks.md 6 step 1): show-a-point
+    /// with "zoom up" on level `level`'s picture at world (`x`, `z`), at
+    /// `global_ms` of the global clock; a level without a picture logs
+    /// `~ Level Map '<name>' not registered` and the map does not move.
+    pub fn show_place(&mut self, level: &str, position: [f32; 2], global_ms: u64) {
+        match self.maps.level(level) {
+            Some(i) => self.show_level_point(i, position, true, global_ms as f64 / 1000.0),
+            None => self
+                .log
+                .push(format!("~ Level Map '{level}' not registered")),
         }
     }
 

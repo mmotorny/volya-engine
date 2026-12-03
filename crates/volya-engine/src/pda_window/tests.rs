@@ -158,6 +158,7 @@ impl Run {
                     position: *position,
                     yaw: *yaw,
                 }),
+            tasks: None,
         });
         self.input.end_frame();
         out

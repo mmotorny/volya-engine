@@ -598,7 +598,17 @@ pub fn tree() -> MemVfs {
         &format!("{c}ui/pda_dialog_character.xml"),
         crate::pda_window::statistics_tests::PANEL.into(),
     );
-    // The PDA's encyclopedia tab (pda-encyclopedia.md 1, 2, 5.2).
+    // The PDA's tasks tab (pda-tasks.md 1).
+    add(
+        &format!("{c}ui/pda_events.xml"),
+        crate::pda_window::tasks::tests::EVENTS.into(),
+    );
+    add(
+        &format!("{c}ui/job_item.xml"),
+        crate::pda_window::tasks::tests::ITEMS.into(),
+    );
+    // The PDA's encyclopedia tab (pda-encyclopedia.md 1, 2, 5.2); its
+    // items' file holds the tasks tab's templates too (pda-tasks.md 7.2).
     add(
         &format!("{c}ui/encyclopedia.xml"),
         crate::pda_window::encyclopedia::tests::ENCYCLOPEDIA.into(),

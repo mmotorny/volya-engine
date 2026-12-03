@@ -607,6 +607,10 @@ pub struct LevelScreen {
     /// [`LevelScreen::take_news_lines`], for the HUD's news lines
     /// (game-news.md 2.2 step 3).
     news_lines: Vec<crate::core::news::NewsItem>,
+    /// The story told the PDA its contents changed since the last call of
+    /// [`LevelScreen::take_pda_changed`] (script API P 4.1 step 6, 5.2
+    /// step 6).
+    pda_changed: bool,
     /// The sequences the scripts started since the last call of
     /// [`LevelScreen::take_sequences`] (script API P 11.1), by name.
     sequences: Vec<Vec<u8>>,
@@ -3821,6 +3825,7 @@ impl NewGameLoad {
             news: self.news,
             object_forms: self.object_forms,
             news_lines: Vec::new(),
+            pda_changed: false,
             sequences: Vec::new(),
             motions: crate::level_motions::LevelMotions::new(placements.len()),
             motion_channels,
@@ -5822,6 +5827,18 @@ impl LevelScreen {
     /// The news items added since the last call, in order.
     pub fn take_news_lines(&mut self) -> Vec<crate::core::news::NewsItem> {
         std::mem::take(&mut self.news_lines)
+    }
+
+    /// The story told the PDA its contents changed (script API P 4.1 step
+    /// 6, 5.2 step 6): the PDA takes it ([`LevelScreen::take_pda_changed`]).
+    pub fn pda_changed(&mut self) {
+        self.pda_changed = true;
+    }
+
+    /// Whether the story told the PDA its contents changed since the last
+    /// call.
+    pub fn take_pda_changed(&mut self) -> bool {
+        std::mem::take(&mut self.pda_changed)
     }
 
     /// The scripts started sequence `name` (script API P 11.1): the app
@@ -9755,6 +9772,7 @@ impl LevelScreen {
             news: SharedNews::default(),
             object_forms: crosshair::SharedForms::default(),
             news_lines: Vec::new(),
+            pda_changed: false,
             sequences: Vec::new(),
             placements: Arc::new(Vec::new()),
             character_placements: HashMap::new(),

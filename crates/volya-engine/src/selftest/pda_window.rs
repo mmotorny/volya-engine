@@ -15,19 +15,25 @@
 //! characters', one dead, the first selected (frame `pda-contacts`). The
 //! encyclopedia tab (pda-encyclopedia.md) with the data's first
 //! encyclopedia articles known: groups opened by clicks down to an article,
-//! shown, and the cursor resting on a row (frame `pda-encyclopedia`).
+//! shown, and the cursor resting on a row (frame `pda-encyclopedia`). The
+//! tasks tab (pda-tasks.md) with synthetic tasks, one objective active and
+//! one task with a time limit, in map mode (frame `pda-tasks`), then in
+//! description mode with a synthetic article (frame `pda-tasks-text`).
 
 use super::{Context, Outcome, Run, capture, ensure};
 use crate::character_ratings::{Ratings, UNSET};
 use crate::characters::Characters;
+use crate::core::info_portions::KnownArticle;
 use crate::core::input::{Event, Input, MouseButton};
 use crate::data::{Assets, GameData};
 use crate::draw::Ctx;
 use crate::pda_window::contacts::{ContactWorld, ContactsFrame};
 use crate::pda_window::map::{GLOBAL_BUTTON, MapPlayer};
-use crate::pda_window::{CONTACTS_TAB, Frame, Keys, MAP_TAB, PdaWindow};
+use crate::pda_window::tasks::{ArticleContent, Mode, TasksSource};
+use crate::pda_window::{CONTACTS_TAB, Frame, Keys, MAP_TAB, PdaWindow, TASKS_TAB};
 use crate::present::Presenter;
 use crate::scene::Scene;
+use crate::script::story::{Icon, Objective, PlayerTasks, Task, TaskRef};
 use crate::talk_window::{Character, Standing};
 use volya_engine_formats::object::TraderLike;
 use volya_engine_formats::ui::Resolution;
@@ -39,6 +45,7 @@ pub const CHECKS: &[(&str, Run)] = &[
     ("pda encyclopedia draws", |c| {
         Box::pin(encyclopedia_draws(c))
     }),
+    ("pda tasks draws", |c| Box::pin(tasks_draws(c))),
 ];
 
 const XGA: Resolution = Resolution::new(1024, 768);
@@ -85,6 +92,7 @@ async fn draws(cx: &Context<'_>) -> Outcome {
             paused: false,
             alive: true,
             player: None,
+            tasks: None,
         });
         ensure!(!out.closed, "closed");
         input.end_frame();
@@ -170,6 +178,7 @@ fn run(
                 position: START,
                 yaw: START_YAW,
             }),
+            tasks: None,
         });
         ensure!(!out.closed, "closed");
         input.end_frame();
@@ -390,6 +399,7 @@ async fn contacts_draws(cx: &Context<'_>) -> Outcome {
             paused: false,
             alive: true,
             player: None,
+            tasks: None,
         });
         ensure!(!out.closed, "closed");
         window
@@ -491,6 +501,7 @@ fn encyclopedia_frames(
             paused: false,
             alive: true,
             player: None,
+            tasks: None,
         });
         ensure!(!out.closed, "closed");
         if let Some(e) = window.take_error() {
@@ -636,4 +647,221 @@ async fn encyclopedia_draws(cx: &Context<'_>) -> Outcome {
     let pixels = capture(&mut r, &list, XGA.width, XGA.height).await?;
     cx.dump("pda-encyclopedia", XGA.width, XGA.height, &pixels);
     Ok(String::new())
+}
+
+/// A synthetic task `id` with objectives of `states` (0 the task's), the
+/// default icon's first cell, received at the New Game's start.
+fn task(id: &str, title: &str, states: &[i32]) -> TaskRef {
+    use std::cell::RefCell;
+    use std::rc::Rc;
+    let objectives = (states.iter().enumerate())
+        .map(|(n, &state)| {
+            let mut o = Objective::new(None, n as i32);
+            o.state = state;
+            o.description = Some(format!("{title}, objective {n}").into_bytes());
+            if n == 0 {
+                o.icon = Icon {
+                    texture: b"ui\\ui_icons_task".to_vec(),
+                    rect: [0.0, 0.0, 50.0, 50.0],
+                };
+            }
+            Rc::new(RefCell::new(o))
+        })
+        .collect();
+    Rc::new(RefCell::new(Task {
+        id: Some(id.as_bytes().to_vec()),
+        title: Some(title.as_bytes().to_vec()),
+        objectives,
+        received: NEW_GAME,
+        time_limit: NEW_GAME,
+        ..Task::default()
+    }))
+}
+
+/// Runs `window` a frame every 16 ms for `ms` from `*now` with the tasks
+/// of `source`, the cursor at `cursor`, clicking there first when `click`.
+#[allow(clippy::too_many_arguments)]
+fn run_tasks(
+    tree: &dyn crate::core::vfs::Vfs,
+    window: &mut PdaWindow,
+    data: &GameData,
+    source: &TasksSource,
+    now: &mut u64,
+    ms: u64,
+    cursor: [f32; 2],
+    click: bool,
+) -> Result<(), super::Problem> {
+    let mut input = Input::new();
+    input.handle(Event::PointerMoved { at: cursor });
+    let keys = Keys::default();
+    let end = *now + ms;
+    let mut frames = 0;
+    while *now < end {
+        *now += 16;
+        frames += 1;
+        if click && frames == 2 {
+            for pressed in [true, false] {
+                input.handle(Event::PointerButton {
+                    at: None,
+                    button: MouseButton::Left,
+                    pressed,
+                    time: *now as f64,
+                });
+            }
+        }
+        let out = window.update(Frame {
+            data,
+            tree,
+            info: None,
+            keys: &keys,
+            game_time: NEW_GAME + 3_600_000,
+            now: *now,
+            global_ms: *now,
+            input: &input,
+            paused: false,
+            alive: true,
+            player: Some(MapPlayer {
+                level: "l01_escape",
+                position: START,
+                yaw: START_YAW,
+            }),
+            tasks: Some(source),
+        });
+        window.settle_tasks(data, Some(source));
+        ensure!(!out.closed, "closed");
+        input.end_frame();
+    }
+    Ok(())
+}
+
+/// Draws `window` and keeps the frame as `name`, `layer` among its
+/// layers.
+async fn draw_tasks(
+    cx: &Context<'_>,
+    window: &PdaWindow,
+    data: &GameData,
+    assets: &mut Assets,
+    name: &str,
+    layer: &str,
+) -> Outcome {
+    let mut ctx = Ctx {
+        tree: cx.tree,
+        data,
+        assets,
+        resolution: XGA,
+        surface: crate::draw::Surface::screen(XGA),
+        clock_ms: 1000,
+    };
+    let mut scene = Scene::new(XGA);
+    window
+        .draw(&mut ctx, &mut scene)
+        .map_err(|e| format!("draw: {e}"))?;
+    ensure!(scene.first(layer).is_some(), "{name}: {layer} drawn");
+    let mut r = cx.renderer();
+    let mut presenter = Presenter::new();
+    let list = presenter.draw_list(&mut r, cx.tree, &scene, 1000);
+    let errors = presenter.take_errors();
+    ensure!(errors.is_empty(), "{name}: {errors:?}");
+    let pixels = capture(&mut r, &list, XGA.width, XGA.height).await?;
+    cx.dump(name, XGA.width, XGA.height, &pixels);
+    Ok(String::new())
+}
+
+async fn tasks_draws(cx: &Context<'_>) -> Outcome {
+    use crate::script::story::{COMPLETED, FAIL, IN_PROGRESS};
+    let tree = cx.tree;
+    let data = GameData::read(tree, None, XGA).map_err(|e| format!("game data: {e}"))?;
+    let mut assets = Assets::default();
+    let fonts = assets
+        .fonts(tree, &data, XGA.height)
+        .map_err(|e| format!("fonts: {e}"))?;
+    let mut window =
+        PdaWindow::load(tree, &data, XGA, fonts).map_err(|e| format!("pda window: {e}"))?;
+    let tab = window.tasks().ok_or("no tasks tab")?;
+    let (textures, strings) = tab.references();
+    for id in &textures {
+        ensure!(data.descriptions.get(id).is_some(), "texture id {id}");
+    }
+    for key in &strings {
+        ensure!(data.strings.get(key) != key.as_str(), "string {key}");
+    }
+    let first = task(
+        "first",
+        "Find the stash",
+        &[IN_PROGRESS, COMPLETED, IN_PROGRESS, FAIL],
+    );
+    let limited = task("second", "Meet the trader", &[IN_PROGRESS, IN_PROGRESS]);
+    limited.borrow_mut().time_limit = NEW_GAME + 24 * 3_600_000;
+    let tasks = PlayerTasks {
+        list: vec![first.clone(), limited],
+        active: Some((first.clone(), 2)),
+        changed: false,
+    };
+    let articles = [KnownArticle {
+        received: NEW_GAME,
+        id: "note".into(),
+        read: false,
+        article_type: Some("task".into()),
+    }];
+    let article = |id: &str| {
+        (id == "note").then(|| ArticleContent {
+            group: b"first".to_vec(),
+            text: b"st_pda_task_detail_information".to_vec(),
+            picture: None,
+        })
+    };
+    let source = TasksSource {
+        tasks: Some(&tasks),
+        spot: &|_| None,
+        articles: &articles,
+        article: &article,
+    };
+    window.switch_to(TASKS_TAB);
+    window.open([512.0, 384.0]);
+    let mut now = 0;
+    // The map pane's first showing flies to the player.
+    run_tasks(
+        tree,
+        &mut window,
+        &data,
+        &source,
+        &mut now,
+        9000,
+        [512.0, 384.0],
+        false,
+    )?;
+    let s = window.state().tasks.ok_or("no tasks state")?;
+    ensure!(s.items.len() == 6, "six items: {:?}", s.items.len());
+    ensure!(s.items[2].active, "the active objective");
+    let remaining = s.items[4].remaining.clone().unwrap_or_default();
+    ensure!(
+        remaining.ends_with("дн."),
+        "the remaining time: {remaining}"
+    );
+    draw_tasks(
+        cx,
+        &window,
+        &data,
+        &mut assets,
+        "pda-tasks",
+        "pda tasks item 0 caption",
+    )
+    .await?;
+    // The first task's switch: the description view with its article.
+    let r = s.items[0].rect;
+    let w = &window
+        .tasks()
+        .ok_or("no tasks tab")?
+        .layout()
+        .task_item
+        .switch
+        .desc
+        .window;
+    let at = [r[0] + w.x + w.width / 2.0, r[1] + w.y + w.height / 2.0];
+    run_tasks(tree, &mut window, &data, &source, &mut now, 200, at, true)?;
+    let s = window.state().tasks.ok_or("no tasks state")?;
+    ensure!(s.mode == Mode::Description, "description mode");
+    ensure!(s.articles.len() == 1, "the article: {:?}", s.articles);
+    let layer = "pda tasks article 0 text";
+    draw_tasks(cx, &window, &data, &mut assets, "pda-tasks-text", layer).await
 }

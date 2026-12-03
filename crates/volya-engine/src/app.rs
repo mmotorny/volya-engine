@@ -493,6 +493,42 @@ fn inventory_keys(data: &GameData, controls: &crate::controls::Controls) -> inve
     }
 }
 
+/// The tasks tab's view of the scripts' story (pda-tasks.md), given to
+/// `f`: the player's tasks and known articles. An objective's map spot
+/// needs its location's marks (TODO(#2030)) and an article's content is
+/// PD-9's (TODO(#2031)): neither is given yet.
+fn with_tasks_source<R>(
+    scripts: Option<&GameScripts>,
+    f: impl FnOnce(Option<&pda_window::tasks::TasksSource>) -> R,
+) -> R {
+    let Some(scripts) = scripts else {
+        return f(None);
+    };
+    let story = scripts.story().borrow();
+    let portions = story.info_portions.as_ref().map(|p| p.borrow());
+    let articles = portions.as_ref().map_or(&[][..], |p| p.articles());
+    let source = pda_window::tasks::TasksSource {
+        tasks: Some(&story.tasks),
+        spot: &|_| None,
+        articles,
+        article: &|_| None,
+    };
+    f(Some(&source))
+}
+
+/// The tasks tab's requests applied to the scripts' story (pda-tasks.md
+/// 8): the player's active task and objective.
+fn apply_tasks_requests(scripts: Option<&GameScripts>, requests: Vec<pda_window::tasks::Request>) {
+    let Some(scripts) = scripts else { return };
+    for r in requests {
+        match r {
+            pda_window::tasks::Request::SetActive(active) => {
+                scripts.story().borrow_mut().tasks.active = active;
+            }
+        }
+    }
+}
+
 /// The rows' characters of the PDA's contacts tab: none is read yet, so a
 /// row is an error (TODO(#2007)).
 struct NoContactRecords;
@@ -2073,6 +2109,7 @@ impl App {
             });
         }
         self.sequences_frame(tree, input, audio);
+        self.pda_tasks_frame();
         self.hud_events(audio);
         // The lines the scripts gave the talk window outside its talk's
         // dialogs, which add theirs in order (talk-window.md 6.2).
@@ -2176,6 +2213,27 @@ impl App {
         }
         sequences::apply(cursor, &pauses, input, audio);
         if let Err(e) = result {
+            self.failed.get_or_insert(e);
+        }
+    }
+
+    /// The PDA's part of a frame after the scripts' and the sequences':
+    /// the story's changed mark (pda-window.md 2.4, pda-tasks.md 3.1 item
+    /// 3), then the tasks tab's list filled again if this frame showed it
+    /// (3.1 item 1), before the drawing.
+    fn pda_tasks_frame(&mut self) {
+        let Some(Phase::Level { level, pda, .. }) = &mut self.phase else {
+            return;
+        };
+        let Some(pda) = pda.as_deref_mut() else {
+            return;
+        };
+        if level.take_pda_changed() {
+            pda.tasks_changed();
+        }
+        let data = &self.data;
+        with_tasks_source(self.scripts.as_ref(), |tasks| pda.settle_tasks(data, tasks));
+        if let Some(e) = pda.take_fatal() {
             self.failed.get_or_insert(e);
         }
     }
@@ -3453,19 +3511,29 @@ impl App {
                         yaw: level.camera().yaw,
                     };
                     let info = level.info_portions().cloned();
-                    window.update(pda_window::Frame {
-                        data,
-                        tree,
-                        info: info.as_deref(),
-                        keys: &keys,
-                        game_time: level.clock().time(),
-                        now,
-                        global_ms: self.global_clock.now(),
-                        input,
-                        paused: self.services.paused(),
-                        alive: level.character().is_some_and(|c| c.conditions.alive()),
-                        player: Some(player),
+                    let (paused, global_ms) = (self.services.paused(), self.global_clock.now());
+                    let alive = level.character().is_some_and(|c| c.conditions.alive());
+                    let game_time = level.clock().time();
+                    with_tasks_source(self.scripts.as_ref(), |tasks| {
+                        window.update(pda_window::Frame {
+                            data,
+                            tree,
+                            info: info.as_deref(),
+                            keys: &keys,
+                            game_time,
+                            now,
+                            global_ms,
+                            input,
+                            paused,
+                            alive,
+                            player: Some(player),
+                            tasks,
+                        })
                     });
+                    apply_tasks_requests(self.scripts.as_ref(), window.take_requests());
+                    if let Some(e) = window.take_fatal() {
+                        self.failed.get_or_insert(e);
+                    }
                     // pda-contacts.md 4.2: the player's PDA is the item in
                     // slot 7, its living-contact list's entries' slot-7
                     // items' original owners the rows (sound-notifications.md
@@ -6231,6 +6299,7 @@ mod tests {
                 <info_portion id="ui_pda"><disable>ui_pda_hide</disable></info_portion>
                 <info_portion id="ui_pda_hide"><disable>ui_pda</disable></info_portion>
                 <info_portion id="ui_pda_contacts"/>
+                <info_portion id="ui_pda_map_local"/>
             </game_information_portions>"#,
         )
         .unwrap();
@@ -6264,17 +6333,19 @@ mod tests {
         press(&mut input, Key::P);
         frame(&mut app, &mut input);
         assert!(app.pda_open());
-        assert_eq!(held(&app), ["ui_pda"]);
+        // The tasks tab's map pane shown (pda-tasks.md 12), then `ui_pda`.
+        assert_eq!(held(&app), ["ui_pda_map_local", "ui_pda"]);
         press(&mut input, Key::Escape);
         frame(&mut app, &mut input);
         assert!(!app.pda_open());
-        assert_eq!(held(&app), ["ui_pda_hide"]);
+        assert_eq!(held(&app), ["ui_pda_map_local", "ui_pda_hide"]);
         // The contacts key opens it on tab 3: its portion, then `ui_pda`.
         press(&mut input, Key::H);
         frame(&mut app, &mut input);
-        assert_eq!(held(&app), ["ui_pda_contacts", "ui_pda"]);
+        let opened = ["ui_pda_map_local", "ui_pda_contacts", "ui_pda"];
+        assert_eq!(held(&app), opened);
         frame(&mut app, &mut input);
-        assert_eq!(held(&app), ["ui_pda_contacts", "ui_pda"], "no fatal error");
+        assert_eq!(held(&app), opened, "no fatal error");
     }
 
     /// pda-window.md 4–6: P opens the PDA on the tasks tab over the

@@ -118,6 +118,7 @@ async fn draws(cx: &Context<'_>) -> Outcome {
             paused: false,
             alive: true,
             player: None,
+            tasks: None,
         });
         ensure!(!out.closed, "closed");
         input.end_frame();

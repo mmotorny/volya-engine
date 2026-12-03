@@ -10,7 +10,7 @@
 //! [`hint`]). The tabs' contents are their own specs' (pda-scope.md PD-4 …
 //! PD-17): the map tab's is [`map`]'s, the contacts tab's [`contacts`]'s,
 //! the statistics tab's [`statistics`]'s, the encyclopedia tab's
-//! [`encyclopedia`]'s.
+//! [`encyclopedia`]'s, the tasks tab's [`tasks`]'.
 //!
 //! **Input.** A mouse window drawing the game's cursor, as the inventory
 //! screen: keys it does not take reach the character. The keys bound to
@@ -48,6 +48,7 @@ pub mod scroll;
 pub mod statistics;
 #[cfg(test)]
 pub(crate) mod statistics_tests;
+pub mod tasks;
 #[cfg(test)]
 pub(crate) mod tests;
 
@@ -69,6 +70,7 @@ use hint::{Hint, HintDesc};
 use layout::{Layout, Placed, SEPARATOR, SEPARATOR_COLOR, TABS};
 use map::{MapFrame, MapPlayer, MapState, MapWindow};
 use statistics::{StatisticsPlayer, StatisticsState, StatisticsWindow};
+use tasks::{Cx, TasksFrame, TasksSource, TasksState, TasksTab};
 use volya_engine_core::text::Fonts;
 use volya_engine_formats::text::font::UiFont;
 use volya_engine_formats::text::layout::TextBox;
@@ -91,7 +93,8 @@ pub const TAB_PORTIONS: [Option<&str>; TABS] = [
     Some("ui_pda_actor_info"),
     Some("ui_pda_encyclopedia"),
 ];
-/// The map tab (3.1).
+/// The tasks tab and the map tab (3.1).
+pub const TASKS_TAB: usize = 0;
 pub const MAP_TAB: usize = 1;
 /// The contacts tab (3.1).
 pub const CONTACTS_TAB: usize = 3;
@@ -163,6 +166,8 @@ pub struct Frame<'a> {
     pub alive: bool,
     /// The player, for the map (pda-map.md 5.2, 6.7).
     pub player: Option<MapPlayer<'a>>,
+    /// What the tasks tab reads of the game (pda-tasks.md).
+    pub tasks: Option<&'a TasksSource<'a>>,
 }
 
 /// What a frame did.
@@ -175,13 +180,21 @@ pub struct Outcome {
 /// The PDA window of a level.
 pub struct PdaWindow {
     hint_desc: HintDesc,
-    /// Each button's hint text and its width in units, if it has one: the
-    /// tab buttons, then the map's tool buttons.
+    /// The buttons' hint texts and their widths in units, if any: the tab
+    /// buttons', the map's tool buttons' from [`PdaWindow::map_hints`] and
+    /// the tasks tab's keys ([`TasksTab::hint_keys`]) from
+    /// [`PdaWindow::tasks_hints`].
     hints: Vec<Option<(String, f32)>>,
+    map_hints: usize,
+    tasks_hints: usize,
     /// The hint window, while a button holds it.
     hint: Option<Hint>,
-    /// When the cursor entered each button, global clock milliseconds.
+    /// When the cursor entered each hint target
+    /// ([`PdaWindow::hint_targets`]), global clock milliseconds.
     entered: Vec<Option<u64>>,
+    /// What the targets after the tab buttons belong to: the active tab and
+    /// the tasks tab's list and mode.
+    targets_of: (Option<usize>, u64, tasks::Mode),
     layout: Layout,
     open: bool,
     /// The tab shown, none until the first switch (3.3).
@@ -193,7 +206,7 @@ pub struct PdaWindow {
     /// The clock's text (2.3), empty before the first update.
     clock: String,
     cursor: [f32; 2],
-    /// The cursor over each button (3.3), as [`PdaWindow::hints`].
+    /// The cursor over each hint target (3.3), as [`PdaWindow::entered`].
     over: Vec<bool>,
     last_update: Option<u64>,
     /// The information portions given and not yet taken (8).
@@ -211,6 +224,8 @@ pub struct PdaWindow {
     /// An error report of a tab's update (pda-encyclopedia.md 1, 3.2):
     /// fatal.
     error: Option<String>,
+    /// The tasks tab (pda-tasks.md).
+    tasks: Option<TasksTab>,
 }
 
 impl PdaWindow {
@@ -231,13 +246,16 @@ impl PdaWindow {
         let statistics =
             StatisticsWindow::load(tree, data, resolution, fonts, layout.background.rect)?;
         let text = |k: &str| data.strings.get(k).to_owned();
+        // 2.1: the tab windows are the background's children.
         let bg = (layout.background.rect.x, layout.background.rect.y);
         let encyclopedia = EncyclopediaWindow::load(tree, data, resolution, fonts, bg)?;
+        let tasks = TasksTab::load(tree, data, resolution, fonts, bg)?;
         Ok(Self::new(layout, hint, &text, &width)
             .with_map(map, &text, &width)
             .with_contacts(contacts)
             .with_statistics(statistics)
-            .with_encyclopedia(encyclopedia))
+            .with_encyclopedia(encyclopedia)
+            .with_tasks(tasks, &text, &width))
     }
 
     /// The window of `layout` with the hint window `hint_desc`, the hints'
@@ -264,8 +282,11 @@ impl PdaWindow {
         Self {
             hint_desc,
             hints,
+            map_hints: TABS,
+            tasks_hints: TABS,
             hint: None,
             entered: vec![None; TABS],
+            targets_of: (None, 0, tasks::Mode::Map),
             layout,
             open: false,
             active: None,
@@ -280,6 +301,7 @@ impl PdaWindow {
             contacts: None,
             statistics: None,
             paused: false,
+            tasks: None,
             encyclopedia: None,
             error: None,
         }
@@ -381,9 +403,89 @@ impl PdaWindow {
         }
     }
 
+    /// Hint texts of keys `keys` through `text`, with their widths.
+    fn hint_texts(
+        &self,
+        keys: &[Option<String>],
+        text: &dyn Fn(&str) -> String,
+        width: &dyn Fn(UiFont, &[u8]) -> f32,
+    ) -> Vec<Option<(String, f32)>> {
+        let font = (self.hint_desc.description.text.as_ref())
+            .and_then(|t| t.font)
+            .unwrap_or(UiFont::DEFAULT);
+        (keys.iter())
+            .map(|k| {
+                let t = text(k.as_deref()?);
+                (!t.is_empty()).then(|| {
+                    let w = width(font, &encode(&t));
+                    (t, w)
+                })
+            })
+            .collect()
+    }
+
+    /// The window with the tasks tab `tasks`, its buttons' hints as the
+    /// tab buttons' (pda-controls.md 6).
+    pub fn with_tasks(
+        mut self,
+        tasks: TasksTab,
+        text: &dyn Fn(&str) -> String,
+        width: &dyn Fn(UiFont, &[u8]) -> f32,
+    ) -> Self {
+        let texts = self.hint_texts(&tasks.hint_keys(), text, width);
+        self.tasks_hints = self.hints.len();
+        self.hints.extend(texts);
+        self.tasks = Some(tasks);
+        self
+    }
+
+    pub fn tasks(&self) -> Option<&TasksTab> {
+        self.tasks.as_ref()
+    }
+
+    /// The tasks tab while it shows.
+    fn shown_tasks(&mut self) -> Option<&mut TasksTab> {
+        if self.open && self.active == Some(TASKS_TAB) {
+            self.tasks.as_mut()
+        } else {
+            None
+        }
+    }
+
     /// A tab's error report since the last call: the game stops.
     pub fn take_error(&mut self) -> Option<String> {
         self.error.take()
+    }
+
+    /// The player's tasks changed (pda-window.md 2.4; pda-tasks.md 3.1
+    /// item 3): the tasks tab's new-content flag is set and its list is
+    /// filled again at its next update.
+    pub fn tasks_changed(&mut self) {
+        self.set_new_content(TASKS_TAB);
+        if let Some(t) = &mut self.tasks {
+            t.tasks_changed();
+        }
+    }
+
+    /// The tasks tab's list filled again if due (pda-tasks.md 3.1), from
+    /// `source`: after a frame's switches, before the drawing.
+    pub fn settle_tasks(&mut self, data: &GameData, source: Option<&TasksSource>) {
+        if let Some(t) = &mut self.tasks {
+            t.settle(data, source);
+        }
+    }
+
+    /// The tasks tab's requests since the last call (pda-tasks.md 8).
+    pub fn take_requests(&mut self) -> Vec<tasks::Request> {
+        self.tasks
+            .as_mut()
+            .map(TasksTab::take_requests)
+            .unwrap_or_default()
+    }
+
+    /// A fatal error the tasks tab met (pda-tasks.md 3.2), once.
+    pub fn take_fatal(&mut self) -> Option<String> {
+        self.tasks.as_mut().and_then(TasksTab::take_fatal)
     }
 
     /// The window with the map tab's window `map`, its tool buttons' hints
@@ -394,17 +496,10 @@ impl PdaWindow {
         text: &dyn Fn(&str) -> String,
         width: &dyn Fn(UiFont, &[u8]) -> f32,
     ) -> Self {
-        let font = (self.hint_desc.description.text.as_ref())
-            .and_then(|t| t.font)
-            .unwrap_or(UiFont::DEFAULT);
-        for t in &map.layout().tools {
-            let hint = t.hint.as_deref().map(text).filter(|t| !t.is_empty());
-            self.hints
-                .push(hint.map(|t| (t.clone(), width(font, &encode(&t)))));
-        }
-        let n = self.hints.len();
-        self.entered.resize(n, None);
-        self.over.resize(n, false);
+        let keys: Vec<Option<String>> = map.layout().tools.iter().map(|t| t.hint.clone()).collect();
+        let texts = self.hint_texts(&keys, text, width);
+        self.map_hints = self.hints.len();
+        self.hints.extend(texts);
         self.map = Some(map);
         self
     }
@@ -414,7 +509,8 @@ impl PdaWindow {
     }
 
     /// The gamepad cursor's targets ([`crate::core::input::Input::pad_cursor_frame`]):
-    /// the tab buttons and the map's tool buttons while it shows.
+    /// the tab buttons, the map's tool buttons while it shows, the tasks
+    /// tab's while it shows.
     pub fn cursor_targets(&self) -> Vec<Rect> {
         let mut targets: Vec<Rect> = self.layout.buttons.iter().map(|b| b.rect).collect();
         if self.map_shown()
@@ -440,6 +536,12 @@ impl PdaWindow {
         {
             targets.extend(tab.cursor_targets());
         }
+        if self.open
+            && self.active == Some(TASKS_TAB)
+            && let Some(t) = &self.tasks
+        {
+            targets.extend(t.cursor_targets());
+        }
         targets
     }
 
@@ -458,21 +560,34 @@ impl PdaWindow {
     }
 
     /// The keys kept from the character's controls (6): the window's, and
-    /// the map's keypad zoom while it shows (pda-map.md 5.7).
+    /// the map's keypad zoom while it shows (pda-map.md 5.7), and the
+    /// tasks tab's map pane's in map mode (pda-tasks.md 11).
     pub fn kept(&self, keys: &Keys) -> Vec<Control> {
         let mut kept = keys.used();
-        if self.active == Some(MAP_TAB) && self.map.is_some() {
+        let map = self.active == Some(MAP_TAB) && self.map.is_some();
+        let pane =
+            self.active == Some(TASKS_TAB) && self.tasks.as_ref().is_some_and(|t| t.map_mode());
+        if map || pane {
             kept.extend([Key::NumpadAdd, Key::NumpadSubtract].map(Control::Key));
         }
         kept
     }
 
-    /// The log lines written since the last call (pda-map.md 5.2).
+    /// The log lines written since the last call (pda-map.md 5.2,
+    /// pda-tasks.md 6).
     pub fn take_log(&mut self) -> Vec<String> {
-        self.map
+        let mut log = self
+            .map
             .as_mut()
             .map(MapWindow::take_log)
-            .unwrap_or_default()
+            .unwrap_or_default();
+        log.extend(
+            self.tasks
+                .as_mut()
+                .map(TasksTab::take_log)
+                .unwrap_or_default(),
+        );
+        log
     }
 
     pub fn layout(&self) -> &Layout {
@@ -541,10 +656,23 @@ impl PdaWindow {
                 e.show();
             }
         }
+        // pda-tasks.md 12: so is the tasks tab, its map pane with it.
+        let tasks = self.tasks.as_mut();
+        if let Some(t) = tasks {
+            if self.active == Some(TASKS_TAB) {
+                t.hide();
+            } else if tab == TASKS_TAB {
+                t.show();
+            }
+        }
         self.active = Some(tab);
         self.selected = tab;
         self.new_content[tab] = false;
         self.portions.extend(TAB_PORTIONS[tab]);
+        // 8: the tasks tab's map pane shown gives `ui_pda_map_local`.
+        if tab == TASKS_TAB && self.tasks.is_some() {
+            self.portions.push(MAP_SHOWN);
+        }
     }
 
     /// Opens the window with the cursor at `cursor` (4.2): `ui_pda`. A tab
@@ -657,17 +785,18 @@ impl PdaWindow {
             w.update(f.now, held, at, f.global_ms);
         }
         let (player, cursor) = (f.player, self.cursor);
+        let map_frame = || MapFrame {
+            data: f.data,
+            input: f.input,
+            player,
+            cursor,
+            global_ms: f.global_ms,
+            dt,
+        };
         if !f.paused
             && let Some(map) = self.shown_map()
         {
-            map.update(MapFrame {
-                data: f.data,
-                input: f.input,
-                player,
-                cursor,
-                global_ms: f.global_ms,
-                dt,
-            });
+            map.update(map_frame());
         }
         if !f.paused
             && let Some(tab) = self.shown_encyclopedia()
@@ -683,6 +812,17 @@ impl PdaWindow {
                 self.error.get_or_insert(e.to_string());
             }
         }
+        if let Some(t) = self.shown_tasks() {
+            let frame = TasksFrame {
+                data: f.data,
+                source: f.tasks,
+                game_time: f.game_time,
+                now: f.now,
+                map: map_frame(),
+            };
+            t.update(frame, f.input, f.paused);
+        }
+        self.follow_targets();
         let over = self.over_flags(self.cursor);
         for (i, &now_over) in over.iter().enumerate() {
             if now_over && !self.over[i] {
@@ -708,13 +848,15 @@ impl PdaWindow {
             h.update(&self.hint_desc, now);
             return;
         }
-        let ready = (0..self.hints.len()).find(|&i| {
+        let targets = self.hint_targets();
+        let text = |i: usize| targets[i].1.and_then(|t| self.hints.get(t)?.clone());
+        let ready = (0..targets.len()).find(|&i| {
             self.over[i]
-                && self.hints[i].is_some()
+                && text(i).is_some()
                 && self.entered[i].is_some_and(|t| global_ms.saturating_sub(t) > hint::DELAY_MS)
         });
         if let Some(i) = ready
-            && let Some((text, width)) = self.hints[i].clone()
+            && let Some((text, width)) = text(i)
         {
             let h = Hint::take(&self.hint_desc, i, text, width, self.cursor, now);
             self.hint = Some(h);
@@ -724,6 +866,11 @@ impl PdaWindow {
     /// One event; returns whether the window closed.
     fn event(&mut self, e: Ev, f: &Frame) -> bool {
         let (keys, input, global_ms) = (f.keys, f.input, f.global_ms);
+        let cx = &Cx {
+            data: f.data,
+            source: f.tasks,
+            global_ms,
+        };
         let cursor = match e {
             Ev::Move(p) => p,
             _ => self.cursor,
@@ -732,10 +879,21 @@ impl PdaWindow {
         // map takes of the keys only the keypad's plus and minus,
         // pda-map.md 5.7); a press on a tab button is the tab bar's.
         let on_tab = matches!(e, Ev::Press { .. }) && self.button_at(cursor).is_some();
+        let held = dialog::left_held(input);
         if !on_tab
             && !matches!(e, Ev::Quit { .. })
             && let Some(map) = self.shown_map()
-            && map.event(e, cursor, dialog::left_held(input), global_ms)
+            && map.event(e, cursor, held, cx.global_ms)
+        {
+            if let Ev::Move(p) = e {
+                self.cursor = p;
+            }
+            return false;
+        }
+        if !on_tab
+            && !matches!(e, Ev::Quit { .. })
+            && let Some(tasks) = self.shown_tasks()
+            && tasks.event(e, cursor, held, cx)
         {
             if let Ev::Move(p) = e {
                 self.cursor = p;
@@ -800,17 +958,61 @@ impl PdaWindow {
         (self.layout.buttons.iter()).position(|b| dialog::contains(b.rect, p))
     }
 
-    /// The cursor over each button: the map's tools only while it shows.
+    /// The buttons that may hold the hint window, and their texts' indexes
+    /// into [`PdaWindow::hints`]: the tab buttons, then the active tab's:
+    /// the map's tools, or the tasks tab's buttons.
+    fn hint_targets(&self) -> Vec<(Rect, Option<usize>)> {
+        let mut out: Vec<(Rect, Option<usize>)> = (self.layout.buttons.iter().enumerate())
+            .map(|(i, b)| (b.rect, Some(i)))
+            .collect();
+        match self.active {
+            Some(MAP_TAB) => {
+                if let Some(m) = &self.map {
+                    let tools = m.tool_rects().into_iter().enumerate();
+                    out.extend(tools.map(|(i, r)| (r, Some(self.map_hints + i))));
+                }
+            }
+            Some(TASKS_TAB) => {
+                if let Some(t) = &self.tasks {
+                    let targets = t.hint_targets().into_iter();
+                    out.extend(targets.map(|(r, k)| (r, Some(self.tasks_hints + k))));
+                }
+            }
+            _ => {}
+        }
+        out
+    }
+
+    /// The targets after the tab buttons start again when the active tab,
+    /// the tasks tab's list or its mode changed: their flags cleared, a
+    /// hint one of them held released.
+    fn follow_targets(&mut self) {
+        let tasks = self.tasks.as_ref();
+        let of = (
+            self.active,
+            tasks.map_or(0, TasksTab::generation),
+            tasks.map_or(tasks::Mode::Map, TasksTab::mode),
+        );
+        let n = self.hint_targets().len();
+        if of != self.targets_of {
+            self.targets_of = of;
+            self.over.truncate(TABS);
+            self.entered.truncate(TABS);
+            if self.hint.as_ref().is_some_and(|h| h.owner >= TABS) {
+                self.hint = None;
+            }
+        }
+        self.over.resize(n, false);
+        self.entered.resize(n, None);
+        if self.hint.as_ref().is_some_and(|h| h.owner >= n) {
+            self.hint = None;
+        }
+    }
+
+    /// The cursor over each hint target.
     fn over_flags(&self, p: [f32; 2]) -> Vec<bool> {
-        let tools = match &self.map {
-            Some(m) if self.active == Some(MAP_TAB) => m.tool_rects(),
-            _ => Vec::new(),
-        };
-        (0..self.hints.len())
-            .map(|i| match i.checked_sub(TABS) {
-                None => dialog::contains(self.layout.buttons[i].rect, p),
-                Some(t) => tools.get(t).is_some_and(|&r| dialog::contains(r, p)),
-            })
+        (self.hint_targets().iter())
+            .map(|&(r, _)| dialog::contains(r, p))
             .collect()
     }
 
@@ -881,7 +1083,7 @@ impl PdaWindow {
                 sep.font,
             )?;
         }
-        // The active tab's window (each tab's own spec): the map's.
+        // The active tab's window (each tab's own spec).
         if self.active == Some(MAP_TAB)
             && let Some(map) = &self.map
         {
@@ -901,6 +1103,11 @@ impl PdaWindow {
             && let Some(tab) = &self.encyclopedia
         {
             tab.draw(ctx, s)?;
+        }
+        if self.active == Some(TASKS_TAB)
+            && let Some(tasks) = &self.tasks
+        {
+            tasks.draw(ctx, s)?;
         }
         for (i, b) in l.buttons.iter().enumerate() {
             let mark = if self.new_content[i] {
@@ -954,6 +1161,7 @@ impl PdaWindow {
             contacts: self.contacts.as_ref().map(ContactsWindow::state),
             statistics: self.statistics.as_ref().map(StatisticsWindow::state),
             encyclopedia: self.encyclopedia.as_ref().map(EncyclopediaWindow::state),
+            tasks: self.tasks.as_ref().map(TasksTab::state),
             hint: self.hint.as_ref().map(|h| HintState {
                 tab: h.owner,
                 text: h.text.clone(),
@@ -1039,6 +1247,7 @@ pub struct PdaState {
     pub contacts: Option<ContactsState>,
     pub statistics: Option<StatisticsState>,
     pub encyclopedia: Option<EncyclopediaState>,
+    pub tasks: Option<TasksState>,
     pub hint: Option<HintState>,
 }
 
