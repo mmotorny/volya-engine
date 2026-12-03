@@ -43,8 +43,8 @@ Conventions:
   −atan(*dy* / √(*dx*² + *dz*²)) (positive looks down) [SM-13c]. Angles are radians; "normalised" means brought into
   [−π, π].
 - **Update** is the stalker's scheduled AI update (when it is alive, after its decision planner, CH-17); **frame** is
-  each rendered frame of the online stalker, with *dt* its duration in seconds (believed: the per-frame update of
-  creatures). Both are static except where marked.
+  the stalker's frame update (6.6; **believed** to run at each rendered frame of the online stalker), with *dt* the
+  time since its previous frame update in seconds. Both are static except where marked.
 - Each fact is **static** (from static analysis of the shipped `bin\xrGame.dll`, 6,246,400 bytes; nothing was run),
   **measured** (from game data or the shipped scripts' text), **believed** (with the reason) or **unestablished**.
   Every fact carries a check label [SM-*n*] of `checks/stalker-movement/checks.py` in the dirty workspace.
@@ -126,6 +126,8 @@ At each update of a stalker whose movement is enabled (X 4.2), in this order [SM
 4. Under the same condition: the travel masks (3.2), then the path pipeline (section 4) [SM-6, SM-6d].
 5. The current states and speeds (3.4), then the run test (3.5) [SM-6].
 
+With movement disabled none of these steps runs (6.6) [SM-6, SM-19].
+
 The stand-path flag is off when the stalker's movement is created; its reinitialisation leaves the flag as it is
 [SM-6h]. It is switched only by one action, the combat planner's
 (CH-18) `stalker_ids.action_kill_if_player_on_the_path` (35): when it starts, it requests movement type stand and
@@ -191,7 +193,7 @@ current point has the remembered index counts that point as not new [SM-8d, SM-1
 The chosen entry gives the stalker's speed and body turn rate, and its code the **current** states: body standing if
 the code has 0x08 (else crouch), mental danger / free / panic from 0x40 / 0x80 / else, movement stand if the code's
 low bits are 0x01, walk if 0x02, else run [SM-8]. Head turn rate: in free, π/2 while the standing torso rule is on
-(it is switched on at every update and off only by the cases above); in danger or panic 3π/2 [SM-8b].
+(it is switched on at every update with movement enabled and off only by the cases above; 6.6); in danger or panic 3π/2 [SM-8b].
 
 Without such a path, or with movement type stand: speed 0, body turn rate 2π in danger and π/2 otherwise, head turn
 rate as above, current movement type stand; the current body and mental states are the working (target) ones
@@ -342,9 +344,13 @@ and the speed *v* (3.4) not 0 [SM-12]:
    step, not the body's actual movement) divided by *dt*; that distance is *v*·*dt*, so the reported speed is *v*
    while walking [SM-12, SM-12c].
 
+In a frame in which it does not walk because movement is disabled, the path is not up to date, is finished or is at
+its last point, or *v* is 0, the stalker does not move and its reported speed is set to 0 [SM-19b].
+
 ### 6.2 Head and body targets by sight type (static)
 
-At each update the sight request (X 6.1) sets the **head target** (heading and pitch) and for some types the **body
+In each frame's sight update (6.6), while the standing torso rule is on (3.4), the sight request (X 6.1) sets the
+**head target** (heading and pitch) and for some types the **body
 target** [SM-13]:
 
 | Type | Head target | Body target |
@@ -365,7 +371,8 @@ stalker's own position instead [SM-13c, SM-14].
 
 ### 6.3 The standing torso rule (static)
 
-When the stalker's reported speed is below 10⁻⁷ and the rule is on (3.4), at each update [SM-13d]:
+In each frame's sight update (6.6), while the rule is on (3.4), before the sight's targets (6.2), when the stalker's
+reported speed (6.1) is below 10⁻⁷ [SM-13d, SM-19e]:
 
 - not turning: let the side be given by sin(body heading − head heading) > 0 (then the limit is
   `max_right_torso_angle`) or not (`max_left_torso_angle`); if the head is within that limit of the body, the body
@@ -374,7 +381,7 @@ When the stalker's reported speed is below 10⁻⁷ and the rule is on (3.4), at
 - turning: when the body heading is within 0.001 of the head target, turning stops (body target = body heading);
   else the body target is the head target.
 
-While moving, turning stops [SM-13d]. A path-direction sight then sets the body target again (6.2) [SM-13b].
+While the reported speed is at least 10⁻⁷, turning stops [SM-13d]. A path-direction sight then sets the body target again (6.2) [SM-13b].
 
 ### 6.4 Each frame (static)
 
@@ -391,17 +398,107 @@ the creature update's yaw, `sav` 7.4.1), normalised, and the pitches 0 [SM-15].
 
 ### 6.5 Bones (static)
 
-The bones named by `bone_head`, `bone_shoulder` and `bone_spin` are turned after the animation by Δ = (head heading +
-an extra heading from the stalker's aiming, **unestablished**, zero when inactive) − body heading, normalised, and
-by the head pitch (plus the extra pitch) [SM-14]:
+Matrices follow `docs/formats/skeletal-motions.md`'s row-vector convention (a point **p** goes to [**p** 1] · *M*;
+row 3 the translation) and its bone callbacks (5.5); the current matrix *T* = *L* · *T*(parent) of a bone, in model
+space, is `docs/behavior/motion-playback.md` 7.3's. The checks SM-14b … SM-14m are those of
+`checks/stalker-movement/i2019/checks.py` in the dirty workspace.
 
-| Flag *A* of the running sight | Head bone (heading, pitch share) | Shoulder and spine bones (each) |
+**Set-up.** When the stalker's motion state is reloaded with the partition mask (`docs/behavior/stalker-motions.md`
+3.1, under its two conditions), right after the mask is made, the bones named by `bone_head`, `bone_shoulder` and
+`bone_spin` each get a bone callback in follow mode (`docs/behavior/head-bone-turning.md` 1: the bone's current matrix is first computed
+from the motions, then the callback changes it), with the stalker as its subject; `bone_head` gets the **head
+callback**, `bone_shoulder` and `bone_spin` the same **spine callback** [SM-14b, SM-14c]. Nothing else installs
+these callbacks [SM-14d]. The partition mask does not limit them: the mask is only made in the same step; neither
+the set-up nor the callbacks read it [SM-14d], and a bone's callback runs whenever the bone's matrix is computed,
+whatever motions play on its partition (head-bone-turning 5). In the novice model `actors\novice\green_stalker_2`
+(with `actors\stalker_animation`) the bones are `bip01_spine1` (spine), `bip01_spine2` (shoulder) and `bip01_head`,
+each an ancestor of the next (`bip01_neck` between the last two), all four in the partition `torso`, not `head`
+[SM-1b, SM-14l]. Whether other code later replaces these callbacks (for example a dead body's physics) is
+**unestablished**.
+
+**Angles.** Each run of either callback computes, with Δ = (head heading + an extra heading from the stalker's aiming,
+**unestablished**, zero when inactive) − body heading, normalised, and *p* = (the recorded head pitch below + the
+extra pitch), normalised [SM-14, SM-14e]:
+
+- the heading angle *u* = −Δ · *s*ₕ, normalised, and the pitch angle *v* = −*p* · *s*ₚ, normalised, with the shares
+  *s*ₕ, *s*ₚ of this table [SM-14, SM-14e]:
+
+| Flag *A* of the running sight | Head bone (*s*ₕ, *s*ₚ) | Shoulder and spine bones (each) |
 |---|---|---|
 | not set | 0.5, 1 | 0.25, 0 |
 | set, or no sight running | 0, 0 | 0.5, 0.5 |
 
-So the shares add up to one in heading and in pitch either way [SM-14]. The rotation is applied in the bone's own
-frame after its animated rotation (**believed** from the matrix order).
+So the shares add up to one in heading and in pitch either way [SM-14].
+
+The head heading and the body heading are the current ones of 6.4 at the moment the callback runs. The pitch is not
+read from the head's current pitch directly but from the stalker's **recorded state**: at each of its updates
+(**believed** the update of the conventions) the stalker records the server time with its body heading, head heading
+and head pitch (and its position) [SM-14f]; in its client update (stalker-motions 3.2, through the general client
+update of creatures) the recorded pitch is taken at the server time less 50 ms: when the newest record is older than
+that, or there is only one, the newest record's pitch; otherwise, for the last pair of consecutive records whose
+times enclose it, the earlier pitch plus the fraction of the time between them (1 when their times are equal) times
+their difference (brought into [−π, π] by one 2π step); when no pair encloses it the pitch stays as it was [SM-14g].
+So the bones' pitch follows the head pitch of 6.4 late (by 50 ms and the spacing of the records), while their
+heading does not lag.
+
+**The turn.** From *u* and *v* the callback builds the rotation *R* = *X*(*v*) · *Y*(*u*), with the rows
+[SM-14h, SM-14i]:
+
+| | *X*(*v*) | *Y*(*u*) |
+|---|---|---|
+| row 0 | (1, 0, 0) | (cos *u*, 0, sin *u*) |
+| row 1 | (0, cos *v*, −sin *v*) | (0, 1, 0) |
+| row 2 | (0, sin *v*, cos *v*) | (−sin *u*, 0, cos *u*) |
+
+and replaces the bone's current matrix *T* (as computed from the motions) by *T*′: rows 0 – 2 of *T*′ are the
+3 × 3 product (rows 0 – 2 of *T*) · *R*, row 3 (the position) is *T*'s, and column 3 is (0, 0, 0, 1) [SM-14j]. So the
+rotation is applied after the bone's animated matrix, about the axes of the model (x, then the vertical y), centred
+on the bone's own position: the pitch turns about the model's x axis first, the heading about the model's y axis
+after it. (The trader's head callback of head-bone-turning 4 is another rule: it multiplies on the other side, about
+the bone's own x axis, and has no pitch.)
+
+Signs: the model's +z axis turned by *R* points at heading −*u* = Δ · *s*ₕ and pitch −*v* = *p* · *s*ₚ in the
+conventions' terms (pitch positive down); the stalker's world rotation (6.4) maps a model direction of heading *d* to
+the world heading body heading + *d* [SM-14k]. So a positive Δ turns the bones toward the head's heading, and a
+positive pitch turns them down.
+
+**Along the chain.** The bones' children are computed after them from their turned matrices (head-bone-turning 4),
+so the turns accumulate: the head bone's rotation is its animated rotation · *R*(spine) · *R*(shoulder) · *R*(head),
+each spine turn also moving the bones below it about that bone's position [SM-14m]. Because each *R* pitches before it
+heads, the composed turn is not exactly a heading of Δ and a pitch of *p*: for Δ = 0.6 and *p* = 0.3 the model's +z
+axis through the three turns points at heading 0.6131 and pitch 0.2862 with flag *A* not set, and heading 0.6102 and
+pitch 0.2931 with it set. In `green_stalker_2` with `norm_idle_0`, `norm_torso_0_idle_1` and `head_idle_0` at
+*t* = 0, the head bone at (0.0475, 1.5853, −0.0182) in model space moves to (0.0523, 1.5853, −0.0247) (*A* not set)
+or (0.0810, 1.5731, 0.0404) (*A* set) [SM-14m].
+
+### 6.6 Order within a frame; movement disabled (static)
+
+The stalker's frame update runs, in this order [SM-19c, SM-19d]:
+
+1. The walking step (6.1), when the stalker is alive and locally controlled (**believed**: every stalker of a
+   single-player game is) [SM-19c].
+2. When it is alive, the **sight update**: the standing torso rule (6.3), then the sight type's targets (6.2). While
+   the rule is off (3.4) neither runs, and the head and body targets stay as they were set [SM-19e].
+3. The turning step (6.4), with *dt* the time since the previous frame update (whole milliseconds × 0.001) [SM-19d].
+
+While movement is disabled (X 4.2):
+
+- The update (3.1) does nothing. The working and current states (body, movement type, mental state), the speed and
+  body turn rate of 3.4, the head turn rate and the torso rule's on/off keep the values of the last update with
+  movement enabled; disabling and enabling write none of them [SM-19, SM-6]. A request made meanwhile (a movement type
+  stand, say) takes effect only at the first update after movement is enabled again [SM-19, SM-6].
+- The walking step does not move the stalker and sets its reported speed to 0 in every frame (6.1) [SM-19b]. The
+  walking step comes first in the frame, so every sight update after movement is disabled sees a reported speed of 0:
+  the torso rule (6.3) applies, turning the body toward the head's heading when the head is beyond the side's limit,
+  at the body turn rate in force [SM-19b, SM-19d, SM-13d]. CH-11's speed is taken from the reported speed (0 when
+  that is below 10⁻⁷), so the stalker's legs are still [SM-19b].
+- The torso rule's on/off is written by the current-state step (3.4) at each update with movement enabled (on, or off
+  by the free stop-to-turn rule), switched on by the sight's reinitialisation, and otherwise only by a pair of the
+  stalker's functions that switch it off and later restore it (**unestablished** when they run) [SM-19f, SM-8]. So
+  while movement is disabled it stays on, unless the last update with movement enabled stopped the stalker to turn;
+  then neither the torso rule nor the sight request runs until movement is enabled again [SM-19e, SM-19f].
+- Nothing else sets the speeds to 0 meanwhile; the movement's reinitialisation sets the reported speed and the speed
+  of 3.4 to 0 [SM-19, SM-19b].
 
 ## 7. Worked example: a novice at the beginners' village campfire
 
@@ -447,22 +544,33 @@ SM-18, SM-17e].
    the seat. Which pair wins depends on the stalker's starting heading and the level graph (**unestablished** here).
 4. Walking: on 0x8000008a points at 1.1 m/s, body turn rate π/4; on a stand point it first turns (3.4). The sight
    (path direction) keeps head and body targets on each segment's heading.
-5. As soon as its level vertex is the seat, the scheme's "wait" sets movement type stand: speed 0 at once, so the
-   stalker stops where it entered the seat's cell, the 0.7 m square around the seat (the scheme's test is on the
-   vertex; **believed**: the test runs at the planner's update, CH-17) [SM-6, SM-8].
-6. Seated: head target heading of *dir* (about 180°, toward *pp*), pitch 0, at π/2 per second; since the path ended
-   along the desired direction the body already faces close to it, and the torso rule turns the body only if the head
-   is more than 45° or 30° (by side) off; flag *A* is set, so the shoulder and spine bones carry the head's turn,
-   half each (6.5).
+5. As soon as its level vertex is the seat, the scheme's "wait" sets its seated state with the state manager's
+   `set_state`; leaving a moving state for a stand state disables movement there, and the state manager's stand
+   action then requests movement type stand without enabling movement (measured) [SM-19g]. The update no longer runs
+   (6.6): the stand is not applied, the speed of 3.4 stays 1.1 m/s and the current movement type walk, the body turn
+   rate π/4 and the head turn rate π/2 (when it was walking on a 0x8000008a point) [SM-19, SM-8, SM-8b, SM-4]. From
+   the next walking step the stalker does not move and reports speed 0, so it stops where it entered the seat's cell,
+   the 0.7 m square around the seat, mid-path (the scheme's test is on the vertex; **believed**: the test runs at the
+   planner's update, CH-17) [SM-19b].
+6. Seated: the body faces its last walking heading (the path's heading where it stopped, not necessarily the desired
+   direction); head target heading of *dir* (about 180°, toward *pp*), pitch 0, at π/2 per second, set at each frame
+   by the sight update while the torso rule is on, which it is unless the last update before the seat stopped the
+   stalker to turn (3.4) [SM-19e, SM-19f]. With the reported speed 0 the torso rule applies: when the head is more
+   than 45° or 30° (by side) off the body, the body turns toward the head's heading at π/4 per second (6.3, 6.4);
+   flag *A* is set, so the shoulder and spine bones carry the head's remaining turn, half each (6.5) [SM-19b,
+   SM-13d].
 
 ## 8. Unestablished and believed
 
 - Which of the 0x4000… entries' bit means backward, and why they exist (2).
 - The look-around rules of the sight types 5, 6 and 8 (6.2); the state that suspends the per-frame turning (6.4); the
-  extra aiming heading and pitch of the bones (6.5); the frame of the bone rotation (6.5).
+  extra aiming heading and pitch of the bones (6.5); whether other code replaces the bones' callbacks (6.5); which
+  update records the stalker's state (6.5, **believed** the update of the conventions).
 - The point placement of the straight walk (5.4); that points have height 0 while the path is built and that the
   tangent point of a radius-0 circle is exactly its centre (5.4); the comparison choosing a corner position (5.2).
 - That the frame update runs every rendered frame (conventions); the spawn heading's source field (6.4).
+- That every stalker of a single-player game is locally controlled, so that its walking step runs (6.6); when the
+  pair of the stalker's functions that switch the torso rule off and restore it run (6.6).
 - Patrol paths' extrapolation flag and the game and patrol pipelines (CH-9).
 - The states of an active body in which a stalker that reached its path's last point keeps moving (6.1).
 - The point toward which `action_kill_if_player_on_the_path` builds its path (CH-18), and whether a build from a
@@ -471,17 +579,18 @@ SM-18, SM-17e].
 
 ## Provenance
 
-- Date: 2026-11-28, revised 2026-12-02. Edition: S.T.A.L.K.E.R.: Shadow of Chernobyl, Russian edition (GOG); binary `bin\xrGame.dll`
+- Date: 2026-11-28, revised 2026-12-02 (three times). Edition: S.T.A.L.K.E.R.: Shadow of Chernobyl, Russian edition (GOG); binary `bin\xrGame.dll`
   (6,246,400 bytes).
 - Data examined: the winning copies of `config\`, `scripts\` and `spawns\all.spawn` as extracted for the approved
   `pda-scope` (`config\creatures\m_stalker.ltx`, `xr_kamp`, `state_lib`, `state_mgr_movement`, `state_mgr_bodystate`,
-  `state_mgr_mental`, `state_mgr_direction`, `lua_help.script`), `levels\l01_escape\level.ai`, the patrol paths of
+  `state_mgr_mental`, `state_mgr_direction`, `state_mgr`, `lua_help.script`), `levels\l01_escape\level.ai`, the patrol paths of
   `all.spawn`, the record `esc_lager1`.
 - Analysis: static analysis of `bin\xrGame.dll` (the full headless Ghidra decompilation made for earlier approved
   specifications, read-only headless instruction listings, run-time type information, initial values read from the
   file): the stalker's movement set-up, reload, update, travel table, path pipeline, detail path building, walking,
-  sight control, per-frame turning, bone callbacks and spawn. No debugging or execution; the game was not run.
-- Checks: `checks/stalker-movement/checks.py` (with the `stalker-planner`, `characters-scope` and `script-api-level`
+  sight control, per-frame turning, the stalker's frame update and the enabling and disabling of movement, bone
+  callbacks and spawn. No debugging or execution; the game was not run.
+- Checks: `checks/stalker-movement/checks.py` and `checks/stalker-movement/i2019/checks.py` (with the `stalker-planner`, `characters-scope` and `script-api-level`
   helpers), run with `python3 -I`; all pass.
 - No leaked source code, derived projects or third-party documentation of the engine were used. The turn–straight–turn
   construction is the generic shortest-path curve for a vehicle with a minimum turning radius (Dubins, 1957), used
