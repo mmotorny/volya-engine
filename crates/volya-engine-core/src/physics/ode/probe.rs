@@ -592,6 +592,9 @@ mod tests {
             level: true,
             bodies: false,
             pass_through: (false, pass),
+            characters: (None, None),
+            respaced: None,
+            capped: None,
         };
         p.record(Recording::Sum);
         for d in [0.1, 0.2] {

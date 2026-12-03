@@ -337,7 +337,18 @@ pub struct Reaction {
     pub touch: bool,
     /// The contacts the rules handled as made (`assist` 3.3).
     pub made: u32,
+    /// The capped joints the player's restrictor cylinders made, each
+    /// multiplying the step's traction by
+    /// [`CAPPED_TRACTION`] (player-body-contacts.md 3.5).
+    pub capped: u32,
+    /// A creature's contact with another character body cleared its
+    /// obstacle contact (character-bodies.md 4.1).
+    pub characters: bool,
 }
+
+/// The traction factor of a capped joint of the player's restrictor
+/// cylinders (player-body-contacts.md 3.5).
+pub const CAPPED_TRACTION: f32 = 0.1;
 
 /// One contact of a step after the player's rules.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -430,6 +441,11 @@ pub struct PlayerBody {
     /// "blocked" flag and its contacts handled as made (`assist` 3.2, 3.3).
     world_blocked: bool,
     world_made: u32,
+    /// The latest world step's traction factor and obstacle clearing
+    /// ([`Reaction`]), for the next step: the world steps after the
+    /// movement step it meets (TODO(#1041)).
+    world_traction: f32,
+    world_obstacle_cleared: bool,
     /// The ground point (`assist` 3.3): the last one stored.
     ground_point: Vec3,
     /// The recorded position (`assist` 3.2 item 4, 3.3).
@@ -494,6 +510,8 @@ impl PlayerBody {
             touch_previous: false,
             world_blocked: false,
             world_made: 0,
+            world_traction: 1.0,
+            world_obstacle_cleared: false,
             // `assist` 3.3: unestablished before the first ground contact
             // and the first recording; zeros (our choice: the memory held
             // zeros, the case of `assist` 5 consistent with the original's
@@ -615,6 +633,7 @@ impl PlayerBody {
             blocked: self.contacts_blocked,
             traction: self.step.traction,
             climbing: self.climbing,
+            airborne: self.airborne,
         }
     }
 
@@ -632,6 +651,8 @@ impl PlayerBody {
         self.touch |= reaction.touch;
         self.world_blocked |= reaction.blocked;
         self.world_made += reaction.made;
+        self.world_traction *= CAPPED_TRACTION.powi(reaction.capped as i32);
+        self.world_obstacle_cleared |= reaction.characters;
     }
 
     /// The drive force the movement layer computed for the step begun
@@ -712,7 +733,7 @@ impl PlayerBody {
         let ground = (self.contacts.iter())
             .max_by(|p, q| p.generated_normal[1].total_cmp(&q.generated_normal[1]))
             .copied();
-        let obstacle = moving
+        let obstacle = (moving && !self.world_obstacle_cleared)
             .then(|| {
                 self.contacts.iter().min_by(|p, q| {
                     horizontal_dot(p.generated_normal, a)
@@ -736,7 +757,7 @@ impl PlayerBody {
             ground: ground.map(|c| c.generated_normal),
             walkable: ground.is_some_and(|c| c.generated_normal[1] > WALKABLE_NORMAL_Y),
             obstacle: obstacle.map(|c| c.generated_normal),
-            traction: out.traction,
+            traction: out.traction * self.world_traction,
             step_assist: self.step_assist,
             rules_step_assist,
             blocked,
@@ -814,6 +835,8 @@ impl PlayerBody {
         self.touch_previous = std::mem::take(&mut self.touch);
         self.world_blocked = false;
         self.world_made = 0;
+        self.world_traction = 1.0;
+        self.world_obstacle_cleared = false;
         // 6.4: contacts here are those with collision force (our reading of
         // "no contact at all": pass-through contacts do not count).
         let had_contact = !self.contacts.is_empty();
@@ -1281,6 +1304,8 @@ pub struct WorldStep {
     pub blocked: bool,
     pub traction: f32,
     pub climbing: bool,
+    /// The body is airborne (6.4).
+    pub airborne: bool,
 }
 
 /// A contact of the player's shape with a movable body after the

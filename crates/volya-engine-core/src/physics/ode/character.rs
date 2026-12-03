@@ -1,36 +1,43 @@
 // SPDX-FileCopyrightText: 2026 Maksym Motorny
 // SPDX-License-Identifier: BSD-3-Clause
 
-//! The player's body as an object of the physics world
-//! (docs/behavior/physics-contacts.md 5, 7): class 0x4 | 0x10, its four
-//! shapes (bottom sphere, torso cylinder, head sphere, outer sphere;
-//! level-cform.md 5.1) meeting the movable bodies, the outer sphere's
-//! contacts only setting "blocked" (player-body-contacts.md 6), the others
-//! under the player's rules (player-body-contacts.md 2.2) made joints of the player's body
-//! and the movable one; every contact with a movable body reaching the rules
-//! sets the touch flag (step-assistance-movable-bodies.md 2.1); the torso
-//! cylinder's by the game's cylinder–box and cylinder–sphere colliders
-//! (physics-contacts.md 4.3). Its object box also reaches its three
-//! restrictor cylinders (player-body-contacts.md 1.2), whose contacts are
-//! not made here (TODO(#1716)).
+//! A character body as an object of the physics world: the player's
+//! (docs/behavior/physics-contacts.md 5, 7) or another creature's
+//! (docs/behavior/character-bodies.md 4, cited as `cb`): class 0x4 | 0x10,
+//! its four shapes (bottom sphere, torso cylinder, head sphere, outer
+//! sphere; level-cform.md 5.1) meeting the movable bodies and the other
+//! character bodies, the outer sphere's contacts only setting "blocked"
+//! (player-body-contacts.md 6, cited as `pbc`), the others under the
+//! body's rules (`pbc` 2.2) made joints of the two bodies; every contact
+//! with a movable body reaching the rules sets the touch flag
+//! (step-assistance-movable-bodies.md 2.1); the torso cylinder's by the
+//! game's cylinder–box and cylinder–sphere colliders (physics-contacts.md
+//! 4.3). A contact between two character bodies goes through both bodies'
+//! rules (`pbc` 3.4). Another creature's callback then zeroes the friction
+//! while its body moves or is airborne, and between character bodies sets
+//! its touch flag and clears its obstacle contact (`cb` 4.1). The player's
+//! body also carries its three restrictor cylinders (`pbc` 1.1, 1.2, 3.5),
+//! met by the other creatures' bodies by their spacing types ([`Spacing`]).
 //!
-//! The player's body is the movement's own solver
+//! A character body is the movement's own solver
 //! (docs/architecture/simulation.md), so in the library it is a stand-in
-//! body of the player's mass that never turns, placed at each world step
-//! where the movement step began, at the velocity it left, without
-//! gravity: the movable body receives the reaction, and the change the
-//! contacts made to the stand-in's velocity goes back to the player's body
-//! ([`crate::collision::body::PlayerBody::react`]). The player's level
-//! contacts stay the movement's (none here meets the level).
+//! body of its mass that never turns, placed at each world step where its
+//! movement step began, at the velocity it left, without gravity: the
+//! other body receives the reaction, and the change the contacts made to
+//! the stand-in's velocity goes back to the character's body
+//! ([`crate::collision::body::PlayerBody::react`]). Its level contacts
+//! stay the movement's (none here meets the level).
 
 use super::collide::{Draft, Geom, bounds_of};
 use super::probe::{KeptBody, limit_linear};
-use super::{BodyId, DMass, DxBody, GroupId, Grouped, OdeSolver, Real, STEPPING};
+use super::{
+    BodyId, Contact, ContactKind, DMass, DxBody, GroupId, Grouped, OdeSolver, Real, STEPPING,
+};
 use crate::collision::body::{
     self, OUTER_HEIGHT, OUTER_RADIUS, Reaction, Shape as Part, WorldStep,
 };
 use crate::collision::geometry::{Vec3, add, scale, sub};
-use crate::physics::contacts::{self, Bounds, Class};
+use crate::physics::contacts::{Bounds, Class};
 use crate::physics::shell::Shape;
 use crate::physics::{Kind, Object, Params};
 
@@ -47,9 +54,60 @@ unsafe extern "C" {
 
 /// The stand-in's inertia is its sphere's times this: it does not turn.
 const STIFF_INERTIA: f32 = 1e8;
-/// The outer sphere's position among the shapes.
+/// The outer sphere's position among the shapes, then the restrictor
+/// cylinders' of kinds 0, 1, 2.
 const OUTER: usize = 3;
+const CYLINDERS: usize = 4;
 const PARTS: [Part; 3] = [Part::Bottom, Part::Torso, Part::Head];
+
+/// The spacing types (`pbc` 3.5).
+pub const SPACING_STALKER: u8 = 0;
+/// The type the kind-0 rule switches a stalker to.
+pub const SPACING_HELD: u8 = 1;
+pub const SPACING_MEDIUM_MONSTER: u8 = 2;
+pub const SPACING_NONE: u8 = 3;
+pub const SPACING_ACTOR: u8 = 4;
+/// The kind-0 rule's radius factor and greatest depth (`pbc` 3.5).
+const KIND_ZERO_FACTOR: f32 = 1.5;
+const KIND_ZERO_DEPTH: f32 = 0.05;
+
+/// A character body's spacing (`pbc` 3.5): its spacing type and requested
+/// type, its body radius field and its setting (off for stalkers' bodies,
+/// on for every other creature's, the player's included).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Spacing {
+    pub kind: u8,
+    pub requested: u8,
+    pub radius: f32,
+    pub setting: bool,
+}
+
+impl Spacing {
+    /// The player's: type 4, its setting on.
+    pub const ACTOR: Self = Self {
+        kind: SPACING_ACTOR,
+        requested: SPACING_ACTOR,
+        radius: 0.0,
+        setting: true,
+    };
+
+    /// `pbc` 3.5's kind-0 rule for this other creature's body, the kind-0
+    /// cylinder of `radius`, a contact of `depth`. The second branch's
+    /// 0.825 is taken as the first's 1.5 × the kind-0 radius
+    /// (TODO(#2023)).
+    pub fn kind_zero_rule(&mut self, radius: f32, depth: f32) {
+        let limit = KIND_ZERO_FACTOR * radius;
+        if self.kind == SPACING_STALKER && self.radius < limit {
+            self.kind = SPACING_HELD;
+            self.requested = SPACING_HELD;
+        } else if self.kind == SPACING_HELD && self.radius > limit {
+            self.requested = SPACING_STALKER;
+            if depth <= KIND_ZERO_DEPTH {
+                self.kind = SPACING_STALKER;
+            }
+        }
+    }
+}
 
 /// The player's three restrictor cylinders (player-body-contacts.md 1.1):
 /// vertical, of the `length` `E.y` of the box the body was made with,
@@ -85,6 +143,9 @@ pub struct OdeCharacter {
     bounds: Option<Bounds>,
     /// Its restrictor cylinders, in single play.
     restrictors: Option<Restrictors>,
+    /// Another creature's body, not the player's (`cb` 4.1).
+    creature: bool,
+    spacing: Spacing,
     /// The solving's change to the stand-in's velocity, whether a contact
     /// set "blocked", the touch flag and the contacts the rules handled as
     /// made, since last taken.
@@ -99,6 +160,16 @@ pub struct OdeCharacter {
 impl OdeSolver {
     /// The player's body of mass `mass` in a group of its own.
     pub fn add_character(&mut self, mass: f32) -> OdeCharacter {
+        self.add_character_body(mass, false, Spacing::ACTOR)
+    }
+
+    /// Another creature's body of mass `mass` and spacing `spacing` in a
+    /// group of its own (`cb` 4).
+    pub fn add_creature(&mut self, mass: f32, spacing: Spacing) -> OdeCharacter {
+        self.add_character_body(mass, true, spacing)
+    }
+
+    fn add_character_body(&mut self, mass: f32, creature: bool, spacing: Spacing) -> OdeCharacter {
         let group = self.add_group();
         let g = self.group_mut(group.0);
         let mut m = DMass::default();
@@ -125,6 +196,8 @@ impl OdeSolver {
             geoms: Vec::new(),
             bounds: None,
             restrictors: None,
+            creature,
+            spacing,
             reaction: Reaction::default(),
             kept: 0,
             bonce: None,
@@ -141,6 +214,11 @@ impl OdeCharacter {
 
     pub fn body(&self) -> BodyId {
         self.body
+    }
+
+    /// Its spacing as it stands (`pbc` 3.5; `cb` 4.3).
+    pub fn spacing(&self) -> Spacing {
+        self.spacing
     }
 
     /// Its restrictor cylinders (player-body-contacts.md 1.1), which its
@@ -203,6 +281,7 @@ impl OdeCharacter {
             material: step.material,
             meets_level: false,
         };
+        self.spacing.radius = s.r;
         self.geoms = vec![
             geom(Shape::Sphere {
                 centre: c,
@@ -223,15 +302,27 @@ impl OdeCharacter {
                 radius: OUTER_RADIUS * s.r,
             }),
         ];
-        // player-body-contacts.md 1.2: the box of its collision space, the
-        // four shapes' and the restrictor cylinders'.
-        let cylinders = self.restrictors.iter().flat_map(|r| r.shapes(c));
-        self.bounds = cylinders
-            .map(|shape| contacts::bounds(&shape))
-            .fold(bounds_of(&self.geoms), |b, a| {
-                Some(b.map_or(a, |b| contacts::union(&a, &b)))
-            });
+        // `pbc` 1.1, 1.2: the restrictor cylinders, in the same space, not
+        // meeting the level; the box of the space, all its shapes'. Their
+        // material is unestablished: index 0, the shapes' when made
+        // (TODO(#2023)).
+        if let Some(r) = self.restrictors {
+            self.geoms.extend(r.shapes(c).map(|shape| Geom {
+                shape,
+                body: Some(self.body),
+                material: 0,
+                meets_level: false,
+            }));
+        }
+        self.bounds = bounds_of(&self.geoms);
         self.step = Some(step);
+    }
+
+    /// No movement step met: no shapes until the next is set.
+    pub fn clear_step(&mut self) {
+        self.step = None;
+        self.geoms.clear();
+        self.bounds = None;
     }
 
     /// The contacts with movable bodies its rules kept since it was made
@@ -279,19 +370,114 @@ impl Grouped for OdeCharacter {
         out.extend_from_slice(&self.geoms);
     }
 
-    /// The outer sphere's callback (player-body-contacts.md 6): no contact, the
-    /// step "blocked".
-    fn geometry_contact(&mut self, geom: usize, _: bool, d: &mut Draft) {
+    fn spacing(&self) -> Option<Spacing> {
+        Some(self.spacing)
+    }
+
+    fn set_spacing(&mut self, spacing: Spacing) {
+        self.spacing = spacing;
+    }
+
+    /// The outer sphere's callback (`pbc` 6): no contact, the step
+    /// "blocked". A restrictor cylinder's (`pbc` 3.5): not made unless
+    /// both geometries are on character bodies; then the kind-0 rule for
+    /// the kind-0 cylinder, and not made unless the other creature's type
+    /// is the cylinder's kind (the cylinder's callback only marks a
+    /// contact not made, TODO(#2023)).
+    fn geometry_contact(&mut self, geom: usize, first: bool, d: &mut Draft) {
         if geom == OUTER {
             d.made = false;
             self.reaction.blocked = true;
         }
+        let (Some(r), Some(k)) = (self.restrictors, geom.checked_sub(CYLINDERS)) else {
+            return;
+        };
+        let other = if first {
+            d.characters.1
+        } else {
+            d.characters.0
+        };
+        let Some(mut other) = other.filter(|_| d.bodies) else {
+            d.made = false;
+            return;
+        };
+        if k == 0 {
+            let before = other;
+            other.kind_zero_rule(r.radii[0], d.contact.depth);
+            if other != before {
+                d.respaced = Some(other);
+            }
+        }
+        if usize::from(other.kind) != k {
+            d.made = false;
+        }
     }
 
-    /// The player's rules (player-body-contacts.md 2.2; physics-contacts.md 5: the
-    /// normal points towards the player's shape when it is the first
-    /// geometry), every contact of its shapes, made or not, reaching them.
+    /// The body's rules (`pbc` 2.2; physics-contacts.md 5: the normal
+    /// points towards its shape when it is the first geometry), every
+    /// contact of its shapes, made or not, reaching them; the player's
+    /// restrictor cylinders' contacts handled apart (`pbc` 1.3, 3.5);
+    /// another creature's additions after its rules (`cb` 4.1).
     fn object_contact(&mut self, geom: usize, first: bool, d: &mut Draft) {
+        if geom >= CYLINDERS {
+            self.cylinder_contact(first, d);
+            return;
+        }
+        self.rules(geom, first, d);
+        if self.creature {
+            self.creature_additions(d);
+        }
+    }
+}
+
+impl OdeCharacter {
+    /// `pbc` 3.5: the player's object callback on a restrictor cylinder's
+    /// contact: "blocked" and friction 0; one still made with a creature
+    /// whose setting is off becomes a capped joint on the player's body
+    /// alone (the other side the fixed world, its normal towards the
+    /// player) and is marked not made, the traction × 0.1; none reaches
+    /// the rules.
+    fn cylinder_contact(&mut self, first: bool, d: &mut Draft) {
+        self.reaction.blocked = true;
+        d.contact.surface.mu = 0.0;
+        let other = if first {
+            d.characters.1
+        } else {
+            d.characters.0
+        };
+        if d.made && other.is_some_and(|o| !o.setting) {
+            let n = d.contact.normal;
+            let contact = Contact {
+                kind: ContactKind::Special,
+                normal: if first { n } else { scale(n, -1.0) },
+                ..d.contact
+            };
+            d.capped = Some((first, contact));
+            d.made = false;
+            self.reaction.capped += 1;
+        }
+    }
+
+    /// `cb` 4.1: another creature's callback after its rules: friction 0
+    /// while its body moves or is airborne (a jump is never in progress
+    /// for its body); between two character bodies, its touch flag set and
+    /// its obstacle contact cleared.
+    fn creature_additions(&mut self, d: &mut Draft) {
+        let Some(step) = &self.step else {
+            return;
+        };
+        if step.moving || step.airborne {
+            d.contact.surface.mu = 0.0;
+        }
+        if d.bodies && d.characters.0.is_some() && d.characters.1.is_some() {
+            self.reaction.touch = true;
+            self.reaction.characters = true;
+        }
+    }
+
+    /// `pbc` 2.2: the body's contact rules on a contact of its shape
+    /// `geom`.
+    fn rules(&mut self, geom: usize, first: bool, d: &mut Draft) {
         let Some(step) = &self.step else {
             return;
         };

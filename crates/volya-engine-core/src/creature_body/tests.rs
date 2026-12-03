@@ -80,11 +80,48 @@ impl Surroundings for Around {
         self.near
     }
 
-    fn joins(&mut self, centre: Vec3, _: Shapes) -> bool {
+    fn joins(&mut self, step: WorldStep) -> bool {
         self.tests += 1;
-        self.centres.push(centre);
+        self.centres.push(step.centre);
         self.joins_from.is_some_and(|n| self.tests >= n)
     }
+}
+
+/// The world's steps of a frame of `dt` while the body is active
+/// ([`CreatureBody::world_step`]), whole steps of `h`.
+fn steps(body: &mut CreatureBody, world: &CollisionWorld, dt: f32) {
+    for _ in 0..(dt / STEP).round() as u32 {
+        body.world_step(world);
+    }
+}
+
+/// A frame of `dt`: the walk, then the world's steps; the walk's position.
+fn walk(
+    body: &mut CreatureBody,
+    movement: &mut CreatureMovement,
+    world: &CollisionWorld,
+    around: &mut Around,
+    s: Stride,
+    aim: Option<&mut Aim>,
+    dt: f32,
+) -> Vec3 {
+    let p = body.walk(movement, around, s, aim, dt);
+    steps(body, world, dt);
+    p
+}
+
+/// A frame of `dt` of a standing creature: its drive, then the world's
+/// steps; its position after them when it drove.
+fn stand(
+    body: &mut CreatureBody,
+    movement: &mut CreatureMovement,
+    world: &CollisionWorld,
+    aim: Option<&mut Aim>,
+    dt: f32,
+) -> Option<Vec3> {
+    body.stand(movement, aim)?;
+    steps(body, world, dt);
+    Some(body.position())
 }
 
 /// A stride from `centre` to `target` at `velocity`, speed `speed`.
@@ -156,27 +193,30 @@ fn splits_the_try_into_sub_moves() {
 }
 
 #[test]
-fn joining_shapes_follow_the_stalker_box() {
+fn the_shapes_follow_the_stalker_box() {
     // 7: bottom sphere 0 … 0.7 m, torso 0.204898 … 1.401633 m, head
-    // sphere centre 1.45 m above the feet.
+    // sphere centre 1.45 m above the feet (the body centre 0.35 m above
+    // them).
     let s = stalker().shapes();
-    let [bottom, torso, head] = joining_shapes([0.0, 0.35, 0.0], s);
+    assert_eq!(s.r, 0.35);
+    let (torso_at, torso_half) = s.torso();
+    assert!((0.35 + torso_at - torso_half - 0.204_898).abs() < 1e-5);
+    assert!((0.35 + torso_at + torso_half - 1.401_633).abs() < 1e-5);
+    assert!((0.35 + s.h - 1.45).abs() < 1e-5);
+}
+
+#[test]
+fn the_spacing_follows_the_section_and_the_kind() {
+    // 1.1, 1.2: stalkers 0 with the setting off, monsters 3 unless
+    // `actor_restrictor` sets it; the body radius r.
+    let s = stalker().spacing(true);
     assert_eq!(
-        bottom,
-        Shape::Sphere {
-            centre: [0.0, 0.35, 0.0],
-            radius: 0.35
-        }
+        (s.kind, s.requested, s.radius, s.setting),
+        (0, 0, 0.35, false)
     );
-    let Shape::Cylinder { centre, height, .. } = torso else {
-        panic!("{torso:?}");
-    };
-    assert!((centre[1] - 0.5 * height - 0.204_898).abs() < 1e-5);
-    assert!((centre[1] + 0.5 * height - 1.401_633).abs() < 1e-5);
-    let Shape::Sphere { centre, .. } = head else {
-        panic!("{head:?}");
-    };
-    assert!((centre[1] - 1.45).abs() < 1e-5);
+    assert_eq!(stalker().spacing(false).kind, 3);
+    let boar = read("boar").unwrap().spacing(false);
+    assert_eq!((boar.kind, boar.radius, boar.setting), (2, 0.55, true));
 }
 
 #[test]
@@ -189,14 +229,30 @@ fn nothing_near_places_it_and_switches_the_body_off() {
     let centre = [0.01, 0.0, 0.0];
     let target = [0.03, 0.0, 0.0];
     let s = stride(centre, target, [1.8, 0.0, 0.0], 1.8);
-    let p = body.walk(&mut movement, &world, &mut around, s, None, 1.0 / 60.0);
+    let p = walk(
+        &mut body,
+        &mut movement,
+        &world,
+        &mut around,
+        s,
+        None,
+        1.0 / 60.0,
+    );
     assert_eq!(p, target);
     assert!(!body.active() && movement.placed);
     // 3.2 item 3: about the query centre; active: 2.5 m; then switched
     // off: 2 m.
     assert_eq!(around.asked[0], (centre, ACTIVE_GATHER_RADIUS));
     let s = stride(target, target, [0.0; 3], 1.8);
-    body.walk(&mut movement, &world, &mut around, s, None, 1.0 / 60.0);
+    walk(
+        &mut body,
+        &mut movement,
+        &world,
+        &mut around,
+        s,
+        None,
+        1.0 / 60.0,
+    );
     assert_eq!(around.asked[1].1, GATHER_RADIUS);
 }
 
@@ -208,7 +264,15 @@ fn a_successful_try_moves_it_and_switches_the_body_off() {
     let mut around = Around::new(true, None);
     let target = [0.03, 0.0, 0.0];
     let s = stride([0.0; 3], target, [1.8, 0.0, 0.0], 1.8);
-    let p = body.walk(&mut movement, &world, &mut around, s, None, 1.0 / 60.0);
+    let p = walk(
+        &mut body,
+        &mut movement,
+        &world,
+        &mut around,
+        s,
+        None,
+        1.0 / 60.0,
+    );
     assert!(close(p, target, 1e-6), "{p:?}");
     assert!(!body.active() && movement.placed);
     // The test at once and one sub-move's.
@@ -230,7 +294,7 @@ fn a_try_passes_through_the_level() {
     let mut around = Around::new(true, None);
     let target = [2.0, 0.5, 0.0];
     let s = stride([0.0, 0.5, 0.0], target, [1.8, 0.0, 0.0], 1.8);
-    let p = body.walk(&mut movement, &world, &mut around, s, None, 0.02);
+    let p = walk(&mut body, &mut movement, &world, &mut around, s, None, 0.02);
     assert!(close(p, target, 1e-5), "{p:?}");
     assert!(movement.placed && !body.active());
     // 2 m in sub-moves of r = 0.35: five, then 0.25 m; a joining test at
@@ -252,7 +316,16 @@ fn a_joined_try_drives_it_along_the_path() {
     for _ in 0..50 {
         let target = [p[0] + 1.8 * dt, 0.0, 0.0];
         let s = stride(p, target, [1.8, 0.0, 0.0], 1.8);
-        p = body.walk(&mut movement, &world, &mut around, s, Some(&mut aim), dt);
+        walk(
+            &mut body,
+            &mut movement,
+            &world,
+            &mut around,
+            s,
+            Some(&mut aim),
+            dt,
+        );
+        p = body.position();
         assert!(body.active() && !movement.placed);
     }
     // 1 s at 25 m/s² up to 1.8 m/s: about 1.8 − 0.065 m, along +x.
@@ -277,7 +350,15 @@ fn placed_the_drive_aims_from_the_feet_at_the_last_point() {
         current: 2,
     };
     let s = stride([0.0; 3], [0.0, 0.0, 0.1], [0.0, 0.0, 1.0], 1.0);
-    body.walk(&mut movement, &world, &mut around, s, Some(&mut aim), 0.02);
+    walk(
+        &mut body,
+        &mut movement,
+        &world,
+        &mut around,
+        s,
+        Some(&mut aim),
+        0.02,
+    );
     // 3.4: placed (as made): toward the last point from the feet; the
     // feet kept as the travel point and the current point as the index.
     assert!(close(body.acceleration, [0.0, 0.0, 1.0], 1e-6));
@@ -291,7 +372,7 @@ fn placed_the_drive_aims_along_the_current_segment() {
     let mut body = body_at([5.0, 0.0, 5.0]);
     let mut movement = CreatureMovement::default();
     let mut aim = path(&[[0.0, 0.0, 0.0], [3.0, 1.0, 4.0]]);
-    body.stand(&mut movement, &world, Some(&mut aim), 0.02);
+    stand(&mut body, &mut movement, &world, Some(&mut aim), 0.02);
     assert!(close(body.acceleration, [0.6, 0.0, 0.8], 1e-6));
     assert_eq!(body.speed_limit, 0.0, "standing: speed 0");
 }
@@ -307,7 +388,15 @@ fn not_placed_a_path_of_one_point_gives_no_direction() {
     let mut around = Around::new(true, Some(1));
     let mut aim = path(&[[4.0, 0.0, 0.0]]);
     let s = stride([0.0; 3], [0.02, 0.0, 0.0], [1.0, 0.0, 0.0], 1.0);
-    body.walk(&mut movement, &world, &mut around, s, Some(&mut aim), 0.02);
+    walk(
+        &mut body,
+        &mut movement,
+        &world,
+        &mut around,
+        s,
+        Some(&mut aim),
+        0.02,
+    );
     assert_eq!((body.acceleration, body.speed_limit), ([0.0; 3], 0.0));
     assert_eq!(movement.travel, Some([4.0, 0.0, 0.0]));
 }
@@ -318,7 +407,7 @@ fn without_path_points_no_direction() {
     let mut body = body_at([0.0; 3]);
     let mut movement = CreatureMovement::default();
     let mut aim = path(&[]);
-    body.stand(&mut movement, &world, Some(&mut aim), 0.02);
+    stand(&mut body, &mut movement, &world, Some(&mut aim), 0.02);
     assert_eq!((body.acceleration, body.speed_limit), ([0.0; 3], 0.0));
 }
 
@@ -437,7 +526,7 @@ fn the_first_drive_keeps_the_feet_unless_it_has_no_path_points() {
     let mut movement = CreatureMovement::default();
     assert!(movement.placed && movement.travel.is_none());
     let mut aim = path(&[[0.0; 3], [8.0, 0.0, 0.0]]);
-    body.stand(&mut movement, &world, Some(&mut aim), 0.02);
+    stand(&mut body, &mut movement, &world, Some(&mut aim), 0.02);
     assert_eq!(movement.travel, Some(feet));
     assert!(!movement.placed);
     // A first drive without path points clears "placed" and leaves the
@@ -445,13 +534,13 @@ fn the_first_drive_keeps_the_feet_unless_it_has_no_path_points() {
     // (our choice for the unestablished reach).
     let mut body = body_at([5.0, 0.0, 1.0]);
     let mut movement = CreatureMovement::default();
-    body.stand(&mut movement, &world, Some(&mut path(&[])), 0.02);
+    stand(&mut body, &mut movement, &world, Some(&mut path(&[])), 0.02);
     assert!(!movement.placed && movement.travel.is_none());
     let mut aim = Aim {
         points: vec![[0.0; 3], [4.0, 0.0, 0.0], [8.0, 0.0, 0.0]],
         current: 0,
     };
-    body.stand(&mut movement, &world, Some(&mut aim), 0.02);
+    stand(&mut body, &mut movement, &world, Some(&mut aim), 0.02);
     let travel = movement.travel.unwrap();
     assert_eq!((aim.current, movement.index), (1, 1));
     assert!(
@@ -525,7 +614,15 @@ fn not_placed_the_drive_follows_the_search_and_sets_the_current_point() {
     let mut around = Around::new(true, Some(1));
     let mut aim = path(&[[0.0, 0.0, 0.0], [4.0, 0.0, 0.0], [8.0, 0.0, 0.0]]);
     let s = stride([5.0, 0.0, 1.0], [5.03, 0.0, 1.0], [1.5, 0.0, 0.0], 1.5);
-    body.walk(&mut movement, &world, &mut around, s, Some(&mut aim), 0.02);
+    walk(
+        &mut body,
+        &mut movement,
+        &world,
+        &mut around,
+        s,
+        Some(&mut aim),
+        0.02,
+    );
     // The foot (5, 0, 0) on segment 1: the current point 1; the direction
     // x̂ + 0.5·(−ẑ), made unit.
     assert_eq!((aim.current, movement.index), (1, 1));
@@ -543,7 +640,7 @@ fn a_standing_creature_moves_only_with_an_active_body() {
     let mut movement = CreatureMovement::default();
     let mut p = None;
     for _ in 0..60 {
-        p = body.stand(&mut movement, &world, None, 0.02);
+        p = stand(&mut body, &mut movement, &world, None, 0.02);
     }
     let p = p.unwrap();
     assert!(
@@ -553,8 +650,8 @@ fn a_standing_creature_moves_only_with_an_active_body() {
     // Placed and switched off: no drive.
     let mut around = Around::new(false, None);
     let s = stride(p, [0.1, 0.0, 0.0], [1.0, 0.0, 0.0], 1.0);
-    body.walk(&mut movement, &world, &mut around, s, None, 0.02);
-    assert_eq!(body.stand(&mut movement, &world, None, 0.02), None);
+    walk(&mut body, &mut movement, &world, &mut around, s, None, 0.02);
+    assert_eq!(stand(&mut body, &mut movement, &world, None, 0.02), None);
 }
 
 #[test]
@@ -567,14 +664,22 @@ fn standing_on_a_path_holds_it_in_place() {
     for _ in 0..20 {
         let p = body.position();
         let s = stride(p, add(p, [0.04, 0.0, 0.0]), [2.0, 0.0, 0.0], 2.0);
-        body.walk(&mut movement, &world, &mut around, s, Some(&mut aim), 0.02);
+        walk(
+            &mut body,
+            &mut movement,
+            &world,
+            &mut around,
+            s,
+            Some(&mut aim),
+            0.02,
+        );
     }
     assert!(body.velocity()[0] > 1.0);
     // Not "placed": direction 0 (the search still runs); the floor's
     // friction stops it.
     let start = body.position();
     for _ in 0..50 {
-        body.stand(&mut movement, &world, Some(&mut aim), 0.02);
+        stand(&mut body, &mut movement, &world, Some(&mut aim), 0.02);
         assert_eq!(body.acceleration, [0.0; 3]);
     }
     assert!(length(body.velocity()) < 0.01, "{:?}", body.velocity());
@@ -596,13 +701,21 @@ fn a_pending_push_widens_the_query_and_steers_the_drive() {
     let mut movement = CreatureMovement::default();
     let mut around = Around::new(false, None);
     let s = stride([0.0; 3], [0.0; 3], [0.0; 3], 0.0);
-    body.walk(&mut movement, &world, &mut around, s, None, 0.02);
+    walk(&mut body, &mut movement, &world, &mut around, s, None, 0.02);
     assert!(!body.active() && movement.placed);
     movement.push = Some([0.0, 0.0, 20.0]);
     let mut around = Around::new(true, None);
     let mut aim = path(&[[0.0; 3], [10.0, 0.0, 0.0]]);
     let s = stride([0.0; 3], [0.02, 0.0, 0.0], [1.0, 0.0, 0.0], 1.0);
-    body.walk(&mut movement, &world, &mut around, s, Some(&mut aim), 0.02);
+    walk(
+        &mut body,
+        &mut movement,
+        &world,
+        &mut around,
+        s,
+        Some(&mut aim),
+        0.02,
+    );
     assert_eq!(around.asked[0].1, ACTIVE_GATHER_RADIUS);
     // 3.5: the speed 0.1 × |10·1·x̂ + 20·ẑ| and that vector's direction.
     assert!(!movement.placed, "a push makes a successful try drive");

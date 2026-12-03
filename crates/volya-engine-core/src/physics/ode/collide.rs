@@ -21,6 +21,7 @@ use std::ffi::c_int;
 
 use volya_engine_formats::gamemtl::{GameMaterial, LIQUID, PASS_THROUGH};
 
+use super::character::Spacing;
 use super::{
     BodyId, Contact, ContactGeom, ContactKind, DxBody, DxGeom, Grouped, OdeSolver, Real,
     ReceivedHit, Surface,
@@ -96,6 +97,16 @@ pub struct Draft {
     pub bodies: bool,
     /// Whether each material (first, second) is pass-through.
     pub pass_through: (bool, bool),
+    /// Each geometry's character body's spacing (first, second); none for
+    /// a geometry not on a character body (player-body-contacts.md 3.5).
+    pub characters: (Option<Spacing>, Option<Spacing>),
+    /// The other geometry's character body's spacing as a geometry
+    /// callback changed it (the kind-0 rule).
+    pub respaced: Option<Spacing>,
+    /// A capped joint an object callback made, on the body of the first
+    /// geometry (`true`) or the second alone, with its contact
+    /// (player-body-contacts.md 3.5).
+    pub capped: Option<(bool, Contact)>,
 }
 
 /// What a body's liquid contacts left for its pre-step (2.4): the damping
@@ -368,6 +379,9 @@ impl OdeSolver {
             level,
             bodies,
             pass_through: (a.has(PASS_THROUGH), b.has(PASS_THROUGH)),
+            characters: (None, None),
+            respaced: None,
+            capped: None,
         })
     }
 
@@ -418,13 +432,15 @@ impl OdeSolver {
     }
 
     /// 1.2: the pair of the active object at `i` and the object at `j`;
-    /// returns the contact joints made.
+    /// returns the contact joints made. A `trial` pair makes no joint and
+    /// merges nothing: it returns the contacts left made
+    /// ([`OdeSolver::trial_pass`]).
     fn pair<O: Grouped>(
         &mut self,
         params: &Params,
         objects: &mut Active<'_, O>,
-        i: usize,
-        j: usize,
+        (i, j): (usize, usize),
+        trial: bool,
     ) -> usize {
         let (Some(ra), Some(rb)) = (
             self.merged_group(objects.at(i).group()),
@@ -479,7 +495,12 @@ impl OdeSolver {
                     else {
                         continue;
                     };
+                    d.characters = (a.spacing(), b.spacing());
                     b.geometry_contact(kb, false, &mut d);
+                    if let Some(s) = d.respaced.take() {
+                        a.set_spacing(s);
+                        d.characters.0 = Some(s);
+                    }
                     // physics-throwing.md 4.1: the holder rule.
                     if b.ignored(kb) == Some(id_a) {
                         d.made = false;
@@ -489,6 +510,10 @@ impl OdeSolver {
                         self.receive(&d, (eb, false), ea, r, bonce_a, ids);
                     }
                     a.geometry_contact(ka, true, &mut d);
+                    if let Some(s) = d.respaced.take() {
+                        b.set_spacing(s);
+                        d.characters.1 = Some(s);
+                    }
                     if a.ignored(ka) == Some(id_b) {
                         d.made = false;
                     }
@@ -502,6 +527,21 @@ impl OdeSolver {
                     a.object_contact(ka, true, &mut d);
                     if inside_a || inside_b {
                         d.contact.surface.mu = f32::INFINITY;
+                    }
+                    if trial {
+                        made += usize::from(d.made && d.bodies);
+                        continue;
+                    }
+                    // player-body-contacts.md 3.5: added to the head of its
+                    // body's merged group, that body alone.
+                    if let Some((on_first, c)) = d.capped {
+                        let (root, body) = if on_first {
+                            (ra, ea.body)
+                        } else {
+                            (rb, eb.body)
+                        };
+                        let root = self.root(root);
+                        self.join(root, &c, body, None);
                     }
                     if d.made && made < limit {
                         if made == 0 && ra != rb {
@@ -690,7 +730,7 @@ impl OdeSolver {
                         continue;
                     };
                     i = objects.position(id).unwrap_or(i);
-                    if self.pair(params, objects, i, j) > 0 && !objects.is_active(j) {
+                    if self.pair(params, objects, (i, j), false) > 0 && !objects.is_active(j) {
                         let at = objects.wake(j);
                         objects.at_mut(at).wake(self);
                     }
@@ -705,6 +745,44 @@ impl OdeSolver {
         }
         self.scratch_passed = passed;
         self.scratch_others = others;
+    }
+
+    /// The collision pass of the object `id` alone with the other objects
+    /// (1.1, item 2: those of the index whose box meets its own, the filter
+    /// passing), every contact handled (2.3) but none made a joint and no
+    /// group merged: whether a contact was left made, which would join
+    /// another body to its group (character-bodies.md 3.3's try). What
+    /// becomes of the joints such a pass makes is unestablished
+    /// (TODO(#2023)).
+    pub fn trial_pass<O: Grouped + Object>(
+        &mut self,
+        params: &Params,
+        objects: &mut Active<'_, O>,
+        id: ObjectId,
+    ) -> bool {
+        let Some(i) = objects.position(id) else {
+            return false;
+        };
+        let class = objects.at(i).class();
+        let Some(bounds) = objects.at(i).bounds() else {
+            return false;
+        };
+        let others: Vec<ObjectId> = (0..objects.len())
+            .filter(|&j| j != i && objects.indexed(j))
+            .filter(|&j| {
+                let o = objects.at(j);
+                o.bounds()
+                    .is_some_and(|b| overlap(&bounds, &contacts::index_cube(&b)))
+                    && !class.excludes(o.class())
+            })
+            .map(|j| objects.id(j))
+            .collect();
+        others.into_iter().any(|other| {
+            let (Some(i), Some(j)) = (objects.position(id), objects.position(other)) else {
+                return false;
+            };
+            self.pair(params, objects, (i, j), true) > 0
+        })
     }
 
     /// 2.4: the liquid's force on the bodies its contacts recorded, at step

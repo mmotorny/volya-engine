@@ -16,17 +16,18 @@
 //! destroyed (script API L 6).
 
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::io;
 use std::rc::Rc;
 use std::sync::Arc;
 
 use crate::core::collision::CollisionWorld;
 use crate::core::collision::body::PlayerBody;
-use crate::core::collision::body::{BodyBox, BodyConfig};
+use crate::core::collision::body::{BodyBox, BodyConfig, WorldStep};
 use crate::core::collision::geometry::{Vec3, dot, normalize, sub};
 use crate::core::config::{self, Config};
 use crate::core::console::{Console, Value};
+use crate::core::creature_body::CreatureBody;
 use crate::core::movement::StepHook;
 use crate::core::particles::random::Shared;
 use crate::core::physics::bone_callbacks::{BoneCallbacks, bone_pose};
@@ -38,7 +39,7 @@ use crate::core::physics::contact_events::{
 };
 use crate::core::physics::contacts::level::LevelState;
 use crate::core::physics::contacts::{Bounds, Class, bounds, overlap, union};
-use crate::core::physics::ode::character::{OdeCharacter, Restrictors};
+use crate::core::physics::ode::character::{OdeCharacter, Restrictors, Spacing};
 use crate::core::physics::ode::collide::{Draft, Geom};
 use crate::core::physics::ode::probe::{KeptBody, OdeProbe, Recording};
 use crate::core::physics::ode::shell::OdeShell;
@@ -59,9 +60,9 @@ use volya_engine_formats::ltx;
 use volya_engine_formats::model::{self, Mat4, transform, transform_point};
 use volya_engine_formats::object::{Object as Record, ObjectRecord, Skeleton};
 
-/// What the level's world steps: shells and the player's body
-/// (docs/behavior/physics-contacts.md 5); the other characters' bodies
-/// come with their specs (PH-8, PH-22).
+/// What the level's world steps: shells, the player's body
+/// (docs/behavior/physics-contacts.md 5) and the other creatures' bodies
+/// (docs/behavior/character-bodies.md 4).
 pub enum LevelBody {
     Shell(OdeShell),
     Character(OdeCharacter),
@@ -211,6 +212,12 @@ impl Grouped for LevelBody {
     fn ray_mark(&self) -> bool {
         each!(self, b => b.ray_mark())
     }
+    fn spacing(&self) -> Option<Spacing> {
+        each!(self, b => Grouped::spacing(b))
+    }
+    fn set_spacing(&mut self, spacing: Spacing) {
+        each!(self, b => b.set_spacing(spacing))
+    }
 }
 
 /// A level object's shell in the world.
@@ -347,6 +354,10 @@ pub struct LevelPhysics {
     collision_groups: u32,
     /// The player's body in the world (physics-contacts.md 5).
     player: Option<ObjectId>,
+    /// The other creatures' bodies and their stand-ins, by object
+    /// (character-bodies.md 4), and the level's mesh their steps meet.
+    creatures: BTreeMap<u16, LevelCreature>,
+    level: Option<Arc<CollisionWorld>>,
     /// The frame's steps still to run, the next one's index, and the
     /// frame's start (2.2).
     pending: u32,
@@ -368,6 +379,14 @@ pub struct LevelPhysics {
     hits: Vec<LevelHit>,
     /// The player's object.
     player_object: Option<u16>,
+}
+
+/// Another creature's body and its stand-in in the world
+/// (character-bodies.md 4): the body is the creature movement's own solver
+/// (`volya_engine_core::creature_body`), out while its walk runs.
+struct LevelCreature {
+    body: Option<CreatureBody>,
+    id: ObjectId,
 }
 
 /// The physics class of a destroyable physics object
@@ -419,6 +438,8 @@ impl LevelPhysics {
             materials: Vec::new(),
             collision_groups: 0,
             player: None,
+            creatures: BTreeMap::new(),
+            level: None,
             pending: 0,
             next: 0,
             frame_ms: 0,
@@ -513,7 +534,9 @@ impl LevelPhysics {
                 if Some(id) == self.player {
                     self.player_object
                 } else {
-                    self.shells.iter().find(|s| s.id == id).map(|s| s.object)
+                    let creature = self.creatures.iter().find(|(_, c)| c.id == id);
+                    (self.shells.iter().find(|s| s.id == id).map(|s| s.object))
+                        .or(creature.map(|(&o, _)| o))
                 }
             };
             let Some(receiver) = object(h.object) else {
@@ -531,7 +554,152 @@ impl LevelPhysics {
     /// The level's mesh and materials the contacts are made with
     /// (physics-contacts.md 2.1, 3).
     pub fn set_level(&mut self, level: Arc<CollisionWorld>) {
+        self.level = Some(Arc::clone(&level));
         self.world.solver_mut().set_level(level);
+    }
+
+    /// character-bodies.md 2.1, 4: creature `object`'s body enters the
+    /// world, its stand-in of its mass and `spacing` placed where the body
+    /// is, switched on as the body is.
+    pub fn add_creature(&mut self, object: u16, body: CreatureBody, spacing: Spacing) {
+        self.remove_creature(object);
+        let mut c = self.world.solver_mut().add_creature(body.mass(), spacing);
+        c.set_step(self.world.solver_mut(), body.stand_in());
+        let id = self.world.add(LevelBody::Character(c));
+        // A character body always has its shapes.
+        let _ = self.world.activate(id);
+        if !body.active() {
+            self.world.put_to_rest(id);
+        }
+        let body = Some(body);
+        self.creatures.insert(object, LevelCreature { body, id });
+    }
+
+    /// character-bodies.md 2.2: creature `object`'s body leaves the world
+    /// with its stand-in; its spacing as the world left it.
+    pub fn remove_creature(&mut self, object: u16) -> Option<Spacing> {
+        let c = self.creatures.remove(&object)?;
+        let (Some(LevelBody::Character(s)), solver) = self.world.with_solver(c.id) else {
+            return None;
+        };
+        let spacing = s.spacing();
+        let group = Grouped::group(s);
+        solver.remove_group(group);
+        self.world.remove(c.id);
+        Some(spacing)
+    }
+
+    /// The creatures with a body in the world.
+    pub fn creature_objects(&self) -> impl Iterator<Item = u16> + '_ {
+        self.creatures.keys().copied()
+    }
+
+    /// Creature `object`'s body, unless its walk has it out.
+    pub fn creature(&self, object: u16) -> Option<&CreatureBody> {
+        self.creatures.get(&object)?.body.as_ref()
+    }
+
+    /// Creature `object`'s body taken out for its walk, which may meet the
+    /// world meanwhile ([`Self::creature_joins`]); put back with
+    /// [`Self::put_creature`].
+    pub fn take_creature(&mut self, object: u16) -> Option<CreatureBody> {
+        self.creatures.get_mut(&object)?.body.take()
+    }
+
+    pub fn put_creature(&mut self, object: u16, body: CreatureBody) {
+        if let Some(c) = self.creatures.get_mut(&object) {
+            c.body = Some(body);
+        }
+    }
+
+    /// Creature `object`'s spacing as it stands (player-body-contacts.md
+    /// 3.5).
+    pub fn creature_spacing(&self, object: u16) -> Option<Spacing> {
+        match self.world.get(self.creatures.get(&object)?.id) {
+            Some(LevelBody::Character(c)) => Some(c.spacing()),
+            _ => None,
+        }
+    }
+
+    /// character-bodies.md 3.3: whether a collision pass of creature
+    /// `object`'s body alone, its stand-in placed as `step` has it, would
+    /// join another body to it (physics-contacts.md 1.1: the objects whose
+    /// boxes meet its own, the filter, the callbacks deciding which
+    /// contacts are made), the player's body placed as `player` has it
+    /// (where it is between the world's steps).
+    pub fn creature_joins(
+        &mut self,
+        object: u16,
+        step: WorldStep,
+        player: Option<WorldStep>,
+    ) -> bool {
+        let Some(id) = self.creatures.get(&object).map(|c| c.id) else {
+            return false;
+        };
+        let place = |world: &mut World<LevelBody, OdeSolver>, id, step: Option<WorldStep>| {
+            let (o, solver) = world.with_solver(id);
+            if let Some(LevelBody::Character(c)) = o {
+                match step {
+                    Some(s) => c.set_step(solver, s),
+                    None => c.clear_step(),
+                }
+            }
+        };
+        place(&mut self.world, id, Some(step));
+        let player_id = self.player.filter(|_| player.is_some());
+        if let Some(p) = player_id {
+            place(&mut self.world, p, player);
+        }
+        let joins = self.world.trial_pass(id);
+        if let Some(p) = player_id {
+            place(&mut self.world, p, None);
+        }
+        joins
+    }
+
+    /// Before a world step: each active creature body's common step
+    /// against the level (character-bodies.md 3.4), its stand-in active in
+    /// the world while the body is switched on and resting while it is
+    /// off, placed where the body's step began (our order, as the
+    /// player's: docs/architecture/simulation.md).
+    fn creatures_before_step(&mut self) {
+        for c in self.creatures.values_mut() {
+            let Some(body) = c.body.as_mut() else {
+                continue;
+            };
+            if body.active() {
+                if let Some(level) = &self.level {
+                    body.world_step(level);
+                }
+                let _ = self.world.activate(c.id);
+            } else if self.world.is_active(c.id) {
+                self.world.put_to_rest(c.id);
+            }
+            let (o, solver) = self.world.with_solver(c.id);
+            if let Some(LevelBody::Character(s)) = o {
+                s.set_step(solver, body.stand_in());
+            }
+        }
+    }
+
+    /// After a world step: each creature body takes its stand-in's
+    /// reaction, and one a contact woke is switched on
+    /// (physics-contacts.md 1.2, 1.5).
+    fn creatures_after_step(&mut self) {
+        for c in self.creatures.values_mut() {
+            let Some(body) = c.body.as_mut() else {
+                continue;
+            };
+            if self.world.is_active(c.id) && !body.active() {
+                body.switch_on();
+            }
+            let (o, solver) = self.world.with_solver(c.id);
+            if let Some(LevelBody::Character(s)) = o {
+                body.react(s.take_reaction());
+                // Where the body is until the next step, for the tries.
+                s.set_step(solver, body.placed());
+            }
+        }
     }
 
     /// The player's body of `config`'s mass enters the world, active
@@ -588,7 +756,9 @@ impl LevelPhysics {
     }
 
     fn run_step(&mut self) {
+        self.creatures_before_step();
         self.world.frame_step(self.frame_ms, self.next);
+        self.creatures_after_step();
         self.next += 1;
         self.pending -= 1;
         self.after_step();

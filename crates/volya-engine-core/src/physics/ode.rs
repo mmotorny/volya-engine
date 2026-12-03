@@ -290,6 +290,13 @@ pub trait Grouped {
     fn bonce_damage_factor(&self) -> Option<f32> {
         None
     }
+    /// A character body's spacing (player-body-contacts.md 3.5); none for
+    /// an object that is not a character body.
+    fn spacing(&self) -> Option<character::Spacing> {
+        None
+    }
+    /// Its spacing changed by another body's callback.
+    fn set_spacing(&mut self, _: character::Spacing) {}
 }
 
 /// A group: its list, its own bodies (in the order made) and, while the
@@ -809,6 +816,15 @@ impl<O: Grouped + Object> Solver<O> for OdeSolver {
 
     fn drop_contacts(&mut self) {
         self.drop_step_contacts();
+    }
+
+    fn trial_pass(
+        &mut self,
+        params: &Params,
+        objects: &mut Active<'_, O>,
+        id: super::ObjectId,
+    ) -> bool {
+        OdeSolver::trial_pass(self, params, objects, id)
     }
 
     /// The groups the contacts merged list their own bodies again and the

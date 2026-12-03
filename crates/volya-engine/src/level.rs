@@ -103,7 +103,7 @@ use crate::core::weather::{Environment, texture_name as weather_texture_name};
 use crate::core::zones::{
     AutosaveTask, Behaviour, SoundEvent, Target, ZoneRecord, ZoneSection, Zones,
 };
-use crate::creature_bodies::{CreatureBodies, FrameBodies, PlayerShapes};
+use crate::creature_bodies::{CreatureBodies, FrameBodies, placed};
 use crate::crosshair::{self, CrosshairRecord, PickShape};
 use crate::data::GameData;
 use crate::detector::{DetectorReport, DetectorSound, PlayerDetectors};
@@ -4793,11 +4793,7 @@ impl LevelScreen {
     /// The stalkers' bodies of a frame of their movement
     /// (character-bodies.md), the configuration `system`.
     pub fn stalker_bodies<'a>(&'a mut self, system: &'a Config) -> FrameBodies<'a> {
-        let body = self.player.body();
-        let player = PlayerShapes {
-            centre: body.centre(),
-            shapes: body.shapes(),
-        };
+        let player = placed(self.player.body());
         FrameBodies::new(
             &mut self.creature_bodies,
             system,
@@ -4807,7 +4803,7 @@ impl LevelScreen {
         )
     }
 
-    /// The stalkers' bodies.
+    /// What the stalkers' movements keep across their bodies.
     pub fn creature_bodies(&self) -> &CreatureBodies {
         &self.creature_bodies
     }

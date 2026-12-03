@@ -180,6 +180,12 @@ pub trait Solver<O> {
     fn drop_unsolved(&mut self) {
         self.drop_contacts();
     }
+    /// The collision pass of object `id` alone outside a step, its
+    /// contacts handled but none made: whether one would join another body
+    /// to it (character-bodies.md 3.3).
+    fn trial_pass(&mut self, _: &Params, _: &mut Active<'_, O>, _: ObjectId) -> bool {
+        false
+    }
 }
 
 /// An object's handle in its world.
@@ -669,6 +675,21 @@ impl<O: Object, S: Solver<O>> World<O, S> {
             u.restore();
         }
         Ok(())
+    }
+
+    /// character-bodies.md 3.3: whether a collision pass of object `id`
+    /// alone, outside a step, would join another body to it
+    /// ([`Solver::trial_pass`]).
+    pub fn trial_pass(&mut self, id: ObjectId) -> bool {
+        let params = self.params;
+        self.solver.trial_pass(
+            &params,
+            &mut Active {
+                entries: &mut self.objects,
+                resting: &mut self.resting,
+            },
+            id,
+        )
     }
 
     /// 5: a contacts-only pass: every active object's contacts gathered
