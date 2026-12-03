@@ -266,6 +266,43 @@ fn a_phrase_without_continuations_finishes_the_dialog() {
 }
 
 #[test]
+fn the_speakers_alternate_whoever_says_a_phrase_being_its_actions_speaker() {
+    // 4.2 steps 2, 4: the second speaker's phrase runs its actions with
+    // (second, first) and tests its continuations with (first, second).
+    let d = dialog(
+        r#"<dialog id="talk"><phrase_list>
+            <phrase id="0"><action>s.zero</action><next>1</next></phrase>
+            <phrase id="1"><action>s.one</action><next>2</next></phrase>
+            <phrase id="2"><precondition>s.two</precondition><action>s.two_said</action></phrase>
+        </phrase_list></dialog>"#,
+    );
+    let mut talk = DialogInProgress::start(d, TRADER, PLAYER);
+    let mut w = Recorder::default();
+    for (at, speaker) in [(0, TRADER), (1, PLAYER)] {
+        assert_eq!(talk.turn(), speaker, "phrase {at}");
+        assert!(!talk.say(at, &mut w).unwrap().finished);
+    }
+    assert_eq!(talk.turn(), TRADER);
+    let told = talk.say(2, &mut w).unwrap();
+    assert_eq!(
+        told,
+        Told {
+            listener: PLAYER,
+            finished: true
+        }
+    );
+    assert_eq!(
+        w.take(),
+        [
+            r#"s.zero(7, 0, "talk", "0")"#,
+            r#"s.one(0, 7, "talk", "1")"#,
+            r#"s.two(7, 0, "talk", "1", "2")"#,
+            r#"s.two_said(7, 0, "talk", "2")"#,
+        ]
+    );
+}
+
+#[test]
 fn no_sayable_continuation_is_fatal() {
     // 4.2 step 5.
     let mut talk = DialogInProgress::start(dialog(TALK), TRADER, PLAYER);

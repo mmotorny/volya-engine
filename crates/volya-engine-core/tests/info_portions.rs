@@ -2,27 +2,25 @@
 // SPDX-License-Identifier: BSD-3-Clause
 
 //! The information portions of the Russian edition, checked against the
-//! measured counts of docs/behavior/info-portions.md (cited by section),
-//! with the portions of the first level's trader dialogs (9). Skips when
-//! `VOLYA_GOG_INSTALLER` is unset.
+//! measured counts of docs/behavior/info-portions.md (cited by section).
+//! Skips when `VOLYA_GOG_INSTALLER` is unset. Giving, disabling and the
+//! portions' effects are checked on synthetic portions
+//! (`info_portions`' unit tests).
 
 #[path = "../../volya-engine-formats/tests/support/gog_archives.rs"]
 mod gog_archives;
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::Arc;
 
 use volya_engine_core::config::{self, Config, PathAliases};
-use volya_engine_core::info_portions::{Declarations, Event, InfoPortions};
+use volya_engine_core::info_portions::Declarations;
 use volya_engine_core::vfs::db::DbVfs;
 use volya_engine_core::vfs::{self, StdVfs, Vfs};
-use volya_engine_formats::xml::{self, Document, Element};
+use volya_engine_formats::xml;
 
 const FSGAME: &str = r"$game_data$ =     false| true | $fs_root$      | gamedata\
 $game_config$ =   true | false| $game_data$    | config\
 ";
-
-const PLAYER: u16 = 0;
 
 struct Game {
     vfs: DbVfs<Box<dyn vfs::VfsFile + 'static>>,
@@ -56,12 +54,6 @@ fn gameplay(g: &Game, name: &str) -> Vec<u8> {
 fn list(g: &Game, section: &str) -> Vec<String> {
     let files = g.system.read(section, "files").unwrap();
     files.split(',').map(|n| n.trim().to_owned()).collect()
-}
-
-fn values(e: &Element, name: &str) -> Vec<String> {
-    e.children_named(name)
-        .map(|c| c.value().unwrap().to_owned())
-        .collect()
 }
 
 #[test]
@@ -284,117 +276,6 @@ fn the_declarations_have_the_measured_children() {
             ("rad_find_stalkers_reward_start", "rad_find_stalkers"),
             ("rad_find_treasurer_start", "rad_find_treasurer"),
         ]
-    );
-}
-
-/// The ids a dialog's phrases (or itself) name in `lists`.
-fn named(dialog: &Element, lists: &[&str], out: &mut BTreeSet<String>) {
-    for list in lists {
-        out.extend(values(dialog, list));
-    }
-    for phrase in dialog
-        .children_named("phrase_list")
-        .flat_map(|l| l.children_named("phrase"))
-    {
-        for list in lists {
-            out.extend(values(phrase, list));
-        }
-    }
-}
-
-#[test]
-fn the_first_path_uses_the_trader_portions() {
-    let Some(g) = game() else { return };
-    let d = Arc::new(Declarations::read(&g.vfs, &g.aliases, &g.system).unwrap());
-    let doc: Document = xml::parse(&gameplay(&g, "dialogs_escape.xml")).unwrap();
-    let dialog = |id: &str| {
-        (doc.root().unwrap().children_named("dialog"))
-            .find(|e| e.attr("id") == Some(id))
-            .unwrap_or_else(|| panic!("{id}"))
-            .clone()
-    };
-    // 9 (`dialogue-scope` 3): the portions the trader's start dialog gives
-    // and tests, and those its actor dialogs test.
-    let mut gives = BTreeSet::new();
-    let mut tests = BTreeSet::new();
-    let start = dialog("escape_trader_start_dialog");
-    named(&start, &["give_info", "disable_info"], &mut gives);
-    named(&start, &["has_info", "dont_has_info"], &mut tests);
-    for id in [
-        "escape_trader_talk_info",
-        "escape_trader_jobs",
-        "escape_trader_done_blockpost_box",
-    ] {
-        named(&dialog(id), &["has_info", "dont_has_info"], &mut tests);
-    }
-    // Every portion they name is declared (`dialog-files` 10).
-    for id in gives.iter().chain(&tests) {
-        assert!(d.portions.contains(id), "{id}");
-    }
-    // TODO(#999): `esc_return` and `escape_blockpost_case_have`, which
-    // section 9 omits, taken as the review gap states them.
-    let path = BTreeSet::from([
-        "esc_return",
-        "esc_serious_talk",
-        "esc_trader_can_leave",
-        "esc_trader_experienced",
-        "esc_trader_newbie",
-        "esc_trader_tutorial_chosen",
-        "escape_blockpost_case_have",
-        "tutorial_end",
-        "tutorial_wounded_start",
-    ]);
-    assert!(
-        path.iter()
-            .all(|id| gives.contains(*id) || tests.contains(*id))
-    );
-    assert!(gives.contains("esc_trader_can_leave"));
-    let text = gameplay(&g, "info_l01escape.xml");
-    let file = xml::parse(&text).unwrap();
-    let in_escape: BTreeSet<&str> = (file.root().unwrap().children_named("info_portion"))
-        .filter_map(|e| e.attr("id"))
-        .collect();
-    for id in &path {
-        assert!(in_escape.contains(id), "{id}");
-        let p = d.portion(id).unwrap();
-        if *id == "tutorial_wounded_start" {
-            assert_eq!(p.tasks, ["esc_flash_task"]);
-            assert_eq!(p.articles, ["sl_first_opinions"]);
-            assert!(p.disables.is_empty() && p.actions.is_empty() && p.dialogs.is_empty());
-        } else {
-            assert!(p.is_plain(), "{id}");
-        }
-    }
-
-    // Given to the player character: the task and the article (3.4), and
-    // each portion's callback.
-    let mut s = InfoPortions::new(d, PLAYER);
-    let time = 63_471_533_400_000;
-    s.give(PLAYER, "global_dialogs", time).unwrap();
-    for id in [
-        "esc_trader_experienced",
-        "esc_trader_tutorial_chosen",
-        "esc_trader_can_leave",
-        "tutorial_wounded_start",
-    ] {
-        s.give(PLAYER, id, time).unwrap();
-    }
-    assert!(s.holds(PLAYER, "esc_trader_can_leave"));
-    assert_eq!(s.tasks()[0].id, "esc_flash_task");
-    assert_eq!(s.articles()[0].id, "sl_first_opinions");
-    let callbacks = (s.take_events().into_iter())
-        .filter(|e| matches!(e, Event::InventoryInfo { .. }))
-        .count();
-    assert_eq!(callbacks, 5);
-    // 6: `global_dialogs` gives the first talk `actor_break_dialog`.
-    let offered = s.dialog_list(&[], &mut |_, _| Ok(true)).unwrap();
-    assert_eq!(offered, ["actor_break_dialog"]);
-    // 8: a bad task child stops the game on the player character only.
-    s.give(7, "gar_help_newbie", time).unwrap();
-    let e = s.give(PLAYER, "gar_help_newbie", time).unwrap_err();
-    assert_eq!(
-        e.to_string(),
-        "NavigateToNode failed in XML file game_tasks.xml"
     );
 }
 

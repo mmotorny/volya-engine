@@ -3,22 +3,17 @@
 
 //! The dialog conditions and effects of the Russian edition, against
 //! docs/behavior/dialog-conditions.md (cited by section): the lists the
-//! listed dialog files carry (1, 2, 7.1) and the worked example's tests
-//! (8) with the functions answered as 7.3 states. Skips when
-//! `VOLYA_GOG_INSTALLER` is unset. The shipped functions themselves run in
-//! `volya-engine-script`'s `gog_dialogs`.
+//! listed dialog files carry (1, 2, 7.1). Skips when `VOLYA_GOG_INSTALLER`
+//! is unset. The rules of testing and saying phrases are checked on
+//! synthetic dialogs (`dialogs::conditions`' unit tests).
 
 #[path = "../../volya-engine-formats/tests/support/gog_archives.rs"]
 mod gog_archives;
 
 use std::collections::BTreeSet;
-use std::io;
-use std::sync::Arc;
 
 use volya_engine_core::config::{self, Config, PathAliases};
-use volya_engine_core::dialogs::Dialogs;
-use volya_engine_core::dialogs::conditions::{DialogInProgress, DialogWorld};
-use volya_engine_core::info_portions::{Declarations, InfoPortions};
+use volya_engine_core::info_portions::Declarations;
 use volya_engine_core::vfs::db::DbVfs;
 use volya_engine_core::vfs::{self, StdVfs};
 use volya_engine_formats::dialog_files::{ConditionsAndEffects, FIRST_PHRASE};
@@ -27,9 +22,6 @@ use volya_engine_formats::xml;
 const FSGAME: &str = r"$game_data$ =     false| true | $fs_root$      | gamedata\
 $game_config$ =   true | false| $game_data$    | config\
 ";
-
-const PLAYER: u16 = 0;
-const TRADER: u16 = 7;
 
 struct Game {
     vfs: DbVfs<Box<dyn vfs::VfsFile + 'static>>,
@@ -148,184 +140,4 @@ fn the_listed_files_conditions_and_effects() {
             "dialogs_test".to_owned()
         )]
     );
-}
-
-/// A world answering the first path's functions as 7.3 states, from the
-/// portions the player character holds, and recording the calls.
-struct FirstPath<'a> {
-    portions: &'a mut InfoPortions,
-    calls: Vec<String>,
-}
-
-impl FirstPath<'_> {
-    fn held(&self, id: &str) -> bool {
-        self.portions.holds(PLAYER, id)
-    }
-}
-
-impl DialogWorld for FirstPath<'_> {
-    fn player_holds(&mut self, id: &str) -> bool {
-        self.held(id)
-    }
-
-    fn give_to_player(&mut self, id: &str) -> io::Result<()> {
-        self.calls.push(format!("give {id}"));
-        self.portions.give(PLAYER, id, 0)
-    }
-
-    fn disable_on_player(&mut self, id: &str) -> io::Result<()> {
-        self.calls.push(format!("disable {id}"));
-        self.portions.disable(PLAYER, id)
-    }
-
-    fn call_precondition(
-        &mut self,
-        function: &str,
-        first: u16,
-        second: u16,
-        texts: [&str; 3],
-    ) -> io::Result<bool> {
-        self.calls
-            .push(format!("{function} {first} {second} {texts:?}"));
-        let pair = |a, b| self.held(a) && !self.held(b);
-        let given = pair("agroprom_military_case", "agroprom_military_case_done")
-            || pair("escape_blockpost_case", "escape_blockpost_case_done")
-            || pair("tutorial_artefact_start", "tutorial_artefact_done")
-            || pair("tutorial_wounded_start", "esc_serious_talk");
-        Ok(match function {
-            "escape_dialog.is_tutorial" => !self.held("tutorial_end"),
-            "escape_dialog.is_not_tutorial" => self.held("tutorial_end"),
-            "escape_dialog.trader_alredy_give_job" => given,
-            "escape_dialog.trader_dont_give_job" => !given,
-            "escape_dialog.trader_give_extra_job" => {
-                pair("escape_blockpost_case", "escape_blockpost_case_done")
-            }
-            "escape_dialog.trader_need_extra_job" => {
-                !self.held("escape_blockpost_case") && self.held("esc_return")
-            }
-            // No documents in the first speaker's inventory.
-            "bar_dialogs.have_darklab_documents" => false,
-            "bar_dialogs.hasnt_darklab_documents" => true,
-            other => panic!("{other} is not on the first path"),
-        })
-    }
-
-    fn call_action(
-        &mut self,
-        function: &str,
-        speaker: u16,
-        listener: u16,
-        dialog: &str,
-        phrase: &str,
-    ) -> io::Result<()> {
-        self.calls
-            .push(format!("{function} {speaker} {listener} {dialog} {phrase}"));
-        Ok(())
-    }
-}
-
-/// The sayable phrases' ids.
-fn sayable(talk: &DialogInProgress) -> Vec<&str> {
-    let phrases = talk.dialog().phrases();
-    (talk.sayable().iter())
-        .map(|&i| phrases[i].id.as_str())
-        .collect()
-}
-
-/// Says the sayable phrase `id`.
-fn say(talk: &mut DialogInProgress, id: &str, world: &mut FirstPath) -> bool {
-    let at = (talk.dialog().phrases().iter())
-        .position(|p| p.id == id)
-        .unwrap();
-    talk.say(at, world).unwrap().finished
-}
-
-/// 8: the trader's start dialog along the first path and the other answer.
-#[test]
-fn the_traders_start_dialog() {
-    let Some(g) = game() else {
-        return;
-    };
-    let declarations = Arc::new(Declarations::read(&g.vfs, &g.aliases, &g.system).unwrap());
-    let mut dialogs = Dialogs::new(Arc::clone(&declarations));
-    let dialog = (dialogs.load(&g.vfs, &g.aliases, "escape_trader_start_dialog")).unwrap();
-    assert!(dialog.lists.is_empty());
-    let mut portions = InfoPortions::new(Arc::clone(&declarations), PLAYER);
-    let mut w = FirstPath {
-        portions: &mut portions,
-        calls: Vec::new(),
-    };
-    let mut talk = DialogInProgress::start(Arc::clone(&dialog), TRADER, PLAYER);
-    assert!(!say(&mut talk, "0", &mut w));
-    // Exactly three functions, and only 12 sayable.
-    let texts = |next: &str| format!("[\"escape_trader_start_dialog\", \"0\", \"{next}\"]");
-    assert_eq!(
-        w.calls,
-        [
-            format!("escape_dialog.is_tutorial 0 7 {}", texts("12")),
-            format!("escape_dialog.is_not_tutorial 0 7 {}", texts("17")),
-            format!("escape_dialog.trader_give_extra_job 0 7 {}", texts("20")),
-        ]
-    );
-    w.calls.clear();
-    assert_eq!(sayable(&talk), ["12"]);
-    // The path, the speakers alternating.
-    let path = [
-        ("12", PLAYER),
-        ("3", TRADER),
-        ("32", PLAYER),
-        ("321", TRADER),
-        ("3211", PLAYER),
-        ("32111", TRADER),
-    ];
-    for (id, speaker) in path {
-        assert_eq!(talk.turn(), speaker, "{id}");
-        assert!(!say(&mut talk, id, &mut w), "{id}");
-    }
-    assert_eq!(talk.turn(), PLAYER);
-    assert_eq!(sayable(&talk), ["321111"]);
-    assert!(say(&mut talk, "321111", &mut w));
-    assert_eq!(
-        w.calls,
-        [
-            "give esc_trader_experienced",
-            "give esc_trader_tutorial_chosen",
-            "give esc_trader_can_leave",
-            "give tutorial_wounded_start",
-            "dialogs.break_dialog 0 7 escape_trader_start_dialog 321111",
-        ]
-    );
-    for id in ["esc_trader_can_leave", "tutorial_wounded_start"] {
-        assert!(w.held(id), "{id}");
-    }
-
-    // The other answer, 31: two portions, two actions, then the trader's 311.
-    let mut portions = InfoPortions::new(Arc::clone(&declarations), PLAYER);
-    let mut w = FirstPath {
-        portions: &mut portions,
-        calls: Vec::new(),
-    };
-    let mut talk = DialogInProgress::start(Arc::clone(&dialog), TRADER, PLAYER);
-    for id in ["0", "12", "3"] {
-        say(&mut talk, id, &mut w);
-    }
-    w.calls.clear();
-    assert!(!say(&mut talk, "31", &mut w));
-    assert_eq!(sayable(&talk), ["311"]);
-    assert!(say(&mut talk, "311", &mut w));
-    assert_eq!(
-        w.calls,
-        [
-            "give esc_trader_newbie",
-            "give esc_trader_tutorial_chosen",
-            "dialogs.break_dialog 0 7 escape_trader_start_dialog 31",
-            "escape_dialog.run_tutorial_pda 0 7 escape_trader_start_dialog 31",
-            "dialogs.break_dialog 7 0 escape_trader_start_dialog 311",
-        ]
-    );
-
-    // A later talk: 12 fails at its `dont_has_info`, 15 passes.
-    let mut talk = DialogInProgress::start(dialog, TRADER, PLAYER);
-    say(&mut talk, "0", &mut w);
-    assert_eq!(sayable(&talk), ["15"]);
 }

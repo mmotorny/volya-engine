@@ -264,6 +264,45 @@ fn a_question_click_starts_a_dialog_and_says_the_players_phrases() {
 }
 
 #[test]
+fn a_question_click_in_a_dialog_says_it_and_the_partners_answer() {
+    // 5.3: each clicked phrase is the player character's line, the
+    // partner's answer follows at once, and the next choices are the
+    // questions, until a phrase without continuations ends the dialog.
+    let chain = r#"<dialog id="chain"><caption>chain_caption</caption><phrase_list>
+        <phrase id="0"><text>q0</text><next>1</next></phrase>
+        <phrase id="1"><text>a1</text><next>11</next></phrase>
+        <phrase id="11"><text>q11</text><next>111</next></phrase>
+        <phrase id="111"><text>a111</text><next>1111</next></phrase>
+        <phrase id="1111"><text>q1111</text></phrase>
+    </phrase_list></dialog>"#;
+    let mut w = World::new(&[chain, SILENT_HELLO]).draws(&[0, 0]);
+    w.list = vec!["chain".into()];
+    let mut flow = DialogFlow::new();
+    flow.set_shown(true);
+    flow.talk_start(&mut w, PLAYER, TRADER, None).unwrap();
+    flow.update(&mut w).unwrap();
+    flow.click(&mut w, "chain").unwrap();
+    assert_eq!(
+        w.take_lines(),
+        [(PLAYER, "q0".to_owned()), (TRADER, "a1".to_owned())]
+    );
+    flow.update(&mut w).unwrap();
+    assert_eq!(ids(&flow), ["11"]);
+    flow.click(&mut w, "11").unwrap();
+    assert_eq!(
+        w.take_lines(),
+        [(PLAYER, "q11".to_owned()), (TRADER, "a111".to_owned())]
+    );
+    assert_eq!(flow.current().unwrap().turn(), PLAYER);
+    flow.update(&mut w).unwrap();
+    assert_eq!(ids(&flow), ["1111"]);
+    flow.click(&mut w, "1111").unwrap();
+    assert_eq!(w.take_lines(), [(PLAYER, "q1111".to_owned())]);
+    assert!(flow.current().is_none());
+    assert!(w.draws.is_empty(), "one draw per answer");
+}
+
+#[test]
 fn a_click_on_a_dialog_not_in_the_list_is_fatal() {
     // 2.2 step 1: the description is the id.
     let mut w = World::new(&[ASK, UNCAPTIONED, SILENT_HELLO]);
