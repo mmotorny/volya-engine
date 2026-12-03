@@ -275,6 +275,20 @@ pub struct LevelTalk {
     pub trades: Trades,
 }
 
+/// The two speakers' names for the panels and the frame titles
+/// (`character-identity` 5): the records' character names as stored, the
+/// text the string table gave when the specific character was set, not
+/// looked up again.
+fn speaker_names(player: &Player, partner: &Partner) -> [(u16, String); 2] {
+    [
+        (player.id, player.name.to_owned()),
+        (
+            partner.id,
+            partner.trader.character_name.as_str().to_owned(),
+        ),
+    ]
+}
+
 /// A panel's character (talk-window.md 5): its name and its specific
 /// character's icon.
 // TODO(#279): the rank, community and reputation names.
@@ -382,13 +396,8 @@ impl LevelTalk {
             id => Some(characters.specific_character(id)?.clone()),
         };
         let specific = characters.for_trader(partner.trader)?.cloned();
-        // CH-2 5: the online character's name is its object's character
-        // name.
-        let partner_name = data.strings.get(&partner.trader.character_name).to_owned();
-        self.names = vec![
-            (player.id, player.name.to_owned()),
-            (partner.id, partner_name.clone()),
-        ];
+        self.names = speaker_names(player, partner).to_vec();
+        let partner_name = self.names[1].1.clone();
         // 3.3: reading the actor dialogs needs a specific character.
         self.actor_dialogs = match &specific {
             Some(s) => s.actor_dialogs.clone(),
@@ -601,6 +610,39 @@ mod tests {
         scheduled_update(&mut sides, 84, 1.0);
         t.sync(&sides, &[0, 84], 0);
         assert!(t.report().talking.is_empty(), "until its scheduled update");
+    }
+
+    /// `character-identity` 5: the speakers' names are the records'
+    /// character names as stored, even one that is also a string id.
+    #[test]
+    fn the_speakers_names_are_shown_as_stored() {
+        let trader = TraderLike {
+            money: 0,
+            specific_character: "sc".into(),
+            trader_flags: 0,
+            character_profile: "p".into(),
+            community: 0,
+            rank: 0,
+            reputation: 0,
+            character_name: "some_string_id".into(),
+        };
+        let player = Player {
+            id: 0,
+            name: "other_string_id",
+            specific_character: "",
+        };
+        let partner = Partner {
+            id: 7,
+            trader: &trader,
+            section: "s",
+        };
+        assert_eq!(
+            speaker_names(&player, &partner),
+            [
+                (0, "other_string_id".to_owned()),
+                (7, "some_string_id".to_owned())
+            ]
+        );
     }
 
     /// talk.md 5.2 rule 3: a partner that walked from where its record
