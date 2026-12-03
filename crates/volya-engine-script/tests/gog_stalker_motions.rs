@@ -138,7 +138,7 @@ impl Campfire<'_> {
 fn the_scripts_sit_animation_plays_on_its_model() {
     let mut model = None;
     let Some((mut scripts, stalker, spawned)) =
-        campfire::started_with(None, |tree, record| prepare(tree, record, &mut model))
+        campfire::started_with(|tree, record| prepare(tree, record, &mut model))
     else {
         return;
     };

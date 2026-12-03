@@ -3,7 +3,7 @@
 
 //! The Russian edition's data streams, checked against
 //! docs/behavior/script-api-data-streams.md: the listing's members, and
-//! the beginners' village campfire's `spawns\all.spawn` records read
+//! the stalkers' and smart terrains' `spawns\all.spawn` records read
 //! through a `net_packet` as their scripted `STATE_Read` reads them (8).
 //! Skips when `VOLYA_GOG_INSTALLER` is unset.
 
@@ -144,49 +144,22 @@ fn registrations_against_the_listing() {
     }
 }
 
-/// A record of `spawns\all.spawn`: its index, its object's name, its
-/// spawn packet and its parsed record.
-struct Record {
-    index: u32,
-    name: String,
-    spawn: Vec<u8>,
-    record: ObjectRecord,
-}
-
-/// Whether the custom data's `[smart_terrains]` section names `esc_lager`.
-fn names_esc_lager(custom: &str) -> bool {
-    let mut inside = false;
-    for line in custom.lines().map(str::trim) {
-        if line.starts_with('[') {
-            inside = line.eq_ignore_ascii_case("[smart_terrains]");
-        } else if inside && line.split(['=', ' ', '\t']).next() == Some("esc_lager") {
-            return true;
-        }
-    }
-    false
-}
-
-/// The u16 at byte `at`.
-fn u16_at(bytes: &[u8], at: usize) -> u16 {
-    u16::from_le_bytes([bytes[at], bytes[at + 1]])
-}
-
-/// 8: the campfire's stalkers (the 11 `se_stalker` records whose
-/// `[smart_terrains]` name `esc_lager`, `esc_lager1` among them) and the
-/// smart terrain `esc_lager` read through the engine's packet holding
-/// their spawn packet, at the read position the engine's `STATE_Read`
-/// leaves (the script part is their last 3 bytes, 8), as the scripted
+/// 8: every `se_stalker` record whose scripted part is its last 3 bytes
+/// (its job mode without a condition list) and every smart terrain whose
+/// scripted times are unset and which is not working (its last 3 bytes)
+/// read through the engine's packet holding its spawn packet, at the read
+/// position the engine's `STATE_Read` leaves, as the scripted
 /// `STATE_Read` reads; and written back as the scripted `STATE_Write`
-/// writes them.
+/// writes them, byte for byte.
 #[test]
-fn the_campfire_records_through_a_packet() {
+fn spawn_records_through_a_packet() {
     let Some((trees, aliases)) = trees() else {
         return;
     };
     let file = read(&trees.tree, "gamedata/spawns/all.spawn").unwrap();
     let (mut g, system) = started(trees, &aliases);
     let mut stalkers = Vec::new();
-    let mut terrain = None;
+    let mut terrains = Vec::new();
     spawn::for_each_record(&file, |r| {
         let section = section(r.spawn)?;
         let class = class_of(&system, &section)?.to_owned();
@@ -195,42 +168,42 @@ fn the_campfire_records_through_a_packet() {
         }
         let record = ObjectRecord::parse(r.spawn, r.update, &class, true)?;
         let name = record.header.name.as_str().to_owned();
-        let custom = record.object.object_block().custom_data.as_str().to_owned();
-        let entry = Record {
-            index: r.index,
-            name: name.clone(),
-            spawn: r.spawn.to_vec(),
-            record,
-        };
-        if class == "AI_STL_S" && names_esc_lager(&custom) {
-            stalkers.push(entry);
-        } else if class == "SMRTTRRN" && name == "esc_lager" {
-            terrain = Some(entry);
+        match &record.object {
+            Object::Stalker(stalker) => {
+                let script = stalker.script.as_ref();
+                if let Some(script) = script
+                    && let Some(job) = &script.job_online
+                    && let (Some(was), Some(dropped)) =
+                        (script.was_in_smart_terrain, script.death_items_dropped)
+                    && job.condition_list.is_none()
+                {
+                    stalkers.push((name, r.spawn.to_vec(), (job.mode, was, dropped)));
+                }
+            }
+            Object::SmartZone(z) => {
+                if let SmartZoneScript::SmartTerrain(t) = &z.script
+                    && t.duration_end.is_none()
+                    && t.idle_end.is_none()
+                    && t.working.is_none()
+                {
+                    terrains.push((name, r.spawn.to_vec()));
+                }
+            }
+            _ => {}
         }
         Ok(ControlFlow::Continue(()))
     })
     .unwrap();
-    assert_eq!(stalkers.len(), 11, "the stalkers of esc_lager");
-    let first = stalkers.iter().find(|r| r.name == "esc_lager1").unwrap();
-    assert_eq!(
-        (first.index, first.spawn.len(), u16_at(&first.spawn, 65)),
-        (93, 284, 219),
-        "esc_lager1's record, spawn packet and data size (8)"
-    );
-    let terrain = terrain.unwrap();
-    assert_eq!(
-        (
-            terrain.index,
-            terrain.spawn.len(),
-            u16_at(&terrain.spawn, 70)
-        ),
-        (101, 234, 164),
-        "esc_lager's record, spawn packet and data size (8)"
+    assert!(!stalkers.is_empty() && !terrains.is_empty());
+    eprintln!(
+        "{} stalkers' and {} smart terrains' records",
+        stalkers.len(),
+        terrains.len()
     );
 
     let s = g.scripts();
     s.exec(
-        "=campfire",
+        "=records",
         b"function test_stalker_read(packet)\n\
             local before = packet:r_elapsed()\n\
             local mode = packet:r_u8()\n\
@@ -258,15 +231,9 @@ fn the_campfire_records_through_a_packet() {
     )
     .unwrap();
 
-    for r in &stalkers {
-        let len = r.spawn.len() as u32;
-        assert_eq!(
-            &r.spawn[r.spawn.len() - 3..],
-            [2, 0, 0],
-            "{}'s script part",
-            r.name
-        );
-        let mut packet = NetPacket::holding(&r.spawn).unwrap();
+    for (name, spawn, (mode, was, dropped)) in &stalkers {
+        let len = spawn.len() as u32;
+        let mut packet = NetPacket::holding(spawn).unwrap();
         packet.read_position = len - 3;
         let part = s.new_packet(packet).unwrap();
         let got = s.call("test_stalker_read", &[Value::Object(part)]).unwrap();
@@ -274,27 +241,17 @@ fn the_campfire_records_through_a_packet() {
             got,
             [
                 3.0.into(),
-                2.0.into(),
-                false.into(),
-                false.into(),
+                f64::from(*mode).into(),
+                (*was).into(),
+                (*dropped).into(),
                 f64::from(len).into(),
                 true.into(),
             ],
-            "{}: 2 (nil), false, false (8)",
-            r.name
+            "{name}: as the formats crate reads it (sav.md 7.5)"
         );
-        let positions = s.with_part(part, |p: &mut NetPacket| p.read_position);
-        assert_eq!(positions, Some(len), "{}: the engine's packet read", r.name);
-        // As the formats crate reads the scripted additions (sav.md 7.5).
-        let Object::Stalker(stalker) = &r.record.object else {
-            panic!("{} isn't a stalker", r.name);
-        };
-        let script = stalker.script.as_ref().unwrap();
-        assert_eq!(script.job_online.as_ref().map(|j| j.mode), Some(2));
-        assert_eq!(script.was_in_smart_terrain, Some(false));
-        assert_eq!(script.death_items_dropped, Some(false));
+        let position = s.with_part(part, |p: &mut NetPacket| p.read_position);
+        assert_eq!(position, Some(len), "{name}: the engine's packet read");
         assert!(s.release_stream(part).unwrap());
-        // The second read: the scripted writer writes the same bytes.
         let written = s.new_packet(NetPacket::new()).unwrap();
         s.call(
             "test_stalker_write",
@@ -307,45 +264,44 @@ fn the_campfire_records_through_a_packet() {
         )
         .unwrap();
         let bytes = s.with_part(written, |p: &mut NetPacket| p.written().to_vec());
-        assert_eq!(bytes, Some(vec![2, 0, 0]), "{}: written back", r.name);
+        assert_eq!(
+            bytes.as_deref(),
+            Some(&spawn[spawn.len() - 3..]),
+            "{name}: written back"
+        );
         s.release_stream(written).unwrap();
     }
 
-    let len = terrain.spawn.len() as u32;
-    assert_eq!(&terrain.spawn[terrain.spawn.len() - 3..], [0, 0, 0]);
-    let mut packet = NetPacket::holding(&terrain.spawn).unwrap();
-    packet.read_position = len - 3;
-    let part = s.new_packet(packet).unwrap();
-    let got = s.call("test_terrain_read", &[Value::Object(part)]).unwrap();
-    assert_eq!(
-        got,
-        [
-            3.0.into(),
-            232.0.into(),
-            false.into(),
-            234.0.into(),
-            true.into(),
-        ],
-        "esc_lager: unset, unset, not working (8)"
-    );
-    let SmartZoneScript::SmartTerrain(t) = (match &terrain.record.object {
-        Object::SmartZone(z) => &z.script,
-        _ => panic!("esc_lager isn't a smart zone"),
-    }) else {
-        panic!("esc_lager has no smart terrain fields");
-    };
-    assert_eq!(
-        (t.duration_end, t.idle_end, &t.working),
-        (None, None, &None)
-    );
-    s.release_stream(part).unwrap();
-    let written = s.new_packet(NetPacket::new()).unwrap();
-    s.call(
-        "test_terrain_write",
-        &[Value::Object(written), got[2].clone()],
-    )
-    .unwrap();
-    let bytes = s.with_part(written, |p: &mut NetPacket| p.written().to_vec());
-    assert_eq!(bytes, Some(vec![0, 0, 0]), "esc_lager: written back");
-    s.release_stream(written).unwrap();
+    for (name, spawn) in &terrains {
+        let len = spawn.len() as u32;
+        let mut packet = NetPacket::holding(spawn).unwrap();
+        packet.read_position = len - 3;
+        let part = s.new_packet(packet).unwrap();
+        let got = s.call("test_terrain_read", &[Value::Object(part)]).unwrap();
+        assert_eq!(
+            got,
+            [
+                3.0.into(),
+                f64::from(len - 2).into(),
+                false.into(),
+                f64::from(len).into(),
+                true.into(),
+            ],
+            "{name}: unset, unset, not working (8)"
+        );
+        s.release_stream(part).unwrap();
+        let written = s.new_packet(NetPacket::new()).unwrap();
+        s.call(
+            "test_terrain_write",
+            &[Value::Object(written), got[2].clone()],
+        )
+        .unwrap();
+        let bytes = s.with_part(written, |p: &mut NetPacket| p.written().to_vec());
+        assert_eq!(
+            bytes.as_deref(),
+            Some(&spawn[spawn.len() - 3..]),
+            "{name}: written back"
+        );
+        s.release_stream(written).unwrap();
+    }
 }

@@ -8,9 +8,6 @@
 //! Included by the tests with `#[path]`, beside `gog_archives` and
 //! `shipped_scripts`.
 
-// Each test uses one of the two set-ups.
-#![allow(dead_code)]
-
 use std::cell::RefCell;
 use std::io::Cursor;
 use std::rc::Rc;
@@ -50,19 +47,13 @@ fn system(
 
 /// A started game state over a New Game's simulation, and the id of an
 /// `esc_lager` stalker spawned bound by its section's binding: the
-/// spawning's result too. With `logic`, the stalker's custom data is it
-/// and the shipped logic set-up runs; without, the logic set-up is, in its
-/// place, what it does for the camp scheme's first start (12.1),
-/// `xr_kamp.add_to_binder` (the job's logic is the gulag's,
-/// smart-terrain-jobs.md 4.5, whose update these tests don't run).
-pub fn started(logic: Option<&[u8]>) -> Option<(GameScripts, u16, Result<(), String>)> {
-    started_with(logic, |_, _| EngineState::default())
-}
-
-/// [`started`], the stalker given what `prepare` makes from the game's
-/// tree and its record as the engine's state as it spawns (spec M 3).
+/// spawning's result too. The logic set-up is, in its place, what it does
+/// for the camp scheme's first start (12.1), `xr_kamp.add_to_binder` (the
+/// job's logic is the gulag's, smart-terrain-jobs.md 4.5, whose update
+/// this set-up doesn't run). The stalker is given what `prepare` makes
+/// from the game's tree and its record as the engine's state as it spawns
+/// (spec M 3).
 pub fn started_with(
-    logic: Option<&[u8]>,
     prepare: impl FnOnce(&DbVfs<Box<dyn VfsFile + 'static>>, &ObjectRecord) -> EngineState,
 ) -> Option<(GameScripts, u16, Result<(), String>)> {
     let archives = gog_archives::archives()?;
@@ -156,9 +147,6 @@ pub fn started_with(
     let mut data = SpawnData::from_record(stalker, &record, &system).unwrap();
     let state = prepare(&game_trees.tree, &record);
     scripts.objects().borrow_mut().prepare(stalker, state);
-    if let Some(logic) = logic {
-        data.custom_data = logic.to_vec();
-    }
     {
         let mut a = alife.borrow_mut();
         a.simulation = Some(sim);
@@ -188,19 +176,17 @@ pub fn started_with(
         player.prefix = Some(Vec::new());
     }
     let s = scripts.scripts();
-    // Without `logic`, what the motivator's `net_spawn` does after its
+    // What the motivator's `net_spawn` does after its
     // planner part and its sound loading stops on other specs' names: the
     // logic set-up (TODO(#1077)), in whose place what it does for the camp
     // scheme's first start (12.1), `xr_kamp.add_to_binder`.
-    if logic.is_none() {
-        s.exec(
-            "=fake_logic",
-            b"xr_gulag.setup_gulag_and_logic_on_spawn = function(obj)\n\
-              xr_kamp.add_to_binder(obj, nil, 'kamp', 'kamp1@esc_lager', {})\n\
-              end",
-        )
-        .unwrap();
-    }
+    s.exec(
+        "=fake_logic",
+        b"xr_gulag.setup_gulag_and_logic_on_spawn = function(obj)\n\
+          xr_kamp.add_to_binder(obj, nil, 'kamp', 'kamp1@esc_lager', {})\n\
+          end",
+    )
+    .unwrap();
     let server = s
         .server_object_for(&system, &record)
         .map_err(|e| e.to_string());

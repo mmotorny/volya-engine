@@ -3,7 +3,7 @@
 
 //! The Russian edition's scripted actions through the shipped scripts,
 //! checked against docs/behavior/script-api-scripted-actions.md (cited by
-//! section): the members no script uses and `particle`'s one user (12), the trader's
+//! section): the members no script uses and `particle`'s one user (12), a mobile object's
 //! release on a section switch and the mobile schemes' capture through
 //! `xr_logic` (2.2), and `car.script`'s actions through `_g.script`'s
 //! `action` on a car (2.3, 2.4, 13). Skips when `VOLYA_GOG_INSTALLER` is
@@ -192,9 +192,10 @@ fn started() -> Option<(GameScripts, Rc<RefCell<EngineServices>>)> {
 }
 
 /// 2.2: `xr_logic`'s release on every section switch of a mobile object
-/// (the trader's scheme), its capture, and `_g.script`'s `reset_action`.
+/// (a trader here, as the trader scheme releases), its capture, and
+/// `_g.script`'s `reset_action`.
 #[test]
-fn the_traders_section_switch() {
+fn a_mobile_objects_release_and_capture() {
     let Some((mut scripts, _)) = started() else {
         return;
     };

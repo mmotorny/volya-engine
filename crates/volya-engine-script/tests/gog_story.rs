@@ -6,10 +6,9 @@
 //! (cited by section): every member a shipped script calls by this spec's
 //! names is registered (12), every task of the task file loads through
 //! `CGameTask:load` with the measured counts and every task function
-//! resolves in its script (3.4, 6.3), and the portion of the trader's path
-//! that gives the first task gives it with its objectives and callback
-//! (`IP` 3.4, 4.1), whose update then runs its shipped functions (5.1).
-//! Skips when `VOLYA_GOG_INSTALLER` is unset.
+//! resolves in its script (3.4, 6.3). Skips when `VOLYA_GOG_INSTALLER` is
+//! unset. A portion giving its task and the tasks' update are checked on
+//! synthetic portions and tasks (`selftest::story`).
 
 #[path = "../../volya-engine-formats/tests/support/gog_archives.rs"]
 mod gog_archives;
@@ -22,7 +21,7 @@ use std::rc::Rc;
 
 use volya_engine_core::config::{self, PathAliases};
 use volya_engine_core::console::{Console, ConsoleFiles};
-use volya_engine_core::info_portions::{self, Declarations, InfoPortions};
+use volya_engine_core::info_portions::{Declarations, InfoPortions};
 use volya_engine_core::vfs::db::DbVfs;
 use volya_engine_core::vfs::{EntryKind, StdVfs, Vfs, read};
 use volya_engine_formats::xml;
@@ -32,7 +31,7 @@ use volya_engine_script::game_object::{GameObjects, ObjectClass, SpawnData};
 use volya_engine_script::loader::{FailureKind, Prefix, Scripts};
 use volya_engine_script::object_factory::class_id;
 use volya_engine_script::services::EngineServices;
-use volya_engine_script::story::{Event, IN_PROGRESS, Story};
+use volya_engine_script::story::Story;
 
 use shipped_scripts::{FSGAME, GameTrees, Token, tokens};
 
@@ -240,53 +239,6 @@ fn shipped_uses_of_the_story_state() {
     for key in keys {
         assert!(s.story_function_resolved(key).unwrap(), "function {key}");
     }
-
-    // `IP` 3.4, 4.1: the trader's path gives the first task by a portion.
-    story.borrow_mut().tasks = Default::default();
-    story.borrow_mut().take_events();
-    s.exec(
-        "=trader",
-        b"for _, id in ipairs({'esc_trader_experienced', 'esc_trader_tutorial_chosen',
-              'esc_trader_can_leave', 'tutorial_wounded_start'}) do
-            assert(actor_handle:give_info_portion(id))
-          end
-          assert(actor_handle:has_info('esc_trader_can_leave'))",
-    )
-    .unwrap();
-    {
-        let story = story.borrow();
-        let list = &story.tasks.list;
-        assert_eq!(list.len(), 1, "the first task");
-        let task = list[0].borrow();
-        assert_eq!(task.id.as_deref(), Some(&b"esc_flash_task"[..]));
-        assert!(task.objectives.len() > 1, "its objectives");
-        assert_eq!(task.objectives[0].borrow().state, IN_PROGRESS);
-    }
-    let events = story.borrow_mut().take_events();
-    assert!(
-        events.iter().any(|e| matches!(e, Event::TaskState { .. })),
-        "task_state for the first task"
-    );
-    let infos = events
-        .iter()
-        .filter(|e| {
-            matches!(
-                e,
-                Event::InfoPortion(info_portions::Event::InventoryInfo { .. })
-            )
-        })
-        .count();
-    assert_eq!(infos, 4, "inventory_info per portion");
-    // 5.1: its shipped functions run in the update, over a stand-in for
-    // spec K's simulation (TODO(#215)).
-    s.exec(
-        "=stand_ins",
-        b"local any = {}
-          setmetatable(any, {__index = function() return any end, __call = function() return any end})
-          function alife() return any end",
-    )
-    .unwrap();
-    s.update_player_tasks().unwrap();
 }
 
 /// The global `actor_handle`: the player's handle.

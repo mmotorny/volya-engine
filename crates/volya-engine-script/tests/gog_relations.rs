@@ -7,10 +7,10 @@
 //! recomputed here) and their uses of this spec's names (1.2, 10), the
 //! shipped `game_relations.ltx` as the system configuration holds it
 //! (2.1 – 2.3), and the members on a game state started with the shipped
-//! scripts over a New Game's simulation: an `esc_lager` campfire stalker,
-//! the trader, a dog and the player online from their records, as the
-//! campfire stalkers' registration and the shipped scripts call them (4,
-//! 5, 7, 8, 9). Skips when `VOLYA_GOG_INSTALLER` is unset.
+//! scripts over a New Game's simulation, a stalker, a trader, a dog and
+//! the player online from their records, with the shipped values (4, 7,
+//! 9). Skips when `VOLYA_GOG_INSTALLER` is unset. Registration and ranking
+//! are checked on a simulation of our own (`selftest::relations`).
 
 #[path = "../../volya-engine-formats/tests/support/gog_archives.rs"]
 mod gog_archives;
@@ -361,7 +361,7 @@ const STALKER_CLASS: ObjectClass = ObjectClass::Named("CAI_Stalker");
 type Started = (GameScripts, Rc<RefCell<AlifeSimulator>>, Config, [u16; 4]);
 
 /// A started game state (spec D) over a New Game's simulation, with the
-/// player, the trader, an `esc_lager` stalker and a dog online from their
+/// player, a trader, a stalker and a dog online from their
 /// records, unbound.
 fn started() -> Option<Started> {
     let archives = gog_archives::archives()?;
@@ -418,8 +418,7 @@ fn started() -> Option<Started> {
     };
     let player = find(&|r| r.kind() == Kind::Player);
     let trader = find(&|r| r.kind() == Kind::Trader);
-    let stalker =
-        find(&|r| r.kind() == Kind::Stalker && r.header.name.as_str().starts_with("esc_lager"));
+    let stalker = find(&|r| r.kind() == Kind::Stalker);
     let dog = find(&|r| {
         r.kind() == Kind::Monster
             && system
@@ -473,43 +472,6 @@ fn numbers_of(values: &[Value]) -> Vec<f64> {
         .iter()
         .map(|v| v.as_number().unwrap_or(f64::NAN))
         .collect()
-}
-
-/// 2.1, 5.3, 8.1: the campfire stalker's registration (`se_stalker`'s
-/// ranking, `xr_motivator`'s community) on its New Game record; 5.4 sets
-/// its simulation object's community too.
-#[test]
-fn a_campfire_stalker_registers() {
-    let Some((mut scripts, alife, system, [player, _, stalker, _])) = started() else {
-        return;
-    };
-    // The New Game without identities leaves the record's community unset
-    // (character-identity.md 4.2): the shipped `set_character_community`
-    // sets it.
-    let got = run(
-        &mut scripts,
-        "if actor_stats.add_to_ranking ~= nil then actor_stats.add_to_ranking(stalker:id()) end\n\
-         actor_stats.add_to_ranking(actor:id())\n\
-         stalker:set_character_community('stalker', 0, 0)\n\
-         actor:set_character_community('actor', 0, 0)\n\
-         stalker:set_character_rank(500) actor:set_character_rank(100)\n\
-         return stalker:character_community(), stalker:team(), actor_stats.get_actor_ranking()",
-    );
-    let stalker_number = list(&system, "game_relations", "communities")
-        .into_iter()
-        .find(|(n, _)| n == "stalker")
-        .map(|(_, n)| n as f64);
-    assert_eq!(
-        got,
-        [
-            Value::from("stalker"),
-            Value::Number(stalker_number.unwrap()),
-            Value::Number(1.0)
-        ]
-    );
-    let a = alife.borrow();
-    let ranking: Vec<u16> = a.relations.ranking.iter().map(|e| e.id).collect();
-    assert_eq!(ranking, [stalker, player], "sorted by rank");
 }
 
 /// 4.1, 4.2, 7, 9 with the shipped values: the limits, `set_relation`'s

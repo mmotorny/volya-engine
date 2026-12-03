@@ -5,7 +5,7 @@
 //! docs/behavior/script-api-movement-sight-and-memory.md (cited by
 //! section): the shipped scripts' uses (14), the creature files' panic
 //! thresholds (11.3), and on a game state started with the shipped
-//! scripts, `mob_panic`'s reset on a monster and on the trader (11.3) and
+//! scripts, `mob_panic`'s reset on a monster and on a trader (11.3) and
 //! `xr_effects`' weapon calls on the player (10.4). Skips when
 //! `VOLYA_GOG_INSTALLER` is unset.
 
@@ -251,10 +251,10 @@ fn spawn_data(id: u16, section: &str, class: &str) -> SpawnData {
 
 /// 11.3 and 10.4 on a started game state: the shipped `mob_panic` sets a
 /// dog's threshold from its scheme's `panic` and back to the section's
-/// `panic_threshold`, does nothing on the trader; `xr_effects` hides and
+/// `panic_threshold`, does nothing on a trader; `xr_effects` hides and
 /// restores the player's weapon.
 #[test]
-fn the_traders_scheme_calls() {
+fn the_shipped_schemes_member_calls() {
     let Some(archives) = gog_archives::archives() else {
         return;
     };
