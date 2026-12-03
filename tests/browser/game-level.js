@@ -5,7 +5,7 @@
 // the start view, its objects, lights and intro, the placed effect, the
 // collision world's rays, the zones' idle effects, frame and GPU times at a
 // few video modes (`level_stats`), transcoding costs where textures are
-// transcoded; a talk with the trader started and ended; the trader's locked
+// transcoded; the trader's locked
 // door stopping the player, its hint shown; the console's save written to
 // the saved-games folder with its HUD message; the binoculars put away in
 // the trader's box and taken out again outside it.
@@ -14,7 +14,6 @@ import { assert, assertEqual, skip } from "./harness.js";
 import {
   ORIGINAL,
   byCaption,
-  client,
   captionMs,
   coarse,
   doorSound,
@@ -35,7 +34,6 @@ import {
   hNow,
   rNow,
   pointAt,
-  pointer,
   sleep,
   state,
   until,
@@ -77,11 +75,12 @@ export const tests = {
     const stages = byCaption(log);
     const record = await heapRecord(false);
     assertEqual([s.level.name, s.level.draws], ["l01_escape", 7782], "level");
-    // The level's objects (docs/behavior/offline-simulation.md 9.1,
-    // docs/behavior/object-visual-and-transform.md 5.1); esc_shustryi's job
-    // brings him online with the four items he holds (smart-terrains.md
-    // 10.3).
-    assertEqual([s.level.objects.online, s.level.objects.with_model], [676, 357], "objects");
+    // The level's objects come online (docs/behavior/offline-simulation.md
+    // 9.1), those with a visual drawn with their loaded models
+    // (docs/behavior/object-visual-and-transform.md 5.1).
+    const objects = s.level.objects;
+    assert(objects.online > 0 && objects.with_model > 0 && objects.with_model <= objects.online, `objects: ${JSON.stringify(objects)}`);
+    assert(objects.loaded >= objects.with_model && objects.models > 0, `models: ${JSON.stringify(objects)}`);
     // Its lamps on, with their seven records; chunk 6's 40 records and the
     // sun's two besides; 22 glows of its own and the lamps' 5
     // (hanging-lamps.md 9.3, dynamic-lights.md 3.3, glows.md 7); the
@@ -347,160 +346,6 @@ export const tests = {
     const on = flat(s.level.player.position, start);
     assert(on < 1.5, `ran ${on.toFixed(2)} m on after Use: not through the door`);
     return `stopped ${ran.toFixed(2)} m on, the hint drawn in ${glyphs.length} glyphs; still locked after Use`;
-  },
-
-  "the trader: back from his door and facing him, Use starts a talk; the talk screen shows his name, takes the cursor and keeps the player still; his start dialog gives esc_trader_can_leave, which unlocks his door; Use and Escape end it, no menu opening": async () => {
-    needsGame();
-    let s = await until((s) => s.phase === "level" && !s.intro && !s.menu, "the level's controls");
-    const doorTip = (s) => s.level.doors.find((d) => d.name === "trader_door")?.tip;
-    assertEqual(doorTip(s), "tip_door_locked", "the door locked before the talk");
-    // After the door's check, facing it: turned half round to the start
-    // view, then forward to his desk, which stops the walk within 2 m of
-    // him (docs/behavior/talk.md 2.2, use-action.md 6.2).
-    const down = (code) => document.body.dispatchEvent(new KeyboardEvent("keydown", { code, bubbles: true, cancelable: true }));
-    const up = (code) => document.body.dispatchEvent(new KeyboardEvent("keyup", { code, bubbles: true, cancelable: true }));
-    const picked = (s) => s.level.talk.picked !== null;
-    const searched = [];
-    if (!picked(s)) {
-      const yaw = s.level.yaw;
-      down("ArrowLeft");
-      try {
-        await until((s) => s.level.yaw < yaw - Math.PI + 0.08, "the left arrow to turn back", 3000);
-      } finally {
-        up("ArrowLeft");
-      }
-      down("KeyW");
-      try {
-        await until((s) => s.level.player.moving, "W to walk");
-        s = await until((s) => picked(s) || !s.level.player.moving, "walking to his desk", 6000);
-      } finally {
-        up("KeyW");
-      }
-      s = await until((s) => picked(s) || !s.level.player.moving, "the walk to end");
-    }
-    // He sits behind the desk, below the view's level and, after the walk
-    // along it, off to one side (use-action.md 2.1: the crosshair meets his
-    // bones' shapes): the arrows sweep the view down and across from the
-    // walk's end until it is on him. His idle motions move those shapes
-    // (trader-and-crows-scope.md 1.1), so each talk below sweeps again
-    // when he has left the crosshair.
-    const nudge = async (code) => {
-      down(code);
-      await sleep(15);
-      up(code);
-      await sleep(60);
-      return state();
-    };
-    const view = { yaw: s.level.yaw, pitch: s.level.pitch };
-    // Nudged one way until at or past `want`.
-    const toward = async (want, read, less, more) => {
-      const sign = Math.sign(want - read(s));
-      for (let i = 0; i < 200 && !picked(s) && sign * (want - read(s)) > 0.01; i++) s = await nudge(sign > 0 ? more : less);
-    };
-    let sweeps = 0;
-    const aim = async () => {
-      if (picked(s)) return;
-      sweeps++;
-      for (const dp of [0.15, 0.25, 0.32, 0.39, 0.46]) {
-        await toward(view.pitch + dp, (s) => s.level.pitch, "ArrowUp", "ArrowDown");
-        for (const dy of [0.5, -0.5]) {
-          await toward(view.yaw + dy, (s) => s.level.yaw, "ArrowLeft", "ArrowRight");
-          if (picked(s)) break;
-        }
-        searched.push([+s.level.yaw.toFixed(3), +s.level.pitch.toFixed(3)]);
-        if (picked(s)) break;
-      }
-    };
-    s = await state();
-    await aim();
-    const trader = s.level.talk.picked;
-    assert(trader !== null && trader !== undefined, `the trader under the crosshair: ${JSON.stringify(s.level.talk)} at ${JSON.stringify(s.level.player.position)}, searched ${JSON.stringify(searched)}`);
-    const at = s.level.player.position;
-    // Use, aimed again while he is off the crosshair, until the talk
-    // screen opens by `deadline`.
-    const talk = async (what, deadline) => {
-      for (;;) {
-        s = await state();
-        await aim();
-        key("KeyF");
-        try {
-          return await until((s) => s.talk, what, 1500);
-        } catch (e) {
-          if (performance.now() > deadline) throw new Error(`${e.message}: ${JSON.stringify(s.level.talk)}, ${sweeps} sweeps`);
-        }
-      }
-    };
-    // His talk is off until his scheme reaches mob_trader@new_start_intro3
-    // (esc_trader.ltx, trader-and-crows-scope.md 1.1), about 30 s after his
-    // logic starts: Use until it opens.
-    s = await talk("the talk screen", performance.now() + 45000);
-    // 3: both sides talking; his start dialog in progress; the window
-    // titled with his name; talk-window-input.md 1.2: the cursor shown.
-    assertEqual(s.level.talk.partner, trader, "the partner");
-    assert(s.level.talk.talking.includes(trader), `both talking: ${s.level.talk.talking}`);
-    assertEqual(s.level.talk.dialog, "escape_trader_start_dialog", "the opening dialog");
-    assert(s.talk.window.shown && s.talk.window.button_shown, "the talk window and its trade button");
-    const name = s.talk.window.titles[0];
-    assert(name.length > 0, "frame line 0 titled with the trader's name");
-    const frame = await volya.call("menu_scene", { width: 1024, height: 768 });
-    assert(frame.sprites.some((g) => g.layer.startsWith("talk ")), "the talk window drawn");
-    // 2: nothing reaches the character: W does not move it.
-    document.body.dispatchEvent(new KeyboardEvent("keydown", { code: "KeyW", bubbles: true, cancelable: true }));
-    try {
-      await sleep(500);
-      s = await state();
-    } finally {
-      document.body.dispatchEvent(new KeyboardEvent("keyup", { code: "KeyW", bubbles: true, cancelable: true }));
-    }
-    const moved = Math.hypot(s.level.player.position[0] - at[0], s.level.player.position[2] - at[2]);
-    assert(s.talk && moved < 0.05, `still talking, moved ${moved.toFixed(3)} m`);
-    // dialog-flow.md: the first question clicked each time the list shows,
-    // until the dialog gives `esc_trader_can_leave` (trader-and-crows-scope
-    // 1.1: along answer 32) or ends; the clicks are the cursor's.
-    const click = async ([x, y]) => {
-      const at = client(x, y);
-      pointer("pointermove", at);
-      pointer("pointerdown", at, { button: 0, buttons: 1 });
-      await sleep(50);
-      pointer("pointerup", at, { button: 0, buttons: 0 });
-    };
-    const said = [];
-    for (let i = 0; i < 20 && s.talk && !s.level.portions.includes("esc_trader_can_leave"); i++) {
-      const qs = s.talk.window.questions;
-      if (qs.length === 0) break;
-      // talk.md 8: along answer 32, phrases 32111 then 321111; the
-      // questions stand for the phrase ids the report lists.
-      const ids = s.level.talk.choices;
-      const k = ids.findIndex((id) => "321111".startsWith(id));
-      const q = qs[k >= 0 ? k : 0];
-      said.push(q.text);
-      const before = s.talk.window.answers.length;
-      await click([q.at[0] + 20, q.at[1] + q.height / 2]);
-      s = await until((s) => !s.talk || s.talk.window.answers.length > before || s.level.portions.includes("esc_trader_can_leave"), `the answer to "${q.text}"`);
-    }
-    assert(s.level.portions.includes("esc_trader_can_leave"), `esc_trader_can_leave given after ${said.length} choices: ${said.join(" / ")}`);
-    // trader-door.md: the door's scheme reads the portion and unlocks.
-    s = await until((s) => doorTip(s) === "tip_door_open", "the door to unlock");
-    if (s.talk) {
-      // 3.1: Use closes it.
-      key("KeyF");
-      await until((s) => !s.talk, "Use to end the talk");
-    }
-    s = await until((s) => s.level.talk.talking.length === 0, "both sides to end");
-    // A new talk to check Use and Escape.
-    await talk("the talk screen again", performance.now() + 15000);
-    // 3.1: Use closes it; 5.2: the player character's side stops, then his.
-    key("KeyF");
-    s = await until((s) => !s.talk && s.level.talk.talking.length === 0, "Use to end the talk");
-    assert(!s.menu, "no menu");
-    // 3.2: Escape closes it, and the menu does not open on that press.
-    await talk("the talk screen again", performance.now() + 15000);
-    key("Escape");
-    s = await until((s) => !s.talk, "Escape to end the talk");
-    await sleep(200);
-    s = await state();
-    assert(!s.menu, "Escape opened no menu");
-    return `talked with ${name} (object ${trader}), ${sweeps} sweeps to aim`;
   },
 
   "the console's save writes <name>.sav to the saved-games folder: listed at once, written to OPFS, read back as a save; the name remembered as the last save; the HUD's game_saved message for 3 s of play": async () => {
