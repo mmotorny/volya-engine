@@ -44,7 +44,8 @@ Conventions:
 - Every fact carries its check, a script in `checks/pda-tasks/` of the dirty workspace: `c1` = `c1_data.py`
   (game data and string scans of the shipped binaries), `c2` = `c2_binary.py` (static analysis of
   `bin\xrGame.dll`, and `bin\xrCore.dll` for B16f), `c3` = `c3_examples.py` (worked examples computed by the
-  rules stated here), followed by the label of the assertion (e.g. c2 B7). `run_all.py` runs all three.
+  rules stated here), `c4` = `c4_open_key.py` (static analysis of `bin\xrGame.dll`: opening and closing the PDA,
+  the objective's article key), followed by the label of the assertion (e.g. c2 B7). `run_all.py` runs all four.
 
 ## 1. Files and set-up
 
@@ -94,12 +95,15 @@ The texts of the layout are string ids passed through the string table (`layout`
 
 The list is emptied and filled again (3.2) [c2 B5, B5b, B5c, B6, B13, B20]:
 
-1. each time the tab is **shown** (it becomes the PDA's active tab, PD-1 3.3, or the PDA opens on it);
-   **Disputed in review:** opening the PDA does not show a tab that is already the active tab: the window's
-   opening shows only the window itself and resets only its direct children's positions, and a switch to the
-   active tab does nothing (PD-1 3.3). So the tab is shown, and the list rebuilt by this item, only when an
-   opening switches to it from another tab; changes of the player's tasks made while the PDA was closed are
-   picked up by item 3 at the tab's first update after opening;
+1. each time the tab is **shown**, which happens only when it becomes the PDA's active tab (a switch from
+   another tab or from none, PD-1 3.3), also when an opening of the PDA switches to it from another tab.
+   Opening the PDA on the tab that is already active does not show it again: an opening's switch to the
+   active tab does nothing (PD-1 3.3), and the opening itself makes only the PDA window shown; the reset it
+   passes to the window's only direct child, the background, goes no further, so it does not mark the tab for
+   a rebuild as the reset of item 4 does [c4 O1, O2, O5]. Closing the PDA hides only the window itself: the active tab stays shown
+   while the PDA is closed [c4 O3]. So no rebuild happens on such an opening; changes of the player's tasks
+   made while the PDA was closed are picked up by item 3 at the tab's first update after opening, as the
+   window's update reaches the shown tab [c4 O4];
 2. when the **filter** changes (section 4);
 3. at the tab's next update after a **change of the player's tasks**: a task is given (by an information
    portion or by the script member `give_task`) or an objective's state changes (API P 4.1, 5.2) — the same
@@ -282,6 +286,10 @@ known-article list (the records of API P 4.1 step 4 and `info-portions`; `sav` 9
   added;
 - otherwise, if it is the article of the task's objective 0 (`article` of PD-5 5), it is added.
 
+The objective's **article key** (the attribute `key` of `objective`, PD-5 5; `set_article_key`, API P 3.3) is
+not read anywhere in the tab: neither the choice of articles above nor the list, its items, the switch or the
+map path reads it, so it has no effect on what the tab shows [c4 K1, K2, K3].
+
 Known articles of other types (encyclopedia, journal, info) are never shown here. An article without `group`
 has an empty group and matches no task (c2 B16f). Each article is added once, in known-article order. Nothing
 here marks an article read (**believed**: the description path only reads the articles).
@@ -430,14 +438,11 @@ definitions (PD-5); the HUD's active-task text (`hud-scope` spec 8).
   objective items' set-up, filling, update and click handling, the switch between the panes, showing a task
   on the map and its articles, the article item, the date, time and remaining-time texts and the calendar
   split, the active-task setter, map locations' marks, position and level, the PDA and in-game interface
-  resets, the double-click routing, and the string container of `xrCore.dll`; constants read from the binary;
+  resets, the PDA window's opening, closing and update, the task file's objective loading, the double-click
+  routing, and the string container of `xrCore.dll`; constants read from the binary;
   cross-references of the routines named in the checks. Printable-string scans of the shipped binaries.
 - Execution: none.
-- Checks: `checks/pda-tasks/c1_data.py`, `c2_binary.py`, `c3_examples.py` (run with `python3 -I`;
+- Checks: `checks/pda-tasks/c1_data.py`, `c2_binary.py`, `c3_examples.py`, `c4_open_key.py` (run with `python3 -I`;
   `run_all.py` runs them; all pass), with `lib.py`, `slib.py`, `tree.py`, `ltx.py`, `pe.py`; `ghidra.py` and
   `gh.py` re-create the Ghidra dumps they read.
 - No leaked source code, derived projects or third-party documentation of the engine were used.
-
-## Gaps found in review
-
-- The objective's article key (the `key` attribute of `objective`, API P 3.3), whose meaning `game-tasks-format` (sections 5 and 12) leaves to this spec, is not mentioned: whether the tasks tab uses it in choosing or showing articles, or that nothing in the tab reads it, is not stated.

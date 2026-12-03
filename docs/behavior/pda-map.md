@@ -28,8 +28,8 @@ Conventions:
   data unless marked **believed** (with why) or **unestablished**. Nothing here was measured by running
   the game.
 - Every fact carries its check, a script in `checks/pda-map/` of the dirty workspace: `c1` =
-  `c1_layout.py`, `c2` = `c2_config.py`, `c3` = `c3_binary.py`, `c4` = `c4_logic.py`, followed by the
-  label of the assertion (e.g. c1 L2).
+  `c1_layout.py`, `c2` = `c2_config.py`, `c3` = `c3_binary.py`, `c4` = `c4_logic.py`, `c5` =
+  `c5_placement.py`, followed by the label of the assertion (e.g. c1 L2).
 
 ## 1. Data
 
@@ -47,10 +47,10 @@ both files (`notused_add_spot_btn`; in the tasks pane also `notused_highlight_sp
 
 | Element | Map tab (`pda_map.xml`) | Tasks pane (`pda_events.xml`) |
 |---|---|---|
-| `main_wnd` | 110, 90, 761 × 475 (c1 L1) | 0, 0, 409 × 475 in `right_frame` (352, 0) of `main_wnd` (110, 90) (c1 L4) |
+| `main_wnd` | 110, 90, 761 × 475 in the PDA background; on screen 113, 110 (c1 L1, c5 P4) | 0, 0, 409 × 475 in `right_frame` (352, 0) of `main_wnd` (110, 90) in the PDA background; on screen 465, 110 (c1 L4, c5 P4) |
 | `main_map_frame` | 0, 0, 761 × 475, `a="90"`, `ui_pda_frame_sub` (c1 L1) | 0, 0, 409 × 475 (c1 L4) |
 | `level_frame` (the frame) | 8, 41, 725 × 406 (c1 L1) | 8, 41, 373 × 406 (c1 L4) |
-| the frame on screen | 118, 131 – 843, 537 (c1 L5) | 470, 131 – 843, 537 (c1 L5) |
+| the frame on screen | 121, 151 – 846, 557 (c1 L5, c5 P4) | 473, 151 – 846, 557 (c1 L5, c5 P4) |
 | `map_header_frame_line` | 8, 17, 747 × 21 (c1 L1) | 8, 17, 395 × 21 (c1 L4) |
 | `tool_bar` | 0, 6, 100 × 16 (c1 L1) | no rectangle attributes (c1 L4) |
 | `global_map_btn` | 5, 1, 21 × 15, `check_mode="0"` | 0, 1, 21 × 15, `check_mode="0"` |
@@ -58,6 +58,12 @@ both files (`notused_add_spot_btn`; in the tasks pane also `notused_highlight_sp
 | `zoom_in_btn` | 120, 2, 21 × 15, `check_mode="1"` | 296, 2, 21 × 15, `check_mode="1"` |
 | `zoom_out_btn` | 142, 2, 21 × 15, `check_mode="1"` | 318, 2, 21 × 15, `check_mode="1"` |
 | `text_hint` | 735, 450, 100 × 22, `complex_mode="1"`, font `graffiti22` | the same (c1 L4) |
+
+Rectangles are relative to the parent (`ui-layout` 4.1). The map tab's window is attached, when the tab is
+switched to, to the PDA window's background `background_static` at (3, 20) (PD-1 2.1, 3.3); the tasks pane
+is attached to the tasks tab's `right_frame`, and the tasks tab to the same background (PD-7 2). So both map
+windows sit 3 units to the right of and 20 units below the sum of their files' rectangles, as the "on screen"
+values above state (c5 P1, P2, P3, P4).
 
 Button pictures and hints (c1 L2, c2 C9): `global_map_btn` `ui_icons_newPDA_compas`, hint
 `global_map_btn_hint` "На карту зоны"; `actor_btn` `ui_icons_newPDA_showpers`, `actor_btn_hint` "Центр на
@@ -408,11 +414,10 @@ follows the location list (`hud-scope` spec 11).
 
 ### 7.1 The label (`text_hint`)
 
-A one-element text at the screen rectangle 735, 450, 100 × 22 (both windows; for the map tab inside the
-frame's lower right, for the tasks pane outside the pane), font `graffiti22`, `complex_mode="1"` (c1 L3,
-L4). **Disputed in review:** the rectangle (735, 450 – 835, 472) is not outside the tasks pane: it lies
-inside the tasks pane's frame (470, 131 – 843, 537, section 1.1), in its lower right, as in the map tab. It
-is drawn every frame after the map (c4 D14). A *move* without a button held over a level picture
+A one-element text at the screen rectangle 735, 450, 100 × 22 (both windows), font `graffiti22`,
+`complex_mode="1"` (c1 L3, L4). The rectangle (735, 450 – 835, 472) lies inside the frame of either window,
+in its lower right: the map tab's frame 121, 151 – 846, 557 and the tasks pane's 473, 151 – 846, 557
+(section 1.1) (c5 P5). It is drawn every frame after the map (c4 D14). A *move* without a button held over a level picture
 sets its text to that level's name translated through the string table (`l01_escape` "Кордон"); over the
 global picture outside every level picture, to `global_map` "Карта Зоны" (c4 D17, c2 C9). Only these two
 set it (c3 B16): it starts empty (**believed**: nothing sets it at set-up) and is never cleared. Moves are
@@ -472,7 +477,7 @@ One hint window per map window, from `hint_item` (1.4); it shows a text near the
 - Analysis: static analysis of the two binaries (decompilation and disassembly with Ghidra in headless
   mode, string and constant scans); reading of the layout, configuration and script files. No debugging,
   no execution of the game.
-- Checks: `checks/pda-map/c1_layout.py`, `c2_config.py`, `c3_binary.py`, `c4_logic.py` with `mlib.py`,
+- Checks: `checks/pda-map/c1_layout.py`, `c2_config.py`, `c3_binary.py`, `c4_logic.py`, `c5_placement.py` with `mlib.py`,
   run with `python3 -I` (`run_all.py` runs them all; `c4` runs Ghidra read only on project copies in the
   dirty workspace); all pass.
 - No leaked source code, derived projects or third-party documentation of the engine were used.
