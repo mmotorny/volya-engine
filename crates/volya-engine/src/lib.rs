@@ -36,6 +36,7 @@ pub mod footsteps;
 pub mod game_log;
 pub mod held_weapons;
 pub mod hud_crosshair;
+pub mod hud_warning_icons;
 pub mod hud_zoom;
 pub mod inventory_screen;
 pub mod level;

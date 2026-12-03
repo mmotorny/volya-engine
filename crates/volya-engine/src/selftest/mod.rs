@@ -34,6 +34,7 @@ mod fidelity;
 mod frame_memory;
 mod geometry_lod;
 mod hud_crosshair;
+mod hud_warning_icons;
 mod inventory_screen;
 mod lights;
 mod new_game;
@@ -257,6 +258,7 @@ const SUITES: &[(&str, &[Checks])] = &[
             options::CHECKS,
             touch_controls::CHECKS,
             hud_crosshair::CHECKS,
+            hud_warning_icons::CHECKS,
         ],
     ),
     (

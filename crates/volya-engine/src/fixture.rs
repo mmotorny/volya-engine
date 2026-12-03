@@ -355,12 +355,14 @@ pub fn tree() -> MemVfs {
         &format!("{c}system.ltx"),
         // The inventory screen's item sections (it reads their panel keys)
         // and the autosave schedule (autosave-timing.md 2.1), the HUD's
-        // crosshair (hud-crosshair.md 1.1).
+        // crosshair (hud-crosshair.md 1.1) and warning icons
+        // (hud-warning-icons.md 2).
         format!(
             "[texture_desc]\nfiles = ui_mainmenu, ui_asus_intro, ui_common, ui_inventory, ui_pda, ui_old_textures, ui_numpad, ui_inventory2, ui_hud\n\
              [evaluation]\nline1 = \"\"\nline2 = \"\"\nline3 = \"\"\n\
              [alife]\nautosave_interval = 01:05:00\ndelay_autosave_interval = 00:00:30\n\
-             [hud_cursor]\ncross_length = 0.015\nmin_radius = 0.0\nmax_radius = 1.0\nradius_lerp_speed = 0.08\n{}{}",
+             [hud_cursor]\ncross_length = 0.015\nmin_radius = 0.0\nmax_radius = 1.0\nradius_lerp_speed = 0.08\n{}{}{}",
+            crate::hud_warning_icons::tests::SECTION_LTX,
             crate::inventory_screen::tests::ITEMS,
             crate::talk_window::tests::SECTIONS
         )
@@ -407,6 +409,11 @@ pub fn tree() -> MemVfs {
         &format!("{c}ui/ui_custom_msgs.xml"),
         br#"<w><game_saved x="100" y="730" width="800" height="30"><text font="graffiti22" r="240" g="217" b="182" a="255" align="c"/></game_saved></w>"#
             .into(),
+    );
+    // The HUD's warning column (hud-warning-icons.md 1).
+    add(
+        &format!("{c}ui/maingame.xml"),
+        crate::hud_warning_icons::tests::LAYOUT.into(),
     );
     // The HUD's game log (hud-game-log.md 1.1).
     add(
@@ -522,6 +529,12 @@ pub fn tree() -> MemVfs {
         br#"<ui_texture><file_name>ui\ui_hud</file_name>
         <texture id="ui_hud_frame_moneyNumber" x="905" y="746" width="119" height="46"/>
         <texture id="ui_hud_frame_buyM" x="450" y="792" width="574" height="232"/>
+        <texture id="ui_hud_icon_weapon" x="289" y="290" width="64" height="64"/>
+        <texture id="ui_hud_icon_radiation" x="97" y="290" width="64" height="64"/>
+        <texture id="ui_hud_icon_drop" x="225" y="290" width="64" height="64"/>
+        <texture id="ui_hud_icon_eat" x="161" y="226" width="64" height="64"/>
+        <texture id="ui_hud_icon_psycho" x="225" y="226" width="64" height="64"/>
+        <texture id="ui_hud_icon_goodmode" x="161" y="290" width="64" height="64"/>
         </ui_texture>"#
             .into(),
     );

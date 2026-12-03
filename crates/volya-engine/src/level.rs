@@ -4960,6 +4960,11 @@ impl LevelScreen {
         (health > 0.0).then_some(id)
     }
 
+    /// The engine's frame number: one per update, paused or not.
+    pub fn frame_number(&self) -> u64 {
+        self.frame
+    }
+
     /// The display frame time `dt_f` of the latest frame, s
     /// (player-movement.md 3.2).
     pub fn display_frame_time(&self) -> f32 {

@@ -39,6 +39,7 @@ use crate::data::{Assets, GameData};
 use crate::draw::Ctx;
 use crate::game_log::GameLog;
 use crate::hud_crosshair::HudCrosshair;
+use crate::hud_warning_icons::WarningIcons;
 use crate::inventory_screen::{self, InventoryScreen, InventoryState};
 use crate::level::{GeometryKeeper, LevelScreen, LevelState, LevelWorld};
 use crate::level_physics::PhysicsSettings;
@@ -1074,6 +1075,9 @@ pub struct App {
     /// The HUD's crosshair (hud-crosshair.md), made with the level's HUD
     /// on its first drawing, gone with it.
     hud_crosshair: Option<HudCrosshair>,
+    /// The main window's warning column (hud-warning-icons.md), made with
+    /// the main window on its first update, gone with the HUD.
+    warning_icons: Option<WarningIcons>,
     /// The custom statics' layout as drawn (3.4).
     custom_statics: CustomStatics,
     /// The HUD's game log (hud-game-log.md), made empty with each level.
@@ -1326,6 +1330,7 @@ impl App {
             hint_line: HintLine::default(),
             hud: Rc::default(),
             hud_crosshair: None,
+            warning_icons: None,
             custom_statics: CustomStatics::default(),
             game_log: GameLog::default(),
             sequences: crate::sequences::Sequences::new(),
@@ -2478,6 +2483,7 @@ impl App {
                     // (script-api-in-game-interface-hud.md 2).
                     self.hud.borrow_mut().unload();
                     self.hud_crosshair = None;
+                    self.warning_icons = None;
                     crate::scripts::new_game(&self.services, &self.server_options);
                 }
             }
@@ -2626,6 +2632,7 @@ impl App {
                         if step.is_ok() && ran == Some(Stage::ClientSpawning) {
                             self.hud.borrow_mut().load();
                             self.hud_crosshair = None;
+                            self.warning_icons = None;
                             if let Some(scripts) = &mut self.scripts
                                 && let Err(e) = scripts.scripts().start_hud()
                             {
@@ -2839,6 +2846,7 @@ impl App {
                     }
                     self.hud.borrow_mut().unload();
                     self.hud_crosshair = None;
+                    self.warning_icons = None;
                     menu.stop(audio);
                     intro.stop(audio);
                     if let Some(o) = overlay.take() {
@@ -3796,6 +3804,31 @@ impl App {
                 let hud = &mut self.hud.borrow_mut();
                 self.custom_statics
                     .draw(&mut ctx, &mut scene, resolution, hud)?;
+                // hud-visibility.md 2.3–2.5: the main window, updated then
+                // drawn while the indicators switch is on and the player is
+                // the current entity, after the game interface and before
+                // the messages window; of its parts the warning column
+                // (hud-warning-icons.md 3, 5), updated with the drawing at
+                // the level's frame number (our order). The no-scope-picture
+                // flag always holds until the scope picture exists
+                // (TODO(#182)). TODO(#1531): the screens over the level
+                // clear the indicators switch once on the menu stack; until
+                // then not while one shows, as the crosshair.
+                if !windows
+                    && hud.indicators()
+                    && let Some(character) = level.character()
+                {
+                    if !(self.warning_icons.as_ref()).is_some_and(|w| w.fits(resolution)) {
+                        self.warning_icons = Some(WarningIcons::new(&ctx, resolution)?);
+                    }
+                    if let Some(w) = &mut self.warning_icons {
+                        // 4.3: off in single play once the client game holds
+                        // the server's game state, as ours always does.
+                        let values = crate::hud_warning_icons::values(character);
+                        w.column.update(level.frame_number(), values, false)?;
+                        w.layout.draw(&mut ctx, &mut scene, &w.column)?;
+                    }
+                }
                 // hud-game-log.md 2.2, 2.3: the game log over the HUD,
                 // updated whatever shows; not drawn while the PDA shows.
                 let pda_shown = pda.as_ref().is_some_and(|p| p.is_open());
@@ -5049,6 +5082,53 @@ mod tests {
         app.update(&tree, 32.0, &mut input, &mut audio);
         assert!(app.inventory_open());
         assert_eq!(aim(&mut app), None);
+    }
+
+    /// hud-warning-icons.md 3, 4.2, 5: radiation 0.3 shows the radiation
+    /// icon at the next frame number that is a multiple of 5, in (127, 255,
+    /// 0), at the column's bottom place; hidden indicators or an inventory
+    /// screen hide the column, which keeps its state.
+    #[test]
+    fn the_warning_column_shows_the_radiation_icon() {
+        use crate::hud_warning_icons::LAYER;
+        let (tree, mut app, mut input, mut audio) = in_level_with_inventory();
+        let xga = Resolution::new(1024, 768);
+        let icons = |app: &mut App| {
+            let scene = app.scene(&tree, xga).unwrap();
+            scene.layer(LAYER).cloned().collect::<Vec<_>>()
+        };
+        let level = app.level_mut().unwrap();
+        let conditions = &mut level.character_mut().unwrap().conditions;
+        conditions.satiety = 1.0;
+        conditions.radiation = 0.3;
+        while !app.level_mut().unwrap().frame_number().is_multiple_of(5) {
+            assert!(icons(&mut app).is_empty());
+            app.update(&tree, 16.0, &mut input, &mut audio);
+        }
+        let shown = icons(&mut app);
+        assert_eq!(shown.len(), 1);
+        assert_eq!(
+            shown[0].color,
+            volya_engine_formats::ui::Color::rgba(127, 255, 0, 255)
+        );
+        let b = shown[0].bounds();
+        assert_eq!([b[0], b[1]], [956.5, 490.5]);
+        let li = |app: &mut App, on: bool| {
+            app.hud
+                .borrow_mut()
+                .level_interface
+                .as_mut()
+                .unwrap()
+                .indicators = on;
+        };
+        li(&mut app, false);
+        assert!(icons(&mut app).is_empty());
+        li(&mut app, true);
+        assert_eq!(icons(&mut app).len(), 1);
+        press(&mut input, Key::I);
+        app.update(&tree, 32.0, &mut input, &mut audio);
+        assert!(app.inventory_open());
+        assert!(icons(&mut app).is_empty());
     }
 
     /// The text of the save's HUD message while it shows.
