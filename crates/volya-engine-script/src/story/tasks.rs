@@ -224,21 +224,26 @@ pub fn load(
         if i == 0 {
             let icon_element = e.child("icon");
             let name = icon_element.map(text_of).unwrap_or_default();
-            if !name.is_empty() && !name.eq_ignore_ascii_case(DEFAULT_ICON) {
-                o.icon = icon(&name);
-            } else {
+            // Empty, or no `icon`: the icon stays empty and its rectangle
+            // is not set.
+            if name.eq_ignore_ascii_case(DEFAULT_ICON) {
                 let attr = |n| icon_element.map_or(0.0, |e| float_attribute(e, n));
                 o.icon = Icon {
                     texture: name,
                     rect: [attr("x"), attr("y"), attr("width"), attr("height")],
                 };
+            } else if !name.is_empty() {
+                o.icon = icon(&name);
             }
         }
         if let Some(spot) = e.child("map_location_type") {
             o.spot_type = text_of(spot);
             o.spot_hint = crate::game_object::game_bytes(spot.attr("hint").unwrap_or(""));
         }
-        if e.child("map_location_hidden").is_some() {
+        // The first `map_location_hidden` with any value (also `0`) hides;
+        // an empty one has no value and changes nothing.
+        let hidden = e.child("map_location_hidden").and_then(Element::value);
+        if hidden.is_some_and(|v| !v.is_empty()) {
             o.shown_by_default = false;
         }
         for (list, name) in PORTION_ELEMENTS.iter().enumerate() {

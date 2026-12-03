@@ -47,8 +47,8 @@ local function call(f, ...)
 end
 
 -- `story_ids[text]`, the story id a task file's `object_story_id` names
--- (3.4): a text it lacks reads as 0 (believed). TODO(#215): spec K
--- registers `story_ids`; until then every text reads as 0.
+-- (3.4), looked up at run time in the engine class `story_ids` (spec K
+-- 4.1): a text it lacks reads as 0 (believed), as without the class.
 local function story_id(text)
   local ids = rawget(globals, "story_ids")
   if ids == nil then return 0 end

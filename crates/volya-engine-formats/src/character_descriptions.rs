@@ -485,6 +485,39 @@ mod tests {
         assert_eq!(c.start_dialog, "dm_hello_dialog");
     }
 
+    /// Section 6 (`talk` 9): a fragment included after a character's own
+    /// start dialog adds its actor dialogs, but only the first
+    /// `start_dialog` is read, so the character's own is its start dialog;
+    /// included first, the fragment's is.
+    #[test]
+    fn an_included_start_dialog_counts_only_when_first() {
+        let fragment = b"<start_dialog>dm_hello_dialog</start_dialog>\n<actor_dialog>a</actor_dialog>\n<actor_dialog>b</actor_dialog>\n";
+        let read = |body: &str| {
+            let text = format!(
+                "<xml><specific_character id=\"x\">\n{body}\n<community>stalker</community><rank>1</rank><reputation>1</reputation></specific_character></xml>"
+            );
+            let expanded = preprocess(text.as_bytes(), &mut |name| {
+                assert_eq!(name, b"gameplay\\character_dialogs.xml");
+                Ok(fragment.to_vec())
+            })
+            .unwrap();
+            let d = parse(&expanded).unwrap();
+            let e = entry_element(&d, SPECIFIC_CHARACTER, 0).unwrap();
+            SpecificCharacter::read(e, &strings(), &communities).unwrap()
+        };
+        let include = "#include \"gameplay\\character_dialogs.xml\"";
+        let own_first = read(&format!(
+            "<start_dialog>hello_dialog</start_dialog>\n{include}\n<actor_dialog>c</actor_dialog>"
+        ));
+        assert_eq!(own_first.start_dialog, "hello_dialog");
+        assert_eq!(own_first.actor_dialogs, ["a", "b", "c"]);
+        let fragment_first = read(&format!(
+            "{include}\n<start_dialog>hello_dialog</start_dialog>"
+        ));
+        assert_eq!(fragment_first.start_dialog, "dm_hello_dialog");
+        assert_eq!(fragment_first.actor_dialogs, ["a", "b"]);
+    }
+
     #[test]
     fn only_entries_of_the_root_count() {
         let d =

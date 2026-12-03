@@ -306,8 +306,8 @@ fn the_log_scrolls_to_its_end() {
 
 /// 6.1: the template by the speaker's name, a partner of the player
 /// character's name included; each phrase a news record with its
-/// speaker's panel's picture. 6.2: iconed lines only while shown, no
-/// record.
+/// speaker's panel's picture. 6.2: iconed lines added whether or not the
+/// window is shown (hidden while trading), no record.
 #[test]
 fn phrases_choose_their_template_by_name_and_make_news() {
     let tree = fixture::tree();
@@ -326,15 +326,19 @@ fn phrases_choose_their_template_by_name_and_make_news() {
         texture: "ui\\ui_iconstotal".into(),
         rect: None,
     };
-    w.add_iconed_line(&data, "Got it", icon.clone(), None)
+    w.add_iconed_line(&data, "Sold", icon.clone(), None)
         .unwrap();
-    assert_eq!(w.state().answers.len(), 2, "not shown: not added");
+    assert_eq!(w.state().answers.len(), 3, "not shown: added all the same");
     w.set_shown(true);
     w.add_iconed_line(&data, "Got it", icon, None).unwrap();
     let s = w.state();
-    assert_eq!(s.answers.len(), 3);
+    assert_eq!(s.answers.len(), 4);
     assert_eq!(
         (s.answers[2].name.as_str(), s.answers[2].text.as_str()),
+        ("", "Sold")
+    );
+    assert_eq!(
+        (s.answers[3].name.as_str(), s.answers[3].text.as_str()),
         ("", "Got it")
     );
     assert!(w.take_news().is_empty());

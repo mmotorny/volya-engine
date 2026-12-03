@@ -442,7 +442,7 @@ fn member(
             // called on. TODO(#1517): whether it works with no player.
             let item = NewsItem::news(text_, texture, rect, show);
             if delay == 0 {
-                story.add_news(item, ctx.now());
+                story.add_news(item, ctx.news_time());
             } else {
                 let now = ctx.services.borrow().device.time_global();
                 story.news.borrow_mut().queue(item, now.wrapping_add(delay));
@@ -458,7 +458,7 @@ fn member(
                 Value::Nil => Vec::new(),
                 _ => text(args, 4, name)?,
             };
-            if story.talk_window_shown {
+            if story.talk_screen_shown {
                 story.events.push(Event::TalkMessage {
                     text: text_,
                     texture,

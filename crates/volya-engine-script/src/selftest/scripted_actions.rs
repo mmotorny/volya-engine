@@ -149,7 +149,7 @@ fn state() -> Result<State, String> {
     s.register_game_object_basics(Rc::clone(&objects), Rc::clone(&services), files)
         .map_err(message)?;
     s.register_physics_vehicles_and_lamps().map_err(message)?;
-    s.register_story(Rc::new(RefCell::new(Story::new())))
+    s.register_story(Rc::new(RefCell::new(Story::new())), Rc::default())
         .map_err(message)?;
     s.register_dialogs_and_trade(Rc::new(RefCell::new(DialogsAndTrade::new())))
         .map_err(message)?;

@@ -27,6 +27,7 @@ use crate::loader::{Prefix, Scripts};
 use crate::object_factory::class_id;
 use crate::services::EngineServices;
 use crate::story::{COMPLETED, Event, FAIL, IN_PROGRESS, NO_OBJECT, Story};
+use crate::time::GameTimes;
 use crate::{ErrorKind, Value};
 
 /// A section's check: `Err` lists its failures.
@@ -88,11 +89,22 @@ const TASKS: &str = r#"<game_tasks>
   <objective>
     <text>Return</text>
     <map_location_type>red_location</map_location_type>
-    <map_location_hidden/>
+    <map_location_hidden>1</map_location_hidden>
     <object_story_id>trader_id</object_story_id>
     <function_complete>tasks.missing</function_complete>
     <function_complete>tasks.returned</function_complete>
   </objective>
+</game_task>
+<game_task id="edge_task">
+  <title>Edge</title>
+  <objective><text>e0</text><icon x="1" y="2" width="3" height="4"></icon></objective>
+  <objective>
+    <text>e1</text>
+    <map_location_hidden/>
+    <map_location_hidden>1</map_location_hidden>
+    <object_story_id>no_such_story_id</object_story_id>
+  </objective>
+  <objective><text>e2</text><map_location_hidden>0</map_location_hidden></objective>
 </game_task>
 #include "gameplay\more_tasks.xml"
 </game_tasks>"#;
@@ -141,6 +153,7 @@ struct State {
     story: Rc<RefCell<Story>>,
     objects: Rc<RefCell<GameObjects>>,
     services: Rc<RefCell<EngineServices>>,
+    times: Rc<RefCell<GameTimes>>,
 }
 
 fn data(id: u16, name: &str, class: &str) -> SpawnData {
@@ -203,7 +216,9 @@ fn state() -> Result<State, String> {
     s.register_game_object_basics(Rc::clone(&objects), Rc::clone(&services), files)
         .map_err(|e| e.message)?;
     let story = Rc::new(RefCell::new(Story::new()));
-    s.register_story(Rc::clone(&story)).map_err(|e| e.message)?;
+    let times = Rc::new(RefCell::new(GameTimes::new()));
+    s.register_story(Rc::clone(&story), Rc::clone(&times))
+        .map_err(|e| e.message)?;
     let shared = Rc::clone(&objects);
     s.lua_mut()
         .register_object_function("obj", move |args| {
@@ -216,13 +231,12 @@ fn state() -> Result<State, String> {
     s.load_globals().map_err(|e| e.message)?;
     let mut trader = data(TRADER, "trader", "AI_TRADE");
     trader.story_id = TRADER_STORY_ID;
+    let mut rifle = data(RIFLE, "rifle", "WP_AK74");
+    rifle.story_id = 0;
     for (class, data) in [
         (ObjectClass::Player, data(PLAYER, "actor", "O_ACTOR")),
         (ObjectClass::Named("CAI_Trader"), trader),
-        (
-            ObjectClass::Named("CWeaponAK74"),
-            data(RIFLE, "rifle", "WP_AK74"),
-        ),
+        (ObjectClass::Named("CWeaponAK74"), rifle),
     ] {
         s.spawn_engine_object(class, data)
             .map_err(|e| e.error.message)?;
@@ -248,6 +262,7 @@ fn state() -> Result<State, String> {
         story,
         objects,
         services,
+        times,
     })
 }
 
@@ -458,6 +473,30 @@ eq(other:get_priority(), -1, "no prio")
     })?;
     drop((o0, o1, o2));
     drop(t0);
+    // 3.4: an empty icon stays empty, its rectangle not set; only the
+    // first `map_location_hidden` counts, and only with a value (also
+    // `0`); a story-id text `story_ids` lacks reads as 0.
+    let edge = Rc::new(RefCell::new(crate::story::Task::default()));
+    t.s.with_story(|ctx, story| ctx.load_task(story, &edge, b"edge_task"))
+        .map_err(|e| e.message)?;
+    let e = edge.borrow();
+    let (e0, e1, e2) = (
+        e.objectives[0].borrow(),
+        e.objectives[1].borrow(),
+        e.objectives[2].borrow(),
+    );
+    ensure(e0.icon == crate::story::Icon::default(), || {
+        format!("an empty icon: {:?}", e0.icon)
+    })?;
+    ensure(e1.shown_by_default, || {
+        "an empty map_location_hidden".into()
+    })?;
+    ensure(!e2.shown_by_default, || "map_location_hidden 0".into())?;
+    ensure(e1.target == RIFLE, || {
+        format!("an unknown story id's object: {}", e1.target)
+    })?;
+    drop((e0, e1, e2));
+    drop(e);
     fatal(
         "CGameTask():load('no_such_task')",
         "NavigateToNode failed in XML file game_tasks.xml",
@@ -667,6 +706,13 @@ actor:give_task(t, 0, false)
 /// Section 7: news and talk messages.
 pub fn news() -> Result<(), String> {
     let mut t = state()?;
+    // game-news.md 2.2 step 1: an item's time is the client game clock's
+    // reading, not the simulation clock's.
+    {
+        let mut times = t.times.borrow_mut();
+        times.simulation_clock = Some(9_000);
+        times.client_game_clock = Some((5_000, 10.0));
+    }
     check_lua(
         &mut t,
         "7",
@@ -685,18 +731,22 @@ actor:give_talk_message("hidden", "ui\\tex", r, nil)
             items.len() == 1
                 && items[0].news_type == 0
                 && items[0].show_time == 5000
-                && items[0].rect == [1.0, 2.0, 3.0, 4.0],
+                && items[0].rect == [1.0, 2.0, 3.0, 4.0]
+                && items[0].time == 5_000,
             || format!("news at once: {items:?}"),
         )?;
         ensure(news.queued() == 1, || "news queued".into())?;
     }
-    t.story.borrow_mut().talk_window_shown = true;
+    // 7.2: while the talk screen is shown, whether or not its talk window
+    // is (trading hides it).
+    t.story.borrow_mut().talk_screen_shown = true;
     check_lua(
         &mut t,
         "7 talk",
         r#"actor:give_talk_message("shown", "ui\\tex", Frect(), nil)"#,
     )?;
     t.services.borrow_mut().device.frame(100, 0.1, false);
+    t.times.borrow_mut().client_game_clock = Some((6_000, 10.0));
     t.s.story_frame().map_err(|e| e.message)?;
     let story = t.story.borrow();
     ensure(
@@ -705,7 +755,7 @@ actor:give_talk_message("hidden", "ui\\tex", r, nil)
             .borrow()
             .items()
             .get(1)
-            .is_some_and(|i| i.show_time == 3000),
+            .is_some_and(|i| i.show_time == 3000 && i.time == 6_000),
         || "queued news added when due".into(),
     )?;
     drop(story);
@@ -722,7 +772,7 @@ actor:give_talk_message("hidden", "ui\\tex", r, nil)
     ensure(
         matches!(talk.as_slice(), [Event::TalkMessage { text, template, .. }]
             if text == b"shown" && template == b"iconed_answer_item"),
-        || format!("talk messages only while shown: {talk:?}"),
+        || format!("talk messages only while the talk screen is shown: {talk:?}"),
     )
 }
 

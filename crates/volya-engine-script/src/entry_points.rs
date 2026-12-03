@@ -166,7 +166,7 @@ impl Startup {
             Rc::clone(&self.files),
         )?;
         scripts.register_physics_vehicles_and_lamps()?;
-        scripts.register_story(Rc::clone(&self.story))?;
+        scripts.register_story(Rc::clone(&self.story), Rc::clone(&self.times))?;
         scripts.register_dialogs_and_trade(Rc::clone(&self.dialogs))?;
         scripts.register_time(Rc::clone(&self.services), Rc::clone(&self.times))?;
         scripts.register_sound(Rc::clone(&self.sounds), Rc::clone(&self.trees))?;

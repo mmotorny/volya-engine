@@ -383,7 +383,7 @@ fn state_with(stalker_profile: &str) -> Result<State, String> {
     let objects = Rc::new(RefCell::new(GameObjects::new()));
     s.register_game_object_basics(Rc::clone(&objects), Rc::clone(&services), files)
         .map_err(message)?;
-    s.register_story(Rc::new(RefCell::new(Story::new())))
+    s.register_story(Rc::new(RefCell::new(Story::new())), Rc::default())
         .map_err(message)?;
     let alife = Rc::new(RefCell::new(AlifeSimulator::new()));
     s.register_simulation(Rc::clone(&alife)).map_err(message)?;

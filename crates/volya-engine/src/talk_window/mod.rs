@@ -404,9 +404,11 @@ impl TalkWindow {
         Ok(())
     }
 
-    /// An iconed line (6.2), added only while the window is shown: from
-    /// `template` (`iconed_answer_item` when none), its name empty, `text`
-    /// as given, `msg_icon` showing `icon`. No news record.
+    /// An iconed line (6.2): from `template` (`iconed_answer_item` when
+    /// none), its name empty, `text` as given, `msg_icon` showing `icon`.
+    /// No news record. Added whether or not the window is shown: the
+    /// caller adds it while the talk screen is (also while trading, when
+    /// this window is hidden).
     pub fn add_iconed_line(
         &mut self,
         data: &GameData,
@@ -414,9 +416,6 @@ impl TalkWindow {
         icon: Icon,
         template: Option<&str>,
     ) -> io::Result<()> {
-        if !self.shown {
-            return Ok(());
-        }
         let name = template.unwrap_or(ICONED_ANSWER);
         self.append(data, name, String::new(), text.to_owned(), Some(icon))
     }

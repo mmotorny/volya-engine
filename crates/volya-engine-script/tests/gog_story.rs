@@ -148,7 +148,7 @@ fn shipped_uses_of_the_story_state() {
     s.register_game_object_basics(Rc::clone(&objects), Rc::clone(&services), files)
         .unwrap();
     let story = Rc::new(RefCell::new(Story::new()));
-    s.register_story(Rc::clone(&story)).unwrap();
+    s.register_story(Rc::clone(&story), Rc::default()).unwrap();
     s.load_globals().unwrap();
     let player = SpawnData {
         id: 0,

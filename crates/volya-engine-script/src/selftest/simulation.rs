@@ -587,7 +587,8 @@ fn state_with(game: &str, running: bool) -> Result<State, String> {
     s.register_game_object_basics(Rc::clone(&objects), Rc::clone(&services), files)
         .map_err(message)?;
     let story = Rc::new(RefCell::new(Story::new()));
-    s.register_story(Rc::clone(&story)).map_err(message)?;
+    s.register_story(Rc::clone(&story), Rc::default())
+        .map_err(message)?;
     let alife = Rc::new(RefCell::new(AlifeSimulator::new()));
     s.register_simulation(Rc::clone(&alife)).map_err(message)?;
     s.register_data_streams(Rc::clone(&services))

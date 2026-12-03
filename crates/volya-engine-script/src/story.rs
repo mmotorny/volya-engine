@@ -43,6 +43,7 @@ use crate::game_object::callbacks::ObjectEvent;
 use crate::game_object::{GameObjects, Kinds};
 use crate::loader::Scripts;
 use crate::services::{EngineServices, Fatal, report_fatal};
+use crate::time::GameTimes;
 use crate::{Error, ErrorKind, Value};
 
 pub use map_spots::{MapSpots, NO_OBJECT, Spot};
@@ -176,8 +177,13 @@ pub struct Story {
     /// The usable parts' hint texts (8), by object id; none for no text
     /// (hud-pickup-hint.md 1.4: an empty text is kept).
     pub tip_texts: BTreeMap<u16, Vec<u8>>,
-    /// Whether the single-player interface's talk window is shown (7.2).
+    /// Whether the single-player interface's talk window is shown
+    /// (`switch_to_trade`, script API R 5.1).
     pub talk_window_shown: bool,
+    /// Whether the single-player interface's talk screen, which holds the
+    /// talk window and the trade window, is shown (7.2): also while
+    /// trading, when the talk window is hidden.
+    pub talk_screen_shown: bool,
     /// The simulation's story registry (story id → object id) while the
     /// simulation runs (3.4); else the level's objects are searched.
     pub story_registry: Option<BTreeMap<i32, u16>>,
@@ -209,8 +215,8 @@ impl Story {
         std::mem::take(&mut self.events)
     }
 
-    /// Adds news `item` to the player's list at game time `now`
-    /// (game-news.md 2.2), handing it on as [`Event::NewsAdded`].
+    /// Adds news `item` to the player's list at game time `now`, the
+    /// client game clock's reading (game-news.md 2.2), handing it on as [`Event::NewsAdded`].
     pub(crate) fn add_news(&mut self, item: NewsItem, now: u64) {
         let added = self.news.borrow_mut().add(item, now).clone();
         self.events.push(Event::NewsAdded(added));
@@ -268,7 +274,12 @@ pub(crate) struct Context {
     pub services: Rc<RefCell<EngineServices>>,
     pub files: Rc<RefCell<FileSystem>>,
     pub fatal: Rc<RefCell<Option<String>>>,
+    /// The game's clocks (script API H 3), for the news items' time.
+    pub times: Rc<RefCell<GameTimes>>,
 }
+
+/// The base a game object's clock starts with (script API H 3.2).
+const GAME_OBJECT_CLOCK_BASE: u64 = 43_200_000;
 
 impl Context {
     pub fn stopped(&self) -> Result<(), String> {
@@ -298,6 +309,17 @@ impl Context {
     /// The current game time, ms.
     pub fn now(&self) -> u64 {
         self.objects.borrow().game_time
+    }
+
+    /// The time a news item or a talk record gets (game-news.md 2.2 step
+    /// 1): the client game clock's reading (script API H 3.2), not the
+    /// simulation clock's, whether or not the simulation exists. Before
+    /// one is set (no state message received; Volya Engine's level
+    /// loading), believed its game object's start: the base, the time
+    /// elapsed since negligible.
+    pub fn news_time(&self) -> u64 {
+        let clock = self.times.borrow().client_game_clock;
+        clock.map_or(GAME_OBJECT_CLOCK_BASE, |(reading, _)| reading)
     }
 
     /// The player's object, if it exists.
@@ -815,7 +837,11 @@ impl Scripts {
     /// Registers the story's names (1) over `story`: after the game object
     /// basics (whose objects, services and files it shares), before
     /// [`Scripts::load_globals`].
-    pub fn register_story(&mut self, story: Rc<RefCell<Story>>) -> Result<(), Error> {
+    pub fn register_story(
+        &mut self,
+        story: Rc<RefCell<Story>>,
+        times: Rc<RefCell<GameTimes>>,
+    ) -> Result<(), Error> {
         let Some(basics) = self.game_object_state.as_ref() else {
             return Err(Error {
                 kind: ErrorKind::Api,
@@ -828,6 +854,7 @@ impl Scripts {
             services: Rc::clone(&basics.services),
             files: Rc::clone(&basics.files),
             fatal: self.fatal_flag(),
+            times,
         };
         members::register(self, &ctx)?;
         self.story_state = Some(Registered {
@@ -1100,7 +1127,7 @@ impl Scripts {
             loop {
                 let due = story.news.borrow_mut().take_due(now);
                 let Some(item) = due else { break };
-                story.add_news(item, ctx.now());
+                story.add_news(item, ctx.news_time());
             }
             story.sequences.previous = None;
             if story.sequences.current.as_ref().is_some_and(|s| s.ended) {

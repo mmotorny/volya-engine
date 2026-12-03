@@ -5801,7 +5801,9 @@ impl LevelScreen {
     }
 
     /// The talk window's records (game-news.md 3), appended to the
-    /// player's news at the clock's game time.
+    /// player's news at the client game clock's reading (script API H
+    /// 3.2): the level's clock, which the scripts' client game clock
+    /// reads.
     pub fn add_talk_records(&mut self, records: Vec<crate::talk_window::NewsRecord>) {
         let now = self.clock.game_time().time;
         let mut news = self.news.borrow_mut();
