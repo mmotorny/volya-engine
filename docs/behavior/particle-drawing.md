@@ -372,11 +372,13 @@ Effects take these places in the frame order of static-shading.md 10.3 (`bin_ord
 
 1. Non-sorted passes of priorities 0 – 1 (step 1 there): the static ones, then the dynamic ones, among them
    `particles\set` effects (priority 1: opaque, depth-writing, alpha-tested).
-2. LOD billboards, sky and clouds (steps 2 – 4 there).
+2. The LOD billboards' opaque cut-out pass, sky and clouds (steps 2 – 3 there).
 3. The dynamic light passes (spot lights, then point lights; P16): only elements of priority 0 – 1 are queued in
    them, and only for effects already queued in this frame. Effects with the shaders of priority 3 are never
    drawn in them; a `particles\set` effect inside a light's volume is drawn again with element 2 or 3, the same
-   pass as before, which leaves the image unchanged (believed: same vertices, colour and depth).
+   pass as before, which leaves the image unchanged (believed: same vertices, colour and depth). Then the LOD
+   billboards' blended pass (step 4 there), after the light passes (`docs/behavior/dynamic-lights.md` 5.1;
+   check SC-6 of the dirty workspace's `checks/spec-conflicts-1957/run.py`).
 4. Non-sorted passes of priorities 2 – 3 (step 5 there): the static ones, then the dynamic ones: effects of
    `particles\add`, `particles\alpha_add` and `particles\xadd` (elements 0 / 1). These only add to the frame, so
    their order among themselves does not change the result (believed: apart from rounding).
@@ -447,7 +449,9 @@ as position; (u, v).
 
 ## 10. Provenance
 
-- Date: 2026-11-24.
+- Date: 2026-11-24; revised 2026-12-02: the place of the LOD billboards' blended pass after the dynamic light
+  passes (7.4), from the instruction listing of the renderer's frame (check SC-6 of the dirty workspace's
+  `checks/spec-conflicts-1957/run.py`).
 - Edition: S.T.A.L.K.E.R.: Shadow of Chernobyl, Russian edition (GOG), archives `gamedata.db0` … `gamedata.dbd`;
   binaries `bin\xrRender_R1.dll`, `bin\XR_3DA.exe`, `bin\xrGame.dll`, `bin\xrParticles.dll`.
 - Data examined: `particles.xr`, `shaders.xr`, `shaders\r1\.s`, `common.h`, `particle.vs`, `particle.ps`,

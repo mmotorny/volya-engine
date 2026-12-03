@@ -22,7 +22,7 @@ Conventions:
 - Abbreviations of approved specifications: SS `docs/behavior/static-shading.md`, VP
   `docs/behavior/view-projection.md`, SPIC `docs/formats/save-picture.md`, LV `docs/formats/level.md`,
   OGF `docs/formats/ogf.md`, MS `docs/behavior/model-shading.md`, ODL `docs/behavior/object-detail-level.md`,
-  DL `docs/behavior/dynamic-lights.md`,
+  DL `docs/behavior/dynamic-lights.md`, TQ `docs/behavior/texture-quality-filtering.md`,
   GL `docs/behavior/glows.md`, TO `docs/behavior/torch.md`, SKY `docs/behavior/sky.md`, CF
   `docs/formats/level-cform.md`, LL `docs/behavior/level-loading.md`, CH `docs/formats/chunks.md`.
 
@@ -31,7 +31,8 @@ workspace, `r1set/checks/run.py` (helpers `lib.py`, `pe_imports.py`); it reads t
 directly (strings, imports, constants, code references), uses read-only static analysis of the same
 binaries for the behaviour of the code, the game data extracted from the archives (compared with the
 archive tool's output for the preset files), the shipped `user.ltx`, and, for RS-12, the approved
-specifications in the repository. All 150 checks pass.
+specifications in the repository. All 150 checks pass. The tag [SC-4] names checks of the dirty workspace's
+`checks/spec-conflicts-1957/run.py`, which all pass.
 
 ## 1. Summary table
 
@@ -47,7 +48,7 @@ specified (section 3 proposes where it goes).
 | `rs_vis_distance` | E | real 0.4–1.5 [RS-1] | through the far plane [RS-10, RS-11] | at once, smoothed (VP 1, 2.2) | VP 2.1–2.2, SS 9.2, SKY 8, GL [RS-12] | nothing |
 | `r__geometry_lod` | R | real 0.1–1.2 [RS-1] | yes [RS-10, RS-11] | at once (per frame) [RS-10] | static geometry: SS 10.2, LV 9.4, OGF 8 [RS-12] | objects (MS 3; ODL 3, 4) (2.3) |
 | `r__detail_density` | R | real 0.2–0.6 [RS-1] | yes [RS-10, RS-11] | when a detail slot is built (2.4) | — [RS-12] | all of detail objects (2.4) |
-| `texture_lod` | E | integer 0–4 [RS-1] | yes, when textures load [RS-8] | at the next texture load; video restart reloads (OS 5.4) | value 0 only: SS 4.2; one-level files: SPIC 6 [RS-12] | levels dropped per value and list (2.5) |
+| `texture_lod` | E | integer 0–4 [RS-1] | yes, when textures load [RS-8] | at the next texture load; a video restart loads no level, object or interface texture again (TQ 2) [SC-4] | value 0 only: SS 4.2; one-level files: SPIC 6 [RS-12] | levels dropped per value and list (2.5) |
 | `r__tf_aniso` | R | integer 1–16 [RS-1] | yes [RS-7] | at once [RS-7] | value used: SS 4.4 [RS-12] | timing, restart override (2.6) |
 | `r__supersample` | E | integer 1–4 [RS-1] | yes [RS-9, RS-11] | target size at device creation and video restart; use per frame [RS-9] | target size: SS 10.2 [RS-12] | presentation of the target (2.7) |
 | `rs_v_sync` | E | on/off [RS-1] | no [RS-6] | none [RS-6] | OS 6.2 (says "used at the next video restart") [RS-12] | correction only (section 5) |
@@ -123,10 +124,10 @@ value and on whether the texture name contains an entry of the section `[reduce_
 | other names | 0 | 0 | 1 | 1 | 2 |
 
 [RS-8]. A change applies to textures loaded afterwards; the options screen marks a video restart for it
-(OS 5.4), which reloads the textures. SS 4.2 covers only the value 0, SPIC 6 the files with one level
+(OS 5.4), which loads no level, object or interface texture again (TQ section 2) [SC-4]. SS 4.2 covers only
+the value 0, SPIC 6 the files with one level
 [RS-12]. Open for its specification: "contains" as the matching rule (substring of which form of the
-name), how levels are dropped when a file has fewer levels, and which loads besides the restart pick
-up a new value.
+name), how levels are dropped when a file has fewer levels, and which loads pick up a new value.
 
 ### 2.6 Texture filtering and mip bias
 
@@ -189,7 +190,7 @@ their torch lights while it is off, consulted when a torch is switched and for p
   `r__ssa_glod_start`, `r__ssa_glod_end`, `rs_detail`, `r__wallmark_ttl`, `rs_skeleton_update`,
   `vid_bpp` [RS-2, RS-3]. `minimum` and `extreme` set all seven, the other four files only
   `r__wallmark_ttl` and `rs_skeleton_update` [RS-3]. Executing such a line only logs
-  `! Unknown command: <name>` [RS-2]; they have no effect, and `user.ltx` stores none of them [RS-4].
+  `! Unknown command:  <name>` (two spaces before the name) [RS-2, UC-1, UC-2, UC-3]; they have no effect, and `user.ltx` stores none of them [RS-4].
 - `ph_iterations` (all presets 18, `extreme` 38, shipped `user.ltx` 38) [RS-3, RS-4] passes its value to
   the physics solver at once [RS-1]; CF 6.1. It does not affect drawing.
 
@@ -255,6 +256,13 @@ For the orchestrator; not changes this document makes:
   `xrGame.dll` (variable registration, the options restart list); import tables and code references read
   directly from the files. No execution or debugging.
 - Approved specifications of the repository read for coverage (section 1, RS-12).
+- Revised 2026-12-02 (same edition and tools): what a video restart does to loaded textures (section 1 row
+  `texture_lod`, 2.5), from static analysis of the device reset in `XR_3DA.exe`, `xrRender_R1.dll` and
+  `xrGame.dll` [SC-4].
+- Revised 2026-12-02 (same edition and tools): the unknown-command line (2.10, the seven unknown names), from
+  static analysis of console line execution in `XR_3DA.exe` and the two-part log message in `xrCore.dll`, and the
+  log files of earlier headless runs of the unmodified game. Checks UC-1 to UC-3 of the dirty workspace's
+  `checks/conflicts-1950-1980/checks.py`.
 - No leaked source code, derived projects or third-party documentation of the engine were used.
 
 ## Gaps found in review

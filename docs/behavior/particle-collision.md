@@ -71,8 +71,7 @@ without 0x10000 (2).
 
 Each test casts a ray from a start **o** along a unit direction **d** with a length *L* (section 4 gives them) and a
 **mask**: 2 when the flag word lacks 0x80000, 3 when it has it (`bin_collision.py` C4; `emu_step.py` checks the
-mask the shipped step passes). **Note:** P1 section 3's row for 0x80000 gives the two masks the other way round; the
-mask is 3 with the bit.
+mask the shipped step passes). P1 section 3's row for 0x80000 agrees.
 
 The query's answer is the nearest hit with a distance *t* < *L*, and whether it is a triangle of the static mesh
 (which one) or an object (`bin_raypick.py` R1, R2):
@@ -266,9 +265,9 @@ and the ceiling triangle 424,977, front normal y −0.99341), with **x**ₚ = (�
 
 ## 8. Corrections to approved specifications
 
-- `docs/formats/particles-xr.md` section 3, row 0x80000: the query mask is 3 **with** the bit and 2 without it
-  (the row says the reverse); with the bit the ray also tests movable objects with a collision form of the skeleton
-  kind (3.3). This settles P1 section 9's **unestablished** item on 0x80000 (`bin_collision.py` C4,
+- `docs/formats/particles-xr.md` section 3, row 0x80000: the query mask is 3 **with** the bit and 2 without it;
+  with the bit the ray also tests movable objects with a collision form of the skeleton kind (3.3). This settles
+  P1 section 9's former **unestablished** item on 0x80000; P1 is revised to match (`bin_collision.py` C4,
   `bin_raypick.py` R2).
 - `docs/behavior/particle-lifecycle.md` section 8.3 step 5 and section 10: settled in section 5 here.
 
@@ -282,7 +281,7 @@ and the ceiling triangle 424,977, front normal y −0.99341), with **x**ₚ = (�
 
 ## 10. Provenance
 
-- Date: 2026-11-24.
+- Date: 2026-11-24; revised 2026-12-02: the notes on P1 section 3 (3.1, 8), after P1's revision.
 - Edition: S.T.A.L.K.E.R.: Shadow of Chernobyl, Russian edition (GOG): `particles.xr` from `gamedata.db4` (identical
   copy in `gamedata.dba`), `levels\l01_escape\level.cform` from `gamedata.db0`, the configuration (`cform` lines);
   binaries `bin\xrRender_R1.dll` (MD5 `2bf95c8376b735daa6d82b8944894be0`), `bin\xrParticles.dll` (MD5

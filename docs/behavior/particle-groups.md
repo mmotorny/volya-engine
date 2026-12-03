@@ -220,7 +220,7 @@ child runs until it is no longer playing (its time limit and the end of its part
 The program's group handling tests exactly the member flag bits 0x1, 0x2, 0x4, 0x10, 0x20 and 0x40
 (`bin_children.py`): 0x4 selects the members that play (5.2), 0x1 makes the stop at the stop time deferred instead
 of immediate (5.2), 0x2 per-particle children (6.1 – 6.3, 5.3), 0x10 their replay (5.3), 0x20 birth children (6.1,
-6.4), 0x40 death children (6.2, 6.4). Correction to P1 6.2, which lists 0x1 as not tested: it is tested here.
+6.4), 0x40 death children (6.2, 6.4); P1 6.2 agrees.
 Without 0x2 there are no per-particle children, so 0x10 alone does nothing. The other bits of 0x23E004 are not tested.
 
 What each of the 17 values of the library does (counts of members: P1 6.2, `data.py`):
@@ -308,7 +308,8 @@ ends depends on its particles (P2 – P4).
 
 ## 11. Provenance
 
-- Date: 2026-11-24.
+- Date: 2026-11-24; revised 2026-12-02: the note on P1 6.2 (section 7) and the review gap on it, after P1's
+  revision.
 - Edition: S.T.A.L.K.E.R.: Shadow of Chernobyl, Russian edition (GOG): `particles.xr` from `gamedata.db4`
   (identical copy in `gamedata.dba`); binaries `bin\xrRender_R1.dll` (MD5 `2bf95c8376b735daa6d82b8944894be0`),
   `bin\xrParticles.dll` (MD5 `22bad4d258e6211c6ea7cc8dc8d7ca55`), `bin\XR_3DA.exe` (MD5
@@ -330,4 +331,3 @@ ends depends on its particles (P2 – P4).
 - What destroying a group instance does to its member effects, per-particle children and free children is not stated.
 - What giving a record to an instance that already has members and children does (whether the old member effects and children are stopped, destroyed or kept) is not stated.
 - Child effects (6.3, 6.4) are not stated to have the notices of an effect alone (P2 3.2), i.e. that their own particles' births and deaths start no further children.
-- `docs/formats/particles-xr.md` 6.2 describes a per-particle child as removed at its particle's death; 6.2 here has it stopped deferred and kept as a free child until it is no longer playing, and particles-xr.md's row does not say so (besides the bit 0x1 correction of section 7).

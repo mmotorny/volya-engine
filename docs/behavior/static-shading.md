@@ -562,8 +562,10 @@ resulting gamma ramp is the identity within 1/65535), `r1_dlights on`, `r1_dligh
 
 ## 12. Dynamic light passes (elements 2, 3)
 
-The level's 40 point lights (chunk 6) become active dynamic lights when `r1_dlights` is on; they may be
-drawn onto static geometry with elements 2 (point: programs `lmap_point`/`impl_point`/`vert_point`/
+The level's 40 point lights (chunk 6) are never drawn, whatever `r1_dlights` says: the renderer marks every
+light made from chunk 6 as excluded from the light passes (`docs/behavior/dynamic-lights.md` sections 3.1,
+4; check SC-5 of the dirty workspace's `checks/spec-conflicts-1957/run.py`). Lights created by game objects
+may be drawn onto static geometry with elements 2 (point: programs `lmap_point`/`impl_point`/`vert_point`/
 `tree_*_point` with `add_point`) and 3 (spot). The point pass: additive one/one, depth test on, write off,
 fog off; pixel C = 2 · B.rgb · B.a · a₁ · a₂ · c.rgb (A = 2·B.a·a₁·a₂·c.a), a₁, a₂ = attenuation texels at
 ((P − L_pos)·L_pos.w + 0.5).xz and .xy, c = light colour · N·(−normalize(P − L_pos)) · sat(F).
@@ -599,7 +601,9 @@ in-group order of non-sorted blended passes (10.3).
 Date 2026-11-23; revised 2026-11-26: sections 1 and 5, element 4 of the library classes (after
 object-projected-light.md); section 4.4, the maximum anisotropy and mip LOD bias in force on the samplers
 (after texture-quality-filtering.md section 9; checks FX-1 and FX-3 of the dirty workspace's
-`checks/spec-fix-532/run.py`). Russian edition (GOG), archives `gamedata.db0` … `gamedata.dbd`. Data examined:
+`checks/spec-fix-532/run.py`); revised 2026-12-02: section 12, the level's chunk-6 point lights are never
+drawn (after dynamic-lights.md section 3.1; check SC-5 of the dirty workspace's
+`checks/spec-conflicts-1957/run.py`). Russian edition (GOG), archives `gamedata.db0` … `gamedata.dbd`. Data examined:
 `shaders.xr`, `shaders\r1\*.s` and program sources, `textures\textures.ltx`, `config\weathers\
 weather_default.ltx`, the shipped default `user.ltx`, `level` and `level.geom` of `l01_escape`, chunk 2 of
 the `level` files of all 30 shipped levels. Analysis: parsing of the data files with throwaway tools;

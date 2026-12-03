@@ -37,7 +37,8 @@ Conventions:
   It reads the shipped binaries (imports, exports, strings, constants), static analysis of the same
   binaries, the DDS headers of every texture file in the archives (read in place), the extracted
   configuration files and, for the statements this document corrects, the approved specifications. All 71
-  checks pass.
+  checks pass. The tag [SC-4] names checks of the dirty workspace's `checks/spec-conflicts-1957/run.py`, which
+  all pass.
 
 # Part 1 — Texture quality (`texture_lod`)
 
@@ -135,10 +136,15 @@ more, so for every multi-level file d = n [TQ-5].
   deferred; a deferred texture is loaded during the prefetching at the start of a game (all textures not
   yet loaded) or at its first use, whichever is first [TQ-7]. Loading does nothing for a texture that
   already holds its image [TQ-7].
-- **A video restart reloads no texture.** `vid_restart` is a device reset (8.1); the reset handling of the
-  resources rebuilds render targets, geometry streams and state blocks and does not touch textures, which
-  live in the managed pool and survive the reset (**documented** Direct3D 9 behaviour) [TQ-7]. So textures
-  keep the levels they were loaded with until they are released and created again.
+- **A video restart reloads no level, object or interface texture.** `vid_restart` is a device reset (8.1);
+  the reset handling of the resources rebuilds render targets, geometry streams and state blocks and does
+  not touch textures, which live in the managed pool and survive the reset (**documented** Direct3D 9
+  behaviour) [TQ-7]. So textures keep the levels they were loaded with until they are released and created
+  again. The one texture a device reset releases and creates again is the post-process noise texture
+  `fx\fx_noise2` (256 × 256, 9 levels): the renderer's part of the reset discards its post-process
+  resources and creates them anew, among them the shaders `postprocess` and `postprocess_d`, the only users of
+  that texture; a texture whose last user is released is destroyed at once, so it is created again and loaded
+  with the value then in force (by the rules above) [SC-4].
 - Hence a new value applies to the textures created after the set:
   - set in the main menu before a game is started or loaded: the level's textures are loaded afterwards and
     use it; textures already in use by the menu keep theirs;
@@ -320,9 +326,12 @@ values on the samplers are those above.
 For the orchestrator; not changes this document makes:
 
 - **OS 5.4** ("`vid_restart` … textures are reloaded") and **OS 6.2 row 3** (`texture_lod`: "textures
-  reload at the restart"): a video restart reloads no texture (section 2) [TQ-7].
+  reload at the restart"): a video restart reloads no level, object or interface texture, only the
+  post-process noise texture (section 2) [TQ-7, SC-4].
 - **RS section 1**, row `texture_lod` ("video restart reloads (OS 5.4)") and RS 2.5 ("the options screen
-  marks a video restart for it (OS 5.4), which reloads the textures"): same [TQ-7, TQ-16].
+  marks a video restart for it (OS 5.4), which reloads the textures"): same [TQ-7, TQ-16]. **Disputed in review:** r1-settings-scope.md
+  section 1 and 2.5 have been revised to state that a video restart loads no level, object or interface
+  texture again; they no longer contradict section 2.
 - **SS 4.4**: section 9 [TQ-16].
 - RS 2.6 states the restart override for a video restart only; it applies to every device reset, including
   the start of every level (8.1).
@@ -337,7 +346,9 @@ For the orchestrator; not changes this document makes:
 
 ## Provenance
 
-- Date: 2026-11-25. Game: S.T.A.L.K.E.R.: Shadow of Chernobyl, Russian edition (GOG build) owned by the
+- Date: 2026-11-25; revised 2026-12-02: the textures a device reset releases and creates again (section 2,
+  section 10), from static analysis of the device reset and the renderer's post-process resources in
+  `XR_3DA.exe` and `xrRender_R1.dll` and of the shader scripts [SC-4]. Game: S.T.A.L.K.E.R.: Shadow of Chernobyl, Russian edition (GOG build) owned by the
   user; archives `gamedata.db0` … `gamedata.dbd` with archive precedence; the shipped
   `__support\userdocs\user.ltx`.
 - Data analysis: the DDS headers (size, level count, cube and volume flags) of all 5,306 `.dds` entries of

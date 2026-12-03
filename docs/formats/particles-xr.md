@@ -164,7 +164,7 @@ the bits of this table (`bin_flags.py`):
 | 0x10000 | 71 | particles collide with the level (chunk 33) (P5) |
 | 0x20000 | 40 | with 0x10000: a particle is removed when it collides (P5); set without 0x10000 in 9 |
 | 0x40000 | 113 | sprite size grows with speed (chunk 34) (P7) |
-| 0x80000 | 2 | with 0x10000: changes which geometry the collision test considers (a query mask of 2 instead of 3); which geometry is **unestablished** (P5) |
+| 0x80000 | 2 | with 0x10000: the collision test also considers movable objects with a collision form of the skeleton kind, not only the level's static collision mesh (a query mask of 3 instead of 2) (P5 3.1, 3.3; `bin_mask.py`) |
 | 0x100000 | 51 | with 0x8000: a particle at rest takes a fixed orientation from the alignment angles (P7); set without 0x8000 in 17 |
 | 0x200000 | 126 | with 0x8000: a moving particle's sprite lies across its motion (P7); set without 0x8000 in 17 |
 | 0x400000 | 12 | face culling on (clockwise faces culled); without it no culling (P7). The game sets Direct3D 9 render state 22 (cull mode) to 2 with the bit, 3 with both bits, 1 without; in the public Direct3D documentation 1 is no culling, 2 clockwise, 3 counter-clockwise |
@@ -432,13 +432,13 @@ the library either. What the game does with a name it does not find is P6's.
 
 ### 6.2 Member flag word
 
-The game tests exactly the bits 0x2, 0x4, 0x10, 0x20 and 0x40 of the member flag word (`bin_flags.py`); what
-each does over time is P6's:
+The game tests exactly the bits 0x1, 0x2, 0x4, 0x10, 0x20 and 0x40 of the member flag word (`bin_flags.py`,
+`bin_member_bits.py`); what each does over time is P6's:
 
 | Bit | Members | Meaning |
 |---|---|---|
-| 0x1 | 46 | not tested; no effect (believed: an editor setting) |
-| 0x2 | 39 | each live particle of the member's effect carries a per-particle child effect (the second name): created at the particle's birth, removed at its death (believed from those steps) |
+| 0x1 | 46 | the stop at the member's stop time is deferred (its effect's particles live on, P2 7) instead of immediate (P6 5.2, 7; `bin_member_bits.py`) |
+| 0x2 | 39 | each live particle of the member's effect carries a per-particle child effect (the second name): created at the particle's birth; at the particle's death it is stopped deferred (its particles live on, P2 7) and is removed when it no longer plays (P6 6.2, 5.3; `bin_member_bits.py`) |
 | 0x4 | 993 | the member is used: only members with this bit are played by the group |
 | 0x10 | 3 | with 0x2: a per-particle child that is no longer playing is played again (believed: the call is the play request) |
 | 0x20 | 33 | each new particle of the member's effect starts a birth child (the third name); a looped effect may not be one (the game reports `Can't use looped effect '%s' as 'On Birth' child for group.`) |
@@ -504,14 +504,15 @@ limit 0, 7 members, all child names empty (effect, start, stop, flags): `explosi
 - What happens with an action type id of 2 or above 31 (4.4); the fields and behaviour of the unused ids 0, 3,
   5, 11, 13, 18, 20 (4.4).
 - The contents of the chunk-36 parameter blocks and the meaning of the chunk-36 editor flag bit 0x2 (4.5).
-- Which geometry the effect flag bit 0x80000 excludes from the collision test (3).
 - The meaning of the group flag word (6).
 - The roles of the values at chunk-6 offsets 8 and 12, and of chunk 34's and chunk 37's z (believed unused; 2.1,
   2.4).
 
 ## 10. Provenance
 
-- Date: 2026-11-24; the reach of action flag bit 0x2 (4.2) stated per type 2026-11-26.
+- Date: 2026-11-24; the reach of action flag bit 0x2 (4.2) stated per type 2026-11-26; revised 2026-12-02:
+  effect flag bit 0x80000 (3) and member flag bits 0x1 and 0x2 (6.2), from the instruction listings of the
+  collision step and the group code (`bin_mask.py`, `bin_member_bits.py`).
 - Edition: S.T.A.L.K.E.R.: Shadow of Chernobyl, Russian edition (GOG): archives `gamedata.db0` …
   `gamedata.dbd` and `mods\mp_military_2.xdb0` (listings), `particles.xr` from `gamedata.db4` and
   `gamedata.dba`; binaries `bin\xrRender_R1.dll` (MD5 `2bf95c8376b735daa6d82b8944894be0`) and
